@@ -24,6 +24,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 import javax.annotation.Nullable;
 
 import org.slf4j.Logger;
@@ -41,11 +42,14 @@ import org.apache.cassandra.db.ReadExecutionController;
 import org.apache.cassandra.db.RejectException;
 import org.apache.cassandra.db.ReplicatedRanges;
 import org.apache.cassandra.db.filter.TombstoneOverwhelmingException;
+import org.apache.cassandra.exceptions.InternalRequestExecutionException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.exceptions.QueryCancelledException;
 import org.apache.cassandra.exceptions.ReadFailureException;
 import org.apache.cassandra.exceptions.ReadTimeoutException;
 import org.apache.cassandra.exceptions.RequestFailureReason;
+import org.apache.cassandra.index.IndexBuildInProgressException;
+import org.apache.cassandra.index.IndexNotAvailableException;
 import org.apache.cassandra.index.sai.utils.AbortedOperationException;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.Replica;
@@ -75,6 +79,7 @@ import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.utils.Clock;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.MonotonicClock;
+import org.apache.cassandra.utils.NoSpamLogger;
 
 import static java.util.concurrent.TimeUnit.MICROSECONDS;
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
@@ -625,7 +630,21 @@ final class TrieReadRequest
         }
         catch (Throwable t)
         {
-            recordFailure(self, RequestFailureReason.UNKNOWN, t);
+            if (t instanceof InternalRequestExecutionException)
+            {
+                recordFailure(self, RequestFailureReason.forException(t), null);
+                if (((InternalRequestExecutionException) t).report())
+                    return;
+                if (t instanceof IndexNotAvailableException || t instanceof IndexBuildInProgressException)
+                {
+                    NoSpamLogger.log(logger, NoSpamLogger.Level.ERROR, 1, TimeUnit.SECONDS, t.getMessage());
+                    return;
+                }
+            }
+            else
+            {
+                recordFailure(self, RequestFailureReason.UNKNOWN, t);
+            }
             // The stage logs it and applies the disk failure policy, also if the other replicas are enough for the read.
             throw t;
         }

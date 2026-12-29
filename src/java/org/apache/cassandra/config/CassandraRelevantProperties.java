@@ -671,6 +671,8 @@ public enum CassandraRelevantProperties
     JSON_INDEX_SEARCH_STEP_LIMIT("cassandra.index.json.search_step_limit"),
     /** How long a coordinator uses the counts of the words of a ranked search again for equal searches. */
     JSON_INDEX_STATISTICS_VALIDITY_IN_MS("cassandra.index.json.statistics_validity_in_ms", "10000"),
+    /** Whether a search for the nearest vectors with a JSON index is one of the vector index, with the filter in its plan. */
+    JSON_INDEX_VECTORS_BY_SAI("cassandra.index.json.vectors_by_sai", "false"),
     /** startup checks properties */
     LIBJEMALLOC("cassandra.libjemalloc"),
     /** Line separator ("\n" on UNIX). */

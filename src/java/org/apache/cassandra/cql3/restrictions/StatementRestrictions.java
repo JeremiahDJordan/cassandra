@@ -833,8 +833,7 @@ public class StatementRestrictions
             // (see SelectStatement#checkPartitionKeyINIndex).
             if (usesSecondaryIndexing && !isKeyRange && partitionKeyRestrictions.hasIN())
             {
-                checkFalse((hasNonClusteredOrdering && !isOrderedByAnn)
-                           || element.containsCustomExpressions()
+                checkFalse((!isOrderedByAnn && (hasNonClusteredOrdering || element.containsCustomExpressions()))
                            || isServedOnlyByOtherIndexes(clusteringColumnsRestrictions.needFiltering()
                                                          ? allColumnRestrictions(clusteringColumnsRestrictions, nonPrimaryKeyRestrictions)
                                                          : nonPrimaryKeyRestrictions.restrictions(),
@@ -1031,9 +1030,10 @@ public class StatementRestrictions
             if (expressions.size() > 1)
                 throw new InvalidRequestException(IndexRestrictions.MULTIPLE_EXPRESSIONS);
 
+            Index index = customIndex(expressions.get(0), indexRegistry);
+            boolean isFilterOfOrdering = ordering == null && !orderings.isEmpty() && index.isFilterOfOrdering(orderings.get(0).expression);
             // the parsed statement can be prepared again
-            CustomIndexExpression expression = new CustomIndexExpression(expressions.get(0).targetIndex, expressions.get(0).valueRaw, ordering);
-            Index index = customIndex(expression, indexRegistry);
+            CustomIndexExpression expression = new CustomIndexExpression(expressions.get(0).targetIndex, expressions.get(0).valueRaw, ordering, isFilterOfOrdering);
 
             AbstractType<?> expressionType = index.customExpressionValueType();
             if (expressionType == null)
@@ -1233,6 +1233,9 @@ public class StatementRestrictions
             // an index can check its expression on the rows that are read
             for (ExternalRestriction restriction : filterRestrictions.getExternalExpressions())
             {
+                // the plan of the ordering index reads the columns of its filter on the replicas alone
+                if (restriction instanceof CustomIndexExpression && ((CustomIndexExpression) restriction).isFilterOfOrdering())
+                    continue;
                 for (ColumnMetadata column : table.regularAndStaticColumns())
                 {
                     if (dependsOn(restriction, column))

@@ -140,6 +140,7 @@ public final class FullRangeReplicaPlan implements ReplicaPlan.Shared<EndpointsF
             case READ_TOO_MANY_TOMBSTONES:
             case READ_SIZE:
             case READ_TOO_MANY_INDEXES:
+            case INDEX_SEARCH_TOO_EXPENSIVE:
                 return false;
             default:
                 return true;

@@ -69,6 +69,7 @@ import org.apache.cassandra.db.rows.AbstractUnfilteredRowIterator;
 import org.apache.cassandra.db.rows.BTreeComplexColumn;
 import org.apache.cassandra.db.rows.BTreeRow;
 import org.apache.cassandra.db.rows.BufferCell;
+import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.ColumnData;
 import org.apache.cassandra.db.rows.ComplexColumnData;
 import org.apache.cassandra.db.rows.RangeTombstoneMarker;
@@ -741,6 +742,8 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
         // Whether we materialize one key at a time, to return the rows in score order: see fillPendingRows
         private final boolean oneKeyAtATime;
 
+        private final FilteredCandidates candidates;
+
         private ScoreOrderedResultRetriever(CloseableIterator<PrimaryKeyWithSortKey> scoredPrimaryKeyIterator,
                                             FilterTree filterTree,
                                             QueryController controller,
@@ -778,6 +781,7 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
             this.processedPartitions = keySelectsPartition ? new HashSet<>() : null;
             this.rowsByPartition = !keySelectsPartition && maxRowsPerPartition < softLimit ? new HashMap<>() : null;
             this.oneKeyAtATime = keySelectsPartition || rowsByPartition != null || controller.getOrderer().includesNulls();
+            this.candidates = controller.filteredCandidates(this::nextSelectedKeyInRange, softLimit);
         }
 
         @Override
@@ -804,7 +808,7 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
             if (oneKeyAtATime)
             {
                 PrimaryKeyWithSortKey key;
-                while (pendingRows.isEmpty() && (key = nextSelectedKeyInRange()) != null)
+                while (pendingRows.isEmpty() && (key = candidates.next()) != null)
                 {
                     var partitionIterator = readAndValidatePartition(key.primaryKey(), Collections.singletonList(key));
                     if (partitionIterator != null)
@@ -840,7 +844,7 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
 
         /**
          * Fills the `groupedKeys` Map with the next `count` unique primary keys that are in the keys produced by calling
-         * {@link #nextSelectedKeyInRange()}. We map PrimaryKey to {@literal List<PrimaryKeyWithSortKey>} because the same
+         * {@link #candidates}. We map PrimaryKey to {@literal List<PrimaryKeyWithSortKey>} because the same
          * primary key can be in the result set multiple times, but with different source tables.
          * @param groupedKeys the map to fill
          * @param count the number of unique PrimaryKeys to consume from the iterator
@@ -852,7 +856,7 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
             int initialSize = groupedKeys.size();
             while (groupedKeys.size() - initialSize < count)
             {
-                var primaryKeyWithSortKey = nextSelectedKeyInRange();
+                var primaryKeyWithSortKey = candidates.next();
                 if (primaryKeyWithSortKey == null)
                     return;
                 var nextPrimaryKey = primaryKeyWithSortKey.primaryKey();
@@ -1112,8 +1116,15 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
                 Row originalRow = (Row) content.get(0);
                 ArrayList<ColumnData> columnData = new ArrayList<>(originalRow.columnCount() + 1);
 
+                // a column that only the filter needs is read with its value, which the coordinator has no use for
+                ColumnFilter selected = controller.command().columnFilter();
                 for (var cd : originalRow)
-                    columnData.add(cd instanceof ComplexColumnData ? BTreeComplexColumn.from((ComplexColumnData) cd) : cd);
+                {
+                    if (cd instanceof ComplexColumnData)
+                        columnData.add(BTreeComplexColumn.from((ComplexColumnData) cd));
+                    else
+                        columnData.add(selected.fetchedColumnIsQueried(cd.column()) ? cd : ((Cell<?>) cd).withSkippedValue());
+                }
 
                 // inject +score as a new column, with the timestamp of the ordered cell it is computed from. With an
                 // older timestamp, a row deletion that the row's data supersedes (a row deleted and written again)

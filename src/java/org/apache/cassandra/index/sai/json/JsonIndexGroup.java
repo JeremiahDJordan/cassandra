@@ -33,6 +33,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 
 import javax.annotation.Nullable;
 
@@ -79,6 +80,7 @@ import org.apache.cassandra.index.json.text.TextSegment;
 import org.apache.cassandra.index.json.text.TextStatistics;
 import org.apache.cassandra.index.json.text.WordsAhead;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
+import org.apache.cassandra.index.sai.StorageAttachedIndexGroup;
 import org.apache.cassandra.index.sai.disk.format.IndexComponents;
 import org.apache.cassandra.index.sai.disk.format.SSTableIndexComponentsState;
 import org.apache.cassandra.index.sai.disk.json.SegmentFiles;
@@ -92,6 +94,7 @@ import org.apache.cassandra.io.sstable.CorruptSSTableException;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.SSTableFlushObserver;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.util.Prefetches;
 import org.apache.cassandra.notifications.INotification;
 import org.apache.cassandra.notifications.INotificationConsumer;
 import org.apache.cassandra.notifications.MemtableDiscardedNotification;
@@ -815,7 +818,8 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
     @Nullable
     public Index.QueryPlan queryPlanFor(RowFilter rowFilter)
     {
-        return index.queryPlanFor(rowFilter);
+        // the vector index has the order, and this one is a filter in its plan
+        return rowFilter.hasANN() ? StorageAttachedIndexGroup.getIndexGroup(cfs).queryPlanFor(rowFilter) : index.queryPlanFor(rowFilter);
     }
 
     JsonIndexView view(AbstractBounds<PartitionPosition> range)
@@ -835,10 +839,18 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
      */
     JsonIndexView view(List<AbstractBounds<PartitionPosition>> ranges, boolean readsValues, SearchLimit work)
     {
-        return view(ranges, readsValues ? JsonIndexView.Mode.VALUES : JsonIndexView.Mode.NO_PREFETCH, work);
+        return view(ranges, readsValues ? JsonIndexView.Mode.VALUES : JsonIndexView.Mode.NO_PREFETCH, work, Prefetches::new);
     }
 
-    private JsonIndexView view(List<AbstractBounds<PartitionPosition>> ranges, JsonIndexView.Mode mode, SearchLimit work)
+    /**
+     * @param newPrefetches for the reads of the search, called at most once for each attempt to take a view
+     */
+    JsonIndexView view(List<AbstractBounds<PartitionPosition>> ranges, SearchLimit work, Supplier<Prefetches> newPrefetches)
+    {
+        return view(ranges, JsonIndexView.Mode.VALUES, work, newPrefetches);
+    }
+
+    private JsonIndexView view(List<AbstractBounds<PartitionPosition>> ranges, JsonIndexView.Mode mode, SearchLimit work, Supplier<Prefetches> newPrefetches)
     {
         Set<Descriptor> gone = new HashSet<>();
         // before the view, which then has what was written after the deletions
@@ -849,7 +861,7 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
             long time = clock.get();
             ColumnFamilyStore.RefViewFragment fragment = cfs.selectAndReference(current -> gone.isEmpty() ? current.select(SSTableSet.CANONICAL) : SSTableSegments.sstables(current, gone));
             SSTableSegments.Snapshot snapshot = segments.takeSnapshot();
-            JsonIndexView view = new JsonIndexView(this, index.column(), fragment, snapshot, time, ranges, deletedPartitions);
+            JsonIndexView view = new JsonIndexView(this, index.column(), fragment, snapshot, time, ranges, deletedPartitions, newPrefetches);
             try
             {
                 if (addMemtables(view, fragment.memtables, mode) && addSegments(view, snapshot, ranges, fragment.sstables, gone, work))
@@ -970,7 +982,7 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
     private <T> T readTexts(@Nullable List<AbstractBounds<PartitionPosition>> ranges, SearchLimit work, TextsRead<T> read)
     {
         List<AbstractBounds<PartitionPosition>> searched = ranges != null ? ranges : Collections.singletonList(AbstractBounds.unbounded(cfs.getPartitioner()));
-        try (OpOrder.Group reading = cfs.readOrdering.start(); JsonIndexView view = view(searched, JsonIndexView.Mode.TEXTS_ONLY, work))
+        try (OpOrder.Group reading = cfs.readOrdering.start(); JsonIndexView view = view(searched, JsonIndexView.Mode.TEXTS_ONLY, work, Prefetches::new))
         {
             List<TextSegment> onDisk = view.openTexts(work);
             List<TextIndex> all = new ArrayList<>(onDisk.size() + view.texts().size());

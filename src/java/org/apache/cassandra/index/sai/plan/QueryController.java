@@ -33,6 +33,7 @@ import java.util.TreeSet;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
+import java.util.function.Supplier;
 import java.util.function.ToLongFunction;
 import java.util.stream.Collectors;
 
@@ -48,6 +49,8 @@ import org.apache.cassandra.db.CellSourceIdentifier;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.marshal.Redaction;
 import org.apache.cassandra.index.FeatureNeedsIndexRebuildException;
+import org.apache.cassandra.index.Index;
+import org.apache.cassandra.index.IndexNotAvailableException;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.metrics.TableQueryMetrics;
 import org.slf4j.Logger;
@@ -155,6 +158,8 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     private final ColumnFamilyStore cfs;
     private final ReadCommand command;
     private final Orderer orderer;
+    /** The columns of the command, and those that only a custom expression or the order beside it needs. */
+    private final ColumnFilter readColumns;
     private final QueryContext queryContext;
     private final TableQueryMetrics tableQueryMetrics;
     private final IndexFeatureSet indexFeatureSet;
@@ -208,6 +213,9 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
 
     private final Map<IndexContext, QueryView> queryViews = new HashMap<>();
 
+    @Nullable
+    private KeyFilter keyFilter;
+
     static
     {
         logger.info(String.format("Query plan optimization is %s (level = %d)",
@@ -235,6 +243,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         this.cfs = cfs;
         this.command = command;
         this.orderer = orderer;
+        this.readColumns = columnsToRead(cfs, command, orderer);
         this.queryContext = queryContext;
         this.tableQueryMetrics = tableQueryMetrics;
         this.indexFeatureSet = indexFeatureSet;
@@ -434,7 +443,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
 
         SinglePartitionReadCommand partition = SinglePartitionReadCommand.create(cfs.metadata(),
                                                                                  command.nowInSec(),
-                                                                                 command.columnFilter(),
+                                                                                 readColumns,
                                                                                  RowFilter.REJECT_NONE,
                                                                                  DataLimits.NONE,
                                                                                  keys.get(0).partitionKey(),
@@ -481,7 +490,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
 
         return SinglePartitionReadCommand.create(cfs.metadata(),
                                                  command.nowInSec(),
-                                                 command.columnFilter(),
+                                                 readColumns,
                                                  RowFilter.none(),
                                                  DataLimits.NONE,
                                                  key.partitionKey(),
@@ -499,6 +508,9 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
 
     Plan buildPlan()
     {
+        // of an attempt that found a dropped index
+        closeKeyFilter();
+
         if (orderer != null && orderer.isBM25())
             validateBM25Support(getOrderingQueryView());
 
@@ -558,6 +570,16 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
                           origIndexScans.size());
         }
         return plan;
+    }
+
+    /**
+     * @param candidates in the order of the query, {@code null} after the last one
+     * @return those that pass the key filter of the plan, unless they come from it already
+     */
+    FilteredCandidates filteredCandidates(Supplier<PrimaryKeyWithSortKey> candidates, int limit)
+    {
+        boolean isTested = optimizedPlan.firstNodeOfType(Plan.KeyFilterScan.class) == null;
+        return new FilteredCandidates(candidates, isTested ? keyFilter : null, planFactory.tableMetrics.rows, limit);
     }
 
     /**
@@ -974,6 +996,43 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         }
 
         addIndexScans(builder, scannableExpressions(expressions), Plan.DataScope.ALL);
+    }
+
+    private static ColumnFilter columnsToRead(ColumnFamilyStore cfs, ReadCommand command, @Nullable Orderer orderer)
+    {
+        ColumnFilter selected = command.columnFilter();
+        RowFilter.CustomExpression expression = command.rowFilter().customExpression;
+        Index index = expression == null ? null : cfs.indexManager.getIndex(expression.getTargetIndex());
+        if (index == null)
+            return selected;
+        ColumnFilter.Builder builder = null;
+        for (ColumnMetadata column : command.metadata().regularAndStaticColumns())
+        {
+            boolean isRead = index.dependsOn(column) || orderer != null && orderer.context.getDefinition().equals(column);
+            if (!isRead || selected.fetchedColumnIsQueried(column))
+                continue;
+            if (builder == null)
+            {
+                builder = ColumnFilter.allRegularColumnsBuilder(command.metadata(), false);
+                for (ColumnMetadata queried : selected.queriedColumns())
+                    builder.add(queried, selected);
+            }
+            builder.add(column);
+        }
+        return builder == null ? selected : builder.build();
+    }
+
+    Plan.KeysIteration buildKeyFilterPlan(RowFilter.CustomExpression expression)
+    {
+        assert orderer != null && keyFilter == null : "Only a top-K query can have a custom expression, and only one: " + command.rowFilter();
+        Index index = cfs.indexManager.getIndex(expression.getTargetIndex());
+        if (!(index instanceof KeyFilter.Source))
+            throw new IndexNotAvailableException(cfs.metadata());
+        List<AbstractBounds<PartitionPosition>> keyRanges = new ArrayList<>(ranges.size());
+        for (DataRange range : ranges)
+            keyRanges.add(range.keyRange());
+        keyFilter = ((KeyFilter.Source) index).keyFilter(expression, keyRanges, keyFactory, queryContext);
+        return keyFilter == null ? planFactory.everything : planFactory.keyFilterScan(keyFilter, expression.getTargetIndex().name, keyFilter.expectedRows());
     }
 
     /**
@@ -1797,6 +1856,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     public void finish()
     {
         closeUnusedIterators();
+        closeKeyFilter();
         closeQueryViews();
         if (tableQueryMetrics != null)
             tableQueryMetrics.record(queryContext, command);
@@ -1808,6 +1868,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     public void abort()
     {
         closeUnusedIterators();
+        closeKeyFilter();
         closeQueryViews();
     }
 
@@ -1818,6 +1879,12 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     private static Pair<IndexContext, Pair<Expression, Plan.DataScope>> keyIteratorsKey(Expression predicate, Plan.DataScope scope)
     {
         return Pair.create(predicate.context, Pair.create(predicate, scope));
+    }
+
+    private void closeKeyFilter()
+    {
+        FileUtils.closeQuietly(keyFilter);
+        keyFilter = null;
     }
 
     private void closeUnusedIterators()

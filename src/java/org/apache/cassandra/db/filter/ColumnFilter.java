@@ -503,6 +503,19 @@ public abstract class ColumnFilter
             return addInternal(c);
         }
 
+        /**
+         * Adds what the given filter queries of a column, which can be a sub-selection.
+         */
+        public Builder add(ColumnMetadata c, ColumnFilter filter)
+        {
+            SortedSetMultimap<ColumnIdentifier, ColumnSubselection> selected = filter.subSelections();
+            if (selected == null || !selected.containsKey(c.name))
+                return add(c);
+            for (ColumnSubselection subSelection : selected.get(c.name))
+                addSubSelection(subSelection);
+            return this;
+        }
+
         public Builder addAll(Iterable<ColumnMetadata> columns)
         {
             for (ColumnMetadata column : columns)

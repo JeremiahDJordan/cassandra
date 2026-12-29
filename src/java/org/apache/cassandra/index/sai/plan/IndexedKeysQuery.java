@@ -20,6 +20,7 @@ import java.io.IOError;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
+import java.util.function.Supplier;
 import javax.annotation.Nullable;
 
 import org.slf4j.Logger;
@@ -186,6 +187,12 @@ public final class IndexedKeysQuery
     public PrimaryKey.Factory primaryKeyFactory()
     {
         return controller.primaryKeyFactory();
+    }
+
+    /// Of the given candidates, in the order of the query, those that the filter of another index lets through.
+    public FilteredCandidates filteredCandidates(Supplier<PrimaryKeyWithSortKey> candidates, int limit)
+    {
+        return controller.filteredCandidates(candidates, limit);
     }
 
     /// Whether the key's clustering is selected by the command, and its partition is in a range that this node replicates.

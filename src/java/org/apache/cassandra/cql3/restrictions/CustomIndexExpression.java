@@ -41,14 +41,17 @@ public class CustomIndexExpression implements ExternalRestriction
     /** The order of the query if the index takes it into the expression, otherwise {@code null}. */
     @Nullable
     private final Ordering.Ann ordering;
+    /** Whether it is a filter in the plan of another index, which orders the rows. */
+    private final boolean isFilterOfOrdering;
 
     public CustomIndexExpression(QualifiedName targetIndex, Term.Raw value)
     {
-        this(targetIndex, value, null);
+        this(targetIndex, value, null, false);
     }
 
-    CustomIndexExpression(QualifiedName targetIndex, Term.Raw value, @Nullable Ordering.Ann ordering)
+    CustomIndexExpression(QualifiedName targetIndex, Term.Raw value, @Nullable Ordering.Ann ordering, boolean isFilterOfOrdering)
     {
+        this.isFilterOfOrdering = isFilterOfOrdering;
         this.targetIndex = targetIndex;
         this.valueRaw = value;
         this.ordering = ordering;
@@ -59,6 +62,11 @@ public class CustomIndexExpression implements ExternalRestriction
         ColumnSpecification spec = new ColumnSpecification(table.keyspace, table.keyspace, valueColId, expressionType);
         value = valueRaw.prepare(table.keyspace, spec);
         value.collectMarkerSpecification(boundNames);
+    }
+
+    boolean isFilterOfOrdering()
+    {
+        return isFilterOfOrdering;
     }
 
     @Nullable
@@ -98,6 +106,8 @@ public class CustomIndexExpression implements ExternalRestriction
      */
     public boolean needsFiltering(Index.Group indexGroup)
     {
+        if (isFilterOfOrdering)
+            return false;
         String indexName = targetIndex.getName();
         for (Index index : indexGroup.getIndexes())
         {

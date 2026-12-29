@@ -53,9 +53,11 @@ import org.apache.cassandra.db.rows.CellData;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.Rows;
 import org.apache.cassandra.dht.AbstractBounds;
+import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
 import org.apache.cassandra.index.sai.plan.FilterTree;
+import org.apache.cassandra.index.sai.plan.FilteredCandidates;
 import org.apache.cassandra.index.sai.plan.IndexedKeysQuery;
 import org.apache.cassandra.index.sai.plan.Orderer;
 import org.apache.cassandra.index.sai.plan.StorageAttachedIndexQueryPlan;
@@ -120,7 +122,7 @@ public final class TrieSaiReadExecutor
     }
 
     /// Returns the regular and static columns read by the filter tree and the ordering of `command`.
-    static Set<ColumnMetadata> inspectedColumns(ReadCommand command)
+    static Set<ColumnMetadata> inspectedColumns(ReadCommand command, ColumnFamilyStore cfs)
     {
         Set<ColumnMetadata> columns = new LinkedHashSet<>();
         for (RowFilter.Expression expression : command.rowFilter().expressions())
@@ -128,6 +130,19 @@ public final class TrieSaiReadExecutor
             ColumnMetadata column = expression.column();
             if (column.isRegular() || column.isStatic())
                 columns.add(column);
+        }
+        RowFilter.CustomExpression custom = command.rowFilter().customExpression;
+        if (custom != null)
+        {
+            Index index = cfs.indexManager.getIndex(custom.getTargetIndex());
+            if (index != null)
+            {
+                for (ColumnMetadata column : cfs.metadata().regularAndStaticColumns())
+                {
+                    if (index.dependsOn(column))
+                        columns.add(column);
+                }
+            }
         }
         return columns;
     }
@@ -222,7 +237,7 @@ public final class TrieSaiReadExecutor
             {
                 try (ColumnFamilyStore.RefViewFragment view = cfs.selectAndReference(select);
                      TrieSaiLocalReadExecutor.IndexedReadSession session =
-                         new TrieSaiLocalReadExecutor.IndexedReadSession(command, cfs, executionController, view, inspectedColumns(command),
+                         new TrieSaiLocalReadExecutor.IndexedReadSession(command, cfs, executionController, view, inspectedColumns(command, cfs),
                                                                          use, !command.isTopK(), false, schemaVersion))
                 {
                     keys.skipTo(query.firstSkipTarget());
@@ -559,6 +574,7 @@ public final class TrieSaiReadExecutor
         /// The partitions whose deletions were recorded for all that the command selects of them.
         private final Set<DecoratedKey> partitionsWithDeletions = new HashSet<>();
         private final int limit;
+        private final FilteredCandidates candidates;
 
         OrderedRead(IndexedKeysQuery query, ColumnFamilyStore cfs, ReadExecutionController executionController, UUID schemaVersion)
         {
@@ -571,12 +587,13 @@ public final class TrieSaiReadExecutor
             this.coversFullRing = keyRanges.size() == 1 && RangeUtil.coversFullRing(keyRanges.get(0));
             this.limit = command.limits().count();
             this.processedKeys = new HashSet<>(Math.min(limit, 1 << 16));
+            this.candidates = query.filteredCandidates(this::nextSelectedKeyInRange, limit);
         }
 
         @Override
         TrieReadResponse.TrieDataResponse execute()
         {
-            Set<ColumnMetadata> inspected = inspectedColumns(command);
+            Set<ColumnMetadata> inspected = inspectedColumns(command, cfs);
             inspected.add(sortColumn);
             TrieReadResponse.TrieDataResponse response = null;
             try
@@ -639,7 +656,7 @@ public final class TrieSaiReadExecutor
             int initialSize = groupedKeys.size();
             while (groupedKeys.size() - initialSize < count)
             {
-                PrimaryKeyWithSortKey keyWithSortKey = nextSelectedKeyInRange();
+                PrimaryKeyWithSortKey keyWithSortKey = candidates.next();
                 if (keyWithSortKey == null)
                     return;
                 PrimaryKey key = keyWithSortKey.primaryKey();

@@ -399,7 +399,13 @@ public abstract class AbstractJsonIndex implements Index
         if (!(ordering instanceof Ordering.Ann))
             throw new InvalidRequestException("A query on a JSON index can only have ORDER BY with ANN OF a vector. For another order use \"sort\" in the expression");
         VectorColumn.column(baseCfs.metadata(), ordering.getColumn().name.toString());
-        return true;
+        return !CassandraRelevantProperties.JSON_INDEX_VECTORS_BY_SAI.getBoolean();
+    }
+
+    @Override
+    public boolean isFilterOfOrdering(Ordering.Expression ordering)
+    {
+        return ordering instanceof Ordering.Ann && CassandraRelevantProperties.JSON_INDEX_VECTORS_BY_SAI.getBoolean();
     }
 
     /**
@@ -419,9 +425,11 @@ public abstract class AbstractJsonIndex implements Index
     @Override
     public void validate(ReadCommand command)
     {
-        validateRestrictions(command);
         JsonExpression expression = expression(command);
         SortOrder sort = expression.query().sort();
+        if (sort != null && command.rowFilter().hasANN())
+            throw new InvalidRequestException(JsonExpression.TWO_ORDERS);
+        validateRestrictions(command);
         if (sort != null && sort.vector() != null)
             validateVector(expression, sort, command.limits());
     }
@@ -475,7 +483,7 @@ public abstract class AbstractJsonIndex implements Index
         boolean namesPartition = command instanceof SinglePartitionReadCommand && allowsPartitions;
         boolean isOfRange = command instanceof PartitionRangeReadCommand && !command.isSinglePartition();
         // rows are found by their documents alone: another replica could have the other column that makes a row match
-        if (command.rowFilter().root.size() > 1 || !(namesPartition || isOfRange))
+        if (command.rowFilter().root.size() > (command.rowFilter().hasANN() ? 2 : 1) || !(namesPartition || isOfRange))
             throw new InvalidRequestException("A query on a JSON index can't have another restriction beside the expression");
         if (hasClusterings)
             validateClauses(command);

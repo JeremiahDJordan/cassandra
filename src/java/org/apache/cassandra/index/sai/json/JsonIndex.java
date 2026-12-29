@@ -38,13 +38,17 @@ import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.RegularAndStaticColumns;
 import org.apache.cassandra.db.WriteContext;
+import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.memtable.Memtable;
+import org.apache.cassandra.db.partitions.PartitionIterator;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.dht.Murmur3Partitioner;
+import org.apache.cassandra.exceptions.CassandraException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.exceptions.ReadFailureException;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.IndexRegistry;
 import org.apache.cassandra.index.SecondaryIndexBuilder;
@@ -54,6 +58,9 @@ import org.apache.cassandra.index.json.JsonExpression;
 import org.apache.cassandra.index.json.RowKey;
 import org.apache.cassandra.index.json.SortedEntries;
 import org.apache.cassandra.index.json.SortedPlace;
+import org.apache.cassandra.index.json.query.Filter;
+import org.apache.cassandra.index.json.search.ExpensiveSearch;
+import org.apache.cassandra.index.json.search.PageLimit;
 import org.apache.cassandra.index.json.search.SearchCounts;
 import org.apache.cassandra.index.json.text.ChosenWords;
 import org.apache.cassandra.index.json.text.RankedText;
@@ -63,10 +70,14 @@ import org.apache.cassandra.index.json.text.TextQuery;
 import org.apache.cassandra.index.json.text.TextStatistics;
 import org.apache.cassandra.index.sai.AttachedIndex;
 import org.apache.cassandra.index.sai.IndexContext;
+import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.analyzer.LuceneAnalyzer;
 import org.apache.cassandra.index.sai.disk.json.PreparedDocument;
+import org.apache.cassandra.index.sai.plan.KeyFilter;
+import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.index.transactions.IndexTransaction;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.util.Prefetches;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.CompressionParams;
 import org.apache.cassandra.schema.IndexMetadata;
@@ -82,7 +93,7 @@ import org.apache.cassandra.utils.concurrent.OpOrder;
  * An index of all paths of the JSON documents in a column, with a segment beside each sstable and one in memory for each memtable. A
  * query can sort on any path.
  */
-public class JsonIndex extends AbstractJsonIndex implements AttachedIndex
+public class JsonIndex extends AbstractJsonIndex implements AttachedIndex, KeyFilter.Source
 {
     /** The compression of the keys, a JSON object with the options that the compression of a table has. */
     public static final String COMPRESSION_OPTION = "compression";
@@ -558,7 +569,31 @@ public class JsonIndex extends AbstractJsonIndex implements AttachedIndex
     @Override
     public FilteredKeys filteredKeys(JsonExpression expression, List<AbstractBounds<PartitionPosition>> ranges, SearchLimit work)
     {
-        return new JsonFilteredKeys(baseCfs, group, expression, ranges, work);
+        return new JsonFilteredKeys(baseCfs, group, expression, ranges, work, Prefetches::new);
+    }
+
+    @Override
+    @Nullable
+    public KeyFilter keyFilter(RowFilter.CustomExpression expression, List<AbstractBounds<PartitionPosition>> ranges, PrimaryKey.Factory keys, QueryContext context)
+    {
+        JsonExpression json = (JsonExpression) expression;
+        if (json.query().filter().kind() == Filter.Kind.EVERY_DOCUMENT)
+            return null;
+        SearchLimit work = PageLimit.ofFilter().withCheck(context::checkpoint);
+        FilteredKeys filtered = new JsonFilteredKeys(baseCfs, group, json, ranges, work, () -> context.vectorPrefetches().part());
+        return new JsonKeyFilter(filtered, keys, baseCfs.metadata().comparator);
+    }
+
+    @Override
+    public CassandraException explainFailure(ReadFailureException failure, ReadCommand command)
+    {
+        return ExpensiveSearch.explain(failure, command, false, false);
+    }
+
+    @Override
+    public PartitionIterator explainFailures(PartitionIterator rows, ReadCommand command)
+    {
+        return ExpensiveSearch.explainFailures(rows, command);
     }
 
     @Override

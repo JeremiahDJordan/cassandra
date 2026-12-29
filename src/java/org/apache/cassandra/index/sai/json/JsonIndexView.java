@@ -24,6 +24,7 @@ import java.util.Arrays;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Supplier;
 
 import javax.annotation.Nullable;
 
@@ -84,6 +85,7 @@ final class JsonIndexView implements Closeable
     private final List<Shard> shards = new ArrayList<>();
     private final List<MemorySearch.Shard> searchedShards = new ArrayList<>();
     private final List<SearchedTexts> texts = new ArrayList<>();
+    private final Supplier<Prefetches> newPrefetches;
     /** If there is a segment whose files are read through the chunk cache. */
     @Nullable
     private Prefetches prefetches;
@@ -95,10 +97,12 @@ final class JsonIndexView implements Closeable
      * @param time the clock from before the fragment was taken
      * @param ranges those of the search, which are sorted
      * @param deletedPartitions the times of the deletions of partitions of the ranges that memtables had before the view
+     * @param newPrefetches for the reads of the search, called at most once
      */
     JsonIndexView(JsonIndexGroup group, ColumnMetadata column, ColumnFamilyStore.RefViewFragment fragment, SSTableSegments.Snapshot snapshot, long time,
-                  List<AbstractBounds<PartitionPosition>> ranges, Map<DecoratedKey, Long> deletedPartitions)
+                  List<AbstractBounds<PartitionPosition>> ranges, Map<DecoratedKey, Long> deletedPartitions, Supplier<Prefetches> newPrefetches)
     {
+        this.newPrefetches = newPrefetches;
         this.deletedPartitions = deletedPartitions;
         this.ranges = ranges;
         this.group = group;
@@ -115,7 +119,7 @@ final class JsonIndexView implements Closeable
     void add(SSTableSegments.Snapshot.Entry entry, SSTableReader sstable, List<AbstractBounds<PartitionPosition>> ranges)
     {
         if (prefetches == null && entry.segment.segment.isInChunks())
-            prefetches = new Prefetches();
+            prefetches = newPrefetches.get();
         segments.add(new Segment(entry.segment, entry.replacers, sstable, ranges));
     }
 

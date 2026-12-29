@@ -30,6 +30,7 @@ import org.apache.cassandra.exceptions.CassandraException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.exceptions.ReadFailureException;
 import org.apache.cassandra.exceptions.RequestFailureReason;
+import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.json.AbstractJsonIndex;
 import org.apache.cassandra.index.json.JsonExpression;
 import org.apache.cassandra.index.json.model.EscapedPaths;
@@ -185,7 +186,9 @@ public final class ExpensiveSearch extends InvalidRequestException
 
     private static void addFilter(ReadCommand command, Causes causes)
     {
-        addFilter(AbstractJsonIndex.expression(command).query().filter(), (AbstractJsonIndex) command.indexQueryPlan().getFirst(), causes);
+        for (Index index : command.indexQueryPlan().getIndexes())
+            if (index instanceof AbstractJsonIndex)
+                addFilter(AbstractJsonIndex.expression(command).query().filter(), (AbstractJsonIndex) index, causes);
     }
 
     private static void addSearch(ReadCommand command, Causes causes)

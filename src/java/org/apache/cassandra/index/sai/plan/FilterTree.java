@@ -133,7 +133,7 @@ public class FilterTree
         return isSatisfiedBy(key, staticRow, staticRow, true);
     }
 
-    private boolean isSatisfiedBy(DecoratedKey key, Unfiltered currentCluster, Row staticRow, boolean staticRowOnly)
+    boolean isSatisfiedBy(DecoratedKey key, Unfiltered currentCluster, Row staticRow, boolean staticRowOnly)
     {
         OperationType localOperator = localOperator();
 

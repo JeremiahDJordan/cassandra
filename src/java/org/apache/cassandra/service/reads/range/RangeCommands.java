@@ -38,6 +38,7 @@ import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReplicatedRanges;
 import org.apache.cassandra.db.partitions.PartitionIterator;
+import org.apache.cassandra.exceptions.ReadFailureException;
 import org.apache.cassandra.exceptions.UnavailableException;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.locator.InetAddressAndPort;
@@ -77,7 +78,15 @@ public class RangeCommands
         if (topKPlan != null)
         {
             // The trie path returns the top-k rows already in their final order, so they are not reordered again.
-            TrieReadResult trieResult = TrieCoordinatorExecutor.executeTopKRange(topKPlan, requestTime, readTracker);
+            TrieReadResult trieResult;
+            try
+            {
+                trieResult = TrieCoordinatorExecutor.executeTopKRange(topKPlan, requestTime, readTracker);
+            }
+            catch (ReadFailureException e)
+            {
+                throw command.indexQueryPlan().explainFailure(e, command);
+            }
             if (trieResult != null)
                 return command.limits().filter(trieResult.toPartitionIterator(readTracker),
                                                command.nowInSec(),

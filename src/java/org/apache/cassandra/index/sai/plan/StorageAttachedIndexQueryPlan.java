@@ -54,6 +54,7 @@ import org.apache.cassandra.db.partitions.PartitionIterator;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.Unfiltered;
+import org.apache.cassandra.exceptions.CassandraException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.exceptions.ReadFailureException;
 import org.apache.cassandra.exceptions.ReadTimeoutException;
@@ -122,17 +123,22 @@ public class StorageAttachedIndexQueryPlan implements Index.QueryPlan
     private final boolean usesIndexFiltering;
     // see Orderer#normalizingIndexes
     private final Set<IndexMetadata> normalizingIndexes;
+    /** Of the custom expression, if there is one. */
+    @Nullable
+    private final KeyFilter.Source keyFilterSource;
 
     private StorageAttachedIndexQueryPlan(ColumnFamilyStore cfs,
                                           TableQueryMetrics queryMetrics,
                                           RowFilter filter,
                                           ImmutableSet<Index> indexes,
+                                          @Nullable KeyFilter.Source keyFilterSource,
                                           IndexFeatureSet indexFeatureSet)
     {
         this.cfs = cfs;
         this.queryMetrics = queryMetrics;
         this.postIndexFilter = filter.restrict(RowFilter.Expression::isUserDefined);
         this.indexes = indexes;
+        this.keyFilterSource = keyFilterSource;
         this.indexFeatureSet = indexFeatureSet;
         this.orderer = Orderer.from(cfs.getIndexManager(), filter);
         this.usesIndexFiltering = hasIndexFilters(filter, indexes);
@@ -155,11 +161,24 @@ public class StorageAttachedIndexQueryPlan implements Index.QueryPlan
         for (StorageAttachedIndex index : selectedIndexes)
             accumulator.accumulate(index.getIndexContext().indexFeatureSet());
 
+        // the first index is the one that a message to a replica names, so it has to be one of this group
+        ImmutableSet.Builder<Index> indexes = ImmutableSet.<Index>builder().addAll(selectedIndexes);
+        Index ofExpression = rowFilter.customExpression == null ? null : cfs.indexManager.getIndex(rowFilter.customExpression.getTargetIndex());
+        KeyFilter.Source keyFilterSource = ofExpression instanceof KeyFilter.Source ? (KeyFilter.Source) ofExpression : null;
+        if (keyFilterSource != null)
+            indexes.add(ofExpression);
         return new StorageAttachedIndexQueryPlan(cfs,
                                                  queryMetrics,
                                                  rowFilter,
-                                                 ImmutableSet.copyOf(selectedIndexes),
+                                                 indexes.build(),
+                                                 keyFilterSource,
                                                  accumulator.complete());
+    }
+
+    @Override
+    public CassandraException explainFailure(ReadFailureException failure, ReadCommand command)
+    {
+        return keyFilterSource == null ? failure : keyFilterSource.explainFailure(failure, command);
     }
 
     /**
@@ -600,7 +619,7 @@ public class StorageAttachedIndexQueryPlan implements Index.QueryPlan
             return partitions -> partitions;
 
         // in case of top-k query, filter out rows that are not actually global top-K
-        return partitions -> new TopKProcessor(command).reorder(partitions);
+        return partitions -> new TopKProcessor(command).reorder(keyFilterSource == null ? partitions : keyFilterSource.explainFailures(partitions, command));
     }
 
     /**

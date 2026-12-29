@@ -34,9 +34,12 @@ import com.google.common.collect.ListMultimap;
 
 import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.cql3.restrictions.SingleColumnRestriction;
+import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.TypeSizes;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.marshal.ByteBufferAccessor;
+import org.apache.cassandra.db.rows.Row;
+import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.analyzer.AbstractAnalyzer;
@@ -569,6 +572,8 @@ public class Operation
                 node.add(new ExpressionNode(expression));
                 return node;
             }
+            else if (expression.isCustom())
+                return new KeyFilterNode((RowFilter.CustomExpression) expression);
             else
                 return new ExpressionNode(expression);
         }
@@ -816,6 +821,62 @@ public class Operation
         public String toString()
         {
             return "ExpressionNode{expression=" + expression + '}';
+        }
+    }
+
+    /**
+     * The custom expression of another index, see {@link KeyFilter}.
+     */
+    static class KeyFilterNode extends Node
+    {
+        private final RowFilter.CustomExpression expression;
+
+        KeyFilterNode(RowFilter.CustomExpression expression)
+        {
+            this.expression = expression;
+        }
+
+        @Override
+        boolean canFilter()
+        {
+            return true;
+        }
+
+        @Override
+        void analyze(QueryController controller)
+        {
+        }
+
+        @Override
+        FilterTree filterTree(QueryController controller, boolean isStrict)
+        {
+            return new FilterTree(OperationType.AND, ArrayListMultimap.create(), isStrict, controller.queryContext(), controller.command().nowInSec(), Collections.emptySet())
+            {
+                @Override
+                boolean isSatisfiedBy(DecoratedKey key, Unfiltered currentCluster, Row staticRow, boolean staticRowOnly)
+                {
+                    return currentCluster != null && currentCluster.isRow() && !staticRowOnly &&
+                           expression.isSatisfiedBy(controller.metadata(), key, (Row) currentCluster, controller.command().nowInSec());
+                }
+            };
+        }
+
+        @Override
+        boolean usesIndexes(QueryController controller)
+        {
+            return true;
+        }
+
+        @Override
+        Plan.KeysIteration plan(QueryController controller)
+        {
+            return controller.buildKeyFilterPlan(expression);
+        }
+
+        @Override
+        public String toString()
+        {
+            return "KeyFilterNode{expression=" + expression + '}';
         }
     }
 

@@ -565,6 +565,16 @@ public interface Index
     }
 
     /**
+     * Returns whether a custom expression on this index can be a filter in the plan of a query that another index orders.
+     *
+     * @param ordering of the query, by a column that isn't a clustering one
+     */
+    default boolean isFilterOfOrdering(Ordering.Expression ordering)
+    {
+        return false;
+    }
+
+    /**
      * Returns a custom expression that gives the order of the query as well, by the similarity to a vector.
      *
      * @param value the custom expression value

@@ -159,6 +159,14 @@ public final class PageLimit implements SearchLimit
     }
 
     /**
+     * For a filter of a search that also does other work, so the time that has passed says nothing about the filter.
+     */
+    public static PageLimit ofFilter()
+    {
+        return ofSteps(-1, approxTime.now(), 0);
+    }
+
+    /**
      * For a read that ends by itself when its time is over. A coordinator gives one of its own rows the time of a single
      * read, whatever it reads.
      */

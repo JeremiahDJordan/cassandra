@@ -48,12 +48,14 @@ import org.apache.cassandra.db.marshal.LongType;
 import org.apache.cassandra.db.partitions.PartitionIterator;
 import org.apache.cassandra.db.partitions.PartitionIterators;
 import org.apache.cassandra.db.partitions.TrieBackedPartition;
+import org.apache.cassandra.exceptions.CassandraException;
 import org.apache.cassandra.exceptions.ReadAbortException;
 import org.apache.cassandra.exceptions.ReadFailureException;
 import org.apache.cassandra.exceptions.ReadSizeAbortException;
 import org.apache.cassandra.exceptions.ReadTimeoutException;
 import org.apache.cassandra.exceptions.RequestFailureReason;
 import org.apache.cassandra.exceptions.UnavailableException;
+import org.apache.cassandra.index.Index;
 import org.apache.cassandra.locator.ReplicaPlan;
 import org.apache.cassandra.metrics.ClientRequestSizeMetrics;
 import org.apache.cassandra.metrics.ClientRequestsMetrics;
@@ -317,7 +319,7 @@ public final class TrieNativeReadExecutor
             errored = true;
             readTracker.onError(e);
             recordReadMetrics(isSingle, query, cl, metrics, startNanos, requestTime);
-            throw e;
+            throw explainFailure(query, isSingle, e);
         }
         finally
         {
@@ -354,6 +356,15 @@ public final class TrieNativeReadExecutor
                 }
             }
         }
+    }
+
+    private static CassandraException explainFailure(ReadQuery query, boolean isSingle, ReadFailureException failure)
+    {
+        if (isSingle)
+            return ((SinglePartitionReadCommand.Group) query).explainFailure(failure);
+        PartitionRangeReadCommand command = (PartitionRangeReadCommand) query;
+        Index.QueryPlan plan = command.indexQueryPlan();
+        return plan == null ? failure : plan.explainFailure(failure, command);
     }
 
     /// Decodes the partitions and rows in the given segments for the tracker, which wants them in the form of the existing read path.

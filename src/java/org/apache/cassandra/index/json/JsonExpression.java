@@ -73,6 +73,8 @@ import org.apache.cassandra.utils.ByteArrayUtil;
  */
 public final class JsonExpression extends RowFilter.CustomExpression
 {
+    static final String TWO_ORDERS = "The query has two orders: \"sort\" in the expression, and ORDER BY";
+
     private static final class Parsed
     {
         private final IdConditions conditions;
@@ -219,7 +221,7 @@ public final class JsonExpression extends RowFilter.CustomExpression
             if (ordered != null)
             {
                 if (query.sort() != null)
-                    throw new InvalidRequestException("The query has two orders: \"sort\" in the expression, and ORDER BY");
+                    throw new InvalidRequestException(TWO_ORDERS);
                 query = query.withSort(ordered.order);
             }
             current = new Parsed(new IdConditions(query, idType), textPaths, ordered == null ? null : ordered.column);

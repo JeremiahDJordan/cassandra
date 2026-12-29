@@ -929,6 +929,68 @@ abstract public class Plan
     {
     }
 
+    /**
+     * Gives the keys of a {@link KeyFilter}.
+     */
+    static final class KeyFilterScan extends Leaf implements AnyIndexScan
+    {
+        private final KeyFilter filter;
+        private final String indexName;
+        private final long matchingKeysCount;
+
+        private KeyFilterScan(Factory factory, int id, KeyFilter filter, String indexName, long matchingKeysCount, Access access)
+        {
+            super(factory, id, access);
+            this.filter = filter;
+            this.indexName = indexName;
+            this.matchingKeysCount = matchingKeysCount;
+        }
+
+        @Override
+        protected KeysIterationCost estimateCost()
+        {
+            double expectedKeys = access.expectedAccessCount(matchingKeysCount);
+            return new KeysIterationCost(expectedKeys, hrs(SAI_OPEN_COST) * factory.tableMetrics.sstables, expectedKeys * SAI_KEY_COST);
+        }
+
+        @Override
+        protected double estimateSelectivity()
+        {
+            return factory.tableMetrics.rows > 0 ? (double) matchingKeysCount / factory.tableMetrics.rows : 0.0;
+        }
+
+        @Override
+        protected boolean usesIncludedIndex()
+        {
+            return factory.hints.includes(indexName);
+        }
+
+        @Nullable
+        @Override
+        protected Orderer ordering()
+        {
+            return null;
+        }
+
+        @Override
+        protected Iterator<? extends PrimaryKey> execute(Executor executor)
+        {
+            return filter.keys();
+        }
+
+        @Override
+        protected KeysIteration withAccess(Access access)
+        {
+            return Objects.equals(access, this.access) ? this : new KeyFilterScan(factory, id, filter, indexName, matchingKeysCount, access);
+        }
+
+        @Override
+        protected String title(Redaction redaction)
+        {
+            return String.format("of %s (sel: %.9f, step: %.1f)", indexName, selectivity(), access.meanDistance());
+        }
+    }
+
     abstract static class IndexScan extends Leaf implements AnyIndexScan
     {
         @Nullable
@@ -2210,6 +2272,15 @@ abstract public class Plan
             return predicate.isLiteral()
                    ? new LiteralIndexScan(this, id, predicate, matchingKeysCount, defaultAccess, null, scope)
                    : new NumericIndexScan(this, id, predicate, matchingKeysCount, defaultAccess, null, scope);
+        }
+
+        /**
+         * @param indexName of the index of the filter
+         * @param matchingKeysCount as for {@link #indexScan}
+         */
+        KeysIteration keyFilterScan(KeyFilter filter, String indexName, long matchingKeysCount)
+        {
+            return new KeyFilterScan(this, nextId++, filter, indexName, Math.min(matchingKeysCount, tableMetrics.rows), defaultAccess);
         }
 
         public KeysIteration fullIndexScan(IndexContext context)
