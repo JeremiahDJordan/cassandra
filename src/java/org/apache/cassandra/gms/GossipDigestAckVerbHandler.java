@@ -21,6 +21,8 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
+import com.google.common.annotations.VisibleForTesting;
+
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -76,19 +78,31 @@ public class GossipDigestAckVerbHandler extends GossipVerbHandler<GossipDigestAc
         }
 
         /* Get the state required to send to this gossipee - construct GossipDigestAck2Message */
-        Map<InetAddressAndPort, EndpointState> deltaEpStateMap = new HashMap<>();
-        for (GossipDigest gDigest : gDigestList)
-        {
-            InetAddressAndPort addr = gDigest.getEndpoint();
-            EndpointState localEpStatePtr = Gossiper.instance.getStateForVersionBiggerThan(addr, gDigest.getMaxVersion());
-            if (localEpStatePtr != null)
-                deltaEpStateMap.put(addr, localEpStatePtr);
-        }
+        Map<InetAddressAndPort, EndpointState> deltaEpStateMap = requestedStates(gDigestList);
 
         Message<GossipDigestAck2> gDigestAck2Message = Message.out(GOSSIP_DIGEST_ACK2, new GossipDigestAck2(deltaEpStateMap));
         logger.trace("Sending a GossipDigestAck2Message to {}", from);
         MessagingService.instance().send(gDigestAck2Message, from);
 
         super.doVerb(message);
+    }
+
+    @VisibleForTesting
+    static Map<InetAddressAndPort, EndpointState> requestedStates(List<GossipDigest> gDigestList)
+    {
+        Map<InetAddressAndPort, EndpointState> deltaEpStateMap = new HashMap<>();
+        for (GossipDigest gDigest : gDigestList)
+        {
+            InetAddressAndPort addr = gDigest.getEndpoint();
+            int maxVersion = gDigest.getMaxVersion();
+            // the node has restarted since the peer got our digest, so the version is one of its earlier generation
+            EndpointState current = Gossiper.instance.getEndpointStateForEndpoint(addr);
+            if (current != null && current.getHeartBeatState().getGeneration() > gDigest.getGeneration())
+                maxVersion = HeartBeatState.EMPTY_VERSION;
+            EndpointState localEpStatePtr = Gossiper.instance.getStateForVersionBiggerThan(addr, maxVersion);
+            if (localEpStatePtr != null)
+                deltaEpStateMap.put(addr, localEpStatePtr);
+        }
+        return deltaEpStateMap;
     }
 }
