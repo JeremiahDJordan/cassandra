@@ -207,13 +207,10 @@ public final class MemoryText implements TextSource, RowText
                 continue;
             byte[][] ofText = text.unsorted();
             int[] hashes = text.hashes();
-            numbers[path] = new int[ofText.length];
+            numbers[path] = lookUp(places, visible, hashes, path, ofText);
             wordCount += ofText.length;
-            for (int i = 0; i < ofText.length; i++)
-            {
-                bytes += ofText[i].length + WORD_OVERHEAD;
-                numbers[path][i] = find(places, visible, hashes[i], path, ofText[i]);
-            }
+            for (byte[] word : ofText)
+                bytes += word.length + WORD_OVERHEAD;
         }
         return add(document, bytes, wordCount, numbers, beforeVisible);
     }
@@ -463,9 +460,46 @@ public final class MemoryText implements TextSource, RowText
         return (block[start] & 0xFF) << 8 | block[start + 1] & 0xFF;
     }
 
+    /**
+     * Finds all words of a text. Nearly all of them are at the first place of the table where they can be. One loop for each kind of memory lets the processor wait for
+     * several words at the same time.
+     *
+     * @return for each word what {@link #find} does
+     */
+    private int[] lookUp(int[][] places, int known, int[] hashes, int path, byte[][] ofText)
+    {
+        int[] numbers = new int[ofText.length];
+        int mask = size(places) - 1;
+        for (int i = 0; i < numbers.length; i++)
+        {
+            int place = hashes[i] & mask;
+            numbers[i] = places[place >>> PAGE_SHIFT][place & PAGE_MASK] - 1;
+        }
+        // 0 for a word that has to be looked for at the next places
+        int[] addresses = new int[numbers.length];
+        int[][] recordsOfKnown = records;
+        for (int i = 0; i < numbers.length; i++)
+        {
+            int number = numbers[i];
+            if (number != NOT_FOUND && number < known)
+                addresses[i] = recordsOfKnown[number >>> PAGE_SHIFT - RECORD_SHIFT][offset(number) + WORD];
+        }
+        byte[][] blocksOfKnown = blocks;
+        for (int i = 0; i < numbers.length; i++)
+        {
+            if (numbers[i] != NOT_FOUND && (addresses[i] == 0 || !isAt(blocksOfKnown, addresses[i], path, ofText[i])))
+                numbers[i] = find(places, known, hashes[i], path, ofText[i]);
+        }
+        return numbers;
+    }
+
     private boolean isWord(int number, int path, byte[] bytes)
     {
-        int address = record(number)[offset(number) + WORD];
+        return isAt(blocks, record(number)[offset(number) + WORD], path, bytes);
+    }
+
+    private static boolean isAt(byte[][] blocks, int address, int path, byte[] bytes)
+    {
         byte[] block = blocks[address >>> BLOCK_SHIFT];
         int start = address & BLOCK_MASK;
         int length = length(block, start);
