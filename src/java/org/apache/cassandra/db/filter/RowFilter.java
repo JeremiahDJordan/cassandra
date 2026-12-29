@@ -21,10 +21,8 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
-import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -188,7 +186,20 @@ public class RowFilter implements Iterable<RowFilter.Expression>
      */
     public boolean isMutableIntersection()
     {
-        Set<ColumnMetadata> columns = null;
+        return isMutableIntersection(false);
+    }
+
+    /**
+     * Like {@link #isMutableIntersection()}, but comparisons of one map entry count as a single cell for the guardrail.
+     */
+    public boolean isMutableCellIntersection()
+    {
+        return isMutableIntersection(true);
+    }
+
+    private boolean isMutableIntersection(boolean groupMapEntries)
+    {
+        Expression first = null;
         for (Expression e : expressions)
         {
             if (e.column.isStatic() && expressions.size() > 1)
@@ -196,15 +207,19 @@ public class RowFilter implements Iterable<RowFilter.Expression>
 
             if (!e.column.isPrimaryKeyColumn())
             {
-                if (columns == null)
-                    columns = new HashSet<>(expressions.size());
-
-                // A frozen collection is a single cell, so this doesn't apply to it.
-                if (!columns.add(e.column) && e.column.type.isMultiCell())
+                if (first == null)
+                    first = e;
+                else if (!first.column.equals(e.column))
                     return true;
+                else if (e.column.type.isMultiCell())
+                {
+                    if (!groupMapEntries || !(first instanceof MapElementExpression) || !(e instanceof MapElementExpression))
+                        return true;
 
-                if (columns.size() > 1)
-                    return true;
+                    MapType<?, ?> map = (MapType<?, ?>) e.column.type;
+                    if (map.getKeysType().compare(((MapElementExpression) first).key, ((MapElementExpression) e).key) != 0)
+                        return true;
+                }
             }
         }
         return false;

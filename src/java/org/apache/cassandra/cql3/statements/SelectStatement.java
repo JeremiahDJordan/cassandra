@@ -1160,7 +1160,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
         IndexRegistry indexRegistry = IndexRegistry.obtain(table);
         RowFilter filter = restrictions.getRowFilter(indexRegistry, options);
 
-        if (filter.needsReconciliation() && filter.isMutableIntersection() && restrictions.needFiltering(table)
+        if (filter.needsReconciliation() && filter.isMutableCellIntersection() && restrictions.needFiltering(table)
             && readsMultipleReplicas(options.getConsistency()))
             Guardrails.intersectFilteringQueryEnabled.ensureEnabled(state);
 

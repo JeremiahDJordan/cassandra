@@ -1,4 +1,5 @@
 6.0-alpha3
+ * Count comparisons of the same map entry as one cell in the intersect filtering guardrail (CASSANDRA-XXXXX)
  * Skip the intersect filtering guardrail for reads that wait for only one replica (CASSANDRA-XXXXX)
  * Fix requests failing with "Could not find range for token" while ALTER KEYSPACE changes the replication (CASSANDRA-XXXXX)
  * Fix nodetool cleanup removing data of ranges that the node gets while it starts (CASSANDRA-XXXXX)
