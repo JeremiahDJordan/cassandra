@@ -257,7 +257,15 @@ Upgrading
       its index files and its table of contents, as an index build can write them later. If a node stops in a compaction,
       an earlier 5.0 release can refuse to start with the logs it finds. Before going back to one, stop the node and look
       for files named *_txn_*.log in its data directories. If there are any, complete them with this release's
-      sstableutil --cleanup <keyspace> <table>, and check that they are gone. The other modes write the logs as before.
+      sstableutil --cleanup <keyspace> <table>, and check that they are gone. CASSANDRA_4 and
+      the DSE modes write the logs as before.
+    - In storage_compatibility_mode HCD_1, SSTable transaction logs have the names and times that DataStax 4.0 writes, so
+      it can complete those of a node that was killed. Earlier 5.0 releases left logs that it ignores, named
+      bti-cc_txn_*.log, or refuses. Before going back to 4.0 or changing the mode, stop the node and look for files named
+      *_txn_*.log in its data directories. If there are any, complete them in HCD_1 with this release's
+      sstableutil --cleanup <keyspace> <table>, and check that they are gone.
+      A start in HCD_1 is refused if such a log has an SSTable with a number as its identifier whose Statistics.db was
+      written again after the log.
 
 5.0.7
 ======

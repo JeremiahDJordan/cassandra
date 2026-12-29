@@ -202,11 +202,15 @@ final class LogRecord
         return records;
     }
 
-    /** The record of an sstable; in a DSE mode a remove record includes the stats file ({@link DseTransactionLogs}). */
+    /**
+     * The record of an sstable. In HCD_1, as DataStax 4.0 needs it, and in a DSE mode ({@link DseTransactionLogs}) the time
+     * of a remove record includes the stats file.
+     */
     private static LogRecord makeForSSTable(Type type, List<File> files, int minFiles, String uri)
     {
         String absolutePath = DseTransactionLogs.recordPath(uri);
-        if (type == Type.REMOVE && DseCompat.writesForDse() && !INCLUDE_STATS_FOR_TESTS)
+        boolean isTimeOfAllFiles = DseCompat.writesForDse() || StorageCompatibilityMode.onDisk() == StorageCompatibilityMode.HCD_1;
+        if (type == Type.REMOVE && isTimeOfAllFiles && !INCLUDE_STATS_FOR_TESTS)
         {
             List<File> withoutTemporaryFiles = new ArrayList<>(files.size());
             for (File file : files)
@@ -233,8 +237,8 @@ final class LogRecord
      * with node shutdown, and an index build writes and deletes index files, and rewrites the TOC, also after a
      * compaction has obsoleted the sstable. To work around this, the timestamp is that of the files that never change.
      * In a compatibility mode from which the node can go back to an earlier major version, it is that of all files but
-     * the stats file, as that version refuses to start with another one. In a DSE mode it is that of all files in remove
-     * records (see {@link #makeForSSTable}).
+     * the stats file, as that version refuses to start with another one. In HCD_1 and a DSE mode it is that of all files
+     * in remove records (see {@link #makeForSSTable}).
      */
     public static LogRecord make(Type type, List<File> files, int minFiles, String absolutePath)
     {
@@ -246,8 +250,8 @@ final class LogRecord
     /**
      * There are LogRecords that were written w/ a timestamp that includes other files than those that never change:
      * earlier releases include the index files and the TOC, some of them a mutated stats file too. We need the node to
-     * come up, so we need to expose the selective ability to include the stats file timestamp or not. In a DSE mode the
-     * remove records are written with it (see {@link #makeForSSTable}).
+     * come up, so we need to expose the selective ability to include the stats file timestamp or not. In HCD_1 and a DSE
+     * mode the remove records are written with it (see {@link #makeForSSTable}).
      *
      * See {@link LogFile#verifyRecord}
      */

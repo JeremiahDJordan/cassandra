@@ -56,6 +56,7 @@ import org.apache.cassandra.io.sstable.format.Version;
 import org.apache.cassandra.io.sstable.format.big.BigFormat;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.net.DseCompat;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.TimeUUID;
 
@@ -309,12 +310,13 @@ final class LogFile implements AutoCloseable
         // we can have transaction files with mismatching updateTime resolutions due to switching between jdk8 and jdk11, truncate both to be consistent:
         if (truncateMillis(record.updateTime) != truncateMillis(record.status.onDiskRecord.updateTime) && record.status.onDiskRecord.updateTime > 0)
         {
-            // DSE compatibility: remove records written in a DSE mode take the stats file's time (DseTransactionLogs)
-            if (DseCompat.writesForDse() && DseTransactionLogs.isDseRemoveRecord(record, existingFiles))
+            // DSE compatibility: remove records written in HCD_1 or a DSE mode take the stats file's time (DseTransactionLogs)
+            if ((DseCompat.writesForDse() || StorageCompatibilityMode.onDisk() == StorageCompatibilityMode.HCD_1)
+                && DseTransactionLogs.isDseRemoveRecord(record, existingFiles))
                 return;
 
-            // An earlier release bases the update time on the index files and the TOC, too, and a DSE mode on the stats
-            // file as well, as do existing broken transaction files on disk.
+            // An earlier release bases the update time on the index files and the TOC, too, and HCD_1 and a DSE mode on
+            // the stats file as well, as do existing broken transaction files on disk.
             for (LogRecord.TimeOf timeOf : LogRecord.TimeOf.values())
             {
                 if (truncateMillis(updateTime(record, existingFiles, timeOf)) != truncateMillis(record.updateTime))
@@ -363,14 +365,22 @@ final class LogFile implements AutoCloseable
      */
     private static boolean isIndexBuiltLater(LogRecord record, List<File> existingFiles)
     {
-        for (File file : existingFiles)
-        {
-            if (Descriptor.componentFromFile(file) == SSTableFormat.Components.DATA && SequenceBasedSSTableId.Builder.instance.isUniqueIdentifier(file.name().split("-")[1]))
-                return false;
-        }
+        if (hasNumber(existingFiles))
+            return false;
+
         long recorded = truncateMillis(record.updateTime);
         return truncateMillis(updateTime(record, existingFiles, LogRecord.TimeOf.UNCHANGING_FILES)) <= recorded
                && truncateMillis(updateTime(record, existingFiles, LogRecord.TimeOf.ALL_BUT_STATS)) > recorded;
+    }
+
+    static boolean hasNumber(List<File> existingFiles)
+    {
+        for (File file : existingFiles)
+        {
+            if (Descriptor.componentFromFile(file) == SSTableFormat.Components.DATA && SequenceBasedSSTableId.Builder.instance.isUniqueIdentifier(file.name().split("-")[1]))
+                return true;
+        }
+        return false;
     }
 
     /**
@@ -586,8 +596,8 @@ final class LogFile implements AutoCloseable
     {
         StringBuilder str = new StringBuilder();
         str.append('[');
-        // DSE compatibility: the name on disk, which differs from getFileName() for a log written in another mode
-        str.append(DseCompat.writesForDse() ? nameOnDisk() : getFileName());
+        // the name on disk, which differs from getFileName() for a log written in another mode
+        str.append(nameOnDisk());
         str.append(" in ");
         str.append(replicas.getDirectories());
         str.append(']');
@@ -634,8 +644,10 @@ final class LogFile implements AutoCloseable
 
         // For pre-5.0 versions, only BigFormat is supported, and the file name includes only the version string.
         // To retain the ability to downgrade to 4.x, we keep the old file naming scheme for BigFormat sstables
-        // and add format names for other formats as they are supported only in 5.0 and above.
-        return StringUtils.join(BigFormat.is(version.format) ? version.toString() : version.toFormatAndVersionString(), LogFile.SEP, // remove version and separator when downgrading to 4.x is becomes unsupported
+        // and add format names for other formats as they are supported only in 5.0 and above, and in DataStax 4.0,
+        // which has the old naming scheme for them, too.
+        boolean isOldName = BigFormat.is(version.format) || StorageCompatibilityMode.onDisk() == StorageCompatibilityMode.HCD_1;
+        return StringUtils.join(isOldName ? version.toString() : version.toFormatAndVersionString(), LogFile.SEP, // remove version and separator when downgrading to 4.x is becomes unsupported
                                 "txn", LogFile.SEP,
                                 type.fileName, LogFile.SEP,
                                 id.toString(), LogFile.EXT);
