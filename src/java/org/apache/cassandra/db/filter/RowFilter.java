@@ -826,22 +826,31 @@ public class RowFilter
 
     /**
      * @return true if this filter contains an intersection on either any static column, two regular mutable
-     *         columns, or different cells of the same multi-cell collection column. The branches of a
+     *         columns, or multiple expressions against the same multi-cell collection column. The branches of a
      *         disjunction aren't intersected.
      */
     public boolean isMutableIntersection()
     {
         Boolean cached = isMutableIntersection;
         if (cached == null)
-            isMutableIntersection = cached = isMutableIntersection(root);
+            isMutableIntersection = cached = isMutableIntersection(root, false);
         return cached;
     }
 
-    private static boolean isMutableIntersection(FilterElement element)
+    /**
+     * Like {@link #isMutableIntersection()}, but several comparisons of one map entry count as one, as they are on a
+     * single cell. Replicas don't make this difference when they relax a filter (see {@link #isStrict()}).
+     */
+    public boolean isMutableCellIntersection()
+    {
+        return isMutableIntersection(root, true);
+    }
+
+    private static boolean isMutableIntersection(FilterElement element, boolean groupMapEntries)
     {
         for (FilterElement child : element.children())
         {
-            if (isMutableIntersection(child))
+            if (isMutableIntersection(child, groupMapEntries))
                 return true;
         }
         if (element.isDisjunction())
@@ -867,7 +876,7 @@ public class RowFilter
 
                 if (!e.column.isPrimaryKeyColumn())
                 {
-                    if (e.column.type.isMultiCell() && e instanceof MapComparisonExpression)
+                    if (groupMapEntries && e.column.type.isMultiCell() && e instanceof MapComparisonExpression)
                         cells.add(Pair.create(e.column, ((MapComparisonExpression) e).key));
                     // A frozen collection is a single cell, so this doesn't apply to it.
                     else if (partColumns.add(e.column) && !cells.add(e.column) && e.column.type.isMultiCell())

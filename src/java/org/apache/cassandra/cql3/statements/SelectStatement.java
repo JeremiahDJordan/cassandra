@@ -1779,7 +1779,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
      */
     private void guardIntersectFiltering(RowFilter filter, ConsistencyLevel consistency, ClientState state)
     {
-        if (filter.needsReconciliation() && filter.isMutableIntersection() && restrictions.needFiltering(table)
+        if (filter.needsReconciliation() && filter.isMutableCellIntersection() && restrictions.needFiltering(table)
             && consistency.blockFor(Keyspace.open(table.keyspace).getReplicationStrategy()) > 1)
             Guardrails.intersectFilteringQueryEnabled.ensureEnabled(state);
     }
