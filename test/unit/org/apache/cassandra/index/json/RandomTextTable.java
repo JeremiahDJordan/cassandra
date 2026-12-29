@@ -296,7 +296,7 @@ public final class RandomTextTable
         int maxEdits = random.nextInt(3) == 0 ? 1 + random.nextInt(2) : 0;
         boolean hasPrefix = random.nextInt(4) == 0;
         return new Search(String.join(" ", words), weights, random.nextInt(3) == 0 || !isRanked, maxEdits, random.nextInt(3), hasPrefix,
-                          isRanked && (maxEdits > 0 || hasPrefix) ? random.nextInt(4) : 0, isRanked && (weights.toString().hashCode() >>> 3) % 2 == 0);
+                          isRanked && (maxEdits > 0 || hasPrefix) ? random.nextInt(4) : 0, isRanked && (weights.toString().hashCode() >>> 3) % 3 == 0);
     }
 
     /**
@@ -306,7 +306,7 @@ public final class RandomTextTable
     {
         Search search = search(true);
         boolean hasPrefix = random.nextBoolean();
-        search = new Search(search.text, search.paths, search.isAll, hasPrefix ? 0 : 2, 0, hasPrefix, 1, search.hasRarityPerPath);
+        search = new Search(search.text, search.paths, search.isAll, hasPrefix ? 0 : 2, 0, hasPrefix, 1, search.isCrossFields);
         return new Query("{\"price\": {\"$gt\": " + random.nextInt(3) + "}}", List.of(), false, false, null, search, 60);
     }
 

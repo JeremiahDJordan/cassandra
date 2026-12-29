@@ -951,7 +951,7 @@ public class TextSegmentTest
             batch.add(words + 2, Texts.document(paths, "{\"" + best + "\": \"x\"}"));
             try (TextSegment segment = write(batch.rows(), List.of(batch), List.of(row -> row)))
             {
-                RankedText ranked = ranked(paths.query("x", Map.of(best, 4f, other, 1f), Texts.options(true, 0, true)), true, segment);
+                RankedText ranked = ranked(paths.query("x", Map.of(best, 4f, other, 1f), new TextQuery.Options(true, 0, 1, false, true, null, true)), true, segment);
                 TextScorer scorer = new TextScorer(ranked);
                 assertThat(hits(segment.ranked(ranked, null, arrays).best(1, null, null, new WorstScore(), UNLIMITED)))
                           .containsExactly(new Hit(words + 2, scorer.score(Texts.document(paths, "{\"" + best + "\": \"x\"}"))));

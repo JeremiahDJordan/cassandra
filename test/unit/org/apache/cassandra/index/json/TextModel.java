@@ -123,7 +123,7 @@ public final class TextModel
         public final boolean hasPrefix;
         /** 0 for the default. */
         private final int maxExpansions;
-        public final boolean hasRarityPerPath;
+        public final boolean isCrossFields;
 
         public Search(String text, Map<String, Double> paths, boolean isAll, int maxEdits, int prefixLength, boolean hasPrefix)
         {
@@ -135,7 +135,7 @@ public final class TextModel
             this(text, paths, isAll, maxEdits, prefixLength, hasPrefix, maxExpansions, false);
         }
 
-        public Search(String text, Map<String, Double> paths, boolean isAll, int maxEdits, int prefixLength, boolean hasPrefix, int maxExpansions, boolean hasRarityPerPath)
+        public Search(String text, Map<String, Double> paths, boolean isAll, int maxEdits, int prefixLength, boolean hasPrefix, int maxExpansions, boolean isCrossFields)
         {
             this.text = text;
             this.paths = paths;
@@ -144,12 +144,12 @@ public final class TextModel
             this.prefixLength = prefixLength;
             this.hasPrefix = hasPrefix;
             this.maxExpansions = maxExpansions;
-            this.hasRarityPerPath = hasRarityPerPath;
+            this.isCrossFields = isCrossFields;
         }
 
         private Search withAllWords()
         {
-            return new Search(text, paths, isAll, maxEdits, prefixLength, hasPrefix, maxEdits == 0 && !hasPrefix ? 0 : hasPrefix ? 1000 : 200, hasRarityPerPath);
+            return new Search(text, paths, isAll, maxEdits, prefixLength, hasPrefix, maxEdits == 0 && !hasPrefix ? 0 : hasPrefix ? 1000 : 200, isCrossFields);
         }
 
         private String members()
@@ -175,7 +175,7 @@ public final class TextModel
         public String sort()
         {
             String weights = paths.entrySet().stream().map(path -> '"' + path.getKey() + "\": " + path.getValue()).collect(Collectors.joining(", "));
-            return "{\"$search\": {" + members() + (maxExpansions == 0 ? "" : ", \"maxExpansions\": " + maxExpansions) + (hasRarityPerPath ? ", \"rarityPerPath\": true" : "") + ", \"path\": {" + weights + "}}}";
+            return "{\"$search\": {" + members() + (maxExpansions == 0 ? "" : ", \"maxExpansions\": " + maxExpansions) + (isCrossFields ? ", \"type\": \"cross_fields\"" : "") + ", \"path\": {" + weights + "}}}";
         }
     }
 
@@ -369,7 +369,7 @@ public final class TextModel
             }
             weights.add((path, word) -> {
                 boolean isItself = word.equals(words.get(position));
-                double rarity = !search.hasRarityPerPath ? rarity(isItself ? count : most, all)
+                double rarity = search.isCrossFields ? rarity(isItself ? count : most, all)
                                                          : rarity((isItself ? ofWord : ofBest).getOrDefault(path, 0L), counts.documents.getOrDefault(path, 0L));
                 return isItself ? rarity : rarity * ofOthers * near(position, word);
             });

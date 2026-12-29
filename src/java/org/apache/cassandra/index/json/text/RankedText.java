@@ -261,15 +261,14 @@ public final class RankedText
     }
 
     /**
-     * The word itself has the rarity of its own count, which is the largest one that it has at a path. All other terms
-     * have the one of the largest count among them and the word, so that a rare misspelling doesn't outrank what was
-     * meant, and they weigh a quarter beside a word that is about as frequent as they are. A word that is much rarer is
-     * probably a misspelling that somebody else has made, too. With a rarity for each path, the counts are those of the
-     * path. Whether a word is a misspelling still depends on all of them.
+     * At each path the word itself has the rarity of its own count. All other terms have the one of the largest count among
+     * them and the word, so that a rare misspelling doesn't outrank what was meant, and they weigh a quarter beside a word
+     * that is about as frequent as they are. A word that is much rarer at all paths is probably a misspelling that somebody
+     * else has made, too.
      * <p>
-     * The number of documents is that of the path with the most texts, and no count is above it, as counts come from
-     * several nodes and include replaced rows. A word without a document stays in the search, as a replica that wasn't
-     * asked can have one.
+     * No count is above the number of texts at the path, as counts come from several nodes and include replaced rows. In a
+     * search over cross fields, the largest count of a word and the largest number of texts are those of all paths. A word
+     * without a document stays in the search, as a replica that wasn't asked can have one.
      *
      * @param isNarrow whether so few rows are left that all terms that match can stand for a word
      * @throws InvalidTextQueryException if the search is too large to be sent
@@ -288,7 +287,7 @@ public final class RankedText
             averageLengths[i] = hasTexts ? (float) Math.max(1, statistics.length(i) / (double) statistics.documents(i)) : 1;
             largest = Math.max(largest, documents[i]);
         }
-        if (!query.hasRarityPerPath())
+        if (query.isCrossFields())
             Arrays.fill(documents, largest);
 
         // fewer of the words that were chosen for a pattern if they are so long that they don't fit
@@ -297,7 +296,7 @@ public final class RankedText
             List<Found> found = new ArrayList<>(query.words().size());
             for (int i = 0; i < query.words().size(); i++)
                 found.add(new Found(query, query.words().get(i), statistics.terms(i), statistics.isCut(i), isNarrow, maxChosen));
-            shareCounts(found, query.hasRarityPerPath() ? paths : new int[0]);
+            shareCounts(found, query.isCrossFields() ? new int[0] : paths);
             List<Word> words = new ArrayList<>(found.size());
             for (Found word : found)
                 words.add(weighted(query, word, paths, documents));
@@ -414,7 +413,7 @@ public final class RankedText
         for (int i = 0; i < size; i++)
         {
             pathsOf[i] = paths[places[i]];
-            long count = query.hasRarityPerPath() ? found.counts[places[i]] : found.count;
+            long count = query.isCrossFields() ? found.count : found.counts[places[i]];
             weights[i] = (float) (idf(count, documents[places[i]]) * query.weight(places[i]));
         }
         if (word.pattern() == null)
@@ -431,7 +430,7 @@ public final class RankedText
         float[] otherWeights = new float[size];
         for (int i = 0; i < size; i++)
         {
-            long most = query.hasRarityPerPath() ? found.mosts[places[i]] : found.most;
+            long most = query.isCrossFields() ? found.most : found.mosts[places[i]];
             otherWeights[i] = (float) (idf(most, documents[places[i]]) * query.weight(places[i]) * (isUsual ? BESIDE_THE_WORD : 1));
         }
         return new Word(word, pathsOf, weights, otherWeights, found.isChosen ? others : null, null);

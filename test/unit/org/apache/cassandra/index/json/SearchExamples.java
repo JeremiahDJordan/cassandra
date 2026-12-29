@@ -96,10 +96,11 @@ public final class SearchExamples
         PRODUCTS.put("P4", product("AB_100%", "Running socks", "Velo", "Two pairs", "socks", 9, 50));
     }
 
-    private static final String PATHS = "\"path\": {\"title\": 3, \"brand\": 2, \"description\": 1}";
+    private static final String PATHS = "\"type\": \"cross_fields\", \"path\": {\"title\": 3, \"brand\": 2, \"description\": 1}";
 
     public static final List<Example> OF_PRODUCTS = List.of(
         ranked("red shoes", "{\"stock\": {\"$gt\": 0}}", "{\"$search\": {\"query\": \"red shoes\", " + PATHS + "}}", List.of("P3", "P1"), 1.4316, 0.6670),
+        ranked("the counts of each path", "{\"stock\": {\"$gt\": 0}}", "{\"$search\": {\"query\": \"red shoes\", " + PATHS.replace("cross_fields", "best_fields_per_word") + "}}", List.of("P3", "P1"), 1.4316, 0.8432),
         ranked("red shoes, shoes", "{\"stock\": {\"$gt\": 0}, \"category\": \"shoes\"}", "{\"$search\": {\"query\": \"red shoes\", " + PATHS + "}}", List.of("P1"), 0.6670),
         ranked("velo running", null, "{\"$search\": {\"query\": \"velo running\", \"matchCriteria\": \"all\", " + PATHS + "}}", List.of("P4", "P1"), 1.7246, 1.6636),
         ranked("typing errors", null, "{\"$search\": {\"query\": \"vleo runing shoos\", \"fuzzy\": {}, " + PATHS + "}}", inOrderOfTokens(List.of("P1", "P4"), "P2", "P3"),

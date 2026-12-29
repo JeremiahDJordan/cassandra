@@ -171,25 +171,39 @@ public class RankedTextTest extends JsonSAITester
     private static final class Scan
     {
         private final String[] words;
-        private final double[] idfs;
+        private final double[] idfsInTitles;
+        private final double[] idfsInBodies;
         private final double titleWeight;
         private final double averageTitle;
         private final double averageBody;
 
-        private Scan(Collection<Document> documents, String[] words, double titleWeight)
+        /**
+         * @param isCrossFields whether a word has the largest count for both paths
+         */
+        private Scan(Collection<Document> documents, String[] words, double titleWeight, boolean isCrossFields)
         {
             this.words = words;
             this.titleWeight = titleWeight;
             averageTitle = average(documents, document -> document.title);
             averageBody = average(documents, document -> document.body);
-            double all = Math.max(documents.stream().filter(document -> !document.title[0].isEmpty()).count(), documents.stream().filter(document -> !document.body[0].isEmpty()).count());
-            idfs = new double[words.length];
+            double titles = documents.stream().filter(document -> !document.title[0].isEmpty()).count();
+            double bodies = documents.stream().filter(document -> !document.body[0].isEmpty()).count();
+            idfsInTitles = new double[words.length];
+            idfsInBodies = new double[words.length];
             for (int i = 0; i < words.length; i++)
             {
                 String word = words[i];
-                double with = Math.max(documents.stream().filter(document -> document.has(word, true)).count(), documents.stream().filter(document -> document.has(word, false)).count());
-                idfs[i] = Math.max(0.001, Math.log(1 + (all - with + 0.5) / (with + 0.5)));
+                double inTitles = documents.stream().filter(document -> document.has(word, true)).count();
+                double inBodies = documents.stream().filter(document -> document.has(word, false)).count();
+                double ofBoth = idf(Math.max(titles, bodies), Math.max(inTitles, inBodies));
+                idfsInTitles[i] = isCrossFields ? ofBoth : idf(titles, inTitles);
+                idfsInBodies[i] = isCrossFields ? ofBoth : idf(bodies, inBodies);
             }
+        }
+
+        private static double idf(double all, double with)
+        {
+            return Math.max(0.001, Math.log(1 + (all - with + 0.5) / (with + 0.5)));
         }
 
         private static double average(Collection<Document> documents, Function<Document, String[]> text)
@@ -210,7 +224,7 @@ public class RankedTextTest extends JsonSAITester
         {
             double score = 0;
             for (int i = 0; i < words.length; i++)
-                score += idfs[i] * Math.max(titleWeight * tf(document.title, words[i], averageTitle), tf(document.body, words[i], averageBody));
+                score += Math.max(idfsInTitles[i] * titleWeight * tf(document.title, words[i], averageTitle), idfsInBodies[i] * tf(document.body, words[i], averageBody));
             return score;
         }
     }
@@ -306,7 +320,8 @@ public class RankedTextTest extends JsonSAITester
 
         String query = String.join(" ", words);
         String criteria = isAll ? "all" : "any";
-        String expression = search(filter, query, "{\"title\": " + title + ", \"body\": 1}", criteria);
+        boolean isCrossFields = kinds % 3 == 0;
+        String expression = search(filter, query, "{\"title\": " + title + ", \"body\": 1}", criteria + (isCrossFields ? "\", \"type\": \"cross_fields" : ""));
         List<String> found = ids(expression, PAGE_SIZES[random.nextInt(PAGE_SIZES.length)]);
         assertThat(found).as(expression).doesNotHaveDuplicates();
         if (expected.size() <= LIMIT)
@@ -321,7 +336,7 @@ public class RankedTextTest extends JsonSAITester
 
         if (!isCompacted)
             return;
-        Scan scan = new Scan(documents.values(), words, Double.parseDouble(title));
+        Scan scan = new Scan(documents.values(), words, Double.parseDouble(title), isCrossFields);
         double last = found.size() < LIMIT ? 0 : scan.score(documents.get(found.get(LIMIT - 1)));
         for (String id : expected)
         {

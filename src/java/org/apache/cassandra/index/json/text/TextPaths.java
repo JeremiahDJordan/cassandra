@@ -793,7 +793,7 @@ public final class TextPaths implements AutoCloseable
         List<WordInForms> words = new ArrayList<>();
         align(terms, Collections.emptyList(), true, words);
         return new TextQuery(Arrays.copyOf(places, size), Arrays.copyOf(weightOf, size), ofMembers(wordsOfQuery(words, options), members), options.isAll, options.maxExpansions,
-                             options.hasRarityPerPath);
+                             options.isCrossFields);
     }
 
     /**

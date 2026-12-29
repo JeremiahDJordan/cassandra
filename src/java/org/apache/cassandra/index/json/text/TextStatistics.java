@@ -128,7 +128,7 @@ public final class TextStatistics
                     namedAll[word][i] = statistics.addExpansions(query, word, i, all, limits[word], work);
             }
         }
-        for (int word = 0; patterns > 0 && query.hasRarityPerPath() && word < query.words().size(); word++)
+        for (int word = 0; patterns > 0 && !query.isCrossFields() && word < query.words().size(); word++)
         {
             if (query.words().get(word).pattern() != null)
                 statistics.addAtOtherPaths(query, word, namedAll[word], all, limits[word], work);

@@ -273,7 +273,7 @@ public class StartCountsTest
             // the words of several segments can be more than those of each one
             if (ofBest.needsChoice(query))
                 assertThat(ofAll.needsChoice(query)).as("round " + round).isTrue();
-            if (ofBest.isBestKnown(query.hasRarityPerPath()))
+            if (ofBest.isBestKnown(!query.isCrossFields()))
             {
                 known++;
                 RankedText expected = RankedText.of(query, ofAll, true);

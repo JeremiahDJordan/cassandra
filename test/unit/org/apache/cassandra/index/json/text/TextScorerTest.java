@@ -142,14 +142,21 @@ public class TextScorerTest
                                                 "{\"title\": \"Running socks\", \"brand\": \"Velo\", \"description\": \"Two pairs\"}");
         Map<String, Float> weights = weights("title", 3, "brand", 2, "description", 1);
         double none = Double.NaN;
-        assertScores(paths, products, "red shoes", weights, words(false), 0.6670, 1.4316, 1.4316, none);
-        assertScores(paths, products, "velo running", weights, words(true), 1.6636, none, none, 1.7246);
-        assertScores(paths, products, "vleo runing shoos", weights, options(false, 2, false), 1.4994, 0.3648, 0.3648, 1.2022);
-        assertScores(paths, products, "tablet", weights, words(false), none, none, none, none);
+        // by the counts of each path, and then by one count for all
+        assertScores(paths, products, "red shoes", weights, words(false), 0.8432, 1.4316, 1.4316, none);
+        assertScores(paths, products, "red shoes", weights, crossFields(false, 0), 0.6670, 1.4316, 1.4316, none);
+        assertScores(paths, products, "velo running", weights, crossFields(true, 0), 1.6636, none, none, 1.7246);
+        assertScores(paths, products, "vleo runing shoos", weights, crossFields(false, 2), 1.4994, 0.3648, 0.3648, 1.2022);
+        assertScores(paths, products, "tablet", weights, crossFields(false, 0), none, none, none, none);
 
         // a misspelling that another document has as well
         products.add(document(paths, "{\"title\": \"Wool socks\", \"brand\": \"Acme\", \"description\": \"Looks like Vleo\"}"));
-        assertScores(paths, products, "vleo runing shoos", weights, options(false, 2, false), 1.3366, 0.5356, 0.5356, 1.0504, 0.5717);
+        assertScores(paths, products, "vleo runing shoos", weights, crossFields(false, 2), 1.3366, 0.5356, 0.5356, 1.0504, 0.5717);
+    }
+
+    private static TextQuery.Options crossFields(boolean isAll, int maxEdits) throws Exception
+    {
+        return new TextQuery.Options(isAll, maxEdits, 1, false, false, null, true);
     }
 
     @Test
@@ -369,44 +376,44 @@ public class TextScorerTest
     }
 
     /**
-     * A word that is common at one path and rare at another counts more there, and only if that is asked for.
+     * A word that is common at one path and rare at another counts more there, but not in a search over cross fields.
      */
     @Test
-    public void testRarityPerPath() throws Exception
+    public void testRarityAtEachPath() throws Exception
     {
         TextPaths paths = paths("standard", "title", "body", "attr.*");
         List<TextDocument> documents = new ArrayList<>();
         for (int i = 0; i < 100; i++)
             documents.add(document(paths, "{\"body\": \"solara a\", \"title\": \"" + (i == 0 ? "a" : "b") + "\", \"attr\": {\"x\": \"a\"" + (i == 0 ? ", \"y\": \"a\"" : "") + "}}"));
-        float ofAll = weight(paths, documents, "a", false, "title", "body");
-        assertThat(ofAll).isEqualTo(weight(paths, documents, "a", false, "body", "title")).isLessThan(0.01f);
-        assertThat(weight(paths, documents, "a", true, "body", "title")).isEqualTo(ofAll);
-        float inTitles = weight(paths, documents, "a", true, "title", "body");
-        assertThat(inTitles).isGreaterThan(4).isEqualTo(weight(paths, documents, "a", false, "title"));
+        float ofAll = weight(paths, documents, "a", true, "title", "body");
+        assertThat(ofAll).isEqualTo(weight(paths, documents, "a", true, "body", "title")).isLessThan(0.01f);
+        assertThat(weight(paths, documents, "a", false, "body", "title")).isEqualTo(ofAll);
+        float inTitles = weight(paths, documents, "a", false, "title", "body");
+        assertThat(inTitles).isGreaterThan(4).isEqualTo(weight(paths, documents, "a", true, "title"));
 
         // the members of an object are one path
-        assertThat(weight(paths, documents, "a", true, "attr.y", "attr.x")).isEqualTo(weight(paths, documents, "a", true, "attr.x", "attr.y")).isLessThan(0.01f);
-        assertThat(weight(paths, documents, "a", true, "title", "attr.x", "attr.y")).isEqualTo(inTitles);
+        assertThat(weight(paths, documents, "a", false, "attr.y", "attr.x")).isEqualTo(weight(paths, documents, "a", false, "attr.x", "attr.y")).isLessThan(0.01f);
+        assertThat(weight(paths, documents, "a", false, "title", "attr.x", "attr.y")).isEqualTo(inTitles);
         // the texts of each path are counted by themselves
         for (int i = 0; i < 900; i++)
             documents.add(document(paths, "{\"body\": \"b\"}"));
-        assertThat(weight(paths, documents, "a", true, "title", "body")).isEqualTo(inTitles);
-        assertThat((double) weight(paths, documents, "a", true, "body", "title")).isCloseTo(Math.log(1 + 900.5 / 100.5), within(1e-5));
+        assertThat(weight(paths, documents, "a", false, "title", "body")).isEqualTo(inTitles);
+        assertThat((double) weight(paths, documents, "a", false, "body", "title")).isCloseTo(Math.log(1 + 900.5 / 100.5), within(1e-5));
         // no document has a text there
-        assertThat(weight(paths("standard", "title", "other"), List.of(document(paths("standard", "title", "other"), "{\"title\": \"a\"}")), "a", true, "other", "title")).isPositive().isLessThan(1);
+        assertThat(weight(paths("standard", "title", "other"), List.of(document(paths("standard", "title", "other"), "{\"title\": \"a\"}")), "a", false, "other", "title")).isPositive().isLessThan(1);
     }
 
     /**
      * A word with many documents is no misspelling at the path where it is missing.
      */
     @Test
-    public void testNearWordsWithRarityPerPath() throws Exception
+    public void testNearWordsAtPathWithoutTheWord() throws Exception
     {
         TextPaths paths = paths("standard", "title", "body");
         List<TextDocument> documents = new ArrayList<>();
         for (int i = 0; i < 100; i++)
             documents.add(document(paths, "{\"title\": \"" + (i < 5 ? "solara" : "other") + "\", \"body\": \"" + (i < 50 ? "sollara" : "other") + "\"}"));
-        TextQuery query = paths.query("sollara", weights("title", 1, "body", 1), new TextQuery.Options(false, 1, 1, false, false, null, true));
+        TextQuery query = paths.query("sollara", weights("title", 1, "body", 1), new TextQuery.Options(false, 1, 1, false, null));
         List<RankedText.Term> terms = RankedText.of(query, statistics(query, documents), true).termsIn(new Texts.CountedWords(documents), steps -> {}).get(0);
         double rarity = Math.log(1 + 95.5 / 5.5);
         // one edit of six letters, and a quarter beside the word
@@ -429,10 +436,10 @@ public class TextScorerTest
                 body.append(" co").append((char) ('a' + j / 26)).append((char) ('a' + j % 26));
             documents.add(document(paths, "{\"title\": \"coffee\", \"body\": \"" + body + "\"}"));
         }
-        TextQuery query = copy(paths.query("co", weights("body", 1, "title", 1), new TextQuery.Options(false, 0, 0, false, true, 1, true)), TextQuery.serializer);
+        TextQuery query = copy(paths.query("co", weights("body", 1, "title", 1), new TextQuery.Options(false, 0, 0, true, 1)), TextQuery.serializer);
         TextStatistics statistics = TextStatistics.of(query, List.of(new Texts.CountedWords(documents)), steps -> {});
         assertThat(statistics.terms(0).get("coffee".getBytes(StandardCharsets.UTF_8))).containsExactly(10, 100);
-        assertThat(TextStatistics.of(paths.query("co", weights("body", 1, "title", 1), new TextQuery.Options(false, 0, 0, false, true, 1, false)),
+        assertThat(TextStatistics.of(copy(paths.query("co", weights("body", 1, "title", 1), new TextQuery.Options(false, 0, 0, false, true, 1, true)), TextQuery.serializer),
                                      List.of(new Texts.CountedWords(documents)), steps -> {}).terms(0).get("coffee".getBytes(StandardCharsets.UTF_8))).containsExactly(0, 100);
     }
 
@@ -468,12 +475,12 @@ public class TextScorerTest
     /**
      * @return the weight of a word at the first path
      */
-    private static float weight(TextPaths paths, List<TextDocument> documents, String word, boolean hasRarityPerPath, String... names) throws Exception
+    private static float weight(TextPaths paths, List<TextDocument> documents, String word, boolean isCrossFields, String... names) throws Exception
     {
         Map<String, Float> weights = new LinkedHashMap<>();
         for (String name : names)
             weights.put(name, 1f);
-        TextQuery query = paths.query(word, weights, new TextQuery.Options(false, 0, 0, false, false, null, hasRarityPerPath));
+        TextQuery query = paths.query(word, weights, new TextQuery.Options(false, 0, 0, false, false, null, isCrossFields));
         RankedText ranked = copy(RankedText.of(query, statistics(query, documents), false), RankedText.serializer);
         return ranked.termsIn(new Texts.CountedWords(documents), steps -> {}).stream().flatMap(List::stream)
                      .filter(term -> term.path() == query.path(0)).findFirst().orElseThrow().weight();
@@ -482,16 +489,10 @@ public class TextScorerTest
     private static double expected(List<Map<String, List<String>>> all, Map<String, List<String>> text, Map<String, Float> weights,
                                    List<String> words, boolean isAll)
     {
-        double documents = weights.keySet().stream().mapToLong(path -> all.stream().filter(t -> t.containsKey(path)).count()).max().getAsLong();
         double score = 0;
         int found = 0;
         for (String word : words)
         {
-            double count = weights.keySet()
-                                  .stream()
-                                  .mapToLong(path -> all.stream().filter(t -> t.containsKey(path) && t.get(path).contains(word)).count())
-                                  .max()
-                                  .getAsLong();
             double best = -1;
             for (String path : weights.keySet())
             {
@@ -500,12 +501,15 @@ public class TextScorerTest
                 double average = all.stream().filter(t -> t.containsKey(path)).mapToInt(t -> rounded(t.get(path).size())).average().getAsDouble();
                 int length = rounded(text.get(path).size());
                 double frequency = Collections.frequency(text.get(path), word);
-                best = Math.max(best, weights.get(path) * frequency / (frequency + 1.2 * (0.25 + 0.75 * length / average)));
+                double documents = all.stream().filter(t -> t.containsKey(path)).count();
+                double count = all.stream().filter(t -> t.containsKey(path) && t.get(path).contains(word)).count();
+                double rarity = Math.max(0.001, Math.log(1 + (documents - count + 0.5) / (count + 0.5)));
+                best = Math.max(best, rarity * weights.get(path) * frequency / (frequency + 1.2 * (0.25 + 0.75 * length / average)));
             }
             if (best < 0)
                 continue;
             found++;
-            score += best * Math.max(0.001, Math.log(1 + (documents - count + 0.5) / (count + 0.5)));
+            score += best;
         }
         return found == 0 || isAll && found < words.size() ? Double.NaN : score;
     }

@@ -55,14 +55,17 @@ final class TextOperands
     private static final String MAX_EDITS = "maxEdits";
     private static final String PREFIX_LENGTH = "prefixLength";
     private static final String MAX_EXPANSIONS = "maxExpansions";
-    private static final String RARITY_PER_PATH = "rarityPerPath";
+    private static final String TYPE = "type";
+    private static final String CROSS_FIELDS = "cross_fields";
+    /** The default. */
+    private static final String BEST_FIELDS_PER_WORD = "best_fields_per_word";
     private static final String SLOP = "slop";
     private static final Set<String> PHRASE_KEYS = Set.of(QUERY, SLOP);
     private static final String LIKE = "like";
     private static final String ESCAPE = "escape";
     private static final Set<String> LIKE_KEYS = Set.of(LIKE, ESCAPE);
     private static final Set<String> MATCH_KEYS = Set.of(QUERY, MATCH_CRITERIA, FUZZY, PREFIX);
-    private static final Set<String> SEARCH_KEYS = Set.of(QUERY, PATH, MATCH_CRITERIA, FUZZY, PREFIX, MAX_EXPANSIONS, RARITY_PER_PATH);
+    private static final Set<String> SEARCH_KEYS = Set.of(QUERY, PATH, MATCH_CRITERIA, FUZZY, PREFIX, MAX_EXPANSIONS, TYPE);
     private static final Set<String> FUZZY_KEYS = Set.of(MAX_EDITS, PREFIX_LENGTH, PatternOperands.EXACT_EDITS);
     private static final Map<String, String> UNSUPPORTED_KEYS = Map.of("boost", "a boost of the score",
                                                                        "minimumShouldMatch", "a least number of words");
@@ -207,6 +210,17 @@ final class TextOperands
         }
     }
 
+    /**
+     * @return whether a word has one count for all paths, instead of the one of each path
+     */
+    private static boolean isCrossFields(JsonValue type, ValuePath position) throws InvalidExpressionException
+    {
+        String name = type.kind() == Kind.STRING ? ((TextValue) type).text() : "";
+        if (!name.equals(CROSS_FIELDS) && !name.equals(BEST_FIELDS_PER_WORD))
+            throw InvalidExpressionException.at(position, "Neither \"" + BEST_FIELDS_PER_WORD + "\" nor \"" + CROSS_FIELDS + '"');
+        return name.equals(CROSS_FIELDS);
+    }
+
     private TextQuery query(ObjectValue members, Map<String, Float> weights, boolean isRanked, ValuePath position)
     throws InvalidExpressionException
     {
@@ -246,19 +260,18 @@ final class TextOperands
         boolean hasPrefix = prefix != null && ((BooleanValue) prefix).value();
         if (members.get(MAX_EXPANSIONS) != null && maxEdits == 0 && !hasPrefix)
             throw InvalidExpressionException.at(position.member(MAX_EXPANSIONS), "Only for " + FUZZY + " and " + PREFIX);
-        JsonValue rarity = members.get(RARITY_PER_PATH);
-        boolean hasRarityPerPath = rarity != null && PatternOperands.bool(rarity, position.member(RARITY_PER_PATH));
+        boolean isCrossFields = members.get(TYPE) != null && isCrossFields(members.get(TYPE), position.member(TYPE));
         return query(text(members.get(QUERY), position.member(QUERY)), weights, isAll, maxEdits, prefixLength, areEditsExact, hasPrefix,
-                     members.get(MAX_EXPANSIONS) == null ? null : integer(members, MAX_EXPANSIONS, 0, position), hasRarityPerPath, position);
+                     members.get(MAX_EXPANSIONS) == null ? null : integer(members, MAX_EXPANSIONS, 0, position), isCrossFields, position);
     }
 
     private TextQuery query(String text, Map<String, Float> weights, boolean isAll, int maxEdits, int prefixLength, boolean areEditsExact, boolean hasPrefix,
-                            @Nullable Integer maxExpansions, boolean hasRarityPerPath, ValuePath position) throws InvalidExpressionException
+                            @Nullable Integer maxExpansions, boolean isCrossFields, ValuePath position) throws InvalidExpressionException
     {
         try
         {
             return paths.query(text, Collections.unmodifiableMap(weights),
-                               new TextQuery.Options(isAll, maxEdits, prefixLength, areEditsExact, hasPrefix, maxExpansions, hasRarityPerPath));
+                               new TextQuery.Options(isAll, maxEdits, prefixLength, areEditsExact, hasPrefix, maxExpansions, isCrossFields));
         }
         catch (InvalidTextQueryException e)
         {
