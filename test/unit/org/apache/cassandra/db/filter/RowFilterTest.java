@@ -31,6 +31,7 @@ import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.LivenessInfo;
 import org.apache.cassandra.db.RegularAndStaticColumns;
 import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.db.marshal.MapType;
 import org.apache.cassandra.db.marshal.SetType;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.partitions.PartitionIterator;
@@ -143,6 +144,7 @@ public class RowFilterTest
                                               .addRegularColumn("t", UTF8Type.instance)
                                               .addRegularColumn("s", SetType.getInstance(Int32Type.instance, true))
                                               .addRegularColumn("fs", SetType.getInstance(Int32Type.instance, false))
+                                              .addRegularColumn("m", MapType.getInstance(Int32Type.instance, Int32Type.instance, true))
                                               .build();
 
         // Empty filter - no expressions
@@ -191,6 +193,19 @@ public class RowFilterTest
         builder.add(fs, Operator.EQ, ByteBufferUtil.EMPTY_BYTE_BUFFER);
         filter = builder.build();
         assertFalse(filter.isMutableIntersection());
+
+        // Two comparisons of the same map entry are on one cell, but replicas relax them like those of two entries
+        ColumnMetadata m = metadata.getColumn(new ColumnIdentifier("m", true));
+        builder = RowFilter.builder(true);
+        builder.addMapComparison(m, ByteBufferUtil.bytes(1), Operator.GT, ByteBufferUtil.bytes(1));
+        builder.addMapComparison(m, ByteBufferUtil.bytes(1), Operator.LT, ByteBufferUtil.bytes(5));
+        filter = builder.build();
+        assertTrue(filter.isMutableIntersection());
+        assertFalse(filter.isStrict());
+        assertFalse(filter.isMutableCellIntersection());
+
+        builder.addMapComparison(m, ByteBufferUtil.bytes(2), Operator.LT, ByteBufferUtil.bytes(5));
+        assertTrue(builder.build().isMutableCellIntersection());
     }
 
     /**
