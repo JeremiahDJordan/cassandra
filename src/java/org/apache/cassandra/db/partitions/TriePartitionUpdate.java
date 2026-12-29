@@ -100,6 +100,8 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
     /// built.
     private final int rowsColumnCount;
     private final boolean mayHaveDeletionOrExpiring;
+    /// Set by [Builder#build] only.
+    private boolean hasDroppedLiveData;
 
     /**
      * Package-private constructor used by {@link TriePartitionUpdateSerializer} and {@link TrieBuilder}
@@ -163,6 +165,12 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
         this.columnCount = columnCount;
         this.rowsColumnCount = rowsColumnCount;
         this.mayHaveDeletionOrExpiring = mayHaveDeletionOrExpiring;
+    }
+
+    @Override
+    public boolean hasDroppedLiveData()
+    {
+        return hasDroppedLiveData;
     }
 
     @Override
@@ -740,6 +748,7 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
 
         private boolean isBuilt;
         private boolean hasAnyMutation;
+        private boolean hasDroppedLiveData;
 
         public Builder(TableMetadata metadata,
                        DecoratedKey key,
@@ -925,15 +934,17 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
         {
             assertNotBuilt();
             isBuilt = true;
-            return new TriePartitionUpdate(metadata,
-                                           partitionKey(),
-                                           columns,
-                                           statsCollector.get(),
-                                           rowCountIncludingStatic,
-                                           tombstoneCount,
-                                           Ints.saturatedCast(dataSize),
-                                           trie,
-                                           statsCollector.hasDeletionOrExpiring() || trie.hasDeletionBranchAtRoot());
+            TriePartitionUpdate update = new TriePartitionUpdate(metadata,
+                                                                 partitionKey(),
+                                                                 columns,
+                                                                 statsCollector.get(),
+                                                                 rowCountIncludingStatic,
+                                                                 tombstoneCount,
+                                                                 Ints.saturatedCast(dataSize),
+                                                                 trie,
+                                                                 statsCollector.hasDeletionOrExpiring() || trie.hasDeletionBranchAtRoot());
+            update.hasDroppedLiveData = hasDroppedLiveData;
+            return update;
         }
 
         /** Merge in live data from the update trie. This can be various markers, liveness info or cells. */
@@ -1009,15 +1020,17 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
 
         private Object applyTombstone(TrieTombstoneMarker marker, Object o, boolean updateDataSize)
         {
-            DeletionTime deletion = marker.applicableToPointForward();
+            TrieTombstoneMarker.Covering deletion = marker.applicableToPointForward();
             if (deletion == null)
                 return o;
 
+            boolean isOfRows = deletion.deletionKind() == TrieTombstoneMarker.Kind.PARTITION || deletion.deletionKind() == TrieTombstoneMarker.Kind.RANGE;
             if (o instanceof CellData)
             {
                 CellData<?, ?> cell = (CellData<?, ?>) o;
                 if (!deletion.deletes(cell))
                     return o;
+                hasDroppedLiveData |= isOfRows && !cell.isTombstone();
                 if (updateDataSize)
                     dataSize -= cell.dataSizeWithoutPath();
                 return null;
@@ -1032,6 +1045,7 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
                 if (!deletion.deletes(info))
                     return o;
 
+                hasDroppedLiveData |= isOfRows && !info.isEmpty();
                 if (updateDataSize)
                     dataSize -= info.dataSize();
                 return LivenessInfo.EMPTY;

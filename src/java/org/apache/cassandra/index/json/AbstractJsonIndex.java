@@ -108,6 +108,8 @@ public abstract class AbstractJsonIndex implements Index
     /** Those of the text paths that are also searched with what somebody has typed so far. */
     public static final String TYPING_PATHS_OPTION = "typing_paths";
 
+    private static final String DELETED_ROW_IN_UPDATE_ERROR = "A batch can't delete a range or a partition and write a row in it, unless the row has a later timestamp";
+
     /** Those for typing are counted as well. Each one takes room in every segment and memtable. */
     private static final int MAX_TEXT_FIELDS = 64;
 
@@ -483,10 +485,13 @@ public abstract class AbstractJsonIndex implements Index
     public void validate(PartitionUpdate update, ClientState state)
     {
         StorageAttachedIndex.validateClusterings(update, metadata.name);
+        // without clusterings a row and the deletion of its partition are merged, as a row and its own deletion are
+        if (update.hasDroppedLiveData() && update.metadata().comparator.size() > 0)
+            throw new InvalidRequestException(DELETED_ROW_IN_UPDATE_ERROR);
         for (Row row : update.rows())
         {
             if (isDeletedInUpdate(row, update))
-                throw new InvalidRequestException("A batch can't delete a range or a partition and write a row in it, unless the row has a later timestamp");
+                throw new InvalidRequestException(DELETED_ROW_IN_UPDATE_ERROR);
             Cell<?> document = row.getCell(column);
             if (document == null || document.isTombstone())
                 continue;
