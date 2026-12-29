@@ -269,7 +269,7 @@ public class SSTableContextManager
         return sstableDescriptors.size();
     }
 
-    private static Set<IndexContext> contexts(Set<StorageAttachedIndex> indices)
+    static Set<IndexContext> contexts(Set<StorageAttachedIndex> indices)
     {
         Set<IndexContext> contexts = Sets.newHashSetWithExpectedSize(indices.size());
         for (StorageAttachedIndex index : indices)
