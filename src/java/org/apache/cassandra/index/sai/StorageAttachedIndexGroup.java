@@ -327,7 +327,10 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
     @Override
     public void validateComponents(SSTableReader sstable, boolean validateChecksum) throws CorruptIndexException
     {
-        IndexDescriptor indexDescriptor = descriptorFor(sstable);
+        // an sstable to import isn't part of the table, so nothing would remove its descriptor from the cache
+        IndexDescriptor indexDescriptor = baseCfs.getLiveSSTables().contains(sstable)
+                                          ? descriptorFor(sstable)
+                                          : IndexDescriptor.load(sstable, SSTableContextManager.contexts(indices));
         if (!indexDescriptor.perSSTableComponents().isValid(validateChecksum))
             throw new CorruptIndexException("Failed validation of per-SSTable components", sstable.getFilename());
 
