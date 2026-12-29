@@ -21,6 +21,7 @@ package org.apache.cassandra.repair.autorepair;
 import java.net.UnknownHostException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.UUID;
@@ -38,14 +39,18 @@ import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.marshal.UUIDType;
+import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.distributed.test.log.ClusterMetadataTestHelper;
+import org.apache.cassandra.locator.EndpointsByRange;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.locator.SimpleStrategy;
 import org.apache.cassandra.repair.autorepair.AutoRepairConfig.RepairType;
 import org.apache.cassandra.repair.autorepair.AutoRepairUtils.AutoRepairHistory;
 import org.apache.cassandra.repair.autorepair.AutoRepairUtils.CurrentRepairStatus;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.SystemDistributedKeyspace;
 import org.apache.cassandra.service.StorageService;
+import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.membership.NodeAddresses;
 import org.apache.cassandra.tcm.membership.NodeVersion;
 import org.apache.cassandra.utils.CassandraVersion;
@@ -725,6 +730,56 @@ public class AutoRepairUtilsTest extends CQLTester
         {
             QueryProcessor.executeInternal("DROP KEYSPACE IF EXISTS ks_nts");
             ClusterMetadataTestHelper.removeEndpoint(otherEndpoint, true);
+        }
+    }
+
+    @Test
+    public void testGetMostEligibleHostToRepairWithRingChange() throws UnknownHostException
+    {
+        InetAddressAndPort otherEndpoint = InetAddressAndPort.getByName("127.0.0.2");
+        ClusterMetadataTestHelper.addEndpoint(otherEndpoint, new Murmur3Partitioner.LongToken(100));
+        try
+        {
+            String keyspace = createKeyspace("CREATE KEYSPACE %s WITH replication = {'class': '" + RingChangingStrategy.class.getName() + "', 'replication_factor': 2}");
+            UUID otherHostId = StorageService.instance.getHostIdForEndpoint(otherEndpoint);
+            long now = System.currentTimeMillis();
+            AutoRepairHistory otherHistory = new AutoRepairHistory(otherHostId, null, now, now - 100, null, 0, false);
+            AutoRepairHistory myHistory = new AutoRepairHistory(hostId, null, now - 200, now - 100, null, 0, false);
+            CurrentRepairStatus status = new CurrentRepairStatus(List.of(otherHistory, myHistory), null, hostId);
+
+            // The other node is repairing and shares all ranges with the local node before and after the move.
+            assertNull(AutoRepairUtils.getMostEligibleHostToRepair(repairType, status, hostId));
+            RingChangingStrategy strategy = (RingChangingStrategy) Keyspace.open(keyspace).getReplicationStrategy();
+            Murmur3Partitioner.LongToken newToken = new Murmur3Partitioner.LongToken(200);
+            strategy.move = ClusterMetadataTestHelper.lazyMove(otherEndpoint, Set.of(newToken));
+            assertNull(AutoRepairUtils.getMostEligibleHostToRepair(repairType, status, hostId));
+            assertEquals(ClusterMetadataTestHelper.nodeId(otherEndpoint), ClusterMetadata.current().tokenMap.owner(newToken));
+        }
+        finally
+        {
+            ClusterMetadataTestHelper.removeEndpoint(otherEndpoint, true);
+        }
+    }
+
+    public static class RingChangingStrategy extends SimpleStrategy
+    {
+        private ClusterMetadataTestHelper.MoveProcess move;
+
+        public RingChangingStrategy(String keyspaceName, Map<String, String> configOptions)
+        {
+            super(keyspaceName, configOptions);
+        }
+
+        @Override
+        public EndpointsByRange getRangeAddresses(ClusterMetadata metadata)
+        {
+            EndpointsByRange endpointsByRange = super.getRangeAddresses(metadata);
+            if (move != null)
+            {
+                move.prepareMove().startMove().midMove().finishMove();
+                move = null;
+            }
+            return endpointsByRange;
         }
     }
 }
