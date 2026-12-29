@@ -870,11 +870,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
             if (SystemKeyspace.bootstrapComplete())
                 throw new RuntimeException("Cannot replace with a node that is already bootstrapped");
 
-            InetAddressAndPort replaceAddress = DatabaseDescriptor.getReplaceAddress();
-            Directory directory = ClusterMetadata.current().directory;
-            if (directory.peerId(replaceAddress) == null || directory.peerState(replaceAddress) != JOINED)
-                throw new RuntimeException(String.format("Cannot replace node %s which is not currently joined", replaceAddress));
-
+            org.apache.cassandra.tcm.Startup.validateReplacement(DatabaseDescriptor.getReplaceAddress());
             BootstrapAndReplace.checkUnsafeReplace(shouldBootstrap());
         }
 

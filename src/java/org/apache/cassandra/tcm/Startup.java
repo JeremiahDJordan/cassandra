@@ -52,6 +52,7 @@ import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.db.commitlog.CommitLog;
 import org.apache.cassandra.dht.BootStrapper;
 import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.StartupException;
 import org.apache.cassandra.gms.ApplicationState;
 import org.apache.cassandra.gms.EndpointState;
@@ -99,6 +100,7 @@ import org.apache.cassandra.tcm.migration.IncompleteLocalLog;
 import org.apache.cassandra.tcm.migration.StartupAdmission;
 import org.apache.cassandra.tcm.migration.UpgradeSourceRecord;
 import org.apache.cassandra.tcm.ownership.UniformRangePlacement;
+import org.apache.cassandra.tcm.sequences.BootstrapAndReplace;
 import org.apache.cassandra.tcm.sequences.InProgressSequences;
 import org.apache.cassandra.tcm.sequences.ReconfigureCMS;
 import org.apache.cassandra.tcm.sequences.ReplaceSameAddress;
@@ -1099,6 +1101,39 @@ import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
         CassandraRelevantProperties.TCM_UNSAFE_BOOT_WITH_CLUSTERMETADATA.reset();
         assert ClusterMetadataService.state() == LOCAL;
         assert ClusterMetadataService.instance() != initial : "Aborting startup as temporary metadata service is still active";
+    }
+
+    public static void validateReplacement(InetAddressAndPort replaceAddress)
+    {
+        ClusterMetadata metadata = ClusterMetadata.current();
+        Directory directory = metadata.directory;
+        NodeId replaced = directory.peerId(replaceAddress);
+        if (replaced == null || directory.peerState(replaced) != JOINED)
+            throw new RuntimeException(String.format("Cannot replace node %s which is not currently joined", replaceAddress));
+
+        if (replaceAddress.equals(getBroadcastAddressAndPort()))
+            return;
+
+        MultiStepOperation<?> sequence = metadata.inProgressSequences.get(metadata.myNodeId());
+        if (sequence instanceof BootstrapAndReplace && ((BootstrapAndReplace) sequence).startReplace.replaced().equals(replaced))
+            return;
+
+        Location previous = directory.location(replaced);
+        Location local = DatabaseDescriptor.getLocator().local();
+        if (previous.equals(local))
+            return;
+
+        if (!CassandraRelevantProperties.ALLOW_UNSAFE_REPLACE.getBoolean())
+            throw new ConfigurationException(String.format("Cannot replace %s in datacenter %s and rack %s with a node in datacenter %s and rack %s. " +
+                                                           "Replacement fails if other nodes have to take over ranges. " +
+                                                           "Restart with the same datacenter and rack as the old node, or remove it and bootstrap the new node. " +
+                                                           "Restart with -D%s=true only if no other node gains ranges.",
+                                                           replaceAddress, previous.datacenter, previous.rack, local.datacenter, local.rack,
+                                                           CassandraRelevantProperties.ALLOW_UNSAFE_REPLACE.getKey()));
+
+        logger.warn("Replacing {} in datacenter {} and rack {} with a node in datacenter {} and rack {}. " +
+                    "Replacement fails if other nodes have to take over ranges.",
+                    replaceAddress, previous.datacenter, previous.rack, local.datacenter, local.rack);
     }
 
     public static void startup(boolean finishJoiningRing, boolean shouldBootstrap, boolean isReplacing)

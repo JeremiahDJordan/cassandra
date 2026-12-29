@@ -472,6 +472,12 @@ New features
 
 Upgrading
 ---------
+    - To start a replacement at a different address with cassandra.replace_address or cassandra.replace_address_first_boot,
+      use a node in the same datacenter and rack as the old node. Replacement fails if other nodes have to take over
+      ranges. If startup is refused, correct the configuration and restart, or remove the old node and bootstrap the new
+      one. Use -Dcassandra.allow_unsafe_replace=true to override the check only if no other node gains ranges.
+      The property also allows a replacement without bootstrap, so make sure that the new node isn't one of its
+      seeds and that auto_bootstrap isn't false.
     - The Accord journal skips records that a killed process hasn't finished writing. Such a record also stopped a
       start with accord.journal.stop_marker_failure_policy set to ALLOW_UNSAFE_STARTUP or REBOOTSTRAP. With EXIT, the
       default, a node that was killed still doesn't start. Each skipped record is logged as a warning, with its file and
