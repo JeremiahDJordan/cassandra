@@ -29,6 +29,7 @@ import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.io.util.FileHandle;
 import org.apache.cassandra.io.util.SizedInts;
 import org.apache.lucene.index.CorruptIndexException;
+import org.apache.lucene.util.BitSet;
 
 import static org.apache.cassandra.index.sai.disk.v10.dict.V10BlockCodec.FLAG_ALL_SINGLETONS;
 import static org.apache.cassandra.index.sai.disk.v10.dict.V10BlockCodec.FLAG_HAS_FREQUENCIES;
@@ -810,6 +811,34 @@ public final class V10SectionB
             throw new CorruptIndexException("Unknown Section B posting tag " + tag, filePath);
         }
 
+        public int collectInlineFiltered(int minRow, int maxRow, @Nullable BitSet matchingRows, int[] out) throws CorruptIndexException
+        {
+            int p = inlineOffset;
+            int rawCnt = V10PageCursor.readVInt(secB, p, inlineLimit, filePath);
+            p += V10PageCursor.unsignedVIntSize(secB, p);
+            int cnt = hasFrequencies ? (rawCnt >>> 1) : rawCnt;
+            if (cnt < 1 || cnt > V10PostingsWriter.MAX_INLINE_ROWS)
+                throw new CorruptIndexException("Invalid Section B inline list count " + cnt, filePath);
+            int cur = V10PageCursor.readVInt(secB, p, inlineLimit, filePath);
+            p += V10PageCursor.unsignedVIntSize(secB, p);
+            if (cur > maxRow)
+                return 0;
+            int matched = 0;
+            if (cur >= minRow && (matchingRows == null || matchingRows.get(cur)))
+                out[matched++] = cur;
+            for (int j = 1; j < cnt; j++)
+            {
+                int d = V10PageCursor.readVInt(secB, p, inlineLimit, filePath);
+                p += V10PageCursor.unsignedVIntSize(secB, p);
+                cur += d + 1;
+                if (cur > maxRow)
+                    break;
+                if (cur >= minRow && (matchingRows == null || matchingRows.get(cur)))
+                    out[matched++] = cur;
+            }
+            return matched;
+        }
+
         public void clear()
         {
             secB = null;
@@ -949,9 +978,17 @@ public final class V10SectionB
             if (splitSlots)
             {
                 int rank;
-                if (entryIdx > lastSplitIdx)
+                if (lastSplitIdx == -1 && entryIdx == entryCount - 1)
                 {
-                    for (int i = lastSplitIdx + 1; i < entryIdx; i++)
+                    nextSingRank = singCnt;
+                    nextInlRank = inlCnt;
+                    nextExtRank = extCount;
+                    lastSplitIdx = entryIdx;
+                    rank = currentSplitRank(tag);
+                }
+                else if (entryIdx > lastSplitIdx)
+                {
+                    for (int i = lastSplitIdx + 1; i <= entryIdx; i++)
                     {
                         int t = readTag(secB, secBOff, i);
                         if (t == TAG_SINGLETON_FREQ1)
@@ -961,15 +998,27 @@ public final class V10SectionB
                         else if (t == TAG_EXTERNAL_LIST)
                             nextExtRank++;
                     }
-                    if (tag == TAG_SINGLETON_FREQ1)
-                        rank = nextSingRank++;
-                    else if (tag == TAG_INLINE_LIST)
-                        rank = nextInlRank++;
-                    else if (tag == TAG_EXTERNAL_LIST)
-                        rank = nextExtRank++;
-                    else
-                        rank = -1;
                     lastSplitIdx = entryIdx;
+                    rank = currentSplitRank(tag);
+                }
+                else if (entryIdx == lastSplitIdx)
+                {
+                    rank = currentSplitRank(tag);
+                }
+                else if (lastSplitIdx - entryIdx <= entryIdx + 1)
+                {
+                    for (int i = lastSplitIdx; i > entryIdx; i--)
+                    {
+                        int t = readTag(secB, secBOff, i);
+                        if (t == TAG_SINGLETON_FREQ1)
+                            nextSingRank--;
+                        else if (t == TAG_INLINE_LIST)
+                            nextInlRank--;
+                        else if (t == TAG_EXTERNAL_LIST)
+                            nextExtRank--;
+                    }
+                    lastSplitIdx = entryIdx;
+                    rank = currentSplitRank(tag);
                 }
                 else
                 {
@@ -977,14 +1026,14 @@ public final class V10SectionB
                 }
                 if (tag == TAG_SINGLETON_FREQ1)
                 {
-                    if (rank >= singCnt)
+                    if (rank < 0 || rank >= singCnt)
                         throw new CorruptIndexException("Singleton rank out of bounds: " + rank, filePath);
                     out.singletonRowId = readSlot(secB, singBase + rank * singW, singW);
                     return;
                 }
                 if (tag == TAG_INLINE_LIST)
                 {
-                    if (rank >= inlCnt)
+                    if (rank < 0 || rank >= inlCnt)
                         throw new CorruptIndexException("Inline rank out of bounds: " + rank, filePath);
                     int slot = readSlot(secB, inlBase + rank * inlW, inlW);
                     if (slot < 0 || slot >= secBEnd - poolBase)
@@ -996,7 +1045,7 @@ public final class V10SectionB
                 }
                 if (tag == TAG_EXTERNAL_LIST)
                 {
-                    if (rank >= extCount)
+                    if (rank < 0 || rank >= extCount)
                         throw new CorruptIndexException("External rank out of bounds: " + rank, filePath);
                     int extOff = extTableBase + rank * EXT_ENTRY_BYTES;
                     out.blocksStart = secB.getLong(extOff);
@@ -1033,6 +1082,17 @@ public final class V10SectionB
                 return;
             }
             throw new CorruptIndexException("Unknown Section B posting tag " + tag + " at entry " + entryIdx, filePath);
+        }
+
+        private int currentSplitRank(int tag)
+        {
+            if (tag == TAG_SINGLETON_FREQ1)
+                return nextSingRank - 1;
+            if (tag == TAG_INLINE_LIST)
+                return nextInlRank - 1;
+            if (tag == TAG_EXTERNAL_LIST)
+                return nextExtRank - 1;
+            return -1;
         }
     }
 

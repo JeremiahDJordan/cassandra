@@ -1168,6 +1168,118 @@ public class PlanTest
         assertEquals(3, plan.referencedIndexCount());
     }
 
+    @Test
+    public void testFormatJAFilteredOrderByPlan()
+    {
+        Plan.TableMetrics table8M = new Plan.TableMetrics(8_000_000, 10, 500, 1);
+
+        IndexContext context = Mockito.mock(IndexContext.class);
+        Mockito.when(context.version()).thenReturn(Version.JA);
+        Mockito.when(context.getIndexName()).thenReturn("order_idx");
+        Orderer orderer = Mockito.mock(Orderer.class, Mockito.withSettings().useConstructor(context, Operator.ORDER_BY_DESC, null, null));
+        Mockito.when(orderer.getIndexName()).thenReturn("order_idx");
+        Mockito.when(orderer.isLiteral()).thenReturn(false);
+
+        Plan.Factory jaFactory = new Plan.Factory(KEYSPACE, table8M, new CostEstimator(table8M, 1, 1), IndexHints.NONE);
+        Plan.Factory gaFactory = new Plan.Factory(KEYSPACE, table8M, new CostEstimator(table8M, 0, 1), IndexHints.NONE);
+
+        // With a 1% filter on 8M rows and LIMIT 100, all-JA SSTables prefer filtered orderResultsBy (KeysSort),
+        // while all-GA SSTables keep sort-then-filter because GA reads a cell per matching row.
+        Plan.KeysIteration jaOnePercent = jaFactory.indexScan(saiPred1, 80_000);
+        Plan jaOptimized = jaFactory.limit(jaFactory.recheckFilter(rowFilter1, jaFactory.fetch(jaFactory.sort(jaOnePercent, orderer))), 100).optimize();
+        assertTrue(jaOptimized.contains(p -> p instanceof Plan.KeysSort));
+
+        Plan.KeysIteration gaOnePercent = gaFactory.indexScan(saiPred1, 80_000);
+        Plan gaOptimized = gaFactory.limit(gaFactory.recheckFilter(rowFilter1, gaFactory.fetch(gaFactory.sort(gaOnePercent, orderer))), 100).optimize();
+        assertFalse(gaOptimized.contains(p -> p instanceof Plan.KeysSort));
+
+        // With mixed GA and JA SSTables (1 JA, 1 GA), the GA SSTable still pays cell reads so sort-then-filter wins.
+        Plan.TableMetrics mixedTable = new Plan.TableMetrics(8_000_000, 10, 500, 2);
+        Plan.Factory mixedFactory = new Plan.Factory(KEYSPACE, mixedTable, new CostEstimator(mixedTable, 1, 2), IndexHints.NONE);
+        Plan.KeysIteration mixedOnePercent = mixedFactory.indexScan(saiPred1, 80_000);
+        Plan mixedOptimized = mixedFactory.limit(mixedFactory.recheckFilter(rowFilter1, mixedFactory.fetch(mixedFactory.sort(mixedOnePercent, orderer))), 100).optimize();
+        assertFalse(mixedOptimized.contains(p -> p instanceof Plan.KeysSort));
+
+        // When a range query touches 1 JA SSTable out of 100 live table SSTables, the JA fraction is computed from
+        // the ordering view's SSTables (1/1) rather than all live table SSTables (1/100).
+        Plan.TableMetrics manyLiveSSTables = new Plan.TableMetrics(8_000_000, 10, 500, 100);
+        Plan.Factory rangeJaFactory = new Plan.Factory(KEYSPACE, manyLiveSSTables, new CostEstimator(manyLiveSSTables, 1, 1), IndexHints.NONE);
+        Plan.KeysIteration rangeOnePercent = rangeJaFactory.indexScan(saiPred1, 80_000);
+        Plan rangeOptimized = rangeJaFactory.limit(rangeJaFactory.recheckFilter(rowFilter1, rangeJaFactory.fetch(rangeJaFactory.sort(rangeOnePercent, orderer))), 100).optimize();
+        assertTrue(rangeOptimized.contains(p -> p instanceof Plan.KeysSort));
+
+        // With a small limit relative to the candidate set, sort-then-filter stays cheaper than mapping 80k keys.
+        Plan jaSmallLimit = jaFactory.limit(jaFactory.recheckFilter(rowFilter1, jaFactory.fetch(jaFactory.sort(jaOnePercent, orderer))), 10).optimize();
+        assertFalse(jaSmallLimit.contains(p -> p instanceof Plan.KeysSort));
+
+        // With a 50% filter on 8M rows and LIMIT 100, sort-then-filter stays cheaper even on format JA.
+        Plan.KeysIteration jaFiftyPercent = jaFactory.indexScan(saiPred1, 4_000_000);
+        Plan jaFiftyOptimized = jaFactory.limit(jaFactory.recheckFilter(rowFilter1, jaFactory.fetch(jaFactory.sort(jaFiftyPercent, orderer))), 100).optimize();
+        assertFalse(jaFiftyOptimized.contains(p -> p instanceof Plan.KeysSort));
+
+        // When candidate count crosses maxFilterThenSortKeys, KeysSort is not chosen even if its walk looks cheaper.
+        int cap = 32_768;
+        Plan.Factory cappedFactory = new Plan.Factory(KEYSPACE, table8M, new CostEstimator(table8M, 1, 1, cap), IndexHints.NONE);
+        Plan belowCap = cappedFactory.limit(cappedFactory.recheckFilter(rowFilter1,
+                                            cappedFactory.fetch(cappedFactory.sort(cappedFactory.indexScan(saiPred1, cap), orderer))), 100).optimize();
+        assertTrue(belowCap.contains(p -> p instanceof Plan.KeysSort));
+
+        Plan aboveCap = cappedFactory.limit(cappedFactory.recheckFilter(rowFilter1,
+                                            cappedFactory.fetch(cappedFactory.sort(cappedFactory.indexScan(saiPred1, cap + 1), orderer))), 100).optimize();
+        assertFalse(aboveCap.contains(p -> p instanceof Plan.KeysSort));
+
+        // Multi-leaf intersections whose combined estimate still exceeds maxFilterThenSortKeys also switch to Order.
+        Plan.KeysIteration overCapIntersection = cappedFactory.intersection(Lists.newArrayList(cappedFactory.indexScan(saiPred1, 800_000),
+                                                                                               cappedFactory.indexScan(saiPred2, 800_000)));
+        Plan aboveCapIntersection = cappedFactory.limit(cappedFactory.recheckFilter(rowFilter12,
+                                                        cappedFactory.fetch(cappedFactory.sort(overCapIntersection, orderer))), 100).optimize();
+        assertFalse(aboveCapIntersection.contains(p -> p instanceof Plan.KeysSort));
+
+        // Replacing an over-cap 3-leaf intersection preserves a RANGE restriction on the ordering column itself.
+        Expression orderRangePred = saiPred("order", Expression.Op.RANGE, false);
+        Plan.Factory tightCapFactory = new Plan.Factory(KEYSPACE, table8M, new CostEstimator(table8M, 1, 1, 5_000), IndexHints.NONE);
+        Plan.KeysIteration overCapWithOrderRange = tightCapFactory.intersection(Lists.newArrayList(tightCapFactory.indexScan(orderRangePred, 800_000),
+                                                                                                   tightCapFactory.indexScan(saiPred1, 800_000),
+                                                                                                   tightCapFactory.indexScan(saiPred2, 800_000)));
+        Plan orderRangeOptimized = tightCapFactory.limit(tightCapFactory.recheckFilter(rowFilter123,
+                                                         tightCapFactory.fetch(tightCapFactory.sort(overCapWithOrderRange, orderer))), 100).optimize();
+        assertFalse(orderRangeOptimized.contains(p -> p instanceof Plan.KeysSort));
+        Plan.IndexScan orderScan = orderRangeOptimized.firstNodeOfType(Plan.IndexScan.class);
+        assertNotNull(orderScan);
+        assertEquals(orderRangePred, orderScan.predicate);
+
+        // When a 3-leaf intersection is under cap (8,000 <= 32,768) during optimize() and limitIntersectedClauses(2)
+        // widens it above cap (80,000 > 32,768), replaceOverCapKeysSort() replaces KeysSort with an ordered scan.
+        Plan.KeysIteration threeLeafUnderCap = cappedFactory.intersection(Lists.newArrayList(cappedFactory.indexScan(saiPred1, 800_000),
+                                                                                             cappedFactory.indexScan(saiPred2, 800_000),
+                                                                                             cappedFactory.indexScan(saiPred3, 800_000)));
+        Plan.RowsIteration optUnderCap = cappedFactory.limit(cappedFactory.recheckFilter(rowFilter123,
+                                                             cappedFactory.fetch(cappedFactory.sort(threeLeafUnderCap, orderer))), 100).optimize();
+        assertTrue(optUnderCap.contains(p -> p instanceof Plan.KeysSort));
+        Plan.RowsIteration trimmedOverCap = optUnderCap.limitIntersectedClauses(2).replaceOverCapKeysSort();
+        assertFalse(trimmedOverCap.contains(p -> p instanceof Plan.KeysSort));
+
+        // Forced KeysSort above the cap keeps a finite cost so metrics rounding cannot overflow Long.MAX_VALUE.
+        Plan forcedOverCap = cappedFactory.limit(cappedFactory.recheckFilter(rowFilter1,
+                                                 cappedFactory.fetch(cappedFactory.sortForced(cappedFactory.indexScan(saiPred1, 4_000_000), orderer))), 100);
+        assertTrue(Double.isFinite(forcedOverCap.fullCost()));
+        assertTrue(Math.round(forcedOverCap.fullCost()) < Long.MAX_VALUE);
+
+        // Exact-cap floating-point selectivity round-trip (32002 / 8_000_000.0 * 8_000_000 > 32002.0) is not rejected.
+        int roundingCap = 32_002;
+        Plan.Factory roundingFactory = new Plan.Factory(KEYSPACE, table8M, new CostEstimator(table8M, 1, 1, roundingCap), IndexHints.NONE);
+        Plan exactRoundingCap = roundingFactory.limit(roundingFactory.recheckFilter(rowFilter1,
+                                                      roundingFactory.fetch(roundingFactory.sort(roundingFactory.indexScan(saiPred1, roundingCap), orderer))), 100).optimize();
+        assertTrue(exactRoundingCap.contains(p -> p instanceof Plan.KeysSort));
+
+        // Integer.MAX_VALUE means uncapped even when the estimated candidate count exceeds Integer.MAX_VALUE.
+        Plan.TableMetrics tableHuge = new Plan.TableMetrics(10_000_000_000_000_000L, 10, 500, 1);
+        Plan.Factory uncappedFactory = new Plan.Factory(KEYSPACE, tableHuge, new CostEstimator(tableHuge, 1, 1, Integer.MAX_VALUE), IndexHints.NONE);
+        Plan aboveIntMax = uncappedFactory.limit(uncappedFactory.recheckFilter(rowFilter1,
+                                                 uncappedFactory.fetch(uncappedFactory.sort(uncappedFactory.indexScan(saiPred1, 2_500_000_000L), orderer))), 100).optimize();
+        assertTrue(aboveIntMax.contains(p -> p instanceof Plan.KeysSort));
+    }
+
     private List<Integer> ids(List<? extends Plan> subplans)
     {
         return subplans.stream().map(p -> p.id).collect(Collectors.toList());
@@ -1176,10 +1288,36 @@ public class PlanTest
     static class CostEstimator implements Plan.CostEstimator
     {
         final Plan.TableMetrics metrics;
+        final OrderedSSTables v10FilteredOrderSSTables;
+        final int maxFilterThenSortKeys;
 
         CostEstimator(Plan.TableMetrics metrics)
         {
+            this(metrics, 0, metrics.sstables, Integer.MAX_VALUE);
+        }
+
+        CostEstimator(Plan.TableMetrics metrics, int v10Filtered, int totalOrderingSSTables)
+        {
+            this(metrics, v10Filtered, totalOrderingSSTables, Integer.MAX_VALUE);
+        }
+
+        CostEstimator(Plan.TableMetrics metrics, int v10Filtered, int totalOrderingSSTables, int maxFilterThenSortKeys)
+        {
             this.metrics = metrics;
+            this.v10FilteredOrderSSTables = new OrderedSSTables(v10Filtered, totalOrderingSSTables);
+            this.maxFilterThenSortKeys = maxFilterThenSortKeys;
+        }
+
+        @Override
+        public OrderedSSTables v10FilteredOrderSSTables(Orderer ordering)
+        {
+            return v10FilteredOrderSSTables;
+        }
+
+        @Override
+        public int maxFilterThenSortKeys()
+        {
+            return maxFilterThenSortKeys;
         }
 
         @Override

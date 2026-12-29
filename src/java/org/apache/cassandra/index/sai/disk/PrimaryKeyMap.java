@@ -22,6 +22,7 @@ import java.io.Closeable;
 import java.io.IOException;
 
 import javax.annotation.Nonnull;
+import javax.annotation.Nullable;
 import javax.annotation.concurrent.NotThreadSafe;
 
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
@@ -65,6 +66,16 @@ public interface PrimaryKeyMap extends Closeable
             {
                 throw new RuntimeException(e);
             }
+        }
+
+        /**
+         * Returns the row id space shared by maps created by this factory, or {@code null} if unknown
+         * without opening a map.
+         */
+        @Nullable
+        default Object rowIdSpace()
+        {
+            return null;
         }
 
         @Override

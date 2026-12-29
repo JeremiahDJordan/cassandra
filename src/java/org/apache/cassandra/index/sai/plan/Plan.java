@@ -428,13 +428,40 @@ abstract public class Plan
             if (logger.isTraceEnabled())
                 logger.trace("Candidate query plan:\n{}", candidate.toStringRecursive(Redaction.REDACT));
 
-            if (candidate.fullCost() <= bestPlanSoFar.fullCost())
+            boolean bestOverCap = bestPlanSoFar.exceedsFilterThenSortCap();
+            boolean candidateOverCap = candidate.exceedsFilterThenSortCap();
+            if (!candidateOverCap && (bestOverCap || candidate.fullCost() <= bestPlanSoFar.fullCost()))
                 bestPlanSoFar = candidate;
         }
+
+        bestPlanSoFar = bestPlanSoFar.replaceOverCapKeysSort();
 
         if (logger.isTraceEnabled())
             logger.trace("Optimized plan:\n{}", bestPlanSoFar.toStringRecursive(Redaction.REDACT));
         return bestPlanSoFar;
+    }
+
+    /**
+     * Replaces any over-cap {@link KeysSort} without a pinned source index by an ordered scan
+     * preserving any range restriction on the ordering column.
+     */
+    protected Plan replaceOverCapKeysSort()
+    {
+        Plan result = this;
+        for (KeysSort ks : result.nodesOfType(KeysSort.class))
+        {
+            if (ks.exceedsFilterThenSortCap() && !ks.usesIncludedIndex())
+            {
+                IndexScan restriction = ks.getOrderingRestriction();
+                result = result.replaceNode(ks.id, ks.getSortThenFilterScan(restriction));
+            }
+        }
+        return result;
+    }
+
+    private boolean exceedsFilterThenSortCap()
+    {
+        return contains(node -> node instanceof KeysSort && ((KeysSort) node).exceedsFilterThenSortCap());
     }
 
     /**
@@ -779,6 +806,12 @@ abstract public class Plan
         public final KeysIteration limitIntersectedClauses(int clauseLimit)
         {
             return (KeysIteration) super.limitIntersectedClauses(clauseLimit);
+        }
+
+        @Override
+        public final KeysIteration replaceOverCapKeysSort()
+        {
+            return (KeysIteration) super.replaceOverCapKeysSort();
         }
 
         protected abstract boolean usesIncludedIndex();
@@ -1642,12 +1675,38 @@ abstract public class Plan
                                          expectedKeys * SAI_KEY_COST);
         }
 
+        boolean exceedsFilterThenSortCap()
+        {
+            if (ordering.isANN() || ordering.isBM25() || ordering.isGeo())
+                return false;
+            int maxKeys = factory.costEstimator.maxFilterThenSortKeys();
+            if (maxKeys <= 0 || maxKeys == Integer.MAX_VALUE)
+                return false;
+            double keys = source.expectedKeys();
+            return keys > maxKeys && Math.round(keys) > maxKeys;
+        }
+
         private KeysIterationCost estimateGlobalSortCost()
         {
-            return new KeysIterationCost(source.expectedKeys(),
-                                         source.fullCost() + source.expectedKeys() * hrs(ROW_COST),
-                                         source.expectedKeys() * SAI_KEY_COST);
-
+            double keys = source.expectedKeys();
+            CostEstimator.OrderedSSTables tables = factory.costEstimator.v10FilteredOrderSSTables(ordering);
+            int totalTables = tables.total;
+            int jaTables = totalTables > 0 ? min(totalTables, max(0, tables.v10Filtered)) : 0;
+            if (jaTables > 0)
+            {
+                double expectedKeys = access.expectedAccessCount(keys);
+                double jaFraction = (double) jaTables / totalTables;
+                double jaKeys = keys * jaFraction;
+                double nonJaReadCost = orderedReadCost(keys - jaKeys);
+                double jaWalkCost = v10OrderedWalkCost(jaKeys, expectedKeys, factory.tableMetrics.rows * jaFraction, jaTables);
+                double sortCost = nonJaReadCost + min(jaWalkCost, orderedReadCost(jaKeys));
+                return new KeysIterationCost(expectedKeys,
+                                             source.fullCost() + sortCost,
+                                             expectedKeys * SAI_KEY_COST);
+            }
+            return new KeysIterationCost(keys,
+                                         source.fullCost() + orderedReadCost(keys),
+                                         keys * SAI_KEY_COST);
         }
 
         @Nullable
@@ -1947,6 +2006,12 @@ abstract public class Plan
         public final RowsIteration limitIntersectedClauses(int clauseLimit)
         {
             return (RowsIteration) super.limitIntersectedClauses(clauseLimit);
+        }
+
+        @Override
+        public final RowsIteration replaceOverCapKeysSort()
+        {
+            return (RowsIteration) super.replaceOverCapKeysSort();
         }
     }
 
@@ -2533,6 +2598,42 @@ abstract public class Plan
          * @return a value in [0.0, 1.0] representing the estimated fraction of matching rows
          */
         double estimateBM25Selectivity(Orderer ordering);
+
+        /**
+         * Ordering-index SSTable counts in the query view, pairing how many SSTables support
+         * filtered format JA ordered walks with the total SSTables in that view.
+         */
+        final class OrderedSSTables
+        {
+            public static final OrderedSSTables NONE = new OrderedSSTables(0, 0);
+
+            public final int v10Filtered;
+            public final int total;
+
+            public OrderedSSTables(int v10Filtered, int total)
+            {
+                this.v10Filtered = v10Filtered;
+                this.total = total;
+            }
+        }
+
+        /**
+         * Returns the ordering-index SSTable counts in the query view for filtered format JA
+         * ordered walks and total ordering-index SSTables.
+         */
+        default OrderedSSTables v10FilteredOrderSSTables(Orderer ordering)
+        {
+            return OrderedSSTables.NONE;
+        }
+
+        /**
+         * Returns the maximum number of keys that filter-then-sort may materialize before switching to
+         * sort-then-filter, or a non-positive value or {@link Integer#MAX_VALUE} when uncapped.
+         */
+        default int maxFilterThenSortKeys()
+        {
+            return Integer.MAX_VALUE;
+        }
     }
 
     /**
@@ -2593,6 +2694,32 @@ abstract public class Plan
          * Cost to read the places of so many rows.
          */
         public static double geoReadCost(double rows)
+        {
+            return orderedReadCost(rows);
+        }
+
+        /** Cost to map a candidate key to a segment row ID for filtered format JA ordering. */
+        public static final double ORDERED_SORT_KEY_COST = 2.0;
+
+        /** Cost to check one posting in a format JA dictionary during a filtered ordered scan. */
+        public static final double ORDERED_POSTING_COST = 0.5;
+
+        /**
+         * Cost to map candidate keys to segment rows and walk format JA dictionaries in sort order
+         * until each participating SSTable primes its merge head and {@code limit} matching rows are found.
+         */
+        public static double v10OrderedWalkCost(double keys, double limit, double allPostings, int sstables)
+        {
+            int tables = max(1, sstables);
+            double matchesToFind = (tables - 1) + max(1.0, limit);
+            double walked = min(allPostings, matchesToFind * allPostings / max(1.0, keys));
+            return hrs(SAI_OPEN_COST) * tables
+                   + keys * ORDERED_SORT_KEY_COST * tables
+                   + walked * ORDERED_POSTING_COST;
+        }
+
+        /** Cost to read the ordered column cell of each candidate row directly from storage. */
+        public static double orderedReadCost(double rows)
         {
             return rows * hrs(ROW_COST);
         }

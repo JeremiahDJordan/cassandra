@@ -1327,6 +1327,36 @@ public final class V10StringLeafBlock
             return matchedEntryIdx;
         }
 
+        /**
+         * Decodes the term at {@code entryIdx} directly from its restart bucket.
+         */
+        public byte[] decodeAt(int entryIdx) throws CorruptIndexException
+        {
+            if (entryIdx < 0 || entryIdx >= entryCount)
+                throw new CorruptIndexException("Invalid string leaf entryIdx " + entryIdx + " for entryCount " + entryCount, filePath);
+            int bucket = entryIdx / RESTART_INTERVAL;
+            int startIdx = bucket * RESTART_INTERVAL;
+            int pos = leaf.restartPos(buf, bucket, filePath);
+            int prevLen = 0;
+            int totalLen = leaf.blockPrefixLen;
+            for (int idx = startIdx; idx <= entryIdx; idx++)
+            {
+                pos = leaf.decodeEntry(buf, pos, filePath);
+                int shared = leaf.entryShared;
+                int suffixLen = leaf.entrySuffixLen;
+                if (shared > prevLen)
+                    throw new CorruptIndexException("Invalid string leaf entry lengths", filePath);
+                int remLen = shared + suffixLen;
+                prevLen = remLen;
+                totalLen = leaf.blockPrefixLen + remLen;
+                if (keyBuf.length < totalLen)
+                    keyBuf = Arrays.copyOf(keyBuf, Math.max(totalLen, keyBuf.length * 2));
+                if (suffixLen > 0)
+                    FastByteOperations.copy(buf, leaf.entrySuffixOff, keyBuf, leaf.blockPrefixLen + shared, suffixLen);
+            }
+            return Arrays.copyOf(keyBuf, totalLen);
+        }
+
         private boolean nextAsc(@Nullable CompiledAutomaton automaton) throws CorruptIndexException
         {
             while (curIdx < toIdx)

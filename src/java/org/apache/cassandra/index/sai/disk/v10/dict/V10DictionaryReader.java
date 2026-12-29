@@ -38,6 +38,7 @@ import org.apache.cassandra.index.sai.disk.v1.postings.LazyMergePostingList;
 import org.apache.cassandra.index.sai.disk.v1.postings.MergePostingList;
 import org.apache.cassandra.index.sai.disk.v10.V10RebuffererPageSource;
 import org.apache.cassandra.index.sai.disk.v10.postings.V10PostingList;
+import org.apache.cassandra.index.sai.disk.v10.postings.V10PostingsWriter;
 import org.apache.cassandra.index.sai.geo.GeoKeyRanges;
 import org.apache.cassandra.index.sai.geo.GeoNearest;
 import org.apache.cassandra.index.sai.geo.GeoOrder;
@@ -56,6 +57,7 @@ import org.apache.cassandra.utils.CloseableIterator;
 import org.apache.cassandra.utils.FastByteOperations;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.lucene.index.CorruptIndexException;
+import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.util.BitSet;
 import org.apache.lucene.util.automaton.CompiledAutomaton;
 
@@ -1280,7 +1282,7 @@ public final class V10DictionaryReader implements Closeable
     /** Visits each term in order. */
     public void visitTerms(TermVisitor visitor, QueryContext context) throws IOException
     {
-        try (OrderedPostingsIterator terms = new OrderedPostingsIterator(null, true, null, true, null, true, context, null, 0))
+        try (OrderedPostingsIterator terms = new OrderedPostingsIterator(null, true, null, true, null, true, context, null, 0, null))
         {
             while (terms.advanceToNextTerm())
                 visitor.visit(terms.currentTermBytes, terms.currentPostings);
@@ -1512,6 +1514,26 @@ public final class V10DictionaryReader implements Closeable
                                                                       @Nullable byte[] resumeTerm,
                                                                       int resumeRow) throws IOException
     {
+        return orderedPostings(lower, lowerInclusive, upper, upperInclusive, automaton, ascending, context, resumeTerm, resumeRow, null);
+    }
+
+    /**
+     * Returns an ordered stream of {@link RowIdWithByteComparable} over {@code [lower, upper]} (ASC or DESC),
+     * restricting emitted segment row IDs to {@code matchingRows} when non-null.
+     *
+     * @param matchingRows optional bitset of accepted segment row IDs, or {@code null} for all rows
+     */
+    public CloseableIterator<RowIdWithByteComparable> orderedPostings(@Nullable byte[] lower,
+                                                                      boolean lowerInclusive,
+                                                                      @Nullable byte[] upper,
+                                                                      boolean upperInclusive,
+                                                                      @Nullable CompiledAutomaton automaton,
+                                                                      boolean ascending,
+                                                                      @Nullable QueryContext context,
+                                                                      @Nullable byte[] resumeTerm,
+                                                                      int resumeRow,
+                                                                      @Nullable BitSet matchingRows) throws IOException
+    {
         if (resumeTerm != null)
         {
             if (ascending && (lower == null || Arrays.compareUnsigned(resumeTerm, lower) > 0))
@@ -1526,7 +1548,7 @@ public final class V10DictionaryReader implements Closeable
             }
         }
         return new OrderedPostingsIterator(lower, lowerInclusive, upper, upperInclusive, automaton, ascending, context,
-                                           resumeTerm, resumeRow);
+                                           resumeTerm, resumeRow, matchingRows);
     }
 
     @Override
@@ -1810,6 +1832,26 @@ public final class V10DictionaryReader implements Closeable
 
         private final byte[] resumeTerm;
         private final int resumeRow;
+        @Nullable
+        private final BitSet matchingRows;
+        private final int minMatchingRow;
+        private final int maxMatchingRow;
+        @Nullable
+        private final V10SectionB.BlockCursor secBCursor;
+        @Nullable
+        private final V10SectionB.EntryDescriptor secBEntry;
+        @Nullable
+        private final int[] inlineMatchedRows;
+
+        private boolean resumePending;
+        private boolean secALoaded;
+        private boolean secBReady;
+        private int inlinePos;
+        private int inlineLimit;
+        private int pendingRowId = -1;
+        private int lastExternalRowId = -1;
+        private int skipped;
+
         private int skipTo;
         private byte[] currentTermBytes;
         private ByteComparable currentTerm;
@@ -1823,10 +1865,12 @@ public final class V10DictionaryReader implements Closeable
                                 boolean ascending,
                                 @Nullable QueryContext context,
                                 @Nullable byte[] resumeTerm,
-                                int resumeRow) throws IOException
+                                int resumeRow,
+                                @Nullable BitSet matchingRows) throws IOException
         {
             this.resumeTerm = resumeTerm;
             this.resumeRow = resumeRow;
+            this.resumePending = resumeTerm != null && resumeRow > 0;
             this.lower = lower;
             this.lowerInclusive = lowerInclusive;
             this.upper = upper;
@@ -1839,6 +1883,42 @@ public final class V10DictionaryReader implements Closeable
             this.context = context;
             this.stringCursor = meta.isNumeric ? null : new V10StringLeafBlock.TermCursor();
             this.numericCursor = meta.isNumeric ? new V10NumericLeafBlock.TermCursor() : null;
+            this.matchingRows = matchingRows;
+
+            if (matchingRows != null)
+            {
+                int len = matchingRows.length();
+                int minRow = len > 0 ? matchingRows.nextSetBit(0) : DocIdSetIterator.NO_MORE_DOCS;
+                if (minRow == DocIdSetIterator.NO_MORE_DOCS)
+                {
+                    this.minMatchingRow = 0;
+                    this.maxMatchingRow = -1;
+                    this.secBCursor = null;
+                    this.secBEntry = null;
+                    this.inlineMatchedRows = null;
+                    this.firstBlockPos = -1L;
+                    this.lastBlockPos = -1L;
+                    this.candidateOffsets = null;
+                    this.nextBlockPos = -1L;
+                    this.exhausted = true;
+                    this.termsSource = null;
+                    this.termsCursor = null;
+                    return;
+                }
+                this.minMatchingRow = minRow;
+                this.maxMatchingRow = matchingRows.prevSetBit(len - 1);
+                this.secBCursor = new V10SectionB.BlockCursor();
+                this.secBEntry = new V10SectionB.EntryDescriptor();
+                this.inlineMatchedRows = new int[V10PostingsWriter.MAX_INLINE_ROWS];
+            }
+            else
+            {
+                this.minMatchingRow = 0;
+                this.maxMatchingRow = Integer.MAX_VALUE;
+                this.secBCursor = null;
+                this.secBEntry = null;
+                this.inlineMatchedRows = null;
+            }
 
             if (!meta.isNumeric && effectiveAutomaton != null && effectiveAutomaton.type == CompiledAutomaton.AUTOMATON_TYPE.NONE)
             {
@@ -1969,6 +2049,9 @@ public final class V10DictionaryReader implements Closeable
         {
             try
             {
+                if (matchingRows != null)
+                    return computeNextFiltered();
+
                 while (true)
                 {
                     int rowId = skipTo > 0 ? currentPostings.advance(skipTo) : currentPostings.nextPosting();
@@ -1992,6 +2075,220 @@ public final class V10DictionaryReader implements Closeable
             {
                 throw new UncheckedIOException(e);
             }
+        }
+
+        private RowIdWithByteComparable computeNextFiltered() throws IOException
+        {
+            while (true)
+            {
+                if (pendingRowId >= 0)
+                {
+                    int rowId = pendingRowId;
+                    pendingRowId = -1;
+                    lastExternalRowId = rowId;
+                    return new RowIdWithByteComparable(rowId, currentTerm);
+                }
+                if (inlinePos < inlineLimit)
+                    return new RowIdWithByteComparable(inlineMatchedRows[inlinePos++], currentTerm);
+                if (currentPostings != PostingList.EMPTY)
+                {
+                    int rowId = nextMatchingExternalRow(currentPostings, lastExternalRowId + 1);
+                    if (rowId != PostingList.END_OF_STREAM)
+                    {
+                        lastExternalRowId = rowId;
+                        return new RowIdWithByteComparable(rowId, currentTerm);
+                    }
+                    FileUtils.closeQuietly(currentPostings);
+                    currentPostings = PostingList.EMPTY;
+                }
+                if (exhausted)
+                    return endOfData();
+                if (!advanceToNextMatchedTerm())
+                {
+                    exhausted = true;
+                    return endOfData();
+                }
+            }
+        }
+
+        private boolean advanceToNextMatchedTerm() throws IOException
+        {
+            while (true)
+            {
+                if (blockLoaded)
+                {
+                    if (!meta.isNumeric && automaton != null)
+                    {
+                        while (stringCursor.next(automaton))
+                        {
+                            if (context != null)
+                                context.checkpointPeriodically(++skipped);
+                            if (!secBReady)
+                            {
+                                V10BlockCodec.ensureSectionBLoaded(termsCursor, currentBlockPos, view);
+                                secBCursor.reset(view.secBBuf, view.secBOff, view.secBLen, view.entryCount, view.flags, termsPath);
+                                secBReady = true;
+                            }
+                            if (matchEntry(stringCursor.currentEntryIdx(), stringCursor.currentTerm()))
+                                return true;
+                        }
+                    }
+                    else
+                    {
+                        while (ascending ? numCursorIdx < numEndIdx : numCursorIdx >= numEndIdx)
+                        {
+                            int idx = numCursorIdx;
+                            numCursorIdx = ascending ? numCursorIdx + 1 : numCursorIdx - 1;
+                            if (context != null)
+                                context.checkpointPeriodically(++skipped);
+                            if (matchEntry(idx, null))
+                                return true;
+                        }
+                    }
+                    blockLoaded = false;
+                }
+                if (!loadNextBlock())
+                    return false;
+            }
+        }
+
+        private boolean matchEntry(int idx, @Nullable byte[] predecodedTerm) throws IOException
+        {
+            boolean checkResume = resumePending;
+            resumePending = false;
+            secBCursor.readEntry(idx, secBEntry);
+            int tag = secBEntry.tag;
+
+            if (tag == V10SectionB.TAG_SINGLETON_FREQ1)
+            {
+                int rowId = secBEntry.singletonRowId;
+                if (rowId < minMatchingRow || rowId > maxMatchingRow || !matchingRows.get(rowId))
+                    return false;
+                byte[] term = predecodedTerm != null ? predecodedTerm : decodeEntryTerm(idx);
+                if (checkResume && rowId < resumeRow && Arrays.equals(term, resumeTerm))
+                    return false;
+                currentTermBytes = term;
+                currentTerm = ByteComparable.preencoded(encodingVersion, term);
+                pendingRowId = rowId;
+                return true;
+            }
+
+            if (tag == V10SectionB.TAG_INLINE_LIST)
+            {
+                int count = secBEntry.collectInlineFiltered(minMatchingRow, maxMatchingRow, matchingRows, inlineMatchedRows);
+                if (count == 0)
+                    return false;
+                byte[] term = predecodedTerm != null ? predecodedTerm : decodeEntryTerm(idx);
+                int start = 0;
+                if (checkResume && Arrays.equals(term, resumeTerm))
+                {
+                    while (start < count && inlineMatchedRows[start] < resumeRow)
+                        start++;
+                    if (start >= count)
+                        return false;
+                }
+                currentTermBytes = term;
+                currentTerm = ByteComparable.preencoded(encodingVersion, term);
+                inlinePos = start;
+                inlineLimit = count;
+                return true;
+            }
+
+            if (tag == V10SectionB.TAG_EXTERNAL_LIST)
+            {
+                int startTarget = minMatchingRow;
+                byte[] term = predecodedTerm;
+                if (checkResume)
+                {
+                    if (term == null)
+                        term = decodeEntryTerm(idx);
+                    if (Arrays.equals(term, resumeTerm))
+                    {
+                        if (resumeRow > maxMatchingRow)
+                            return false;
+                        startTarget = Math.max(minMatchingRow, resumeRow);
+                    }
+                }
+                if (context != null)
+                    context.checkpoint();
+                V10PostingList ext = V10PostingList.openExternal(postingsFile, secBEntry.blocksStart, secBEntry.footerOffset,
+                                                                 secBEntry.totalCount, secBEntry.hasFrequencies, false, null);
+                try
+                {
+                    int firstRow = nextMatchingExternalRow(ext, startTarget);
+                    if (firstRow == PostingList.END_OF_STREAM)
+                    {
+                        FileUtils.closeQuietly(ext);
+                        return false;
+                    }
+                    if (term == null)
+                        term = decodeEntryTerm(idx);
+                    currentTermBytes = term;
+                    currentTerm = ByteComparable.preencoded(encodingVersion, term);
+                    currentPostings = ext;
+                    pendingRowId = firstRow;
+                    return true;
+                }
+                catch (Throwable t)
+                {
+                    FileUtils.closeQuietly(ext);
+                    throw t;
+                }
+            }
+
+            throw new CorruptIndexException("Unknown Section B posting tag " + tag + " at entry " + idx, termsPath);
+        }
+
+        private byte[] decodeEntryTerm(int idx) throws IOException
+        {
+            if (!secALoaded)
+            {
+                if (context != null)
+                    context.checkpoint();
+                V10BlockCodec.readBlock(termsCursor, currentBlockPos, meta.blocksEnd, meta.compression, view);
+                secBCursor.reset(view.secBBuf, view.secBOff, view.secBLen, view.entryCount, view.flags, termsPath);
+                if (meta.isNumeric)
+                    numericCursor.reset(view.secABuf, view.secAOff, view.secALen, view.entryCount, meta.fixedValueLength, termsPath);
+                else
+                    stringCursor.reset(view.secABuf, view.secAOff, view.secALen, view.entryCount, view.flags, 0, view.entryCount, ascending, termsPath);
+                secALoaded = true;
+            }
+            if (meta.isNumeric)
+            {
+                byte[] term = new byte[meta.fixedValueLength];
+                numericCursor.decodeAt(idx, term);
+                return term;
+            }
+            return stringCursor.decodeAt(idx);
+        }
+
+        private int nextMatchingExternalRow(PostingList postings, int startTarget) throws IOException
+        {
+            if (startTarget > maxMatchingRow)
+                return PostingList.END_OF_STREAM;
+            int target = startTarget <= minMatchingRow ? minMatchingRow : matchingRows.nextSetBit(startTarget);
+            if (target > maxMatchingRow)
+                return PostingList.END_OF_STREAM;
+            if (context != null)
+                context.checkpoint();
+            int rowId = postings.advance(target);
+            while (rowId != PostingList.END_OF_STREAM)
+            {
+                if (rowId > maxMatchingRow)
+                    return PostingList.END_OF_STREAM;
+                if (matchingRows.get(rowId))
+                    return rowId;
+                int next = rowId + 1;
+                if (next > maxMatchingRow)
+                    return PostingList.END_OF_STREAM;
+                target = matchingRows.nextSetBit(next);
+                if (target > maxMatchingRow)
+                    return PostingList.END_OF_STREAM;
+                if (context != null)
+                    context.checkpoint();
+                rowId = postings.advance(target);
+            }
+            return PostingList.END_OF_STREAM;
         }
 
         private boolean advanceToNextTerm() throws IOException
@@ -2057,10 +2354,24 @@ public final class V10DictionaryReader implements Closeable
                     blkPos = nextBlockPos;
                 }
                 currentBlockPos = blkPos;
-                if (!meta.isNumeric && automaton != null)
+                boolean sectionBFirst = matchingRows != null && automaton == null
+                                        && !(blkPos == firstBlockPos && lower != null)
+                                        && !(blkPos == lastBlockPos && upper != null);
+                if (sectionBFirst)
+                {
+                    V10BlockCodec.readSectionBOnly(termsCursor, blkPos, meta.blocksEnd, view);
+                    secALoaded = false;
+                }
+                else if (!meta.isNumeric && automaton != null)
+                {
                     V10BlockCodec.readSectionAOnly(termsCursor, blkPos, meta.blocksEnd, meta.compression, view);
+                    secALoaded = true;
+                }
                 else
+                {
                     V10BlockCodec.readBlock(termsCursor, blkPos, meta.blocksEnd, meta.compression, view);
+                    secALoaded = true;
+                }
 
                 if (candidateOffsets == null)
                 {
@@ -2085,7 +2396,12 @@ public final class V10DictionaryReader implements Closeable
 
                 int fromIdx;
                 int toIdx;
-                if (meta.isNumeric)
+                if (sectionBFirst)
+                {
+                    fromIdx = 0;
+                    toIdx = view.entryCount;
+                }
+                else if (meta.isNumeric)
                 {
                     fromIdx = (blkPos == firstBlockPos && lower != null)
                               ? V10NumericLeafBlock.findLowerBound(view.secABuf, view.secAOff, view.secALen, view.entryCount,
@@ -2111,7 +2427,31 @@ public final class V10DictionaryReader implements Closeable
                 if (fromIdx >= toIdx)
                     continue;
 
-                if (meta.isNumeric)
+                if (matchingRows != null)
+                {
+                    if (!meta.isNumeric && automaton != null)
+                    {
+                        stringCursor.reset(view.secABuf, view.secAOff, view.secALen, view.entryCount,
+                                           view.flags, fromIdx, toIdx, ascending, termsPath);
+                        secBReady = false;
+                    }
+                    else
+                    {
+                        if (secALoaded)
+                        {
+                            if (meta.isNumeric)
+                                numericCursor.reset(view.secABuf, view.secAOff, view.secALen, view.entryCount, meta.fixedValueLength, termsPath);
+                            else
+                                stringCursor.reset(view.secABuf, view.secAOff, view.secALen, view.entryCount,
+                                                   view.flags, fromIdx, toIdx, ascending, termsPath);
+                        }
+                        secBCursor.reset(view.secBBuf, view.secBOff, view.secBLen, view.entryCount, view.flags, termsPath);
+                        secBReady = true;
+                        numCursorIdx = ascending ? fromIdx : toIdx - 1;
+                        numEndIdx = ascending ? toIdx : fromIdx;
+                    }
+                }
+                else if (meta.isNumeric)
                 {
                     numericCursor.reset(view.secABuf, view.secAOff, view.secALen, view.entryCount, meta.fixedValueLength, termsPath);
                     numCursorIdx = ascending ? fromIdx : toIdx - 1;
@@ -2134,6 +2474,10 @@ public final class V10DictionaryReader implements Closeable
             if (iterClosed)
                 return;
             iterClosed = true;
+            if (secBCursor != null)
+                secBCursor.clear();
+            if (secBEntry != null)
+                secBEntry.clear();
             FileUtils.closeQuietly(currentPostings, view, termsSource);
         }
     }

@@ -97,6 +97,7 @@ import org.apache.cassandra.index.sai.SSTableIndex;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.disk.format.IndexFeatureSet;
 import org.apache.cassandra.index.sai.disk.v1.Segment;
+import org.apache.cassandra.index.sai.disk.v10.V10LiteralIndexSearcher;
 import org.apache.cassandra.index.sai.disk.vector.VectorCompression;
 import org.apache.cassandra.index.sai.disk.vector.VectorMemtableIndex;
 import org.apache.cassandra.index.sai.iterators.KeyRangeCollectionIterator;
@@ -213,6 +214,9 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     private final Multimap<Pair<IndexContext, Pair<Expression, Plan.DataScope>>, KeyRangeIterator> keyIterators = ArrayListMultimap.create();
 
     private final Map<IndexContext, QueryView> queryViews = new HashMap<>();
+    private boolean queryViewsClosed;
+    @Nullable
+    private OrderedSSTables cachedV10OrderSSTables;
 
     @Nullable
     private KeyFilter keyFilter;
@@ -537,10 +541,14 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
             plan = origPlan.optimize();
 
         plan = plan.limitIntersectedClauses(optimizerOptions.intersectionClauseLimit());
+        if (optimizerOptions.queryOptimizationLevel() > 0)
+            plan = plan.replaceOverCapKeysSort();
 
         // Apply the hybrid sort-order override AFTER optimization, so the optimizer cannot undo it.
         // (The optimizer replaces any KeysSort back to a ScoredIndexScan for non-selective WHERE clauses.)
         plan = applyHybridSortOrderOverrideToRows(plan);
+        if (orderer != null)
+            v10FilteredOrderSSTables(orderer);
         queryContext.recordQueryPlan(origPlan, plan);
         originalPlan = origPlan;
         optimizedPlan = plan;
@@ -1279,7 +1287,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         try
         {
             maxKeys = orderer.isANN() || (ranges.size() == 1 && RangeUtil.coversFullRing(mergeRange))
-                      ? maxFilterThenSortKeys()
+                      ? configuredMaxFilterThenSortKeys()
                       : 0;
             primaryKeys = materializeKeys(source, maxKeys);
             if (primaryKeys != null)
@@ -1311,7 +1319,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
      * Returns {@link CassandraRelevantProperties#SAI_MAX_FILTER_THEN_SORT_KEYS}, or if it isn't set, the cap derived
      * from the maximum heap size and {@code concurrent_reads}.
      */
-    private static int maxFilterThenSortKeys()
+    private static int configuredMaxFilterThenSortKeys()
     {
         return CassandraRelevantProperties.SAI_MAX_FILTER_THEN_SORT_KEYS.getInt(maxFilterThenSortKeys(Runtime.getRuntime().maxMemory(),
                                                                                                       DatabaseDescriptor.getConcurrentReaders()));
@@ -1536,13 +1544,18 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
 
     private QueryView getOrderingQueryView()
     {
+        return getOrderingQueryView(orderer);
+    }
+
+    private QueryView getOrderingQueryView(Orderer ordering)
+    {
         try
         {
-            return getQueryView(orderer.context);
+            return getQueryView(ordering.context);
         }
         catch (QueryView.Builder.MissingIndexException e)
         {
-            if (orderer.context.isDropped())
+            if (ordering.context.isDropped())
                 throw invalidRequest(TopKProcessor.INDEX_MAY_HAVE_BEEN_DROPPED);
             else
                 throw new IllegalStateException("Index not found but hasn't been dropped", e);
@@ -1915,6 +1928,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         }
         finally
         {
+            queryViewsClosed = true;
             Iterator<Map.Entry<IndexContext, QueryView>> entries = queryViews.entrySet().iterator();
             while (entries.hasNext())
             {
@@ -2158,5 +2172,54 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
             sum += fraction;
         }
         return union ? Math.min(1.0 - selectivity, sum / minimum) : Math.min(1.0, selectivity);
+    }
+
+    @Override
+    public int maxFilterThenSortKeys()
+    {
+        return (orderer != null && orderer.isANN()) || (ranges.size() == 1 && RangeUtil.coversFullRing(mergeRange))
+               ? configuredMaxFilterThenSortKeys()
+               : Integer.MAX_VALUE;
+    }
+
+    @Override
+    public OrderedSSTables v10FilteredOrderSSTables(Orderer ordering)
+    {
+        if (ordering.isANN() || ordering.isBM25() || ordering.isGeo())
+            return OrderedSSTables.NONE;
+        if (ordering == orderer && cachedV10OrderSSTables != null)
+            return cachedV10OrderSSTables;
+        if (queryViewsClosed)
+            return OrderedSSTables.NONE;
+        QueryView view = getOrderingQueryView(ordering);
+        int totalTables = view.sstableIndexes.size();
+        int jaTables = 0;
+        for (SSTableIndex index : view.sstableIndexes)
+        {
+            if (!index.getVersion().onOrAfter(Version.JA))
+                continue;
+            if (ordering.isLiteral() && !hasCompletePostings(ordering.context, index))
+                continue;
+            jaTables++;
+        }
+        OrderedSSTables counts = new OrderedSSTables(jaTables, totalTables);
+        if (ordering == orderer)
+            cachedV10OrderSSTables = counts;
+        return counts;
+    }
+
+    private static boolean hasCompletePostings(IndexContext context, SSTableIndex index)
+    {
+        if (index.isEmpty())
+            return true;
+        List<Segment> segments = index.getSegments();
+        if (segments.isEmpty())
+            return false;
+        for (Segment segment : segments)
+        {
+            if (!V10LiteralIndexSearcher.hasCompletePostings(context, segment.metadata))
+                return false;
+        }
+        return true;
     }
 }

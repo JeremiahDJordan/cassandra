@@ -129,6 +129,12 @@ public class V10SkinnyPrimaryKeyMap implements PrimaryKeyMap
         }
 
         @Override
+        public Object rowIdSpace()
+        {
+            return sstableId;
+        }
+
+        @Override
         public long count()
         {
             return count;

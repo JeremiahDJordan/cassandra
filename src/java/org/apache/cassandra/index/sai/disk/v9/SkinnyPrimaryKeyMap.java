@@ -160,6 +160,12 @@ public class SkinnyPrimaryKeyMap implements PrimaryKeyMap
         }
 
         @Override
+        public Object rowIdSpace()
+        {
+            return rowIdSpace;
+        }
+
+        @Override
         public long count()
         {
             return count;

@@ -27,9 +27,11 @@ import javax.annotation.Nullable;
 
 import com.google.common.base.MoreObjects;
 import io.netty.util.concurrent.FastThreadLocal;
+import org.agrona.collections.IntArrayList;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.index.FeatureNeedsIndexRebuildException;
@@ -49,11 +51,14 @@ import org.apache.cassandra.index.sai.disk.v1.PerIndexFiles;
 import org.apache.cassandra.index.sai.disk.v1.SegmentMetadata;
 import org.apache.cassandra.index.sai.disk.v10.dict.V10DictionaryReader;
 import org.apache.cassandra.index.sai.disk.v10.postings.V10PostingList;
+import org.apache.cassandra.index.sai.disk.v10.postings.V10PostingsWriter;
+import org.apache.cassandra.index.sai.disk.v2.PrimaryKeyWithSource;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
 import org.apache.cassandra.index.sai.metrics.MulticastQueryEventListeners;
 import org.apache.cassandra.index.sai.metrics.QueryEventListener;
 import org.apache.cassandra.index.sai.plan.Expression;
 import org.apache.cassandra.index.sai.plan.Orderer;
+import org.apache.cassandra.index.sai.plan.Plan;
 import org.apache.cassandra.index.sai.plan.QueryController;
 import org.apache.cassandra.index.sai.utils.AutomatonQueries;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
@@ -70,6 +75,7 @@ import org.apache.cassandra.utils.FastByteOperations;
 import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.bytecomparable.ByteSourceInverse;
+import org.apache.lucene.util.BitSet;
 import org.apache.lucene.util.SparseFixedBitSet;
 import org.apache.lucene.util.automaton.CompiledAutomaton;
 
@@ -83,6 +89,7 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
 {
     private static final Logger logger = LoggerFactory.getLogger(MethodHandles.lookup().lookupClass());
     private static final int SCRATCH_TERM_LIMIT = 4096;
+    private static final int SMALL_CANDIDATE_KEYS_LIMIT = 4 * V10PostingsWriter.BP128_SIZE;
     private static final FastThreadLocal<byte[]> DIRECT_TERM_SCRATCH = new FastThreadLocal<byte[]>()
     {
         @Override
@@ -97,6 +104,7 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
     private final Version version;
     private final ByteComparable.Version encodingVersion;
     private final boolean isRawLiteral;
+    private final boolean hasCompletePostings;
     private final SSTableReader sstable;
     @Nullable
     private final SegmentMetadata.ComponentMetadata docLengthsMeta;
@@ -131,6 +139,23 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
         }
         this.reader = openedReader;
         this.docLengths = openedDocLengths;
+        this.hasCompletePostings = hasCompletePostings(indexContext, segmentMetadata)
+                                   && openedReader.meta().postingCount >= segmentMetadata.numRows;
+    }
+
+    /**
+     * Returns whether every non-null value in the segment is present in the dictionary postings.
+     * Single-valued non-tokenizing literal columns count every non-null cell in {@code numRows}
+     * and only indexed terms in {@code totalTermCount}, so equal counts guarantee no oversized
+     * or otherwise unindexed term was dropped.
+     */
+    public static boolean hasCompletePostings(IndexContext indexContext, SegmentMetadata segmentMetadata)
+    {
+        if (segmentMetadata.numRows < 0 || segmentMetadata.totalTermCount != segmentMetadata.numRows)
+            return false;
+        if (TypeUtil.skipsEmptyValue(indexContext.getValidator()))
+            return false;
+        return indexContext.supports(Operator.ORDER_BY_ASC) || indexContext.supports(Operator.NORMALIZED_ASC);
     }
 
     @Override
@@ -609,11 +634,102 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
     @Override
     public CloseableIterator<PrimaryKeyWithSortKey> orderResultsBy(SSTableReader sstableReader, QueryContext queryContext, List<PrimaryKey> keys, Orderer orderer, int limit) throws IOException
     {
-        if (!orderer.isBM25())
-            return super.orderResultsBy(sstableReader, queryContext, keys, orderer, limit);
         if (keys.isEmpty())
             return CloseableIterator.emptyIterator();
-        return orderByBM25(orderer, queryContext, limit, keys, null);
+        if (orderer.isBM25())
+            return orderByBM25(orderer, queryContext, limit, keys, null);
+        if (!hasCompletePostings)
+            return super.orderResultsBy(sstableReader, queryContext, keys, orderer, limit);
+        if (reader.meta().postingCount == 0)
+            return CloseableIterator.emptyIterator();
+        if (!isOrderedWalkCheaper(keys.size(), limit))
+            return super.orderResultsBy(sstableReader, queryContext, keys, orderer, limit);
+
+        Object rowIdSpace = primaryKeyMapFactory.rowIdSpace();
+        int ownSegmentCount = 0;
+        int foreignSourceCount = 0;
+        int nonSourceCount = 0;
+        if (rowIdSpace != null)
+        {
+            for (int i = 0; i < keys.size(); i++)
+            {
+                queryContext.checkpointPeriodically(i);
+                PrimaryKey key = keys.get(i);
+                if (key instanceof PrimaryKeyWithSource)
+                {
+                    PrimaryKeyWithSource pkws = (PrimaryKeyWithSource) key;
+                    if (pkws.hasRowIdsOf(rowIdSpace))
+                    {
+                        long row = pkws.getSourceRowId();
+                        if (row >= metadata.minSSTableRowId && row <= metadata.maxSSTableRowId)
+                            ownSegmentCount++;
+                    }
+                    else
+                    {
+                        foreignSourceCount++;
+                    }
+                }
+                else
+                {
+                    nonSourceCount++;
+                }
+            }
+            if (foreignSourceCount == 0 && nonSourceCount == 0 && ownSegmentCount == 0)
+                return CloseableIterator.emptyIterator();
+            // Keys from other SSTables are excluded from this small-list pre-check, bounding cross-SSTable partial updates to at most SMALL_CANDIDATE_KEYS_LIMIT cell reads.
+            if (keys.size() <= SMALL_CANDIDATE_KEYS_LIMIT && !isOrderedWalkCheaper(ownSegmentCount + nonSourceCount, limit))
+                return super.orderResultsBy(sstableReader, queryContext, keys, orderer, limit);
+        }
+
+        IntArrayList rowsOfSegment = new IntArrayList();
+        List<PrimaryKey> keysOfSegment = new ArrayList<>(rowIdSpace != null && foreignSourceCount == 0 && nonSourceCount == 0 ? ownSegmentCount : keys.size());
+        if (rowIdSpace != null && foreignSourceCount == 0 && nonSourceCount == 0)
+        {
+            for (int i = 0; i < keys.size(); i++)
+            {
+                queryContext.checkpointPeriodically(i);
+                PrimaryKeyWithSource pkws = (PrimaryKeyWithSource) keys.get(i);
+                long row = pkws.getSourceRowId();
+                if (row >= metadata.minSSTableRowId && row <= metadata.maxSSTableRowId)
+                {
+                    rowsOfSegment.addInt(metadata.toSegmentRowId(row));
+                    keysOfSegment.add(pkws);
+                }
+            }
+        }
+        else
+        {
+            try (PrimaryKeyMap primaryKeyMap = primaryKeyMapFactory.newPerSSTablePrimaryKeyMap())
+            {
+                for (int i = 0; i < keys.size(); i++)
+                {
+                    queryContext.checkpoint();
+                    PrimaryKey key = keys.get(i);
+                    long row = primaryKeyMap.exactRowIdOrInvertedCeiling(key);
+                    if (row >= metadata.minSSTableRowId && row <= metadata.maxSSTableRowId)
+                    {
+                        rowsOfSegment.addInt(metadata.toSegmentRowId(row));
+                        keysOfSegment.add(key);
+                    }
+                }
+            }
+        }
+        if (keysOfSegment.isEmpty())
+            return CloseableIterator.emptyIterator();
+        if (!isOrderedWalkCheaper(keysOfSegment.size(), limit))
+            return super.orderResultsBy(sstableReader, queryContext, keysOfSegment, orderer, limit);
+
+        BitSet rows = new SparseFixedBitSet(1 + metadata.toSegmentRowId(metadata.maxSSTableRowId));
+        for (int i = 0; i < rowsOfSegment.size(); i++)
+            rows.set(rowsOfSegment.getInt(i));
+        return toMetaSortedIterator(reader.orderedPostings(null, true, null, true, null, orderer.isAscending(),
+                                                           queryContext, orderer.resumeTerm, resumeRow(orderer), rows), queryContext);
+    }
+
+    private boolean isOrderedWalkCheaper(int rows, int limit)
+    {
+        return Plan.CostCoefficients.v10OrderedWalkCost(rows, limit, reader.meta().postingCount, 1)
+               < Plan.CostCoefficients.orderedReadCost(rows);
     }
 
     // The filter and the indexed text can come from different sources. Map the merged candidate keys

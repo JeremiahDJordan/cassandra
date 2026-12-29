@@ -62,6 +62,7 @@ import org.apache.cassandra.index.sai.disk.v10.dict.V10BlockCodec;
 import org.apache.cassandra.index.sai.disk.v10.dict.V10DictionaryReader;
 import org.apache.cassandra.index.sai.disk.v10.dict.V10DictionaryWriter;
 import org.apache.cassandra.index.sai.disk.v10.dict.V10PageCursor;
+import org.apache.cassandra.index.sai.disk.v10.dict.V10SectionB;
 import org.apache.cassandra.index.sai.disk.v10.dict.V10SegmentMeta;
 import org.apache.cassandra.index.sai.disk.v10.dict.V10StringLeafBlock;
 import org.apache.cassandra.index.sai.geo.GeoKeyRanges;
@@ -86,9 +87,12 @@ import org.apache.cassandra.schema.CompressionParams;
 import org.apache.cassandra.utils.ByteArrayUtil;
 import org.apache.cassandra.utils.CloseableIterator;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
+import org.apache.cassandra.utils.bytecomparable.ByteSourceInverse;
 import org.apache.cassandra.utils.vint.VIntCoding;
 import org.apache.lucene.index.CorruptIndexException;
 import org.apache.lucene.util.automaton.Automata;
+import org.apache.lucene.util.BitSet;
+import org.apache.lucene.util.SparseFixedBitSet;
 import org.apache.lucene.util.automaton.CompiledAutomaton;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -1499,6 +1503,227 @@ public class V10DictionaryTest
         while ((r = pl.nextPosting()) != PostingList.END_OF_STREAM)
             out.add(r);
         return out;
+    }
+
+    @Test
+    public void testOrderedPostingsWithMatchingRows() throws IOException
+    {
+        // Numeric 8-byte segment with singletons, inline lists, and multi-block external postings across multiple leaf blocks
+        {
+            IndexContext ctx = SAITester.createIndexContext("num_filtered_order", LongType.instance);
+            IndexComponents.ForWrite writeComps = newWriteComponents(ctx);
+            int maxRow = 20_000;
+            TreeMap<Long, int[]> oracle = new TreeMap<>();
+            int nextRow = 1;
+            for (long val = 0; val < 400; val++)
+            {
+                int count;
+                if (val % 50 == 0)
+                    count = 400; // external multi-block (>128)
+                else if (val % 5 == 0)
+                    count = 12; // inline list
+                else
+                    count = 1; // singleton
+                int[] rows = new int[count];
+                for (int j = 0; j < count; j++)
+                {
+                    rows[j] = nextRow;
+                    nextRow += 1 + (j % 3);
+                }
+                if (rows[count - 1] >= maxRow)
+                    maxRow = rows[count - 1] + 10;
+                oracle.put(val, rows);
+            }
+
+            SegmentMetadata.ComponentMetadataMap metas;
+            try (V10IndexOutputs outputs = new V10IndexOutputs(writeComps);
+                 V10DictionaryWriter writer = new V10DictionaryWriter(outputs, true, false, Long.BYTES, null, Integer.MAX_VALUE, oracle.size()))
+            {
+                byte[] buf = new byte[Long.BYTES];
+                for (Map.Entry<Long, int[]> e : oracle.entrySet())
+                {
+                    ByteArrayUtil.putLong(buf, 0, e.getKey() ^ Long.MIN_VALUE);
+                    writer.addRaw(buf, 0, Long.BYTES, e.getValue(), null, e.getValue().length);
+                }
+                metas = writer.complete();
+                outputs.finish();
+            }
+
+            SparseFixedBitSet sparse = new SparseFixedBitSet(maxRow);
+            for (int r = 100; r < maxRow; r += 37)
+                sparse.set(r);
+            SparseFixedBitSet empty = new SparseFixedBitSet(maxRow);
+            SparseFixedBitSet single = new SparseFixedBitSet(maxRow);
+            int singleRow = oracle.get(150L)[200];
+            single.set(singleRow);
+
+            byte[] lo = new byte[Long.BYTES];
+            byte[] hi = new byte[Long.BYTES];
+            ByteArrayUtil.putLong(lo, 0, 50L ^ Long.MIN_VALUE);
+            ByteArrayUtil.putLong(hi, 0, 300L ^ Long.MIN_VALUE);
+            byte[] resume = new byte[Long.BYTES];
+            ByteArrayUtil.putLong(resume, 0, 150L ^ Long.MIN_VALUE);
+            int resumeRow = oracle.get(150L)[150];
+
+            try (V10DictionaryReader reader = openReader(ctx, writeComps, metas, false))
+            {
+                for (boolean asc : new boolean[]{ true, false })
+                {
+                    assertThat(drainOrdered(reader.orderedPostings(null, true, null, true, null, asc, queryContext(), null, 0, empty)))
+                        .isEmpty();
+
+                    assertFilteredOrderedMatchesOracle(reader, null, true, null, true, null, asc, null, 0, sparse);
+                    assertFilteredOrderedMatchesOracle(reader, null, true, null, true, null, asc, null, 0, single);
+                    assertFilteredOrderedMatchesOracle(reader, lo, true, hi, false, null, asc, null, 0, sparse);
+                    assertFilteredOrderedMatchesOracle(reader, lo, false, hi, true, null, asc, resume, resumeRow, sparse);
+                    assertFilteredOrderedMatchesOracle(reader, null, true, null, true, null, asc, resume, Integer.MAX_VALUE, sparse);
+                }
+            }
+        }
+
+        // Compressed string segment with singletons, inline lists, external multi-block postings, and LIKE automaton
+        {
+            IndexContext ctx = SAITester.createIndexContext("str_filtered_order", UTF8Type.instance);
+            IndexComponents.ForWrite writeComps = newWriteComponents(ctx);
+            int maxRow = 20_000;
+            TreeMap<String, int[]> oracle = new TreeMap<>();
+            int nextRow = 1;
+            for (int i = 0; i < 400; i++)
+            {
+                String term = String.format("term_%04d_%s", i, i % 7 == 0 ? "hit" : "miss");
+                int count = (i % 60 == 0) ? 350 : (i % 4 == 0 ? 10 : 1);
+                int[] rows = new int[count];
+                for (int j = 0; j < count; j++)
+                {
+                    rows[j] = nextRow;
+                    nextRow += 1 + (j % 2);
+                }
+                if (rows[count - 1] >= maxRow)
+                    maxRow = rows[count - 1] + 10;
+                oracle.put(term, rows);
+            }
+
+            SegmentMetadata.ComponentMetadataMap metas;
+            try (V10IndexOutputs outputs = new V10IndexOutputs(writeComps);
+                 V10DictionaryWriter writer = new V10DictionaryWriter(outputs, false, false, 0, CompressionParams.lz4(), Integer.MAX_VALUE, oracle.size()))
+            {
+                for (Map.Entry<String, int[]> e : oracle.entrySet())
+                {
+                    byte[] bytes = e.getKey().getBytes(StandardCharsets.UTF_8);
+                    writer.addRaw(bytes, 0, bytes.length, e.getValue(), null, e.getValue().length);
+                }
+                metas = writer.complete();
+                outputs.finish();
+            }
+
+            SparseFixedBitSet sparse = new SparseFixedBitSet(maxRow);
+            for (int r = 50; r < maxRow; r += 29)
+                sparse.set(r);
+            byte[] lo = "term_0060_hit".getBytes(StandardCharsets.UTF_8);
+            byte[] hi = "term_0320_miss".getBytes(StandardCharsets.UTF_8);
+            byte[] resume = "term_0180_miss".getBytes(StandardCharsets.UTF_8);
+            int resumeRow = oracle.get("term_0180_miss")[120];
+            CompiledAutomaton suffixAuto = LikePatterns.suffixAutomaton("hit");
+
+            try (V10DictionaryReader reader = openReader(ctx, writeComps, metas, false))
+            {
+                for (boolean asc : new boolean[]{ true, false })
+                {
+                    assertFilteredOrderedMatchesOracle(reader, null, true, null, true, null, asc, null, 0, sparse);
+                    assertFilteredOrderedMatchesOracle(reader, lo, true, hi, true, null, asc, null, 0, sparse);
+                    assertFilteredOrderedMatchesOracle(reader, lo, true, hi, true, null, asc, resume, resumeRow, sparse);
+                    assertFilteredOrderedMatchesOracle(reader, null, true, null, true, suffixAuto, asc, null, 0, sparse);
+                    assertFilteredOrderedMatchesOracle(reader, lo, true, hi, true, suffixAuto, asc, null, 0, sparse);
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testMalformedSplitSlotCountsRejected()
+    {
+        // Construct a split-slot Section B where header counts declare 0 for a tag referenced in the tag bitmap.
+        for (int badTag : new int[]{ V10SectionB.TAG_SINGLETON_FREQ1, V10SectionB.TAG_INLINE_LIST, V10SectionB.TAG_EXTERNAL_LIST })
+        {
+            int entryCount = 2;
+            int singCnt = badTag == V10SectionB.TAG_SINGLETON_FREQ1 ? 0 : 1;
+            int inlCnt = badTag == V10SectionB.TAG_INLINE_LIST ? 0 : 1;
+            int extCnt = entryCount - singCnt - inlCnt;
+            int flags = V10BlockCodec.FLAG_SPLIT_SLOTS;
+
+            ByteBuffer buf = ByteBuffer.allocate(64);
+            // Tag bitmap: entry 0 and entry 1 both carry badTag while its split-slot count is 0.
+            buf.put((byte) ((badTag & 3) | ((badTag & 3) << 2)));
+            buf.put((byte) 0); // singW=1, inlW=1
+            buf.putShort((short) singCnt);
+            buf.putShort((short) inlCnt);
+            buf.putShort((short) extCnt);
+            for (int i = 0; i < singCnt; i++)
+                buf.put((byte) 1);
+            for (int i = 0; i < inlCnt; i++)
+                buf.put((byte) 0);
+            for (int i = 0; i < extCnt; i++)
+            {
+                buf.putLong(0L);
+                buf.putLong(8L);
+                buf.putInt(1);
+            }
+            buf.put((byte) 1); // minimal inline pool byte
+            int len = buf.position();
+            buf.flip();
+
+            V10SectionB.BlockCursor cursor = new V10SectionB.BlockCursor();
+            V10SectionB.EntryDescriptor entry = new V10SectionB.EntryDescriptor();
+            assertThatThrownBy(() -> {
+                cursor.reset(buf, 0, len, entryCount, flags, "malformed");
+                cursor.readEntry(entryCount - 1, entry);
+            }).isInstanceOf(CorruptIndexException.class);
+        }
+    }
+
+    private static void assertFilteredOrderedMatchesOracle(V10DictionaryReader reader,
+                                                           byte[] lo,
+                                                           boolean loInc,
+                                                           byte[] hi,
+                                                           boolean hiInc,
+                                                           CompiledAutomaton auto,
+                                                           boolean asc,
+                                                           byte[] resumeTerm,
+                                                           int resumeRow,
+                                                           BitSet matchingRows) throws IOException
+    {
+        List<Integer> expectedRows = new ArrayList<>();
+        List<byte[]> expectedTerms = new ArrayList<>();
+        try (CloseableIterator<RowIdWithByteComparable> it = reader.orderedPostings(lo, loInc, hi, hiInc, auto, asc, queryContext(), resumeTerm, resumeRow))
+        {
+            while (it.hasNext())
+            {
+                RowIdWithByteComparable item = it.next();
+                int rowId = item.getSegmentRowId();
+                if (rowId >= 0 && rowId < matchingRows.length() && matchingRows.get(rowId))
+                {
+                    expectedRows.add(rowId);
+                    expectedTerms.add(ByteSourceInverse.readBytes(item.term().asComparableBytes(ByteComparable.Version.OSS50)));
+                }
+            }
+        }
+
+        List<Integer> actualRows = new ArrayList<>();
+        List<byte[]> actualTerms = new ArrayList<>();
+        try (CloseableIterator<RowIdWithByteComparable> it = reader.orderedPostings(lo, loInc, hi, hiInc, auto, asc, queryContext(), resumeTerm, resumeRow, matchingRows))
+        {
+            while (it.hasNext())
+            {
+                RowIdWithByteComparable item = it.next();
+                actualRows.add(item.getSegmentRowId());
+                actualTerms.add(ByteSourceInverse.readBytes(item.term().asComparableBytes(ByteComparable.Version.OSS50)));
+            }
+        }
+
+        assertThat(actualRows).isEqualTo(expectedRows);
+        assertThat(actualTerms).hasSameSizeAs(expectedTerms);
+        for (int i = 0; i < expectedTerms.size(); i++)
+            assertThat(actualTerms.get(i)).isEqualTo(expectedTerms.get(i));
     }
 
     private static List<Integer> drainOrdered(CloseableIterator<RowIdWithByteComparable> it)
