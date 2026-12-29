@@ -70,6 +70,7 @@ import org.apache.cassandra.io.sstable.SequenceBasedSSTableId;
 import org.apache.cassandra.io.sstable.UUIDBasedSSTableId;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.sstable.format.Version;
 import org.apache.cassandra.io.sstable.format.big.BigFormat;
 import org.apache.cassandra.io.sstable.format.big.BigFormat.Components;
 import org.apache.cassandra.io.sstable.format.big.BigTableReader;
@@ -1301,8 +1302,8 @@ public class LogTransactionTest extends AbstractTransactionalTest
     }
 
     /**
-     * An earlier major version compares the time of all files but the stats file. Here an index file is the newest of
-     * them, so a node that can go back to that version writes its time. Every mode reads the records of all the others.
+     * A node that can go back to an earlier major version writes the time that this version compares, that of all files
+     * or of all but the stats file. Every mode reads the records of all the others.
      */
     @Test
     public void testTimeOfARecordByCompatibilityMode() throws IOException
@@ -1312,7 +1313,8 @@ public class LogTransactionTest extends AbstractTransactionalTest
         {
             for (StorageCompatibilityMode mode : new StorageCompatibilityMode[]{ CASSANDRA_4, HCD_1, UPGRADING, NONE })
             {
-                boolean canGoBack = mode != UPGRADING && mode != NONE;
+                // DataStax 4.0 compares the time of all files
+                Component newest = mode == HCD_1 ? Components.STATS : mode == CASSANDRA_4 ? INDEX_FILE : Components.DATA;
                 for (StorageCompatibilityMode modeOfStart : StorageCompatibilityMode.values())
                 {
                     DatabaseDescriptor.setStorageCompatibilityMode(mode);
@@ -1322,12 +1324,64 @@ public class LogTransactionTest extends AbstractTransactionalTest
                                                     write(sstable, -60, Components.TOC);
                                                     write(sstable, -45, INDEX_FILE);
                                                     write(sstable, -30, Components.STATS);
-                                                    assertEquals(sstable.descriptor.fileFor(canGoBack ? INDEX_FILE : Components.DATA).lastModified(),
+                                                    assertEquals(sstable.descriptor.fileFor(newest).lastModified(),
                                                                  LogRecord.make(LogRecord.Type.REMOVE, sstable).updateTime);
                                                 },
                                                 sstable -> DatabaseDescriptor.setStorageCompatibilityMode(modeOfStart),
                                                 false, true);
                 }
+            }
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(modeBefore);
+        }
+    }
+
+    /**
+     * DataStax 4.0 writes the version without the format, also of a BTI sstable, and ignores a log with another name.
+     */
+    @Test
+    public void testNameOfALogByCompatibilityMode()
+    {
+        StorageCompatibilityMode modeBefore = DatabaseDescriptor.getStorageCompatibilityMode();
+        Version version = BtiFormat.getInstance().getVersion("cc");
+        TimeUUID id = TimeUUID.Generator.nextTimeUUID();
+        try
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(HCD_1);
+            assertEquals("cc_txn_flush_" + id + ".log", LogFile.fileName(version, OperationType.FLUSH, id));
+
+            DatabaseDescriptor.setStorageCompatibilityMode(UPGRADING);
+            assertEquals("bti-cc_txn_flush_" + id + ".log", LogFile.fileName(version, OperationType.FLUSH, id));
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(modeBefore);
+        }
+    }
+
+    /**
+     * In HCD_1 a record can have the time of the stats file, which can be written again later. The files with a number for
+     * an identifier could be those of another sstable that was restored. The time of a temporary file doesn't count.
+     */
+    @Test
+    public void testTimeOfTheStatsFileInHCD1() throws IOException
+    {
+        StorageCompatibilityMode modeBefore = DatabaseDescriptor.getStorageCompatibilityMode();
+        try
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(HCD_1);
+            for (SSTableId id : new SSTableId[]{ new UUIDBasedSSTableId(TimeUUID.Generator.nextTimeUUID()), new SequenceBasedSSTableId(0) })
+            {
+                testLeftoversWithIndexFiles(id,
+                                            sstable -> write(sstable, -60, Components.STATS),
+                                            sstable -> write(sstable, 60, Components.STATS),
+                                            false, id instanceof UUIDBasedSSTableId);
+                testLeftoversWithIndexFiles(id,
+                                            sstable -> write(sstable, -60, Components.STATS),
+                                            sstable -> assertTrue(sstable.descriptor.tmpFileFor(Components.STATS).createFileIfNotExists()),
+                                            false, true);
             }
         }
         finally
