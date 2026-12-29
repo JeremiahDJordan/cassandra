@@ -36,6 +36,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import com.codahale.metrics.Counter;
+import org.apache.cassandra.cache.ChunkCache;
 import org.apache.cassandra.concurrent.ScheduledExecutors;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.SystemKeyspace;
@@ -264,6 +265,9 @@ final class LogTransaction extends AbstractLogTransaction
                 logger.trace("Deleting {}", file);
 
             Files.delete(file.toPath());
+            // The files of custom components aren't among those that are invalidated with the sstable
+            if (DatabaseDescriptor.isDaemonInitialized() && ChunkCache.instance != null)
+                ChunkCache.instance.invalidateFile(file);
         }
         catch (NoSuchFileException e)
         {
