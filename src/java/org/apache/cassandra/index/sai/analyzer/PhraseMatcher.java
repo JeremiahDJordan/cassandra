@@ -1,0 +1,107 @@
+/*
+ * Copyright IBM Corp.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.cassandra.index.sai.analyzer;
+
+import org.agrona.collections.IntArrayList;
+
+/**
+ * The tokens of a phrase, which match by their positions in a text. The slop is that of Lucene's {@code PhraseQuery}, which is how many positions the shifts of the tokens
+ * from their offsets in the phrase can differ by. Repeated tokens share one array of positions but have separate offsets.
+ */
+public final class PhraseMatcher
+{
+    private final int slop;
+    private final IntArrayList termIds = new IntArrayList();
+    private final IntArrayList offsets = new IntArrayList();
+    // the preceding token of the same term, or -1
+    private final IntArrayList repeated = new IntArrayList();
+    // the last token of each term
+    private final IntArrayList lastTokens = new IntArrayList();
+
+    public PhraseMatcher(int slop)
+    {
+        this.slop = slop;
+    }
+
+    /**
+     * A token that repeats a term at the same offset is left out, as one occurrence satisfies both.
+     *
+     * @param termId the numbers of the terms begin with 0, in the order in which they are added first
+     * @param offset not before that of the token before it, and 0 for the first one
+     */
+    public void add(int termId, int offset)
+    {
+        if (termId == lastTokens.size())
+            lastTokens.addInt(-1);
+        int previous = lastTokens.getInt(termId);
+        if (previous >= 0 && offsets.getInt(previous) == offset)
+            return;
+        lastTokens.setInt(termId, termIds.size());
+        termIds.addInt(termId);
+        offsets.addInt(offset);
+        repeated.addInt(previous);
+    }
+
+    /**
+     * Whether each token has an occurrence, and a repeated token one of its own, so that the differences between the
+     * position of the occurrence and the offset of the token in the phrase are within the slop of each other.
+     *
+     * @param positions of each term, ascending, at least one
+     */
+    public boolean matches(int[][] positions)
+    {
+        // Each token takes its earliest occurrence from the start on. If that is too far from the start, all starts
+        // fail until it's within the slop, so the start and the cursors only move forward. Earlier tokens only need
+        // rechecking when one of them falls behind the new start. Without slop this looks for a start that all tokens
+        // line up with. Occurrences of one term can be taken in the order of its tokens, as swapping two of them
+        // doesn't narrow the range of the shifts.
+        int[] cursors = new int[termIds.size()];
+        long start = -offsets.getInt(offsets.size() - 1);
+        long minShift = Long.MAX_VALUE;
+        int i = 0;
+        while (i < cursors.length)
+        {
+            int[] occurrences = positions[termIds.getInt(i)];
+            int offset = offsets.getInt(i);
+            long minimum = start + offset;
+            int previous = repeated.getInt(i);
+            if (previous >= 0)
+                minimum = Math.max(minimum, occurrences[cursors[previous]] + 1L);
+            while (occurrences[cursors[i]] < minimum)
+            {
+                cursors[i]++;
+                if (cursors[i] == occurrences.length)
+                    return false;
+            }
+            long shift = (long) occurrences[cursors[i]] - offset;
+            long earliestStart = shift - slop;
+            if (earliestStart > start)
+            {
+                start = earliestStart;
+                if (minShift < earliestStart)
+                {
+                    minShift = Long.MAX_VALUE;
+                    i = 0;
+                    continue;
+                }
+            }
+            minShift = Math.min(minShift, shift);
+            i++;
+        }
+        return true;
+    }
+}

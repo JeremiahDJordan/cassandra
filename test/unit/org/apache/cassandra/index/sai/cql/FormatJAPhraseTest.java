@@ -37,6 +37,7 @@ import org.apache.cassandra.gms.FakePeer;
 import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.index.sai.SAIUtil;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
+import org.apache.cassandra.index.sai.analyzer.PhraseModel;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.v10.postings.V10PostingsWriter;
 import org.apache.cassandra.locator.InetAddressAndPort;
@@ -116,13 +117,13 @@ public class FormatJAPhraseTest extends SAITester
     {
         for (String phrase : new String[]{ "red shoe", "red red shoe", "rare rare", "unique suffix" })
         {
-            String[] terms = phrase.split(" ");
+            List<String> terms = List.of(phrase.split(" "));
             for (int slop : new int[]{ 0, 1, 2, 5 })
             {
                 List<Object[]> expected = new ArrayList<>();
                 for (int i = 0; i < bodies.length; i++)
                 {
-                    if (bodies[i] != null && contains(bodies[i].split(" "), terms, slop, 0, new int[terms.length]))
+                    if (bodies[i] != null && PhraseModel.contains(List.of(bodies[i].split(" ")), terms, slop))
                         expected.add(row(i));
                 }
                 String query = "\"" + phrase + "\"~" + slop;
@@ -130,24 +131,6 @@ public class FormatJAPhraseTest extends SAITester
                 assertRows(execute("SELECT COUNT(*) FROM %s WHERE body : ?", query), row((long) expected.size()));
             }
         }
-    }
-
-    // Tries every choice of a separate word for each term, whose shifts from their places in the phrase have to be
-    // within the slop of each other.
-    private static boolean contains(String[] words, String[] terms, int slop, int term, int[] chosen)
-    {
-        if (term == terms.length)
-            return true;
-        for (int i = 0; i < words.length; i++)
-        {
-            boolean allowed = words[i].equals(terms[term]);
-            for (int j = 0; allowed && j < term; j++)
-                allowed = chosen[j] != i && Math.abs((i - term) - (chosen[j] - j)) <= slop;
-            chosen[term] = i;
-            if (allowed && contains(words, terms, slop, term + 1, chosen))
-                return true;
-        }
-        return false;
     }
 
     @Test
