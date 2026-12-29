@@ -1277,7 +1277,7 @@ public class TextSegmentTest
                                                          .collect(Collectors.toList());
                                 for (int limit : new int[]{ 10, rows })
                                 {
-                                    Filter filter = new Filter(first, end, keptRows, keptRows, (end - first) / 4);
+                                    Filter filter = new Filter(first, end, keptRows);
                                     assertThat(hits(segment.ranked(ranked, null, arrays).best(limit, filter, null, new WorstScore(), UNLIMITED)))
                                               .as("%s, all: %s, rows %d to %d, the best %d", text, isAll, first, end, limit).isEqualTo(all.subList(0, Math.min(limit, all.size())));
                                     assertThat(filter.isListed).isTrue();
@@ -1334,6 +1334,43 @@ public class TextSegmentTest
     }
 
     /**
+     * Keeping both lists open avoids a jump back into each list for every group of filter rows.
+     */
+    @Test
+    public void testGroupsOfFilterRows() throws Exception
+    {
+        int rows = 20_000;
+        int[] kept = IntStream.range(0, rows).filter(row -> row % 2 == 0).toArray();
+        try (TextSegment segment = segment(Collections.nCopies(rows, "x y").stream()))
+        {
+            RankedText ranked = ranked(query("x y", true, false), false, segment);
+            RankedSegment search = segment.ranked(ranked, null, arrays);
+            long[] reopened = new long[1];
+            long[] shared = new long[1];
+            SearchLimit one = new SearchLimit()
+            {
+                @Override
+                public void spend(int steps)
+                {
+                    reopened[0] += steps;
+                }
+
+                @Override
+                public int maxOpenLists()
+                {
+                    return 1;
+                }
+            };
+            Filter filter = new Filter(0, rows, kept, kept, rows / 100);
+            List<Hit> expected = hits(search.best(10, filter, null, new WorstScore(), one));
+            assertThat(expected).hasSize(10);
+            filter.startAgain();
+            assertThat(hits(search.best(10, filter, null, new WorstScore(), steps -> shared[0] += steps))).isEqualTo(expected);
+            assertThat(shared[0]).isLessThan(reopened[0]);
+        }
+    }
+
+    /**
      * The filter keeps only the last few rows, after an empty first window.
      */
     @Test
@@ -1352,6 +1389,32 @@ public class TextSegmentTest
                           .extracting(hit -> hit.row).containsExactly(kept[0]);
                 int words = text.equals("x") ? 1 : 2;
                 assertThat(spent[0]).as(text).isLessThan(words * 4096 * SearchSteps.ENTRY);
+            }
+        }
+    }
+
+    /**
+     * Only the last third can match. Reading the filter first skips the entries of the word in the other two thirds.
+     */
+    @Test
+    public void testCostOfReadingTheFilterFirst() throws Exception
+    {
+        int third = 8192;
+        int rows = 3 * third;
+        int[] kept = IntStream.range(2 * third, rows).toArray();
+        try (TextSegment segment = segment(Collections.nCopies(rows, "x").stream()))
+        {
+            RankedText ranked = ranked(query("x", false, false), false, segment);
+            for (int cost : new int[]{ third, third + 1, 2 * third, 2 * third + 1 })
+            {
+                Filter filter = new Filter(0, rows, kept, kept, cost);
+                long[] spent = new long[1];
+                assertThat(hits(segment.ranked(ranked, null, arrays).best(rows, filter, null, new WorstScore(), steps -> spent[0] += steps)))
+                          .extracting(hit -> hit.row).containsExactlyElementsOf(IntStream.of(kept).boxed().collect(Collectors.toList()));
+                if (cost <= 2 * third)
+                    assertThat(spent[0]).as("cost %d", cost).isLessThan(rows * SearchSteps.RANKED_ENTRY / 2);
+                else
+                    assertThat(spent[0]).as("cost %d", cost).isGreaterThanOrEqualTo(rows * SearchSteps.RANKED_ENTRY);
             }
         }
     }
