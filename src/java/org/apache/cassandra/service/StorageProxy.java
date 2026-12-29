@@ -3000,19 +3000,22 @@ public class StorageProxy implements StorageProxyMBean
         if (DatabaseDescriptor.getPartitionDenylistEnabled() && DatabaseDescriptor.getDenylistReadsEnabled())
         {
             for (SinglePartitionReadCommand command : group.queries)
-            {
-                if (!partitionDenylist.isKeyPermitted(command.metadata().id, command.partitionKey().getKey()))
-                {
-                    denylistMetrics.incrementReadsRejected();
-                    throw new InvalidRequestException(String.format("Unable to read denylisted partition [0x%s] in %s/%s",
-                                                                    command.partitionKey().toString(), command.metadata().keyspace, command.metadata().name));
-                }
-            }
+                checkReadDenylist(command.metadata(), command.partitionKey());
         }
 
         return consistencyLevel.isSerialConsistency()
              ? readWithConsensus(group, consistencyLevel, clientState, requestTime, readTracker)
              : dispatchReadWithRetryOnDifferentSystem(group, consistencyLevel, ReadCoordinator.DEFAULT, requestTime, readTracker);
+    }
+
+    private static void checkReadDenylist(TableMetadata metadata, DecoratedKey key)
+    {
+        if (!partitionDenylist.isKeyPermitted(metadata.id, key.getKey()))
+        {
+            denylistMetrics.incrementReadsRejected();
+            throw new InvalidRequestException(String.format("Unable to read denylisted partition [0x%s] in %s/%s",
+                                                            key, metadata.keyspace, metadata.name));
+        }
     }
 
     public static boolean hasJoined()
@@ -3980,7 +3983,12 @@ public class StorageProxy implements StorageProxyMBean
 
     private static void rejectDenylistedRange(PartitionRangeReadCommand command)
     {
-        if (DatabaseDescriptor.getPartitionDenylistEnabled() && DatabaseDescriptor.getDenylistRangeReadsEnabled())
+        if (DatabaseDescriptor.getPartitionDenylistEnabled() && command.isLimitedToOnePartition())
+        {
+            if (DatabaseDescriptor.getDenylistReadsEnabled())
+                checkReadDenylist(command.metadata(), (DecoratedKey) command.dataRange().startKey());
+        }
+        else if (DatabaseDescriptor.getPartitionDenylistEnabled() && DatabaseDescriptor.getDenylistRangeReadsEnabled())
         {
             final int denylisted = partitionDenylist.getDeniedKeysInRangeCount(command.metadata().id, command.dataRange().keyRange());
             if (denylisted > 0)

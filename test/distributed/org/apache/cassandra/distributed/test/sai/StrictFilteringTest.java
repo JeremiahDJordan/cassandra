@@ -33,12 +33,15 @@ import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
+import org.apache.cassandra.service.StorageProxy;
 
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
 import static org.apache.cassandra.distributed.shared.AssertUtils.row;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertTrue;
 
 /**
  * This class contains a small set of hand-crafted tests that document corner cases around how SAI handles
@@ -56,6 +59,8 @@ public class StrictFilteringTest extends TestBaseImpl
     {
         CLUSTER = init(Cluster.build(2).withConfig(config -> SAIUtil.withNonStrictReplicaFiltering(config, true)
                                                                     .set("hinted_handoff_enabled", false)
+                                                                    .set("partition_denylist_enabled", true)
+                                                                    .set("denylist_range_reads_enabled", false)
                                                                     .with(GOSSIP).with(NETWORK)).start());
     }
 
@@ -102,6 +107,24 @@ public class StrictFilteringTest extends TestBaseImpl
         CLUSTER.get(1).nodetoolResult("repair", KEYSPACE).asserts().success();
         assertRows(CLUSTER.coordinator(1).execute(select, ConsistencyLevel.ONE), row(0, 1, 2));
         assertRows(CLUSTER.coordinator(1).execute(select, ConsistencyLevel.ALL), row(0, 1, 2));
+    }
+
+    @Test
+    public void testDenylistedPartition()
+    {
+        CLUSTER.schemaChange(withKeyspace("CREATE TABLE %s.denylisted (k int, c int, a int, b int, PRIMARY KEY (k, c))"));
+        CLUSTER.schemaChange(withKeyspace("CREATE INDEX ON %s.denylisted(a) USING 'sai'"));
+        CLUSTER.schemaChange(withKeyspace("CREATE INDEX ON %s.denylisted(b) USING 'sai'"));
+        SAIUtil.waitForIndexQueryableOnAllNodes(CLUSTER, KEYSPACE);
+
+        for (int k = 0; k < 2; k++)
+            CLUSTER.coordinator(1).execute(withKeyspace("INSERT INTO %s.denylisted(k, c, a, b) VALUES (?, 0, 1, 2)"), ConsistencyLevel.ALL, k);
+        assertTrue(CLUSTER.get(1).callOnInstance(() -> StorageProxy.instance.denylistKey(KEYSPACE, "denylisted", "0")));
+
+        String select = withKeyspace("SELECT k FROM %s.denylisted WHERE k = ? AND a = 1 AND b = 2");
+        assertThatThrownBy(() -> CLUSTER.coordinator(1).execute(select, ConsistencyLevel.ALL, 0))
+        .hasMessageContaining("Unable to read denylisted partition");
+        assertRows(CLUSTER.coordinator(1).execute(select, ConsistencyLevel.ALL, 1), row(1));
     }
 
     /**

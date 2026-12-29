@@ -19,7 +19,9 @@ import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 
+import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.db.ConsistencyLevel;
+import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.exceptions.UnavailableException;
 
 /**
@@ -34,13 +36,24 @@ public class GuardrailIntersectFilteringQueryTest extends GuardrailTester
     {
         // the reads need reconciliation only with several replicas
         schemaChange("ALTER KEYSPACE " + KEYSPACE + " WITH replication = {'class': 'SimpleStrategy', 'replication_factor': '2'}");
-        createTable("CREATE TABLE %s (k int, c int, st int static, a int, b int, s set<int>, PRIMARY KEY (k, c))");
+        createTable("CREATE TABLE %s (k int, c int, st int static, a int, b int, s set<int>, m map<text, int>, PRIMARY KEY (k, c))");
     }
 
     @After
     public void teardownTest()
     {
         schemaChange("ALTER KEYSPACE " + KEYSPACE + " WITH replication = {'class': 'SimpleStrategy', 'replication_factor': '1'}");
+    }
+
+    @Test
+    public void testLocalQuorumWithOneLocalReplica() throws Throwable
+    {
+        try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.DATACENTER_SKIP_NAME_VALIDATION, true))
+        {
+            schemaChange("ALTER KEYSPACE " + KEYSPACE + " WITH replication = {'class': 'NetworkTopologyStrategy', 'datacenter1': 1, 'datacenter2': 1}");
+            assertValid(() -> execute(userClientState, "SELECT * FROM %s WHERE a = 1 AND b = 2 ALLOW FILTERING", ConsistencyLevel.LOCAL_QUORUM));
+            assertWarns(() -> select("a = 1 AND b = 2"), WARNING);
+        }
     }
 
     @Test
@@ -59,6 +72,13 @@ public class GuardrailIntersectFilteringQueryTest extends GuardrailTester
         assertValid(() -> select("st = 1 OR a = 2"));
         assertValid(() -> select("s CONTAINS 1 OR s CONTAINS 2"));
         assertValid(() -> select("k = 1 AND (s CONTAINS 1 OR s CONTAINS 2)"));
+    }
+
+    @Test
+    public void testMapEntryBounds() throws Throwable
+    {
+        assertValid(() -> select("m['a'] > 1 AND m['a'] < 5"));
+        assertWarns(() -> select("m['a'] > 1 AND m['b'] < 5"), WARNING);
     }
 
     private void select(String where)

@@ -90,6 +90,7 @@ import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.DataRange;
 import org.apache.cassandra.db.DecoratedKey;
+import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.PartitionRangeReadQuery;
@@ -857,7 +858,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
         if (!table.isVirtual() && !SchemaConstants.isLocalSystemKeyspace(table.keyspace))
             rowFilter.validateForPeers(table.keyspace, options.getConsistency(), isFilteredBySAI(query));
 
-        guardIntersectFiltering(rowFilter, state);
+        guardIntersectFiltering(rowFilter, options.getConsistency(), state);
 
         query.validateSelectOptions(selectOptions, state, options.getConsistency());
         checkGroupByFunctionPeers(query, options.getConsistency());
@@ -1768,7 +1769,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
     public RowFilter getRowFilter(QueryOptions options, ClientState state, IndexRegistry indexRegistry) throws InvalidRequestException
     {
         RowFilter filter = restrictions.getRowFilter(indexRegistry, options, state, selectOptions);
-        guardIntersectFiltering(filter, state);
+        guardIntersectFiltering(filter, options.getConsistency(), state);
         return SystemKeyspacesFiltering.filter(filter, table, state);
     }
 
@@ -1776,9 +1777,10 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
      * Warns about, or rejects, filtering queries that intersect multiple mutable columns and need reconciliation at the
      * coordinator, as they might miss rows that were partially updated on different replicas (CASSANDRA-19489).
      */
-    private void guardIntersectFiltering(RowFilter filter, ClientState state)
+    private void guardIntersectFiltering(RowFilter filter, ConsistencyLevel consistency, ClientState state)
     {
-        if (filter.needsReconciliation() && filter.isMutableIntersection() && restrictions.needFiltering(table))
+        if (filter.needsReconciliation() && filter.isMutableIntersection() && restrictions.needFiltering(table)
+            && consistency.blockFor(Keyspace.open(table.keyspace).getReplicationStrategy()) > 1)
             Guardrails.intersectFilteringQueryEnabled.ensureEnabled(state);
     }
 
