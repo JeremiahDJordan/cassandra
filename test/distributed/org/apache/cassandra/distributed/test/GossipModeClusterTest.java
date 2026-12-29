@@ -476,6 +476,8 @@ public class GossipModeClusterTest extends TestBaseImpl
             GossipHelper.withProperty(CassandraRelevantProperties.OVERRIDE_DECOMMISSION, true, () -> cluster.get(2).startup());
             assertEquals(hostId, cluster.get(2).callOnInstance(() -> SystemKeyspace.getLocalHostId().toString()));
 
+            // node 1 ignores the gossip of a node that has left for 30 seconds
+            ClusterUtils.awaitRingJoin(cluster.get(1), cluster.get(2));
             writeWithHintForNode2(cluster, 2);
             await().atMost(2, MINUTES)
                    .untilAsserted(() -> assertRows(cluster.get(2).executeInternal(withKeyspace("SELECT k FROM %s.tbl WHERE k = 2")), row(2)));
