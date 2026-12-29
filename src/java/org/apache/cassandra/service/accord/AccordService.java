@@ -1233,12 +1233,13 @@ public class AccordService implements IAccordService, Shutdownable
             if (remote != null) // TODO (required): if remote.min > highestKnown + 1, should we decide if we need to truncate our local topologies? Probably not until startup has finished.
             {
                 // Accord needs consecutive epochs, so it waits for the missing ones forever if no other node has them either
-                if (highestKnown >= 0 && remote.min > highestKnown + 1 && !remote.topologies.isEmpty())
+                if (highestKnown >= 0 && remote.min > highestKnown + 1 && !forgetEpochsIfUnused())
                     logger.error("Accord has the epochs up to {} on this node, but the first node that answered only has those since {}. If no other node has the epochs " +
-                                 "between, Accord doesn't follow the cluster metadata on this node. That is expected in a recovery of the cluster metadata, until the state " +
-                                 "of Accord is removed on all nodes. If it was removed on all other nodes, it has to be removed on this one too, after nodetool drain and " +
-                                 "a stop. Don't remove it earlier, as it can have the only copy of writes. See \"Recovery of the cluster metadata\" in the documentation on operating Accord.",
-                                 highestKnown, remote.min);
+                                 "between, Accord doesn't follow the cluster metadata on this node, and transactions through it time out. That is expected in a recovery of the " +
+                                 "cluster metadata, until the state of Accord is removed on all nodes. If it was removed on all other nodes, it has to be removed on this one too, " +
+                                 "after nodetool drain and a stop. If this node had no ranges of tables with transactions when it was stopped, restart it once more after a few " +
+                                 "minutes, and remove the state if that doesn't help and it still has none. Don't remove it earlier, as it can have the only copy of writes. " +
+                                 "See \"Recovery of the cluster metadata\" in the documentation on operating Accord.", highestKnown, remote.min);
 
                 remote.forEach(node.topology()::reportTopology, remote.min, Integer.MAX_VALUE);
                 if (remote.current > highestKnown)
@@ -1279,6 +1280,17 @@ public class AccordService implements IAccordService, Shutdownable
         {
             throw new RuntimeException(e);
         }
+    }
+
+    /**
+     * If we have no ranges any more, we can start with the epochs that the other nodes still have, once we know from them
+     * that ours are retired
+     */
+    private boolean forgetEpochsIfUnused() throws InterruptedException
+    {
+        return topology().active().currentLocal().isEmpty() &&
+               WatermarkCollector.fetchAndReportWatermarksAsync(topology()).await(DatabaseDescriptor.getAccordRangeSyncPointTimeoutNanos(), NANOSECONDS) &&
+               topology().forgetEpochsIfUnused();
     }
 
     private void maybeReportMetadata(ClusterMetadata metadata)
