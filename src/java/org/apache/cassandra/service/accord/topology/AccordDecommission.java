@@ -46,7 +46,6 @@ import accord.topology.ActiveEpoch;
 import accord.topology.Shard;
 import accord.topology.Topology;
 import accord.topology.TopologyManager;
-import accord.topology.TopologyManager.RegainingEpochRange;
 import accord.utils.SortedArrays.SortedArrayList;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
@@ -102,14 +101,14 @@ public class AccordDecommission
 
     private static final String RESUME_MOVE = "Use nodetool move --resume to resume the move, or nodetool abortmove to abort it";
 
-    private static final String ALTER_ANYWAY = "To make the change without waiting, after which Accord transactions can fail until all replicas of these ranges " +
+    private static final String ALTER_ANYWAY = "To make the change without waiting, after which Accord transactions can fail until all replicas of Accord tables " +
                                                "have responded, restart this node with -D" + ALLOW_ALTER_RF_DURING_RANGE_MOVEMENT.getKey() + "=true";
 
     private static final String NOT_CHANGED = "The replication is not changed. ";
 
-    private static final String RETURNS_RANGES = "This change would return ranges of Accord tables to replicas whose earlier ownership of them is not retired yet. ";
+    private static final String RETURNS_RANGES = "This change would return ranges of Accord tables to replicas that owned them in an earlier epoch that Accord still keeps. ";
 
-    private static final String RANGES_GO_BACK = "Ranges {} go back to nodes that lost them after epoch {}, which has to be retired by all replicas first";
+    private static final String RANGES_GO_BACK = "Ranges {} go back to nodes that lost them. All replicas have to retire the earlier epochs first";
 
     // how long a replication change that returns no ranges waits for the other nodes
     private static final long MAX_NOTIFY_NANOS = TimeUnit.SECONDS.toNanos(2);
@@ -156,7 +155,7 @@ public class AccordDecommission
 
         Topology whileLeaving = AccordTopology.createAccordTopology(metadata.transformer().with(placements).build().metadata);
         checkCanBeMarked(metadata, whileLeaving, leaving);
-        List<Shard> shards = openShards(whileLeaving);
+        List<Shard> shards = keptShards(whileLeaving);
         SortedArrayList<Node.Id> unable = unableToRespond(metadata, shards);
         if (!unable.isEmpty())
             throw new IllegalStateException("Can't decommission. " + describe(metadata, shards, unable, wayOut()));
@@ -207,22 +206,40 @@ public class AccordDecommission
 
         TopologyManager topology = AccordService.instance().topology();
         awaitEpoch(topology, metadata.epoch.getEpoch());
-        RegainingEpochRange regaining = topology.computeRegaining(AccordTopology.createAccordTopology(metadata),
-                                                                  AccordTopology.createAccordTopology(operation.applyTo(metadata).success().metadata));
-        if (regaining == null)
+        Ranges returned = returnedRanges(AccordTopology.createAccordTopology(metadata),
+                                         AccordTopology.createAccordTopology(operation.applyTo(metadata).success().metadata));
+        if (returned.isEmpty())
         {
-            // the epoch can be retired here, but not yet on the nodes whose requests would be refused
+            // the epochs can be retired here, but not yet on the nodes whose requests would be refused
             notifyRetired();
             return;
         }
 
-        logger.info(RANGES_GO_BACK, regaining.ranges(), regaining.epoch());
+        logger.info(RANGES_GO_BACK, returned);
         retireEarlierEpochs(metadata);
     }
 
     /**
+     * The ranges that nodes gain and that they owned before in an epoch that is still kept, even if it is retired for them.
+     * A request for several ranges includes the earliest epoch that any of them needs, and is refused as a whole.
+     */
+    private static Ranges returnedRanges(Topology current, Topology next)
+    {
+        Ranges returned = Ranges.EMPTY;
+        for (Map.Entry<Node.Id, Ranges> e : Topology.computeNodeAdditions(current, next).entrySet())
+        {
+            for (ActiveEpoch epoch : AccordService.instance().topology().active())
+            {
+                if (epoch.epoch() < current.epoch())
+                    returned = returned.with(e.getValue().slice(epoch.all().rangesForNode(e.getKey()), Minimal));
+            }
+        }
+        return returned;
+    }
+
+    /**
      * To be called before the replication of a keyspace changes. If this returns ranges to nodes that lost them, it does the
-     * same as {@link #prepareToMoveRanges}, but only for these ranges and only for {@code accord.expire_epoch_wait}.
+     * same as {@link #prepareToMoveRanges}, but only for {@code accord.expire_epoch_wait}.
      */
     public static void prepareToAlterReplication(String keyspace, SchemaTransformation change)
     {
@@ -249,31 +266,31 @@ public class AccordDecommission
         if (behind != null)
             throw new InvalidRequestException(NOT_CHANGED + behind + " Try again when it has. " + ALTER_ANYWAY + '.');
 
-        RegainingEpochRange regaining = topology.computeRegaining(current, next);
-        if (regaining != null)
-            retireReturnedRanges(metadata, current, regaining, deadline);
+        Ranges returned = returnedRanges(current, next);
+        if (!returned.isEmpty())
+            retireEarlierEpochs(metadata, current, returned, deadline);
         else
             deadline = Math.min(deadline, nanoTime() + MAX_NOTIFY_NANOS);
         // a node that doesn't confirm learns of it later
-        notifyRetired(added, deadline, new HashSet<>());
+        notifyRetired(deadline, new HashSet<>());
     }
 
-    private static void retireReturnedRanges(ClusterMetadata metadata, Topology current, RegainingEpochRange regaining, long deadline)
+    private static void retireEarlierEpochs(ClusterMetadata metadata, Topology current, Ranges returned, long deadline)
     {
-        logger.info(RANGES_GO_BACK, regaining.ranges(), regaining.epoch());
-        List<Shard> shards = openShards(current, regaining.ranges());
+        logger.info(RANGES_GO_BACK, returned);
+        List<Shard> shards = keptShards(current);
         SortedArrayList<Node.Id> unable = unableToRespond(metadata, shards);
         if (!unable.isEmpty())
             throw new InvalidRequestException(NOT_CHANGED + RETURNS_RANGES + describe(metadata, shards, unable, ALTER_ANYWAY));
 
         long epoch = metadata.epoch.getEpoch();
-        String notApplied = NOT_CHANGED + RETURNS_RANGES + String.format("Their replicas have not applied all transactions from before epoch %d yet. Try again later. %s.", epoch, ALTER_ANYWAY);
+        String notApplied = NOT_CHANGED + RETURNS_RANGES + String.format("Accord replicas have not applied all transactions from before epoch %d yet. Try again later. %s.", epoch, ALTER_ANYWAY);
         long remaining = deadline - nanoTime();
         if (remaining <= 0)
             throw new InvalidRequestException(notApplied);
 
         // a request that outlives the statement would add up with those of its repeats
-        Future<DurabilityResults> applied = requestApplied("Replication change", epoch, regaining.ranges(), remaining, NANOSECONDS);
+        Future<DurabilityResults> applied = requestApplied("Replication change", epoch, current.ranges(), remaining, NANOSECONDS);
         if (!applied.awaitUntilThrowUncheckedOnInterrupt(deadline) || !applied.isSuccess())
             throw new InvalidRequestException(notApplied, applied.cause());
         markRetired(applied.getNow());
@@ -364,7 +381,7 @@ public class AccordDecommission
     {
         TopologyManager topology = AccordService.instance().topology();
         awaitEpoch(topology, epoch);
-        SortedArrayList<Node.Id> unable = unableToRespond(ClusterMetadata.current(), openShards(topology.current()));
+        SortedArrayList<Node.Id> unable = unableToRespond(ClusterMetadata.current(), keptShards(topology.current()));
         SortedArrayList<Node.Id> stale = null;
         Future<DurabilityResults> applied = null;
         while (true)
@@ -388,7 +405,7 @@ public class AccordDecommission
             }
 
             ClusterMetadata metadata = ClusterMetadata.current();
-            List<Shard> shards = openShards(topology.current());
+            List<Shard> shards = keptShards(topology.current());
             SortedArrayList<Node.Id> stillUnable = unableToRespond(metadata, shards);
             unable = unable.intersecting(stillUnable);
             if (!unable.isEmpty())
@@ -408,7 +425,7 @@ public class AccordDecommission
     private static Set<InetAddressAndPort> notifyRetired()
     {
         Set<InetAddressAndPort> down = new HashSet<>();
-        Set<InetAddressAndPort> unconfirmed = notifyRetired(null, nanoTime() + DatabaseDescriptor.getAccordRangeSyncPointTimeoutNanos(), down);
+        Set<InetAddressAndPort> unconfirmed = notifyRetired(nanoTime() + DatabaseDescriptor.getAccordRangeSyncPointTimeoutNanos(), down);
         if (!unconfirmed.isEmpty())
             throw new IllegalStateException(String.format("%s did not confirm that they have retired earlier Accord epochs. Resume when they respond. %s.", unconfirmed, wayOut()));
         return down;
@@ -417,17 +434,12 @@ public class AccordDecommission
     /**
      * Other nodes would learn of the retired epochs only when they next fetch them from a peer, see {@link WatermarkCollector}
      *
-     * @param only the ranges to notify of, null for all
      * @return the nodes that are up and did not confirm in time
      */
-    private static Set<InetAddressAndPort> notifyRetired(@Nullable Ranges only, long deadline, Set<InetAddressAndPort> down)
+    private static Set<InetAddressAndPort> notifyRetired(long deadline, Set<InetAddressAndPort> down)
     {
         List<AccordSyncPropagator.Notification> notifications = new ArrayList<>();
-        AccordService.instance().topologyService().watermarkCollector().forEachRetiredEpoch((ranges, epoch) -> {
-            Ranges notify = only == null ? ranges : ranges.slice(only, Minimal);
-            if (!notify.isEmpty())
-                notifications.add(new AccordSyncPropagator.Notification(epoch, Collections.emptySet(), notify, notify));
-        });
+        AccordService.instance().topologyService().watermarkCollector().forEachRetiredEpoch((ranges, epoch) -> notifications.add(new AccordSyncPropagator.Notification(epoch, Collections.emptySet(), ranges, ranges)));
 
         Set<InetAddressAndPort> unconfirmed = new HashSet<>(ClusterMetadata.current().directory.allJoinedEndpoints());
         unconfirmed.remove(self());
@@ -484,7 +496,7 @@ public class AccordDecommission
         {
             // the current placements, which AccordMarkStale checks, no longer include the node
             SortedArrayList<Node.Id> ineligible = ineligible(metadata);
-            for (Shard shard : openShards(AccordTopology.createAccordTopology(metadata)))
+            for (Shard shard : keptShards(AccordTopology.createAccordTopology(metadata)))
             {
                 if (!toleratesMark(shard, ineligible, left))
                 {
@@ -535,23 +547,31 @@ public class AccordDecommission
      */
     public static List<Shard> openShards(Topology current)
     {
-        return openShards(current, current.ranges());
-    }
-
-    private static List<Shard> openShards(Topology current, Ranges ranges)
-    {
-        List<Shard> shards = new ArrayList<>();
-        for (Shard shard : current.shards())
-        {
-            if (ranges.intersects(shard.range))
-                shards.add(shard);
-        }
+        List<Shard> shards = new ArrayList<>(current.shards());
         for (ActiveEpoch epoch : AccordService.unsafeInstance().topology().active())
         {
             Ranges retired = epoch.retired();
             for (Shard shard : epoch.all().shards())
             {
-                if (!retired.containsAll(ranges.slice(Ranges.of(shard.range), Minimal)))
+                if (!retired.containsAll(Ranges.of(shard.range)))
+                    shards.add(shard);
+            }
+        }
+        return shards;
+    }
+
+    /**
+     * The shards of the given topology, and those that its ranges had in all earlier epochs that are still kept. A sync point
+     * can include a shard that is retired if it also covers a range that is not, but none of a dropped table.
+     */
+    private static List<Shard> keptShards(Topology current)
+    {
+        List<Shard> shards = new ArrayList<>(current.shards());
+        for (ActiveEpoch epoch : AccordService.unsafeInstance().topology().active())
+        {
+            for (Shard shard : epoch.all().shards())
+            {
+                if (current.ranges().intersects(shard.range))
                     shards.add(shard);
             }
         }

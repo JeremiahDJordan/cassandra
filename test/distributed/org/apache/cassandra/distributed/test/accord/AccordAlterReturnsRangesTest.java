@@ -27,6 +27,8 @@ import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.utils.AssertionUtils;
 
 import static org.apache.cassandra.Util.spinUntilSuccess;
+import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
+import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -41,7 +43,8 @@ public class AccordAlterReturnsRangesTest extends AccordDecommissionTestBase
         try (Cluster cluster = start(3, 3))
         {
             alterReplicationFactor(cluster, 1);
-            alterReplicationFactor(cluster, 3);
+            // it can take longer than one statement waits
+            spinUntilSuccess(() -> alterReplicationFactor(cluster, 3), (int) WAIT_SECONDS);
             assertReadsAndWrites(cluster, 1, 0);
         }
     }
@@ -68,6 +71,58 @@ public class AccordAlterReturnsRangesTest extends AccordDecommissionTestBase
             spinUntilSuccess(() -> alterReplicationFactor(cluster, 3), (int) WAIT_SECONDS);
             assertReadsAndWrites(cluster, 1, 0);
         }
+    }
+
+    @Test
+    public void testReplicaOfOtherKeyspaceDown() throws Throwable
+    {
+        try (Cluster cluster = startWithTwoKeyspaces())
+        {
+            keepFromSyncing(cluster, 3);
+            alterReplicationInFirstDC(cluster, 2);
+            stopSecondDC(cluster);
+            assertThatThrownBy(() -> alterReplicationInFirstDC(cluster, 3)).is(AssertionUtils.isInstanceof(InvalidRequestException.class))
+                                                                          .hasMessageContaining("The replication is not changed")
+                                                                          .hasMessageContaining(String.valueOf(cluster.get(4).broadcastAddress().getAddress()));
+        }
+    }
+
+    @Test
+    public void testReplicaOfDroppedTableDown() throws Throwable
+    {
+        try (Cluster cluster = startWithTwoKeyspaces())
+        {
+            cluster.schemaChange("DROP TABLE ks2.tbl");
+            alterReplicationInFirstDC(cluster, 2);
+            stopSecondDC(cluster);
+            alterReplicationInFirstDC(cluster, 3);
+        }
+    }
+
+    // node 4 is the only one in the second DC
+    private static Cluster startWithTwoKeyspaces() throws Throwable
+    {
+        Cluster cluster = Cluster.build()
+                                 .withDC("dc1", 3)
+                                 .withDC("dc2", 1)
+                                 .withConfig(c -> c.with(NETWORK, GOSSIP))
+                                 .start();
+        cluster.schemaChange("CREATE KEYSPACE ks1 WITH replication = {'class': 'NetworkTopologyStrategy', 'dc1': 3}");
+        cluster.schemaChange("CREATE KEYSPACE ks2 WITH replication = {'class': 'NetworkTopologyStrategy', 'dc2': 1}");
+        cluster.schemaChange("CREATE TABLE ks1.tbl (k int PRIMARY KEY, v int) WITH transactional_mode='full'");
+        cluster.schemaChange("CREATE TABLE ks2.tbl (k int PRIMARY KEY, v int) WITH transactional_mode='full'");
+        return cluster;
+    }
+
+    private static void alterReplicationInFirstDC(Cluster cluster, int rf)
+    {
+        cluster.coordinator(1).execute("ALTER KEYSPACE ks1 WITH replication = {'class': 'NetworkTopologyStrategy', 'dc1': " + rf + "}", ConsistencyLevel.ONE);
+    }
+
+    private static void stopSecondDC(Cluster cluster) throws Throwable
+    {
+        cluster.get(4).shutdown(false).get(2, TimeUnit.MINUTES);
+        awaitAlive(cluster.get(1), cluster.get(4), false);
     }
 
     private static void alterReplicationFactor(Cluster cluster, int rf)
