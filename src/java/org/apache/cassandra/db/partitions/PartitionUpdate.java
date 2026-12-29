@@ -817,18 +817,33 @@ public class PartitionUpdate extends AbstractBTreePartition
 
         public PartitionUpdate deserialize(PartitionKey key, TableMetadatas tables, DataInputPlus in, int version, DeserializationHelper.Flag flag) throws IOException
         {
-            TableMetadata tableMetadata = tables.deserialize(in);
+            TableMetadata cached = tables.deserialize(in);
             Epoch remoteVersion = Epoch.serializer.deserialize(in);
+            TableMetadata tableMetadata = currentIfCaughtUp(cached, remoteVersion);
             UnfilteredRowIteratorSerializer.Header header = UnfilteredRowIteratorSerializer.serializer.deserializeHeaderWithoutKey(tableMetadata, key.partitionKey(), in, version, flag, STABLE, null);
             return deserialize(header, remoteVersion, tableMetadata, in, version, flag);
         }
 
         public <P> PartitionUpdate deserialize(PartitionKey key, TableMetadatas tables, DataInputPlus in, int version, DeserializationHelper.Flag flag, SerializationHeader.ParameterizedSerializer<P> headerSerializer, P param) throws IOException
         {
-            TableMetadata tableMetadata = tables.deserialize(in);
+            TableMetadata cached = tables.deserialize(in);
             Epoch remoteVersion = Epoch.serializer.deserialize(in);
+            TableMetadata tableMetadata = currentIfCaughtUp(cached, remoteVersion);
             UnfilteredRowIteratorSerializer.Header header = UnfilteredRowIteratorSerializer.serializer.deserializeHeaderWithoutKey(tableMetadata, key.partitionKey(), in, version, flag, headerSerializer, param);
             return deserialize(header, remoteVersion, tableMetadata, in, version, flag);
+        }
+
+        /**
+         * The current version of a table, if an update was written with a later version than the cached one and this node
+         * has caught up with it. Accord decodes the tables of a transaction when it receives it, before it waits for the
+         * transaction's epoch, and its updates when it applies them.
+         */
+        private static TableMetadata currentIfCaughtUp(TableMetadata cached, Epoch remoteVersion)
+        {
+            if (cached == null || remoteVersion == null || cached.epoch == null || !remoteVersion.isAfter(cached.epoch))
+                return cached;
+            TableMetadata current = Schema.instance.getTableMetadata(cached.id);
+            return current != null && current.epoch != null && !remoteVersion.isAfter(current.epoch) ? current : cached;
         }
 
         private PartitionUpdate deserialize(UnfilteredRowIteratorSerializer.Header header, Epoch remoteVersion, TableMetadata tableMetadata, DataInputPlus in, int version, DeserializationHelper.Flag flag) throws IOException

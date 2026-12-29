@@ -558,6 +558,11 @@ public class TableMetadata implements SchemaElement
         return columns.get(name);
     }
 
+    public boolean hasColumnId(int uniqueId)
+    {
+        return uniqueId < columnsById.length;
+    }
+
     public ColumnMetadata getColumnById(int uniqueId)
     {
         return columnsById[uniqueId];
