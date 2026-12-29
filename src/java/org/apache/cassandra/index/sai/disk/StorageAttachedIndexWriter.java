@@ -229,6 +229,12 @@ public class StorageAttachedIndexWriter implements SSTableFlushObserver
         return version;
     }
 
+    @Override
+    public boolean requiresDataFilePosition()
+    {
+        return Version.AA.equals(version);
+    }
+
     /**
      * Flushes of memtable indexes only need the primary keys of the rows written, to map them to row ids.
      */

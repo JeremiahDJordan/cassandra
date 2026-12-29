@@ -1259,6 +1259,9 @@ public class TrieTableReader extends SSTableReaderWithFilter
         ///                 of partitions given so far
         void startPartition(DecoratedKey key, long position);
 
+        /// Called after [#startPartition] and before any rows when the partition has a non-live partition-level deletion.
+        default void partitionLevelDeletion(DeletionTime deletionTime) {}
+
         void row(Row row);
     }
 
@@ -1282,6 +1285,12 @@ public class TrieTableReader extends SSTableReaderWithFilter
                 DeletionAwareTrie<Object, TrieTombstoneMarker> partition = needsNormalization ? packed : unpack(packed, targetMetadata);
                 long position = (long) ((double) length * partitionsGiven / Math.max(estimatedKeys, partitionsGiven + 1));
                 consumer.startPartition(partitions.key(), position);
+                if (partitions.partitionData().hasDeletionBranch())
+                {
+                    DeletionTime partitionDeletion = TrieTombstoneMarker.applicableDeletionOrLiveAtRoot(packed);
+                    if (!partitionDeletion.isLive())
+                        consumer.partitionLevelDeletion(partitionDeletion);
+                }
                 ++partitionsGiven;
                 DeletionAwareTrie<Object, TrieTombstoneMarker> normalized = needsNormalization
                                                                             ? unpack(normalizePartitionTrie(packed, targetMetadata), targetMetadata)

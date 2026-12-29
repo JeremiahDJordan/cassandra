@@ -75,8 +75,6 @@ import org.apache.cassandra.db.tries.RangeCursor;
 import org.apache.cassandra.db.tries.RangeTrie;
 import org.apache.cassandra.db.tries.TriePathReconstructor;
 import org.apache.cassandra.index.Index;
-import org.apache.cassandra.index.sai.disk.StorageAttachedIndexWriter;
-import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.io.FSReadError;
 import org.apache.cassandra.io.FSWriteError;
 import org.apache.cassandra.io.compress.CompressedSequentialWriter;
@@ -198,6 +196,7 @@ public class TrieTableWriter extends SSTableWriter
     private DecoratedKey activeKey;
     private long activeFrameStart = -1;
     private DataPosition activeFrameMark;
+    private DeletionTime activePartitionDeletion = DeletionTime.LIVE;
     private RangeTombstoneMarker activeOpenMarker;
     /// The rows of the partition being appended, for the observers. Null if there are none or the partition is too large.
     @Nullable
@@ -232,13 +231,13 @@ public class TrieTableWriter extends SSTableWriter
     {
         super(builder, lifecycleNewTracker, owner);
 
-        // Version AA of storage-attached indexes and SASI locate rows by their position in the data file.
+        // Observers that locate rows by their position in the data file cannot be used with trie SSTables.
         for (SSTableFlushObserver observer : observers)
         {
-            if (!(observer instanceof StorageAttachedIndexWriter) || Version.AA.equals(((StorageAttachedIndexWriter) observer).version()))
+            if (observer.requiresDataFilePosition())
             {
                 UnsupportedOperationException ex = new UnsupportedOperationException(
-                    "TrieTable SSTable format only supports storage-attached indexes of version " + Version.BA + " or later on " + metadata.getLocal());
+                    "TrieTable SSTable format does not support flush observer " + observer.getClass().getSimpleName() + " on " + metadata.getLocal());
                 handleConstructionFailure(ex);
                 throw ex;
             }
@@ -371,7 +370,7 @@ public class TrieTableWriter extends SSTableWriter
             keepsFrame = false;
             if (notifiesRowsAsWritten)
             {
-                notifyObserversOfPartition(key, 0);
+                notifyObserversOfPartition(key, 0, DeletionTime.LIVE);
                 liveStats.keyToNotify = key;
             }
             RangeTrie<TrieTombstoneMarker> remaining = partitionWriter.addLive(ByteArrayUtil.EMPTY_BYTE_ARRAY, 0, trie.contentOnlyTrie(), deletionBranch);
@@ -431,7 +430,10 @@ public class TrieTableWriter extends SSTableWriter
 
     private void notifyObserversOfPrimaryKeys(DecoratedKey key, DeletionAwareTrie<Object, TrieTombstoneMarker> partitionTrie, TableMetadata sourceMetadata)
     {
-        notifyObserversOfPartition(key, 0);
+        DeletionTime partitionDeletion = partitionTrie.hasDeletionBranchAtRoot()
+                                         ? TrieTombstoneMarker.applicableDeletionOrLiveAtRoot(partitionTrie)
+                                         : DeletionTime.LIVE;
+        notifyObserversOfPartition(key, 0, partitionDeletion);
         new TrieBackedPartition.RowWalker()
         {
             @Override
@@ -1149,6 +1151,7 @@ public class TrieTableWriter extends SSTableWriter
         activeKey = null;
         activeFrameStart = -1;
         activeFrameMark = null;
+        activePartitionDeletion = DeletionTime.LIVE;
         activeOpenMarker = null;
         activeObserverRows = null;
         keepsFrame = false;
@@ -1339,6 +1342,7 @@ public class TrieTableWriter extends SSTableWriter
         activeFrameMark = dataWriter.mark();
         activeKey = key;
         activeFrameStart = beginFrame(key);
+        activePartitionDeletion = partitionLevelDeletion;
         activeOpenMarker = null;
         activeObserverRows = observers.isEmpty() ? null : new ArrayList<>();
         if (!partitionLevelDeletion.isLive())
@@ -1435,6 +1439,7 @@ public class TrieTableWriter extends SSTableWriter
         checkState(activeOpenMarker == null, "Range tombstone left open at the end of partition %s", activeKey);
         DecoratedKey key = activeKey;
         long frameStart = activeFrameStart;
+        DeletionTime partitionDeletion = activePartitionDeletion;
         List<Row> observerRows = activeObserverRows;
         long root = finishPartition(null);
         clearActive();
@@ -1445,7 +1450,7 @@ public class TrieTableWriter extends SSTableWriter
         {
             if (observerRows != null)
             {
-                notifyObserversOfPartition(key, frameStart);
+                notifyObserversOfPartition(key, frameStart, partitionDeletion);
                 for (Row row : observerRows)
                     notifyObservers(row);
             }
@@ -1541,10 +1546,14 @@ public class TrieTableWriter extends SSTableWriter
             notifyRow(observer, row);
     }
 
-    private void notifyObserversOfPartition(DecoratedKey key, long frameStart)
+    private void notifyObserversOfPartition(DecoratedKey key, long frameStart, DeletionTime partitionDeletion)
     {
         for (SSTableFlushObserver observer : observers)
+        {
             observer.startPartition(key, frameStart, frameStart);
+            if (!partitionDeletion.isLive())
+                observer.partitionLevelDeletion(partitionDeletion);
+        }
     }
 
     private void clearUnobservedData()
@@ -1600,7 +1609,12 @@ public class TrieTableWriter extends SSTableWriter
     {
         for (WrittenPartition partition : partitions)
         {
-            notifyObserversOfPartition(partition.key, partition.frameStart);
+            DeletionAwareTrie<Object, TrieTombstoneMarker> partitionTrie =
+                TrieTableReader.openPartitionTrie(written, partition.root, header, writeMetadata, descriptor);
+            DeletionTime partitionDeletion = partitionTrie.hasDeletionBranchAtRoot()
+                                             ? TrieTombstoneMarker.applicableDeletionOrLiveAtRoot(partitionTrie)
+                                             : DeletionTime.LIVE;
+            notifyObserversOfPartition(partition.key, partition.frameStart, partitionDeletion);
             new TrieBackedPartition.RowWalker()
             {
                 @Override
@@ -1614,7 +1628,7 @@ public class TrieTableWriter extends SSTableWriter
                     Clustering<?> clustering = TrieBackedPartition.clusteringFromPath(writeMetadata.comparator, path, rowStart, rowEnd);
                     notifyObservers(TrieBackedRow.toBTreeRow(writeMetadata, clustering, rowTrie(), null));
                 }
-            }.walk(TrieTableReader.openPartitionTrie(written, partition.root, header, writeMetadata, descriptor));
+            }.walk(partitionTrie);
         }
     }
 
