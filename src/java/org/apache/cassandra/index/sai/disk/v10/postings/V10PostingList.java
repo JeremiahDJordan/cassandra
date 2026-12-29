@@ -93,6 +93,7 @@ public final class V10PostingList implements PostingList
     private final int blockCount;
     private final boolean hasFrequenciesOnDisk;
     private final boolean readFrequencies;
+    private final boolean forScan;
 
     // Lazily parsed factor-8 grouped skip directory on its own cursor
     @Nullable
@@ -161,6 +162,7 @@ public final class V10PostingList implements PostingList
                            int totalCount,
                            boolean hasFrequenciesOnDisk,
                            boolean readFrequencies,
+                           boolean forScan,
                            @Nullable QueryEventListener.PostingListEventListener listener) throws IOException
     {
         this.postingsFile = postingsFile;
@@ -172,6 +174,7 @@ public final class V10PostingList implements PostingList
         this.blockCount = (totalCount + BP128_SIZE - 1) >>> 7;
         this.hasFrequenciesOnDisk = hasFrequenciesOnDisk;
         this.readFrequencies = readFrequencies && hasFrequenciesOnDisk;
+        this.forScan = forScan;
         this.listener = listener;
         this.nextBlockPos = blocksStart;
 
@@ -210,10 +213,22 @@ public final class V10PostingList implements PostingList
                                               boolean readFrequencies,
                                               @Nullable QueryEventListener.PostingListEventListener listener) throws IOException
     {
-        V10RebuffererPageSource source = new V10RebuffererPageSource(postingsFile);
+        return openExternal(postingsFile, blocksStart, footerOffset, totalCount, hasFrequenciesOnDisk, readFrequencies, false, listener);
+    }
+
+    public static V10PostingList openExternal(FileHandle postingsFile,
+                                              long blocksStart,
+                                              long footerOffset,
+                                              int totalCount,
+                                              boolean hasFrequenciesOnDisk,
+                                              boolean readFrequencies,
+                                              boolean forScan,
+                                              @Nullable QueryEventListener.PostingListEventListener listener) throws IOException
+    {
+        V10RebuffererPageSource source = new V10RebuffererPageSource(postingsFile, forScan);
         try
         {
-            return new V10PostingList(postingsFile, source, blocksStart, footerOffset, totalCount, hasFrequenciesOnDisk, readFrequencies, listener);
+            return new V10PostingList(postingsFile, source, blocksStart, footerOffset, totalCount, hasFrequenciesOnDisk, readFrequencies, forScan, listener);
         }
         catch (Throwable t)
         {
@@ -884,7 +899,7 @@ public final class V10PostingList implements PostingList
             return;
         if (dirCursor == null)
         {
-            dirSource = new V10RebuffererPageSource(postingsFile);
+            dirSource = new V10RebuffererPageSource(postingsFile, forScan);
             dirCursor = new V10PageCursor(dirSource);
         }
         String path = dirCursor.filePath();

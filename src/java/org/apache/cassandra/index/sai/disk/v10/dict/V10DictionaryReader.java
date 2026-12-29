@@ -26,6 +26,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.IntPredicate;
 import java.util.function.LongPredicate;
 import javax.annotation.Nullable;
+import javax.annotation.concurrent.NotThreadSafe;
 
 import com.google.common.base.Preconditions;
 import io.netty.util.concurrent.FastThreadLocal;
@@ -1504,6 +1505,72 @@ public final class V10DictionaryReader implements Closeable
         {
             while (terms.advanceToNextTerm())
                 visitor.visit(terms.currentTermBytes, terms.currentPostings);
+        }
+    }
+
+    /** All terms of a literal segment in order, for a merge. */
+    public TermsCursor terms()
+    {
+        assert !meta.isNumeric;
+        return new TermsCursor();
+    }
+
+    @NotThreadSafe
+    public final class TermsCursor implements Closeable
+    {
+        private final V10RebuffererPageSource source = new V10RebuffererPageSource(termsFile, true);
+        private final V10PageCursor cursor = new V10PageCursor(source);
+        private final V10BlockCodec.BlockView view = new V10BlockCodec.BlockView();
+        private final V10StringLeafBlock.TermCursor terms = new V10StringLeafBlock.TermCursor();
+        private long nextBlock = meta.blocksStart;
+        private PostingList postings = PostingList.EMPTY;
+
+        private TermsCursor()
+        {
+        }
+
+        public boolean next() throws IOException
+        {
+            closePostings();
+            while (!terms.next(null))
+            {
+                if (nextBlock < 0L)
+                    return false;
+                V10BlockCodec.readBlock(cursor, nextBlock, meta.blocksEnd, meta.compression, view);
+                terms.reset(view.secABuf, view.secAOff, view.secALen, view.entryCount, view.flags,
+                            0, view.entryCount, true, termsPath);
+                nextBlock = nextBlock == meta.lastBlockStart ? -1L : view.nextBlockStart;
+            }
+            return true;
+        }
+
+        public byte[] term()
+        {
+            return terms.currentTerm();
+        }
+
+        /**
+         * @return the postings of the current term, which the cursor closes
+         */
+        public PostingList postings(boolean readFrequencies) throws IOException
+        {
+            closePostings();
+            postings = V10SectionB.readPostingAt(view.secBBuf, view.secBOff, view.secBLen, view.entryCount, view.flags,
+                                                 terms.currentEntryIdx(), readFrequencies, false, postingsFile, null, termsPath, true);
+            return postings;
+        }
+
+        private void closePostings()
+        {
+            FileUtils.closeQuietly(postings);
+            postings = PostingList.EMPTY;
+        }
+
+        @Override
+        public void close()
+        {
+            closePostings();
+            FileUtils.closeQuietly(view, source);
         }
     }
 

@@ -282,10 +282,15 @@ public class V1SearchableIndex implements SearchableIndex
 
     public V10PresentRows presentRows(boolean present, QueryContext context)
     {
+        return presentRows(present, false, context);
+    }
+
+    public V10PresentRows presentRows(boolean present, boolean forScan, QueryContext context)
+    {
         for (SegmentMetadata segment : metadatas)
             if (segment.componentMetadatas.get(IndexComponentType.POSTING_LISTS).root == V10PresentRows.UNKNOWN)
                 return null;
-        return new V10PresentRows(metadatas, indexFiles.postingLists(), present, context);
+        return new V10PresentRows(metadatas, indexFiles.postingLists(), present, forScan, context);
     }
 
     @Override

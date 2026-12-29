@@ -24,6 +24,7 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import javax.annotation.Nullable;
 
 import com.google.common.base.MoreObjects;
 import com.google.common.base.Objects;
@@ -343,6 +344,17 @@ public class SSTableIndex implements Comparable<SSTableIndex>
         }
 
         return searchableIndex.search(expression, keyRange, context, defer);
+    }
+
+    /**
+     * @return the rows with a value for the column, or {@code null} if they aren't known
+     */
+    @Nullable
+    public V10PresentRows presentRows(QueryContext context)
+    {
+        return getVersion() == Version.JA && !indexContext.isVector() && searchableIndex instanceof V1SearchableIndex
+               ? ((V1SearchableIndex) searchableIndex).presentRows(true, true, context)
+               : null;
     }
 
     private KeyRangeIterator keysWithPresence(AbstractBounds<PartitionPosition> keyRange, V10PresentRows rows) throws IOException

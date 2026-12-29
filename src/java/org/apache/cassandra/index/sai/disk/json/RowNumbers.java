@@ -25,6 +25,9 @@ import javax.annotation.Nullable;
  */
 public final class RowNumbers
 {
+    /** On the heap, for each row from the first one with a number to the last. */
+    public static final long MAX_BYTES_PER_ROW = 2L * Integer.BYTES;
+
     private int first;
     /** The number of the first row, as long as each other row has the next one. */
     private int firstNumber;
@@ -131,6 +134,22 @@ public final class RowNumbers
             if (number != SegmentMerge.DROPPED)
                 set(firstRow + next.first + i, number);
         }
+    }
+
+    /**
+     * @return a row that isn't after the first one with a number
+     */
+    public int firstRow()
+    {
+        return first;
+    }
+
+    /**
+     * @return the row after the last one with a number
+     */
+    public int endRow()
+    {
+        return first + size;
     }
 
     public boolean isEmpty()

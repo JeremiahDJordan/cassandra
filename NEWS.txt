@@ -826,6 +826,15 @@ New features
       SSTables with overlapping partitions, deletions or TTLs, tables with static columns, and indexes of other formats or
       with empty, too long or `NaN` values. The table metric `TotalCountPushdowns` counts the queries answered from the
       index. Their request sensors have the execution time, but no read bytes.
+    - Compactions copy the terms of rows from the SAI indexes of the SSTables they read instead of analyzing the values
+      again. Compaction reads of segment dictionaries, postings, document lengths and presence bitmaps bypass the chunk
+      cache. This applies to indexes of format `ja` on regular `text`, `ascii`, `blob`, `boolean` and frozen columns, with
+      or without an analyzer. Indexes with positions, non-frozen collections, compactions where an input SSTable with the
+      column has the index in another format, and compactions that split data among so many SSTables that analyzing the
+      values is faster still build from the rows. A value that more than one input SSTable can have is analyzed as before.
+      If reading an input segment fails, the compaction logs a warning and rebuilds that index from the compacted SSTable's
+      rows. If a term size limit is changed, copied values keep the terms they have until the index is rebuilt, and only a
+      value without any is analyzed.
     - `SELECT FACET(...)` counts the rows that match the `WHERE` clause in buckets, for example
       `SELECT FACET(brand TOP 10, price RANGES (< 10, >= 10 AND < 50, >= 50), QUERIES (stock > 0 AS available)) FROM products WHERE category = 'shoes'`.
       A request can have several facets, which are counted in one read of the rows:

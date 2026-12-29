@@ -51,6 +51,8 @@ public final class V10LiteralIndexWriter implements Closeable
     private final ByteComparable.Version encodingVersion;
     private byte[] termScratch = new byte[256];
     private long postingsAdded;
+    @Nullable
+    private byte[] lastMergedTerm;
 
     public V10LiteralIndexWriter(V10IndexOutputs outputs,
                                  boolean writeBM25Data,
@@ -115,6 +117,27 @@ public final class V10LiteralIndexWriter implements Closeable
         return finish(docLengths);
     }
 
+    /**
+     * @param terms at the first term
+     */
+    public SegmentMetadata.ComponentMetadataMap writeAll(V10TermsMerge terms,
+                                                         SegmentMetadataBuilder metadataBuilder,
+                                                         @Nullable Int2IntHashMap docLengths) throws IOException
+    {
+        dictionaryWriter.setDocLengths(docLengths);
+        do
+        {
+            byte[] term = terms.term();
+            lastMergedTerm = term;
+            long postingsBefore = dictionaryWriter.getPostingCount();
+            dictionaryWriter.add(term, 0, term.length, terms.postings());
+            metadataBuilder.add(ByteComparable.preencoded(encodingVersion, term),
+                                Math.toIntExact(dictionaryWriter.getPostingCount() - postingsBefore));
+        }
+        while (terms.next());
+        return finish(docLengths);
+    }
+
     private SegmentMetadata.ComponentMetadataMap finish(@Nullable Int2IntHashMap docLengths) throws IOException
     {
         postingsAdded = dictionaryWriter.getPostingCount();
@@ -140,6 +163,14 @@ public final class V10LiteralIndexWriter implements Closeable
             termScratch[len++] = (byte) b;
         }
         return len;
+    }
+
+    /**
+     * @return the last term of the merge that was written
+     */
+    public byte[] lastTerm()
+    {
+        return lastMergedTerm;
     }
 
     public long getPostingsCount()

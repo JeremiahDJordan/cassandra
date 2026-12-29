@@ -63,6 +63,8 @@ import org.apache.cassandra.index.sai.disk.v10.V10IndexOutputs;
 import org.apache.cassandra.index.sai.disk.v10.V10LiteralIndexWriter;
 import org.apache.cassandra.index.sai.disk.v10.V10OnDiskFormat;
 import org.apache.cassandra.index.sai.disk.v10.V10PresentRows;
+import org.apache.cassandra.index.sai.disk.v10.V10SegmentSources;
+import org.apache.cassandra.index.sai.disk.v10.V10TermsMerge;
 import org.apache.cassandra.index.sai.disk.vector.CassandraOnHeapGraph;
 import org.apache.cassandra.index.sai.disk.vector.CompactionGraph;
 import org.apache.cassandra.index.sai.geo.GeoBoxes;
@@ -131,7 +133,7 @@ public abstract class SegmentBuilder
     // segment metadata
     private long minSSTableRowId = -1;
     private long maxSSTableRowId = -1;
-    private long segmentRowIdOffset = 0;
+    long segmentRowIdOffset = 0;
     protected final BitSet presentRows;
     int rowCount = 0;
     private long lastCountedRowId = -1;
@@ -210,10 +212,10 @@ public abstract class SegmentBuilder
     public static class RAMStringSegmentBuilder extends SegmentBuilder
     {
         final RAMStringIndexer ramIndexer;
-        private final ByteComparable.Version byteComparableVersion;
+        final ByteComparable.Version byteComparableVersion;
         private final boolean isFlush;
         @Nullable
-        private final V10IndexOutputs.Provider v10OutputsProvider;
+        final V10IndexOutputs.Provider v10OutputsProvider;
 
         RAMStringSegmentBuilder(IndexComponents.ForWrite components, long rowIdOffset, NamedMemoryLimiter limiter)
         {
@@ -306,6 +308,100 @@ public abstract class SegmentBuilder
         public boolean requiresFlush()
         {
             return ramIndexer.requiresFlush();
+        }
+    }
+
+    /**
+     * Also takes rows whose terms are copied from the segments that a compaction reads.
+     */
+    public static class MergedStringSegmentBuilder extends RAMStringSegmentBuilder
+    {
+        private final V10SegmentSources sources;
+        private final Runnable checkpoint;
+        private final boolean writeBM25;
+
+        /**
+         * @param checkpoint throws to end the merge
+         */
+        MergedStringSegmentBuilder(IndexComponents.ForWrite components,
+                                   long rowIdOffset,
+                                   NamedMemoryLimiter limiter,
+                                   V10IndexOutputs.Provider v10OutputsProvider,
+                                   V10SegmentSources sources,
+                                   Runnable checkpoint)
+        {
+            super(components, rowIdOffset, limiter, false, v10OutputsProvider);
+            this.sources = sources;
+            this.checkpoint = checkpoint;
+            this.writeBM25 = V10OnDiskFormat.supportsBM25(components.context());
+        }
+
+        @Override
+        public boolean isEmpty()
+        {
+            return totalTermCount == 0;
+        }
+
+        /**
+         * Adds a row whose terms are copied from a segment, if there is one that they can be copied from.
+         *
+         * @return the bytes allocated, or -1 if the row has to be analyzed
+         */
+        long copy(PrimaryKey key, long sstableRowId, @Nullable IndexMetrics indexMetrics) throws IOException
+        {
+            V10SegmentSources.SourceSegment source = sources.find(key);
+            if (source == null || source.isAfterGap())
+                return -1;
+            // a value that gave no terms may have had one over a size limit that has been raised since
+            int terms = writeBM25 ? source.docLength() : source.hasAllValues() ? 1 : 0;
+            if (terms == 0)
+                return -1;
+
+            recordPresence(key, sstableRowId);
+            int segmentRowId = Math.toIntExact(sstableRowId - segmentRowIdOffset);
+            maxSegmentRowId = Math.max(maxSegmentRowId, segmentRowId);
+            long allocated = source.copyTo(segmentRowId);
+            if (writeBM25)
+            {
+                long before = ramIndexer.estimatedBytesUsed();
+                ramIndexer.getDocLengths().put(segmentRowId, terms);
+                allocated += ramIndexer.estimatedBytesUsed() - before;
+            }
+            totalTermCount += terms;
+            totalBytesAllocated += allocated;
+            if (indexMetrics != null)
+                indexMetrics.compactionTermsProcessedCount.inc(terms);
+            return allocated;
+        }
+
+        @Override
+        protected void flushInternal(SegmentMetadataBuilder metadataBuilder) throws IOException
+        {
+            IndexContext context = components.context();
+            try (V10TermsMerge terms = new V10TermsMerge(context, sources.copiedSegments(), ramIndexer, byteComparableVersion, writeBM25, checkpoint))
+            {
+                if (!terms.next())
+                    throw new V10TermsMerge.InputReadException(sources.lastReadSSTable(),
+                                                               new IllegalStateException("The segments don't have the terms of their rows"));
+                write(terms, metadataBuilder, context.getIndexWriterConfig().compressionFor(context.getKeyspace(), false));
+            }
+            sources.clearCopied();
+        }
+
+        private void write(V10TermsMerge terms, SegmentMetadataBuilder metadataBuilder, @Nullable CompressionParams compression) throws IOException
+        {
+            ByteBuffer first = decode(terms.term());
+            try (V10LiteralIndexWriter writer = new V10LiteralIndexWriter(v10OutputsProvider.get(), writeBM25, compression, terms.expectedTermCount()))
+            {
+                writer.setPresentRows(presentRows);
+                metadataBuilder.setComponentsMetadata(writer.writeAll(terms, metadataBuilder, writeBM25 ? ramIndexer.getDocLengths() : null));
+                metadataBuilder.setTermRange(first, decode(writer.lastTerm()));
+            }
+        }
+
+        private ByteBuffer decode(byte[] term)
+        {
+            return components.onDiskFormat().decodeFromTrie(ByteComparable.preencoded(byteComparableVersion, term), termComparator);
         }
     }
 
@@ -587,7 +683,9 @@ public abstract class SegmentBuilder
         SegmentMetadataBuilder metadataBuilder = new SegmentMetadataBuilder(segmentRowIdOffset, components);
         metadataBuilder.setKeyRange(minKey, maxKey);
         metadataBuilder.setRowIdRange(minSSTableRowId, maxSSTableRowId);
-        metadataBuilder.setTermRange(minTerm, maxTerm);
+        // a merge finds the range of the terms it copies
+        if (minTerm != null)
+            metadataBuilder.setTermRange(minTerm, maxTerm);
         // Apache Cassandra counts the terms added to the segment
         metadataBuilder.setNumRows(components.version().isApache() ? totalTermCount : getRowCount());
         metadataBuilder.setTotalTermCount(totalTermCount);

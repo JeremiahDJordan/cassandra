@@ -459,6 +459,22 @@ public final class V10SectionB
                                             @Nullable QueryEventListener.PostingListEventListener listener,
                                             String filePath) throws IOException
     {
+        return readPostingAt(secB, secBOff, secBLen, entryCount, flags, entryIdx, readFrequencies, readPositions, postingsFile, listener, filePath, false);
+    }
+
+    public static PostingList readPostingAt(ByteBuffer secB,
+                                            int secBOff,
+                                            int secBLen,
+                                            int entryCount,
+                                            int flags,
+                                            int entryIdx,
+                                            boolean readFrequencies,
+                                            boolean readPositions,
+                                            FileHandle postingsFile,
+                                            @Nullable QueryEventListener.PostingListEventListener listener,
+                                            String filePath,
+                                            boolean forScan) throws IOException
+    {
         if (entryCount <= 0 || entryIdx < 0 || entryIdx >= entryCount || secBOff < 0 || secBLen < 0 || secBLen > secB.limit() - secBOff)
             throw new CorruptIndexException("Invalid Section B bounds: entryIdx=" + entryIdx + ", entryCount=" + entryCount
                                             + ", secBLen=" + secBLen, filePath);
@@ -534,7 +550,7 @@ public final class V10SectionB
                 long footerOffset = secB.getLong(extOff + Long.BYTES);
                 int totalCount = secB.getInt(extOff + 2 * Long.BYTES);
                 return V10PostingList.openExternal(postingsFile, blocksStart, footerOffset, totalCount,
-                                                   hasFreqs, readFrequencies, listener);
+                                                   hasFreqs, readFrequencies, forScan, listener);
             }
             throw new CorruptIndexException("Unknown Section B posting tag " + tag + " at entry " + entryIdx, filePath);
         }
@@ -576,7 +592,7 @@ public final class V10SectionB
             long footerOffset = secB.getLong(extOff + Long.BYTES);
             int totalCount = secB.getInt(extOff + 2 * Long.BYTES);
             return V10PostingList.openExternal(postingsFile, blocksStart, footerOffset, totalCount,
-                                               hasFreqs, readFrequencies, listener);
+                                               hasFreqs, readFrequencies, forScan, listener);
         }
 
         throw new CorruptIndexException("Unknown Section B posting tag " + tag + " at entry " + entryIdx, filePath);

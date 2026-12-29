@@ -20,6 +20,7 @@ package org.apache.cassandra.index.sai.disk.v1;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
@@ -34,11 +35,13 @@ import org.slf4j.LoggerFactory;
 
 import io.github.jbellis.jvector.quantization.ProductQuantization;
 import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.db.compaction.CompactionInterruptedException;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.SSTableIndex;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
+import org.apache.cassandra.index.sai.disk.CompactedRows;
 import org.apache.cassandra.index.sai.disk.PerIndexWriter;
 import org.apache.cassandra.index.sai.disk.apache.ApacheSegmentMetadata;
 import org.apache.cassandra.index.sai.disk.apache.ApacheTermType;
@@ -53,14 +56,20 @@ import org.apache.cassandra.index.sai.disk.v10.V10IndexOutputs;
 import org.apache.cassandra.index.sai.disk.v10.V10NumericSegmentBuilder;
 import org.apache.cassandra.index.sai.disk.v10.V10OnDiskFormat;
 import org.apache.cassandra.index.sai.disk.v10.V10PresentRows;
+import org.apache.cassandra.index.sai.disk.v10.V10SegmentSources;
+import org.apache.cassandra.index.sai.disk.v10.V10TermsMerge;
 import org.apache.cassandra.index.sai.disk.vector.CassandraDiskAnn;
 import org.apache.cassandra.index.sai.disk.vector.CassandraOnHeapGraph;
 import org.apache.cassandra.index.sai.disk.vector.VectorCompression.CompressionType;
 import org.apache.cassandra.index.sai.metrics.IndexMetrics;
+import org.apache.cassandra.index.sai.utils.AbortedOperationException;
 import org.apache.cassandra.index.sai.utils.NamedMemoryLimiter;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
+import org.apache.cassandra.io.FSReadError;
+import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.storage.StorageProvider;
+import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.Throwables;
@@ -92,11 +101,15 @@ public class SSTableIndexWriter implements PerIndexWriter
     private boolean missingPresence;
 
     private boolean aborted = false;
+    private boolean needsRowRebuild = false;
 
     // segment writer
     private SegmentBuilder currentBuilder;
     @Nullable
     private V10IndexOutputs v10Outputs;
+    // the segments that terms are copied from
+    @Nullable
+    private V10SegmentSources sources;
     private final List<SegmentMetadata> segments = new ArrayList<>();
 
     public SSTableIndexWriter(IndexComponents.ForWrite perIndexComponents, NamedMemoryLimiter limiter,
@@ -122,6 +135,28 @@ public class SSTableIndexWriter implements PerIndexWriter
         this.checkCount = perIndexComponents.version() == Version.JA && V10OnDiskFormat.supportsCount(indexContext);
     }
 
+    /**
+     * Copies the terms of the rows from the segments of the sstables that the compaction reads, where that is possible.
+     */
+    public void copyFrom(CompactedRows rows)
+    {
+        try
+        {
+            sources = V10SegmentSources.open(perIndexComponents, rows, keyCount);
+        }
+        catch (Exception | FSReadError e)
+        {
+            indexContext.onMergeFailure(rows.sstables());
+            logger.warn(indexContext.logMessage("Failed to open segments of input SSTables {} while compacting {}, so the index is built from the rows"),
+                        rows.sstables(), perIndexComponents.descriptor(), e);
+        }
+    }
+
+    public boolean needsRowRebuild()
+    {
+        return needsRowRebuild && !aborted;
+    }
+
     @Override
     public IndexContext indexContext()
     {
@@ -137,7 +172,7 @@ public class SSTableIndexWriter implements PerIndexWriter
     @Override
     public void addRow(PrimaryKey key, Row row, long sstableRowId) throws IOException
     {
-        if (maybeAbort())
+        if (maybeAbort() || needsRowRebuild)
             return;
 
         // This is to avoid duplicates (and also reduce space taken by indexes on static columns).
@@ -186,18 +221,20 @@ public class SSTableIndexWriter implements PerIndexWriter
     @Override
     public void onSSTableWriterSwitched(Stopwatch stopwatch) throws IOException
     {
-        if (maybeAbort())
+        if (maybeAbort() || needsRowRebuild)
             return;
 
         logger.debug("Flushing index {} with {}buffered data on sstable writer switched...", indexContext.getIndexName(), currentBuilder == null ? "no " : "");
         if (currentBuilder != null)
             flushSegment();
+        // no row follows, but the sstable is only completed at the end of the compaction
+        closeSources();
     }
 
     @Override
     public void complete(Stopwatch stopwatch) throws IOException
     {
-        if (maybeAbort())
+        if (maybeAbort() || needsRowRebuild)
             return;
 
         // newSegmentBuilder only runs for a row with a value, so an sstable without any is checked here.
@@ -214,6 +251,8 @@ public class SSTableIndexWriter implements PerIndexWriter
             if (currentBuilder != null)
             {
                 flushSegment();
+                if (aborted || needsRowRebuild)
+                    return;
                 elapsed = stopwatch.elapsed(TimeUnit.MILLISECONDS);
                 logger.debug("Completed flush of final segment for SSTable {}. Duration: {} ms. Total elapsed: {} ms",
                              perIndexComponents.descriptor(),
@@ -238,11 +277,15 @@ public class SSTableIndexWriter implements PerIndexWriter
                 v10Outputs.close();
                 v10Outputs = null;
             }
-            indexContext.getIndexMetrics().ifPresent(m -> {
-                m.segmentsPerCompaction.update(segments.size());
-                segments.clear();
-                m.compactionCount.inc();
-            });
+            closeSources();
+            if (!needsRowRebuild)
+            {
+                indexContext.getIndexMetrics().ifPresent(m -> {
+                    m.segmentsPerCompaction.update(segments.size());
+                    segments.clear();
+                    m.compactionCount.inc();
+                });
+            }
         }
     }
 
@@ -253,6 +296,7 @@ public class SSTableIndexWriter implements PerIndexWriter
             return;
 
         aborted = true;
+        needsRowRebuild = false;
 
         // Without a cause, this is a normal abort of the SSTable write (e.g. an interrupted compaction), not an error.
         if (cause == null)
@@ -272,6 +316,7 @@ public class SSTableIndexWriter implements PerIndexWriter
         }
 
         abortV10Outputs();
+        closeSources();
 
         if (CassandraRelevantProperties.DELETE_CORRUPT_SAI_COMPONENTS.getBoolean())
             perIndexComponents.forceDeleteAllComponents();
@@ -329,6 +374,8 @@ public class SSTableIndexWriter implements PerIndexWriter
         else if (shouldFlush(sstableRowId))
         {
             flushSegment();
+            if (aborted || needsRowRebuild)
+                return;
             currentBuilder = newSegmentBuilder(sstableRowId);
         }
 
@@ -338,9 +385,74 @@ public class SSTableIndexWriter implements PerIndexWriter
             return;
         }
 
-        long allocated = currentBuilder.analyzeAndAdd(term, type, key, sstableRowId, indexMetrics);
+        long allocated = -1;
+        // a term over the size limit isn't in the index
+        if (sources != null && (indexContext.isAnalyzed() || indexContext.validateMaxTermSize(key.partitionKey(), term, perIndexComponents.version())))
+            allocated = copyTerms(key, sstableRowId);
+        if (needsRowRebuild)
+            return;
+        if (allocated < 0)
+            allocated = currentBuilder.analyzeAndAdd(term, type, key, sstableRowId, indexMetrics);
         currentBuilder.countRow(sstableRowId);
         limiter.increment(allocated);
+    }
+
+    private long copyTerms(PrimaryKey key, long sstableRowId)
+    {
+        try
+        {
+            return ((SegmentBuilder.MergedStringSegmentBuilder) currentBuilder).copy(key, sstableRowId, indexMetrics);
+        }
+        catch (CompactionInterruptedException | AbortedOperationException e)
+        {
+            throw e;
+        }
+        catch (Exception | FSReadError e)
+        {
+            abandonMergeForRowRebuild(sources != null ? sources.lastReadSSTable() : null, e);
+            return -1;
+        }
+    }
+
+    private void abandonMergeForRowRebuild(@Nullable Descriptor failed, Throwable cause)
+    {
+        if (failed != null)
+        {
+            indexContext.onMergeFailure(failed);
+            logger.warn(indexContext.logMessage("Failed to copy terms from damaged segment of SSTable {} while compacting {}, so the index will be rebuilt from the rows"),
+                        failed, perIndexComponents.descriptor(), cause);
+        }
+        else
+        {
+            if (sources != null)
+                indexContext.onMergeFailure(sources.sstables());
+            logger.warn(indexContext.logMessage("Failed to copy terms from input SSTables {} while compacting {}, so the index will be rebuilt from the rows"),
+                        sources != null ? sources.sstables() : Collections.emptyList(), perIndexComponents.descriptor(), cause);
+        }
+
+        if (currentBuilder != null)
+        {
+            currentBuilder.release(indexContext);
+            currentBuilder = null;
+        }
+        abortV10Outputs();
+        perIndexComponents.forceDeleteAllComponents();
+        closeSources();
+        segments.clear();
+        needsRowRebuild = true;
+    }
+
+    private void checkMerge()
+    {
+        if (isIndexDropped.getAsBoolean() || isIndexUnloaded.getAsBoolean())
+            throw new AbortedOperationException();
+        sources.throwIfStopRequested();
+    }
+
+    private void closeSources()
+    {
+        FileUtils.closeQuietly(sources);
+        sources = null;
     }
 
     private boolean shouldFlush(long sstableRowId)
@@ -413,6 +525,20 @@ public class SSTableIndexWriter implements PerIndexWriter
             logger.debug("Flushing index segment for SSTable {} released {}. Global segment memory usage now at {}",
                          perIndexComponents.descriptor(), FBUtilities.prettyPrintMemory(bytesAllocated), FBUtilities.prettyPrintMemory(globalBytesUsed));
 
+        }
+        catch (AbortedOperationException e)
+        {
+            // only a merge of an index that is dropped or unloaded throws this
+            if (!maybeAbort())
+                throw e;
+        }
+        catch (CompactionInterruptedException e)
+        {
+            throw e;
+        }
+        catch (V10TermsMerge.InputReadException e)
+        {
+            abandonMergeForRowRebuild(e.sstable(), e.getCause());
         }
         catch (Throwable t)
         {
@@ -531,6 +657,11 @@ public class SSTableIndexWriter implements PerIndexWriter
                 // building on heap is the only way to get a PQ from nothing (CompactionGraph only knows how to fine-tune an existing one)
                 builder = new SegmentBuilder.VectorOnHeapSegmentBuilder(perIndexComponents, rowIdOffset, keyCount, limiter);
             }
+        }
+        else if (sources != null)
+        {
+            builder = new SegmentBuilder.MergedStringSegmentBuilder(perIndexComponents, rowIdOffset, limiter, this::getOrCreateV10Outputs,
+                                                                    sources, this::checkMerge);
         }
         else if (indexContext.isLiteral())
         {

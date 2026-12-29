@@ -51,11 +51,16 @@ public final class V10PresentRows implements Closeable
 
     public V10PresentRows(List<SegmentMetadata> segments, FileHandle file, boolean present, QueryContext context)
     {
+        this(segments, file, present, false, context);
+    }
+
+    public V10PresentRows(List<SegmentMetadata> segments, FileHandle file, boolean present, boolean forScan, QueryContext context)
+    {
         this.segments = segments;
         this.file = file;
         try
         {
-            this.source = new V10RebuffererPageSource(file);
+            this.source = new V10RebuffererPageSource(file, forScan);
             this.cursor = new V10PageCursor(source);
         }
         catch (Throwable t)
@@ -69,10 +74,14 @@ public final class V10PresentRows implements Closeable
 
     public static BitSet builder(IndexComponents.ForWrite components)
     {
+        return supports(components) ? new BitSet() : null;
+    }
+
+    public static boolean supports(IndexComponents.ForWrite components)
+    {
         return components.version() == Version.JA && components.context().getDefinition().isRegular()
                && !components.context().isVector() && !components.context().isNonFrozenCollection()
-               && !TypeUtil.isGeo(components.context().getValidator())
-               ? new BitSet() : null;
+               && !TypeUtil.isGeo(components.context().getValidator());
     }
 
     public static void discard(SegmentMetadata.ComponentMetadataMap components)

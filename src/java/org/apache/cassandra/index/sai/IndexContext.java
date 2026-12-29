@@ -102,6 +102,7 @@ import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.index.sai.view.IndexViewManager;
 import org.apache.cassandra.index.sai.view.View;
 import org.apache.cassandra.io.sstable.CorruptSSTableException;
+import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.schema.ColumnMetadata;
@@ -203,6 +204,7 @@ public class IndexContext implements ComponentsContext
     private final VectorSimilarityFunction vectorSimilarityFunction;
 
     private final ConcurrentMap<Memtable, MemtableIndex> liveMemtables = new ConcurrentHashMap<>();
+    private final Set<Descriptor> failedMerges = ConcurrentHashMap.newKeySet();
 
     private final IndexViewManager viewManager;
     @SuppressWarnings("OptionalUsedAsFieldOrParameterType")
@@ -1066,7 +1068,9 @@ public class IndexContext implements ComponentsContext
                                                 Collection<SSTableContext> newContexts,
                                                 boolean validate)
     {
-        return viewManager.update(oldSSTables, newContexts, validate);
+        Set<SSTableContext> invalid = viewManager.update(oldSSTables, newContexts, validate);
+        failedMerges.removeIf(sstable -> !getView().containsSSTableIndex(sstable));
+        return invalid;
     }
 
     public ColumnMetadata getDefinition()
@@ -1218,6 +1222,25 @@ public class IndexContext implements ComponentsContext
     public void setUsesApacheComponents(boolean usesApacheComponents)
     {
         this.usesApacheComponents = usesApacheComponents;
+    }
+
+    /**
+     * @return whether a compaction that copied terms from the sstable failed, so that others don't try
+     */
+    public boolean hasFailedMerge(Descriptor sstable)
+    {
+        return failedMerges.contains(sstable);
+    }
+
+    public void onMergeFailure(Descriptor sstable)
+    {
+        failedMerges.add(sstable);
+    }
+
+    public void onMergeFailure(Collection<SSTableReader> sstables)
+    {
+        for (SSTableReader sstable : sstables)
+            failedMerges.add(sstable.descriptor);
     }
 
     public boolean hasPositions()

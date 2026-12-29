@@ -28,6 +28,7 @@ import org.apache.cassandra.index.sai.disk.io.IndexInputReader;
 import org.apache.cassandra.index.sai.utils.SAICodecUtils;
 import org.apache.cassandra.io.util.FileHandle;
 import org.apache.cassandra.io.util.FileUtils;
+import org.apache.cassandra.io.util.ReadPattern;
 import org.apache.lucene.codecs.CodecUtil;
 
 /**
@@ -42,7 +43,13 @@ public class DocLengthsReader implements Closeable
 
     public DocLengthsReader(FileHandle fileHandle, SegmentMetadata.ComponentMetadata componentMetadata, Version version)
     {
-        this.input = IndexFileUtils.instance().openInput(fileHandle);
+        this(fileHandle, componentMetadata, version, false);
+    }
+
+    public DocLengthsReader(FileHandle fileHandle, SegmentMetadata.ComponentMetadata componentMetadata, Version version, boolean forScan)
+    {
+        this.input = forScan ? IndexInputReader.create(fileHandle.createReader(null, true, 0L, ReadPattern.RANDOM))
+                             : IndexFileUtils.instance().openInput(fileHandle);
         // Version EC skipped the header in the doc lengths component metadata.
         int headerAdjustment = Version.EC.equals(version) ? 0 : SAICodecUtils.headerSize();
         this.offset = componentMetadata.offset + headerAdjustment;

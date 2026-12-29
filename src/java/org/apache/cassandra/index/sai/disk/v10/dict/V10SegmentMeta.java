@@ -93,6 +93,14 @@ public final class V10SegmentMeta
         this.compression = compression;
     }
 
+    /**
+     * @return the number of terms of a segment, without its dictionary being opened
+     */
+    public static long termCount(SegmentMetadata.ComponentMetadata termsMeta)
+    {
+        return Long.parseLong(termsMeta.attributes.get(ATTR_TERM_COUNT));
+    }
+
     public boolean hasAuxPyramid()
     {
         return auxDirStart > 0L;

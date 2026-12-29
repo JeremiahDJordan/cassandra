@@ -38,6 +38,7 @@ import org.apache.cassandra.utils.FastByteOperations;
 @NotThreadSafe
 public final class V10RebuffererPageSource implements V10PageSource, Closeable
 {
+    private final boolean forScan;
     private FileHandle fileHandle;
     private Rebufferer rebufferer;
     private long fileLength;
@@ -51,10 +52,17 @@ public final class V10RebuffererPageSource implements V10PageSource, Closeable
     /** Creates an unattached reusable source; call {@link #attach(FileHandle)} before reading. */
     public V10RebuffererPageSource()
     {
+        this.forScan = false;
     }
 
     public V10RebuffererPageSource(FileHandle fileHandle)
     {
+        this(fileHandle, false);
+    }
+
+    public V10RebuffererPageSource(FileHandle fileHandle, boolean forScan)
+    {
+        this.forScan = forScan;
         attach(fileHandle);
     }
 
@@ -63,6 +71,7 @@ public final class V10RebuffererPageSource implements V10PageSource, Closeable
      */
     public V10RebuffererPageSource(FileHandle fileHandle, Rebufferer rebufferer)
     {
+        this.forScan = false;
         attach(fileHandle);
         this.rebufferer = rebufferer;
     }
@@ -190,7 +199,7 @@ public final class V10RebuffererPageSource implements V10PageSource, Closeable
     {
         if (fileHandle == null)
             throw new IllegalStateException("Cannot clone an unattached V10RebuffererPageSource");
-        return new V10RebuffererPageSource(fileHandle);
+        return new V10RebuffererPageSource(fileHandle, forScan);
     }
 
     @Override
@@ -216,7 +225,7 @@ public final class V10RebuffererPageSource implements V10PageSource, Closeable
             throw new IllegalStateException("V10RebuffererPageSource is not attached");
         releaseBuffer();
         if (rebufferer == null)
-            rebufferer = fileHandle.instantiateRebufferer(null, ReadPattern.RANDOM);
+            rebufferer = fileHandle.instantiateRebufferer(null, forScan, ReadPattern.RANDOM);
         Rebufferer.BufferHolder next = rebufferer.rebuffer(targetPos);
         ByteBuffer buf = next.buffer();
         long start = next.offset();
