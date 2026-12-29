@@ -150,7 +150,7 @@ public class ExpectedByHandTest extends JsonSAITester
     }
 
     /**
-     * Missing, null, numbers, strings, objects, arrays, UUIDs, booleans, dates.
+     * Missing, null, numbers, strings, objects, arrays, UUIDs, object ids, booleans, dates.
      */
     @Test
     public void testOrderOfTypes()
@@ -163,8 +163,9 @@ public class ExpectedByHandTest extends JsonSAITester
                   "{\"a\": {\"$uuid\": \"01234567-89ab-cdef-8123-456789abcdef\"}}",
                   "!{\"a\": {\"$uuid\": \"01234567-89AB-CDEF-0123-456789ABCDEF\"}}",
                   "{\"a\": \"01234567-89ab-cdef-0123-456789abcdef\"}", "{\"a\": {\"$objectId\": \"0123456789abcdef01234567\"}}",
-                  "!{\"a\": false}", "{\"a\": true}", "{\"a\": {\"$date\": -5}}", "{\"a\": {\"$date\": 4}}");
-            String[] order = { "a", "b", "c", "d", "e", "f", "g", "r", "s", "h", "i", "j", "k", "l", "m", "n", "q", "p", "o", "t", "u", "v", "w" };
+                  "!{\"a\": false}", "{\"a\": true}", "{\"a\": {\"$date\": -5}}", "{\"a\": {\"$date\": 4}}",
+                  "!{\"a\": {\"$objectId\": \"8123456789ABCDEF01234567\"}}", "{\"a\": \"8123456789abcdef01234567\"}");
+            String[] order = { "a", "b", "c", "d", "e", "f", "g", "r", "y", "h", "i", "j", "k", "l", "m", "n", "q", "p", "o", "s", "x", "t", "u", "v", "w" };
             assertSorted(place.toString(), "a", order);
             if (place == Place.TWO_SSTABLES)
             {
@@ -175,17 +176,21 @@ public class ExpectedByHandTest extends JsonSAITester
     }
 
     @Test
-    public void testUuids()
+    public void testUuidsAndObjectIds()
     {
         String text = "\"81234567-89ab-cdef-0123-456789abcdef\"";
         String uuid = "{\"$uuid\": " + text + "}";
         String upper = "{\"$uuid\": \"81234567-89AB-CDEF-0123-456789ABCDEF\"}";
         String first = "{\"$uuid\": \"01234567-89ab-cdef-0123-456789abcdef\"}";
         String middle = "{\"$uuid\": \"01234567-89ab-cdef-8123-456789abcdef\"}";
+        String objectIdText = "\"8123456789abcdef01234567\"";
+        String objectId = "{\"$objectId\": " + objectIdText + "}";
+        String upperObjectId = "{\"$objectId\": \"8123456789ABCDEF01234567\"}";
         List<String> many = new ArrayList<>();
         for (int i = 0; i < 400; i++)
             many.add("{\"$uuid\": \"" + new UUID(i, i) + "\"}");
         many.add(uuid);
+        many.add(objectId);
 
         write(Place.MEMTABLE,
               "{\"n\": 1, \"x\": " + upper + "}",
@@ -200,26 +205,37 @@ public class ExpectedByHandTest extends JsonSAITester
               "{\"n\": 10, \"x\": {\"y\": " + upper + "}}",
               "{\"n\": 11, \"x\": {\"y\": " + text + "}}",
               "{\"n\": 12}",
-              "{\"n\": 13, \"x\": [" + middle + ", " + upper + "]}");
+              "{\"n\": 13, \"x\": [" + middle + ", " + upper + "]}",
+              "{\"n\": 14, \"x\": " + upperObjectId + "}",
+              "{\"n\": 15, \"x\": " + objectIdText + "}",
+              "{\"n\": 16, \"x\": [" + uuid + ", " + upperObjectId + "]}",
+              "{\"n\": 17, \"x\": [" + objectId + ", " + objectIdText + "]}",
+              "{\"n\": 18, \"x\": {\"$objectId\": \"0123456789abcdef01234567\"}}");
         String in = "{\"x\": {\"$in\": [" + String.join(", ", many) + "]}}";
         for (int i = 0; i < 3; i++)
         {
             String message = i == 0 ? "memtable" : i == 1 ? "flushed" : "compacted";
-            assertFound(message, "{\"x\": " + uuid + "}", "a", "g", "i", "m");
+            assertFound(message, "{\"x\": " + uuid + "}", "a", "g", "i", "m", "p");
+            assertFound(message, "{\"x\": " + objectId + "}", "n", "p", "q");
+            assertFound(message, "{\"x\": " + objectIdText + "}", "o", "q");
             assertFound(message, "{\"x\": " + text + "}", "b", "h", "i");
-            assertFound(message, "{\"x\": {\"$in\": [" + upper + ", " + middle + "]}}", "a", "d", "g", "i", "m");
-            assertFound(message, in, "a", "g", "i", "m");
-            assertFound(message, "{\"x\": {\"$nin\": [" + uuid + ", " + middle + "]}}", "b", "c", "e", "f", "h", "j", "k", "l");
-            assertFound(message, "{\"x\": {\"$exists\": true}}", "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "m");
+            assertFound(message, "{\"x\": {\"$in\": [" + upper + ", " + middle + "]}}", "a", "d", "g", "i", "m", "p");
+            assertFound(message, in, "a", "g", "i", "m", "n", "p", "q");
+            assertFound(message, "{\"x\": {\"$nin\": [" + uuid + ", " + middle + ", " + objectId + "]}}", "b", "c", "e", "f", "h", "j", "k", "l", "o", "r");
+            assertFound(message, "{\"x\": {\"$exists\": true}}", "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "m", "n", "o", "p", "q", "r");
             assertFound(message, "{\"x\": {\"$lt\": " + uuid + "}}", "c", "d");
             assertFound(message, "{\"x\": {\"$gt\": " + first + ", \"$lte\": " + upper + "}}", "a", "d");
-            assertFound(message, "{\"x\": {\"$gte\": " + text + "}}", "b");
+            assertFound(message, "{\"x\": {\"$gte\": " + text + "}}", "b", "o");
+            assertFound(message, "{\"x\": {\"$lt\": " + objectId + "}}", "r");
+            assertFound(message, "{\"x\": {\"$elemMatch\": {\"$gte\": {\"$objectId\": \"0123456789abcdef01234567\"}}}}", "p", "q");
             assertFound(message, "{\"x\": {\"$lte\": true}}", "e");
             assertFound(message, "{\"x\": {\"$lte\": {\"$date\": 1}}}", "f");
             assertFound(message, "{\"x\": {\"$all\": [" + text + ", " + upper + "]}}", "i");
             assertFound(message, "{\"x\": {\"$all\": [" + uuid + ", " + middle + "]}}", "m");
+            assertFound(message, "{\"x\": {\"$all\": [" + objectIdText + ", " + upperObjectId + "]}}", "q");
             assertFound(message, "{\"x\": {\"$size\": 1}}", "g", "h");
-            assertFound(message, "{\"x\": {\"$size\": 2}}", "i", "m");
+            assertFound(message, "{\"x\": {\"$size\": 2}}", "i", "m", "p", "q");
+            assertFound(message, "{\"x\": [" + uuid + ", " + objectId + "]}", "p");
             assertFound(message, "{\"x\": [" + middle + ", " + uuid + "]}", "m");
             assertFound(message, "{\"x\": [" + uuid + "]}", "g");
             assertFound(message, "{\"x\": [" + text + "]}", "h");

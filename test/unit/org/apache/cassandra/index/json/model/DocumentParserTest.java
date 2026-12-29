@@ -21,7 +21,6 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
-import java.util.Locale;
 import java.util.Random;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -33,9 +32,11 @@ import org.apache.cassandra.index.json.model.JsonValue.BooleanValue;
 import org.apache.cassandra.index.json.model.JsonValue.DateValue;
 import org.apache.cassandra.index.json.model.JsonValue.Kind;
 import org.apache.cassandra.index.json.model.JsonValue.NumberValue;
+import org.apache.cassandra.index.json.model.JsonValue.ObjectIdValue;
 import org.apache.cassandra.index.json.model.JsonValue.ObjectValue;
 import org.apache.cassandra.index.json.model.JsonValue.TextValue;
 import org.apache.cassandra.index.json.model.JsonValue.UuidValue;
+import org.apache.cassandra.utils.Hex;
 import org.apache.cassandra.utils.ObjectSizes;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -378,9 +379,9 @@ public class DocumentParserTest
     @Test
     public void testObjectId() throws Exception
     {
-        TextValue value = (TextValue) member("{\"$objectId\":\"" + OBJECT_ID + "\"}");
+        ObjectIdValue value = (ObjectIdValue) member("{\"$objectId\":\"" + OBJECT_ID + "\"}");
         assertThat(value.kind()).isEqualTo(Kind.OBJECT_ID);
-        assertThat(value.text()).isEqualTo(OBJECT_ID.toLowerCase(Locale.ROOT));
+        assertThat(Hex.bytesToHex(value.bytes())).isEqualTo("0123456789abcdefabcdef01");
         for (String text : List.of("", OBJECT_ID.substring(1), OBJECT_ID + '0', OBJECT_ID.replace('a', 'x')))
             assertThat(member("{\"$objectId\":\"" + text + "\"}").kind()).as(text).isEqualTo(Kind.OBJECT);
     }

@@ -116,7 +116,7 @@ public final class RandomJsonTable
     {
         List<String> members = new ArrayList<>();
         add(members, 9, "price", this::price);
-        add(members, 8, "ref", () -> UuidExample.VALUES.get(random.nextInt(UuidExample.VALUES.size())));
+        add(members, 8, "ref", () -> ReferenceExample.VALUES.get(random.nextInt(ReferenceExample.VALUES.size())));
         add(members, 9, "created", () -> random.nextInt(12) == 0 ? "null" : date());
         add(members, 9, "status", () -> quote(STATUSES[random.nextInt(STATUSES.length)]));
         add(members, 9, "name", () -> random.nextInt(8) == 0 ? quote(word())
@@ -368,7 +368,7 @@ public final class RandomJsonTable
     {
         if (random.nextInt(8) == 0)
         {
-            UuidExample example = UuidExample.CONDITIONS.get(random.nextInt(UuidExample.CONDITIONS.size()));
+            ReferenceExample example = ReferenceExample.CONDITIONS.get(random.nextInt(ReferenceExample.CONDITIONS.size()));
             SortOrder sort = random.nextBoolean() ? new SortOrder("ref", random.nextBoolean()) : null;
             return new Query(example.filter("ref"), sort, random.nextInt(10));
         }

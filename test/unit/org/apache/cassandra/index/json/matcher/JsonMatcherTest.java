@@ -54,11 +54,11 @@ public class JsonMatcherTest
     private static final String ID = "5b6962dd-3f90-4c93-8f61-eabfa4a803e2";
     private static final String UUID_LITERAL = "{\"$uuid\":\"" + ID + "\"}";
     private static final String ID_STRING = '"' + ID + '"';
-    private static final String OBJECT_ID = "0123456789abcdef01234567";
+    private static final String OBJECT_ID = "{\"$objectId\":\"0123456789abcdef01234567\"}";
 
     /** A value of each kind; the containers start at {@link #FIRST_CONTAINER}. */
     private static final String[] KINDS = { "null", "true", "7", ID_STRING, "{\"$date\":7}", UUID_LITERAL,
-                                            "{\"$objectId\":\"" + OBJECT_ID + "\"}", "{\"$binary\":\"QQ==\"}", "[7]",
+                                            OBJECT_ID, "{\"$binary\":\"QQ==\"}", "[7]",
                                             "{\"x\":7}", "[]", "{}", "1e400" };
     private static final int BINARY = 7;
     private static final int FIRST_CONTAINER = 8;
@@ -137,8 +137,8 @@ public class JsonMatcherTest
                 "{\"a\":[1,[2,{\"b\":[]},3]]}");
         accepts("{\"a\":[]}", "{\"a\":[]}");
         rejects("{\"a\":[]}", "{\"a\":[[]]}", "{\"a\":{}}", "{}");
-        accepts("{\"a\":[\"" + OBJECT_ID + "\"]}", "{\"a\":[{\"$objectId\":\"" + OBJECT_ID.toUpperCase() + "\"}]}");
-        accepts("{\"a\":{\"$objectId\":\"" + OBJECT_ID + "\"}}", "{\"a\":\"" + OBJECT_ID + "\"}");
+        rejects("{\"a\":[\"0123456789abcdef01234567\"]}", "{\"a\":[" + OBJECT_ID + "]}");
+        rejects("{\"a\":{\"x\":" + OBJECT_ID + "}}", "{\"a\":{\"x\":\"0123456789abcdef01234567\"}}");
     }
 
     @Test
@@ -200,8 +200,7 @@ public class JsonMatcherTest
         rejects("{\"a\":{\"$elemMatch\":{\"$gt\":1,\"$lt\":5}}}", others);
         rejects("{\"$not\":{\"a\":{\"$elemMatch\":{\"$gt\":1,\"$lt\":5}}}}", "{\"a\":[0,3]}", "{\"a\":[\"x\",4.9,9]}");
         accepts("{\"$not\":{\"a\":{\"$elemMatch\":{\"$gt\":1,\"$lt\":5}}}}", others);
-        accepts("{\"a\":{\"$elemMatch\":{\"$gte\":\"0\"}}}", "{\"a\":[{\"$objectId\":\"" + OBJECT_ID + "\"}]}");
-        rejects("{\"a\":{\"$elemMatch\":{\"$gte\":\"0\"}}}", "{\"a\":[" + UUID_LITERAL + "]}");
+        rejects("{\"a\":{\"$elemMatch\":{\"$gte\":\"0\"}}}", "{\"a\":[" + UUID_LITERAL + "," + OBJECT_ID + "]}");
         String uuids = "{\"a\":{\"$elemMatch\":{\"$gte\":" + UUID_LITERAL + ",\"$lt\":{\"$uuid\":\"81234567-89ab-cdef-0123-456789abcdef\"}}}}";
         accepts(uuids, "{\"a\":[1," + UUID_LITERAL + "]}");
         rejects(uuids, "{\"a\":[" + ID_STRING + "]}", "{\"a\":" + UUID_LITERAL + "}", "{\"a\":[{\"$uuid\":\"01234567-89ab-cdef-0123-456789abcdef\"}]}");
@@ -226,7 +225,7 @@ public class JsonMatcherTest
         String prefix = "{\"sku\":{\"$like\":\"" + ID.substring(0, 8) + "%\"}}";
         accepts(prefix, "{\"sku\":" + ID_STRING + "}");
         rejects(prefix, "{\"sku\":" + UUID_LITERAL + "}", "{\"sku\":[" + UUID_LITERAL + "]}");
-        accepts("{\"sku\":{\"$like\":\"01234567%\"}}", "{\"sku\":{\"$objectId\":\"" + OBJECT_ID + "\"}}");
+        rejects("{\"sku\":{\"$like\":\"01234567%\"}}", "{\"sku\":" + OBJECT_ID + "}", "{\"sku\":[" + OBJECT_ID + "]}");
     }
 
     @Test
@@ -291,6 +290,7 @@ public class JsonMatcherTest
                     "{\"$uuid\":\"01234567-89ab-cdef-8123-456789abcdef\"}",
                     "{\"$uuid\":\"81234567-89ab-cdef-0123-456789abcdef\"}",
                     "{\"$uuid\":\"81234567-89ab-cdef-8123-456789abcdef\"}"),
+            List.of(OBJECT_ID, "{\"$objectId\":\"8123456789ABCDEF01234567\"}"),
             List.of("false", "true"),
             List.of("{\"$date\":-9223372036854775808}", "{\"$date\":-1}", "{\"$date\":0}",
                     "{\"$date\":9223372036854775807}"));
@@ -314,7 +314,6 @@ public class JsonMatcherTest
         assertOutOfRanges(UUID_LITERAL, ID_STRING);
         assertOutOfRanges(ID_STRING, UUID_LITERAL);
         assertRanges(UUID_LITERAL, "{\"$uuid\":\"" + ID.toUpperCase() + "\"}", 0);
-        assertRanges("\"0\"", "{\"$objectId\":\"" + OBJECT_ID + "\"}", 1);
     }
 
     private static void assertRanges(String bound, String value, int order) throws Exception

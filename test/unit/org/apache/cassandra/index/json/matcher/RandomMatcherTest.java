@@ -98,8 +98,8 @@ public class RandomMatcherTest
         number("9223372036854775808"), number("1152921504606847076.5"),
         string(""), string("x"), string("x"), string("xy"), string("xxy"), string("xyxyxx"), string("1"), string("\ue000"), string("\ud83d\ude00"),
         string("\ufffd"), new Value("{\"$date\":1}", new Date(1)), new Value("{\"$date\":-2.0}", new Date(-2)),
-        new Value("{\"$objectId\":\"0123456789ABCDEF01234567\"}", "0123456789abcdef01234567"),
-        string("0123456789abcdef01234567"),
+        objectId("0123456789ABCDEF01234567"), objectId("0123456789abcdef01234567"), string("0123456789abcdef01234567"),
+        objectId("8123456789abcdef01234567"),
         uuid(Ids.FIRST), uuid(Ids.FIRST.toUpperCase()), string(Ids.FIRST),
         uuid("db6962dd-3f90-4c93-8f61-eabfa4a803e2"), uuid("5b6962dd-3f90-4c93-0f61-eabfa4a803e2"));
     /** Only in documents that bypassed validation, but for the numbers of more than 25 characters. */
@@ -119,7 +119,7 @@ public class RandomMatcherTest
                DecimalType.instance, new byte[]{ 0, 0, 0, 1 },
                IntegerType.instance, bytes(IntegerType.instance, BigInteger.TEN.pow(120)));
     private static final String[] PATTERNS = { "x%", "%x", "%y%", "x", "_", "_%", "x_", "%_y", "%x%x", "\ud83d\ude00%", "0123%4567", "5b6962dd%" };
-    private static final String[] WORDS = { "x", "xy", "xyx", "yxy", "xyxxyx", Ids.FIRST, "abcdefg", "\ud83d\ude00x1" };
+    private static final String[] WORDS = { "x", "xy", "xyx", "yxy", "xyxxyx", Ids.FIRST, "0123456789abcdef01234567", "abcdefg", "\ud83d\ude00x1" };
     private static final long[] SIZES = { 0, 1, 2, 3, 2147483648L, 4294967297L };
 
     private enum Null
@@ -371,7 +371,7 @@ public class RandomMatcherTest
 
     /**
      * The content is a {@link Null}, a {@link Boolean}, a {@link NumberText}, a {@link String}, a {@link Date}, a
-     * {@link UUID}, a {@link ByteBuffer}, a {@link List} or a {@link Map}.
+     * {@link UUID}, a {@link BigInteger} for an object id, a {@link ByteBuffer}, a {@link List} or a {@link Map}.
      */
     private static final class Value
     {
@@ -411,6 +411,11 @@ public class RandomMatcherTest
     private static Value uuid(String text)
     {
         return new Value("{\"$uuid\":\"" + text + "\"}", UUID.fromString(text));
+    }
+
+    private static Value objectId(String text)
+    {
+        return new Value("{\"$objectId\":\"" + text + "\"}", new BigInteger(text, 16));
     }
 
     private static Value string(String text)
@@ -506,6 +511,8 @@ public class RandomMatcherTest
             order = ((Boolean) value).compareTo((Boolean) bound);
         else if (value instanceof UUID && bound instanceof UUID)
             order = value.toString().compareTo(bound.toString());
+        else if (value instanceof BigInteger && bound instanceof BigInteger)
+            order = ((BigInteger) value).compareTo((BigInteger) bound);
         else if (value instanceof Date && bound instanceof Date)
             order = ((Date) value).compareTo((Date) bound);
         else

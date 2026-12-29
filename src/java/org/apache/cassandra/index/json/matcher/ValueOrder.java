@@ -24,6 +24,7 @@ import org.apache.cassandra.index.json.model.JsonValue.BooleanValue;
 import org.apache.cassandra.index.json.model.JsonValue.ContainerValue;
 import org.apache.cassandra.index.json.model.JsonValue.DateValue;
 import org.apache.cassandra.index.json.model.JsonValue.NumberValue;
+import org.apache.cassandra.index.json.model.JsonValue.ObjectIdValue;
 import org.apache.cassandra.index.json.model.JsonValue.ObjectValue;
 import org.apache.cassandra.index.json.model.JsonValue.TextValue;
 import org.apache.cassandra.index.json.model.JsonValue.UuidValue;
@@ -31,10 +32,10 @@ import org.apache.cassandra.index.json.model.Numbers;
 
 /**
  * A total order of the values of documents and of literals. Two values are equal when their hashes in the index are:
- * members have an order, an {@code $objectId} is the string of its text, and an unrepresentable
+ * members have an order, and an unrepresentable
  * number is equal to one with the same text only, so never to a literal.
  * <p>
- * Within strings, numbers, UUIDs, booleans and dates it is the order of the ranges. That of arrays and objects, by size first,
+ * Within strings, numbers, UUIDs, object ids, booleans and dates it is the order of the ranges. That of arrays and objects, by size first,
  * has no meaning for a query: it serves to search a value in a list.
  */
 final class ValueOrder
@@ -122,8 +123,7 @@ final class ValueOrder
      */
     private static int compareAlone(JsonValue left, JsonValue right)
     {
-        int type = type(left);
-        int order = Integer.compare(type, type(right));
+        int order = left.kind().compareTo(right.kind());
         if (order != 0)
             return order;
 
@@ -139,8 +139,9 @@ final class ValueOrder
                 return Long.compare(((DateValue) left).millis(), ((DateValue) right).millis());
             case UUID:
                 return compareUuids(((UuidValue) left).uuid(), ((UuidValue) right).uuid());
-            case STRING:
             case OBJECT_ID:
+                return Arrays.compareUnsigned(((ObjectIdValue) left).bytes(), ((ObjectIdValue) right).bytes());
+            case STRING:
             case BINARY:
                 return compareStrings(((TextValue) left).text(), ((TextValue) right).text());
             case ARRAY:
@@ -156,15 +157,7 @@ final class ValueOrder
      */
     static boolean haveSameType(JsonValue left, JsonValue right)
     {
-        return type(left) == type(right);
-    }
-
-    private static int type(JsonValue value)
-    {
-        JsonValue.Kind kind = value.kind();
-        if (kind == JsonValue.Kind.OBJECT_ID)
-            kind = JsonValue.Kind.STRING;
-        return kind.ordinal();
+        return left.kind() == right.kind();
     }
 
     /**

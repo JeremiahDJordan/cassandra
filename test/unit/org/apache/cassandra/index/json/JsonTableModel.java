@@ -291,7 +291,7 @@ public final class JsonTableModel
         if (query.sort == null)
             return tieBreak;
         Comparator<Row> byKey = query.sort.path().equals("ref")
-                                ? Comparator.comparingInt(row -> UuidExample.rank(row.doc))
+                                ? Comparator.comparingInt(row -> ReferenceExample.rank(row.doc))
                                 : (left, right) -> Arrays.compareUnsigned(sortKey(left, query.sort), sortKey(right, query.sort));
         return (query.sort.isDescending() ? byKey.reversed() : byKey).thenComparing(tieBreak);
     }
@@ -319,7 +319,7 @@ public final class JsonTableModel
 
     private static Predicate<Row> matcher(Query query)
     {
-        for (UuidExample example : UuidExample.CONDITIONS)
+        for (ReferenceExample example : ReferenceExample.CONDITIONS)
             if (example.filter("ref").equals(query.filter))
                 return row -> example.matches(row.doc, "ref");
 

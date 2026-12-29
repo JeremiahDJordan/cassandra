@@ -571,19 +571,13 @@ public final class QueryExpressionParser
             {
                 if (ranges.get(other).isLowerBound() == range.isLowerBound())
                     throw InvalidExpressionException.at(member, "A second bound on the same side");
-                if (typeOf(bounds.get(other)) != typeOf(bound))
+                if (bounds.get(other).kind() != bound.kind())
                     throw InvalidExpressionException.at(member, "The bounds have different types");
             }
             ranges.add(range);
             bounds.add(bound);
         }
         return new Filter.Condition(field.path, field.segments, operator, bounds, ranges);
-    }
-
-    private static Kind typeOf(JsonValue value)
-    {
-        // it is equal to the string of its text
-        return value.kind() == Kind.OBJECT_ID ? Kind.STRING : value.kind();
     }
 
     private static Filter patternCondition(Field field, Operator operator, JsonValue operand, StringPattern pattern)

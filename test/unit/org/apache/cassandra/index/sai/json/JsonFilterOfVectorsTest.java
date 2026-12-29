@@ -49,7 +49,6 @@ import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.json.JsonCQLTester;
-import org.apache.cassandra.index.json.UuidExample;
 import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.plan.KeyFilter;
@@ -65,6 +64,7 @@ import org.apache.cassandra.transport.Dispatcher;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_MAX_FILTER_THEN_SORT_KEYS;
+import static org.apache.cassandra.index.json.ReferenceExample.SCALARS;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -159,7 +159,7 @@ public class JsonFilterOfVectorsTest extends JsonCQLTester
     private static String document(int kind)
     {
         return "{\"kind\": " + kind + ", \"name\": \"a long name with the number " + kind + "\", \"deep\": {\"tags\": [\"t" + kind % 10 + "\", \"all\"]}, " +
-               "\"ref\": " + (kind % 2 == 0 ? UuidExample.UUID : UuidExample.TEXT) + '}';
+               "\"ref\": " + SCALARS.get(kind % SCALARS.size()) + '}';
     }
 
     private void writeVector(String id, float[] vector)
@@ -245,8 +245,8 @@ public class JsonFilterOfVectorsTest extends JsonCQLTester
         }
         for (int i = 0; i < 3; i++)
         {
-            assertFindsNearest("{\"ref\": " + UuidExample.UUID + "}", item -> item.kind % 2 == 0, 0.9);
-            assertFindsNearest("{\"ref\": " + UuidExample.TEXT + "}", item -> item.kind % 2 == 1, 0.9);
+            for (String ref : SCALARS)
+                assertFindsNearest("{\"ref\": " + ref + "}", item -> item.kind % SCALARS.size() == SCALARS.indexOf(ref), 0.9);
             assertFindsNearest("{\"kind\": 7}", item -> item.kind == 7, 1);
             assertFindsNearest("{\"kind\": {\"$lt\": 4}}", item -> item.kind < 4, 1);
             assertFindsNearest("{\"kind\": 1000}", item -> false, 1);

@@ -28,6 +28,7 @@ import org.apache.cassandra.index.json.model.JsonValue.ContainerValue;
 import org.apache.cassandra.index.json.model.JsonValue.DateValue;
 import org.apache.cassandra.index.json.model.JsonValue.Kind;
 import org.apache.cassandra.index.json.model.JsonValue.NumberValue;
+import org.apache.cassandra.index.json.model.JsonValue.ObjectIdValue;
 import org.apache.cassandra.index.json.model.JsonValue.ObjectValue;
 import org.apache.cassandra.index.json.model.JsonValue.TextValue;
 import org.apache.cassandra.index.json.model.JsonValue.UuidValue;
@@ -52,6 +53,7 @@ public final class TypedValueEncoder
     private static final byte UNREPRESENTABLE = 0x3F;
     private static final byte DATE = 0x40;
     private static final byte UUID_BYTES = 0x48;
+    private static final byte OBJECT_ID = 0x4C;
     private static final byte STRING = 0x50;
     private static final byte ARRAY = 0x60;
     private static final byte OBJECT = 0x61;
@@ -215,8 +217,10 @@ public final class TypedValueEncoder
                 putLong(hasher.putByte(UUID_BYTES), uuid.getMostSignificantBits());
                 putLong(hasher, uuid.getLeastSignificantBits());
                 break;
-            case STRING:
             case OBJECT_ID:
+                hasher.putByte(OBJECT_ID).putBytes(((ObjectIdValue) value).bytes());
+                break;
+            case STRING:
                 putString(hasher.putByte(STRING), ((TextValue) value).text());
                 break;
             case BINARY:

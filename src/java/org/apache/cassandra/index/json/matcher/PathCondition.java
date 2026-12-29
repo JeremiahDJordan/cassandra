@@ -181,12 +181,12 @@ final class PathCondition
         if (value == null)
             return false;
         if (value.kind() != JsonValue.Kind.ARRAY)
-            return isText(value) && pattern.matches(((TextValue) value).text());
+            return value.kind() == JsonValue.Kind.STRING && pattern.matches(((TextValue) value).text());
         ArrayValue array = (ArrayValue) value;
         for (int i = 0; i < array.size(); i++)
         {
             JsonValue element = array.element(i);
-            if (isText(element) && pattern.matches(((TextValue) element).text()))
+            if (element.kind() == JsonValue.Kind.STRING && pattern.matches(((TextValue) element).text()))
                 return true;
         }
         return false;
@@ -205,15 +205,6 @@ final class PathCondition
                 return true;
         }
         return false;
-    }
-
-    /**
-     * @return whether the value is a string for a filter, as the text of an {@code $objectId} is
-     */
-    private static boolean isText(JsonValue value)
-    {
-        JsonValue.Kind kind = value.kind();
-        return kind == JsonValue.Kind.STRING || kind == JsonValue.Kind.OBJECT_ID;
     }
 
     /**

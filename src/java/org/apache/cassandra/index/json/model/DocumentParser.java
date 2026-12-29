@@ -30,7 +30,6 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import javax.annotation.Nullable;
@@ -54,9 +53,11 @@ import org.apache.cassandra.index.json.model.JsonValue.DateValue;
 import org.apache.cassandra.index.json.model.JsonValue.Kind;
 import org.apache.cassandra.index.json.model.JsonValue.NullValue;
 import org.apache.cassandra.index.json.model.JsonValue.NumberValue;
+import org.apache.cassandra.index.json.model.JsonValue.ObjectIdValue;
 import org.apache.cassandra.index.json.model.JsonValue.ObjectValue;
 import org.apache.cassandra.index.json.model.JsonValue.TextValue;
 import org.apache.cassandra.index.json.model.JsonValue.UuidValue;
+import org.apache.cassandra.utils.Hex;
 
 /**
  * The only parser of the index, for documents and for query expressions: RFC 8259 and nothing more, with an object as
@@ -542,7 +543,7 @@ public final class DocumentParser
                 return isUuid(text) ? new UuidValue(UUID.fromString(text)) : null;
             case SpecialNames.OBJECT_ID:
                 return text.length() == OBJECT_ID_LENGTH && isHexadecimal(text, 0, OBJECT_ID_LENGTH)
-                       ? new TextValue(Kind.OBJECT_ID, text.toLowerCase(Locale.ROOT))
+                       ? new ObjectIdValue(Hex.hexToBytes(text))
                        : null;
             case SpecialNames.BINARY:
                 return isBase64(text) ? new TextValue(Kind.BINARY, text) : null;

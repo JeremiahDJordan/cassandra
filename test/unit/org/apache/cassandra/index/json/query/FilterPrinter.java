@@ -21,9 +21,11 @@ import org.apache.cassandra.index.json.model.JsonValue.ArrayValue;
 import org.apache.cassandra.index.json.model.JsonValue.BooleanValue;
 import org.apache.cassandra.index.json.model.JsonValue.DateValue;
 import org.apache.cassandra.index.json.model.JsonValue.NumberValue;
+import org.apache.cassandra.index.json.model.JsonValue.ObjectIdValue;
 import org.apache.cassandra.index.json.model.JsonValue.ObjectValue;
 import org.apache.cassandra.index.json.model.JsonValue.TextValue;
 import org.apache.cassandra.index.json.model.JsonValue.UuidValue;
+import org.apache.cassandra.utils.Hex;
 
 /**
  * Writes a parsed filter as the JSON of a filter that gives the same one.
@@ -127,7 +129,7 @@ final class FilterPrinter
             case UUID:
                 return "{\"$uuid\":" + string(((UuidValue) value).uuid().toString()) + '}';
             case OBJECT_ID:
-                return "{\"$objectId\":" + string(((TextValue) value).text()) + '}';
+                return "{\"$objectId\":" + string(Hex.bytesToHex(((ObjectIdValue) value).bytes())) + '}';
             case ARRAY:
                 StringBuilder array = new StringBuilder("[");
                 for (int i = 0; i < value.size(); i++)

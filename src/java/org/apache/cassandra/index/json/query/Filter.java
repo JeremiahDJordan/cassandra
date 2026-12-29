@@ -282,9 +282,6 @@ public abstract class Filter
          * for {@link Operator#ELEM_MATCH} and its negation; one
          * for the others, as it was written when the operator has a {@link #pattern} or an {@link #area}. A number is never unrepresentable,
          * and no value contains a {@code $binary}.
-         * <p>
-         * A {@link JsonValue.Kind#OBJECT_ID} is equal to the plain string of its text:
-         * only a condition on {@code _id} has to tell them apart.
          */
         public List<JsonValue> literals()
         {

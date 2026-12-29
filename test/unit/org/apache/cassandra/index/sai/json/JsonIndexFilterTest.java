@@ -52,9 +52,9 @@ import org.apache.cassandra.index.json.AbstractJsonIndex;
 import org.apache.cassandra.index.json.FilteredKeys;
 import org.apache.cassandra.index.json.JsonCQLTester;
 import org.apache.cassandra.index.json.JsonExpression;
+import org.apache.cassandra.index.json.ReferenceExample;
 import org.apache.cassandra.index.json.RowKey;
 import org.apache.cassandra.index.json.SortedEntries;
-import org.apache.cassandra.index.json.UuidExample;
 import org.apache.cassandra.index.json.matcher.JsonMatcher;
 import org.apache.cassandra.index.json.matcher.MatchedDocument;
 import org.apache.cassandra.index.json.model.DocumentParser;
@@ -121,7 +121,9 @@ public class JsonIndexFilterTest extends JsonCQLTester
     private static final List<String> PATHS = List.of("price", "title", "sku", "a", "b.c");
     private static final List<String> REFERENCE_PATHS = List.of("sku", "b.c");
     private static final List<String> VALUES = List.of("3", "3.5", "-7", "100", "true", "null", "{\"$date\": 1700000000000}",
-                                                       UuidExample.FIRST, UuidExample.UUID, UuidExample.TEXT, UuidExample.BOTH,
+                                                       ReferenceExample.FIRST_UUID, ReferenceExample.UUID, ReferenceExample.UUID_TEXT,
+                                                       ReferenceExample.FIRST_OBJECT_ID, ReferenceExample.OBJECT_ID, ReferenceExample.OBJECT_ID_TEXT,
+                                                       ReferenceExample.ARRAY,
                                                        "\"red\"", "\"\"", "\"MX-4410-B\"", "\"MX-4401\"", "\"blue shoes\"",
                                                        "{}", "{\"x\": 1}", "{\"x\": 1, \"y\": [\"red\"]}", "[]", "[3, \"red\"]", "[\"MX-4410-B\", \"blue\"]", "[{\"x\": 1}, 3]", "[[3]]", "[null, \"ink\"]", "[2, 60]", "[3.5, 40, \"MX-4401\"]", "[7, 7, 8, false]", "[3, \"" + "x".repeat(150) + "a\"]", "[\"" + "x".repeat(150) + "c\"]",
                                                        "{\"lat\": 52.37, \"lon\": 4.9}", "[3, {\"type\": \"Point\", \"coordinates\": [4.9, 52.37]}]");
@@ -142,8 +144,8 @@ public class JsonIndexFilterTest extends JsonCQLTester
     private static WithProperties withoutStatistics;
 
     private final Map<String, String> documents = new TreeMap<>();
-    /** From a filter with a UUID operand to a test of the id of a document. */
-    private final Map<String, Predicate<String>> uuidFilters = new TreeMap<>();
+    /** From a filter on a UUID, an object id or its text to a test of the id of a document. */
+    private final Map<String, Predicate<String>> referenceFilters = new TreeMap<>();
     private final Map<String, MatchedDocument> parsed = new TreeMap<>();
     private final Map<String, DecoratedKey> keys = new TreeMap<>();
     private String index;
@@ -280,14 +282,14 @@ public class JsonIndexFilterTest extends JsonCQLTester
                 String condition = "{\"" + path + "\": {\"" + name(operator) + "\": " + operand + "}}";
                 conditions.add(isNegated ? "{\"$not\": " + condition + '}' : condition);
             }
-            for (UuidExample example : UuidExample.CONDITIONS)
+            for (ReferenceExample example : ReferenceExample.CONDITIONS)
             {
                 if (!REFERENCE_PATHS.contains(path) || !example.operator.equals(name(operator)))
                     continue;
                 String condition = example.filter(path);
                 String filter = isNegated ? "{\"$not\": " + condition + '}' : condition;
                 conditions.add(filter);
-                uuidFilters.put(filter, id -> example.matches(documents.get(id), path) != isNegated);
+                referenceFilters.put(filter, id -> example.matches(documents.get(id), path) != isNegated);
             }
         }
         return conditions;
@@ -346,11 +348,11 @@ public class JsonIndexFilterTest extends JsonCQLTester
                     boolean and = kind == Filter.Kind.AND;
                     String group = "{\"" + (and ? "$and" : "$or") + "\": [" + single.get(i) + ", " + other + "]}";
                     groups.add(group);
-                    Predicate<String> first = uuidFilters.get(single.get(i));
+                    Predicate<String> first = referenceFilters.get(single.get(i));
                     if (first != null)
                     {
                         Predicate<String> second = matcher(expression(other, ""));
-                        uuidFilters.put(group, and ? first.and(second) : first.or(second));
+                        referenceFilters.put(group, and ? first.and(second) : first.or(second));
                     }
                 }
                 // so many values cost more to look up than to compare in the few rows that the other condition leaves
@@ -540,7 +542,7 @@ public class JsonIndexFilterTest extends JsonCQLTester
                 Set<Operator> ofFilter = EnumSet.noneOf(Operator.class);
                 collect(expression.query().filter(), kinds, ofFilter);
                 operators.addAll(ofFilter);
-                Predicate<String> matches = uuidFilters.get(filter);
+                Predicate<String> matches = referenceFilters.get(filter);
                 Set<String> accepted = documents.keySet().stream()
                                                 .filter(matches == null ? matcher(expression) : matches)
                                                 .collect(Collectors.toCollection(TreeSet::new));

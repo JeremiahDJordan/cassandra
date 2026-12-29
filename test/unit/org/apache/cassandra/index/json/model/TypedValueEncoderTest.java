@@ -45,6 +45,7 @@ import org.apache.cassandra.index.json.model.JsonValue.ContainerValue;
 import org.apache.cassandra.index.json.model.JsonValue.DateValue;
 import org.apache.cassandra.index.json.model.JsonValue.Kind;
 import org.apache.cassandra.index.json.model.JsonValue.NumberValue;
+import org.apache.cassandra.index.json.model.JsonValue.ObjectIdValue;
 import org.apache.cassandra.index.json.model.JsonValue.ObjectValue;
 import org.apache.cassandra.index.json.model.JsonValue.TextValue;
 import org.apache.cassandra.index.json.model.JsonValue.UuidValue;
@@ -81,7 +82,10 @@ public class TypedValueEncoderTest
     @Test
     public void testEveryKindInsideContainers()
     {
-        assertSame("[{\"$objectId\":\"0123456789ABCDEF01234567\"}]", "[\"0123456789abcdef01234567\"]");
+        String objectId = "{\"$objectId\":\"0123456789ABCDEF01234567\"}";
+        assertSame("[" + objectId + "]", "[{\"$objectId\":\"0123456789abcdef01234567\"}]");
+        assertDiffer("[" + objectId + "]", "[\"0123456789abcdef01234567\"]");
+        assertDiffer("{\"x\":" + objectId + "}", "{\"x\":\"0123456789abcdef01234567\"}");
         String uuid = "{\"$uuid\":\"01234567-89ab-cdef-0123-456789abcdef\"}";
         String upper = "{\"$uuid\":\"01234567-89AB-CDEF-0123-456789ABCDEF\"}";
         String text = "\"01234567-89ab-cdef-0123-456789abcdef\"";
@@ -320,8 +324,9 @@ public class TypedValueEncoderTest
                 return concat(hex("40"), sortable(((DateValue) value).millis()));
             case UUID:
                 return hex("48" + ((UuidValue) value).uuid().toString().replace("-", ""));
-            case STRING:
             case OBJECT_ID:
+                return concat(hex("4c"), ((ObjectIdValue) value).bytes());
+            case STRING:
                 String text = ((TextValue) value).text();
                 return concat(hex("50"), isInHash ? withLength(text) : utf8(text));
             case BINARY:
@@ -375,8 +380,9 @@ public class TypedValueEncoderTest
                 return "date " + ((DateValue) value).millis();
             case UUID:
                 return "uuid " + ((UuidValue) value).uuid();
-            case STRING:
             case OBJECT_ID:
+                return "object id " + Hex.bytesToHex(((ObjectIdValue) value).bytes());
+            case STRING:
                 return quoted(((TextValue) value).text());
             case BINARY:
                 return "{\"$binary\":" + quoted(((TextValue) value).text()) + '}';

@@ -493,7 +493,9 @@ public class QueryExpressionParserTest
         String uuid = "{\"$uuid\": \"5b6962dd-3f90-4c93-8f61-eabfa4a803e2\"}";
         assertInvalidFilter("{\"a\": {\"$elemMatch\": {\"$gte\": \"abc\", \"$lt\": " + uuid + "}}}", "The bounds have different types" + at + ".$lt'");
         assertThat(((Filter.Condition) filter("{\"a\": {\"$elemMatch\": {\"$gte\": " + uuid + ", \"$lte\": " + uuid + "}}}")).literals()).hasSize(2);
-        assertThat(((Filter.Condition) filter("{\"a\": {\"$elemMatch\": {\"$gte\": {\"$objectId\": \"0123456789abcdef01234567\"}, \"$lt\": \"z\"}}}")).literals()).hasSize(2);
+        String objectId = "{\"$objectId\": \"0123456789abcdef01234567\"}";
+        for (String other : List.of("\"0123456789abcdef01234567\"", uuid, "{\"$date\": 1}"))
+            assertInvalidFilter("{\"a\": {\"$elemMatch\": {\"$gte\": " + objectId + ", \"$lt\": " + other + "}}}", "The bounds have different types" + at + ".$lt'");
         assertInvalidFilter("{\"a\": {\"$elemMatch\": {\"$gt\": [1]}}}", "Not a value with an order" + at + ".$gt'");
         assertInvalidFilter("{\"a\": {\"$elemMatch\": {\"$gt\": null}}}", "Not a value with an order" + at + ".$gt'");
         assertInvalidFilter("{\"_id\": {\"$elemMatch\": {\"$gt\": 1}}}", "The operator is not accepted on _id, at path 'filter._id.$elemMatch'");

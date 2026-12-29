@@ -60,8 +60,6 @@ public class EncodingsTest
         assertHex(sortKey("-1e400"), "20ffffffffffffffff");
         assertHex(sortKey("\"\""), "28");
         assertHex(sortKey("\"a\u20ac\""), "2861e282ac");
-        assertHex(sortKey("{\"$objectId\":\"0123456789ABCDEF01234567\"}"),
-                  "28" + Hex.bytesToHex(utf8("0123456789abcdef01234567")));
         assertHex(sortKey("\"01234567-89ab-cdef-0123-456789abcdef\""),
                   "28" + Hex.bytesToHex(utf8("01234567-89ab-cdef-0123-456789abcdef")));
         assertHex(sortKey("{}"), "30");
@@ -70,6 +68,7 @@ public class EncodingsTest
         assertHex(sortKey("[]"), "38");
         assertHex(sortKey("[1]"), "38");
         assertHex(sortKey("{\"$uuid\":\"01234567-89AB-cdef-0123-456789abcdef\"}"), "3c0123456789abcdef0123456789abcdef");
+        assertHex(sortKey("{\"$objectId\":\"8123456789ABCDEF01234567\"}"), "3e8123456789abcdef01234567");
         assertHex(sortKey("false"), "4000");
         assertHex(sortKey("true"), "4001");
         assertHex(sortKey("{\"$date\":-1}"), "487fffffffffffffff");
@@ -105,6 +104,8 @@ public class EncodingsTest
                                { "{\"$uuid\":\"01234567-89ab-cdef-8123-456789abcdef\"}" },
                                { "{\"$uuid\":\"81234567-89ab-cdef-0123-456789abcdef\"}" },
                                { "{\"$uuid\":\"81234567-89ab-cdef-8123-456789abcdef\"}" },
+                               { "{\"$objectId\":\"0123456789abcdef01234567\"}" },
+                               { "{\"$objectId\":\"8123456789abcdef01234567\"}", "{\"$objectId\":\"8123456789ABCDEF01234567\"}" },
                                { "false" }, { "true" },
                                { "{\"$date\":-1}" }, { "{\"$date\":0}" }, { "{\"$date\":1}", "{\"$date\":1.0}" } };
         byte[] previous = Encodings.sortKey(null, SORT_KEY_BYTES);
