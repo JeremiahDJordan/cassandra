@@ -610,8 +610,9 @@ public class CompactionGraph implements Closeable, Accountable
         // If we don't have a global mean, we are not using NVQ
         if (globalMean == null)
             return null;
-        // Scale in place then create the NVQ
-        VectorUtil.scale(globalMean, 1.0f / compressedVectors.count());
+        // Scale in place then create the NVQ. The sum has each distinct vector once; compressedVectors also counts the
+        // ordinals of rows without a vector of their own.
+        VectorUtil.scale(globalMean, 1.0f / postingsMap.size());
         return NVQuantization.create(globalMean, JVectorVersionUtil.NUM_SUB_VECTORS);
     }
 
