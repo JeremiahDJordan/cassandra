@@ -43,6 +43,7 @@ import com.google.common.base.Suppliers;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.cache.ChunkCache;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.db.ClusteringComparator;
 import org.apache.cassandra.db.lifecycle.Tracker;
@@ -911,7 +912,7 @@ public class IndexDescriptor
             @Override
             public IndexOutputWriter openOutput(boolean append) throws IOException
             {
-                File file = file();
+                File file = fileToWrite();
 
                 if (logger.isTraceEnabled())
                     logger.trace(this.parent().logMessage("Creating SSTable attached index output for component {} on file {}..."),
@@ -919,6 +920,16 @@ public class IndexDescriptor
                                  file);
 
                 return IndexFileUtils.instance().openOutput(file, byteOrder(), append, buildId.version());
+            }
+
+            @Override
+            public File fileToWrite()
+            {
+                File file = file();
+                // The name can have been used before, or the build has read what a previous segment wrote to the file
+                if (ChunkCache.instance != null)
+                    ChunkCache.instance.invalidateFile(file);
+                return file;
             }
 
             @Override
@@ -970,6 +981,8 @@ public class IndexDescriptor
                     logger.warn("Unable to delete storage attached index component file {} due to {}.", file, e.getMessage(), e);
                 }
                 IndexFileUtils.invalidateChecksum(file);
+                // A later build can write a file of the same name
+                StorageProvider.instance.invalidateFileSystemCache(file);
             }
 
             @Override
