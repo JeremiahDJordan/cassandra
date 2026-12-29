@@ -16,6 +16,7 @@
  * Allow nodetool garbagecollect to take a user defined list of SSTables (CASSANDRA-16767)
  * Add a guardrail for misprepared statements (CASSANDRA-21139)
 Merged from 6.0:
+ * Recover Accord transactions as soon as they are ready to execute (CASSANDRA-XXXXX)
  * Fix Accord replicas missing an acknowledged write after a failed task (CASSANDRA-XXXXX)
  * Log the exception if an Accord task fails after it has changed something (CASSANDRA-XXXXX)
  * Bound the wait for TCM requests by their retry deadline to fix simulator tests failing on shutdown (CASSANDRA-21953)
