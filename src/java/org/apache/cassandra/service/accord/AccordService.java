@@ -50,7 +50,10 @@ import accord.api.Tracing;
 import accord.coordinate.CoordinateMaxConflict;
 import accord.coordinate.CoordinateTransaction;
 import accord.coordinate.CoordinationFailed;
+import accord.coordinate.Infer.InvalidIf;
 import accord.coordinate.KeyBarriers;
+import accord.coordinate.Outcome;
+import accord.coordinate.Preempted;
 import accord.coordinate.Rejected;
 import accord.impl.DefaultLocalListeners;
 import accord.impl.DefaultRemoteListeners;
@@ -62,6 +65,7 @@ import accord.local.BootstrapReason;
 import accord.local.Catchup;
 import accord.local.Catchup.Unsuccessful;
 import accord.local.CommandStores;
+import accord.local.CommandStores.LatentStoreSelector;
 import accord.local.Node;
 import accord.local.Node.Id;
 import accord.local.ShardDistributor.EvenSplit;
@@ -75,6 +79,7 @@ import accord.local.durability.DurabilityService.SyncRemote;
 import accord.local.durability.ShardDurability;
 import accord.messages.Reply;
 import accord.messages.Request;
+import accord.primitives.FullRoute;
 import accord.primitives.Keys;
 import accord.primitives.Ranges;
 import accord.primitives.Seekable;
@@ -95,6 +100,7 @@ import accord.utils.Invariants;
 import accord.utils.Reduce;
 import accord.utils.UnhandledEnum;
 import accord.utils.async.AsyncChain;
+import accord.utils.async.AsyncChains;
 import accord.utils.async.AsyncResult;
 import accord.utils.async.AsyncResults;
 import accord.utils.async.Cancellable;
@@ -1087,25 +1093,42 @@ public class AccordService implements IAccordService, Shutdownable
     public AsyncChain<Void> syncKeysForMigration(TxnId minBound, Keys keys, SyncLocal syncLocal, SyncRemote syncRemote)
     {
         if (keys.size() != 1)
-            return syncInternal(minBound, keys);
+            return syncInternal(minBound, keys, MAX_REJECTED_ATTEMPTS);
 
         return KeyBarriers.find(node, minBound, keys.get(0).toUnseekable(), syncLocal, syncRemote).chain()
                           .flatMap(found -> KeyBarriers.await(node, node.someExclusiveExecutor(), found, syncLocal, syncRemote))
                           .flatMap(success -> {
                               if (success)
                                   return null;
-                              return syncInternal(minBound, keys);
+                              return syncInternal(minBound, keys, MAX_REJECTED_ATTEMPTS);
                           });
     }
 
-    private AsyncChain<Void> syncInternal(Timestamp minBound, Keys keys)
+    private AsyncChain<Void> syncInternal(TxnId minBound, Keys keys, int remainingAttempts)
     {
         TxnId txnId = node.nextTxnId(minBound, keys, Write);
         return node.withEpochAtLeast(txnId.epoch(), null, () -> {
             Txn txn = new Txn.InMemory(Write, keys, TxnRead.createNoOpRead(keys), TxnQuery.UNSAFE_EMPTY, TxnUpdate.empty(), new TableMetadatasAndKeys(TableMetadatas.none(), keys));
             return CoordinateTransaction.coordinate(node, txnId, txn)
-                                        .mapToNull();
+                                        .<Void>mapToNull();
+        }).recover(fail -> {
+            if (remainingAttempts == 1 || !canBeTooOld(fail))
+                return null;
+            if (isOnlyTooOld(fail))
+                return syncInternal(minBound, keys, remainingAttempts - 1);
+            // the next attempt would wait for this one as long as it is undecided on a replica. As it changes nothing,
+            // it can run again whatever became of it.
+            return recoverRefused(txnId, keys, fail).map(outcome -> true)
+                                                    .recover(ignore -> AsyncChains.success(false))
+                                                    .flatMap(ignore -> syncInternal(minBound, keys, remainingAttempts - 1));
         });
+    }
+
+    private AsyncChain<? extends Outcome> recoverRefused(TxnId txnId, Seekables<?, ?> keys, Throwable refused)
+    {
+        // replicas can already know it with this home key
+        FullRoute<?> route = keys.toRoute(AccordResult.findCoordinationFailed(refused).homeKey());
+        return node.recover(txnId, InvalidIf.NotKnownToBeInvalid, route, LatentStoreSelector.standard());
     }
 
     @Override
@@ -1350,6 +1373,12 @@ public class AccordService implements IAccordService, Shutdownable
     {
         CoordinationFailed failed = AccordResult.findCoordinationFailed(fail);
         return failed instanceof Rejected && ((Rejected) failed).isInvalidated() && !((Rejected) failed).isOverloaded();
+    }
+
+    private static boolean canBeTooOld(Throwable fail)
+    {
+        CoordinationFailed failed = AccordResult.findCoordinationFailed(fail);
+        return failed instanceof Preempted || (failed instanceof Rejected && !((Rejected) failed).isOverloaded());
     }
 
     @Override
