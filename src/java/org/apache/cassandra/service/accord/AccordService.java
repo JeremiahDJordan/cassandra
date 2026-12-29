@@ -1717,9 +1717,6 @@ public class AccordService implements IAccordService, Shutdownable
     private static boolean canBeTooOld(Throwable fail)
     {
         CoordinationFailed failed = AccordResult.findCoordinationFailed(fail);
-        // without a home key it was refused because of overload, and its invalidation has failed
-        if (failed == null || failed.homeKey() == null)
-            return false;
         return failed instanceof Preempted || (failed instanceof Rejected && !((Rejected) failed).isOverloaded());
     }
 
