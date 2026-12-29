@@ -947,10 +947,7 @@ public class IndexDescriptor
             @Override
             public IndexOutputWriter openOutput(boolean append) throws IOException
             {
-                File file = file();
-                // The name can have been used before, or the build has read what a previous segment wrote to the file
-                if (ChunkCache.instance != null)
-                    ChunkCache.instance.invalidateFile(file);
+                File file = fileToWrite();
 
                 if (logger.isTraceEnabled())
                     logger.trace(this.parent().logMessage("Creating SSTable attached index output for component {} on file {}..."),
@@ -963,7 +960,7 @@ public class IndexDescriptor
             @Override
             public SequentialWriter openUnchecksummedOutput() throws IOException
             {
-                File file = file();
+                File file = fileToWrite();
 
                 if (logger.isTraceEnabled())
                     logger.trace(this.parent().logMessage("Creating unchecksummed SSTable attached index output for component {} on file {}..."),
@@ -971,6 +968,16 @@ public class IndexDescriptor
                                  file);
 
                 return IndexFileUtils.instance().openUnchecksummedOutput(file);
+            }
+
+            @Override
+            public File fileToWrite()
+            {
+                File file = file();
+                // The name can have been used before, or the build has read what a previous segment wrote to the file
+                if (ChunkCache.instance != null)
+                    ChunkCache.instance.invalidateFile(file);
+                return file;
             }
 
             @Override
