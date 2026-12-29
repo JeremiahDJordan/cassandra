@@ -38,7 +38,7 @@ final class MemtableTexts
     private static final int CORES_FOR_A_PART = 4;
     /** Of all memtables on the heap, for each part. The addresses in a part end at 2 GiB. */
     private static final int MAX_MEBIBYTES = 1024;
-    private static final int PAGE_SHIFT = 10;
+    private static final int PAGE_SHIFT = 7;
     private static final int PAGE_ROWS = 1 << PAGE_SHIFT;
 
     final MemoryText text;

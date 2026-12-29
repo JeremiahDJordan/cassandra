@@ -183,7 +183,7 @@ public class MemoryTextTest
     @Test
     public void testDocumentWithoutSpace() throws IOException
     {
-        text = new MemoryText(paths, 1 << 20);
+        text = new MemoryText(paths, 1 << 21);
         addRows(300);
         // some of them are there already
         String[] many = IntStream.range(0, 60_000).mapToObj(i -> 'é' + Integer.toString(i, 36)).toArray(String[]::new);
@@ -206,17 +206,26 @@ public class MemoryTextTest
         assertTrue(text.usedBytes() > 1 << 18);
 
         // it fits where there is nothing else
-        new MemoryText(paths, 1 << 21).add(document(new String[][]{ {}, many, {} }));
+        new MemoryText(paths, 1 << 22).add(document(new String[][]{ {}, many, {} }));
+    }
+
+    @Test
+    public void testFewTextsTakeLittleMemory()
+    {
+        text = new MemoryText(paths);
+        assertTrue(text.usedBytes() < 1 << 12);
+        text.add(document(new String[][]{ { "red" }, { "red", "shoes" }, {} }));
+        assertTrue(text.usedBytes() < 1 << 13);
     }
 
     @Test
     public void testNearlyFull() throws IOException
     {
-        text = new MemoryText(paths, 1 << 20);
+        text = new MemoryText(paths, 1 << 22);
         assertFalse(text.isNearlyFull());
         while (!text.isNearlyFull())
             addRows(1);
-        assertTrue(text.usedBytes() > 3 << 18);
+        assertTrue(text.usedBytes() > 5 << 19);
         // there is space for some
         addRows(50);
         assertTrue(text.isNearlyFull());

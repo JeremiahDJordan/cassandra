@@ -60,6 +60,11 @@ public final class MemoryText implements TextSource, RowText
     private static final int BLOCK_SHIFT = 15;
     private static final int BLOCK_SIZE = 1 << BLOCK_SHIFT;
     private static final int BLOCK_MASK = BLOCK_SIZE - 1;
+    /** Of the first page of each kind, which are replaced by one twice as long until it is a whole one, as most tables are small. */
+    private static final int FIRST_PAGE = 256;
+    /** The first blocks have less memory than addresses, each twice as much as the one before. */
+    private static final int FIRST_BLOCK = 1024;
+    private static final int SHORT_BLOCKS = BLOCK_SHIFT - Integer.numberOfTrailingZeros(FIRST_BLOCK);
 
     /** A slice has the address of the next one at its end, and is twice as long as the one before up to a limit. Its first row isn't a difference. */
     private static final int FIRST_SLICE = 16;
@@ -76,11 +81,12 @@ public final class MemoryText implements TextSource, RowText
     private final long maxBytes;
     private final PathLengths[] lengths;
     /** Of the words, 1 more than its number, by the hash of its path and bytes. At most half of the places are used. */
-    private volatile int[][] table = { new int[1 << PAGE_SHIFT] };
+    private volatile int[][] table = { new int[FIRST_PAGE] };
     private volatile int[][] records = new int[4][];
     private volatile byte[][] blocks = new byte[4][];
     /** The address after the last byte that is used. The first ones aren't, so that no address is 0. */
     private int used = 1;
+    private long blockBytes = FIRST_BLOCK;
     private int words;
     /** The words of all rows that are visible. */
     private volatile int visibleWords;
@@ -106,7 +112,7 @@ public final class MemoryText implements TextSource, RowText
         this.maxBytes = maxBytes;
         if (paths.size() > MAX_PATHS)
             throw new IllegalArgumentException("More than " + MAX_PATHS + " analyzed paths");
-        blocks[0] = new byte[BLOCK_SIZE];
+        blocks[0] = new byte[FIRST_BLOCK];
         lengths = new PathLengths[paths.size()];
         for (int i = 0; i < lengths.length; i++)
             lengths[i] = new PathLengths();
@@ -118,7 +124,7 @@ public final class MemoryText implements TextSource, RowText
     private static final class PathLengths
     {
         private volatile byte[][] pages = new byte[4][];
-        private int pageCount;
+        private int pageBytes;
         private volatile int rows;
         private volatile long sum;
 
@@ -128,12 +134,18 @@ public final class MemoryText implements TextSource, RowText
             int index = row >>> PAGE_SHIFT;
             if (index >= current.length)
                 current = Arrays.copyOf(current, Math.max(index + 1, 2 * current.length));
-            if (current[index] == null)
+            byte[] page = current[index];
+            int place = row & PAGE_MASK;
+            if (page == null || place >= page.length)
             {
-                current[index] = new byte[1 << PAGE_SHIFT];
-                pageCount++;
+                int length = pageLength(index, place);
+                pageBytes += length - (page == null ? 0 : page.length);
+                // readers have to see the copy with all that is in it, so it doesn't go into the array that they have
+                if (page != null)
+                    current = current.clone();
+                current[index] = page = page == null ? new byte[length] : Arrays.copyOf(page, length);
             }
-            current[index][row & PAGE_MASK] = text.encodedLength();
+            page[place] = text.encodedLength();
             pages = current;
             rows++;
             sum += text.length();
@@ -143,8 +155,25 @@ public final class MemoryText implements TextSource, RowText
         {
             byte[][] current = pages;
             int index = row >>> PAGE_SHIFT;
-            return index >= current.length || current[index] == null ? 0 : current[index][row & PAGE_MASK];
+            byte[] page = index >= current.length ? null : current[index];
+            return page == null || (row & PAGE_MASK) >= page.length ? 0 : page[row & PAGE_MASK];
         }
+    }
+
+    /**
+     * @param last the last place that the page has to have
+     */
+    private static int pageLength(int index, int last)
+    {
+        return index > 0 ? 1 << PAGE_SHIFT : Math.max(FIRST_PAGE, 2 * Integer.highestOneBit(last));
+    }
+
+    /**
+     * @return the number of places of a table
+     */
+    private static int size(int[][] places)
+    {
+        return places.length == 1 ? places[0].length : places.length << PAGE_SHIFT;
     }
 
     // Writes
@@ -240,7 +269,7 @@ public final class MemoryText implements TextSource, RowText
         // a word gets one slice at most, which is twice as long as its last one, or the first
         long slices = Math.min(LONGEST_SLICE * wordCount, FIRST_SLICE * wordCount + 2L * used);
         // the end of a block stays free when something doesn't fit into it
-        long newBlocks = (bytes + slices) / (BLOCK_SIZE - LONGEST_SLICE) + 2;
+        long newBlocks = (bytes + slices) / (BLOCK_SIZE - LONGEST_SLICE) + 2 + SHORT_BLOCKS;
         if (used + newBlocks * BLOCK_SIZE > maxBytes)
             throw new IllegalStateException("No space for " + wordCount + " more words in a memtable of a JSON index, which has " + used + " bytes of them");
     }
@@ -249,7 +278,7 @@ public final class MemoryText implements TextSource, RowText
     {
         int number = words;
         // before the word is there, so that the table never fills up if there is no memory
-        if (2 * (number + 1) >= table.length << PAGE_SHIFT)
+        if (2 * (number + 1) >= size(table))
             growTable();
         int[] record = recordForWrite(number);
         int offset = offset(number);
@@ -264,7 +293,7 @@ public final class MemoryText implements TextSource, RowText
 
     private static void insert(int[][] places, int hash, int number)
     {
-        int mask = (places.length << PAGE_SHIFT) - 1;
+        int mask = size(places) - 1;
         int place = hash & mask;
         while (places[place >>> PAGE_SHIFT][place & PAGE_MASK] != 0)
             place = place + 1 & mask;
@@ -309,14 +338,20 @@ public final class MemoryText implements TextSource, RowText
     {
         int[][] current = records;
         int index = number >>> PAGE_SHIFT - RECORD_SHIFT;
+        int last = offset(number) + (1 << RECORD_SHIFT) - 1;
         if (index == current.length)
             current = Arrays.copyOf(current, 2 * index);
-        if (current[index] == null)
+        int[] page = current[index];
+        if (page == null || last >= page.length)
         {
-            current[index] = new int[1 << PAGE_SHIFT];
+            int length = pageLength(index, last);
+            // as in PathLengths; who still reads the page before has a view of rows that are all in it
+            if (page != null)
+                current = current.clone();
+            current[index] = page = page == null ? new int[length] : Arrays.copyOf(page, length);
             records = current;
         }
-        return current[index];
+        return page;
     }
 
     static int hash(int path, byte[] bytes, int from, int length)
@@ -326,7 +361,8 @@ public final class MemoryText implements TextSource, RowText
 
     private void growTable()
     {
-        int[][] larger = new int[2 * table.length][1 << PAGE_SHIFT];
+        int size = 2 * size(table);
+        int[][] larger = size <= 1 << PAGE_SHIFT ? new int[1][size] : new int[size >>> PAGE_SHIFT][1 << PAGE_SHIFT];
         for (int number = 0; number < words; number++)
         {
             int address = record(number)[offset(number) + WORD];
@@ -339,13 +375,14 @@ public final class MemoryText implements TextSource, RowText
 
     private int allocate(int length)
     {
-        if ((used & BLOCK_MASK) + length > BLOCK_SIZE || (used & BLOCK_MASK) == 0)
+        if ((used & BLOCK_MASK) == 0 || (used & BLOCK_MASK) + length > blocks[used >>> BLOCK_SHIFT].length)
         {
             int index = used + BLOCK_MASK >>> BLOCK_SHIFT;
             byte[][] current = blocks;
             if (index == current.length)
                 current = Arrays.copyOf(current, 2 * index);
-            current[index] = new byte[BLOCK_SIZE];
+            current[index] = new byte[index < SHORT_BLOCKS ? Math.max(FIRST_BLOCK << index, length) : BLOCK_SIZE];
+            blockBytes += current[index].length;
             blocks = current;
             used = index << BLOCK_SHIFT;
         }
@@ -442,7 +479,7 @@ public final class MemoryText implements TextSource, RowText
      */
     private int find(int[][] places, int known, int hash, int path, byte[] bytes)
     {
-        int mask = (places.length << PAGE_SHIFT) - 1;
+        int mask = size(places) - 1;
         int place = hash & mask;
         int found;
         while ((found = places[place >>> PAGE_SHIFT][place & PAGE_MASK]) != 0)
@@ -487,10 +524,12 @@ public final class MemoryText implements TextSource, RowText
 
     private long countBytes()
     {
-        long pages = (long) table.length + (words + (1 << PAGE_SHIFT - RECORD_SHIFT) - 1 >>> PAGE_SHIFT - RECORD_SHIFT);
-        long bytes = (used + (long) BLOCK_MASK & ~BLOCK_MASK) + (pages * Integer.BYTES << PAGE_SHIFT);
+        int[][] pages = records;
+        int recordPages = words + (1 << PAGE_SHIFT - RECORD_SHIFT) - 1 >>> PAGE_SHIFT - RECORD_SHIFT;
+        long ints = size(table) + (recordPages == 1 ? pages[0].length : (long) recordPages << PAGE_SHIFT);
+        long bytes = blockBytes + ints * Integer.BYTES;
         for (PathLengths ofPath : lengths)
-            bytes += (long) ofPath.pageCount << PAGE_SHIFT;
+            bytes += ofPath.pageBytes;
         return bytes;
     }
 
