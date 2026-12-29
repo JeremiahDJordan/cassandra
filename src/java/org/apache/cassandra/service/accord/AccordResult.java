@@ -61,7 +61,7 @@ public class AccordResult<V> extends AsyncFuture<V> implements BiConsumer<V, Thr
 {
     private static final Logger logger = LoggerFactory.getLogger(AccordResult.class);
 
-    final @Nullable TxnId txnId;
+    volatile @Nullable TxnId txnId;
     final Seekables<?, ?> keysOrRanges;
     final RequestBookkeeping bookkeeping;
     final long startedAtNanos, deadlineAtNanos;
@@ -77,6 +77,17 @@ public class AccordResult<V> extends AsyncFuture<V> implements BiConsumer<V, Thr
         this.deadlineAtNanos = deadlineAtNanos;
         this.isTxnRequest = isTxnRequest;
         this.tracing = tracing;
+    }
+
+    /**
+     * The transaction can't take effect any more, and is coordinated again with a new id
+     */
+    void retryAs(TxnId retryId)
+    {
+        if (tracing != null)
+            tracing.trace(null, "Rejected, will retry as " + retryId);
+        Tracing.trace("Accord rejected {}, will retry as {}", txnId, retryId);
+        txnId = retryId;
     }
 
     @Override
@@ -281,7 +292,7 @@ public class AccordResult<V> extends AsyncFuture<V> implements BiConsumer<V, Thr
         return this;
     }
 
-    private static CoordinationFailed findCoordinationFailed(Throwable fail)
+    static CoordinationFailed findCoordinationFailed(Throwable fail)
     {
         while (fail != null)
         {
