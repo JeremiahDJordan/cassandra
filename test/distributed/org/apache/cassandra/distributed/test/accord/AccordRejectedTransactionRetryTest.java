@@ -23,8 +23,13 @@ import java.time.Duration;
 import java.util.Arrays;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+
+import com.google.common.util.concurrent.Uninterruptibles;
 
 import net.bytebuddy.ByteBuddy;
 import net.bytebuddy.dynamic.loading.ClassLoadingStrategy;
@@ -33,6 +38,7 @@ import net.bytebuddy.implementation.bind.annotation.Argument;
 import net.bytebuddy.implementation.bind.annotation.SuperCall;
 import net.bytebuddy.implementation.bind.annotation.This;
 
+import org.awaitility.Awaitility;
 import org.junit.After;
 import org.junit.BeforeClass;
 import org.junit.Test;
@@ -40,6 +46,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import accord.api.RoutingKey;
+import accord.coordinate.CheckInvalidated;
 import accord.coordinate.CoordinateTransaction;
 import accord.coordinate.Infer.InvalidIf;
 import accord.coordinate.Outcome;
@@ -47,12 +54,13 @@ import accord.local.CommandStore;
 import accord.local.CommandStores.LatentStoreSelector;
 import accord.local.Node;
 import accord.local.SafeCommandStore;
+import accord.messages.Accept;
 import accord.primitives.FullKeyRoute;
-import accord.primitives.Status;
 import accord.primitives.Timestamp;
 import accord.primitives.TxnId;
 
 import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.distributed.impl.Instance;
 import org.apache.cassandra.exceptions.OverloadedException;
 import org.apache.cassandra.exceptions.ReadFailureException;
 import org.apache.cassandra.exceptions.WriteFailureException;
@@ -75,6 +83,7 @@ import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
 import static org.apache.cassandra.distributed.shared.AssertUtils.row;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertTrue;
 
 public class AccordRejectedTransactionRetryTest extends AccordTestBase
@@ -97,7 +106,7 @@ public class AccordRejectedTransactionRetryTest extends AccordTestBase
                                        .appendConfig(c -> c.with(NETWORK)
                                                            .set("paxos_variant", "v2")
                                                            .set("write_request_timeout", WRITE_TIMEOUT_SECONDS + "s")
-                                                           .set("read_request_timeout", "15s")
+                                                           .set("read_request_timeout", "25s")
                                                            .set("accord.expire_txn", "6s")
                                                            .set("accord.recover_txn", "30s")), 3);
     }
@@ -203,29 +212,39 @@ public class AccordRejectedTransactionRetryTest extends AccordTestBase
     @Test
     public void testRecoveryDuringRetry() throws Exception
     {
+        testRecoveryBefore(2, reject(1));
+    }
+
+    /**
+     * The replicas refuse the first attempt, as they know that it is invalidated
+     */
+    @Test
+    public void testRecoveryBeforeFirstAttempt() throws Exception
+    {
+        Rejections rejections = reject(0);
+        rejections.didReject = true;
+        testRecoveryBefore(1, rejections);
+    }
+
+    private void testRecoveryBefore(int attempt, Rejections rejections) throws Exception
+    {
+        Rejections.current = null;
         createTable();
         execute(INSERT);
-        Rejections rejections = reject(1);
-        rejections.retry = new CompletableFuture<>();
+        rejections.heldAttempt = attempt;
+        Rejections.current = rejections;
         Future<?> result = SHARED_CLUSTER.coordinator(1).asyncExecuteWithResult(String.format(INCREMENT, qualifiedAccordTableName), QUORUM);
-        Runnable retry = rejections.retry.get(10, SECONDS);
+        Runnable start = rejections.held.get(10, SECONDS);
         try
         {
-            String table = accordTableName;
-            SHARED_CLUSTER.get(2).runOnInstance(() -> {
-                Node node = AccordService.instance().node();
-                TableMetadata metadata = Schema.instance.getTableMetadata(KEYSPACE, table);
-                RoutingKey key = new TokenKey(metadata.id, metadata.partitioner.getToken(Int32Type.instance.decompose(1)));
-                FullKeyRoute route = new FullKeyRoute(key, new RoutingKey[]{ key });
-                TxnId id = TxnId.parse(Rejections.current.rejected);
-                Future<? extends Outcome> recovery = AccordService.toFuture(node.recover(id, InvalidIf.NotKnownToBeInvalid, route,
-                                                                                         LatentStoreSelector.standard()));
-                assertEquals(Status.Invalidated, FBUtilities.waitOnFuture(recovery, Duration.ofSeconds(10)).asProgressToken().status);
-            });
+            if (attempt > 1)
+                awaitInvalidated(); // the recovery is refused while node 2 doesn't know it yet
+            assertEquals("Invalidated", recover(2));
+            awaitInvalidated();
         }
         finally
         {
-            retry.run();
+            start.run();
         }
         result.get(10, SECONDS);
         assertAttempts(2);
@@ -241,6 +260,75 @@ public class AccordRejectedTransactionRetryTest extends AccordTestBase
         reject(1);
         assertRows(SHARED_CLUSTER.coordinator(1).execute(String.format(SELECT, qualifiedAccordTableName), SERIAL), row(1));
         assertAttempts(2);
+    }
+
+    /**
+     * The recovery completes the first attempt, so there must be no second one
+     */
+    @Test
+    public void testRecoveryAppliesFirstAttempt() throws Exception
+    {
+        createTable();
+        execute(INSERT);
+        Rejections rejections = reject(0);
+        rejections.didReject = true;
+        rejections.isSlow = true;
+        // one replica accepts it, and the other gets the request once it has been recovered
+        AtomicLong acceptId = new AtomicLong();
+        CompletableFuture<Integer> accepted = new CompletableFuture<>();
+        CountDownLatch recovered = new CountDownLatch(1);
+        SHARED_CLUSTER.filters().verbs(Verb.ACCORD_ACCEPT_REQ.id).from(1).to(2, 3).messagesMatching((from, to, message) -> {
+            boolean isWrite = SHARED_CLUSTER.get(to).callOnInstance(() -> ((Accept) Instance.deserializeMessage(message).payload).txnId.isWrite());
+            if (isWrite && !acceptId.compareAndSet(0, message.id()))
+                Uninterruptibles.awaitUninterruptibly(recovered, 20, SECONDS);
+            return false;
+        }).drop();
+        SHARED_CLUSTER.filters().verbs(Verb.ACCORD_ACCEPT_RSP.id).to(1).messagesMatching((from, to, message) -> {
+            if (message.id() != acceptId.get())
+                return false;
+            accepted.complete(from);
+            return true;
+        }).drop();
+        Future<?> result = SHARED_CLUSTER.coordinator(1).asyncExecuteWithResult(String.format(INCREMENT, qualifiedAccordTableName), QUORUM);
+        try
+        {
+            assertNotEquals("Invalidated", recover(accepted.get(10, SECONDS)));
+        }
+        finally
+        {
+            recovered.countDown();
+        }
+        assertThatThrownBy(() -> result.get(20, SECONDS)).isInstanceOf(ExecutionException.class);
+        assertAttempts(1);
+        assertRows(execute(SELECT), row(2));
+    }
+
+    // node 2 only waits until it has invalidated it itself
+    private void awaitInvalidated()
+    {
+        String table = accordTableName;
+        SHARED_CLUSTER.get(2).runOnInstance(() -> {
+            TableMetadata metadata = Schema.instance.getTableMetadata(KEYSPACE, table);
+            RoutingKey key = new TokenKey(metadata.id, metadata.partitioner.getToken(Int32Type.instance.decompose(1)));
+            TxnId id = TxnId.parse(Rejections.current.first);
+            Awaitility.await().atMost(Duration.ofSeconds(5)).until(() -> FBUtilities.waitOnFuture(AccordService.toFuture(CheckInvalidated.checkInvalidated(AccordService.instance().node(), id, key))));
+        });
+    }
+
+    // recovers the first attempt through the given node
+    private String recover(int coordinator)
+    {
+        String table = accordTableName;
+        return SHARED_CLUSTER.get(coordinator).callOnInstance(() -> {
+            Node node = AccordService.instance().node();
+            TableMetadata metadata = Schema.instance.getTableMetadata(KEYSPACE, table);
+            RoutingKey key = new TokenKey(metadata.id, metadata.partitioner.getToken(Int32Type.instance.decompose(1)));
+            FullKeyRoute route = new FullKeyRoute(key, new RoutingKey[]{ key });
+            TxnId id = TxnId.parse(Rejections.current.first);
+            Future<? extends Outcome> recovery = AccordService.toFuture(node.recover(id, InvalidIf.NotKnownToBeInvalid, route,
+                                                                                     LatentStoreSelector.standard()));
+            return FBUtilities.waitOnFuture(recovery, Duration.ofSeconds(10)).asProgressToken().status.name();
+        });
     }
 
     private void createTable()
@@ -298,7 +386,10 @@ public class AccordRejectedTransactionRetryTest extends AccordTestBase
         public volatile boolean didReject;
         public volatile boolean overloaded;
         public volatile boolean delayFirst;
-        public volatile CompletableFuture<Runnable> retry;
+        public volatile String first;
+        public volatile int heldAttempt;
+        public volatile boolean isSlow;
+        public final CompletableFuture<Runnable> held = new CompletableFuture<>();
 
         public Rejections(int count)
         {
@@ -331,6 +422,8 @@ public class AccordRejectedTransactionRetryTest extends AccordTestBase
             if (rejections != null && ((TokenKey) txn.scope().homeKey()).table().equals(table))
             {
                 int attempt = rejections.attempts.incrementAndGet();
+                if (attempt == 1)
+                    rejections.first = txn.txnId().toString();
                 if (attempt <= rejections.count)
                     rejections.rejected = txn.txnId().toString();
                 if (attempt == 1 && rejections.delayFirst)
@@ -339,9 +432,9 @@ public class AccordRejectedTransactionRetryTest extends AccordTestBase
                     AccordService.instance().node().scheduler().once(start, WRITE_TIMEOUT_SECONDS / 2, SECONDS);
                     return;
                 }
-                if (attempt == 2 && rejections.retry != null)
+                if (attempt == rejections.heldAttempt)
                 {
-                    rejections.retry.complete(() -> txn.executor().execute(start));
+                    rejections.held.complete(() -> txn.executor().execute(start));
                     return;
                 }
             }
@@ -352,6 +445,8 @@ public class AccordRejectedTransactionRetryTest extends AccordTestBase
                                           @SuperCall Callable<Timestamp> preaccept) throws Exception
         {
             Rejections rejections = Rejections.current;
+            if (rejections != null && rejections.isSlow && id.toString().equals(rejections.first))
+                return store.node().uniqueTimestamp(id);
             if (rejections == null || !id.toString().equals(rejections.rejected))
                 return preaccept.call();
 
