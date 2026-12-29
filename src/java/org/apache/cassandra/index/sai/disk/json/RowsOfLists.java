@@ -120,7 +120,7 @@ final class RowsOfLists implements MarkedRows, RowsOnDisk
                 continue;
             ((RowList) list).readAhead(starts[0], Math.min(rowCount - 1, starts[0] + firstPart));
             if (areFew && starts.length > 1)
-                ((RowList) list).askForTests(starts, starts.length);
+                ((RowList) list).askForTests(starts, 0, starts.length);
         }
     }
 

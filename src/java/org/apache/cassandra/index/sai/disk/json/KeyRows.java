@@ -116,7 +116,7 @@ final class KeyRows implements Closeable
     void askForTests(int[] rows, int size)
     {
         if (list != null)
-            list.askForTests(rows, size);
+            list.askForTests(rows, 0, size);
     }
 
     /**

@@ -176,18 +176,20 @@ final class RowList implements MarkedRows, RowsOnDisk
         int firstRow = runs[0];
         if (firstRow >= segment.rowCount())
             return;
-        askForTests(RowRuns.starts(runs), runs.length / 2);
+        askForTests(RowRuns.starts(runs), 0, runs.length / 2);
         readAhead(firstRow, (int) Math.min(segment.rowCount() - 1, firstRow + (long) count * segment.rowCount() / size));
     }
 
     /**
      * Asks for the parts of the list that probably have the rows, which are tested next, without starting to load them.
+     *
+     * @return the index of the first row that couldn't be asked for, or size
      */
-    void askForTests(int[] rows, int size)
+    int askForTests(int[] rows, int first, int size)
     {
         if (blocks == 1)
-            return;
-        for (int i = 0; i < size; i++)
+            return size;
+        for (int i = first; i < size; i++)
         {
             int next = Arrays.binarySearch(marks, rows[i]);
             next = next < 0 ? -next - 1 : next + 1;
@@ -198,8 +200,11 @@ final class RowList implements MarkedRows, RowsOnDisk
             int guess = low + (int) ((long) (rows[i] - lowRow) * (high - low) / Math.max(1, highRow - lowRow));
             long from = start + (long) Math.max(0, guess - BLOCKS_BESIDE_GUESS) * BLOCK_BYTES;
             long to = start + Math.min(bytes, (long) (guess + BLOCKS_BESIDE_GUESS + 1) * BLOCK_BYTES);
-            segment.askForRows(PageAware.pageStart(from), PageAware.pageLimit(to - 1));
+            long end = PageAware.pageLimit(to - 1);
+            if (segment.askForRows(PageAware.pageStart(from), end) < end)
+                return i;
         }
+        return size;
     }
 
     private long placeOf(int row)
@@ -207,7 +212,7 @@ final class RowList implements MarkedRows, RowsOnDisk
         return start + Math.min(bytes - 1, (long) bytes * row / segment.rowCount());
     }
 
-    private void load(int next) throws IOException
+    private void load(int next, boolean readAhead) throws IOException
     {
         long offset = (long) next * BLOCK_BYTES;
         long place = start + offset;
@@ -216,7 +221,7 @@ final class RowList implements MarkedRows, RowsOnDisk
             readBytes = askedBytes;
             endOfRead = PageAware.pageLimit(endOfAsked - 1);
         }
-        else if (next <= block || next == 0 || place >= endOfRead + Math.max(FIRST_READ_BYTES, readBytes))
+        else if (!readAhead || next <= block || next == 0 || place >= endOfRead + Math.max(FIRST_READ_BYTES, readBytes))
         {
             readBytes = 0;
             endOfRead = PageAware.pageLimit(place);
@@ -261,7 +266,7 @@ final class RowList implements MarkedRows, RowsOnDisk
         {
             if (block + 1 == blocks)
                 return END_OF_STREAM;
-            load(block + 1);
+            load(block + 1, true);
             return row;
         }
         left--;
@@ -285,7 +290,7 @@ final class RowList implements MarkedRows, RowsOnDisk
             {
                 if (block + 1 == blocks)
                     break;
-                load(block + 1);
+                load(block + 1, true);
                 rows[next++] = row;
             }
             int count = Math.min(left, to - next);
@@ -342,7 +347,7 @@ final class RowList implements MarkedRows, RowsOnDisk
     @Override
     public int advance(int target) throws IOException
     {
-        if (moveTo(target) && row >= target)
+        if (moveTo(target, true) && row >= target)
             return row;
         int next;
         do
@@ -355,7 +360,12 @@ final class RowList implements MarkedRows, RowsOnDisk
 
     boolean contains(int target) throws IOException
     {
-        goTo(target);
+        return contains(target, true);
+    }
+
+    boolean contains(int target, boolean readAhead) throws IOException
+    {
+        goTo(target, readAhead);
         return row == target;
     }
 
@@ -365,7 +375,7 @@ final class RowList implements MarkedRows, RowsOnDisk
      */
     int seek(int target) throws IOException
     {
-        goTo(target);
+        goTo(target, true);
         if (row >= target)
             return row;
         if (block + 1 == blocks)
@@ -380,7 +390,7 @@ final class RowList implements MarkedRows, RowsOnDisk
     /**
      * Goes to a row, or to the first one after it in its block, or to the last one of the block.
      */
-    private void goTo(int target) throws IOException
+    private void goTo(int target, boolean readAhead) throws IOException
     {
         if (block >= 0 && target < row)
         {
@@ -391,7 +401,7 @@ final class RowList implements MarkedRows, RowsOnDisk
             else
                 rewindBlock();
         }
-        moveTo(target);
+        moveTo(target, readAhead);
         while (row < target && left > 0)
             nextPosting();
     }
@@ -410,14 +420,14 @@ final class RowList implements MarkedRows, RowsOnDisk
      *
      * @return whether it is at the start of another block
      */
-    private boolean moveTo(int target) throws IOException
+    private boolean moveTo(int target, boolean readAhead) throws IOException
     {
         if (block + 1 == blocks || target <= row || target < firstOfNext)
             return false;
         int next = block < 0 ? search(target, 0, 0) : search(target, block, first);
         if (next != block)
         {
-            load(next);
+            load(next, readAhead);
             return true;
         }
         if (firstOfNext < 0)

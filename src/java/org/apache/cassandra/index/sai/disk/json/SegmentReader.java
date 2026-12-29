@@ -1122,9 +1122,14 @@ public final class SegmentReader implements Closeable
          */
         int rank(int row) throws IOException
         {
+            return rank(row, true);
+        }
+
+        private int rank(int row, boolean readAhead) throws IOException
+        {
             int rank;
             if (entry.column == SegmentWriter.RANKS_BESIDE_ROWS)
-                rank = list == null ? 1 : list.contains(row) ? 1 + list.number() : 0;
+                rank = list == null ? 1 : list.contains(row, readAhead) ? 1 + list.number() : 0;
             else
                 rank = (int) PackedNumbers.read(input, entry.column, row, bits);
             if (rank > values)
@@ -1147,11 +1152,12 @@ public final class SegmentReader implements Closeable
             if (found.length < size)
                 found = new int[size];
             boolean isInColumn = isInColumn();
+            boolean askForList = list != null && size > 1 && isAsking();
             int pages = 0;
             long lastPage = -1;
             for (int i = 0; i < size; i++)
             {
-                if (isInColumn && isSlow && i >= asked)
+                if (i >= asked && (isInColumn && isSlow || askForList))
                 {
                     asked = Math.max(i + 1, askForRanks(rows, i, size));
                     startAsked();
@@ -1160,7 +1166,7 @@ public final class SegmentReader implements Closeable
                 boolean isTimed = isInColumn && !isSlow && page != lastPage && pages++ % PAGES_FOR_ONE_TIMED == 0;
                 lastPage = page;
                 long started = isTimed ? nanoTime() : 0;
-                found[i] = rank(rows[i]);
+                found[i] = rank(rows[i], !askForList);
                 if (isTimed)
                     isSlow = SegmentReader.isSlow(started);
             }
@@ -1182,11 +1188,7 @@ public final class SegmentReader implements Closeable
             if (first == size)
                 return size;
             if (!isInColumn())
-            {
-                if (list != null)
-                    list.askForTests(rows, size);
-                return size;
-            }
+                return list == null ? size : list.askForTests(rows, first, size);
             long from = PageAware.pageStart(placeOf(rows[first]));
             long to = from;
             int next = first;

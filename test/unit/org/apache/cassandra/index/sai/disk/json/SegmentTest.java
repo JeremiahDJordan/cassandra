@@ -80,8 +80,10 @@ import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.util.ChannelProxy;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileHandle;
+import org.apache.cassandra.io.util.PageAware;
 import org.apache.cassandra.io.util.PageChecksums;
 import org.apache.cassandra.io.util.Prefetches;
+import org.apache.cassandra.io.util.PrefetchesTest;
 import org.apache.cassandra.io.util.RandomAccessReader;
 import org.apache.cassandra.schema.CompressionParams;
 import org.apache.cassandra.utils.ByteBufferUtil;
@@ -451,6 +453,50 @@ public class SegmentTest
         finally
         {
             Injections.deleteAll();
+        }
+    }
+
+    @Test
+    public void testReadAheadOfRanksBesideRows() throws Exception
+    {
+        assumeTrue(isCached);
+        String[] documents = new String[200_000];
+        Arrays.setAll(documents, row -> row % 2 == 0 ? "{\"n\":" + row + '}' : "{}");
+        SegmentFiles files = new SegmentFiles(write(documents));
+        File lists = files.file(SegmentFiles.Component.ROWS).toCanonical();
+        // About three pages between tests. A block can straddle two pages.
+        int[] tested = IntStream.range(0, 16).map(i -> i * 10_000).toArray();
+        try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_MAPPED, false);
+             Prefetches request = PrefetchesTest.limitedTo(6L * PageAware.PAGE_SIZE);
+             SegmentReader segment = new SegmentReader(files.forSearches()).forSearch(request);
+             SegmentReader.RankColumn column = segment.column(SegmentKeys.prefix("n", SegmentKeys.VALUE)))
+        {
+            // Keep the checksum page in memory so that only misses on the list count.
+            segment.askForRows(0, PageAware.PAGE_SIZE);
+            segment.startAsked();
+            for (boolean askFirst : new boolean[]{ false, true })
+            {
+                ChunkCache.instance.invalidateFileNow(lists);
+                long misses = ChunkCache.instance.metrics.misses();
+                int asked = 0;
+                if (askFirst)
+                {
+                    asked = column.askForRanks(tested, 0, tested.length);
+                    assertThat(asked).isBetween(2, 6);
+                    segment.startAsked();
+                }
+                int[] ranks = column.ranks(tested, tested.length, asked);
+                for (int i = 0; i < tested.length; i++)
+                    assertEquals(tested[i] / 2 + 1, ranks[i]);
+                assertThat(ChunkCache.instance.metrics.misses()).isEqualTo(misses);
+                assertThat(ChunkCache.instance.sizeOfFile(lists)).isBetween(tested.length, 2 * tested.length);
+            }
+
+            // A walk through the first two pages also asks for those that follow.
+            ChunkCache.instance.invalidateFileNow(lists);
+            for (int row = 0; row < 6000; row += 2)
+                assertEquals(row, column.nextRow(row));
+            assertThat(ChunkCache.instance.sizeOfFile(lists)).isGreaterThan(2);
         }
     }
 
