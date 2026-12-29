@@ -56,7 +56,10 @@ import accord.api.Tracing;
 import accord.coordinate.CoordinateMaxConflict;
 import accord.coordinate.CoordinateTransaction;
 import accord.coordinate.CoordinationFailed;
+import accord.coordinate.Infer.InvalidIf;
 import accord.coordinate.KeyBarriers;
+import accord.coordinate.Outcome;
+import accord.coordinate.Preempted;
 import accord.coordinate.Rejected;
 import accord.impl.DefaultLocalListeners;
 import accord.impl.DefaultRemoteListeners;
@@ -69,6 +72,7 @@ import accord.local.Catchup;
 import accord.local.Catchup.Unsuccessful;
 import accord.local.CommandStore;
 import accord.local.CommandStores;
+import accord.local.CommandStores.LatentStoreSelector;
 import accord.local.Node;
 import accord.local.Node.Id;
 import accord.local.ShardDistributor.EvenSplit;
@@ -83,6 +87,7 @@ import accord.local.durability.DurabilityService.SyncRemote;
 import accord.local.durability.ShardDurability;
 import accord.messages.Reply;
 import accord.messages.Request;
+import accord.primitives.FullRoute;
 import accord.primitives.Keys;
 import accord.primitives.Ranges;
 import accord.primitives.Seekable;
@@ -1386,12 +1391,33 @@ public class AccordService implements IAccordService, Shutdownable
     @Override
     public AsyncChain<Void> syncKeysForMigration(TxnId minBound, Keys keys, SyncLocal syncLocal, SyncRemote syncRemote)
     {
+        return coordinateEmpty(minBound, keys, MAX_REJECTED_ATTEMPTS).flatMap(txnId -> awaitApplied(txnId, keys, syncLocal, syncRemote));
+    }
+
+    private AsyncChain<TxnId> coordinateEmpty(TxnId minBound, Keys keys, int remainingAttempts)
+    {
         TxnId txnId = node.nextTxnId(minBound, keys, Write);
         return node.withEpochAtLeast(txnId.epoch(), null, () -> {
             Txn txn = new Txn.InMemory(Write, keys, TxnRead.createNoOpRead(keys), TxnQuery.UNSAFE_EMPTY, TxnUpdate.empty(), new TableMetadatasAndKeys(TableMetadatas.none(), keys));
-            return CoordinateTransaction.coordinate(node, txnId, txn)
-                                        .flatMap(ignore -> awaitApplied(txnId, keys, syncLocal, syncRemote));
+            return CoordinateTransaction.coordinate(node, txnId, txn).map(ignore -> txnId);
+        }).recover(fail -> {
+            if (remainingAttempts == 1 || !canBeTooOld(fail))
+                return null;
+            if (isOnlyTooOld(fail))
+                return coordinateEmpty(minBound, keys, remainingAttempts - 1);
+            // the next attempt would wait for this one as long as it is undecided on a replica. As it changes nothing,
+            // it can run again whatever became of it.
+            return recoverRefused(txnId, keys, fail).map(outcome -> true)
+                                                    .recover(ignore -> AsyncChains.success(false))
+                                                    .flatMap(ignore -> coordinateEmpty(minBound, keys, remainingAttempts - 1));
         });
+    }
+
+    private AsyncChain<? extends Outcome> recoverRefused(TxnId txnId, Seekables<?, ?> keys, Throwable refused)
+    {
+        // replicas can already know it with this home key
+        FullRoute<?> route = keys.toRoute(AccordResult.findCoordinationFailed(refused).homeKey());
+        return node.recover(txnId, InvalidIf.NotKnownToBeInvalid, route, LatentStoreSelector.standard());
     }
 
     // the coordinator has the result of a transaction before its replicas have applied it
@@ -1653,6 +1679,12 @@ public class AccordService implements IAccordService, Shutdownable
     {
         CoordinationFailed failed = AccordResult.findCoordinationFailed(fail);
         return failed instanceof Rejected && ((Rejected) failed).isInvalidated() && !((Rejected) failed).isOverloaded();
+    }
+
+    private static boolean canBeTooOld(Throwable fail)
+    {
+        CoordinationFailed failed = AccordResult.findCoordinationFailed(fail);
+        return failed instanceof Preempted || (failed instanceof Rejected && !((Rejected) failed).isOverloaded());
     }
 
     @Override
