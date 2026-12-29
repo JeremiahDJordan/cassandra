@@ -75,6 +75,7 @@ import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.StorageAttachedIndexBuilder;
 import org.apache.cassandra.index.sai.StorageAttachedIndexGroup;
 import org.apache.cassandra.index.sai.analyzer.NonTokenizingOptions;
+import org.apache.cassandra.index.sai.disk.StorageAttachedIndexWriter;
 import org.apache.cassandra.index.sai.disk.format.IndexComponent;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.v1.bitpack.NumericValuesWriter;
@@ -705,8 +706,8 @@ public class StorageAttachedIndexDDLTest extends SAITester
                                                     .build();
         Injections.Counter memtableRenewals = Injections.newCounter("memtableRenewalsDuringTruncate")
                                                        .add(InvokePointBuilder.newInvokePoint()
-                                                                              .onClass(MemtableIndexManager.class)
-                                                                              .onMethod("renewMemtable")
+                                                                              .onClass(Tracker.class)
+                                                                              .onMethod("notifyRenewed")
                                                                               .atExit())
                                                        .build();
         Injections.inject(writeBarrier, memtableRenewals);
@@ -788,12 +789,11 @@ public class StorageAttachedIndexDDLTest extends SAITester
             execute("INSERT INTO %s (id1, v1, v2) VALUES ('" + i + "', " + i + ", '0')");
         flush();
 
-        if (keptSSTableIndexed)
-            createIndexWithFailedInitialBuild();
+        createIndexWithFailedInitialBuild();
 
         // hold the truncation after it has picked the time before which it drops SSTables
         Injections.Barrier delayTruncate = Injections.newBarrier("delayTruncate", 2, false)
-                                                     .add(InvokePointBuilder.newInvokePoint().onClass(ColumnFamilyStore.class).onMethod("runWithCompactionsDisabled", "Callable", "OperationType", "boolean", "boolean"))
+                                                     .add(InvokePointBuilder.newInvokePoint().onClass(Tracker.class).onMethod("notifyTruncated"))
                                                      .build();
         Injections.inject(delayTruncate);
         CompletableFuture<Void> truncate = CompletableFuture.runAsync(() -> truncate(false));
@@ -801,10 +801,12 @@ public class StorageAttachedIndexDDLTest extends SAITester
 
         for (int i = rowCount; i < rowCount * 2; i++)
             execute("INSERT INTO %s (id1, v1, v2) VALUES ('" + i + "', " + i + ", '0')");
-        flush();
-
+        Injection writerFailure = newFailureOnEntry("writer_failure_during_truncate", StorageAttachedIndexWriter.class, "createFlushObserverWriter", RuntimeException.class);
         if (!keptSSTableIndexed)
-            createIndexWithFailedInitialBuild();
+            Injections.inject(writerFailure);
+        flush();
+        if (!keptSSTableIndexed)
+            writerFailure.disable();
 
         assertFalse(truncate.isDone());
         delayTruncate.countDown();
