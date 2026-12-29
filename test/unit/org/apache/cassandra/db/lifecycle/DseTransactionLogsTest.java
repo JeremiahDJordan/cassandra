@@ -60,6 +60,8 @@ import org.apache.cassandra.schema.MockSchema;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.TimeUUID;
 
+import static org.apache.cassandra.utils.StorageCompatibilityMode.CASSANDRA_4;
+import static org.apache.cassandra.utils.StorageCompatibilityMode.CASSANDRA_5;
 import static org.apache.cassandra.utils.StorageCompatibilityMode.DSE_5_1;
 import static org.apache.cassandra.utils.StorageCompatibilityMode.DSE_6_8;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -372,10 +374,10 @@ public class DseTransactionLogsTest
 
     /**
      * In DSE_5_1 a record names its sstable by the path without the trailing component separator, as DSE 5.1 does; in
-     * the DSE 6 modes by the path with it, as DSE 6 does; otherwise by its URI.
+     * the DSE 6 and Apache Cassandra modes by the path with it, and otherwise by its URI.
      */
     @Test
-    public void theRecordsNameTheAbsolutePathOfTheSSTableInTheDseModes()
+    public void theRecordsNameTheAbsolutePathOfTheSSTableInTheDseAndCassandraModes()
     {
         ColumnFamilyStore cfs = MockSchema.newCFS(KEYSPACE);
         SSTableReader sstable = MockSchema.sstable(1, 128, cfs);
@@ -385,9 +387,86 @@ public class DseTransactionLogsTest
         {
             DatabaseDescriptor.setStorageCompatibilityMode(mode);
             String path = sstable.descriptor.baseFile().absolutePath();
-            String expected = mode.isDse51() ? path : mode.isDse6() ? path + Component.SEPARATOR : uri;
+            boolean withSeparator = mode.isDse6() || mode == CASSANDRA_4 || mode == CASSANDRA_5;
+            String expected = mode.isDse51() ? path : withSeparator ? path + Component.SEPARATOR : uri;
             for (LogRecord.Type type : List.of(LogRecord.Type.ADD, LogRecord.Type.REMOVE))
                 assertThat(LogRecord.make(type, sstable).absolutePath()).as("%s %s", mode, type).isEqualTo(expected);
+        }
+    }
+
+    @Test
+    public void theRecordsInTheCassandraModesNameThePathWithoutSymbolicLinks() throws IOException
+    {
+        File directory = new File(Files.createTempDirectory("data")).toCanonical();
+        File link = new File(directory.parentPath(), directory.name() + "-link");
+        Files.createSymbolicLink(link.toPath(), directory.toPath());
+        try
+        {
+            for (StorageCompatibilityMode mode : List.of(CASSANDRA_4, CASSANDRA_5))
+            {
+                DatabaseDescriptor.setStorageCompatibilityMode(mode);
+                String record = DseTransactionLogs.recordPath(link.toPath().resolve("nb-1-big-").toUri().toString());
+                assertThat(record).as("%s", mode).isEqualTo(directory.toPath().resolve("nb-1-big-").toString());
+            }
+        }
+        finally
+        {
+            link.delete();
+            directory.delete();
+        }
+    }
+
+    @Test
+    public void theLogNamesInTheCassandraModesAreOnesApacheCassandraReads()
+    {
+        TimeUUID id = TimeUUID.Generator.nextTimeUUID();
+        Version nb = BigFormat.getInstance().getVersion("nb");
+        Version oa = BigFormat.getInstance().getVersion("oa");
+        Version da = BtiFormat.getInstance().getVersion("da");
+        for (OperationType type : OperationType.values())
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(CASSANDRA_4);
+            assertThat(LogFile.fileName(nb, type, id)).isEqualTo("nb_txn_compaction_" + id + ".log");
+            DatabaseDescriptor.setStorageCompatibilityMode(CASSANDRA_5);
+            assertThat(LogFile.fileName(oa, type, id)).isEqualTo("oa_txn_compaction_" + id + ".log");
+            assertThat(LogFile.fileName(da, type, id)).isEqualTo("bti-da_txn_compaction_" + id + ".log");
+        }
+    }
+
+    @Test
+    public void logsNamingPathsAndUrisAreCompletedInEveryMode() throws IOException
+    {
+        for (StorageCompatibilityMode mode : StorageCompatibilityMode.values())
+        {
+            for (StorageCompatibilityMode writer : List.of(CASSANDRA_4, CASSANDRA_5, StorageCompatibilityMode.NONE))
+            {
+                DatabaseDescriptor.setStorageCompatibilityMode(writer);
+                DatabaseDescriptor.setSelectedSSTableFormat(BigFormat.getInstance());
+                SSTableReader input = MockSchema.sstable(1, 128, MockSchema.newCFS(KEYSPACE));
+                SSTableReader output = MockSchema.sstable(2, 128, MockSchema.newCFS(KEYSPACE));
+                List<File> logs;
+                try (LogFile log = new LogFile(OperationType.MAJOR_COMPACTION, LifecycleTransaction.newId()))
+                {
+                    log.add(output);
+                    log.addAll(LogRecord.Type.REMOVE, List.of(input));
+                    log.commit();
+                    logs = log.getFilePaths();
+                }
+
+                assertThat(logs).hasSize(2);
+                String expected = writer == StorageCompatibilityMode.NONE ? input.descriptor.baseFileUri()
+                                                                          : input.descriptor.baseFile().absolutePath();
+                for (File log : logs)
+                    assertThat(Files.readAllLines(log.toPath())).as("%s", writer)
+                                                                .anyMatch(line -> line.startsWith("REMOVE:[" + expected + "-,"));
+
+                DatabaseDescriptor.setStorageCompatibilityMode(mode);
+                assertThat(LogTransaction.removeUnfinishedLeftovers(List.of(input.descriptor.directory,
+                                                                           output.descriptor.directory))).as("%s", mode).isTrue();
+                assertThat(LogTransactionTest.getAllFilePaths(input)).noneMatch(File::exists);
+                assertThat(LogTransactionTest.getAllFilePaths(output)).allMatch(File::exists);
+                assertThat(logs).noneMatch(File::exists);
+            }
         }
     }
 
