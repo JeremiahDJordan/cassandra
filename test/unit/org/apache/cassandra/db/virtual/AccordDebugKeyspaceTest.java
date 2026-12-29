@@ -365,6 +365,8 @@ public class AccordDebugKeyspaceTest extends CQLTester
             filter.apply.awaitThrowUncheckedOnInterrupt();
             spinUntilSuccess(() -> Assertions.assertThat(execute(QUERY_TRACES, id.toString(), "WaitProgress").size()).isGreaterThan(0));
             spinUntilSuccess(() -> Assertions.assertThat(execute(QUERY_TRACES_REMOTE, nodeId, id.toString(), "WaitProgress").size()).isGreaterThan(0));
+            // or the progress log can add an event after the others are erased
+            execute(UNSET_TRACE1, id.toString());
             execute(ERASE_TRACES1, id.toString(), Long.MAX_VALUE);
             execute(ERASE_TRACES1, id.toString(), Long.MAX_VALUE);
             Assertions.assertThat(execute(QUERY_TRACES, id.toString(), "WaitProgress").size()).isEqualTo(0);
@@ -406,6 +408,7 @@ public class AccordDebugKeyspaceTest extends CQLTester
             filter.apply.awaitThrowUncheckedOnInterrupt();
             spinUntilSuccess(() -> Assertions.assertThat(execute(QUERY_TRACES, id.toString(), "WaitProgress").size()).isGreaterThan(0));
             spinUntilSuccess(() -> Assertions.assertThat(execute(QUERY_TRACES_REMOTE, nodeId, id.toString(), "WaitProgress").size()).isGreaterThan(0));
+            execute(UNSET_TRACE1_REMOTE, nodeId, id.toString());
             execute(ERASE_TRACES1_REMOTE, nodeId, id.toString(), Long.MAX_VALUE);
             execute(ERASE_TRACES1_REMOTE, nodeId, id.toString(), Long.MAX_VALUE);
             Assertions.assertThat(execute(QUERY_TRACES, id.toString(), "WaitProgress").size()).isEqualTo(0);
