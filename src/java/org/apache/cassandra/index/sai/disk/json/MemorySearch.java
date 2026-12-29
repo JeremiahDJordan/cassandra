@@ -165,14 +165,14 @@ public final class MemorySearch
                     continue;
                 }
                 boolean isWalk = condition.kind == SegmentCondition.Kind.PATTERN && condition.grams.isEmpty();
-                if (isWalk && areFewWanted && !isWantedListed && fewest > MAX_ROWS_WITHOUT_WALK)
+                if (isWalk && areFewWanted && !isWantedListed && fewest > SegmentMatches.MAX_ROWS_WITHOUT_WALK)
                 {
                     isWantedListed = true;
                     sets.add(wanted());
                     fewest = Math.min(fewest, sets.get(sets.size() - 1).size());
                 }
                 // a walk over the strings costs more than a look at the documents
-                if (!isExact && isWalk && fewest <= MAX_ROWS_WITHOUT_WALK)
+                if (!isExact && isWalk && fewest <= SegmentMatches.MAX_ROWS_WITHOUT_WALK)
                     continue;
                 RowSet rows = null;
                 if (tested != null && condition.kind == SegmentCondition.Kind.RANGE)
@@ -351,6 +351,7 @@ public final class MemorySearch
                         addRows(key(key), found, steps);
                     break;
                 case RANGE:
+                case ELEMENT_IN_RANGE:
                     addRowsInRange(condition, Integer.MAX_VALUE, found, steps);
                     break;
                 case PATTERN:
@@ -635,8 +636,6 @@ public final class MemorySearch
 
     /** A range that keeps more than one of so many rows is tested by the values of the rows, and its rows aren't looked for. */
     private static final int SHARE_OF_WIDE_RANGE = 16;
-    /** So few rows are left to the test of the document if there is a pattern. */
-    private static final int MAX_ROWS_WITHOUT_WALK = 64;
     /** The rows that a search can want are looked for if the conditions leave more than so many, and more than one in so many of all rows. */
     private static final int MAX_ROWS_WITHOUT_WANTED = 1024;
     private static final int ROWS_LOOKED_AT_FOR_ONE = 256;

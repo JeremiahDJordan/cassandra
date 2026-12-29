@@ -75,6 +75,10 @@ final class FilterPrinter
                 return "{\"$not\":" + print(condition, "$all", list(condition)) + '}';
             case NOT_LIKE:
                 return "{\"$not\":" + print(condition, "$like", print(condition.literals().get(0))) + '}';
+            case ELEM_MATCH:
+                return print(condition, "$elemMatch", ranges(condition));
+            case NOT_ELEM_MATCH:
+                return "{\"$not\":" + print(condition, "$elemMatch", ranges(condition)) + '}';
             case GEO_WITHIN:
                 return print(condition, "$geoWithin", print(condition.literals().get(0)));
             default:
@@ -86,6 +90,14 @@ final class FilterPrinter
     private static String print(Filter.Condition condition, String operator, String operand)
     {
         return '{' + string(condition.path()) + ":{\"" + operator + "\":" + operand + "}}";
+    }
+
+    private static String ranges(Filter.Condition condition)
+    {
+        StringBuilder ranges = new StringBuilder("{");
+        for (int i = 0; i < condition.ranges().size(); i++)
+            ranges.append(i == 0 ? "" : ",").append("\"$").append(condition.ranges().get(i).name().toLowerCase()).append("\":").append(print(condition.literals().get(i)));
+        return ranges.append('}').toString();
     }
 
     private static String list(Filter.Condition condition)

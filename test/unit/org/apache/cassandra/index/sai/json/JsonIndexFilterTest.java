@@ -119,7 +119,7 @@ public class JsonIndexFilterTest extends JsonCQLTester
     private static final List<String> PATHS = List.of("price", "title", "sku", "a", "b.c");
     private static final List<String> VALUES = List.of("3", "3.5", "-7", "100", "true", "null", "{\"$date\": 1700000000000}",
                                                        "\"red\"", "\"\"", "\"MX-4410-B\"", "\"MX-4401\"", "\"blue shoes\"",
-                                                       "{}", "{\"x\": 1}", "{\"x\": 1, \"y\": [\"red\"]}", "[]", "[3, \"red\"]", "[\"MX-4410-B\", \"blue\"]", "[{\"x\": 1}, 3]", "[[3]]", "[null, \"ink\"]",
+                                                       "{}", "{\"x\": 1}", "{\"x\": 1, \"y\": [\"red\"]}", "[]", "[3, \"red\"]", "[\"MX-4410-B\", \"blue\"]", "[{\"x\": 1}, 3]", "[[3]]", "[null, \"ink\"]", "[2, 60]", "[3.5, 40, \"MX-4401\"]", "[7, 7, 8, false]", "[3, \"" + "x".repeat(150) + "a\"]", "[\"" + "x".repeat(150) + "c\"]",
                                                        "{\"lat\": 52.37, \"lon\": 4.9}", "[3, {\"type\": \"Point\", \"coordinates\": [4.9, 52.37]}]");
     private static final int MAX_ROWS = 1000;
 
@@ -225,6 +225,9 @@ public class JsonIndexFilterTest extends JsonCQLTester
             case SIZE:
             case NOT_SIZE:
                 return List.of("0", "2");
+            case ELEM_MATCH:
+            case NOT_ELEM_MATCH:
+                return List.of("{\"$gte\": 3, \"$lt\": 50}", "{\"$gt\": 3, \"$lte\": 3.5}", "{\"$lte\": \"MX-4410-B\"}", "{\"$gt\": \"blue\"}", "{\"$gte\": true}", "{\"$gt\": 50, \"$lt\": 3}", "{\"$gt\": \"" + "x".repeat(150) + "b\"}", "{\"$gt\": \"w\", \"$lte\": \"" + "x".repeat(150) + "b\"}");
             case LIKE:
             case NOT_LIKE:
                 return List.of("\"%4410%\"", "\"MX%\"", "\"%-B\"", "\"_ed\"", "\"MX-4410-B\"");
@@ -248,8 +251,11 @@ public class JsonIndexFilterTest extends JsonCQLTester
             case NOT_EXISTS:
             case NOT_SIZE:
             case NOT_LIKE:
+            case NOT_ELEM_MATCH:
                 // only under a $not
                 return name(operator.negation());
+            case ELEM_MATCH:
+                return "$elemMatch";
             case GEO_WITHIN:
                 return "$geoWithin";
             default:

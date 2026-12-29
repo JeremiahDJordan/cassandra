@@ -75,6 +75,7 @@ public final class QueryExpressionParser
                                                                          Map.entry("$all", Operator.ALL),
                                                                          Map.entry("$exists", Operator.EXISTS),
                                                                          Map.entry("$size", Operator.SIZE),
+                                                                         Map.entry("$elemMatch", Operator.ELEM_MATCH),
                                                                          Map.entry(LIKE, Operator.LIKE),
                                                                          Map.entry("$fuzzy", Operator.FUZZY),
                                                                          Map.entry("$geoWithin", Operator.GEO_WITHIN));
@@ -495,7 +496,7 @@ public final class QueryExpressionParser
             return parseExists(field, value, position, isNegated);
         if (field.hasOnlyExistence)
             throw InvalidExpressionException.at(position, "Only $exists is accepted on this path");
-        if (field.isId && (operator.isPattern() || operator == Operator.GEO_WITHIN))
+        if (field.isId && (operator.isPattern() || operator == Operator.GEO_WITHIN || operator == Operator.ELEM_MATCH))
             throw InvalidExpressionException.at(position, "The operator is not accepted on " + SpecialNames.ID);
 
         List<JsonValue> literals;
@@ -510,6 +511,8 @@ public final class QueryExpressionParser
                 integerValue(value, position);
                 literals = Collections.singletonList(value);
                 break;
+            case ELEM_MATCH:
+                return elementCondition(field, isNegated ? Operator.NOT_ELEM_MATCH : Operator.ELEM_MATCH, value, position);
             case LIKE:
                 return patternCondition(field, isNegated ? Operator.NOT_LIKE : Operator.LIKE, value, PatternOperands.like(value, position, escape));
             case FUZZY:
@@ -542,6 +545,45 @@ public final class QueryExpressionParser
             idConditionPaths.add(position);
         }
         return condition;
+    }
+
+    /**
+     * One element is in all of the ranges, unlike with conditions of their own.
+     */
+    private Filter elementCondition(Field field, Operator operator, JsonValue operand, ValuePath position) throws InvalidExpressionException
+    {
+        if (operand.kind() != Kind.OBJECT || ((ObjectValue) operand).size() == 0)
+            throw InvalidExpressionException.at(position, "Not an object with a range");
+        ObjectValue members = (ObjectValue) operand;
+        List<Operator> ranges = new ArrayList<>(2);
+        List<JsonValue> bounds = new ArrayList<>(2);
+        for (int i = 0; i < members.size(); i++)
+        {
+            ValuePath member = position.member(members.name(i));
+            Operator range = OPERATORS.get(members.name(i));
+            if (range == null || !range.isRange())
+                throw unsupported("other conditions on an element than $gt, $gte, $lt and $lte", member);
+            JsonValue bound = members.value(i);
+            checkLiteral(field, bound, member);
+            if (!isOrdered(bound))
+                throw InvalidExpressionException.at(member, "Not a value with an order");
+            for (int other = 0; other < bounds.size(); other++)
+            {
+                if (ranges.get(other).isLowerBound() == range.isLowerBound())
+                    throw InvalidExpressionException.at(member, "A second bound on the same side");
+                if (typeOf(bounds.get(other)) != typeOf(bound))
+                    throw InvalidExpressionException.at(member, "The bounds have different types");
+            }
+            ranges.add(range);
+            bounds.add(bound);
+        }
+        return new Filter.Condition(field.path, field.segments, operator, bounds, ranges);
+    }
+
+    private static Kind typeOf(JsonValue value)
+    {
+        // these are equal to the string of their text
+        return value.kind() == Kind.UUID || value.kind() == Kind.OBJECT_ID ? Kind.STRING : value.kind();
     }
 
     private static Filter patternCondition(Field field, Operator operator, JsonValue operand, StringPattern pattern)

@@ -222,7 +222,7 @@ public class QueryExpressionParserTest
         assertInvalidFilter("{\"a\": {\"$gt\": 1, \"x\": 2}}", "Unknown operator, at path 'filter.a.x'");
         assertInvalidFilter("{\"a\": {\"x\": 2, \"$gt\": 1}}", "Unknown operator, at path 'filter.a.x'");
         assertInvalidFilter("{\"a\": {\"$date\": 1, \"$gt\": 1}}", "Unknown operator, at path 'filter.a.$date'");
-        for (String operator : List.of("$not", "$and", "$or", "$nor", "$elemMatch", "$regex", "$", "$EQ"))
+        for (String operator : List.of("$not", "$and", "$or", "$nor", "$regex", "$", "$EQ"))
             assertInvalidFilter("{\"a\": {\"" + operator + "\": {\"$gt\": 1}}}",
                                 "Unknown operator, at path 'filter.a." + operator + '\'');
     }
@@ -472,6 +472,28 @@ public class QueryExpressionParserTest
                             "Not an integer from 0 to 20, at path 'filter.a.$fuzzy.prefixLength'");
         assertThatThrownBy(() -> filter("{\"a\": {\"$fuzzy\": \"\"}}")).isInstanceOf(InvalidExpressionException.class);
         assertInvalidFilter("{\"_id\": {\"$fuzzy\": \"x\"}}", "The operator is not accepted on _id, at path 'filter._id.$fuzzy'");
+    }
+
+    @Test
+    public void testRangeOfAnElement() throws Exception
+    {
+        Filter.Condition condition = (Filter.Condition) filter("{\"a\": {\"$elemMatch\": {\"$lt\": 9, \"$gte\": 3}}}");
+        assertThat(condition.operator()).isEqualTo(Operator.ELEM_MATCH);
+        assertThat(condition.ranges()).containsExactly(Operator.LT, Operator.GTE);
+        assertThat(condition.literals()).hasSize(2);
+        assertFilter("{\"$not\": {\"a\": {\"$elemMatch\": {\"$gt\": \"x\"}}}}", "{\"$not\":{\"a\":{\"$elemMatch\":{\"$gt\":\"x\"}}}}");
+
+        String at = ", at path 'filter.a.$elemMatch";
+        for (String operand : new String[]{ "{}", "3", "[3]", "null" })
+            assertInvalidFilter("{\"a\": {\"$elemMatch\": " + operand + "}}", "Not an object with a range" + at + "'");
+        for (String operator : new String[]{ "$eq", "$in", "$exists", "$match", "b" })
+            assertInvalidFilter("{\"a\": {\"$elemMatch\": {\"" + operator + "\": 1}}}", "This release does not support other conditions on an element than $gt, $gte, $lt and $lte" + at + '.' + operator + '\'');
+        assertInvalidFilter("{\"a\": {\"$elemMatch\": {\"$gt\": 1, \"$gte\": 2}}}", "A second bound on the same side" + at + ".$gte'");
+        assertInvalidFilter("{\"a\": {\"$elemMatch\": {\"$gt\": 1, \"$lt\": \"x\"}}}", "The bounds have different types" + at + ".$lt'");
+        assertThat(((Filter.Condition) filter("{\"a\": {\"$elemMatch\": {\"$gte\": {\"$uuid\": \"5b6962dd-3f90-4c93-8f61-eabfa4a803e2\"}, \"$lt\": \"z\"}}}")).literals()).hasSize(2);
+        assertInvalidFilter("{\"a\": {\"$elemMatch\": {\"$gt\": [1]}}}", "Not a value with an order" + at + ".$gt'");
+        assertInvalidFilter("{\"a\": {\"$elemMatch\": {\"$gt\": null}}}", "Not a value with an order" + at + ".$gt'");
+        assertInvalidFilter("{\"_id\": {\"$elemMatch\": {\"$gt\": 1}}}", "The operator is not accepted on _id, at path 'filter._id.$elemMatch'");
     }
 
     @Test

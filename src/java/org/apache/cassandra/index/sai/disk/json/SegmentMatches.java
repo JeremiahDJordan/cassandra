@@ -26,7 +26,7 @@ import javax.annotation.Nullable;
 
 import com.google.common.collect.Iterables;
 
-import org.apache.cassandra.index.json.search.SearchTooExpensiveException;
+import org.apache.cassandra.index.json.search.FilterTooLargeException;
 import org.apache.cassandra.index.json.text.SearchLimit;
 import org.apache.cassandra.index.sai.disk.PostingList;
 import org.apache.cassandra.index.sai.disk.v1.postings.MergePostingList;
@@ -64,6 +64,8 @@ final class SegmentMatches implements Closeable
     private static final int LOOKUPS_FOR_ONE_ROW = 16;
     /** More rows are never left to be read, as the number of those that match tells how to search for words. */
     private static final int MAX_ROWS_LEFT = 1000;
+    /** To read so many rows and compare their documents costs less than to go through the keys of a pattern or of a range of elements. */
+    static final int MAX_ROWS_WITHOUT_WALK = 64;
     /** So many rows are tested at once by the members of an intersection. */
     private static final int MAX_BATCH = 1024;
 
@@ -104,7 +106,7 @@ final class SegmentMatches implements Closeable
     @Nullable
     private SegmentReader.RankColumn column;
     private boolean hasNoColumn;
-    /** The rows of a range or of words. */
+    /** The rows of a range, of elements or of words. */
     @Nullable
     private RowSet collected;
     /** For what the filter can hold. */
@@ -203,6 +205,10 @@ final class SegmentMatches implements Closeable
             case RANGE:
                 findRange(cursor);
                 break;
+            case ELEMENT_IN_RANGE:
+                collectElements(cursor);
+                count = collected.size();
+                break;
             case PATTERN:
                 pattern = new PatternMatches(segment, condition, cursor, rowsLeft);
                 count = pattern.count();
@@ -254,18 +260,18 @@ final class SegmentMatches implements Closeable
     static List<SegmentCondition> cheapestFirst(List<SegmentCondition> conditions)
     {
         List<SegmentCondition> cheapestFirst = new ArrayList<>(conditions);
-        // a pattern walks fewer keys the fewer rows the others leave
-        cheapestFirst.sort(Comparator.comparing(SegmentCondition::isPattern).thenComparingInt(SegmentCondition::lookups));
+        // a pattern walks fewer keys the fewer rows the others leave, and all rows with an element in a range are collected
+        cheapestFirst.sort(Comparator.comparing(SegmentCondition::isPattern).thenComparing(SegmentCondition::hasElementRange).thenComparingInt(SegmentCondition::lookups));
         return cheapestFirst;
     }
 
     /**
      * @param rowsLeft by the other conditions
-     * @return whether to look up the keys of the condition costs more than to read these rows
+     * @return whether to find the rows of the condition by its keys costs more than to read these rows
      */
     static boolean isLeftToRows(SegmentCondition condition, long rowsLeft)
     {
-        return rowsLeft <= MAX_ROWS_LEFT && condition.lookups() > LOOKUPS_FOR_ONE_ROW * rowsLeft;
+        return rowsLeft <= MAX_ROWS_LEFT && condition.lookups() > LOOKUPS_FOR_ONE_ROW * rowsLeft || rowsLeft <= MAX_ROWS_WITHOUT_WALK && condition.hasElementRange();
     }
 
     /**
@@ -565,6 +571,8 @@ final class SegmentMatches implements Closeable
                 if ((collected != null || column() == null || !isScanCheaper(isAll)) && collected() != null)
                     return new RowsInRange(collected);
                 return new RowsInRange(segment.column(condition.prefix), firstRank, lastRank);
+            case ELEMENT_IN_RANGE:
+                return new RowsInRange(collected);
             case ROWS:
                 return runs.of(segment.documentRows());
             case ANY_OF:
@@ -809,6 +817,41 @@ final class SegmentMatches implements Closeable
         collected = rows.build();
     }
 
+    /**
+     * A row can have several of the elements, so there are no ranks and no column to test it in.
+     */
+    private void collectElements(SegmentCursor cursor) throws IOException
+    {
+        RowSet.Builder rows = new RowSet.Builder(segment.rowCount(), this::canHold, 0);
+        StepCounter steps = steps();
+        int[] ofElement = new int[0];
+        cursor.expectRunTo(segment.blockOf(condition.to, condition.to.length));
+        boolean isThere = Arrays.compareUnsigned(condition.from, condition.to) < 0 && cursor.seek(condition.from, condition.from.length);
+        while (isThere && Arrays.compareUnsigned(cursor.key(), 0, cursor.length(), condition.to, 0, condition.to.length) < 0)
+        {
+            int count = cursor.count();
+            steps.add(SearchSteps.VALUE_COUNTED + (long) count * SearchSteps.ENTRY);
+            if (count <= SegmentWriter.MAX_ROWS_IN_BLOCK)
+            {
+                if (ofElement.length < count)
+                    ofElement = new int[count];
+                cursor.rows(ofElement, 0);
+                rows.add(ofElement, 0, count);
+            }
+            else
+            {
+                try (PostingList list = cursor.postingList())
+                {
+                    for (int row = list.nextPosting(); row != PostingList.END_OF_STREAM; row = list.nextPosting())
+                        rows.add(row);
+                }
+            }
+            isThere = cursor.advance();
+        }
+        steps.finish();
+        collected = rows.build();
+    }
+
     private StepCounter steps()
     {
         return new StepCounter(work == null ? spent -> {} : work);
@@ -855,6 +898,8 @@ final class SegmentMatches implements Closeable
                 return filterByText(rows, size);
             case ROWS:
                 return runs.filter(rows, size);
+            case ELEMENT_IN_RANGE:
+                return collected.filter(rows, size);
             case RANGE:
                 tested += size;
                 if ((column() == null || isCollectingCheaper(candidates)) && collected() != null)
@@ -1058,6 +1103,8 @@ final class SegmentMatches implements Closeable
                 return hasText(row);
             case ROWS:
                 return runs.firstFrom(row) == row;
+            case ELEMENT_IN_RANGE:
+                return collected.contains(row);
             case RANGE:
                 tested++;
                 if ((collected != null || column() == null || fitsInMemory() && count / ROWS_COLLECTED_FOR_ONE_IN_ORDER + 2 < testsThatRead(Math.max(tested, segment.rowCount() / count)))
@@ -1150,19 +1197,22 @@ final class SegmentMatches implements Closeable
     /**
      * Counts them towards what the filter can hold. If they are too many each row is tested.
      *
-     * @throws SearchTooExpensiveException if they are, and there is no other way to find them
+     * @throws FilterTooLargeException if they are, and there is no other way to find them
      */
     private boolean canHold(long bytes)
     {
         if (condition.work == null)
             return true;
+        if (needsRows())
+        {
+            condition.work.hold(segment, wanted, bytes);
+            return true;
+        }
         areTooMany = !condition.work.tryHold(segment, wanted, bytes);
         // what it held for fewer rows
         if (areTooMany)
             condition.work.release(segment, wanted);
-        if (areTooMany && isRange() && column == null)
-            throw new SearchTooExpensiveException("The filter would hold too many rows of a range on this node");
-        if (!areTooMany && !canDrop && (!isRange() || column != null))
+        if (!areTooMany && !canDrop)
         {
             canDrop = true;
             condition.work.setClose(segment, wanted, () -> {
@@ -1172,6 +1222,14 @@ final class SegmentMatches implements Closeable
             });
         }
         return !areTooMany;
+    }
+
+    /**
+     * @return whether there is no way to find the rows without all of them in memory
+     */
+    private boolean needsRows()
+    {
+        return condition.kind == SegmentCondition.Kind.ELEMENT_IN_RANGE || isRange() && column == null;
     }
 
     /**

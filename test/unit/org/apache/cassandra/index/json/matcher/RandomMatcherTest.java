@@ -766,7 +766,7 @@ public class RandomMatcherTest
             }
 
             String[] operators = { "$eq", "$ne", "$in", "$nin", "$exists", "$gt", "$gte", "$lt", "$lte", "$all",
-                                   "$size", "$like", "$like", "$fuzzy" };
+                                   "$size", "$like", "$like", "$fuzzy", "$elemMatch" };
             int choices = path != null ? operators.length : keyType.isOrdered() ? 9 : 5;
             List<Node> members = new ArrayList<>();
             List<String> texts = new ArrayList<>();
@@ -801,6 +801,10 @@ public class RandomMatcherTest
                     String pattern = patterns[random.nextInt(patterns.length)];
                     literals.add(pattern);
                     return '"' + pattern + '"';
+                case "$elemMatch":
+                    String range = List.of("$gt", "$gte", "$lt", "$lte").get(random.nextInt(4));
+                    literals.add(range);
+                    return "{\"" + range + "\":" + literal(random, true, keyType, literals) + '}';
                 case "$size":
                     long size = SIZES[random.nextInt(SIZES.length)];
                     literals.add(size);
@@ -948,6 +952,8 @@ public class RandomMatcherTest
                     return hasText(value, text -> isLike(text, ((String) literals.get(0)).codePoints().toArray()));
                 case "$fuzzy":
                     return hasText(value, text -> isNear(text, ((String) literals.get(0)).codePoints().toArray()));
+                case "$elemMatch":
+                    return value instanceof List && ((List<?>) value).stream().anyMatch(element -> RandomMatcherTest.isInRange((String) literals.get(0), element, literals.get(1), maxLength));
                 case "$size":
                     return value instanceof List && ((List<?>) value).size() == (Long) literals.get(0);
                 default:

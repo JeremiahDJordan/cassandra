@@ -406,7 +406,7 @@ public final class RandomJsonTable
 
     private String condition()
     {
-        switch (random.nextInt(15))
+        switch (random.nextInt(16))
         {
             case 14:
                 String within = "\"place\": {\"$geoWithin\": " + geoWithin() + '}';
@@ -431,6 +431,8 @@ public final class RandomJsonTable
                 return "\"tags\": " + (random.nextBoolean() ? quote(word())
                                                             : random.nextBoolean() ? "{\"$size\": " + random.nextInt(4) + '}'
                                                                                    : "{\"$all\": [" + quote(word()) + ", " + quote(word()) + "]}");
+            case 15:
+                return "\"tags\": {\"$elemMatch\": {\"$gte\": " + quote(word()) + (random.nextBoolean() ? "" : ", \"$lte\": " + quote(word())) + "}}";
             case 5:
                 return "\"stock\": " + comparison(this::stock);
             case 6:

@@ -184,6 +184,33 @@ public class JsonIndexFilterMemoryTest extends JsonCQLTester
         }
     }
 
+    /**
+     * All rows with an element in the range are held, unless another condition leaves only a few to compare.
+     */
+    @Test
+    public void testRangeOfElements()
+    {
+        createTable("CREATE TABLE %s " + JsonTableModel.COLUMNS);
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + indexClass() + '\'');
+        int rows = 20_000;
+        for (int i = 0; i < rows; i++)
+            execute("INSERT INTO %s (id, doc) VALUES (?, ?)", "k" + i, "{\"sku\": " + i + ", \"sizes\": [" + i + ", " + (i + 1) + "]}");
+        flush();
+
+        String wide = "\"sizes\": {\"$elemMatch\": {\"$gte\": 0}}";
+        assertThat(rows("{\"filter\": {" + wide + "}}")).isEqualTo(1000);
+        // over several blocks of keys
+        assertThat(rows("{\"filter\": {\"sizes\": {\"$elemMatch\": {\"$gt\": 5000, \"$lt\": 5900}}}}")).isEqualTo(900);
+        try (WithProperties properties = withMemory(1000))
+        {
+            assertThatThrownBy(() -> rows("{\"filter\": {" + wide + "}}")).isInstanceOf(ExpensiveSearch.class).hasMessageContaining("$elemMatch at 'sizes'");
+            assertThat(rows("{\"filter\": {" + wide + ", \"sku\": 7}}")).isEqualTo(1);
+            assertThat(rows("{\"filter\": {" + wide + ", \"sku\": -1}}")).isZero();
+            assertThat(rows("{\"filter\": {\"$not\": {" + wide + "}, \"sku\": 7}}")).isZero();
+        }
+    }
+
     private static final int FOUND = 500;
 /**
      * A sort that walks through the values comes to all SSTables, also on later pages, and the lists of the filter fit in one or a few of them.

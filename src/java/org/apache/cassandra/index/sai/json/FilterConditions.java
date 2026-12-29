@@ -155,6 +155,12 @@ final class FilterConditions
             case NOT_SIZE:
                 addNegation(hasLength(condition), conditions);
                 break;
+            case ELEM_MATCH:
+                conditions.add(elementInRange(condition, work));
+                break;
+            case NOT_ELEM_MATCH:
+                addNegation(elementInRange(condition, work), conditions);
+                break;
             case LIKE:
             case FUZZY:
                 conditions.add(SegmentCondition.matching(path, condition.pattern(), patternPaths.contains(path), work));
@@ -201,6 +207,29 @@ final class FilterConditions
     {
         // no array is longer than the greatest int
         return SegmentCondition.hasLength(condition.path(), (int) Math.min(condition.size(), Integer.MAX_VALUE));
+    }
+
+    private static SegmentCondition elementInRange(Filter.Condition condition, SearchLimit work)
+    {
+        JsonValue from = null;
+        JsonValue to = null;
+        boolean includesFrom = false;
+        boolean includesTo = false;
+        for (int i = 0; i < condition.ranges().size(); i++)
+        {
+            Operator operator = condition.ranges().get(i);
+            if (operator.isLowerBound())
+            {
+                from = condition.literals().get(i);
+                includesFrom = operator == Operator.GTE;
+            }
+            else
+            {
+                to = condition.literals().get(i);
+                includesTo = operator == Operator.LTE;
+            }
+        }
+        return SegmentCondition.elementInRange(condition.path(), from, includesFrom, to, includesTo, work);
     }
 
     private static SegmentCondition range(String path, Operator operator, JsonValue bound, SearchLimit work)

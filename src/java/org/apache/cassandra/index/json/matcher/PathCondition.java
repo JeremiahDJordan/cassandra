@@ -49,6 +49,8 @@ final class PathCondition
     private final StringPattern pattern;
     @Nullable
     private final PointArea area;
+    private final List<Operator> ranges;
+    private final List<JsonValue> bounds;
 
     PathCondition(Filter.Condition condition)
     {
@@ -61,6 +63,8 @@ final class PathCondition
         this.hasScalar = hasScalar;
         pattern = operator.isPattern() ? condition.pattern() : null;
         area = operator == Operator.GEO_WITHIN ? condition.area() : null;
+        ranges = condition.ranges();
+        bounds = condition.literals();
         size = operator == Operator.SIZE || operator == Operator.NOT_SIZE ? condition.size() : -1;
     }
 
@@ -91,7 +95,7 @@ final class PathCondition
             case GTE:
             case LT:
             case LTE:
-                return isInRange(value);
+                return isInRange(value, operator, literals[0]);
             case EQ:
             case IN:
                 return isIn(value);
@@ -110,6 +114,10 @@ final class PathCondition
                 return hasSize(value);
             case NOT_SIZE:
                 return !hasSize(value);
+            case ELEM_MATCH:
+                return hasElementInRanges(value);
+            case NOT_ELEM_MATCH:
+                return !hasElementInRanges(value);
             case LIKE:
             case FUZZY:
                 return matchesPattern(value);
@@ -216,9 +224,24 @@ final class PathCondition
         return Arrays.binarySearch(literals, value, ValueOrder::compare);
     }
 
-    private boolean isInRange(@Nullable JsonValue value)
+    private boolean hasElementInRanges(@Nullable JsonValue value)
     {
-        JsonValue bound = literals[0];
+        if (value == null || value.kind() != JsonValue.Kind.ARRAY)
+            return false;
+        ArrayValue array = (ArrayValue) value;
+        for (int i = 0; i < array.size(); i++)
+        {
+            boolean isInAll = true;
+            for (int range = 0; range < ranges.size() && isInAll; range++)
+                isInAll = isInRange(array.element(i), ranges.get(range), bounds.get(range));
+            if (isInAll)
+                return true;
+        }
+        return false;
+    }
+
+    private static boolean isInRange(@Nullable JsonValue value, Operator operator, JsonValue bound)
+    {
         if (value == null || !ValueOrder.haveSameType(value, bound))
             return false;
         if (value.kind() == JsonValue.Kind.NUMBER && ((NumberValue) value).canonical() == null)

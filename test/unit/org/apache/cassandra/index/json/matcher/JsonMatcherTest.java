@@ -167,6 +167,17 @@ public class JsonMatcherTest
     }
 
     @Test
+    public void testRangeOfAnElement() throws Exception
+    {
+        String[] others = { "{\"a\":[0,9]}", "{\"a\":3}", "{\"a\":[[3]]}", "{\"a\":{\"x\":3}}", "{\"a\":[null]}", "{\"a\":[\"3\"]}", "{\"a\":[1,5]}", "{\"a\":[]}", "{}" };
+        accepts("{\"a\":{\"$elemMatch\":{\"$gt\":1,\"$lt\":5}}}", "{\"a\":[0,3]}", "{\"a\":[\"x\",4.9,9]}");
+        rejects("{\"a\":{\"$elemMatch\":{\"$gt\":1,\"$lt\":5}}}", others);
+        rejects("{\"$not\":{\"a\":{\"$elemMatch\":{\"$gt\":1,\"$lt\":5}}}}", "{\"a\":[0,3]}", "{\"a\":[\"x\",4.9,9]}");
+        accepts("{\"$not\":{\"a\":{\"$elemMatch\":{\"$gt\":1,\"$lt\":5}}}}", others);
+        accepts("{\"a\":{\"$elemMatch\":{\"$gte\":\"0\"}}}", "{\"a\":[{\"$uuid\":\"" + ID + "\"}]}");
+    }
+
+    @Test
     public void testLike() throws Exception
     {
         String product = "{\"sku\":\"MX-4410-B\",\"t\":[\"ab\",\"cd\"],\"n\":4410}";

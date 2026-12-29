@@ -896,6 +896,8 @@ New features
       In a table with clustering columns each row has its document. A query goes over the whole table, a range of tokens
       or the partitions that it names with = or IN. In such a table it can't have DISTINCT, GROUP BY, PER PARTITION
       LIMIT, a condition on a clustering column or the path _id.
+    - $elemMatch in the filter of a query on a JSON index finds the documents with an array that has an element in a range,
+      such as {"sizes": {"$elemMatch": {"$gte": 38, "$lt": 41}}}. $gt and the others by themselves don't look at elements.
     - $geoWithin in the filter of a query on a JSON index finds the documents with a point in a circle, a box or a
       polygon, its edge included:
         {"location": {"$geoWithin": {"circle": {"center": {"lat": 52.37, "lon": 4.9}, "radius": 2000}}}}

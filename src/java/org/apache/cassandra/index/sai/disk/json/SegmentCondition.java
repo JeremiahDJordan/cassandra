@@ -47,6 +47,8 @@ public final class SegmentCondition
         ANY_OF, RANGE, EXISTS,
         /** A string at the path, or an element of the array there, matches {@link #pattern}. */
         PATTERN,
+        /** An element of the array at the path has a key {@link #from} one bound {@link #to} the other. */
+        ELEMENT_IN_RANGE,
         /** At least one of the {@link #members} matches. */
         UNION,
         /** All members match. */
@@ -70,7 +72,7 @@ public final class SegmentCondition
     final byte[] prefix;
     /** The keys wanted for {@link Kind#ANY_OF}, ascending and each once. A key stands for a value at the path, an element, or a length. */
     final List<byte[]> keys = new ArrayList<>();
-    /** The bounds of a range, the first key in it and the first one after it. */
+    /** The bounds of a range of values or elements, the first key in it and the first one after it. */
     @Nullable
     final byte[] from;
     @Nullable
@@ -354,28 +356,45 @@ public final class SegmentCondition
      */
     public static SegmentCondition range(String path, @Nullable JsonValue from, boolean includesFrom, @Nullable JsonValue to, boolean includesTo, @Nullable SearchLimit work)
     {
+        return range(Kind.RANGE, path, from, includesFrom, to, includesTo, work);
+    }
+
+    /**
+     * An element of the array at the path has the type of the bounds and is between them.
+     *
+     * @param from {@code null} for none, but one of the bounds has to be there
+     * @param work of the search that has the condition
+     */
+    public static SegmentCondition elementInRange(String path, @Nullable JsonValue from, boolean includesFrom, @Nullable JsonValue to, boolean includesTo, @Nullable SearchLimit work)
+    {
+        return range(Kind.ELEMENT_IN_RANGE, path, from, includesFrom, to, includesTo, work);
+    }
+
+    private static SegmentCondition range(Kind kind, String path, @Nullable JsonValue from, boolean includesFrom, @Nullable JsonValue to, boolean includesTo, @Nullable SearchLimit work)
+    {
+        byte keyKind = kind == Kind.RANGE ? SegmentKeys.VALUE : SegmentKeys.ELEMENT;
         byte[] fromValue = from == null ? null : SegmentKeys.typedValue(from);
         byte[] toValue = to == null ? null : SegmentKeys.typedValue(to);
         // values on both sides of a cut bound have its key
         boolean isFromCut = from != null && SegmentKeys.isCut(fromValue);
         boolean isToCut = to != null && SegmentKeys.isCut(toValue);
 
-        byte[] first = from != null ? SegmentKeys.key(path, SegmentKeys.VALUE, fromValue) : ofType(path, toValue[0]);
+        byte[] first = from != null ? SegmentKeys.key(path, keyKind, fromValue) : ofType(path, keyKind, toValue[0]);
         if (from != null && !includesFrom && !isFromCut)
             first = next(first);
         byte[] end;
         if (to != null)
         {
-            end = SegmentKeys.key(path, SegmentKeys.VALUE, toValue);
+            end = SegmentKeys.key(path, keyKind, toValue);
             if (includesTo || isToCut)
                 end = next(end);
         }
         else if (from.kind() == JsonValue.Kind.NUMBER)
             // Numbers without a canonical value sort last and are outside every range.
-            end = SegmentKeys.key(path, SegmentKeys.VALUE, Encodings.numberSortKey(null));
+            end = SegmentKeys.key(path, keyKind, Encodings.numberSortKey(null));
         else
-            end = ofType(path, (byte) (fromValue[0] + 1));
-        SegmentCondition condition = new SegmentCondition(Kind.RANGE, SegmentKeys.prefix(path, SegmentKeys.VALUE), first, end, null, work, Collections.emptyList());
+            end = ofType(path, keyKind, (byte) (fromValue[0] + 1));
+        SegmentCondition condition = new SegmentCondition(kind, SegmentKeys.prefix(path, SegmentKeys.VALUE), first, end, null, work, Collections.emptyList());
         condition.isExact = !isFromCut && !isToCut;
         return condition;
     }
@@ -433,6 +452,9 @@ public final class SegmentCondition
                 lookups.add(SegmentMatches.withKind(prefix, SegmentKeys.PATH));
                 lookups.add(from);
                 lookups.add(to);
+                break;
+            case ELEMENT_IN_RANGE:
+                lookups.add(from);
                 break;
             case PATTERN:
                 lookups.addAll(grams);
@@ -496,6 +518,16 @@ public final class SegmentCondition
                 return true;
         }
         return kind == Kind.TEXT;
+    }
+
+    boolean hasElementRange()
+    {
+        for (SegmentCondition member : members)
+        {
+            if (member.hasElementRange())
+                return true;
+        }
+        return kind == Kind.ELEMENT_IN_RANGE;
     }
 
     boolean hasRange()
@@ -633,8 +665,8 @@ public final class SegmentCondition
         return Arrays.copyOf(key, key.length + 1);
     }
 
-    private static byte[] ofType(String path, byte type)
+    private static byte[] ofType(String path, byte keyKind, byte type)
     {
-        return SegmentKeys.key(path, SegmentKeys.VALUE, new byte[]{ type });
+        return SegmentKeys.key(path, keyKind, new byte[]{ type });
     }
 }

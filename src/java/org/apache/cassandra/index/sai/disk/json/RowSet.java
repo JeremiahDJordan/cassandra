@@ -164,7 +164,8 @@ public final class RowSet
         private void makeRoom(int more)
         {
             long length = Math.max(size + (long) more, 2L * list.length);
-            if (length * Integer.SIZE >= rowCount && rowCount > MIN_ROWS_WITH_BITS)
+            // a row can come many times
+            if (length * Integer.SIZE >= rowCount && (rowCount > MIN_ROWS_WITH_BITS || length > rowCount))
             {
                 useBits();
                 return;

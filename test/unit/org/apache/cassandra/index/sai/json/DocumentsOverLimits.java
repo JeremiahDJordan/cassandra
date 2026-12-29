@@ -105,6 +105,8 @@ public final class DocumentsOverLimits
             filters.add('{' + path + ": {\"$exists\": false}}");
         }
         filters.add("{\"list\": {\"$size\": 1100}}");
+        filters.add("{\"list\": {\"$elemMatch\": {\"$gt\": 70000}}}");
+        filters.add("{\"$not\": {\"list\": {\"$elemMatch\": {\"$gt\": 70000}}}}");
         filters.add("{\"list\": {\"$size\": " + ELEMENTS + "}}");
 
         List<Query> queries = new ArrayList<>();

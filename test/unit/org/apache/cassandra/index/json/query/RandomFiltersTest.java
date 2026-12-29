@@ -187,7 +187,7 @@ public class RandomFiltersTest
                 operators = new String[]{ "$eq", "$ne", "$gt", "$in", "$nin", "$exists" };
             else if (!path.equals("$vector"))
                 operators = new String[]{ "$eq", "$ne", "$gt", "$gte", "$lt", "$lte", "$in", "$nin", "$all", "$exists",
-                                          "$size" };
+                                          "$size", "$elemMatch" };
             Node node = new Node(null, path, null);
             Set<String> names = new HashSet<>();
             for (int i = 1 + random.nextInt(3); i > 0; i--)
@@ -205,6 +205,8 @@ public class RandomFiltersTest
             {
                 case "$exists":
                     return Boolean.toString(random.nextBoolean());
+                case "$elemMatch":
+                    return "{\"" + any(random, new String[]{ "$gt", "$gte", "$lt", "$lte" }) + "\":" + any(random, SCALARS) + '}';
                 case "$size":
                     return Integer.toString(random.nextInt(3));
                 case "$in":

@@ -20,6 +20,7 @@ import java.nio.ByteBuffer;
 import java.util.BitSet;
 import java.util.Random;
 import java.util.TreeSet;
+import java.util.concurrent.atomic.AtomicLong;
 
 import org.junit.Test;
 
@@ -75,6 +76,21 @@ public class RowSetTest
             }
             assertRows(rows, expected, rowCount);
         }
+    }
+
+    @Test
+    public void testRowsThatComeManyTimes()
+    {
+        int rowCount = 1000;
+        AtomicLong held = new AtomicLong();
+        RowSet.Builder rows = new RowSet.Builder(rowCount, bytes -> {
+            held.accumulateAndGet(bytes, Math::max);
+            return true;
+        }, 0);
+        for (int i = 0; i < 100 * rowCount; i++)
+            rows.add(i % rowCount);
+        assertThat(rows.build().size()).isEqualTo(rowCount);
+        assertThat(held.get()).isLessThanOrEqualTo((long) rowCount * Integer.BYTES);
     }
 
     private RowSet anySet(int rowCount, TreeSet<Integer> expected)

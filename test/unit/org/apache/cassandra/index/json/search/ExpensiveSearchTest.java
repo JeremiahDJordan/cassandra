@@ -120,6 +120,15 @@ public class ExpensiveSearchTest extends JsonCQLTester
         assertRefused("{\"filter\": {\"code\": {\"$like\": \"" + "x".repeat(900) + "%\"}}}", "$like", String.format(like, "x".repeat(200) + "...", "code") + CONDITION);
     }
 
+    @Test
+    public void testRangeOfElements()
+    {
+        createTableWithIndex();
+        String text = "The arrays with an element in the range of the $elemMatch at 'code' may be too many. Make the range narrower" + CONDITION;
+        assertRefused("{\"filter\": {\"code\": {\"$elemMatch\": {\"$gt\": 1}}}}", "$elemMatch", text);
+        assertRefused("{\"filter\": {\"$not\": {\"code\": {\"$elemMatch\": {\"$gt\": 1}}}}}", "$elemMatch", text);
+    }
+
     /**
      * An order goes through the rows that the filter leaves out as well.
      */

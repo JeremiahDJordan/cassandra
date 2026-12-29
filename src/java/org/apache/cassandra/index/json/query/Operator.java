@@ -31,6 +31,8 @@ public enum Operator
     NOT_ALL,
     EXISTS, NOT_EXISTS,
     SIZE, NOT_SIZE,
+    /** An element of an array is in a range. */
+    ELEM_MATCH, NOT_ELEM_MATCH,
     /** A string, or an element that is one, matches a pattern. */
     LIKE, NOT_LIKE,
     /** A string, or an element that is one, is the operand but for a few edits. It has no negation. */
@@ -73,6 +75,10 @@ public enum Operator
                 return NOT_SIZE;
             case NOT_SIZE:
                 return SIZE;
+            case ELEM_MATCH:
+                return NOT_ELEM_MATCH;
+            case NOT_ELEM_MATCH:
+                return ELEM_MATCH;
             case LIKE:
                 return NOT_LIKE;
             case NOT_LIKE:
@@ -85,6 +91,11 @@ public enum Operator
     public boolean isRange()
     {
         return this == GT || this == GTE || this == LT || this == LTE;
+    }
+
+    public boolean isLowerBound()
+    {
+        return this == GT || this == GTE;
     }
 
     /**

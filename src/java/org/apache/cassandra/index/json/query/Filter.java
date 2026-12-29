@@ -215,6 +215,7 @@ public abstract class Filter
         private final StringPattern pattern;
         @Nullable
         private final PointArea area;
+        private final List<Operator> ranges;
 
         /**
          * @param segments the segments of the path; kept, and must not change
@@ -222,7 +223,15 @@ public abstract class Filter
          */
         Condition(String path, List<String> segments, Operator operator, List<JsonValue> literals)
         {
-            this(path, segments, operator, literals, null, null);
+            this(path, segments, operator, literals, null, null, Collections.emptyList());
+        }
+
+        /**
+         * @param ranges the operators of {@link Operator#ELEM_MATCH} or its negation, one for each of the literals
+         */
+        Condition(String path, List<String> segments, Operator operator, List<JsonValue> literals, List<Operator> ranges)
+        {
+            this(path, segments, operator, literals, null, null, ranges);
         }
 
         /**
@@ -231,6 +240,11 @@ public abstract class Filter
          */
         Condition(String path, List<String> segments, Operator operator, List<JsonValue> literals, @Nullable StringPattern pattern, @Nullable PointArea area)
         {
+            this(path, segments, operator, literals, pattern, area, Collections.emptyList());
+        }
+
+        private Condition(String path, List<String> segments, Operator operator, List<JsonValue> literals, @Nullable StringPattern pattern, @Nullable PointArea area, List<Operator> ranges)
+        {
             super(Kind.CONDITION);
             this.path = path;
             this.segments = Collections.unmodifiableList(segments);
@@ -238,6 +252,7 @@ public abstract class Filter
             this.literals = Collections.unmodifiableList(literals);
             this.pattern = pattern;
             this.area = area;
+            this.ranges = Collections.unmodifiableList(ranges);
         }
 
         /**
@@ -263,7 +278,8 @@ public abstract class Filter
 
         /**
          * @return the values of the operand: the whole list, also with equal values, for {@link Operator#IN},
-         * {@link Operator#ALL} and their negations, never empty; none for {@link Operator#EXISTS} and its negation; one
+         * {@link Operator#ALL} and their negations, never empty; none for {@link Operator#EXISTS} and its negation; the bounds
+         * for {@link Operator#ELEM_MATCH} and its negation; one
          * for the others, as it was written when the operator has a {@link #pattern} or an {@link #area}. A number is never unrepresentable,
          * and no value contains a {@code $binary}.
          * <p>
@@ -293,6 +309,14 @@ public abstract class Filter
             if (pattern == null)
                 throw new IllegalStateException("No pattern for " + operator);
             return pattern;
+        }
+
+        /**
+         * @return how an element of {@link Operator#ELEM_MATCH} or its negation compares with each of the {@link #literals}, one or two operators for which {@link Operator#isRange} is true
+         */
+        public List<Operator> ranges()
+        {
+            return ranges;
         }
 
         /**
