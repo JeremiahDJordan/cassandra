@@ -309,19 +309,11 @@ class EndpointStateSerializer implements IVersionedSerializer<EndpointState>
     {
         if (version < MessagingService.VERSION_40 && !MessagingService.current_version_override)
         {
-            boolean hasStatus = false;
+            // STATUS, INTERNAL_IP and RPC_ADDRESS can be there next to the states with ports that are sent as them
+            Map<ApplicationState, VersionedValue> filteredStates = new EnumMap<>(ApplicationState.class);
             for (Map.Entry<ApplicationState, VersionedValue> state : states)
-                hasStatus |= state.getKey() == ApplicationState.STATUS;
-
-            Set<Map.Entry<ApplicationState, VersionedValue>> filteredStates = new HashSet<>();
-            for (Map.Entry<ApplicationState, VersionedValue> state : states)
-            {
-                // STATUS_WITH_PORT is sent as STATUS, only if there is none
-                if (hasStatus && state.getKey() == ApplicationState.STATUS_WITH_PORT)
-                    continue;
-                filteredStates.addAll(filterOutgoingState(state, version).entrySet());
-            }
-            return filteredStates;
+                filterOutgoingState(state, version).forEach((key, value) -> filteredStates.merge(key, value, (a, b) -> a.version > b.version ? a : b));
+            return filteredStates.entrySet();
         }
         return states;
     }
@@ -351,7 +343,8 @@ class EndpointStateSerializer implements IVersionedSerializer<EndpointState>
                 // instead we map it to NATIVE_TRANSPORT_PORT
                 values = splitAddressAndPort(vv);
                 if (values.length > 1)
-                    return Map.of(ApplicationState.values()[15], VersionedValue.unsafeMakeVersionedValue(values[1], vv.version));
+                    return Map.of(ApplicationState.RPC_ADDRESS, VersionedValue.unsafeMakeVersionedValue(HostAndPort.fromString(vv.value).getHost(), vv.version),
+                                  ApplicationState.values()[15], VersionedValue.unsafeMakeVersionedValue(values[1], vv.version));
                 else
                     return Map.of(ApplicationState.values()[15], VersionedValue.unsafeMakeVersionedValue(vv.value, vv.version));
             case STATUS_WITH_PORT:
