@@ -648,6 +648,53 @@ public class LogTransactionTest extends AbstractTransactionalTest
         log.complete(null);
     }
 
+    /**
+     * DataStax 5.0 names the logs of BTI sstables bti-cc_txn_opname_id.log
+     */
+    @Test
+    public void testRemoveUnfinishedLeftovers_abort_formatInLogName() throws Throwable
+    {
+        testRemoveUnfinishedLeftovers_formatInLogName(false);
+    }
+
+    @Test
+    public void testRemoveUnfinishedLeftovers_commit_formatInLogName() throws Throwable
+    {
+        testRemoveUnfinishedLeftovers_formatInLogName(true);
+    }
+
+    private static void testRemoveUnfinishedLeftovers_formatInLogName(boolean committed) throws Throwable
+    {
+        ColumnFamilyStore cfs = MockSchema.newCFS(KEYSPACE);
+        File dataFolder = new Directories(cfs.metadata()).getDirectoryForNewSSTables();
+        SSTableReader sstableOld = sstable(dataFolder, cfs, 0, 128);
+        SSTableReader sstableNew = sstable(dataFolder, cfs, 1, 128);
+        SSTableReader sstableLeft = committed ? sstableNew : sstableOld;
+        SSTableReader sstableRemoved = committed ? sstableOld : sstableNew;
+
+        LogTransaction log = createLogTransaction(OperationType.COMPACTION, cfs.metadata);
+        log.trackNew(sstableNew);
+        AbstractLogTransaction.ReaderTidier tidier = log.obsoleted(sstableOld);
+        if (committed)
+            log.txnFile().commit();
+
+        File logFile = Iterables.getOnlyElement(log.logFiles());
+        logFile.move(logFile.resolveSibling(logFile.name().replaceFirst("^.{2}_", "bti-cc_")));
+
+        sstableNew.selfRef().release();
+        sstableOld.selfRef().release();
+
+        assertEquals(getAllFilePaths(sstableRemoved), getTemporaryFiles(dataFolder));
+
+        // normally called at startup
+        assertTrue(LifecycleTransaction.removeUnfinishedLeftovers(cfs.metadata()));
+        assertFiles(dataFolder.path(), getAllFilePaths(sstableLeft));
+
+        // complete the transaction to avoid LEAK errors
+        tidier.commit();
+        log.complete(null);
+    }
+
     @Test
     public void testRemoveUnfinishedLeftovers_commit_indexComponentOlderThanTOC() throws Throwable
     {
