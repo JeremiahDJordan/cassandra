@@ -25,7 +25,9 @@ import org.junit.AfterClass;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
+import com.datastax.driver.core.ConsistencyLevel;
 import com.datastax.driver.core.Session;
+import com.datastax.driver.core.SimpleStatement;
 import com.datastax.driver.core.exceptions.InvalidQueryException;
 import org.apache.cassandra.db.guardrails.Guardrails;
 import org.apache.cassandra.distributed.Cluster;
@@ -48,9 +50,11 @@ public class IntersectFilteringQueryTest extends GuardrailTester
     @BeforeClass
     public static void setupCluster() throws IOException
     {
-        cluster = init(Cluster.build(2).withConfig(c -> c.with(GOSSIP, NATIVE_PROTOCOL, NETWORK)
-                                                         .set("read_thresholds_enabled", "true")
-                                                         .set("authenticator", "PasswordAuthenticator")).start());
+        cluster = init(Cluster.build(2).withDCs(2).withConfig(c -> c.with(GOSSIP, NATIVE_PROTOCOL, NETWORK)
+                                                                   .set("read_thresholds_enabled", "true")
+                                                                   // system_auth has one replica, which can be in the other datacenter
+                                                                   .set("auth_read_consistency_level", "QUORUM")
+                                                                   .set("authenticator", "PasswordAuthenticator")).start());
 
         driverCluster = buildDriverCluster(cluster);
         driverSession = driverCluster.connect();
@@ -103,6 +107,21 @@ public class IntersectFilteringQueryTest extends GuardrailTester
         schemaChange("CREATE TABLE IF NOT EXISTS %s (k bigint, c bigint, v1 bigint, v2 bigint, PRIMARY KEY (k, c))");
 
         assertThatThrownBy(() -> executeViaDriver(format("SELECT * FROM %s WHERE k = 0 AND v1 = 0 AND v2 = 0 ALLOW FILTERING")))
+                .isInstanceOf(InvalidQueryException.class)
+                .hasMessageContaining(Guardrails.intersectFilteringQueryEnabled.reason);
+    }
+
+    @Test
+    public void shouldNotFailWithOneLocalReplica()
+    {
+        cluster.forEach(instance -> instance.runOnInstance((IIsolatedExecutor.SerializableRunnable) () -> Guardrails.instance.setIntersectFilteringQueryEnabled(false)));
+
+        schemaChange("CREATE KEYSPACE two_dcs WITH replication = {'class': 'NetworkTopologyStrategy', 'datacenter1': 1, 'datacenter2': 1}");
+        schemaChange("CREATE TABLE two_dcs.t (k bigint, c bigint, v1 bigint, v2 bigint, PRIMARY KEY (k, c))");
+        SimpleStatement query = new SimpleStatement("SELECT * FROM two_dcs.t WHERE v1 = 0 AND v2 = 0 ALLOW FILTERING");
+
+        assertThat(driverSession.execute(query.setConsistencyLevel(ConsistencyLevel.LOCAL_QUORUM)).all()).isEmpty();
+        assertThatThrownBy(() -> driverSession.execute(query.setConsistencyLevel(ConsistencyLevel.QUORUM)))
                 .isInstanceOf(InvalidQueryException.class)
                 .hasMessageContaining(Guardrails.intersectFilteringQueryEnabled.reason);
     }
