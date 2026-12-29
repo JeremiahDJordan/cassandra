@@ -491,12 +491,6 @@ public class IndexContext
         return BufferCell.tombstone(column, deletion.markedForDeleteAt(), deletion.localDeletionTime());
     }
 
-    public void renewMemtable(Memtable renewed)
-    {
-        // remove every index but the one that corresponds to the post-truncate Memtable
-        liveMemtables.keySet().removeIf(m -> m != renewed);
-    }
-
     public void discardMemtable(Memtable discarded)
     {
         liveMemtables.remove(discarded);
