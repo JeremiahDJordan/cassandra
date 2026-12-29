@@ -643,7 +643,7 @@ public final class QueryExpressionParser
         if (literals.isEmpty())
             return result == Operator.IN ? Filter.NOTHING : Filter.EVERY_DOCUMENT;
         if (operator != Operator.SIZE)
-            literals = inDocuments(field, literals, position);
+            literals = inDocuments(field, literals, operator == Operator.ALL, position);
         boolean isOnKey = field.isId || namesKeys(field, result, literals, position);
         if (isOnKey && idPath == null)
             idPath = position;
@@ -675,7 +675,7 @@ public final class QueryExpressionParser
                 throw unsupported("other conditions on an element than $gt, $gte, $lt and $lte", member);
             JsonValue bound = members.value(i);
             checkLiteral(field, bound, member);
-            bound = inDocuments(field, bound, member);
+            bound = inDocuments(field, bound, true, member);
             if (!isOrdered(bound))
                 throw InvalidExpressionException.at(member, "Not a value with an order");
             for (int other = 0; other < bounds.size(); other++)
@@ -712,23 +712,24 @@ public final class QueryExpressionParser
     }
 
     /**
+     * @param areElements whether they are compared with the elements of an array only
      * @return the literals as documents have equal values
      */
-    private List<JsonValue> inDocuments(Field field, List<JsonValue> literals, ValuePath position) throws InvalidExpressionException
+    private List<JsonValue> inDocuments(Field field, List<JsonValue> literals, boolean areElements, ValuePath position) throws InvalidExpressionException
     {
         if (columns == null)
             return literals;
         List<JsonValue> converted = new ArrayList<>(literals.size());
         for (JsonValue literal : literals)
-            converted.add(inDocuments(field, literal, position));
+            converted.add(inDocuments(field, literal, areElements, position));
         return converted;
     }
 
-    private JsonValue inDocuments(Field field, JsonValue literal, ValuePath position) throws InvalidExpressionException
+    private JsonValue inDocuments(Field field, JsonValue literal, boolean isElement, ValuePath position) throws InvalidExpressionException
     {
         try
         {
-            return columns == null ? literal : ColumnValues.literal(columns.get(field.segments.get(0)), field.segments, literal);
+            return columns == null ? literal : ColumnValues.literal(columns.get(field.segments.get(0)), field.segments, literal, isElement);
         }
         catch (MarshalException e)
         {

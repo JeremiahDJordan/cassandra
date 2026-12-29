@@ -397,14 +397,19 @@ public final class ColumnValues
     /**
      * @param columnType of the column at the start of the path
      * @param segments the path
+     * @param isElement whether the literal is compared with the elements of an array only
      * @return the literal as documents have an equal value: a number or a text for a {@code timestamp}, and the texts of a {@code uuid}, {@code date}, {@code time},
      * {@code inet} or {@code blob} in their one form. Any other literal as it is
      * @throws MarshalException if a text isn't one of the type
      */
-    public static JsonValue literal(AbstractType<?> columnType, List<String> segments, JsonValue literal)
+    public static JsonValue literal(AbstractType<?> columnType, List<String> segments, JsonValue literal, boolean isElement)
     {
         AbstractType<?> type = typeAt(columnType, segments);
-        return type == null ? literal : literal(type, literal);
+        if (type == null)
+            return literal;
+        if (isElement && (type instanceof ListType || type instanceof SetType))
+            return literal(memberType(type, "0"), literal);
+        return isElement && hasArrays(type) ? literalOfAnyField((TupleType) type, literal) : literal(type, literal);
     }
 
     private static JsonValue literal(AbstractType<?> columnType, JsonValue literal)

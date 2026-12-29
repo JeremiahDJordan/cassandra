@@ -218,7 +218,7 @@ public class RowIndexTest extends JsonIndexTester
     @Test
     public void testUuidsInContainers() throws Throwable
     {
-        createTable("CREATE TABLE %s (id int PRIMARY KEY, t tuple<timeuuid, int>, l list<frozen<map<text, timeuuid>>>, e list<frozen<tuple<timeuuid, uuid>>>, m tuple<timeuuid, uuid>)");
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, t tuple<timeuuid, int>, l list<frozen<map<text, timeuuid>>>, e list<frozen<tuple<timeuuid, uuid>>>, m tuple<timeuuid, uuid>, n tuple<int, frozen<list<timestamp>>>)");
         disableCompaction();
         index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
         String[] ids = { "00000000-0000-1000-8080-808080808080", "00000000-0000-1000-0000-000000000000" };
@@ -227,6 +227,7 @@ public class RowIndexTest extends JsonIndexTester
             String uuid = ids[id];
             execute("INSERT INTO %s (id, t, l, e, m) VALUES (" + id + ", (" + uuid + ", 5), [{'x': " + uuid + "}], [(" + uuid + ", " + uuid + ")], (" + uuid + ", " + uuid + "))");
         }
+        execute("INSERT INTO %s (id, n) VALUES (3, (5, [123]))");
         // the type doesn't look at the fields of a tuple in bytes
         execute("INSERT INTO %s (id, t) VALUES (2, 0x00000010000000000000400000000000000000000000000400000005)");
         beforeAndAfterFlush(() -> {
@@ -242,6 +243,8 @@ public class RowIndexTest extends JsonIndexTester
                 }
             }
             assertRowsIgnoringOrder(search("{\"filter\": {\"t.1\": 5}}"), row(0), row(1), row(2));
+            for (String filter : new String[]{ "{\"$all\": [[123]]}", "{\"$all\": [[\"1970-01-01T00:00:00.123Z\"], 5]}", "[5, [123]]" })
+                assertRows(search("{\"filter\": {\"n\": " + filter + "}}"), row(3));
         });
         assertInvalidMessage("The value isn't the same in all fields", "SELECT id FROM %s WHERE expr(" + index + ", ?)", "{\"filter\": {\"m\": \"" + ids[0] + "\"}}");
     }
