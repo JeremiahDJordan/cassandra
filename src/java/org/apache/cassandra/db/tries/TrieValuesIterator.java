@@ -19,8 +19,11 @@ package org.apache.cassandra.db.tries;
 
 import java.util.Iterator;
 
+import org.apache.cassandra.utils.CloseableIterator;
+import org.apache.cassandra.utils.Throwables;
+
 /// Ordered iterator of trie content.
-class TrieValuesIterator<T> implements Iterator<T>
+class TrieValuesIterator<T> implements CloseableIterator<T>
 {
     private final Cursor<T> cursor;
     T next;
@@ -29,22 +32,45 @@ class TrieValuesIterator<T> implements Iterator<T>
     protected TrieValuesIterator(Cursor<T> cursor)
     {
         this.cursor = cursor;
-        cursor.assertFresh();
-        next = cursor.content();
-        gotNext = next != null;
+        try
+        {
+            cursor.assertFresh();
+            next = cursor.content();
+            gotNext = next != null;
+        }
+        catch (Throwable t)
+        {
+            Throwables.closeNonNullAndAddSuppressed(t, cursor);
+            throw t;
+        }
     }
 
     public boolean hasNext()
     {
-        if (!gotNext)
+        try
         {
-            next = cursor.advanceToContent(null);
-            gotNext = true;
-            if (next == null)
-                cursor.close();     // exhausted; a file-backed cursor holds a buffer until closed
-        }
+            if (!gotNext)
+            {
+                next = cursor.advanceToContent(null);
+                gotNext = true;
+                if (next == null)
+                    cursor.close();     // exhausted; a file-backed cursor holds a buffer until closed
+            }
 
-        return next != null;
+            return next != null;
+        }
+        catch (Throwable t)
+        {
+            Throwables.closeNonNullAndAddSuppressed(t, cursor);
+            throw t;
+        }
+    }
+
+    /// Release the cursor of an iterator that is not run to its end, which does so itself.
+    @Override
+    public void close()
+    {
+        cursor.close();
     }
 
     public T next()
@@ -69,22 +95,38 @@ class TrieValuesIterator<T> implements Iterator<T>
         {
             this.cursor = cursor;
             this.clazz = clazz;
-            cursor.assertFresh();
-            next = cursor.content();
-            gotNext = next != null && clazz.isInstance(next);
+            try
+            {
+                cursor.assertFresh();
+                next = cursor.content();
+                gotNext = next != null && clazz.isInstance(next);
+            }
+            catch (Throwable t)
+            {
+                Throwables.closeNonNullAndAddSuppressed(t, cursor);
+                throw t;
+            }
         }
 
         public boolean hasNext()
         {
-            while (!gotNext)
+            try
             {
-                next = cursor.advanceToContent(null);
-                gotNext = next == null || clazz.isInstance(next);
-                if (next == null)
-                    cursor.close();     // exhausted; a file-backed cursor holds a buffer until closed
-            }
+                while (!gotNext)
+                {
+                    next = cursor.advanceToContent(null);
+                    gotNext = next == null || clazz.isInstance(next);
+                    if (next == null)
+                        cursor.close();     // exhausted; a file-backed cursor holds a buffer until closed
+                }
 
-            return next != null;
+                return next != null;
+            }
+            catch (Throwable t)
+            {
+                Throwables.closeNonNullAndAddSuppressed(t, cursor);
+                throw t;
+            }
         }
 
         public U next()
