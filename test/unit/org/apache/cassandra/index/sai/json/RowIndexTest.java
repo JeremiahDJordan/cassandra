@@ -920,6 +920,50 @@ public class RowIndexTest extends JsonIndexTester
     }
 
     /**
+     * The timeouts are those of a default configuration.
+     */
+    @Test
+    public void testSearchesBesideManyRowsInTheMemtable() throws Throwable
+    {
+        long read = DatabaseDescriptor.getReadRpcTimeout(TimeUnit.MILLISECONDS);
+        long range = DatabaseDescriptor.getRangeRpcTimeout(TimeUnit.MILLISECONDS);
+        DatabaseDescriptor.setReadRpcTimeout(5000);
+        DatabaseDescriptor.setRangeRpcTimeout(10_000);
+        try
+        {
+            createTable("CREATE TABLE %s (id int PRIMARY KEY, price int, votes int)");
+            disableCompaction();
+            index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+            int id = 0;
+            for (int sstable = 0; sstable < 20; sstable++)
+            {
+                for (int i = 0; i < 5000; i++, id++)
+                    execute("INSERT INTO %s (id, price) VALUES (?, ?)", id, id);
+                flush();
+            }
+            // new ones, and another part of all those before
+            for (int i = 0; i < 100_000; i++)
+            {
+                execute("INSERT INTO %s (id, price) VALUES (?, ?)", id + i, id + i);
+                execute("UPDATE %s SET votes = ? WHERE id = ?", i, i);
+                if (i % 20_000 == 0)
+                    assertRows(search("{\"filter\": {\"price\": 5}}"), row(5));
+            }
+            for (int i = 0; i < 3; i++)
+            {
+                assertRows(search("{\"filter\": {\"price\": 77, \"votes\": 77}}"), row(77));
+                assertRows(search("{\"filter\": {\"price\": 150000}}"), row(150_000));
+                assertRows(search("{\"filter\": {\"price\": {\"$lt\": 3}, \"votes\": {\"$ne\": 1}}, \"sort\": {\"votes\": 1}}"), row(0), row(2));
+            }
+        }
+        finally
+        {
+            DatabaseDescriptor.setReadRpcTimeout(read);
+            DatabaseDescriptor.setRangeRpcTimeout(range);
+        }
+    }
+
+    /**
      * What a restart does with a damaged list, and what is left of them after a drop.
      */
     @Test

@@ -70,18 +70,11 @@ final class ComparedRows
      * @return the rows of which a memtable has another part, {@code null} if there are none
      */
     @Nullable
-    BitSet sharedWithMemtables(Source source, SearchLimit work)
+    List<SharedInMemory.Rows> sharedWithMemtables(Source source)
     {
-        Part part = parts.get(source);
-        if (part.prefixes == null)
-            return null;
-        // few are marked in a segment with many rows
-        SparseFixedBitSet rows = new SparseFixedBitSet(part.end);
-        work.hold(source, this, rows.ramBytesUsed());
-        for (Prefix prefix = part.prefixes; prefix != null; prefix = prefix.next)
-            prefix.marks.include(rows, prefix.end, work);
-        work.hold(source, this, rows.ramBytesUsed());
-        return rows;
+        List<SharedInMemory.Rows> shared = parts.get(source).shared;
+        shared.removeIf(SharedInMemory.Rows::isEmpty);
+        return shared.isEmpty() ? null : shared;
     }
 
     int[] dividedRows(Source source)
@@ -532,6 +525,7 @@ final class ComparedRows
         private final Part base;
         private SparseFixedBitSet replaced;
         private Prefix prefixes;
+        final List<SharedInMemory.Rows> shared = new ArrayList<>();
         private IntIntHashMap added;
         private int[] rows = NONE;
         private int[] groups = NONE;

@@ -312,11 +312,16 @@ final class VersionPairs
     /** A shard against itself, a frozen shard or an sstable. Only ties need a list. */
     static final class InMemory
     {
+        private static final int ROWS_BETWEEN_WAITERS = 1024;
+
         @Nullable
         private final Memtable memtable;
         private final ReentrantLock advancing = new ReentrantLock();
         private final Marks own = new Marks();
         private final Marks other = new Marks();
+        /** In place of the marks for merged documents. */
+        private final SharedInMemory ownShared = new SharedInMemory();
+        private final SharedInMemory otherShared = new SharedInMemory();
         private volatile long[] divided = new long[0];
         private volatile int count;
         /** Publishes marks and divisions for all preceding rows. */
@@ -344,6 +349,17 @@ final class VersionPairs
             bytes += amount;
         }
 
+        /**
+         * What stays with the memtable isn't memory of the search that adds it.
+         */
+        private synchronized void allocateForMemtable(long amount)
+        {
+            if (memtable != null && !forgotten)
+                memtable.markExtraOnHeapUsed(amount, null);
+            bytes += amount;
+            before += amount;
+        }
+
         synchronized void forget()
         {
             forgotten = true;
@@ -367,7 +383,8 @@ final class VersionPairs
                 while (next < shard.end)
                 {
                     int row = next;
-                    int cost = source == shard ? SearchSteps.ENTRY_OF_SEVERAL : source instanceof Shard ? SearchSteps.LOOKUP_IN_MEMORY : SearchSteps.LOOKUP;
+                    // the rows of merged documents aren't read then, only their keys
+                    int cost = source == shard ? SearchSteps.ENTRY_OF_SEVERAL : source instanceof Shard ? SearchSteps.LOOKUP_IN_MEMORY : rows.areMerged() ? SearchSteps.LOOKUP_IN_ORDER : SearchSteps.LOOKUP;
                     if (!budget.take(cost, row, shard.end))
                         return false;
                     int size = count;
@@ -416,6 +433,13 @@ final class VersionPairs
                     }
                     count = size;
                     next = row + 1;
+                    // a search needn't wait for all that another thread compares
+                    if ((next & ROWS_BETWEEN_WAITERS - 1) == 0 && advancing.hasQueuedThreads())
+                    {
+                        advancing.unlock();
+                        Thread.yield();
+                        VersionPairs.lock(advancing, work);
+                    }
                 }
                 return true;
             }
@@ -435,8 +459,9 @@ final class VersionPairs
                 own.mark(row, row, this, work);
             else if (relation == Relation.BOTH_PARTS)
             {
-                own.mark(row, row, this, work);
-                other.mark(found, row, this, work);
+                long added = ownShared.add(row, row) + otherShared.add(found, row);
+                if (added > 0)
+                    allocateForMemtable(added);
             }
             else
             {
@@ -462,6 +487,8 @@ final class VersionPairs
                 shard.include(own, end);
             if (other.table != Marks.EMPTY)
                 segment.include(other, end);
+            ownShared.addTo(shard.shared, end);
+            otherShared.addTo(segment.shared, end);
         }
 
         boolean hasDivisions()

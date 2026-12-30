@@ -46,6 +46,7 @@ import org.apache.cassandra.concurrent.SharedExecutorPool;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.DataRange;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.RegularAndStaticColumns;
@@ -1035,6 +1036,7 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
                 });
                 snapshot.release();
                 snapshot = null;
+                compareMemtables();
             }
             comparisonFailedAt = null;
         }
@@ -1051,6 +1053,27 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
         {
             if (snapshot != null)
                 snapshot.release();
+        }
+    }
+
+    /**
+     * Compares the rows of the memtables with the segments, as each view does with those that weren't yet.
+     */
+    private void compareMemtables()
+    {
+        List<AbstractBounds<PartitionPosition>> all = Collections.singletonList(DataRange.allData(cfs.getPartitioner()).keyRange());
+        SearchLimit work = steps -> {
+            if (segments.isClosed())
+                throw new AbortedOperationException();
+        };
+        try (OpOrder.Group reading = cfs.readOrdering.start(); JsonIndexView view = view(all, JsonIndexView.Mode.NO_PREFETCH, work, Prefetches::new))
+        {
+            logger.trace("Compared {} shards of memtables with {} segments", view.shards().size(), view.segments().size());
+        }
+        catch (SearchTooExpensiveException | IndexNotAvailableException e)
+        {
+            // a search does what is left
+            logger.debug("The memtables of {} weren't compared for the JSON index {}", cfs.metadata(), name, e);
         }
     }
 

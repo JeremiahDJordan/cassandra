@@ -209,6 +209,7 @@ final class MemtableDocuments
     static final class Shard implements SegmentSource
     {
         private static final int CHUNK_SHIFT = 9;
+        private static final int ROWS_BETWEEN_COMPARISONS = 4096;
         private static final int CHUNK_ROWS = 1 << CHUNK_SHIFT;
         /** Of a row on the heap, with the objects of its key but without the bytes of that. */
         private static final int ROW_BYTES = 136;
@@ -249,6 +250,8 @@ final class MemtableDocuments
         private volatile boolean needsRows;
         /** Whether each document has all that the memtable has of its row, so that the last one is the newest. */
         private final boolean areMerged;
+        /** Whether so many rows were added that the next search shouldn't have to compare them with the segments. */
+        private volatile boolean isComparisonDue;
         private long rowBytes;
         private volatile long markedOnHeap;
         private volatile long markedOffHeap;
@@ -323,6 +326,8 @@ final class MemtableDocuments
         synchronized void add(DecoratedKey key, @Nullable byte[] clustering, long timestamp, JsonIndex.PreparedRow prepared, Memtable memtable, OpOrder.Group group)
         {
             int row = segment.nextRow();
+            if (areMerged && (row + 1 & ROWS_BETWEEN_COMPARISONS - 1) == 0)
+                isComparisonDue = true;
             Chunk chunk = chunkForWrite(row >>> CHUNK_SHIFT);
             int place = row & CHUNK_ROWS - 1;
             int partition = 0;
@@ -370,6 +375,14 @@ final class MemtableDocuments
                 // also what a document has taken that couldn't be added
                 markMemory(memtable, group);
             }
+        }
+
+        boolean takeComparisonDue()
+        {
+            if (!isComparisonDue)
+                return false;
+            isComparisonDue = false;
+            return true;
         }
 
         boolean areMerged()

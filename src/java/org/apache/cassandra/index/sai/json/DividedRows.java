@@ -44,7 +44,6 @@ import org.apache.cassandra.index.sai.disk.json.RowSearch;
 import org.apache.cassandra.index.sai.disk.json.SegmentCondition;
 import org.apache.cassandra.index.sai.disk.json.SegmentReader;
 import org.apache.lucene.search.DocIdSetIterator;
-import org.apache.lucene.util.BitSet;
 
 /**
  * The rows that have documents in several sources of a view, each with a part of the row, for a search with some conditions. A row can match conditions that no
@@ -111,7 +110,7 @@ final class DividedRows
     private final List<JsonIndexView.Source> sources;
     private final SearchLimit work;
     /** For each source the rows with a part in a memtable, {@code null} if there are none. */
-    private final BitSet[] inMemory;
+    private final List<List<SharedInMemory.Rows>> inMemory;
     /** For each segment whether it shares rows with another one. */
     private final boolean[] isShared;
     private final boolean isEmpty;
@@ -131,12 +130,12 @@ final class DividedRows
         this.compared = view.dividedRows();
         this.sources = new ArrayList<>(view.segments());
         sources.addAll(view.shards());
-        inMemory = new BitSet[sources.size()];
+        inMemory = new ArrayList<>(sources.size());
         isShared = new boolean[sources.size()];
         boolean hasRows = false;
-        for (int i = 0; i < inMemory.length; i++)
+        for (int i = 0; i < sources.size(); i++)
         {
-            inMemory[i] = compared.sharedWithMemtables(sources.get(i), work);
+            inMemory.add(compared.sharedWithMemtables(sources.get(i)));
             isShared[i] = i < view.segments().size() && !view.sharedRows().isEmpty(view.segments().get(i).segment);
             hasRows |= hasRows(i);
         }
@@ -151,9 +150,23 @@ final class DividedRows
         work.hold(this, temporary, 3L * Integer.BYTES * rows);
     }
 
+    /**
+     * @return at least as many as there are
+     */
+    private long countInMemory(int source)
+    {
+        long count = 0;
+        if (inMemory.get(source) != null)
+        {
+            for (SharedInMemory.Rows rows : inMemory.get(source))
+                count += rows.count();
+        }
+        return count;
+    }
+
     private boolean hasRows(int source)
     {
-        return inMemory[source] != null || isShared[source];
+        return inMemory.get(source) != null || isShared[source];
     }
 
     /**
@@ -162,7 +175,7 @@ final class DividedRows
     private final class Walk implements Closeable
     {
         @Nullable
-        private final BitSet inMemory;
+        private final SharedInMemory.Walk inMemory;
         @Nullable
         private SharedRows.Reader onDisk;
 
@@ -170,13 +183,13 @@ final class DividedRows
 
         private Walk(int source) throws IOException
         {
-            inMemory = DividedRows.this.inMemory[source];
+            inMemory = DividedRows.this.inMemory.get(source) == null ? null : new SharedInMemory.Walk(DividedRows.this.inMemory.get(source));
             onDisk = isShared[source] ? view.sharedRows().open(view.segments().get(source).segment) : null;
         }
 
         private boolean contains(int row) throws IOException
         {
-            return inMemory != null && inMemory.get(row) || onDisk != null && onDisk.contains(row);
+            return inMemory != null && inMemory.contains(row) || onDisk != null && onDisk.contains(row);
         }
 
         /**
@@ -186,7 +199,7 @@ final class DividedRows
         {
             if ((++asked & ROWS_BETWEEN_CHECKS - 1) == 0)
                 work.spend(ROWS_BETWEEN_CHECKS * SearchSteps.ENTRY);
-            int first = inMemory == null || row >= inMemory.length() ? DocIdSetIterator.NO_MORE_DOCS : inMemory.nextSetBit(row);
+            int first = inMemory == null ? DocIdSetIterator.NO_MORE_DOCS : inMemory.firstFrom(row);
             return onDisk == null ? first : Math.min(first, onDisk.firstFrom(row));
         }
 
@@ -214,7 +227,7 @@ final class DividedRows
         {
             this.source = source;
             JsonIndexView.Segment segment = view.segments().get(source);
-            long rows = (isShared[source] ? view.sharedRows().count(segment.segment) : 0) + (inMemory[source] == null ? 0 : inMemory[source].cardinality());
+            long rows = (isShared[source] ? view.sharedRows().count(segment.segment) : 0) + countInMemory(source);
             this.count = (int) Math.min(rows, segment.rowCount());
         }
 
@@ -316,9 +329,10 @@ final class DividedRows
         if (sources.get(source) instanceof JsonIndexView.Shard)
         {
             RowIterator found = view.searchedShard(source - view.segments().size()).rows(List.of(condition), true, work).iterator();
+            SharedInMemory.Walk divided = new SharedInMemory.Walk(inMemory.get(source));
             for (int row = found.next(); row != RowIterator.END; row = found.next())
             {
-                if (!inMemory[source].get(row))
+                if (!divided.contains(row))
                     continue;
                 matches.add(token(source, row), place(source, row));
                 if ((matches.tokens.size() & ROWS_BETWEEN_CHECKS - 1) == 0 && !work.tryHold(temporary, condition, (long) BYTES_OF_A_MATCH * (matches.tokens.size() + ROWS_BETWEEN_CHECKS)))
@@ -434,7 +448,7 @@ final class DividedRows
 
     private int[] allOfShard(int source) throws IOException
     {
-        work.hold(this, sources.get(source), (long) Integer.BYTES * inMemory[source].cardinality());
+        work.hold(this, sources.get(source), Integer.BYTES * countInMemory(source));
         IntArrayList rows = new IntArrayList();
         try (Walk divided = new Walk(source))
         {
