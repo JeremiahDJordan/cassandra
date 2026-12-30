@@ -108,17 +108,25 @@ final class TextWordsWriter implements Closeable
         keyBuffer[1] = (byte) path;
         System.arraycopy(wordBytes, wordOff, keyBuffer, 2, wordLen);
 
-        writer.startTerm(keyBuffer, 0, keyLen, false);
         int size = 0;
+        boolean isStarted = false;
         for (; row != RowIterator.END; row = rows.next())
         {
             if (size == MAX_INLINE_ROWS)
             {
+                if (!isStarted)
+                    writer.startTerm(keyBuffer, 0, keyLen, false);
+                isStarted = true;
                 writer.addTermRows(rowBuffer, frequencyBuffer, 0, size);
                 size = 0;
             }
             rowBuffer[size] = row;
             frequencyBuffer[size++] = rows.frequency();
+        }
+        if (!isStarted)
+        {
+            writer.addRaw(keyBuffer, 0, keyLen, rowBuffer, frequencyBuffer, size);
+            return;
         }
         writer.addTermRows(rowBuffer, frequencyBuffer, 0, size);
         writer.finishTerm();
