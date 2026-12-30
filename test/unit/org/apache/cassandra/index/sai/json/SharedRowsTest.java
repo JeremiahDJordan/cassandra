@@ -51,6 +51,7 @@ import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.metrics.CassandraMetricsRegistry;
+import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.concurrent.Future;
 
@@ -240,6 +241,56 @@ public class SharedRowsTest extends JsonIndexTester
         Injections.deleteAll();
         write("a", 0, 100, 1);
         write("b", 0, 50, 1);
+        assertThat(find(BOTH)).isEqualTo(50);
+    }
+
+    /**
+     * A node that starts opens its indexes before the others can ask it.
+     */
+    @Test
+    public void testSearchAfterStartWithoutLists() throws Throwable
+    {
+        createTableOfRows();
+        createRowIndex();
+        write("a", 0, 100, 1);
+        write("b", 0, 50, 1);
+        assertThat(find(BOTH)).isEqualTo(50);
+        ColumnFamilyStore table = getCurrentColumnFamilyStore();
+        String id = table.metadata().id.toHexString();
+        for (boolean hasLists : new boolean[]{ true, false })
+        {
+            if (!hasLists)
+            {
+                for (File list : DatabaseDescriptor.getSavedCachesLocation().tryList((dir, name) -> name.startsWith(id) && name.contains("SharedRows")))
+                    list.delete();
+                slowDownBackground(3000);
+            }
+            StorageService.instance.setStartingModeUnsafe();
+            try
+            {
+                ReplacedJsonDocumentsTest.openAgain(table, index);
+            }
+            finally
+            {
+                StorageService.instance.setNormalModeUnsafe();
+            }
+            assertThat(find(BOTH)).isEqualTo(50);
+        }
+    }
+
+    @Test
+    public void testFailedImport() throws Throwable
+    {
+        createTableOfRows();
+        createRowIndex();
+        write("a", 0, 100, 1);
+        write("b", 0, 50, 1);
+        ColumnFamilyStore table = getCurrentColumnFamilyStore();
+        SSTableSegments segments = ((JsonIndexGroup) table.indexManager.listIndexGroups().iterator().next()).segments;
+        Injections.inject(Injections.newCustom("not_added").add(InvokePointBuilder.newInvokePoint().onClass("org.apache.cassandra.db.lifecycle.Helpers").onMethod("setupOnline").atEntry()).add(ActionBuilder.newActionBuilder().actions().doThrow(RuntimeException.class, "\"not added\"")).build());
+        assertThatThrownBy(() -> importCopies(table));
+        Injections.deleteAll();
+        assertThat(segments.preparedCount()).isEqualTo(0);
         assertThat(find(BOTH)).isEqualTo(50);
     }
 

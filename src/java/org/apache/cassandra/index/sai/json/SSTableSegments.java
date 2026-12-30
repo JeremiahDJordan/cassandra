@@ -33,6 +33,7 @@ import java.util.function.Consumer;
 
 import javax.annotation.Nullable;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Throwables;
 import com.google.common.collect.Iterables;
 import org.slf4j.Logger;
@@ -359,6 +360,12 @@ final class SSTableSegments
         }
         snapshot = next;
         return old;
+    }
+
+    @VisibleForTesting
+    synchronized int preparedCount()
+    {
+        return prepared.size();
     }
 
     boolean isClosed()

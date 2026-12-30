@@ -101,6 +101,7 @@ import org.apache.cassandra.io.util.Prefetches;
 import org.apache.cassandra.notifications.INotification;
 import org.apache.cassandra.notifications.INotificationConsumer;
 import org.apache.cassandra.notifications.MemtableDiscardedNotification;
+import org.apache.cassandra.notifications.SSTableAddFailedNotification;
 import org.apache.cassandra.notifications.SSTableAddedNotification;
 import org.apache.cassandra.notifications.SSTableAddingNotification;
 import org.apache.cassandra.notifications.SSTableListChangedNotification;
@@ -513,7 +514,7 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
      */
     boolean openAtStart()
     {
-        if (!buildsMissingSegments() || !StorageAttachedIndex.isCompleteAtStart(cfs, this::openAll))
+        if (!buildsMissingSegments() || !StorageAttachedIndex.isCompleteAtStart(cfs, this::openAll) || areMerged() && !areCompared())
             return false;
         hasFlushed = true;
         cfs.indexManager.makeIndexQueryable(index, Index.Status.BUILD_SUCCEEDED);
@@ -536,6 +537,22 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
         }
         return true;
     }
+    /**
+     * @return whether the lists of the rows that the segments share are loaded and complete
+     */
+    private boolean areCompared()
+    {
+        SSTableSegments.Snapshot snapshot = segments.takeSnapshot();
+        try
+        {
+            return segments.sharedRows.areCompared(snapshot.all());
+        }
+        finally
+        {
+            snapshot.release();
+        }
+    }
+
 
     /**
      * @return the sstables that have no segment, after all of those that are just being added
@@ -741,6 +758,11 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
         {
             if (areMerged())
                 segments.prepareAdded(((SSTableAddingNotification) notification).adding);
+        }
+        else if (notification instanceof SSTableAddFailedNotification)
+        {
+            for (SSTableReader sstable : ((SSTableAddFailedNotification) notification).notAdded)
+                segments.discardPrepared(sstable.descriptor);
         }
         else if (notification instanceof SSTableAddedNotification)
         {

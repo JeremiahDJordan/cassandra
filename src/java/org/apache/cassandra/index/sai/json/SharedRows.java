@@ -650,9 +650,9 @@ final class SharedRows implements Closeable
             List<String> names = rows.names();
             Set<String> others = new HashSet<>(names);
             others.retainAll(open);
-            if (!others.isEmpty() && open.contains(names.get(0)))
+            boolean isOpen = !names.isEmpty() && others.remove(names.get(0));
+            if (isOpen && !others.isEmpty())
             {
-                others.remove(names.get(0));
                 loaded.put(new Run(others, file, rows), names.get(0));
                 return;
             }
@@ -756,6 +756,17 @@ final class SharedRows implements Closeable
                 return run;
         }
         return null;
+    }
+
+    /**
+     * Loads the saved lists if that wasn't done yet.
+     *
+     * @return whether all segments are compared with each other
+     */
+    boolean areCompared(List<SSTableSegment> segments)
+    {
+        load();
+        return missing(segments, true).isEmpty();
     }
 
     /**
