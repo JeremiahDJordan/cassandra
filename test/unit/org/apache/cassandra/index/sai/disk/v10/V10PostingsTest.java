@@ -672,7 +672,16 @@ public class V10PostingsTest
             for (int i = 0; i < count; i++)
             {
                 assertThat(list.nextPosting()).isEqualTo(i * 3);
-                if (i % 3 == 0)
+                if (i % 4 == 3)
+                {
+                    DataOutputBuffer encoded = new DataOutputBuffer();
+                    V10PositionsCodec.encodePositions(expected[i], 0, expected[i].length, encoded);
+                    DataOutputBuffer copied = new DataOutputBuffer();
+                    list.copyPositions(copied);
+                    assertThat(copied.toByteArray()).isEqualTo(encoded.toByteArray());
+                    assertThatThrownBy(() -> list.copyPositions(copied)).isInstanceOf(IllegalStateException.class);
+                }
+                else if (i % 3 == 0)
                 {
                     int n = list.readPositions(reusable);
                     assertThat(n).isEqualTo(expected[i].length);
@@ -777,6 +786,19 @@ public class V10PostingsTest
                     seen += n;
                 }
                 assertThat(seen).isEqualTo(hugeFreq);
+                assertThat(list.nextPosting()).isEqualTo(1);
+                assertThat(list.positions()).containsExactly(row1Expected);
+            }
+
+            // The same as bytes, a difference of 1 after the first position.
+            try (V10PostingList list = V10PostingList.openExternal(handle, posHandle, start, footer, 2, dirLen, true, true, true, null))
+            {
+                assertThat(list.nextPosting()).isEqualTo(0);
+                DataOutputBuffer copied = new DataOutputBuffer();
+                list.copyPositions(copied);
+                assertThat(copied.getLength()).isEqualTo(hugeFreq);
+                assertThat(copied.getData()[0]).isZero();
+                assertThat(copied.getData()[hugeFreq - 1]).isEqualTo((byte) 1);
                 assertThat(list.nextPosting()).isEqualTo(1);
                 assertThat(list.positions()).containsExactly(row1Expected);
             }

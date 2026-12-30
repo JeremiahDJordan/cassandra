@@ -32,6 +32,7 @@ import org.apache.cassandra.index.sai.disk.v10.dict.V10PageCursor;
 import org.apache.cassandra.index.sai.disk.v10.dict.V10PageSource;
 import org.apache.cassandra.index.sai.disk.v10.dict.V10SectionB;
 import org.apache.cassandra.index.sai.metrics.QueryEventListener;
+import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.io.util.FileHandle;
 import org.apache.cassandra.io.util.PageAware;
 import org.apache.cassandra.io.util.Prefetches;
@@ -3250,6 +3251,30 @@ public final class V10PostingList implements PostingList
         return readPositionsPrepared(dst, off, maxCount, targetRow);
     }
 
+    /**
+     * Appends all positions of the current row to {@code out} in their LEB128 form, in place of reading them.
+     */
+    public void copyPositions(DataOutputBuffer out) throws IOException
+    {
+        if (inlineSingletonPos >= 0)
+        {
+            if (rowPos != 1)
+                throw new IllegalStateException("No current posting row");
+            if (inlineSingletonConsumed)
+                throw new IllegalStateException("Positions for singleton row were already read");
+            V10PositionsCodec.writeLeb128(inlineSingletonPos, out);
+            inlineSingletonConsumed = true;
+            return;
+        }
+        int targetRow = rowPos - 1;
+        prepareRowPositions(targetRow);
+        if (posStreamRemaining != currentBlockFreqAtRawChecked(targetRow))
+            throw new IllegalStateException("Positions for current row were already partially or fully read");
+        posCursorOffset = V10PositionsCodec.copyPositionsCursor(posCursor, posCursorOffset, posBlockEnd, posStreamRemaining, out);
+        posStreamRemaining = 0;
+        checkEndOfPositions(targetRow);
+    }
+
     private int readPositionsPrepared(int[] dst, int off, int maxCount, int targetRow) throws IOException
     {
         if (posStreamRemaining == 0 || maxCount == 0)
@@ -3259,13 +3284,18 @@ public final class V10PostingList implements PostingList
         posCursorOffset = V10PositionsCodec.readPositionsCursor(posCursor, posCursorOffset, posBlockEnd,
                                                                 take, dst, off, posAccumScratch, positionAbortCheck);
         posStreamRemaining -= take;
+        checkEndOfPositions(targetRow);
+        return take;
+    }
+
+    private void checkEndOfPositions(int targetRow) throws CorruptIndexException
+    {
         if (posStreamRemaining == 0 && targetRow == rowLimit - 1 && posCursorOffset != posBlockEnd)
         {
             throw new CorruptIndexException("Position block boundary mismatch at block " + posBlockIdx
                                             + ": cursor=" + posCursorOffset + ", blockEnd=" + posBlockEnd,
                                             positionsPath());
         }
-        return take;
     }
 
     @Override

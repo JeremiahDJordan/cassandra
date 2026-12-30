@@ -273,7 +273,8 @@ public final class V10PositionsCodec
             throw new IllegalArgumentException("Invalid position slice [" + off + ", " + len + ") for length " + (buf == null ? -1 : buf.length));
         if ((buf[off + len - 1] & 0x80) != 0)
             throw new IllegalArgumentException("Truncated LEB128 position slice of length " + len);
-        int count = (int) (validateChunk(buf, off, len, 0) >>> 32);
+        // most words occur once in a text, and not far from its start
+        int count = len == 1 ? 1 : (int) (validateChunk(buf, off, len, 0) >>> 32);
         if (count != expectedFreq)
             throw new IllegalArgumentException("Position count mismatch: expected " + expectedFreq + ", got " + count);
     }
@@ -541,6 +542,45 @@ public final class V10PositionsCodec
             }
         }
         accumInOut[0] = accum;
+        return pos;
+    }
+
+    /**
+     * Copies {@code count} LEB128 values starting at {@code startOffset} up to {@code blockEnd} to {@code out}
+     * without decoding them, returning the new file offset.
+     */
+    public static long copyPositionsCursor(V10PageCursor cursor,
+                                           long startOffset,
+                                           long blockEnd,
+                                           int count,
+                                           DataOutputBuffer out) throws IOException
+    {
+        long pos = startOffset;
+        int remaining = count;
+        int varintBytes = 0;
+        while (remaining > 0)
+        {
+            if (pos >= blockEnd)
+                throw new CorruptIndexException("Truncated position block at offset " + pos + " (blockEnd=" + blockEnd + ')', cursor.filePath());
+            int rel = cursor.contiguousOffset(pos, 1);
+            ByteBuffer buf = cursor.currentBuffer();
+            int pageAvail = Math.min(buf.limit() - rel, cursor.currentPageRemaining(pos));
+            int p = rel;
+            int lim = rel + (int) Math.min(pageAvail, blockEnd - pos);
+            while (remaining > 0 && p < lim)
+            {
+                byte b = buf.get(p++);
+                if (++varintBytes == MAX_VINT_BYTES && (b & 0xF8) != 0)
+                    throw new CorruptIndexException("Overflowed LEB128 token position at offset " + (pos + (p - rel)), cursor.filePath());
+                out.writeByte(b);
+                if (b >= 0)
+                {
+                    remaining--;
+                    varintBytes = 0;
+                }
+            }
+            pos += p - rel;
+        }
         return pos;
     }
 
