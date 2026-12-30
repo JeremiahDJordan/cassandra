@@ -666,6 +666,15 @@ New features
       -Dcassandra.sai.vector.deferred_graph_insert.enabled=false (default true) does the inserts under the lock again.
       With either setting, a write that adds a row to a vector that a write of another partition is adding returns
       only once ANN searches find that vector.
+    - Compactions and index builds, also those for received streams, write the vectors in the graphs of SAI vector
+      indexes in format `ja` with NVQ, which keeps about one byte per dimension instead of four. An index of vectors
+      with 1,024 dimensions is about 70% smaller. Shorter vectors save less, and those of 20 dimensions or fewer are
+      written in full. Searches read less and are faster, and recall can be up to 2 points lower. The scores that sort
+      the results of a query are still computed from the vectors in the rows, and each compaction encodes those vectors
+      again, so recall doesn't fall with every compaction. Memtable flushes write full vectors, unless
+      -Dcassandra.sai.vector.flush.enable_nvq=true. Indexes written before stay as they are until they are compacted or
+      rebuilt. -Dcassandra.sai.vector.enable_nvq=false writes full vectors, and true writes NVQ in the older formats
+      that support it too (`ec` and later).
     - An opt-in trie SSTable format (`trie`, version `aa`) is available when `storage_compatibility_mode: NONE`. Older
       releases and nodes in any other storage compatibility mode cannot read `trie` SSTables. Before a rollback, select
       `bti` or `big` and rewrite them with `nodetool upgradesstables -a`. A `trie` SSTable keeps its partitions in

@@ -18,6 +18,7 @@ package org.apache.cassandra.index.sai.cql;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
@@ -26,15 +27,24 @@ import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 
+import io.github.jbellis.jvector.graph.ImmutableGraphIndex;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import io.github.jbellis.jvector.vector.VectorizationProvider;
 import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.marshal.FloatType;
+import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.index.sai.SAIUtil;
+import org.apache.cassandra.index.sai.SSTableIndex;
+import org.apache.cassandra.index.sai.StorageAttachedIndex;
+import org.apache.cassandra.index.sai.disk.PrimaryKeyMap;
 import org.apache.cassandra.index.sai.disk.format.Version;
+import org.apache.cassandra.index.sai.disk.v1.Segment;
+import org.apache.cassandra.index.sai.disk.v2.V2VectorIndexSearcher;
+import org.apache.cassandra.index.sai.disk.vector.CassandraDiskAnn;
 import org.apache.cassandra.index.sai.disk.vector.CassandraOnHeapGraph;
 import org.apache.cassandra.index.sai.disk.vector.JVectorVersionUtil;
+import org.apache.cassandra.index.sai.disk.vector.OrdinalsView;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
@@ -51,7 +61,7 @@ public class VectorNvqTest extends VectorTester
     private static final int ENOUGH_FOR_PQ = CassandraOnHeapGraph.MIN_PQ_ROWS + 100;
 
     private final Random random = new Random(42);
-    private boolean previousEnableNvq;
+    private Boolean previousEnableNvq;
     private boolean previousFlushEnableNvq;
 
     @Before
@@ -178,6 +188,151 @@ public class VectorNvqTest extends VectorTester
         assertTrue(JVectorVersionUtil.shouldWriteNVQ(21, Version.LATEST));
     }
 
+    @Test
+    public void testDefault()
+    {
+        SAIUtil.setEnableFlushNVQ(false);
+        SAIUtil.setEnableNVQ(null);
+        assertNvqAfterCompactionAndBuild(Version.JA, true);
+        assertNvqAfterCompactionAndBuild(Version.GA, false);
+        SAIUtil.setEnableNVQ(false);
+        assertNvqAfterCompactionAndBuild(Version.JA, false);
+        SAIUtil.setEnableNVQ(true);
+        assertNvqAfterCompactionAndBuild(Version.GA, true);
+    }
+
+    private void assertNvqAfterCompactionAndBuild(Version version, boolean expected)
+    {
+        Version previous = Version.current(KEYSPACE);
+        SAIUtil.setCurrentVersion(version);
+        try
+        {
+            createVectorTable(VectorSimilarityFunction.COSINE);
+            for (int sstable = 0; sstable < 2; sstable++)
+            {
+                for (int i = 0; i < 50; i++)
+                    insert(sstable * 50 + i, randomVector());
+                flush();
+            }
+            assertFalse("flush in " + version, graph().usesNVQ());
+            compact();
+            assertEquals("compaction in " + version, expected, graph().usesNVQ());
+
+            dropIndex("DROP INDEX %s." + currentIndex());
+            createVectorIndex("%s", "v", Map.of("similarity_function", "cosine"), true);
+            assertEquals("index build in " + version, expected, graph().usesNVQ());
+        }
+        finally
+        {
+            SAIUtil.setCurrentVersion(previous);
+        }
+    }
+
+    /**
+     * Each compaction encodes the vectors of the rows, not those of the compacted indexes, so the stored vectors don't
+     * move further from the rows' vectors with every compaction. Queries sort by the scores of the rows' vectors.
+     */
+    @Test
+    public void testRepeatedCompactions()
+    {
+        SAIUtil.setEnableFlushNVQ(false);
+        for (VectorSimilarityFunction similarity : VectorSimilarityFunction.values())
+        {
+            createVectorTable(similarity);
+            List<float[]> vectors = new ArrayList<>();
+            double firstError = 0;
+            for (int round = 0; round < 3; round++)
+            {
+                // new rows move the mean that NVQ takes off the vectors
+                for (int i = 0; i < ENOUGH_FOR_PQ; i++)
+                {
+                    float[] v = randomVector();
+                    v[0] += round;
+                    insert(vectors.size(), v);
+                    vectors.add(v);
+                }
+                flush();
+                compact();
+
+                double error = nvqError(vectors.subList(0, ENOUGH_FOR_PQ));
+                if (round == 0)
+                    firstError = error;
+                assertTrue(similarity + ": the error is " + error + " after " + (round + 1) + " compactions, " + firstError + " after the first",
+                           error > 0 && error < firstError * 1.2);
+                assertOrderedByExactScore(similarity, randomVector());
+            }
+        }
+    }
+
+    /**
+     * @return the root of the mean squared distance between the first vectors and those that the graph has for them
+     */
+    private double nvqError(List<float[]> vectors)
+    {
+        Segment segment = segment();
+        CassandraDiskAnn graph = graph();
+        assertTrue(graph.usesNVQ());
+        double sum = 0;
+        int found = 0;
+        try (ImmutableGraphIndex.ScoringView view = graph.getView();
+             OrdinalsView ordinals = graph.getOrdinalsView();
+             PrimaryKeyMap keys = segment.sstableContext.primaryKeyMapFactory().newPerSSTablePrimaryKeyMap())
+        {
+            for (long row = segment.metadata.minSSTableRowId; row <= segment.metadata.maxSSTableRowId; row++)
+            {
+                int pk = Int32Type.instance.compose(keys.primaryKeyFromRowId(row).partitionKey().getKey());
+                if (pk >= vectors.size())
+                    continue;
+                int ordinal = ordinals.getOrdinalForRowId(Math.toIntExact(row - segment.metadata.segmentRowIdOffset));
+                float score = view.rerankerFor(vts.createFloatVector(vectors.get(pk)), VectorSimilarityFunction.EUCLIDEAN)
+                                  .similarityTo(ordinal);
+                sum += 1 / (double) score - 1;
+                found++;
+            }
+        }
+        catch (Exception e)
+        {
+            throw new RuntimeException(e);
+        }
+        assertEquals(vectors.size(), found);
+        return Math.sqrt(sum / found);
+    }
+
+    private void assertOrderedByExactScore(VectorSimilarityFunction similarity, float[] query)
+    {
+        float previous = Float.POSITIVE_INFINITY;
+        UntypedResultSet result = search(query, 100);
+        assertEquals(100, result.size());
+        for (UntypedResultSet.Row row : result)
+        {
+            float score = score(similarity, query, toArray(row.getVector("v", FloatType.instance, DIMENSION)));
+            assertTrue(similarity + ": " + score + " after " + previous, score <= previous + 1e-6f * Math.abs(previous));
+            previous = score;
+        }
+    }
+
+    private Segment segment()
+    {
+        StorageAttachedIndex index = (StorageAttachedIndex) getCurrentColumnFamilyStore().indexManager.listIndexes().iterator().next();
+        Collection<SSTableIndex> sstables = index.getIndexContext().getView().getIndexes();
+        List<Segment> segments = sstables.iterator().next().getSegments();
+        assertEquals(1, segments.size());
+        return segments.get(0);
+    }
+
+    private CassandraDiskAnn graph()
+    {
+        return ((V2VectorIndexSearcher) segment().getIndexSearcher()).graph;
+    }
+
+    private float[] randomVector()
+    {
+        float[] v = new float[DIMENSION];
+        for (int d = 0; d < DIMENSION; d++)
+            v[d] = (float) random.nextGaussian();
+        return v;
+    }
+
     private void createVectorTable(VectorSimilarityFunction similarity)
     {
         createTable("CREATE TABLE %s (pk int PRIMARY KEY, v vector<float, " + DIMENSION + ">)");
@@ -200,11 +355,15 @@ public class VectorNvqTest extends VectorTester
     {
         UntypedResultSet result = search(query, 1);
         assertEquals(1, result.size());
-        List<Float> v = result.one().getVector("v", FloatType.instance, DIMENSION);
-        float[] nearest = new float[DIMENSION];
+        return toArray(result.one().getVector("v", FloatType.instance, DIMENSION));
+    }
+
+    private static float[] toArray(List<Float> v)
+    {
+        float[] array = new float[DIMENSION];
         for (int d = 0; d < DIMENSION; d++)
-            nearest[d] = v.get(d);
-        return nearest;
+            array[d] = v.get(d);
+        return array;
     }
 
     private void assertFindsNearest(VectorSimilarityFunction similarity, List<float[]> vectors)

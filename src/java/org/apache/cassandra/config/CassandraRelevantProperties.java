@@ -1139,11 +1139,12 @@ public enum CassandraRelevantProperties
      */
     SAI_VECTOR_ENABLE_FUSED("cassandra.sai.vector.enable_fused", "false"),
 
-    // Use nvq when building graphs in compaction. Disabled by default for now. Enabling will reduce recall slightly
-    // while also reducing the storage footprint.
-    SAI_VECTOR_ENABLE_NVQ("cassandra.sai.vector.enable_nvq", "false"),
+    // Whether compactions and index builds write NVQ vectors, which reduces the storage footprint and recall slightly.
+    // When not set, they do in the index format version ja and later. When true, they do in all versions that support
+    // NVQ.
+    SAI_VECTOR_ENABLE_NVQ("cassandra.sai.vector.enable_nvq"),
 
-    // Whether memtable flushes also write NVQ vectors when cassandra.sai.vector.enable_nvq is on. NVQ encoding adds to
+    // Whether memtable flushes also write NVQ vectors where compactions do. NVQ encoding adds to
     // flush time, so by default flushes write full-precision vectors and compaction writes NVQ.
     SAI_VECTOR_FLUSH_ENABLE_NVQ("cassandra.sai.vector.flush.enable_nvq", "false"),
     // When writing a memtable's vector graph at flush, use the parallel graph writer. It is separate from the
