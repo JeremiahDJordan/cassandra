@@ -88,6 +88,100 @@ public class RowIndexTest extends JsonIndexTester
     }
 
     @Test
+    public void testSortByTwoEntriesWithOneMissing() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, m map<text, int>, b int)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        execute("UPDATE %s SET m['x'] = 1 WHERE id = 1");
+        execute("UPDATE %s SET b = 1 WHERE id = 2");
+        flush();
+        execute("UPDATE %s SET b = 2 WHERE id = 2");
+        flush();
+        assertRows(search("{\"sort\": {\"m.x\": 1, \"m.y\": 1}}"), row(2), row(1));
+    }
+
+    @Test
+    public void testVectorSearchAfterReplacingMapEntry() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, m map<text, frozen<list<int>>>, v vector<float, 2>, b int)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        createIndex("CREATE CUSTOM INDEX ON %s (v) USING 'StorageAttachedIndex'");
+        execute("INSERT INTO %s (id, v, b) VALUES (1, [1.0, 1.0], 1)");
+        flush();
+        execute("UPDATE %s SET m['x'] = [1, 2] WHERE id = 1");
+        flush();
+        execute("DELETE b FROM %s WHERE id = 1");
+        flush();
+        execute("UPDATE %s SET m['x'] = [1] WHERE id = 1");
+        flush();
+        assertRows(search("{\"sort\": {\"$vector\": [1.0, 1.0]}}"), row(1));
+        assertRows(search("{\"filter\": {\"m.x.1\": {\"$exists\": false}}, \"sort\": {\"$vector\": [1.0, 1.0]}}"), row(1));
+    }
+
+    @Test
+    public void testRankWithMissingFieldAtEqualTimestamps() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, m frozen<map<text, int>>, title text)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "' WITH OPTIONS = {'text_paths': 'title'}");
+        execute("UPDATE %s USING TIMESTAMP 10 SET m = {'x': 1} WHERE id = 1");
+        flush();
+        execute("UPDATE %s USING TIMESTAMP 10 SET title = 'red fox' WHERE id = 1");
+        flush();
+        execute("UPDATE %s USING TIMESTAMP 10 SET m = {'y': 2} WHERE id = 1");
+        flush();
+        assertRows(execute("SELECT m FROM %s WHERE id = 1"), row(map("y", 2)));
+        assertRows(search("{\"sort\": {\"$search\": {\"query\": \"fox\", \"path\": \"title\"}}}"), row(1));
+        assertRows(search("{\"filter\": {\"$not\": {\"m.x\": {\"$exists\": true}}}, \"sort\": {\"$search\": {\"query\": \"fox\", \"path\": \"title\"}}}"), row(1));
+    }
+
+    @Test
+    public void testMissingMemberAfterPrependingListElement() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, l list<frozen<map<text, int>>>)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        execute("UPDATE %s SET l = l + [{'x': 1}] WHERE id = 1");
+        flush();
+        execute("UPDATE %s SET l = [{'y': 2}] + l WHERE id = 1");
+        flush();
+        assertRows(execute("SELECT l FROM %s WHERE id = 1"), row(list(map("y", 2), map("x", 1))));
+        assertRows(search("{\"filter\": {\"$nor\": [{\"l.0.x\": {\"$exists\": true}}]}}"), row(1));
+    }
+
+    @Test
+    public void testSortByMapEntriesWithDifferentWinningWrites() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, m map<text, int>)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        execute("UPDATE %s USING TIMESTAMP 10 SET m['x'] = 3, m['y'] = 1 WHERE id = 1");
+        flush();
+        execute("UPDATE %s USING TIMESTAMP 10 SET m['x'] = 1, m['y'] = 2 WHERE id = 1");
+        flush();
+        assertRows(execute("SELECT m FROM %s WHERE id = 1"), row(map("x", 3, "y", 2)));
+        assertRows(search("{\"sort\": {\"m.x\": 1, \"m.y\": 1}}"), row(1));
+    }
+
+    @Test
+    public void testSortByTwoFieldsAfterDeletingOne() throws Throwable
+    {
+        String type = createType("CREATE TYPE %s (x int, y int)");
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, u " + type + ", b int)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        execute("UPDATE %s USING TIMESTAMP 10 SET u.x = 1, u.y = 2 WHERE id = 1");
+        flush();
+        execute("UPDATE %s USING TIMESTAMP 20 SET b = 1 WHERE id = 1");
+        flush();
+        execute("DELETE u.x FROM %s USING TIMESTAMP 10 WHERE id = 1");
+        assertRows(execute("SELECT u.x, u.y FROM %s WHERE id = 1"), row(null, 2));
+        assertRows(search("{\"sort\": {\"u.x\": 1, \"u.y\": 1}}"), row(1));
+    }
+
+    @Test
     public void testWholeRows() throws Throwable
     {
         createTable("CREATE TABLE %s (id text PRIMARY KEY, title text, body text, tags set<text>, created timestamp, votes int)");
@@ -832,8 +926,8 @@ public class RowIndexTest extends JsonIndexTester
     @Test
     public void testPathsInReplacedValues() throws Throwable
     {
-        createType("CREATE TYPE IF NOT EXISTS " + KEYSPACE + ".pair (x int, y int)");
-        createTable("CREATE TABLE %s (id int PRIMARY KEY, m frozen<map<text, int>>, l frozen<list<int>>, t tuple<int, int>, u frozen<pair>, n map<text, frozen<map<text, int>>>, a int)");
+        String type = createType("CREATE TYPE %s (x int, y int)");
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, m frozen<map<text, int>>, l frozen<list<int>>, t tuple<int, int>, u frozen<" + type + ">, n map<text, frozen<map<text, int>>>, a int)");
         disableCompaction();
         index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
         execute("INSERT INTO %s (id, m, l, t, u, n) VALUES (1, {'x': 1, 'y': 1}, [1, 2], (1, 2), {x: 1, y: 2}, {'k': {'x': 1, 'y': 1}})");
@@ -890,7 +984,7 @@ public class RowIndexTest extends JsonIndexTester
     @Test
     public void testNewerValuesOfOtherForms() throws Throwable
     {
-        createTable("CREATE TABLE %s (id int PRIMARY KEY, a text, b double, c varint, m map<text, int>, l frozen<list<int>>, f frozen<map<text, int>>, o int)");
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a text, b double, c varint, l frozen<list<int>>, f frozen<map<text, int>>, o int)");
         disableCompaction();
         index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "' WITH OPTIONS = {'text_paths': 'a'}");
         execute("INSERT INTO %s (id, a, b, c, l, f) VALUES (1, 'red', 1, 1, [1], {'x': 1})");
