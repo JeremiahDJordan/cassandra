@@ -32,7 +32,7 @@ import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
 import org.apache.cassandra.exceptions.OverloadedException;
-import org.apache.cassandra.exceptions.ReadTimeoutException;
+import org.apache.cassandra.exceptions.ReadFailureException;
 import org.apache.cassandra.exceptions.WriteTimeoutException;
 
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
@@ -111,7 +111,7 @@ public class AccordOverloadedTest extends TestBaseImpl
         leaveWriteUnapplied(3);
         cluster.filters().verbs(ACCORD_NOT_ACCEPT_REQ.id).drop();
         long start = System.nanoTime();
-        assertThatThrownBy(() -> execute(read(3))).is(isInstanceof(ReadTimeoutException.class));
+        assertThatThrownBy(() -> execute(read(3))).is(isInstanceof(ReadFailureException.class));
         // the invalidation has timed out, not the request
         assertThat(TimeUnit.NANOSECONDS.toSeconds(System.nanoTime() - start)).isLessThan(20);
     }

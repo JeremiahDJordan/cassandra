@@ -189,7 +189,9 @@ public class AccordResult<V> extends AsyncFuture<V> implements BiConsumer<V, Thr
                 // the client isn't told the cause, or only that Accord is overloaded
                 NoSpamLogger.log(logger, NoSpamLogger.Level.WARN, coordinationFailed.getClass().getName(), 1, TimeUnit.MINUTES,
                                  "Accord request {} failed", txnId, fail);
-                boolean isOverloaded = coordinationFailed instanceof Rejected && ((Rejected) coordinationFailed).isOverloaded();
+                // if it was not invalidated it can still be recovered and executed, which must not be reported as overload
+                boolean isOverloaded = coordinationFailed instanceof Rejected && ((Rejected) coordinationFailed).isOverloaded()
+                                                                              && ((Rejected) coordinationFailed).isInvalidated();
                 report = isOverloaded ? bookkeeping.newOverloaded(txnId, keysOrRanges) : bookkeeping.newFailed(txnId, keysOrRanges);
             }
             // this case happens when a non-timeout exception is seen, and we are unable to move forward
