@@ -675,6 +675,11 @@ New features
       -Dcassandra.sai.vector.flush.enable_nvq=true. Indexes written before stay as they are until they are compacted or
       rebuilt. -Dcassandra.sai.vector.enable_nvq=false writes full vectors, and true writes NVQ in the older formats
       that support it too (`ec` and later).
+    - Compactions, index builds and received streams write the graphs of SAI vector indexes with several threads, which
+      share a pool of half the available processors. It saves the time that one thread needs to encode the vectors
+      with NVQ. Memtable flushes keep writing with one thread. The files are the same.
+      -Dcassandra.sai.vector.compaction.encode_and_write_graph_in_parallel.enabled=false writes with one thread, and
+      num_threads in place of enabled sets the size of the pool.
     - An opt-in trie SSTable format (`trie`, version `aa`) is available when `storage_compatibility_mode: NONE`. Older
       releases and nodes in any other storage compatibility mode cannot read `trie` SSTables. Before a rollback, select
       `bti` or `big` and rewrite them with `nodetool upgradesstables -a`. A `trie` SSTable keeps its partitions in

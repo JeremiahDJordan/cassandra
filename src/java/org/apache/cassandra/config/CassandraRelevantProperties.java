@@ -894,7 +894,7 @@ public enum CassandraRelevantProperties
      * @deprecated Use {@link #SAI_VECTOR_COMPACTION_ENCODE_AND_WRITE_GRAPH_IN_PARALLEL_ENABLED}, which falls back to this.
      */
     @Deprecated(since = "5.0.7")
-    SAI_ENCODE_AND_WRITE_VECTOR_GRAPH_IN_PARALLEL_ENABLED("cassandra.sai.vector.encode_and_write_graph_in_parallel.enabled", "false"),
+    SAI_ENCODE_AND_WRITE_VECTOR_GRAPH_IN_PARALLEL_ENABLED("cassandra.sai.vector.encode_and_write_graph_in_parallel.enabled", "true"),
     /**
      * @deprecated Use {@link #SAI_VECTOR_COMPACTION_ENCODE_AND_WRITE_GRAPH_IN_PARALLEL_NUM_THREADS}, which falls back to this.
      */
@@ -1108,9 +1108,9 @@ public enum CassandraRelevantProperties
     SAI_VECTOR_ALLOW_CUSTOM_PARAMETERS("cassandra.sai.vector.allow_custom_parameters", "false"),
 
     // When writing a vector graph built from sstables (compaction, index build, streaming), encode layer 0 nodes in
-    // parallel and subsequently use async io for writes. Defaults to false. When not set, the deprecated
+    // parallel and subsequently use async io for writes. Defaults to true. When not set, the deprecated
     // cassandra.sai.vector.encode_and_write_graph_in_parallel.enabled is used.
-    SAI_VECTOR_COMPACTION_ENCODE_AND_WRITE_GRAPH_IN_PARALLEL_ENABLED("cassandra.sai.vector.compaction.encode_and_write_graph_in_parallel.enabled", "false"),
+    SAI_VECTOR_COMPACTION_ENCODE_AND_WRITE_GRAPH_IN_PARALLEL_ENABLED("cassandra.sai.vector.compaction.encode_and_write_graph_in_parallel.enabled", "true"),
     // The number of threads in the pool that runs the parallel writes of all graphs built from sstables, at least 1. 0
     // means all the available processors. When not set, the deprecated
     // cassandra.sai.vector.encode_and_write_graph_in_parallel.num_threads is used, and without that half the available

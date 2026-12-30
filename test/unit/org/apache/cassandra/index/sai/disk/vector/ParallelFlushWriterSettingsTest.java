@@ -64,7 +64,7 @@ public class ParallelFlushWriterSettingsTest
         {
             defaultThreads = CassandraOnHeapGraph.parallelFlushThreads();
             assertFalse(CassandraOnHeapGraph.parallelFlushDirectBuffers());
-            assertFalse(CompactionGraph.parallelEncodingWritingEnabled());
+            assertTrue(CompactionGraph.parallelEncodingWritingEnabled());
             assertEquals(defaultThreads, CompactionGraph.parallelEncodingWritingNumThreads());
             assertFalse(CompactionGraph.parallelEncodingWritingDirectBuffers());
         }
