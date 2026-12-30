@@ -22,11 +22,17 @@ import java.util.Comparator;
 import java.util.List;
 import javax.annotation.Nullable;
 
+import org.apache.cassandra.index.json.pattern.Expansions;
+import org.apache.cassandra.index.sai.disk.json.RowSet;
+
 /**
  * The rows in memory that match a query, without a score.
  */
 final class MemoryMatches implements RowIterator
 {
+    /** Of a word with more rows the list is read, and not the rows at once. */
+    private static final int MAX_ROWS_OF_RARE = 64;
+
     private final List<MemoryWord> words;
     private final boolean isAll;
     private final int minWords;
@@ -52,9 +58,23 @@ final class MemoryMatches implements RowIterator
             MemoryWord rowsOfWord = new MemoryWord(text, rows, null, false, SearchSteps.ENTRY_OF_SEVERAL, steps);
             if (query.phrase() != null)
                 rowsOfWord.readByRow();
+            // the words with few rows are so many for some patterns that only their rows are held
+            RowSet.Builder rare = null;
             do
-                addTerms(text, query, query.words().get(next++), rowsOfWord, held);
+            {
+                TextQuery.Word word = query.words().get(next++);
+                if (word.pattern() == null || query.phrase() != null)
+                {
+                    addTerms(text, query, word, rowsOfWord, held);
+                    continue;
+                }
+                if (rare == null)
+                    rare = new RowSet.Builder(rows, held.ofRows(), 0);
+                addMatches(text, query, word, rows, rowsOfWord, rare, held);
+            }
             while (next < query.words().size() && query.words().get(next).isAlternative());
+            if (rare != null)
+                rowsOfWord.add(rare.build());
             words.add(rowsOfWord);
         }
         positions = query.phrase() == null ? null : query.phrase().new Positions(held);
@@ -70,6 +90,35 @@ final class MemoryMatches implements RowIterator
             for (int j = 0; word.isAt(i) && j < terms.size(); j++)
                 rowsOfWord.add(query.path(i), terms.get(j), 0);
         }
+    }
+
+    private static void addMatches(MemoryText text, TextQuery query, TextQuery.Word word, int rows, MemoryWord rowsOfWord, RowSet.Builder rare, HeldTerms held) throws IOException
+    {
+        LimitedWords.Steps steps = new LimitedWords.Steps(held.work, false);
+        for (int i = 0; i < query.pathCount(); i++)
+        {
+            if (!word.isAt(i))
+                continue;
+            int path = query.path(i);
+            RowText.RowWords words = text.wordList(path, rows);
+            Expansions.forEach(word.pattern(), new LimitedWords(words, steps), () -> {
+                steps.add(SearchSteps.MATCH);
+                MemoryText.Rows ofTerm = (MemoryText.Rows) words.rows();
+                if (ofTerm.expectedRows() > MAX_ROWS_OF_RARE)
+                {
+                    held.addTerms(1);
+                    rowsOfWord.add(path, ofTerm, 0);
+                    return true;
+                }
+                for (int row = ofTerm.next(); row != END; row = ofTerm.next())
+                {
+                    rare.add(row);
+                    steps.add(SearchSteps.ENTRY_OF_SEVERAL);
+                }
+                return true;
+            });
+        }
+        steps.spend();
     }
 
     @Override

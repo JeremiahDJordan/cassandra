@@ -869,7 +869,19 @@ public final class MemoryText implements TextSource, RowText
     @Override
     public RowWords wordList(int path)
     {
-        WordsOfPath words = new WordsOfPath(path);
+        return wordList(new WordsOfPath(path));
+    }
+
+    /**
+     * @param rows that the search sees
+     */
+    RowWords wordList(int path, int rows)
+    {
+        return wordList(new WordsOfPath(path, rows));
+    }
+
+    private static RowWords wordList(WordsOfPath words)
+    {
         return new RowWords()
         {
             @Override

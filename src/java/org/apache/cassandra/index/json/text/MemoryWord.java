@@ -24,6 +24,8 @@ import javax.annotation.Nullable;
 
 import com.google.common.primitives.Ints;
 
+import org.apache.cassandra.index.sai.disk.json.RowSet;
+
 /**
  * The rows in memory that have any of the terms which stand for one word of a query.
  * <p>
@@ -83,6 +85,12 @@ final class MemoryWord
     private final MemoryText text;
     /** Those that have rows left. */
     private final List<Term> terms = new ArrayList<>();
+    /** With many terms of few rows each, those rows. */
+    @Nullable
+    private RowSet rare;
+    @Nullable
+    private RowIterator nextRare;
+    private int rareRow = -1;
     private final int rows;
     @Nullable
     private final RankedText ranked;
@@ -130,11 +138,20 @@ final class MemoryWord
     }
 
     /**
+     * @param rows of other terms, for a search without a score
+     */
+    void add(RowSet rows)
+    {
+        rare = rows;
+        nextRare = rows.iterator();
+    }
+
+    /**
      * @return about how many rows have the word, not less
      */
     long expectedRows()
     {
-        long expected = 0;
+        long expected = rare == null ? 0 : rare.size();
         for (Term term : terms)
             expected += term.rows.expectedRows();
         return Math.min(rows, expected);
@@ -192,7 +209,7 @@ final class MemoryWord
     /**
      * @return the first row from the target on, the current one if that is not before it
      */
-    int advance(int target)
+    int advance(int target) throws IOException
     {
         if (row >= target)
             return row;
@@ -204,9 +221,14 @@ final class MemoryWord
     /**
      * @return the first row from the target on that one of the terms has
      */
-    private int moveTerms(int target)
+    private int moveTerms(int target) throws IOException
     {
-        int first = RowIterator.END;
+        if (nextRare != null && rareRow < target)
+        {
+            rareRow = nextRare.advance(target);
+            steps.add(stepsOfEntry);
+        }
+        int first = nextRare == null ? RowIterator.END : rareRow;
         int left = 0;
         int count = terms.size();
         for (int i = 0; i < count; i++)
@@ -228,7 +250,7 @@ final class MemoryWord
         return first;
     }
 
-    private int advanceInBlocks(int target)
+    private int advanceInBlocks(int target) throws IOException
     {
         for (int next = target; next < endOfBlock; next++)
         {
@@ -245,7 +267,7 @@ final class MemoryWord
     /**
      * Blocks get longer while the search asks for rows near each other, and shorter when a filter passes over many.
      */
-    private void readBlock(int first)
+    private void readBlock(int first) throws IOException
     {
         int length = MIN_BLOCK;
         if (parts != null)
@@ -256,6 +278,11 @@ final class MemoryWord
             parts = new float[length];
         firstOfBlock = first;
         endOfBlock = Math.min(rows, first + length);
+        for (; nextRare != null && rareRow < endOfBlock; rareRow = nextRare.next())
+        {
+            parts[rareRow - first] = 1;
+            steps.add(stepsOfEntry);
+        }
         for (int i = 0; i < terms.size(); i++)
         {
             Term term = terms.get(i);
@@ -297,7 +324,7 @@ final class MemoryWord
      * @param minWords that a row needs otherwise
      * @return the first row from the target on that has the words, to which those that have it are moved
      */
-    static int advance(List<MemoryWord> words, boolean isAll, int minWords, int target)
+    static int advance(List<MemoryWord> words, boolean isAll, int minWords, int target) throws IOException
     {
         if (!isAll && minWords > 1)
             return advanceToSeveral(words, minWords, target);
@@ -335,7 +362,7 @@ final class MemoryWord
     /**
      * A row that has so many of the words has one of the rarest, those that are left without one less than so many of the others.
      */
-    private static int advanceToSeveral(List<MemoryWord> words, int minWords, int target)
+    private static int advanceToSeveral(List<MemoryWord> words, int minWords, int target) throws IOException
     {
         int count = 0;
         for (int i = 0; i < words.size(); i++)
