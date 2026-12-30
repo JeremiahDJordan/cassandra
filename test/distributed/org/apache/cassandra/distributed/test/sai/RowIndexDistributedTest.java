@@ -17,6 +17,7 @@
 package org.apache.cassandra.distributed.test.sai;
 
 import java.util.concurrent.Callable;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import net.bytebuddy.ByteBuddy;
 import net.bytebuddy.dynamic.ClassFileLocator;
@@ -48,6 +49,7 @@ public class RowIndexDistributedTest extends JsonIndexTestBase
     public static class Comparisons
     {
         static volatile boolean isGoingOn;
+        static final AtomicInteger views = new AtomicInteger();
 
         static void install(ClassLoader loader)
         {
@@ -62,6 +64,7 @@ public class RowIndexDistributedTest extends JsonIndexTestBase
         @RuntimeType
         public static Object view(@SuperCall Callable<Object> real) throws Exception
         {
+            views.incrementAndGet();
             return isGoingOn ? null : real.call();
         }
     }
@@ -97,6 +100,10 @@ public class RowIndexDistributedTest extends JsonIndexTestBase
             update(cluster, 2);
             for (String expression : new String[]{ sorted[0], sorted[1], "{\"filter\": {\"title\": \"red\", \"a\": 2}}" })
                 assertThatThrownBy(() -> cluster.coordinator(1).execute(select(expression), ConsistencyLevel.ONE)).as(expression).hasMessageContaining("INDEX_COMPARING_SSTABLES");
+            // the comparison doesn't ask for itself again without a pause
+            int before = cluster.get(2).callOnInstance(() -> Comparisons.views.get());
+            Thread.sleep(1000);
+            assertThat(cluster.get(2).callOnInstance(() -> Comparisons.views.get()) - before).isLessThan(10);
         }
     }
 

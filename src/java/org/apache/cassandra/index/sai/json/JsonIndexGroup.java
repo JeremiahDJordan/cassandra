@@ -1101,6 +1101,9 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
      */
     void compareInBackground()
     {
+        // for the view at the end of a comparison, which would never end if it asked for another one. Who adds a segment asks for it, and so does the next search
+        if (comparing.isHeldByCurrentThread())
+            return;
         isComparisonWanted = true;
         if (hasComparisonFailed() || !isComparing.compareAndSet(false, true))
             return;
