@@ -43,7 +43,6 @@ import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.FileHandle;
 import org.apache.cassandra.io.util.FileUtils;
-import org.apache.cassandra.io.util.ReadPattern;
 import org.apache.lucene.codecs.CodecUtil;
 import org.apache.lucene.index.CorruptIndexException;
 import org.apache.lucene.store.ChecksumIndexInput;
@@ -273,7 +272,7 @@ public final class V10SegmentSources implements Closeable
         {
             if (docLengthsValidated)
                 return;
-            try (IndexInputReader input = IndexInputReader.create(docLengthsFile.createReader(null, true, 0L, ReadPattern.RANDOM)))
+            try (IndexInputReader input = IndexInputReader.create(docLengthsFile.createScanReader(V10RebuffererPageSource.SMALL_SCAN_BUFFER_BYTES)))
             {
                 ChecksumIndexInput in = IndexFileUtils.getBufferedChecksumIndexInput(input, Version.JA);
                 int footerLength = CodecUtil.footerLength();

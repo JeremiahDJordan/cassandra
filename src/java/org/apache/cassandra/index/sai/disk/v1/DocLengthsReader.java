@@ -25,11 +25,11 @@ import javax.annotation.concurrent.NotThreadSafe;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.io.IndexFileUtils;
 import org.apache.cassandra.index.sai.disk.io.IndexInputReader;
+import org.apache.cassandra.index.sai.disk.v10.V10RebuffererPageSource;
 import org.apache.cassandra.index.sai.disk.v10.postings.V10Bm25Impacts;
 import org.apache.cassandra.index.sai.utils.SAICodecUtils;
 import org.apache.cassandra.io.util.FileHandle;
 import org.apache.cassandra.io.util.FileUtils;
-import org.apache.cassandra.io.util.ReadPattern;
 import org.apache.lucene.codecs.CodecUtil;
 
 /**
@@ -50,7 +50,7 @@ public class DocLengthsReader implements Closeable
 
     public DocLengthsReader(FileHandle fileHandle, SegmentMetadata.ComponentMetadata componentMetadata, Version version, boolean forScan)
     {
-        this.input = forScan ? IndexInputReader.create(fileHandle.createReader(null, true, 0L, ReadPattern.RANDOM))
+        this.input = forScan ? IndexInputReader.create(fileHandle.createScanReader(V10RebuffererPageSource.SMALL_SCAN_BUFFER_BYTES))
                              : IndexFileUtils.instance().openInput(fileHandle);
         // Version EC skipped the header in the doc lengths component metadata.
         int headerAdjustment = Version.EC.equals(version) ? 0 : SAICodecUtils.headerSize();

@@ -2256,12 +2256,16 @@ public final class V10PostingList implements PostingList
     {
         if (dirCursor == null)
         {
-            if (postingsFile != null)
+            if (!ownsCursor)
+            {
+                dirCursor = cursor;
+            }
+            else if (postingsFile != null)
             {
                 dirSource = new V10RebuffererPageSource(postingsFile, forScan);
                 dirCursor = new V10PageCursor(dirSource);
             }
-            else if (ownsCursor && rowsSource != null && dirLen > 0
+            else if (rowsSource != null && dirLen > 0
                      && usesSeparateDirCursor(blockCount > 1, blocksStart, footerOffset + dirLen, rowsSource.pageSize()))
             {
                 dirSource = rowsSource.clone();

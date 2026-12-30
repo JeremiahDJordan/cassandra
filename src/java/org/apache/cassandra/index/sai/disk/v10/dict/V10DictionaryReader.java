@@ -1782,7 +1782,7 @@ public final class V10DictionaryReader implements Closeable
     @NotThreadSafe
     public final class TermsCursor implements Closeable
     {
-        private final V10RebuffererPageSource source = new V10RebuffererPageSource(termsFile, true);
+        private final V10RebuffererPageSource source = V10RebuffererPageSource.forScan(termsFile);
         private final V10PageCursor cursor = new V10PageCursor(source);
         private final V10BlockCodec.BlockView view = new V10BlockCodec.BlockView();
         private final V10StringLeafBlock.TermCursor terms = new V10StringLeafBlock.TermCursor();
@@ -1844,14 +1844,14 @@ public final class V10DictionaryReader implements Closeable
             closePostings();
             if (sharedPostingsCursor == null && postingsFile != null)
             {
-                sharedPostingsSource = new V10RebuffererPageSource(postingsFile, true);
+                sharedPostingsSource = V10RebuffererPageSource.forScan(postingsFile);
                 sharedPostingsCursor = new V10PageCursor(sharedPostingsSource);
             }
             if (readPositions && sharedInlinePositionsCursor == null && positionsFile != null)
             {
-                sharedInlinePositionsSource = new V10RebuffererPageSource(positionsFile, true);
+                sharedInlinePositionsSource = V10RebuffererPageSource.forScan(positionsFile);
                 sharedInlinePositionsCursor = new V10PageCursor(sharedInlinePositionsSource);
-                sharedExtPositionsSource = new V10RebuffererPageSource(positionsFile, true);
+                sharedExtPositionsSource = V10RebuffererPageSource.forScan(positionsFile);
                 sharedExtPositionsCursor = new V10PageCursor(sharedExtPositionsSource);
             }
             postings = secBCursor.openPostingAt(terms.currentEntryIdx(), readFrequencies, readPositions,

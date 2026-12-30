@@ -74,11 +74,15 @@ public class FileHandle extends SharedCloseableImpl
      * Optional CompressionMetadata when dealing with compressed file
      */
     private final Optional<CompressionMetadata> compressionMetadata;
+    private final BufferType bufferType;
+    private final boolean supportsScanBuffer;
 
     private FileHandle(Cleanup cleanup,
                        ChannelProxy channel,
                        RebuffererFactory rebuffererFactory,
                        CompressionMetadata compressionMetadata,
+                       BufferType bufferType,
+                       boolean supportsScanBuffer,
                        ByteOrder order,
                        long onDiskLength,
                        SliceDescriptor sliceDescriptor)
@@ -87,6 +91,8 @@ public class FileHandle extends SharedCloseableImpl
         this.rebuffererFactory = rebuffererFactory;
         this.channel = channel;
         this.compressionMetadata = Optional.ofNullable(compressionMetadata);
+        this.bufferType = bufferType;
+        this.supportsScanBuffer = supportsScanBuffer;
         this.order = order;
         this.onDiskLength = onDiskLength;
         this.sliceDescriptor = sliceDescriptor;
@@ -98,6 +104,8 @@ public class FileHandle extends SharedCloseableImpl
         channel = copy.channel;
         rebuffererFactory = copy.rebuffererFactory;
         compressionMetadata = copy.compressionMetadata;
+        bufferType = copy.bufferType;
+        supportsScanBuffer = copy.supportsScanBuffer;
         order = copy.order;
         onDiskLength = copy.onDiskLength;
         sliceDescriptor = copy.sliceDescriptor;
@@ -288,6 +296,61 @@ public class FileHandle extends SharedCloseableImpl
     public Rebufferer instantiateRebufferer(RateLimiter limiter, boolean forScan, ReadPattern accessPattern)
     {
         return instantiateRebufferer(rebuffererFactory, limiter, forScan, accessPattern);
+    }
+
+    /**
+     * Returns the effective buffer size {@link #instantiateScanRebufferer(int)} uses for this handle,
+     * or the underlying chunk size when this handle falls back to its existing rebufferer.
+     */
+    public int scanBufferSize(int maxBufferSize)
+    {
+        assert maxBufferSize > 0 && Integer.bitCount(maxBufferSize) == 1 : "maxBufferSize must be a power of two: " + maxBufferSize;
+        long length = dataLength();
+        int chunkSize = rebuffererFactory.chunkSize();
+        if (!supportsScanBuffer || length <= 0L || chunkSize <= 0 || Integer.bitCount(chunkSize) != 1)
+            return chunkSize;
+
+        PageCheck pageCheck = rebuffererFactory.pageCheck();
+        int minBufferSize = pageCheck != null ? PageAware.PAGE_SIZE : Math.min(chunkSize, PageAware.PAGE_SIZE);
+        int bufferSize = Math.max(minBufferSize, maxBufferSize);
+        long paddedLen = PageAware.padded(length);
+        if (paddedLen < bufferSize)
+        {
+            int ceilPow2 = Integer.highestOneBit((int) paddedLen);
+            if (ceilPow2 < paddedLen)
+                ceilPow2 <<= 1;
+            bufferSize = Math.max(minBufferSize, ceilPow2);
+        }
+        return bufferSize;
+    }
+
+    /**
+     * Instantiates an uncached sequential scan rebufferer reading in buffers up to {@code maxBufferSize} bytes,
+     * bypassing both the chunk cache and async read prefetching while preserving page checksum checks.
+     */
+    public Rebufferer instantiateScanRebufferer(int maxBufferSize)
+    {
+        int bufferSize = scanBufferSize(maxBufferSize);
+        int chunkSize = rebuffererFactory.chunkSize();
+        if (!supportsScanBuffer || bufferSize <= 0 || bufferSize == chunkSize)
+            return instantiateRebufferer(null, true, ReadPattern.RANDOM);
+
+        PageCheck pageCheck = rebuffererFactory.pageCheck();
+        ChunkReader reader = pageCheck != null
+                             ? new CheckedChunkReader(channel, dataLength(), bufferType, bufferSize, pageCheck)
+                             : new SimpleChunkReader(channel, dataLength(), bufferType, bufferSize);
+        return new BufferManagingRebufferer.Aligned(reader);
+    }
+
+    /**
+     * Creates a sequential scan reader backed by {@link #instantiateScanRebufferer(int)}.
+     */
+    public RandomAccessReader createScanReader(int maxBufferSize)
+    {
+        Rebufferer.BufferHolder bufferHolder = sliceDescriptor.dataStart > 0
+                                               ? Rebufferer.emptyBufferHolderAt(sliceDescriptor.dataStart)
+                                               : Rebufferer.EMPTY;
+        return new RandomAccessReader(instantiateScanRebufferer(maxBufferSize), order, bufferHolder);
     }
 
     private static Rebufferer instantiateRebufferer(RebuffererFactory factory, RateLimiter limiter, boolean forScan, ReadPattern accessPattern)
@@ -671,9 +734,12 @@ public class FileHandle extends SharedCloseableImpl
                                                         : new CheckedChunkReader(channel, length, bufferType, chunkSize, pageCheck));
                     }
                 }
+                boolean supportsScanBuffer = !mmapped && length > 0L && compressionMetadata == null
+                                             && sliceDescriptor == SliceDescriptor.NONE && checksums == null;
                 Cleanup cleanup = new Cleanup(channel, rebuffererFactory, compressionMetadata, pageCheck);
 
-                FileHandle fileHandle = new FileHandle(cleanup, channel, rebuffererFactory, compressionMetadata, order, length, sliceDescriptor);
+                FileHandle fileHandle = new FileHandle(cleanup, channel, rebuffererFactory, compressionMetadata,
+                                                       bufferType, supportsScanBuffer, order, length, sliceDescriptor);
                 return fileHandle;
             }
             catch (Throwable t)

@@ -29,6 +29,7 @@ import org.apache.cassandra.io.util.PageAware;
 import org.apache.cassandra.io.util.ReadPattern;
 import org.apache.cassandra.io.util.Rebufferer;
 import org.apache.cassandra.utils.FastByteOperations;
+import org.apache.cassandra.utils.memory.BufferPool;
 
 /**
  * Reusable {@link Rebufferer}-backed {@link V10PageSource} over a page-checked {@link FileHandle}
@@ -38,7 +39,10 @@ import org.apache.cassandra.utils.FastByteOperations;
 @NotThreadSafe
 public final class V10RebuffererPageSource implements V10PageSource, Closeable
 {
-    private final boolean forScan;
+    public static final int SCAN_BUFFER_BYTES = BufferPool.NORMAL_CHUNK_SIZE;
+    public static final int SMALL_SCAN_BUFFER_BYTES = 32 << 10;
+
+    private final int scanBufferBytes;
     private FileHandle fileHandle;
     private Rebufferer rebufferer;
     private long fileLength;
@@ -52,18 +56,33 @@ public final class V10RebuffererPageSource implements V10PageSource, Closeable
     /** Creates an unattached reusable source; call {@link #attach(FileHandle)} before reading. */
     public V10RebuffererPageSource()
     {
-        this.forScan = false;
+        this.scanBufferBytes = 0;
     }
 
     public V10RebuffererPageSource(FileHandle fileHandle)
     {
-        this(fileHandle, false);
+        this(fileHandle, 0);
     }
 
     public V10RebuffererPageSource(FileHandle fileHandle, boolean forScan)
     {
-        this.forScan = forScan;
+        this(fileHandle, forScan ? SCAN_BUFFER_BYTES : 0);
+    }
+
+    public V10RebuffererPageSource(FileHandle fileHandle, int scanBufferBytes)
+    {
+        this.scanBufferBytes = scanBufferBytes;
         attach(fileHandle);
+    }
+
+    public static V10RebuffererPageSource forScan(FileHandle fileHandle)
+    {
+        return new V10RebuffererPageSource(fileHandle, SCAN_BUFFER_BYTES);
+    }
+
+    public static V10RebuffererPageSource forScan(FileHandle fileHandle, int scanBufferBytes)
+    {
+        return new V10RebuffererPageSource(fileHandle, scanBufferBytes);
     }
 
     /**
@@ -71,7 +90,7 @@ public final class V10RebuffererPageSource implements V10PageSource, Closeable
      */
     public V10RebuffererPageSource(FileHandle fileHandle, Rebufferer rebufferer)
     {
-        this.forScan = false;
+        this.scanBufferBytes = 0;
         attach(fileHandle);
         this.rebufferer = rebufferer;
     }
@@ -121,8 +140,10 @@ public final class V10RebuffererPageSource implements V10PageSource, Closeable
     {
         if (fileHandle == null)
             return PageAware.PAGE_SIZE;
-        int chunkSize = fileHandle.rebuffererFactory().chunkSize();
-        return chunkSize > PageAware.PAGE_SIZE ? chunkSize : PageAware.PAGE_SIZE;
+        int size = scanBufferBytes > 0
+                   ? fileHandle.scanBufferSize(scanBufferBytes)
+                   : fileHandle.rebuffererFactory().chunkSize();
+        return size > PageAware.PAGE_SIZE ? size : PageAware.PAGE_SIZE;
     }
 
     @Override
@@ -199,7 +220,7 @@ public final class V10RebuffererPageSource implements V10PageSource, Closeable
     {
         if (fileHandle == null)
             throw new IllegalStateException("Cannot clone an unattached V10RebuffererPageSource");
-        return new V10RebuffererPageSource(fileHandle, forScan);
+        return new V10RebuffererPageSource(fileHandle, scanBufferBytes);
     }
 
     @Override
@@ -225,7 +246,8 @@ public final class V10RebuffererPageSource implements V10PageSource, Closeable
             throw new IllegalStateException("V10RebuffererPageSource is not attached");
         releaseBuffer();
         if (rebufferer == null)
-            rebufferer = fileHandle.instantiateRebufferer(null, forScan, ReadPattern.RANDOM);
+            rebufferer = scanBufferBytes > 0 ? fileHandle.instantiateScanRebufferer(scanBufferBytes)
+                                             : fileHandle.instantiateRebufferer(null, false, ReadPattern.RANDOM);
         Rebufferer.BufferHolder next = rebufferer.rebuffer(targetPos);
         ByteBuffer buf = next.buffer();
         long start = next.offset();

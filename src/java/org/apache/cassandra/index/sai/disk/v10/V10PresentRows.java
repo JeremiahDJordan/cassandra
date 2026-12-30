@@ -60,7 +60,8 @@ public final class V10PresentRows implements Closeable
         this.file = file;
         try
         {
-            this.source = new V10RebuffererPageSource(file, forScan);
+            this.source = forScan ? V10RebuffererPageSource.forScan(file, V10RebuffererPageSource.SMALL_SCAN_BUFFER_BYTES)
+                                  : new V10RebuffererPageSource(file);
             this.cursor = new V10PageCursor(source);
         }
         catch (Throwable t)
