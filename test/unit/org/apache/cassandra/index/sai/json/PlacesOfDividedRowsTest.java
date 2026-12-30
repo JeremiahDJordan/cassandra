@@ -299,6 +299,51 @@ public class PlacesOfDividedRowsTest extends JsonIndexTester
         }
     }
 
+    /**
+     * Writes and deletions of a few entries of collections, whose parts can take away what the others have.
+     */
+    @Test
+    public void testMissingValues() throws Throwable
+    {
+        long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        for (long seed = System.nanoTime(); System.nanoTime() < end; seed++)
+        {
+            random = new Random(seed);
+            DividedRows.minMatches = random.nextBoolean() ? 1 : 4096;
+            List<String> steps = new ArrayList<>();
+            createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int, title text, body text, tags set<text>, nums list<int>, attr map<text, int>)");
+            disableCompaction();
+            index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+            for (int id = 0; id < 12; id++)
+                execute("UPDATE %s USING TIMESTAMP 1 SET b = 1 WHERE id = ?", id);
+            for (int part = 0; part < 4; part++)
+            {
+                for (int i = 0; i < 24; i++)
+                {
+                    String write = of("UPDATE %s USING TIMESTAMP T SET attr['x'] = 1", "UPDATE %s USING TIMESTAMP T SET attr['y'] = 1", "DELETE attr['x'] FROM %s USING TIMESTAMP T", "DELETE attr['y'] FROM %s USING TIMESTAMP T",
+                                      "UPDATE %s USING TIMESTAMP T SET attr = {'x': 1}", "UPDATE %s USING TIMESTAMP T SET attr = {'y': 1}", "DELETE attr FROM %s USING TIMESTAMP T",
+                                      "UPDATE %s USING TIMESTAMP T SET tags = tags + {'k'}", "UPDATE %s USING TIMESTAMP T SET tags = tags - {'k'}", "UPDATE %s USING TIMESTAMP T SET tags = {'m'}", "UPDATE %s USING TIMESTAMP T SET tags = tags - {'m'}",
+                                      "UPDATE %s USING TIMESTAMP T SET nums = [1]", "UPDATE %s USING TIMESTAMP T SET nums = nums + [2]", "UPDATE %s USING TIMESTAMP T SET nums = nums - [1]", "DELETE FROM %s USING TIMESTAMP T")
+                                   .replace("TIMESTAMP T", "TIMESTAMP " + (2 + random.nextInt(8))) + " WHERE id = " + random.nextInt(12);
+                    steps.add(write);
+                    execute(write);
+                }
+                if (part < 3 || random.nextBoolean())
+                {
+                    steps.add("-- flush");
+                    flush();
+                }
+            }
+            Map<Integer, Map<String, Object>> rows = rows();
+            for (String path : new String[]{ "attr", "attr.x", "tags", "nums", "nums.0", "nums.1" })
+            {
+                List<Integer> expected = rows.keySet().stream().filter(id -> !rows.get(id).containsKey(path)).collect(Collectors.toList());
+                List<Integer> found = ids("SELECT id FROM %s WHERE expr(" + index + ", '{\"filter\": {\"" + path + "\": {\"$exists\": false}}}')");
+                assertThat(found).as("seed " + seed + ", " + path + " of " + rows + ":\n" + String.join(";\n", steps)).isEqualTo(expected);
+            }
+        }
+    }
+
     private void compactSome()
     {
         List<Descriptor> all = new ArrayList<>();
