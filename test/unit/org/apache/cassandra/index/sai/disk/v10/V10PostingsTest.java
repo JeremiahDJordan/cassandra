@@ -668,6 +668,20 @@ public class V10PostingsTest
              FileHandle posHandle = openChecked(posFile, crcFile, postingsPages, false, 4096, null);
              V10PostingList list = V10PostingList.openExternal(handle, posHandle, start, footer, count, dirLen, true, true, true, null))
         {
+            DataOutputBuffer once = new DataOutputBuffer();
+            list.nextPosting();
+            list.copyPositions(once);
+            list.reset();
+            list.nextPosting();
+            DataOutputBuffer again = new DataOutputBuffer();
+            list.copyPositions(again);
+            assertThat(again.toByteArray()).isEqualTo(once.toByteArray());
+            list.reset();
+            list.nextPosting();
+            list.positions();
+            assertThatThrownBy(() -> list.copyPositions(again)).isInstanceOf(IllegalStateException.class);
+            list.reset();
+
             int[] reusable = new int[16];
             for (int i = 0; i < count; i++)
             {

@@ -267,6 +267,15 @@ public final class V10PostingList implements PostingList
     @Nullable
     private int[] currentPositions;
 
+    // The positions of a block that copyPositions has read as a whole
+    private static final int MAX_COPIED_BLOCK_BYTES = 1 << 16;
+    @Nullable
+    private byte[] copyBuf;
+    private int copyBlockIdx = -1;
+    private int copyLimit;
+    private int copyPlace;
+    private int copyRow;
+
     // Optional caller abort check and skip byte budget checked inside the SWAR skip loop
     @Nullable
     private Runnable positionAbortCheck;
@@ -2236,6 +2245,7 @@ public final class V10PostingList implements PostingList
         posBlockEnd = -1L;
         posStreamRow = -1;
         posStreamRemaining = 0;
+        copyBlockIdx = -1;
         if (posAccumScratch != null)
             posAccumScratch[0] = 0;
         lastPositionsBlockIdx = -1;
@@ -3267,12 +3277,66 @@ public final class V10PostingList implements PostingList
             return;
         }
         int targetRow = rowPos - 1;
+        if (currentBlockIdx < 0 || targetRow < 0 || targetRow >= rowLimit)
+            throw new IllegalStateException("No current posting row");
+        if (copyBlockIdx == currentBlockIdx || readBlockToCopy())
+        {
+            if (targetRow < copyRow || posBlockIdx == currentBlockIdx && posStreamRow == targetRow)
+                throw new IllegalStateException("Positions for current row were already copied or read");
+            for (; copyRow < targetRow; copyRow++)
+                copyPlace = endOfCopied(currentBlockFreqAtRawChecked(copyRow));
+            int end = endOfCopied(currentBlockFreqAtRawChecked(targetRow));
+            if (targetRow == rowLimit - 1 && end != copyLimit)
+                throw new CorruptIndexException("Position block " + currentBlockIdx + " has " + (copyLimit - end) + " bytes left", positionsPath());
+            out.write(copyBuf, copyPlace, end - copyPlace);
+            copyPlace = end;
+            copyRow++;
+            return;
+        }
         prepareRowPositions(targetRow);
         if (posStreamRemaining != currentBlockFreqAtRawChecked(targetRow))
             throw new IllegalStateException("Positions for current row were already partially or fully read");
         posCursorOffset = V10PositionsCodec.copyPositionsCursor(posCursor, posCursorOffset, posBlockEnd, posStreamRemaining, out);
         posStreamRemaining = 0;
         checkEndOfPositions(targetRow);
+    }
+
+    /**
+     * @return {@code false} if the positions of the current block are too long to read them at once
+     */
+    private boolean readBlockToCopy() throws IOException
+    {
+        ensurePosCursor();
+        if (posRangeScratch == null)
+            posRangeScratch = new long[2];
+        positionBlockRange(posRangeScratch);
+        long length = posRangeScratch[1] - posRangeScratch[0];
+        if (length > MAX_COPIED_BLOCK_BYTES)
+            return false;
+        if (length <= 0)
+            throw new CorruptIndexException("Empty position block " + currentBlockIdx, positionsPath());
+        copyLimit = (int) length;
+        if (copyBuf == null || copyBuf.length < copyLimit)
+            copyBuf = new byte[copyLimit];
+        posCursor.readBytesAt(posRangeScratch[0], copyBuf, 0, copyLimit);
+        copyBlockIdx = currentBlockIdx;
+        copyPlace = 0;
+        copyRow = 0;
+        return true;
+    }
+
+    private int endOfCopied(int freq) throws CorruptIndexException
+    {
+        if (freq != 1)
+            return V10PositionsCodec.skipLeb128Array(copyBuf, copyPlace, copyLimit, freq, positionsPath());
+        int end = copyPlace;
+        do
+        {
+            if (end == copyLimit)
+                throw new CorruptIndexException("Truncated position block " + currentBlockIdx, positionsPath());
+        }
+        while (copyBuf[end++] < 0);
+        return end;
     }
 
     private int readPositionsPrepared(int[] dst, int off, int maxCount, int targetRow) throws IOException

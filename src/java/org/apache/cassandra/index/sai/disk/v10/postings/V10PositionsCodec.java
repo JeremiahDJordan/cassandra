@@ -267,14 +267,22 @@ public final class V10PositionsCodec
      */
     public static void validateSlice(byte[] buf, int off, int len, int expectedFreq)
     {
+        // most words occur once in a text, and not far from its start
+        if (expectedFreq == 1 && buf != null && off >= 0 && off < buf.length && (len == 1 && buf[off] >= 0
+                                                                  || len == 2 && off + 1 < buf.length && buf[off] < 0 && buf[off + 1] >= 0))
+            return;
+        validateLongSlice(buf, off, len, expectedFreq);
+    }
+
+    private static void validateLongSlice(byte[] buf, int off, int len, int expectedFreq)
+    {
         if (expectedFreq <= 0)
             throw new IllegalArgumentException("Frequency must be positive, got " + expectedFreq);
         if (buf == null || off < 0 || len <= 0 || off > buf.length - len)
             throw new IllegalArgumentException("Invalid position slice [" + off + ", " + len + ") for length " + (buf == null ? -1 : buf.length));
         if ((buf[off + len - 1] & 0x80) != 0)
             throw new IllegalArgumentException("Truncated LEB128 position slice of length " + len);
-        // most words occur once in a text, and not far from its start
-        int count = len == 1 ? 1 : (int) (validateChunk(buf, off, len, 0) >>> 32);
+        int count = (int) (validateChunk(buf, off, len, 0) >>> 32);
         if (count != expectedFreq)
             throw new IllegalArgumentException("Position count mismatch: expected " + expectedFreq + ", got " + count);
     }

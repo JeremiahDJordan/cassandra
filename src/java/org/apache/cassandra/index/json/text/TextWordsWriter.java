@@ -154,15 +154,19 @@ final class TextWordsWriter implements Closeable
             rowBuffer[size] = row;
             frequencyBuffer[size++] = rows.frequency();
         }
-        if (!isStarted && !hasPositions)
+        if (isStarted)
+        {
+            addRows(size, hasPositions);
+            writer.finishTerm();
+            return;
+        }
+        if (!hasPositions)
         {
             writer.addRaw(keyBuffer, 0, keyLen, rowBuffer, frequencyBuffer, size);
             return;
         }
-        if (!isStarted)
-            writer.startTerm(keyBuffer, 0, keyLen, hasPositions);
-        addRows(size, hasPositions);
-        writer.finishTerm();
+        writer.addRawWithPositions(keyBuffer, 0, keyLen, rowBuffer, frequencyBuffer, size, positions.getData(), positionOffsets, positionLengths);
+        positions = emptied(positions);
     }
 
     private void addRows(int size, boolean hasPositions) throws IOException

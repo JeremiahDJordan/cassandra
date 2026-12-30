@@ -3791,6 +3791,10 @@ public class V10DictionaryTest
             byte[] pBig = new byte[5];
             int pBigLen = V10PositionsCodec.writeLeb128(25_000_000, pBig, 0);
             writer.addTerm(k2, 0, k2.length, new int[]{ 19 }, new int[]{ 1 }, 1, pBig, new int[]{ 0 }, new int[]{ pBigLen });
+            // slices that overlap, with a byte that belongs to none
+            byte[] k3 = pathKey(1, "zeta");
+            assertThatThrownBy(() -> writer.addRawWithPositions(k3, 0, k3.length, new int[]{ 0, 1, 2 }, new int[]{ 1, 1, 1 }, 3, new byte[]{ 5, -1, 7 }, new int[]{ 0, 0, 2 }, new int[]{ 1, 1, 1 }))
+                .isInstanceOf(IllegalArgumentException.class);
             // complete() must be refused on standalone writers.
             assertThatThrownBy(writer::complete).isInstanceOf(IllegalStateException.class);
             singResult = writer.finishBlocks();
@@ -3888,7 +3892,9 @@ public class V10DictionaryTest
                             pLen[j] = V10PositionsCodec.encodePositions(positions, 0, f[j], enc);
                         }
                     }
-                    if (withPos)
+                    if (withPos && count <= 128 && i % 2 == 0)
+                        writer.addRawWithPositions(k, 0, k.length, r, f, count, enc.getData(), pOff, pLen);
+                    else if (withPos)
                         writer.addTerm(k, 0, k.length, r, f, count, enc.getData(), pOff, pLen);
                     else
                         writer.addTerm(k, 0, k.length, r, f, count);

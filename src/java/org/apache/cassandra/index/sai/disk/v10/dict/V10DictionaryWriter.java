@@ -568,7 +568,7 @@ public final class V10DictionaryWriter implements Closeable
         {
             try
             {
-                postingsWriter.addRowsWithPositions(rowIds, freqs, from, count, posBytes, posOffsets, posLengths);
+                postingsWriter.addCheckedRowsWithPositions(rowIds, freqs, from, count, posBytes, posOffsets, posLengths);
             }
             catch (Throwable t)
             {
@@ -603,7 +603,7 @@ public final class V10DictionaryWriter implements Closeable
         transitionActiveTermToExternal();
         try
         {
-            postingsWriter.addRowsWithPositions(rowIds, freqs, from, count, posBytes, posOffsets, posLengths);
+            postingsWriter.addCheckedRowsWithPositions(rowIds, freqs, from, count, posBytes, posOffsets, posLengths);
         }
         catch (Throwable t)
         {
@@ -696,8 +696,8 @@ public final class V10DictionaryWriter implements Closeable
         {
             if (activeTermHasPositions)
             {
-                postingsWriter.addRowsWithPositions(inlineRowBuf, inlineFreqBuf, 0, buffered,
-                                                    inlinePosBuf.getData(), inlinePosOffsets, inlinePosLens);
+                postingsWriter.addCheckedRowsWithPositions(inlineRowBuf, inlineFreqBuf, 0, buffered,
+                                                           inlinePosBuf.getData(), inlinePosOffsets, inlinePosLens);
             }
             else
             {
@@ -813,11 +813,46 @@ public final class V10DictionaryWriter implements Closeable
 
     private void addBufferedWithPositions(byte[] termBytes, int termOff, int termLen, int count) throws IOException
     {
-        int posLen = inlinePosBuf.getLength();
-        boolean isSingletonFreq1 = count == 1 && maxInlineRows >= 1 && inlineFreqBuf[0] == 1;
+        addCheckedWithPositions(termBytes, termOff, termLen, inlineRowBuf, inlineFreqBuf, count,
+                                inlinePosBuf.getData(), inlinePosBuf.getLength(), inlinePosOffsets, inlinePosLens);
+        resetInlinePosBuf();
+    }
+
+    /**
+     * Adds one strictly ascending term slice with at most {@link #maxInlineRows()} strictly ascending row IDs, their
+     * frequencies, and their pre-encoded LEB128 position slices, which follow each other from the start of
+     * {@code posBytes}. The arrays aren't copied, other than by {@link #startTerm} and {@link #addTermRowsWithPositions}.
+     */
+    public void addRawWithPositions(byte[] termBytes, int termOff, int termLen, int[] rowIds, int[] freqs, int count,
+                                    byte[] posBytes, int[] posOffsets, int[] posLengths) throws IOException
+    {
+        checkNotFailed();
+        if (termActive)
+            throw new IllegalStateException("Active term must be finished with finishTerm() first");
+        if (!writeFrequencies)
+            throw new IllegalArgumentException("Token positions require term frequencies");
+        if (count == 0)
+            return;
+        if (count > maxInlineRows)
+            throw new IllegalArgumentException("More rows than fit inline: " + count);
+        long posLen = validateRowWithPositionsSlice(rowIds, freqs, 0, count, -1, posBytes, posOffsets, posLengths);
+        long next = 0L;
+        for (int i = 0; i < count; i++)
+        {
+            if (posOffsets[i] != next)
+                throw new IllegalArgumentException("Position slice " + i + " begins at " + posOffsets[i] + " instead of " + next);
+            next += posLengths[i];
+        }
+        addCheckedWithPositions(termBytes, termOff, termLen, rowIds, freqs, count, posBytes, (int) posLen, posOffsets, posLengths);
+    }
+
+    private void addCheckedWithPositions(byte[] termBytes, int termOff, int termLen, int[] rowIds, int[] freqs, int count,
+                                         byte[] posBytes, int posLen, int[] posOffsets, int[] posLengths) throws IOException
+    {
+        boolean isSingletonFreq1 = count == 1 && maxInlineRows >= 1 && freqs[0] == 1;
         boolean keepInLeaf = isSingletonFreq1
                              || (count <= maxInlineRows
-                                 && V10PostingsWriter.tryEncodeInlineList(inlineScratch, inlineRowBuf, inlineFreqBuf, count,
+                                 && V10PostingsWriter.tryEncodeInlineList(inlineScratch, rowIds, freqs, count,
                                                                           writeFrequencies, V10PostingsWriter.MAX_INLINE_BYTES));
 
         if (keepInLeaf)
@@ -825,16 +860,16 @@ public final class V10DictionaryWriter implements Closeable
             long approxBase = postingsWriter.positionsFilePointer();
             if (isSingletonFreq1)
             {
-                int singlePos = V10PositionsCodec.decodeSingleLeb128(inlinePosBuf.getData(), 0, posLen);
-                int basePostingDelta = estimateNextBasePostingBytes(1, inlineRowBuf[0], false, 0);
+                int singlePos = V10PositionsCodec.decodeSingleLeb128(posBytes, 0, posLen);
+                int basePostingDelta = estimateNextBasePostingBytes(1, rowIds[0], false, 0);
                 int trailerDelta = sectionB.estimatedTrailerBytesWithNext(VIntCoding.computeUnsignedVIntSize(singlePos), false, approxBase)
                                    - sectionB.estimatedTrailerBytes(approxBase);
                 if (shouldFlushCurrentBlock(termBytes, termOff, termLen, basePostingDelta + trailerDelta))
                     flushCurrentBlock(false);
                 recordTermKey(termBytes, termOff, termLen);
                 if (auxEnabled)
-                    setAuxRow(inlineRowBuf[0]);
-                sectionB.addSingletonWithPosition(inlineRowBuf[0], singlePos);
+                    setAuxRow(rowIds[0]);
+                sectionB.addSingletonWithPosition(rowIds[0], singlePos);
             }
             else
             {
@@ -848,10 +883,10 @@ public final class V10DictionaryWriter implements Closeable
                 if (auxEnabled)
                 {
                     for (int i = 0; i < count; i++)
-                        setAuxRow(inlineRowBuf[i]);
+                        setAuxRow(rowIds[i]);
                 }
                 sectionB.addInlineListWithExternalPositions(inlineScratch.getData(), inlineScratch.getLength(),
-                                                            inlinePosBuf.getData(), 0, posLen);
+                                                            posBytes, 0, posLen);
             }
         }
         else
@@ -862,10 +897,11 @@ public final class V10DictionaryWriter implements Closeable
             if (auxEnabled)
             {
                 for (int i = 0; i < count; i++)
-                    setAuxRow(inlineRowBuf[i]);
+                    setAuxRow(rowIds[i]);
             }
-            if (postingsWriter.writeWithPositions(inlineRowBuf, inlineFreqBuf, count,
-                                                  inlinePosBuf.getData(), inlinePosOffsets, inlinePosLens))
+            postingsWriter.startList(true);
+            postingsWriter.addCheckedRowsWithPositions(rowIds, freqs, 0, count, posBytes, posOffsets, posLengths);
+            if (postingsWriter.finishList())
             {
                 sectionB.addExternalList(postingsWriter.lastBlocksStart(),
                                          postingsWriter.lastFooterOffset(),
@@ -874,7 +910,7 @@ public final class V10DictionaryWriter implements Closeable
                                          postingsWriter.lastDirLen());
             }
         }
-        resetInlinePosBuf();
+
         termCount++;
         postingCount += count;
     }
@@ -964,6 +1000,11 @@ public final class V10DictionaryWriter implements Closeable
                                                    + ": freq=" + freq
                                                    + ", positions=" + (pos == null ? "null" : pos.length));
             }
+            if (rowId < 0 || buffered > 0 && rowId <= inlineRowBuf[buffered - 1])
+            {
+                failed = true;
+                throw new IllegalArgumentException("Row IDs must be non-negative and strictly ascending, got " + rowId);
+            }
             if (buffered >= maxInlineRows || (long) inlinePosBuf.getLength() + freq > Integer.MAX_VALUE - 8)
             {
                 overflowed = true;
@@ -1011,8 +1052,8 @@ public final class V10DictionaryWriter implements Closeable
         {
             if (buffered > 0)
             {
-                postingsWriter.addRowsWithPositions(inlineRowBuf, inlineFreqBuf, 0, buffered,
-                                                    inlinePosBuf.getData(), inlinePosOffsets, inlinePosLens);
+                postingsWriter.addCheckedRowsWithPositions(inlineRowBuf, inlineFreqBuf, 0, buffered,
+                                                           inlinePosBuf.getData(), inlinePosOffsets, inlinePosLens);
                 if (auxEnabled)
                 {
                     for (int i = 0; i < buffered; i++)

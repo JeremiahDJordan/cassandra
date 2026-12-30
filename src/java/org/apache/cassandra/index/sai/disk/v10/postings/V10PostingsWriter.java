@@ -656,19 +656,43 @@ public final class V10PostingsWriter implements Closeable
             V10PositionsCodec.validateSlice(posBytes, posOffsets[i], posLengths[i], freqs[i]);
             prev = rowId;
         }
+        addCheckedRowsWithPositions(rowIds, freqs, from, count, posBytes, posOffsets, posLengths);
+    }
 
+    /**
+     * As {@link #addRowsWithPositions}, but trusts its caller to have checked the rows, the frequencies and the positions.
+     */
+    public void addCheckedRowsWithPositions(int[] rowIds,
+                                            int[] freqs,
+                                            int from,
+                                            int count,
+                                            byte[] posBytes,
+                                            int[] posOffsets,
+                                            int[] posLengths) throws IOException
+    {
+        checkNotFailed();
+        if (streamingRowActive)
+            throw new IllegalStateException("finishRow() must be called before addCheckedRowsWithPositions()");
+        if (!listHasPositions)
+            throw new IllegalStateException("List was started without positions; call startList(true)");
+        if (count == 0)
+            return;
+        int end = from + count;
         ensurePositionsOutput();
         try
         {
-            for (int i = from; i < end; i++)
+            for (int i = from; i < end; )
             {
-                int rowId = rowIds[i];
-                int freq = freqs[i];
-                int pOff = posOffsets[i];
-                int pLen = posLengths[i];
-                posOut.write(posBytes, pOff, pLen);
-                curBlockPosBytes += pLen;
-                stageRow(rowId, freq);
+                // slices that follow each other are written together
+                int first = posOffsets[i];
+                int limit = first;
+                for (; i < end && posOffsets[i] == limit; i++)
+                {
+                    limit += posLengths[i];
+                    curBlockPosBytes += posLengths[i];
+                    stageRow(rowIds[i], freqs[i]);
+                }
+                posOut.write(posBytes, first, limit - first);
             }
         }
         catch (Throwable t)
@@ -1016,20 +1040,6 @@ public final class V10PostingsWriter implements Closeable
             for (int i = 0; i < count; i++)
                 addRow(rowIds[i], (writeFrequencies && freqs != null) ? freqs[i] : 1, positions[i]);
         }
-        return finishList();
-    }
-
-    public boolean writeWithPositions(int[] rowIds,
-                                      int[] freqs,
-                                      int count,
-                                      byte[] posBytes,
-                                      int[] posOffsets,
-                                      int[] posLengths) throws IOException
-    {
-        if (count == 0)
-            return false;
-        startList(true);
-        addRowsWithPositions(rowIds, freqs, 0, count, posBytes, posOffsets, posLengths);
         return finishList();
     }
 
