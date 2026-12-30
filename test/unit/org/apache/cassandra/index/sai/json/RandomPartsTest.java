@@ -56,10 +56,24 @@ public class RandomPartsTest extends JsonIndexTester
 
     private static final int MAX_LIMIT = 5000;
 
-    private static final String[] COLUMNS = { "a", "e", "s", "c", "u", "g", "f", "fl", "mm", "ml", "t", "w", "wf", "lt", "nums", "tags", "attr", "lm", "sm" };
-    private static final String[] INTS = { "a", "e", "u.x", "u.m.x", "g.x", "g.m.x", "f.x", "f.y", "mm.j.x", "mm.k.x", "mm.k.y", "ml.k.0", "ml.k.1", "fl.0", "fl.1", "nums.0", "nums.1", "t.0", "tags.0", "attr.x", "attr.y", "lm.0.x", "lm.1.x", "lm.0.y", "sm.0.x", "sm.1.y", "id" };
-    private static final String[] TEXTS = { "s", "c", "u.y", "g.y", "t.1", "w.j", "w.k", "lt.0", "lt.1", "wf.j" };
-    private static final String[] CONTAINERS = { "u", "g", "f", "fl", "mm", "mm.k", "ml", "ml.k", "nums", "tags", "t", "w", "wf", "lt", "attr", "u.m", "g.m", "lm", "lm.0", "lm.1", "sm", "sm.0" };
+    private static final String[] COLUMNS = { "a", "e", "s", "c", "u", "g", "f", "fl", "mm", "ml", "t", "w", "wf", "lt", "nums", "tags", "attr", "lm", "sm",
+                                                "ip", "day", "tod", "uu", "tu", "ok", "num", "big", "dec", "at", "hex", "nt", "lu", "mt" };
+    /** The columns with other types, whose values are at these paths, in CQL and as literals of a search. */
+    private static final Map<String, String[][]> OTHERS = Map.ofEntries(Map.entry("ip", new String[][]{ { "'10.0.0.1'", "'10.0.0.2'", "'::1'" }, { "\"10.0.0.1\"", "\"10.0.0.2\"", "\"::1\"" } }),
+                                                                        Map.entry("day", new String[][]{ { "'2020-01-02'", "'1960-01-01'" }, { "\"2020-01-02\"", "\"1960-01-01\"" } }),
+                                                                        Map.entry("tod", new String[][]{ { "'10:11:12'", "'00:00:00'" }, { "\"10:11:12\"", "\"00:00:00\"" } }),
+                                                                        Map.entry("uu", new String[][]{ { "123e4567-e89b-12d3-a456-426614174000", "00000000-e89b-42d3-a456-426614174000" }, { "\"123e4567-e89b-12d3-a456-426614174000\"", "\"00000000-e89b-42d3-a456-426614174000\"" } }),
+                                                                        Map.entry("tu", new String[][]{ { "50554d6e-29bb-11e5-b345-feff819cdc9f", "123e4567-e89b-12d3-a456-426614174000" }, { "\"50554d6e-29bb-11e5-b345-feff819cdc9f\"", "\"123e4567-e89b-12d3-a456-426614174000\"" } }),
+                                                                        Map.entry("ok", new String[][]{ { "true", "false" }, { "true", "false" } }),
+                                                                        Map.entry("num", new String[][]{ { "1.5", "-0.0", "0", "NaN", "Infinity", "-Infinity" }, { "1.5", "0", "\"NaN\"", "\"Infinity\"" } }),
+                                                                        Map.entry("big", new String[][]{ { "7", "123456789012345678901234567890", "123456789012345678901234567891" }, { "7", "123456789012345678901234567890" } }),
+                                                                        Map.entry("dec", new String[][]{ { "7", "1.5", "0.1" }, { "7", "1.5" } }),
+                                                                        Map.entry("at", new String[][]{ { "0", "1766966400000", "-1" }, { "0", "\"2025-12-29T00:00:00Z\"", "{\"$date\": -1}" } }),
+                                                                        Map.entry("hex", new String[][]{ { "0x", "0xcafe", "0xca" }, { "\"0x\"", "\"0xcafe\"", "\"0xca\"" } }));
+    private static final String[] PATHS_OF_OTHERS = { "ip", "day", "tod", "uu", "tu", "ok", "num", "big", "dec", "at", "hex" };
+    private static final String[] INTS = { "a", "e", "u.x", "u.m.x", "g.x", "g.m.x", "f.x", "f.y", "mm.j.x", "mm.k.x", "mm.k.y", "ml.k.0", "ml.k.1", "fl.0", "fl.1", "nums.0", "nums.1", "t.0", "tags.0", "attr.x", "attr.y", "lm.0.x", "lm.1.x", "lm.0.y", "sm.0.x", "sm.1.y", "nt.0", "nt.1.0", "nt.1.1", "nt.2.x", "lu.0.x", "lu.1.m.y", "mt.k.0", "id" };
+    private static final String[] TEXTS = { "s", "c", "u.y", "g.y", "t.1", "w.j", "w.k", "lt.0", "lt.1", "wf.j", "nt.2.y", "lu.0.y", "mt.k.1" };
+    private static final String[] CONTAINERS = { "u", "g", "f", "fl", "mm", "mm.k", "ml", "ml.k", "nums", "tags", "t", "w", "wf", "lt", "attr", "u.m", "g.m", "lm", "lm.0", "lm.1", "sm", "sm.0", "nt", "nt.1", "nt.2", "lu", "lu.0", "mt", "mt.k" };
     private static final String[] INT_LISTS = { "fl", "ml.k", "nums", "tags" };
     private static final String[] OBJECTS = { "u.m", "g.m", "f", "mm.k", "attr" };
     private static final String[] TEXT_PATHS = { "s", "c", "lt", "w.j", "w.k", "u.y", "wf.j", "wf.k" };
@@ -143,7 +157,9 @@ public class RandomPartsTest extends JsonIndexTester
         String type = createType("CREATE TYPE %s (x int, y text, m frozen<map<text, int>>)");
         String columns = " (id int PRIMARY KEY, a int, e int, s text, c text, u " + type + ", g frozen<" + type + ">, f frozen<map<text, int>>, fl frozen<list<int>>, " +
                          "mm map<text, frozen<map<text, int>>>, ml map<text, frozen<list<int>>>, t tuple<int, text>, w map<text, text>, wf frozen<map<text, text>>, lt list<text>, " +
-                         "nums list<int>, tags set<int>, attr map<text, int>, lm list<frozen<map<text, int>>>, sm set<frozen<map<text, int>>>, p map<text, double>, v vector<float, 2>)";
+                         "nums list<int>, tags set<int>, attr map<text, int>, lm list<frozen<map<text, int>>>, sm set<frozen<map<text, int>>>, p map<text, double>, v vector<float, 2>, " +
+                         "ip inet, day date, tod time, uu uuid, tu timeuuid, ok boolean, num double, big varint, dec decimal, at timestamp, hex blob, " +
+                         "nt tuple<int, frozen<list<int>>, frozen<" + type + ">>, lu list<frozen<" + type + ">>, mt map<text, frozen<tuple<int, text>>>)";
         String options = " () USING '" + JsonIndex.class.getName() + "' WITH OPTIONS = {'text_paths': 's, c, lt, w.*, u.y, wf.*', 'pattern_paths': 's, w.j'}";
         String whole = KEYSPACE + '.' + createTable("CREATE TABLE %s" + columns);
         disableCompaction();
@@ -327,7 +343,7 @@ public class RandomPartsTest extends JsonIndexTester
 
     private String set()
     {
-        switch (random.nextInt(27))
+        switch (random.nextInt(36))
         {
             case 0: return "a = " + anyOf(number(), number(), "null");
             case 1: return "e = " + anyOf(number(), "blobAsInt(0x)", "null");
@@ -354,6 +370,18 @@ public class RandomPartsTest extends JsonIndexTester
             case 23: return "lm = " + anyOf("[" + map() + ']', "[" + map() + "] + lm", "lm + [" + map() + ']', "lm - [" + map() + ']', "null");
             case 24: return "sm = " + anyOf("{" + map() + '}', "sm + {" + map() + '}', "sm - {" + map() + '}', "null");
             case 22: return "attr['" + anyOf("x", "y") + "'] = " + anyOf(number(), "null");
+            case 27: return "nt = " + anyOf("(" + anyOf(number(), "null") + ", " + anyOf(list(), "null") + ", " + anyOf(ofType(), "null") + ')', "null");
+            case 28: return "lu = " + anyOf("[" + ofType() + ']', "[" + ofType() + "] + lu", "lu + [" + ofType() + ']', "null");
+            case 29: return "mt['k'] = " + anyOf("(" + number() + ", " + text() + ')', "(null, " + text() + ')', "(" + number() + ", null)", "null");
+            case 30:
+            case 31:
+            case 32:
+            case 33:
+            case 34:
+            case 35:
+                String other = anyOf(PATHS_OF_OTHERS, true);
+                String[] values = OTHERS.containsKey(other) ? OTHERS.get(other)[0] : new String[]{ "null" };
+                return other + " = " + (random.nextInt(5) == 0 ? "null" : values[random.nextInt(values.length)]);
             default: return "p['" + anyOf("lat", "lon") + "'] = " + anyOf("1", "5", "null");
         }
     }
@@ -397,7 +425,7 @@ public class RandomPartsTest extends JsonIndexTester
 
     private String anyPath()
     {
-        return anyOf(anyOf(INTS, true), anyOf(TEXTS, true), anyOf(CONTAINERS, true));
+        return anyOf(anyOf(INTS, true), anyOf(TEXTS, true), anyOf(CONTAINERS, true), anyOf(PATHS_OF_OTHERS, true));
     }
 
     private String anyPaths()
@@ -441,7 +469,7 @@ public class RandomPartsTest extends JsonIndexTester
     {
         Map<String, String> fields = new TreeMap<>();
         for (int i = random.nextInt(4); i > 0; i--)
-            fields.put(anyOf(anyOf(INTS, true), anyOf(INTS, true), anyOf(TEXTS, true)), anyOf("1", "-1", "{\"order\": \"asc\", \"missing\": \"_last\"}", "{\"order\": \"desc\", \"missing\": \"_first\"}"));
+            fields.put(anyOf(anyOf(INTS, true), anyOf(INTS, true), anyOf(TEXTS, true), anyOf(PATHS_OF_OTHERS, true)), anyOf("1", "-1", "{\"order\": \"asc\", \"missing\": \"_last\"}", "{\"order\": \"desc\", \"missing\": \"_first\"}"));
         if (fields.isEmpty())
             return null;
         List<String> all = new ArrayList<>();
@@ -467,7 +495,7 @@ public class RandomPartsTest extends JsonIndexTester
     private String simpleCondition()
     {
         String isNot = random.nextBoolean() ? "" : "n";
-        switch (random.nextInt(14))
+        switch (random.nextInt(17))
         {
             case 0:
             case 1:
@@ -489,6 +517,13 @@ public class RandomPartsTest extends JsonIndexTester
                 return of(anyOf(OBJECTS, true), anyOf(map(), "{\"$ne\": " + map() + '}', "{\"$in\": [" + map() + ", " + map() + "]}").replace('\'', '"'));
             case 13:
                 return of(anyPath(), anyOf("null", "{\"$ne\": null}", "{\"$in\": [null, 1]}", "{\"$nin\": [null, \"red\"]}"));
+            case 14:
+            case 15:
+            case 16:
+                String path = anyOf(PATHS_OF_OTHERS, true);
+                String[] literals = OTHERS.get(path)[1];
+                String literal = literals[random.nextInt(literals.length)];
+                return of(path, anyOf("{\"" + anyOf("$eq", "$ne", "$lt", "$lte", "$gt", "$gte") + "\": " + literal + '}', "{\"$" + isNot + "in\": [" + literal + ", " + literals[0] + "]}"));
             case 9:
                 return of("p", "{\"$geoWithin\": {\"box\": {\"southwest\": {\"lat\": 0, \"lon\": 0}, \"northeast\": {\"lat\": 2, \"lon\": 2}}}}");
             case 10:
