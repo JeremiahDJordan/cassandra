@@ -357,16 +357,18 @@ final class SSTableSegments
     }
 
     /**
-     * @return the keys of the segments of these sstables
+     * @return the keys of the segments of these sstables, {@code null} if one has none
      */
+    @Nullable
     synchronized Set<String> keys(Set<Descriptor> sstables)
     {
         Set<String> keys = new HashSet<>();
         for (Descriptor sstable : sstables)
         {
             SSTableSegment segment = segments.get(sstable);
-            if (segment != null)
-                keys.add(segment.key());
+            if (segment == null)
+                return null;
+            keys.add(segment.key());
         }
         return keys;
     }

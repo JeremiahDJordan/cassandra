@@ -448,7 +448,7 @@ final class DividedRows
                 parts.want();
                 view.findSkippedParts();
             }
-            PartsWithoutPlace.Lists lists = areListsWanted && !areListsTried ? view.withoutPlace().get(parts.sort).lists() : null;
+            PartsWithoutPlace.Lists lists = areListsWanted && !areListsTried ? view.lists(view.withoutPlace().get(parts.sort)) : null;
             if (lists != null)
             {
                 int[][] changed = changedSince(lists);
@@ -465,7 +465,7 @@ final class DividedRows
         private int[][] changedSince(PartsWithoutPlace.Lists lists) throws IOException
         {
             areListsTried = true;
-            return !view.withoutPlace().isFull() && work.tryHold(DividedRows.this, parts, lists.bytes()) ? DividedRows.this.changedSince(lists, parts.sort.paths) : null;
+            return work.tryHold(DividedRows.this, parts, lists.bytes()) ? DividedRows.this.changedSince(lists, parts.sort.paths) : null;
         }
     }
 
@@ -499,7 +499,7 @@ final class DividedRows
     SegmentCondition withoutValue(String path) throws IOException
     {
         PartsWithoutPlace parts = view.withoutPlace().get(PartsWithoutPlace.Sort.missing(path));
-        PartsWithoutPlace.Lists known = parts.lists();
+        PartsWithoutPlace.Lists known = view.lists(parts);
         LookUps lookUps = new LookUps(parts);
         int[][] changed = known == null ? null : lookUps.changedSince(known);
         if (changed != null)
@@ -1288,8 +1288,10 @@ final class DividedRows
         IntArrayList added = changes.end >= end ? new IntArrayList() : takingAway(changing, paths, changes.end, MAX_KEPT_CHANGES - changes.rows.size());
         if (added == null)
             return false;
+        long before = changes.onDisk.count();
         addPartsOnDisk(changes.onDisk, changing, changes.rows.toArray(), added, lists);
         changes.rows.addAll(added);
+        lists.addToFound(added.size() + changes.onDisk.count() - before);
         changes.end = end;
         return true;
     }
@@ -1651,8 +1653,13 @@ final class DividedRows
             if (from < shard.end && view.takenAt - lists.madeAt >= 0)
                 addToLists(source, sort, lists, known, from);
             else if (sort.isFilter)
-                addPartsOnDisk(known.onDisk, source, known.rows(), new IntArrayList(), lists);
-            return new ListedInMemory(known.rows(), sort.isFilter ? ofSegments(known.onDisk) : null);
+            {
+                PartsWithoutPlace.PartsOnDisk onDisk = known.onDisk().copy();
+                addPartsOnDisk(onDisk, source, known.rows(), new IntArrayList(), lists);
+                lists.addToFound(onDisk.count() - known.onDisk().count());
+                known.set(onDisk);
+            }
+            return new ListedInMemory(known.rows(), sort.isFilter ? ofSegments(known.onDisk()) : null);
         }
     }
 
@@ -1697,10 +1704,14 @@ final class DividedRows
     private void add(int source, PartsWithoutPlace.Sort sort, PartsWithoutPlace.Lists lists, PartsWithoutPlace.InMemory known, int[] rows, int end) throws IOException
     {
         IntArrayList listed = keepListed(source, sort, rows);
-        // first, so that a search which ends here leaves nothing out
+        PartsWithoutPlace.PartsOnDisk onDisk = known.onDisk();
         if (sort.isFilter)
-            addPartsOnDisk(known.onDisk, source, known.rows(), listed, lists);
-        known.add(listed.toArray(), view.ranges(), end);
+        {
+            onDisk = onDisk.copy();
+            addPartsOnDisk(onDisk, source, known.rows(), listed, lists);
+        }
+        lists.addToFound(listed.size() + onDisk.count() - known.onDisk().count());
+        known.add(listed.toArray(), onDisk, view.ranges(), end);
     }
 
     /**
@@ -1755,9 +1766,9 @@ final class DividedRows
     SkippedParts skippedParts(List<String> paths, boolean isDivisible) throws IOException
     {
         PartsWithoutPlace parts = view.withoutPlace().get(new PartsWithoutPlace.Sort(paths, isDivisible));
-        PartsWithoutPlace.Lists lists = parts.lists();
+        PartsWithoutPlace.Lists lists = view.lists(parts);
         // a copy of them is made for the search
-        if (lists == null || view.withoutPlace().isFull() || !work.tryHold(this, parts, 2 * lists.bytes()))
+        if (lists == null || !work.tryHold(this, parts, 2 * lists.bytes()))
             return null;
         int[][] searched = new int[view.segments().size()][];
         for (int source = 0; source < searched.length; source++)

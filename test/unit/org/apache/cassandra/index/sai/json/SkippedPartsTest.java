@@ -22,6 +22,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -37,6 +38,10 @@ import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.compaction.CompactionManager;
+import org.apache.cassandra.db.compaction.OperationType;
+import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.db.memtable.AbstractShardedMemtable;
+import org.apache.cassandra.db.memtable.ShardBoundaries;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.index.json.search.ExpensiveSearch;
 import org.apache.cassandra.index.json.search.SearchTooExpensiveException;
@@ -234,6 +239,178 @@ public class SkippedPartsTest extends JsonIndexTester
         assertThat(live()).hasSize(1);
         assertThat(firstByA()).hasSize(3);
         assertRows(execute("SELECT count(*) FROM %s WHERE expr(" + index + ", '{\"filter\": {\"a\": {\"$exists\": false}}}')"), row((long) ROWS));
+    }
+
+    /**
+     * @return the sstables with the values. Two others have parts of the same rows, so that these are divided without it, too
+     */
+    private Set<Descriptor> listValues() throws Throwable
+    {
+        Set<Descriptor> ofA = live();
+        updateB();
+        flush();
+        updateB();
+        flush();
+        makeLists();
+        assertRows(firstByA(), row(0), row(1), row(2));
+        return ofA;
+    }
+
+    private void assertAllWithoutValue() throws Throwable
+    {
+        assertThat(live()).hasSize(2);
+        assertThat(firstByA()).hasSize(3);
+        assertRows(execute("SELECT count(*) FROM %s WHERE expr(" + index + ", '{\"filter\": {\"a\": {\"$exists\": false}}}')"), row((long) ROWS));
+    }
+
+    /**
+     * The sstable with the values has left the table, and the index doesn't know it yet.
+     */
+    @Test
+    public void testSearchWhileSSTableIsDropped() throws Throwable
+    {
+        Set<Descriptor> ofA = listValues();
+        Injections.Hold hold = Injections.newHold("dropped_sstable")
+                                         .add(InvokePointBuilder.newInvokePoint().onClass(JsonIndexGroup.class.getName()).onMethod("handleNotification").atEntry())
+                                         .build();
+        Injections.inject(hold);
+        CompletableFuture<Void> dropped = CompletableFuture.runAsync(() -> table.discardSSTables(table.getLiveSSTables(), sstable -> ofA.contains(sstable.descriptor), OperationType.TRUNCATE_TABLE));
+        hold.awaitHeld();
+        assertAllWithoutValue();
+        hold.release();
+        dropped.join();
+        assertAllWithoutValue();
+    }
+
+    /**
+     * The compaction reads the rows of such an sstable from the table.
+     */
+    @Test
+    public void testCompactionOfSSTableWithoutSegment() throws Throwable
+    {
+        Set<Descriptor> purged = listValues();
+        Set<Descriptor> before = live();
+        int maxRows = SSTableSegmentWriter.maxRows;
+        SSTableSegmentWriter.maxRows = 0;
+        try
+        {
+            for (int id = 0; id < ROWS; id++)
+                execute("DELETE a FROM %s USING TIMESTAMP 50 WHERE id = ?", id);
+            flush();
+        }
+        finally
+        {
+            SSTableSegmentWriter.maxRows = maxRows;
+        }
+        for (Descriptor sstable : live())
+        {
+            if (!before.contains(sstable))
+                purged.add(sstable);
+        }
+        assertThat(purged).hasSize(2);
+        FBUtilities.waitOnFuture(compactAndPurge(purged));
+        assertAllWithoutValue();
+    }
+
+    /**
+     * A search has the lists of a sort from before they were dropped, and asks for new ones.
+     */
+    @Test
+    public void testDroppedListsStayDropped()
+    {
+        makeLists();
+        PartsWithoutPlace held = group.withoutPlace.get(BY_A);
+        group.withoutPlace.clear();
+        held.want();
+        assertThat(lists()).isNull();
+    }
+
+    /**
+     * More than fits is forgotten, and searches go on with the lists.
+     */
+    @Test
+    public void testFullMemoryOfSearches() throws Throwable
+    {
+        long before = PartsWithoutPlace.Cache.maxBytesFound;
+        PartsWithoutPlace.Cache.maxBytesFound = 0;
+        try
+        {
+            makeLists();
+            long bytes = lists().bytes();
+            updateB();
+            assertRows(firstByA(), row(0), row(1), row(2));
+            assertThat(group.withoutPlace.bytes()).isGreaterThan(bytes);
+            assertThat(lists()).isNotNull();
+            assertThat(lists().bytes()).isEqualTo(bytes);
+            assertRows(firstByA(), row(0), row(1), row(2));
+        }
+        finally
+        {
+            PartsWithoutPlace.Cache.maxBytesFound = before;
+        }
+    }
+
+    /**
+     * A search for one key doesn't see the sstable with the deletion of another one, whose row is in the same shard.
+     */
+    @Test
+    public void testSearchOfOneKeyBeforeOthers() throws Throwable
+    {
+        int minMatches = DividedRows.minMatches;
+        // all divided rows can match then, so the search looks at the others of the shard
+        DividedRows.minMatches = 0;
+        try
+        {
+            createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int)");
+            disableCompaction();
+            index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+            ColumnFamilyStore table = getCurrentColumnFamilyStore();
+            JsonIndexGroup group = (JsonIndexGroup) table.indexManager.listIndexGroups().iterator().next();
+            ShardBoundaries boundaries = table.localRangeSplits(AbstractShardedMemtable.getDefaultShardCount());
+            int other = 2;
+            while (boundaries.getShardForKey(table.decorateKey(Int32Type.instance.decompose(other))) != boundaries.getShardForKey(table.decorateKey(Int32Type.instance.decompose(1))))
+                other++;
+            execute("UPDATE %s USING TIMESTAMP 100 SET a = 1 WHERE id = 1");
+            execute("UPDATE %s USING TIMESTAMP 100 SET a = 2 WHERE id = ?", other);
+            flush();
+            execute("DELETE a FROM %s USING TIMESTAMP 200 WHERE id = ?", other);
+            flush();
+            execute("UPDATE %s USING TIMESTAMP 300 SET b = 1 WHERE id = 1");
+            flush();
+            PartsWithoutPlace.Sort missing = PartsWithoutPlace.Sort.missing("a");
+            group.withoutPlace.get(missing).want();
+            group.findSkippedParts();
+            Util.spinAssertEquals(true, () -> group.withoutPlace.get(missing).lists() != null, 30);
+
+            execute("UPDATE %s USING TIMESTAMP 400 SET b = 1 WHERE id = 1");
+            execute("UPDATE %s USING TIMESTAMP 400 SET b = 1 WHERE id = ?", other);
+            String search = "{\"filter\": {\"a\": {\"$exists\": false}, \"b\": 1}}";
+            assertRows(execute("SELECT id FROM %s WHERE id = 1 AND expr(" + index + ", ?)", search));
+            assertRows(execute("SELECT id FROM %s WHERE expr(" + index + ", ?)", search), row(other));
+        }
+        finally
+        {
+            DividedRows.minMatches = minMatches;
+        }
+    }
+
+    @Test
+    public void testFlushDoesNotWaitForSearch() throws Throwable
+    {
+        makeLists();
+        updateB();
+        Injections.Hold hold = Injections.newHold("search_with_lists")
+                                         .add(InvokePointBuilder.newInvokePoint().onClass(DividedRows.class.getName()).onMethod("keepListed").atEntry())
+                                         .build();
+        Injections.inject(hold);
+        String search = formatQuery("SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 3");
+        CompletableFuture<Void> searched = CompletableFuture.runAsync(() -> executeFormattedQuery(search, SORT));
+        hold.awaitHeld();
+        Future<?> flush = table.forceFlush(ColumnFamilyStore.FlushReason.UNIT_TESTS);
+        Util.spinAssertEquals(2, () -> live().size(), 15);
+        hold.release();
+        searched.join();
+        FBUtilities.waitOnFuture(flush);
     }
 
     private void assertPurged(Set<Descriptor> ofA, Set<Descriptor> ofDeletion) throws Throwable

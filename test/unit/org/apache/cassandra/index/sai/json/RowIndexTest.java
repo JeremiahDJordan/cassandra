@@ -1861,10 +1861,11 @@ public class RowIndexTest extends JsonIndexTester
                         flush();
                     String sort = "{\"sort\": {\"a\": 1}}";
                     String missing = "{\"filter\": {\"a\": {\"$exists\": false}}, \"sort\": {\"b\": 1}}";
-                    PartsWithoutPlace ofSort = group.withoutPlace.get(new PartsWithoutPlace.Sort(List.of("a"), false));
+                    PartsWithoutPlace.Sort byA = new PartsWithoutPlace.Sort(List.of("a"), false);
+                    group.withoutPlace.get(byA).want();
+                    group.withoutPlace.get(PartsWithoutPlace.Sort.missing("a")).want();
+                    PartsWithoutPlace ofSort = group.withoutPlace.get(byA);
                     PartsWithoutPlace ofFilter = group.withoutPlace.get(PartsWithoutPlace.Sort.missing("a"));
-                    ofSort.want();
-                    ofFilter.want();
                     group.findSkippedParts();
                     Util.spinAssertEquals(true, () -> ofSort.lists() != null && ofFilter.lists() != null, 30);
                     assertRows(search(sort), row(0), row(1), row(2));

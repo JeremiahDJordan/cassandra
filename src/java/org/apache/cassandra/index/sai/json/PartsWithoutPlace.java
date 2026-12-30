@@ -19,6 +19,7 @@ package org.apache.cassandra.index.sai.json;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -27,9 +28,11 @@ import java.util.Map;
 import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import javax.annotation.Nullable;
 
 import com.carrotsearch.hppc.IntArrayList;
+import com.google.common.annotations.VisibleForTesting;
 
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.dht.AbstractBounds;
@@ -55,7 +58,8 @@ final class PartsWithoutPlace
     {
         private static final int MAX_SORTS = 16;
         /** Beside the lists themselves, for an index. */
-        private static final long MAX_BYTES_FOUND = Runtime.getRuntime().maxMemory() / 64;
+        @VisibleForTesting
+        static volatile long maxBytesFound = Runtime.getRuntime().maxMemory() / 64;
         /** The lists of a sort that isn't used for so long aren't kept up any more. */
         private static final long MAX_UNUSED_NANOS = TimeUnit.HOURS.toNanos(1);
 
@@ -64,7 +68,10 @@ final class PartsWithoutPlace
             @Override
             protected boolean removeEldestEntry(Map.Entry<Sort, PartsWithoutPlace> eldest)
             {
-                return size() > MAX_SORTS;
+                if (size() <= MAX_SORTS)
+                    return false;
+                eldest.getValue().lists = null;
+                return true;
             }
         };
 
@@ -75,6 +82,7 @@ final class PartsWithoutPlace
          */
         synchronized PartsWithoutPlace get(Sort sort)
         {
+            forgetFoundIfFull();
             PartsWithoutPlace parts = bySort.get(sort);
             if (parts == null)
                 return new PartsWithoutPlace(sort, this);
@@ -82,9 +90,27 @@ final class PartsWithoutPlace
             return parts;
         }
 
+        /**
+         * The next searches look up again what they need.
+         */
+        private void forgetFoundIfFull()
+        {
+            long bytes = 0;
+            for (PartsWithoutPlace parts : bySort.values())
+                bytes += parts.lists == null ? 0 : parts.lists.found.bytes();
+            if (bytes <= maxBytesFound)
+                return;
+            for (PartsWithoutPlace parts : bySort.values())
+            {
+                if (parts.lists != null)
+                    parts.lists = new Lists(parts.lists.onDisk, new Found(), parts.lists.madeAt);
+            }
+        }
+
         private synchronized void want(PartsWithoutPlace parts)
         {
-            PartsWithoutPlace kept = bySort.computeIfAbsent(parts.sort, key -> parts);
+            // a search can still hold one that was taken out
+            PartsWithoutPlace kept = bySort.computeIfAbsent(parts.sort, key -> new PartsWithoutPlace(key, this));
             kept.usedAt = nanoTime();
             kept.isWanted = !kept.isTooLong;
         }
@@ -96,7 +122,12 @@ final class PartsWithoutPlace
         {
             List<PartsWithoutPlace> used = new ArrayList<>();
             long now = nanoTime();
-            bySort.values().removeIf(parts -> now - parts.usedAt > MAX_UNUSED_NANOS);
+            bySort.values().removeIf(parts -> {
+                if (now - parts.usedAt <= MAX_UNUSED_NANOS)
+                    return false;
+                parts.lists = null;
+                return true;
+            });
             for (PartsWithoutPlace parts : bySort.values())
             {
                 if (parts.lists != null || parts.isWanted)
@@ -110,6 +141,8 @@ final class PartsWithoutPlace
          */
         synchronized void clear()
         {
+            for (PartsWithoutPlace parts : bySort.values())
+                parts.lists = null;
             bySort.clear();
         }
 
@@ -144,12 +177,14 @@ final class PartsWithoutPlace
         }
 
         /**
-         * Sets lists that were made since {@link #begin}, unless an sstable that they don't know has gone since.
+         * Sets lists that were made since {@link #begin}, unless an sstable that they don't know has gone since, or the kind was taken out.
          *
          * @param before what they were made from
          */
         synchronized void set(PartsWithoutPlace parts, @Nullable Lists before, Lists lists)
         {
+            if (!bySort.containsValue(parts))
+                return;
             for (Set<String> gone : goneMeanwhile)
             {
                 Set<String> left = new HashSet<>(gone);
@@ -161,17 +196,6 @@ final class PartsWithoutPlace
                 }
             }
             parts.lists = lists;
-        }
-
-        /**
-         * @return whether searches have found so much that they go on without the lists, until these are made again
-         */
-        synchronized boolean isFull()
-        {
-            long bytes = 0;
-            for (PartsWithoutPlace parts : bySort.values())
-                bytes += parts.lists == null ? 0 : Integer.BYTES * parts.lists.found.count();
-            return bytes > MAX_BYTES_FOUND;
         }
 
         synchronized long bytes()
@@ -230,39 +254,76 @@ final class PartsWithoutPlace
      */
     static final class InMemory
     {
-        /** Ascending. */
-        private volatile int[] rows = NONE;
-        /** For the ranges of a search, up to where it has looked. */
-        private final Map<List<AbstractBounds<PartitionPosition>>, Integer> ends = lastUsed();
-        /** For a filter, as a row can have all else that it needs in one segment, whose list doesn't have it then. */
-        final PartsOnDisk onDisk = new PartsOnDisk();
+        /** Not changed once it is here. */
+        private static final class State
+        {
+            /** Ascending. */
+            private final int[] rows;
+            /** For the ranges of a search, up to where it has looked. */
+            private final Map<List<AbstractBounds<PartitionPosition>>, Integer> ends;
+            /** For a filter, as a row can have all else that it needs in one segment, whose list doesn't have it then. */
+            private final PartsOnDisk onDisk;
+
+            private State(int[] rows, Map<List<AbstractBounds<PartitionPosition>>, Integer> ends, PartsOnDisk onDisk)
+            {
+                this.rows = rows;
+                this.ends = ends;
+                this.onDisk = onDisk;
+            }
+        }
+
+        private volatile State state;
+
+        private InMemory(State state)
+        {
+            this.state = state;
+        }
 
         int end(List<AbstractBounds<PartitionPosition>> ranges)
         {
-            return ends.getOrDefault(ranges, 0);
+            return state.ends.getOrDefault(ranges, 0);
         }
 
         /**
-         * A search with the lists before can still add rows to this one, by what its older view has.
+         * A search with the lists before can still add rows to this one, by what its older view has. A flush doesn't wait for it.
          */
-        synchronized InMemory copy()
+        private InMemory copy()
         {
-            InMemory copy = new InMemory();
-            copy.rows = rows;
-            copy.ends.putAll(ends);
-            copy.onDisk.addAll(onDisk);
-            return copy;
+            return new InMemory(state);
         }
 
-        void add(int[] added, List<AbstractBounds<PartitionPosition>> ranges, int end)
+        /**
+         * To be called with the lock of this one.
+         *
+         * @param onDisk the parts of all rows, not to be changed any more
+         */
+        void add(int[] added, PartsOnDisk onDisk, List<AbstractBounds<PartitionPosition>> ranges, int end)
         {
-            rows = merge(rows, added);
+            Map<List<AbstractBounds<PartitionPosition>>, Integer> ends = lastUsed();
+            ends.putAll(state.ends);
             ends.put(ranges, end);
+            state = new State(merge(state.rows, added), ends, onDisk);
+        }
+
+        /**
+         * To be called with the lock of this one.
+         */
+        void set(PartsOnDisk onDisk)
+        {
+            state = new State(state.rows, state.ends, onDisk);
         }
 
         int[] rows()
         {
-            return rows;
+            return state.rows;
+        }
+
+        /**
+         * @return not to be changed
+         */
+        PartsOnDisk onDisk()
+        {
+            return state.onDisk;
         }
     }
 
@@ -288,8 +349,12 @@ final class PartsWithoutPlace
     {
         /** By {@link SSTableSegment#key}. */
         private final Map<String, int[]> parts = new HashMap<>();
-        /** Read without the lock of the rows. */
-        private volatile long count;
+        private long count;
+
+        long count()
+        {
+            return count;
+        }
 
         int[] of(SSTableSegment segment)
         {
@@ -304,10 +369,12 @@ final class PartsWithoutPlace
             return parts.containsKey(segment.key());
         }
 
-        private void addAll(PartsOnDisk other)
+        PartsOnDisk copy()
         {
-            parts.putAll(other.parts);
-            count = other.count;
+            PartsOnDisk copy = new PartsOnDisk();
+            copy.parts.putAll(parts);
+            copy.count = count;
+            return copy;
         }
 
         /**
@@ -424,7 +491,15 @@ final class PartsWithoutPlace
 
         long bytes()
         {
-            return Integer.BYTES * (countOnDisk + found.count());
+            return Integer.BYTES * countOnDisk + found.bytes();
+        }
+
+        /**
+         * @param count how many rows a search has added to what is kept for these
+         */
+        void addToFound(long count)
+        {
+            found.count.addAndGet(count);
         }
     }
 
@@ -434,6 +509,8 @@ final class PartsWithoutPlace
     private static final class Found
     {
         private final Map<MemtableDocuments.Shard, InMemory> inMemory = new WeakHashMap<>();
+        /** Of the rows that were added, also of those that have lost their place to others. */
+        private final AtomicLong count = new AtomicLong();
         /** For a filter, by a shard, or a segment that is newer than the lists. */
         private final Map<Object, Map<List<AbstractBounds<PartitionPosition>>, Changes>> changes = new WeakHashMap<>();
 
@@ -443,33 +520,28 @@ final class PartsWithoutPlace
             for (MemtableDocuments.Shard shard : shards)
             {
                 InMemory ofShard = inMemory.get(shard);
-                if (ofShard != null)
-                    some.inMemory.put(shard, ofShard.copy());
+                if (ofShard == null)
+                    continue;
+                InMemory copy = ofShard.copy();
+                some.inMemory.put(shard, copy);
+                some.count.addAndGet(copy.rows().length + copy.onDisk().count());
             }
             return some;
         }
 
+        long bytes()
+        {
+            return Integer.BYTES * count.get();
+        }
+
         synchronized InMemory inMemory(MemtableDocuments.Shard shard)
         {
-            return inMemory.computeIfAbsent(shard, key -> new InMemory());
+            return inMemory.computeIfAbsent(shard, key -> new InMemory(new InMemory.State(NONE, Collections.emptyMap(), new PartsOnDisk())));
         }
 
         synchronized Changes changes(Object source, List<AbstractBounds<PartitionPosition>> ranges)
         {
             return changes.computeIfAbsent(source, key -> lastUsed()).computeIfAbsent(ranges, key -> new Changes());
-        }
-
-        synchronized long count()
-        {
-            long count = 0;
-            for (InMemory ofShard : inMemory.values())
-                count += ofShard.rows.length + ofShard.onDisk.count;
-            for (Map<List<AbstractBounds<PartitionPosition>>, Changes> ofSource : changes.values())
-            {
-                for (Changes ofRanges : ofSource.values())
-                    count += ofRanges.onDisk.count;
-            }
-            return count;
         }
     }
 

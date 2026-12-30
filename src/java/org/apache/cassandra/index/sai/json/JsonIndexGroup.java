@@ -141,6 +141,7 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
     /** Searches don't wait for these, so they don't take the threads of the comparisons. */
     private static final LocalAwareExecutorPlus lister = SharedExecutorPool.SHARED.newExecutor(1, "internal", "JsonIndexLists");
     private static final long MAX_NANOS_FOR_LISTS = TimeUnit.SECONDS.toNanos(1);
+    private static final long MAX_NANOS_FOR_LISTS_OF_COMPACTION = TimeUnit.SECONDS.toNanos(10);
     private static final long NANOS_BETWEEN_FAILED_COMPARISONS = TimeUnit.SECONDS.toNanos(10);
 
     /** Whether the segments are compared in the background, or will be. */
@@ -469,7 +470,7 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
             if (!originals.isEmpty() && !keepsRows(transaction.opType()))
                 withoutPlace.clear();
             else if (!originals.isEmpty())
-                listSkippedParts(writer.descriptor(), originals, Collections.emptyList(), new AtomicLong(MAX_NANOS_FOR_LISTS));
+                listSkippedParts(writer.descriptor(), originals, Collections.emptyList(), new AtomicLong(MAX_NANOS_FOR_LISTS_OF_COMPACTION));
         } : writer -> {});
     }
 
@@ -1345,7 +1346,14 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
 
     private void dropSkippedParts(Set<Descriptor> compacted)
     {
-        int dropped = withoutPlace.drop(segments.keys(compacted));
+        Set<String> keys = segments.keys(compacted);
+        if (keys == null)
+        {
+            withoutPlace.clear();
+            logger.debug("Dropped the lists for all sorts of the JSON index {}, as one of the compacted SSTables {} has no segment", name, compacted);
+            return;
+        }
+        int dropped = withoutPlace.drop(keys);
         if (dropped > 0)
             logger.debug("Dropped the lists for {} sorts of the JSON index {}, as they don't know one of the compacted SSTables {}", dropped, name, compacted);
     }
@@ -1355,7 +1363,7 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
      *
      * @param originals the sstables whose place it takes, none for a flush
      * @param flushed the shards of the memtable
-     * @param nanosLeft how long a flush can take for it, or a compaction can wait for others that change the lists
+     * @param nanosLeft how long it can take
      */
     private void listSkippedParts(Descriptor descriptor, Set<Descriptor> originals, Collection<MemtableDocuments.Shard> flushed, AtomicLong nanosLeft)
     {
@@ -1364,14 +1372,14 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
         boolean isFlush = originals.isEmpty();
         if (!isFlush)
             dropSkippedParts(originals);
-        else if (!areListsKeptUp)
+        else if (!areListsKeptUp || nanosLeft.get() <= 0)
             return;
         long start = nanoTime();
         long end = start + nanosLeft.get();
         long[] unchecked = { 0 };
         SearchLimit work = steps -> {
             // the memtables of all tables wait for a flush
-            if (isFlush && nanoTime() - end > 0)
+            if (nanoTime() - end > 0)
                 throw new AbortedOperationException();
             // looks at all compactions of the node
             unchecked[0] += steps;
@@ -1387,7 +1395,7 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
             while (!(isLocked = listing.tryLock(isFlush ? 0 : 100, TimeUnit.MILLISECONDS)))
             {
                 // the background does it later
-                if (isFlush || nanoTime() - end > 0)
+                if (isFlush || nanoTime() - start > MAX_NANOS_FOR_LISTS)
                     return;
                 work.spend(0);
             }

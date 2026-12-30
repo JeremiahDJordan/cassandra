@@ -627,6 +627,19 @@ final class JsonIndexView implements Closeable
         group.findSkippedParts();
     }
 
+    /**
+     * When an sstable is dropped, the lists go after it has left the table and before its segment does. A search that has the segment without the sstable can have lists that count
+     * on its values. The sources of a compaction are in a view for longer.
+     *
+     * @return {@code null} if there are none, or none for this view
+     */
+    @Nullable
+    PartsWithoutPlace.Lists lists(PartsWithoutPlace parts)
+    {
+        PartsWithoutPlace.Lists lists = parts.lists();
+        return lists == null || !snapshot.covers(fragment.sstables) ? null : lists;
+    }
+
     PartsWithoutPlace.Cache withoutPlace()
     {
         return group.withoutPlace;
