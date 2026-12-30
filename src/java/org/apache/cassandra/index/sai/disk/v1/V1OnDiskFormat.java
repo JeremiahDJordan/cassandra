@@ -52,6 +52,7 @@ import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
 import org.apache.cassandra.index.sai.disk.format.IndexFeatureSet;
 import org.apache.cassandra.index.sai.disk.format.OnDiskFormat;
 import org.apache.cassandra.index.sai.disk.format.Version;
+import org.apache.cassandra.index.sai.disk.vector.VectorMemtableIndex;
 import org.apache.cassandra.index.sai.memory.CompactTextMemtableIndex;
 import org.apache.cassandra.index.sai.memory.MemtableIndex;
 import org.apache.cassandra.index.sai.memory.RowMapping;
@@ -212,16 +213,18 @@ public class V1OnDiskFormat implements OnDiskFormat
         IndexComponents.ForWrite perIndexComponents = indexDescriptor.newPerIndexComponentsForWrite(context);
         MemtableIndex memtableIndex = tracker.opType() == OperationType.FLUSH ? context.getPendingMemtableIndex(tracker) : null;
         // Build the index from the SSTable's rows instead of writing the memtable index if this isn't a flush, the
-        // initial build hasn't started yet, or the components are written in another version than the memtable
-        // index's. A memtable index keeps the version of its memtable, while the components take the table's version
-        // when the flush starts, which differs if the version selected for the keyspace changed at runtime in between.
-        // A memtable index written into components of another version can miss rows, such as an analyzed index across
-        // version ec. A flush without a memtable index has nothing to write.
+        // initial build hasn't started yet, a write to the memtable index failed and it misses a row, or the
+        // components are written in another version than the memtable index's. A memtable index keeps the version of
+        // its memtable, while the components take the table's version when the flush starts, which differs if the
+        // version selected for the keyspace changed at runtime in between. A memtable index written into components
+        // of another version can miss rows, such as an analyzed index across version ec. A flush without a memtable
+        // index has nothing to write.
         if (tracker.opType() != OperationType.FLUSH
             || !index.canFlushFromMemtableIndex()
             || (memtableIndex != null && !perIndexComponents.version().equals(memtableIndex.version()))
             || (memtableIndex instanceof TrieMemtableIndex && ((TrieMemtableIndex) memtableIndex).hasSkippedRemovals())
-            || (memtableIndex instanceof CompactTextMemtableIndex && ((CompactTextMemtableIndex) memtableIndex).hasFailedWrite()))
+            || (memtableIndex instanceof CompactTextMemtableIndex && ((CompactTextMemtableIndex) memtableIndex).hasFailedWrite())
+            || (memtableIndex instanceof VectorMemtableIndex && ((VectorMemtableIndex) memtableIndex).hasFailedWrite()))
         {
             NamedMemoryLimiter limiter = SEGMENT_BUILD_MEMORY_LIMITER;
             logger.debug(index.getIndexContext().logMessage("Starting a compaction index build. Global segment memory usage: {}"),

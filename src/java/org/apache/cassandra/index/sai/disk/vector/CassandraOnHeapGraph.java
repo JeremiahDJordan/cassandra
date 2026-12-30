@@ -175,6 +175,8 @@ public class CassandraOnHeapGraph<T> implements Accountable
     private final InvalidVectorBehavior invalidVectorBehavior;
     private final IntHashSet deletedOrdinals;
     private volatile boolean hasDeletions;
+    // a vector may be missing in the graph, though the postings have it
+    private volatile boolean hasFailedInsert;
     private volatile boolean allVectorsAreUnitLength;
 
     // Held by this object rather than by each thread (as a ThreadLocal would), so request threads cannot keep a
@@ -444,6 +446,7 @@ public class CassandraOnHeapGraph<T> implements Accountable
             }
             catch (Throwable t)
             {
+                hasFailedInsert = true;
                 if (insert != null)
                     insert.abandon();
                 throw t;
@@ -506,7 +509,16 @@ public class CassandraOnHeapGraph<T> implements Accountable
 
     private long insertIntoGraph(int ordinal, VectorFloat<?> vector)
     {
-        long bytesUsed = builder.addGraphNode(ordinal, vector);
+        long bytesUsed;
+        try
+        {
+            bytesUsed = builder.addGraphNode(ordinal, vector);
+        }
+        catch (Throwable t)
+        {
+            hasFailedInsert = true;
+            throw t;
+        }
 
         // If necessary, check if the vector is unit length.
         if (!sourceModel.hasKnownUnitLengthVectors() && allVectorsAreUnitLength)
@@ -514,6 +526,12 @@ public class CassandraOnHeapGraph<T> implements Accountable
                 allVectorsAreUnitLength = false;
 
         return bytesUsed;
+    }
+
+    /** Whether adding a vector failed, so that the graph can't be written. */
+    public boolean hasFailedInsert()
+    {
+        return hasFailedInsert;
     }
 
     public Collection<T> keysFromOrdinal(int node)
@@ -1358,21 +1376,26 @@ public class CassandraOnHeapGraph<T> implements Accountable
         }
 
         /**
-         * Does the insert for the write that added the vector, once the vector has its ordinal. The flush does the
-         * inserts that writes left with {@link #runAtFlush}, after them, so an insert never runs in two threads.
+         * Does the insert for the write that added the vector, once the vector has its ordinal. If it fails, the vector
+         * stays pending, so that searches of the memtable find it. The flush does the inserts that writes left with
+         * {@link #runAtFlush}, after them, so an insert never runs in two threads.
          *
          * @return the bytes the insert added to the graph
          */
         private long run()
         {
+            long bytesUsed;
             try
             {
-                return graph.insertIntoGraph(postings.getOrdinal(), vector);
+                bytesUsed = graph.insertIntoGraph(postings.getOrdinal(), vector);
             }
-            finally
+            catch (Throwable t)
             {
-                done();
+                graph.hasFailedInsert = true;
+                throw t;
             }
+            done();
+            return bytesUsed;
         }
 
         /**

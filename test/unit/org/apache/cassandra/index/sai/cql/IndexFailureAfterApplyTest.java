@@ -169,7 +169,7 @@ public class IndexFailureAfterApplyTest extends SAITester
 
     /**
      * The graph insert of the first new vector of a write ends with an OutOfMemoryError: the write fails with it at
-     * once, and the flush does the insert of its other new vector.
+     * once, and the flush indexes the rows of both of its new vectors.
      */
     @Test
     public void testVectorGraphInsertOutOfMemoryError() throws Throwable
@@ -216,7 +216,6 @@ public class IndexFailureAfterApplyTest extends SAITester
             assertEquals(memtable, 1, inserts.get());
 
             flush();
-            assertEquals(memtable, 2, inserts.get());
             assertRowsIgnoringOrder(execute("SELECT ck FROM %s ORDER BY v ANN OF [1, 2] LIMIT 2"), row(1), row(2));
         }
     }
