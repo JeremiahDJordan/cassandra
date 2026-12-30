@@ -1318,6 +1318,27 @@ public class RowIndexTest extends JsonIndexTester
             assertRows(search("{\"filter\": {\"a\": 1, \"b\": {\"$ne\": 2}}, \"sort\": {\"$vector\": [1.0, 1.0]}}"), row(1), row(3), row(7), row(9), row(13), row(15), row(19));
         });
     }
+    @Test
+    public void testVectorSearchWithMissingValueInSeveralSSTables() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int, v vector<float, 2>)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        createIndex("CREATE CUSTOM INDEX ON %s (v) USING 'StorageAttachedIndex'");
+        for (int id = 0; id < 100; id++)
+            execute("INSERT INTO %s (id, a, v) VALUES (" + id + ", " + (id % 10 == 3 ? "null" : "1") + ", [" + id + ".0, 1.0])");
+        flush();
+        for (int id = 0; id < 90; id++)
+            execute("UPDATE %s SET b = 1 WHERE id = ?", id);
+        execute("DELETE a FROM %s WHERE id = 50");
+        beforeAndAfterFlushAndCompaction(() -> {
+            assertRows(execute("SELECT count(*) FROM %s WHERE expr(" + index + ", '{\"filter\": {\"a\": {\"$exists\": false}}}')"), row(11L));
+            assertRowsIgnoringOrder(search("{\"filter\": {\"a\": {\"$exists\": false}}, \"sort\": {\"$vector\": [100.0, 1.0]}}"),
+                                    row(93), row(83), row(73), row(63), row(53), row(50), row(43), row(33), row(23), row(13));
+            assertRowsIgnoringOrder(search("{\"filter\": {\"a\": {\"$exists\": false}, \"b\": 1}, \"sort\": {\"$vector\": [100.0, 1.0]}}"),
+                                    row(83), row(73), row(63), row(53), row(50), row(43), row(33), row(23), row(13), row(3));
+        });
+    }
 
     /**
      * An update of other columns doesn't change the place of a row, so it isn't read for it.
@@ -1639,6 +1660,67 @@ public class RowIndexTest extends JsonIndexTester
         });
     }
 
+    @Test
+    public void testReadsOfMissingValueWithOtherCondition() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int, c int)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        for (int id = 0; id < 500; id++)
+            execute("INSERT INTO %s (id, b) VALUES (?, ?)", id, id < 25 ? 1 : 0);
+        for (int id = 500; id < 1000; id++)
+            execute("INSERT INTO %s (id, a, b) VALUES (?, 1, ?)", id, id < 530 ? 1 : 0);
+        flush();
+        for (int id = 500; id < 1000; id++)
+            execute("UPDATE %s SET c = 1 WHERE id = ?", id);
+        flush();
+        for (int id = 500; id < 1000; id++)
+            execute("UPDATE %s SET c = 2 WHERE id = ?", id);
+        // the parts in the sstable and in the memtable are counted, so that there seem to be no rows but those of several parts
+        int beforeMin = DividedRows.minMatches;
+        DividedRows.minMatches = 20;
+        Injections.Counter reads = Injections.newCounter("rowsTested")
+                                             .add(InvokePointBuilder.newInvokePoint().onClass(org.apache.cassandra.index.json.JsonExpression.class.getName()).onMethod("isSatisfiedBy").atEntry())
+                                             .build();
+        Injections.inject(reads);
+        try
+        {
+            assertThat(execute("SELECT id FROM %s WHERE expr(" + index + ", '{\"filter\": {\"a\": {\"$exists\": false}, \"b\": 1}}') LIMIT 100").size()).isEqualTo(25);
+            assertThat(reads.get()).isGreaterThanOrEqualTo(25).isLessThan(100);
+        }
+        finally
+        {
+            DividedRows.minMatches = beforeMin;
+            Injections.deleteAll();
+        }
+    }
+    @Test
+    public void testLookUpsOfMissingValueInRankedSearch() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int, title text)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "' WITH OPTIONS = {'text_paths': 'title'}");
+        int rows = 3000;
+        for (int id = 0; id < rows; id++)
+            execute("INSERT INTO %s (id, title) VALUES (?, 'red')", id);
+        flush();
+        for (int id = 0; id < rows; id++)
+            execute("UPDATE %s SET b = 1 WHERE id = ?", id);
+        flush();
+        Injections.Counter lookups = Injections.newCounter("rankedLookups")
+                                               .add(InvokePointBuilder.newInvokePoint().onClass(DividedRows.class.getName()).onMethod("haveValue").atEntry())
+                                               .build();
+        Injections.inject(lookups);
+        try
+        {
+            assertThat(execute("SELECT id FROM %s WHERE expr(" + index + ", '{\"filter\": {\"a\": {\"$exists\": false}}, \"sort\": {\"title\": \"red\"}}') LIMIT 50").size()).isEqualTo(50);
+            assertThat(lookups.get()).isLessThan(50);
+        }
+        finally
+        {
+            Injections.deleteAll();
+        }
+    }
     /**
      * The segments of an index would still have the old values of a column that comes back.
      */

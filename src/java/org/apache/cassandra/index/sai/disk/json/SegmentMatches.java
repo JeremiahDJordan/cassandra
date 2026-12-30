@@ -243,8 +243,8 @@ final class SegmentMatches implements Closeable
             case NOT:
                 SegmentMatches others = new SegmentMatches(segment, condition.members.get(0), cursor, segment.documents(), runs, work);
                 members.add(others);
-                // a document can be counted twice among the others, which is usual for the words of a text, and the size of a range is an estimate
-                count = others.isEmpty() || others.condition.hasWords() ? segment.documents() : segment.documents() == 0 ? 0 : Math.max(1, segment.documents() - others.count);
+                // a document can be counted twice among the others, which is usual for the words of a text, the size of a range is an estimate, and that of listed rows a bound
+                count = others.isEmpty() || others.condition.hasWords() || others.condition.kind == SegmentCondition.Kind.ROWS ? segment.documents() : segment.documents() == 0 ? 0 : Math.max(1, segment.documents() - others.count);
                 break;
             case TEXT:
                 long expected = segment.readText(text -> text.expectedRows(condition.text, condition.work));

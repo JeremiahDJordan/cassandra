@@ -24,6 +24,7 @@ import java.util.Arrays;
 import java.util.BitSet;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
@@ -52,6 +53,7 @@ import org.apache.cassandra.index.sai.disk.json.KeyedRows;
 import org.apache.cassandra.index.sai.disk.json.ListedRows;
 import org.apache.cassandra.index.sai.disk.json.MemorySearch;
 import org.apache.cassandra.index.sai.disk.json.RowSearch;
+import org.apache.cassandra.index.sai.disk.json.RowSet;
 import org.apache.cassandra.index.sai.disk.json.SegmentCondition;
 import org.apache.cassandra.index.sai.disk.json.SegmentReader;
 import org.apache.cassandra.index.sai.disk.json.TableRows;
@@ -137,6 +139,11 @@ final class DividedRows
     private final int[][] candidates;
     /** The memory of what is held only until some rows are found is counted for it. */
     private final Object temporary = new Object();
+    /** For paths the conditions that a part has a value there and that it can take one away. */
+    private final Map<List<String>, List<SegmentCondition>> conditionsOfValues = new HashMap<>();
+    /** The rows of each shard that match such a condition, which are asked for with a few keys at a time. */
+    private final Map<SegmentCondition, RowSet[]> matchingInMemory = new IdentityHashMap<>();
+    private long bytesInMemory;
     /** The rows that {@link #forEachWithoutPlace} has given, whose parts have no other place. */
     private final Set<RowKey> given = new HashSet<>();
 
@@ -352,8 +359,10 @@ final class DividedRows
                 next = divided.firstFrom(next + 1);
             }
             int[] listed = rows.toArray();
+            // a search with a test for each row asks for those again that had none
+            if (from != end || found.length > 0)
+                start = from;
             found = Arrays.copyOf(listed, keepWithValue(listed, listed.length));
-            start = from;
             end = next;
         }
 
@@ -758,7 +767,7 @@ final class DividedRows
     private Values[] values(List<RowKey> keys, List<String> paths) throws IOException
     {
         BitSet deleted = new BitSet();
-        BitSet[][] parts = matchingParts(keys, List.of(hasValue(paths), canTakeAway(paths)), deleted);
+        BitSet[][] parts = matchingParts(keys, conditionsOfValues.computeIfAbsent(paths, key -> List.of(hasValue(key), canTakeAway(key))), deleted);
         Values[] values = new Values[keys.size()];
         for (int i = 0; i < values.length; i++)
         {
@@ -1248,7 +1257,9 @@ final class DividedRows
     {
         if (!isCandidate(source, row) || !isFirst(source, row))
             return;
-        given.add(sources.get(source).rowKey(row));
+        // a shard can have several versions of a row
+        if (!given.add(sources.get(source).rowKey(row)))
+            return;
         if ((given.size() & ROWS_BETWEEN_CHECKS - 1) == 0)
             work.hold(this, given, (long) BYTES_OF_A_KEY * given.size());
         consumer.accept(sources.get(source), row);
@@ -1448,10 +1459,17 @@ final class DividedRows
             return matching;
         if (sources.get(source) instanceof JsonIndexView.Shard)
         {
-            RowIterator found = view.searchedShard(source - view.segments().size()).rows(List.of(condition), true, work).iterator();
-            for (int row = found.next(); row != RowIterator.END; row = found.next())
+            RowSet[] ofShards = matchingInMemory.computeIfAbsent(condition, key -> new RowSet[view.shards().size()]);
+            int shard = source - view.segments().size();
+            if (ofShards[shard] == null)
             {
-                if (Arrays.binarySearch(rows, row) >= 0)
+                ofShards[shard] = view.searchedShard(shard).rows(List.of(condition), true, work);
+                bytesInMemory += ofShards[shard].bytes();
+                work.hold(this, matchingInMemory, bytesInMemory);
+            }
+            for (int row : rows)
+            {
+                if (ofShards[shard].contains(row))
                     matching.add(row);
             }
             return matching;

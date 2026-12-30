@@ -264,12 +264,20 @@ public final class RowSet
         return size;
     }
 
+    /**
+     * @return about how much memory it takes
+     */
+    public long bytes()
+    {
+        return bits != null ? (long) Long.BYTES * bits.getBits().length : (long) Integer.BYTES * list.length;
+    }
+
     public boolean isEmpty()
     {
         return size == 0;
     }
 
-    boolean contains(int row)
+    public boolean contains(int row)
     {
         return bits != null ? row < rowCount && bits.get(row) : Arrays.binarySearch(list, 0, size, row) >= 0;
     }
