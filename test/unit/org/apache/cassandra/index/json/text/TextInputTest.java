@@ -436,6 +436,43 @@ public class TextInputTest
         }
     }
 
+    /**
+     * A search that goes through one path after the other holds the lists of one of them.
+     */
+    @Test
+    public void testChunksOfASearchOfOnePath() throws Exception
+    {
+        assumeTrue(way == Way.CACHED);
+        int rows = 20_000;
+        TextPaths paths = Texts.paths("whitespace", "a", "b");
+        TextBatch batch = new TextBatch(paths);
+        for (int row = 0; row < rows; row++)
+        {
+            String text = IntStream.range(0, 40).filter(word -> random.nextInt(4) == 0).mapToObj(word -> " co" + word).collect(Collectors.joining());
+            batch.add(row, Texts.document(paths, "{\"a\": \"every" + text + "\", \"b\": \"every" + text + "\"}"));
+        }
+        SegmentFiles files = new SegmentFiles();
+        TextSegmentWriter.write(files, paths, rows, CheckedSources.of(List.of(batch), steps -> {}), List.of(row -> row), steps -> {});
+        try (TextSegment segment = TextSegment.open(files, paths))
+        {
+            long ofOne = Math.max(heldBySearch(segment, paths, Map.of("a", 1f)), heldBySearch(segment, paths, Map.of("b", 1f)));
+            assertThat(ofOne).isGreaterThan(40 * PAGE);
+            assertThat(heldBySearch(segment, paths, Map.of("a", 1f, "b", 1f))).isLessThan(ofOne * 5 / 4);
+        }
+    }
+
+    private long heldBySearch(TextSegment segment, TextPaths paths, Map<String, Float> weights) throws Exception
+    {
+        TextQuery query = paths.query("every co", weights, new TextQuery.Options(false, 0, 0, false, true, 100, false, 0, true));
+        RankedText ranked = RankedText.of(query, TextStatistics.of(query, List.of(segment), steps -> {}), false);
+        long[] held = new long[1];
+        segment.ranked(ranked, null, new SearchArrays()).best(segment.rows(), null, null, new WorstScore(), steps -> {
+            cache.clear();
+            held[0] = Math.max(held[0], BufferPools.forChunkCache().usedSizeInBytes());
+        });
+        return held[0];
+    }
+
     private static List<Integer> found(ScoredRows rows) throws IOException
     {
         List<Integer> found = new ArrayList<>();

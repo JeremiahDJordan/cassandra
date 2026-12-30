@@ -205,7 +205,7 @@ public class StartCountsTest
         int known = 0;
         for (int round = 0; round < 120; round++)
         {
-            TextQuery query = paths.query("co", Map.of("a", 2f, "b", 1f), new TextQuery.Options(true, 0, 1, false, true, null, round % 3 == 0, 0));
+            TextQuery query = paths.query("co", Map.of("a", 2f, "b", 1f), new TextQuery.Options(true, 0, 1, false, true, null, round % 3 == 0, 0, false));
             assertThat(query.hasStoredCounts()).isTrue();
             int words = 1 + random.nextInt(round % 2 == 0 ? 12 : round % 4 == 1 ? 200 : 1500);
             // in some rounds each part has its own frequent words

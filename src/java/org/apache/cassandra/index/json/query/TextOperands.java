@@ -59,9 +59,10 @@ final class TextOperands
     private static final String CROSS_FIELDS = "cross_fields";
     /** The default. */
     private static final String BEST_FIELDS_PER_WORD = "best_fields_per_word";
+    private static final String BEST_FIELDS = "best_fields";
     private static final String MOST_FIELDS = "most_fields";
     private static final String TIE_BREAKER = "tie_breaker";
-    private static final List<String> TYPES = List.of(BEST_FIELDS_PER_WORD, CROSS_FIELDS, MOST_FIELDS);
+    private static final List<String> TYPES = List.of(BEST_FIELDS_PER_WORD, CROSS_FIELDS, BEST_FIELDS, MOST_FIELDS);
     private static final String SLOP = "slop";
     private static final Set<String> PHRASE_KEYS = Set.of(QUERY, SLOP);
     private static final String LIKE = "like";
@@ -94,7 +95,7 @@ final class TextOperands
         for (String path : name.split(",", -1))
             addPath(weights, path.trim(), 1, position);
         if (operand.kind() == Kind.STRING)
-            return new Filter.TextMatch(name, query(((TextValue) operand).text(), weights, true, 0, 0, false, false, null, false, 0, position), isNegated);
+            return new Filter.TextMatch(name, query(((TextValue) operand).text(), weights, true, 0, 0, false, false, null, false, 0, false, position), isNegated);
 
         if (operand.kind() == Kind.OBJECT && ((ObjectValue) operand).get(LIKE) != null)
             return new Filter.TextMatch(name, wordLike((ObjectValue) operand, weights.keySet(), position), isNegated);
@@ -157,7 +158,7 @@ final class TextOperands
     {
         Map<String, Float> weights = new LinkedHashMap<>();
         addPath(weights, path, 1, position);
-        return new SortOrder(query(((TextValue) text).text(), weights, false, 0, 0, false, false, null, false, 0, position));
+        return new SortOrder(query(((TextValue) text).text(), weights, false, 0, 0, false, false, null, false, 0, false, position));
     }
 
     SortOrder search(JsonValue operand, ValuePath position) throws InvalidExpressionException
@@ -247,6 +248,8 @@ final class TextOperands
         }
         if (tieBreaker == null)
             return 0;
+        if (type.equals(BEST_FIELDS))
+            throw QueryExpressionParser.unsupported("a " + TIE_BREAKER + " with \"" + BEST_FIELDS + '"', position.member(TIE_BREAKER));
         float share = weight(tieBreaker, position.member(TIE_BREAKER));
         if (!(share >= 0 && share <= 1))
             throw InvalidExpressionException.at(position.member(TIE_BREAKER), "Not from 0 to 1");
@@ -295,16 +298,16 @@ final class TextOperands
         String type = type(members, position);
         return query(text(members.get(QUERY), position.member(QUERY)), weights, isAll, maxEdits, prefixLength, areEditsExact, hasPrefix,
                      members.get(MAX_EXPANSIONS) == null ? null : integer(members, MAX_EXPANSIONS, 0, position), type.equals(CROSS_FIELDS),
-                     shareOfOtherPaths(members, type, isAll, position), position);
+                     shareOfOtherPaths(members, type, isAll, position), type.equals(BEST_FIELDS), position);
     }
 
     private TextQuery query(String text, Map<String, Float> weights, boolean isAll, int maxEdits, int prefixLength, boolean areEditsExact, boolean hasPrefix,
-                            @Nullable Integer maxExpansions, boolean isCrossFields, float shareOfOtherPaths, ValuePath position) throws InvalidExpressionException
+                            @Nullable Integer maxExpansions, boolean isCrossFields, float shareOfOtherPaths, boolean isOfOnePath, ValuePath position) throws InvalidExpressionException
     {
         try
         {
             return paths.query(text, Collections.unmodifiableMap(weights),
-                               new TextQuery.Options(isAll, maxEdits, prefixLength, areEditsExact, hasPrefix, maxExpansions, isCrossFields, shareOfOtherPaths));
+                               new TextQuery.Options(isAll, maxEdits, prefixLength, areEditsExact, hasPrefix, maxExpansions, isCrossFields, shareOfOtherPaths, isOfOnePath));
         }
         catch (InvalidTextQueryException e)
         {

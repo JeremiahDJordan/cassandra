@@ -738,8 +738,13 @@ public final class TextPaths implements AutoCloseable
         markTyped(terms);
         List<WordInForms> words = new ArrayList<>();
         align(terms, Collections.emptyList(), true, words);
-        return new TextQuery(Arrays.copyOf(places, size), Arrays.copyOf(weightOf, size), Arrays.copyOf(fieldOf, size), ofMembers(wordsOfQuery(words, options), members),
-                             options.isAll, options.maxExpansions, options.isCrossFields, weights.size() == 1 ? 0 : options.shareOfOtherPaths);
+        List<TextQuery.Word> all = ofMembers(wordsOfQuery(words, options), members);
+        int wordCount = 0;
+        for (TextQuery.Word word : all)
+            wordCount += word.isAlternative() ? 0 : 1;
+        // the best path of a single word is the best one of all
+        return new TextQuery(Arrays.copyOf(places, size), Arrays.copyOf(weightOf, size), Arrays.copyOf(fieldOf, size), all, options.isAll, options.maxExpansions,
+                             options.isCrossFields, weights.size() == 1 ? 0 : options.shareOfOtherPaths, options.isOfOnePath && weights.size() > 1 && wordCount > 1);
     }
 
     /**

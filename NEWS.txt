@@ -922,6 +922,8 @@ New features
       With "tie_breaker", from 0 to 1, the other paths of a word add that part of what they would add as its best one. The
       default is 0. "type": "most_fields" adds up all paths in full, for a text that is indexed in several ways, and takes
       no "tie_breaker" and no search for all words.
+      With "best_fields" a document has the score of one path, the one where all words together add the most, and in a search
+      for all words this path has to have each of them. It takes no "tie_breaker".
       A {"$date": ...}, a {"$uuid": "..."} and an {"$objectId": "..."} are types of their own, so a string with the same text
       isn't equal to them, and "$like" and "$fuzzy" don't find them. A UUID that a client writes as a plain string stays a
       string, and is found with a string. UUIDs, and object ids after them, are sorted between arrays and booleans.

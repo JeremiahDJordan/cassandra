@@ -18,6 +18,7 @@ package org.apache.cassandra.index.json.text;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
 import java.util.TreeSet;
@@ -64,32 +65,43 @@ final class MemoryRanking implements RankedSegment
     {
         int rows = text.rows();
         MemoryWord.Steps steps = new MemoryWord.Steps(work);
-        List<MemoryWord> words = new ArrayList<>(ranked.wordCount());
+        // more than one if a row has the score of its best path
+        List<List<MemoryWord>> searches = new ArrayList<>(1);
         if (ranked.isOfAllStartedWords())
         {
             MemoryWord word = new MemoryWord(text, rows, ranked, false, SearchSteps.RANKED_ENTRY, steps);
             text.addStartedWords(ranked, rows, worst.get(), word, work);
-            words.add(word);
+            searches.add(Collections.singletonList(word));
         }
         else
         {
-            for (List<RankedText.Term> all : ranked.termsIn(text, work))
+            for (List<List<RankedText.Term>> search : ranked.ofEachPath(ranked.termsIn(text, work)))
             {
-                ranked.visitParts(all, RankedText.Term::field, (terms, factor, isShare) -> {
-                    MemoryWord word = new MemoryWord(text, rows, ranked, isShare, SearchSteps.RANKED_ENTRY, steps);
-                    for (RankedText.Term term : terms)
-                        word.add(term.path(), term.bytes(), term.weight() * factor);
-                    words.add(word);
-                });
+                List<MemoryWord> words = new ArrayList<>(search.size());
+                for (List<RankedText.Term> all : search)
+                {
+                    ranked.visitParts(all, RankedText.Term::field, (terms, factor, isShare) -> {
+                        MemoryWord word = new MemoryWord(text, rows, ranked, isShare, SearchSteps.RANKED_ENTRY, steps);
+                        for (RankedText.Term term : terms)
+                            word.add(term.path(), term.bytes(), term.weight() * factor);
+                        words.add(word);
+                    });
+                }
+                words.sort(Comparator.comparingLong(MemoryWord::expectedRows));
+                searches.add(words);
             }
         }
-        words.sort(Comparator.comparingLong(MemoryWord::expectedRows));
 
-        long matching = ranked.isAll() ? rows : 0;
-        for (MemoryWord word : words)
+        long matching = 0;
+        for (List<MemoryWord> words : searches)
         {
-            if (!word.isShare())
-                matching = ranked.isAll() ? Math.min(matching, word.expectedRows()) : matching + word.expectedRows();
+            long ofSearch = ranked.isAll() ? rows : 0;
+            for (MemoryWord word : words)
+            {
+                if (!word.isShare())
+                    ofSearch = ranked.isAll() ? Math.min(ofSearch, word.expectedRows()) : ofSearch + word.expectedRows();
+            }
+            matching += ofSearch;
         }
         RowIterator filtered = matching > 1 && filter != null && filter.costOfRows() <= matching / 2 ? filter.rows() : null;
         // versions of a row with the same score are there once, as they would take the places of other rows
@@ -99,9 +111,11 @@ final class MemoryRanking implements RankedSegment
         int accepted = -1;
         while (limit > 0)
         {
-            if (words.size() == 1)
-                words.get(0).needsPart(best.size() < limit ? worst.get() : Math.max(worst.get(), best.last().score));
-            int row = MemoryWord.advance(words, ranked.isAll(), next);
+            if (searches.size() == 1 && searches.get(0).size() == 1)
+                searches.get(0).get(0).needsPart(best.size() < limit ? worst.get() : Math.max(worst.get(), best.last().score));
+            int row = RowIterator.END;
+            for (int i = 0; i < searches.size(); i++)
+                row = Math.min(row, MemoryWord.advance(searches.get(i), ranked.isAll(), next));
             if (row >= end)
                 break;
             next = row + 1;
@@ -115,7 +129,7 @@ final class MemoryRanking implements RankedSegment
                     continue;
                 }
             }
-            float score = (float) score(words, row);
+            float score = (float) score(searches, row);
             if (score < worst.get() || after != null && (score > after.score() || score == after.score() && !after.isAfter(row)))
                 continue;
             Hit hit = new Hit(row, score);
@@ -138,15 +152,25 @@ final class MemoryRanking implements RankedSegment
     /**
      * @return the exact sum, see {@link RankedText}
      */
-    private static double score(List<MemoryWord> words, int row)
+    private double score(List<List<MemoryWord>> searches, int row)
     {
-        double sum = 0;
-        for (int i = 0; i < words.size(); i++)
+        double best = 0;
+        for (int i = 0; i < searches.size(); i++)
         {
-            if (words.get(i).row() == row)
-                sum += words.get(i).part();
+            List<MemoryWord> words = searches.get(i);
+            double sum = 0;
+            boolean hasAll = true;
+            for (int j = 0; j < words.size(); j++)
+            {
+                if (words.get(j).row() == row)
+                    sum += words.get(j).part();
+                else
+                    hasAll &= words.get(j).isShare();
+            }
+            if (hasAll || !ranked.isAll())
+                best = Math.max(best, sum);
         }
-        return sum;
+        return best;
     }
 
     private static final class Hits implements ScoredRows

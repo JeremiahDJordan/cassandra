@@ -79,10 +79,11 @@ public final class TextQuery
         final int maxExpansions;
         final boolean isCrossFields;
         final float shareOfOtherPaths;
+        final boolean isOfOnePath;
 
         public Options(boolean isAll, int maxEdits, int prefixLength, boolean hasPrefix, @Nullable Integer maxExpansions) throws InvalidTextQueryException
         {
-            this(isAll, maxEdits, prefixLength, false, hasPrefix, maxExpansions, false, 0);
+            this(isAll, maxEdits, prefixLength, false, hasPrefix, maxExpansions, false, 0, false);
         }
 
         /**
@@ -95,9 +96,10 @@ public final class TextQuery
          * {@code null} for the default
          * @param isCrossFields whether a word is equally rare at all paths, by the largest of its counts there, and not by the one of each path
          * @param shareOfOtherPaths from 0 to 1, the part of what a word adds at a path that isn't its best one that counts too
+         * @param isOfOnePath whether a document has the score of its best path, which needs all words itself if all are needed
          */
         public Options(boolean isAll, int maxEdits, int prefixLength, boolean areEditsExact, boolean hasPrefix, @Nullable Integer maxExpansions,
-                       boolean isCrossFields, float shareOfOtherPaths) throws InvalidTextQueryException
+                       boolean isCrossFields, float shareOfOtherPaths, boolean isOfOnePath) throws InvalidTextQueryException
         {
             check("number of edits", maxEdits, 0, StringPattern.MAX_EDITS);
             check("length of the prefix", prefixLength, 0, MAX_PREFIX_LENGTH);
@@ -111,6 +113,7 @@ public final class TextQuery
             this.maxExpansions = maxExpansions == null ? 0 : maxExpansions;
             this.isCrossFields = isCrossFields;
             this.shareOfOtherPaths = shareOfOtherPaths;
+            this.isOfOnePath = isOfOnePath;
         }
 
         private static void check(String what, int value, int min, int max) throws InvalidTextQueryException
@@ -542,15 +545,16 @@ public final class TextQuery
     private final int maxExpansions;
     private final boolean isCrossFields;
     private final float shareOfOtherPaths;
+    private final boolean isOfOnePath;
     /** Of the defaults, so that a client that has given no number gets no error for too many lists. */
     private final double shareOfDefaults;
 
     TextQuery(int[] paths, float[] weights, List<Word> words, boolean isAll, int maxExpansions)
     {
-        this(paths, weights, new int[paths.length], words, isAll, maxExpansions, false, 0);
+        this(paths, weights, new int[paths.length], words, isAll, maxExpansions, false, 0, false);
     }
 
-    TextQuery(int[] paths, float[] weights, int[] fields, List<Word> words, boolean isAll, int maxExpansions, boolean isCrossFields, float shareOfOtherPaths)
+    TextQuery(int[] paths, float[] weights, int[] fields, List<Word> words, boolean isAll, int maxExpansions, boolean isCrossFields, float shareOfOtherPaths, boolean isOfOnePath)
     {
         this.paths = paths;
         this.weights = weights;
@@ -560,6 +564,7 @@ public final class TextQuery
         this.maxExpansions = maxExpansions;
         this.isCrossFields = isCrossFields;
         this.shareOfOtherPaths = shareOfOtherPaths;
+        this.isOfOnePath = isOfOnePath;
         long ofTerms = 0;
         long ofPatterns = 0;
         for (Word word : words)
@@ -628,6 +633,14 @@ public final class TextQuery
     public float shareOfOtherPaths()
     {
         return shareOfOtherPaths;
+    }
+
+    /**
+     * @return whether a document has the score of its best path, which needs all words itself if all are needed
+     */
+    public boolean isOfOnePath()
+    {
+        return isOfOnePath;
     }
 
     /**
@@ -876,6 +889,7 @@ public final class TextQuery
             out.writeBoolean(query.isAll);
             out.writeBoolean(query.isCrossFields);
             out.writeFloat(query.shareOfOtherPaths);
+            out.writeBoolean(query.isOfOnePath);
             out.writeUnsignedVInt32(query.maxExpansions);
             out.writeUnsignedVInt32(query.paths.length);
             for (int i = 0; i < query.paths.length; i++)
@@ -895,6 +909,7 @@ public final class TextQuery
             boolean isAll = in.readBoolean();
             boolean isCrossFields = in.readBoolean();
             float shareOfOtherPaths = readShare(in);
+            boolean isOfOnePath = in.readBoolean();
             int maxExpansions = CheckedInput.readNumber(in, MAX_EXPANSIONS);
             int[] paths = new int[CheckedInput.readCount(in, MAX_FIELDS)];
             float[] weights = new float[paths.length];
@@ -909,13 +924,13 @@ public final class TextQuery
             List<Word> words = new ArrayList<>(wordCount);
             for (int i = 0; i < wordCount; i++)
                 words.add(Word.deserialize(in));
-            return new TextQuery(paths, weights, fields, words, isAll, maxExpansions, isCrossFields, shareOfOtherPaths);
+            return new TextQuery(paths, weights, fields, words, isAll, maxExpansions, isCrossFields, shareOfOtherPaths, isOfOnePath);
         }
 
         @Override
         public long serializedSize(TextQuery query, int version)
         {
-            long size = TypeSizes.sizeof(query.isAll) + TypeSizes.sizeof(query.isCrossFields) + TypeSizes.sizeof(query.shareOfOtherPaths) + TypeSizes.sizeofUnsignedVInt(query.maxExpansions)
+            long size = TypeSizes.sizeof(query.isAll) + TypeSizes.sizeof(query.isCrossFields) + TypeSizes.sizeof(query.shareOfOtherPaths) + TypeSizes.sizeof(query.isOfOnePath) + TypeSizes.sizeofUnsignedVInt(query.maxExpansions)
                         + TypeSizes.sizeofUnsignedVInt(query.paths.length) + TypeSizes.sizeofUnsignedVInt(query.words.size());
             for (int i = 0; i < query.paths.length; i++)
                 size += TypeSizes.sizeofUnsignedVInt(query.paths[i]) + TypeSizes.sizeof(query.weights[i]) + TypeSizes.sizeofUnsignedVInt(query.fields[i]);

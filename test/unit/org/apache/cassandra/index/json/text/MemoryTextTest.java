@@ -372,9 +372,15 @@ public class MemoryTextTest
         return Math.max(ofA.length(), ofB.length()) == 1 || ofA.length() == 2 && new StringBuilder(ofA).reverse().toString().equals(ofB);
     }
 
-    private static TextQuery.Options options(boolean isAll) throws InvalidTextQueryException
+    private TextQuery.Options options(boolean isAll) throws InvalidTextQueryException
     {
-        return new TextQuery.Options(isAll, 0, 0, false, 1);
+        return options(isAll, false, 1);
+    }
+
+    private TextQuery.Options options(boolean isAll, boolean hasPrefix, int maxExpansions) throws InvalidTextQueryException
+    {
+        int way = random.nextInt(4);
+        return new TextQuery.Options(isAll, 0, 0, false, hasPrefix, maxExpansions, false, way == 1 ? 0.4f : way == 2 ? 1 : 0, way == 3);
     }
 
     /**
@@ -396,7 +402,7 @@ public class MemoryTextTest
             return paths.query(words, weights, options(random.nextBoolean()));
         // hundreds of words begin with one of these
         String start = "é" + (random.nextBoolean() ? "1" : Integer.toString(random.nextInt(36), 36));
-        return paths.query(random.nextBoolean() ? start : words + ' ' + start, weights, new TextQuery.Options(random.nextBoolean(), 0, 0, true, 1 + random.nextInt(200)));
+        return paths.query(random.nextBoolean() ? start : words + ' ' + start, weights, options(random.nextBoolean(), true, 1 + random.nextInt(200)));
     }
 
     private boolean matches(TextQuery query, int row)
@@ -546,8 +552,8 @@ public class MemoryTextTest
             for (int row = 0; row < rows; row++)
             {
                 float score = scorer.score(document(texts.get(row)));
-                // of the words that begin with the last one only the best are looked for
-                if (query.words().stream().allMatch(word -> word.pattern() == null))
+                // of the words that begin with the last one only the best are looked for, and all words can be needed at one path
+                if (query.words().stream().allMatch(word -> word.pattern() == null) && !(query.isOfOnePath() && query.isAll()))
                     assertEquals(matches(query, row), !Float.isNaN(score));
                 if (!Float.isNaN(score) && (!hasFilter || accepted[row]))
                     scores.put(row, score);
@@ -592,6 +598,25 @@ public class MemoryTextTest
                 };
             }
         }
+    }
+
+    /**
+     * A path that lacks a word adds nothing in a search for all words, also if it is the better one for the other word.
+     */
+    @Test
+    public void testAllWordsAtOnePath() throws Exception
+    {
+        TextPaths paths = Texts.paths("whitespace", "a", "b");
+        List<TextDocument> documents = List.of(Texts.document(paths, "{\"b\": \"shoes\"}"), Texts.document(paths, "{\"a\": \"red shoes\", \"b\": \"red red\"}"));
+        MemoryText two = new MemoryText(paths);
+        documents.forEach(two::add);
+        TextQuery query = paths.query("red shoes", Map.of("a", 1f, "b", 50f), new TextQuery.Options(true, 0, 0, false, false, null, false, 0, true));
+        RankedText ranked = RankedText.of(query, TextStatistics.of(query, List.of(two), NO_LIMIT), false);
+        ScoredRows found = two.ranked(ranked, Integer::compare).best(3, null, null, new WorstScore(), NO_LIMIT);
+        assertTrue(found.next());
+        assertEquals(1, found.row());
+        assertEquals(new TextScorer(ranked).score(documents.get(1)), found.score(), 0);
+        assertFalse(found.next());
     }
 
     /**

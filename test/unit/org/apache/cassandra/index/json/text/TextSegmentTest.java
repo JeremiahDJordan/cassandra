@@ -951,7 +951,7 @@ public class TextSegmentTest
             batch.add(words + 2, Texts.document(paths, "{\"" + best + "\": \"x\"}"));
             try (TextSegment segment = write(batch.rows(), List.of(batch), List.of(row -> row)))
             {
-                RankedText ranked = ranked(paths.query("x", Map.of(best, 4f, other, 1f), new TextQuery.Options(true, 0, 1, false, true, null, true, 0)), true, segment);
+                RankedText ranked = ranked(paths.query("x", Map.of(best, 4f, other, 1f), new TextQuery.Options(true, 0, 1, false, true, null, true, 0, false)), true, segment);
                 TextScorer scorer = new TextScorer(ranked);
                 assertThat(hits(segment.ranked(ranked, null, arrays).best(1, null, null, new WorstScore(), UNLIMITED)))
                           .containsExactly(new Hit(words + 2, scorer.score(Texts.document(paths, "{\"" + best + "\": \"x\"}"))));
@@ -1607,14 +1607,15 @@ public class TextSegmentTest
         }
         try (TextSegment segment = write(rows, List.of(batch), List.of(row -> row)))
         {
-            for (int i = 0; i < 600; i++)
+            for (int i = 0; i < 900; i++)
             {
                 String text = IntStream.range(0, 1 + random.nextInt(8)).mapToObj(word -> "w" + (int) Math.pow(2, 11 * random.nextDouble())).collect(Collectors.joining(" "));
                 // few words stand for the last one or for those with errors, and the rest is searched for in a second pass
                 boolean hasErrors = i % 7 == 0;
-                float shareOfOtherPaths = i < 300 ? 0 : new float[]{ 0.1f, 0.6f, 1 }[i / 3 % 3];
+                boolean isOfOnePath = i >= 600;
+                float shareOfOtherPaths = i < 300 || isOfOnePath ? 0 : new float[]{ 0.1f, 0.6f, 1 }[i / 3 % 3];
                 TextQuery query = paths.query(text, i % 3 == 0 || i >= 300 ? Map.of("a", 1f, "b", 1 + i % 4 / 2f) : Map.of("a", 1f),
-                                              new TextQuery.Options(i % 5 == 0, hasErrors ? 1 : 0, 0, false, i % 3 == 0, 1 + random.nextInt(i % 2 == 0 ? 3 : 50), false, shareOfOtherPaths));
+                                              new TextQuery.Options(i % 5 == 0, hasErrors ? 1 : 0, 0, false, i % 3 == 0, 1 + random.nextInt(i % 2 == 0 ? 3 : 50), false, shareOfOtherPaths, isOfOnePath));
                 RankedText ranked = ranked(query, false, segment);
                 if (i % 4 < 2 && ranked.hasChosenWords())
                     ranked = ranked.withOtherWords();
@@ -1629,7 +1630,7 @@ public class TextSegmentTest
                 TextScorer scorer = searched.best() == null ? new TextScorer(searched) : null;
                 List<List<RankedText.Term>> wordTerms = searched.best() == null ? null : searched.termsIn(segment, UNLIMITED);
                 List<Hit> all = (i % 4 == 0 ? IntStream.range(0, rows) : IntStream.of(kept))
-                                .mapToObj(row -> new Hit(row, scorer != null ? scorer.score(docs[row]) : scoreDocument(searched, wordTerms, shareOfOtherPaths, docs[row])))
+                                .mapToObj(row -> new Hit(row, scorer != null ? scorer.score(docs[row]) : scoreDocument(searched, wordTerms, shareOfOtherPaths, query.isOfOnePath(), docs[row])))
                                 .filter(hit -> !Float.isNaN(hit.score))
                                 .sorted()
                                 .collect(Collectors.toList());
@@ -1664,10 +1665,22 @@ public class TextSegmentTest
      * Independent document-by-document scoring for {@link RankedText#withOtherWords()}, where the segment scores
      * the expanded term lists without filtering documents that also matched a chosen word.
      */
-    private static float scoreDocument(RankedText ranked, List<List<RankedText.Term>> words, float shareOfOtherPaths, @Nullable TextDocument document)
+    private static float scoreDocument(RankedText ranked, List<List<RankedText.Term>> words, float shareOfOtherPaths, boolean isOfOnePath, @Nullable TextDocument document)
     {
         if (document == null)
             return Float.NaN;
+        if (isOfOnePath)
+        {
+            float best = Float.NaN;
+            for (int i = 0; i < 2; i++)
+            {
+                int path = i;
+                List<List<RankedText.Term>> atPath = words.stream().map(terms -> terms.stream().filter(term -> term.path() == path).collect(Collectors.toList())).collect(Collectors.toList());
+                float score = scoreDocument(ranked, atPath, 0, false, document);
+                best = Float.isNaN(best) || score > best ? score : best;
+            }
+            return best;
+        }
         double sum = 0;
         boolean found = false;
         for (List<RankedText.Term> terms : words)

@@ -151,23 +151,71 @@ final class TextSearch implements RankedSegment
     private void search(int first, int end, @Nullable RowFilter filter, BestRows best, SearchLimit work) throws IOException
     {
         TextReader reader = segment.reader(end, work, SearchSteps.RANKED_ENTRY);
-        if (!ranked.isOfAllStartedWords())
-        {
-            search(lookedUpTerms(Math.nextDown(best.needed()), reader, work), first, end, filter, best, reader, new HashMap<>(), work);
-            return;
-        }
         Map<Long, float[]> computed = new HashMap<>();
-        if (best.after != null)
+        // each row is in the answer with the best of the scores that it is found with
+        Pass pass;
+        boolean isInPasses = true;
+        if (ranked.isOfAllStartedWords())
+            pass = (allowed, found) -> searchStartedWords(first, end, allowed, found, reader, computed, work);
+        else
         {
-            // a row can have a better word that puts it before the page, and a worse one that is found first
+            List<List<List<RankedText.Term>>> searches = ranked.ofEachPath(ranked.termsIn(segment, rows, work, null));
+            pass = (allowed, found) -> searchEach(searches, first, end, allowed, found, reader, computed, work);
+            isInPasses = searches.size() > 1;
+        }
+        if (isInPasses && best.after != null)
+        {
+            // a row can have a better score that puts it before the page, and a worse one that is found first
             RowsBefore before = new RowsBefore(best.after, first, end);
             boolean isNarrow = filter != null && filter.costOfRows() <= (end - first) / ROWS_FOR_ONE_OF_LIST;
-            boolean isSearched = searchStartedWords(first, end, isNarrow ? filter : null, before, reader, computed, work);
+            boolean isSearched = pass.search(isNarrow ? filter : null, before);
             if (isNarrow && isSearched)
                 filter.startAgain();
             best.before = before;
         }
-        searchStartedWords(first, end, filter, best, reader, computed, work);
+        pass.search(filter, best);
+    }
+
+    /**
+     * Goes through the rows once or more.
+     */
+    private interface Pass
+    {
+        /**
+         * @return whether the filter was used
+         */
+        boolean search(@Nullable RowFilter filter, BestRows best) throws IOException;
+    }
+
+    private boolean searchEach(List<List<List<RankedText.Term>>> searches, int first, int end, @Nullable RowFilter filter, BestRows best, TextReader reader,
+                               Map<Long, float[]> computed, SearchLimit work) throws IOException
+    {
+        boolean isSearched = false;
+        for (List<List<RankedText.Term>> words : searches)
+        {
+            if (isSearched)
+            {
+                best.startAgain();
+                if (filter != null)
+                    filter.startAgain();
+            }
+            List<List<FoundTerm>> found = lookedUpTerms(words, Math.nextDown(best.needed()), reader);
+            if (searches.size() == 1)
+                return search(found, first, end, filter, best, reader, computed, work);
+            // what is read of these lists isn't needed for the next path
+            TextInput.ListChunks chunks = new TextInput.ListChunks();
+            chunks.startRead();
+            try
+            {
+                isSearched = search(found, first, end, filter, best, reader, computed, work);
+            }
+            finally
+            {
+                chunks.endRead();
+                chunks.close();
+            }
+        }
+        return isSearched;
     }
 
     /**
@@ -295,7 +343,10 @@ final class TextSearch implements RankedSegment
         return 0;
     }
 
-    private void search(List<List<FoundTerm>> all, int first, int end, @Nullable RowFilter filter, BestRows best, TextReader reader, Map<Long, float[]> computed, SearchLimit work)
+    /**
+     * @return whether the segment has the words
+     */
+    private boolean search(List<List<FoundTerm>> all, int first, int end, @Nullable RowFilter filter, BestRows best, TextReader reader, Map<Long, float[]> computed, SearchLimit work)
     throws IOException
     {
         List<List<FoundTerm>> words = new ArrayList<>();
@@ -313,12 +364,12 @@ final class TextSearch implements RankedSegment
             if (!found.isEmpty())
                 words.add(found);
             else if (ranked.isAll())
-                return;
+                return false;
             if (!isShare)
                 matching = ranked.isAll() ? Math.min(matching, ofWord) : Math.min(segment.rows(), matching + ofWord);
         }
         if (words.isEmpty())
-            return;
+            return false;
         // the terms after one that isn't good enough aren't either
         if (words.size() == 1)
             words.get(0).sort((left, right) -> Float.compare(right.weight, left.weight));
@@ -347,6 +398,7 @@ final class TextSearch implements RankedSegment
             searchWindows(first, end, filter, cost <= Math.min(matchingInRange, (end - first) * PART_FOR_FILTER), words, reader, computed, best);
         arrays.finish();
         reader.spend();
+        return true;
     }
 
     /**
@@ -368,9 +420,8 @@ final class TextSearch implements RankedSegment
     /**
      * @return by word of the query, the terms that the segment has and that can make a row good enough
      */
-    private List<List<FoundTerm>> lookedUpTerms(double needed, TextReader reader, SearchLimit work) throws IOException
+    private List<List<FoundTerm>> lookedUpTerms(List<List<RankedText.Term>> all, double needed, TextReader reader) throws IOException
     {
-        List<List<RankedText.Term>> all = ranked.termsIn(segment, rows, work, null);
         List<List<FoundTerm>> foundOfAll = new ArrayList<>(all.size());
         double limit = 0;
         for (List<RankedText.Term> word : all)

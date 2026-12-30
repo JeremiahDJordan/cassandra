@@ -40,14 +40,15 @@ public final class TextScorer
     {
         if (document == null || best != null && !Float.isNaN(best.score(document)))
             return Float.NaN;
+        if (ranked.isOfOnePath())
+            return scoreOfBestPath(document);
 
         double sum = 0;
         boolean isFound = false;
         for (int word = 0; word < ranked.wordCount(); )
         {
-            double part = ranked.part(word++, document);
-            while (word < ranked.wordCount() && ranked.isAlternative(word))
-                word++;
+            double part = ranked.parts(word, document).sum();
+            word = next(word);
             if (part > 0)
             {
                 isFound = true;
@@ -59,5 +60,40 @@ public final class TextScorer
             }
         }
         return isFound ? (float) sum : Float.NaN;
+    }
+
+    private float scoreOfBestPath(TextDocument document)
+    {
+        double[] sums = new double[ranked.fieldCount()];
+        int[] found = new int[sums.length];
+        int words = 0;
+        for (int word = 0; word < ranked.wordCount(); word = next(word))
+        {
+            words++;
+            RankedText.Parts parts = ranked.parts(word, document);
+            for (int field = 0; field < sums.length; field++)
+            {
+                sums[field] += parts.ofField(field);
+                found[field] += parts.ofField(field) > 0 ? 1 : 0;
+            }
+        }
+        double best = 0;
+        for (int field = 0; field < sums.length; field++)
+        {
+            if (!ranked.isAll() || found[field] == words)
+                best = Math.max(best, sums[field]);
+        }
+        return best > 0 ? (float) best : Float.NaN;
+    }
+
+    /**
+     * @return the place of the next word, after the other forms of this one
+     */
+    private int next(int word)
+    {
+        do
+            word++;
+        while (word < ranked.wordCount() && ranked.isAlternative(word));
+        return word;
     }
 }

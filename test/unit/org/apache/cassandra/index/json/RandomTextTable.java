@@ -299,8 +299,8 @@ public final class RandomTextTable
         int prefixLength = random.nextInt(3);
         int maxExpansions = isRanked && (maxEdits > 0 || hasPrefix) ? random.nextInt(4) : 0;
         // the random numbers after this one don't depend on the way that the paths are put together
-        int way = isRanked ? (weights.toString().hashCode() >>> 3) % 6 : 0;
-        String type = way == 1 || way == 2 ? "cross_fields" : way == 3 && !isAll ? "most_fields" : "best_fields_per_word";
+        int way = isRanked ? (weights.toString().hashCode() >>> 3) % 8 : 0;
+        String type = way == 1 || way == 2 ? "cross_fields" : way == 3 && !isAll ? "most_fields" : way >= 6 ? "best_fields" : "best_fields_per_word";
         return new Search(String.join(" ", words), weights, isAll, maxEdits, prefixLength, hasPrefix, maxExpansions, type, way == 2 || way == 4 ? 0.3 : way == 5 ? 1 : 0);
     }
 

@@ -568,6 +568,8 @@ public final class TextModel
 
         double score = 0;
         int found = 0;
+        Map<String, Double> scores = new HashMap<>();
+        Map<String, Integer> foundAtPath = new HashMap<>();
         for (int position = 0; position < weights.size(); position++)
         {
             ToDoubleBiFunction<String, String> weightOf = weights.get(position);
@@ -586,12 +588,19 @@ public final class TextModel
                     double tf = frequency / (frequency + 1.2 * (0.25 + 0.75 * rounded(text.getValue().size()) / average));
                     atPath = Math.max(atPath, weightOf.applyAsDouble(text.getKey(), word) * search.paths.get(text.getKey()) * tf);
                 }
+                scores.merge(text.getKey(), atPath, Double::sum);
+                foundAtPath.merge(text.getKey(), atPath > 0 ? 1 : 0, Integer::sum);
                 best = Math.max(best, atPath);
                 all += atPath;
             }
             if (best > 0)
                 found++;
             score += search.type.equals("most_fields") ? all : best + search.tieBreaker * (all - best);
+        }
+        if (search.type.equals("best_fields"))
+        {
+            return scores.entrySet().stream().filter(path -> path.getValue() > 0 && (!search.isAll || foundAtPath.get(path.getKey()) == words.size()))
+                         .map(Map.Entry::getValue).max(Comparator.naturalOrder()).orElse(null);
         }
         return found == 0 || (search.isAll && found < words.size()) ? null : score;
     }

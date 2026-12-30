@@ -403,7 +403,7 @@ public class TextQueryTest
         assertMatches("ssoos", options(true, 2, false), document, false);
         assertMatches("4411", options(true, 2, false), document, false);
         assertMatches("4410", options(true, 2, false), document, true);
-        TextQuery.Options exact = new TextQuery.Options(true, 2, 0, true, false, null, false, 0);
+        TextQuery.Options exact = new TextQuery.Options(true, 2, 0, true, false, null, false, 0, false);
         assertMatches("shirt", exact, "{\"title\": \"shot\"}", true);
         assertMatches("shirt", options(true, 2, false), "{\"title\": \"shot\"}", false);
         assertMatches("mx", exact, "{\"title\": \"my\"}", true);
@@ -601,7 +601,7 @@ public class TextQueryTest
     private static long lists(TextPaths paths, int words, int pathCount, boolean isAll, int maxExpansions, float shareOfOtherPaths) throws Exception
     {
         String[] names = IntStream.range(0, pathCount).mapToObj(i -> "p" + i).toArray(String[]::new);
-        TextQuery.Options options = new TextQuery.Options(isAll, 1, 0, false, false, maxExpansions == 0 ? null : maxExpansions, false, shareOfOtherPaths);
+        TextQuery.Options options = new TextQuery.Options(isAll, 1, 0, false, false, maxExpansions == 0 ? null : maxExpansions, false, shareOfOtherPaths, false);
         return paths.query("zorbex ".repeat(words), weights(names), options).maxLists();
     }
 
@@ -609,6 +609,31 @@ public class TextQueryTest
     {
         String[] names = IntStream.range(0, pathCount).mapToObj(i -> "p" + i).toArray(String[]::new);
         return paths.query("zorbex ".repeat(words), weights(names), new TextQuery.Options(false, maxEdits, 0, hasPrefix, maxExpansions)).maxLists();
+    }
+
+    /**
+     * A paging state is refused if its paths are put together in another way.
+     */
+    @Test
+    public void testPagingStateOfAnotherType() throws Exception
+    {
+        TextPaths paths = paths("standard", "title", "body");
+        List<TextQuery> queries = new ArrayList<>();
+        for (float share : new float[]{ 0, 0.3f, 1 })
+            queries.add(paths.query("red shoes", weights("title", "body"), new TextQuery.Options(false, 0, 0, false, false, null, false, share, false)));
+        queries.add(paths.query("red shoes", weights("title", "body"), new TextQuery.Options(false, 0, 0, false, false, null, false, 0, true)));
+        for (TextQuery query : queries)
+        {
+            RankedText copy = Texts.copy(RankedText.of(query, new TextStatistics(query), false), RankedText.stateSerializer);
+            for (TextQuery other : queries)
+                assertThat(copy.isOf(other)).isEqualTo(other == query);
+        }
+        for (float share : new float[]{ -0.1f, 1.1f, Float.NaN })
+        {
+            RankedText wrong = RankedText.of(paths.query("red shoes", weights("title", "body"), new TextQuery.Options(false, 0, 0, false, false, null, false, share, false)),
+                                             new TextStatistics(queries.get(0)), false);
+            assertThatExceptionOfType(IOException.class).isThrownBy(() -> Texts.copy(wrong, RankedText.stateSerializer));
+        }
     }
 
     @Test
