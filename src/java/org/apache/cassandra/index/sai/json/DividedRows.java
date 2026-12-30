@@ -404,9 +404,9 @@ final class DividedRows
             int kept = 0;
             for (int i = withValue.nextSetBit(0); i >= 0; i = withValue.nextSetBit(i + 1))
                 rows[kept++] = rows[i];
-            int[] runs = lookUps == null ? null : lookUps.add(size, source);
+            ListedRows runs = lookUps == null ? null : lookUps.add(size, source);
             if (runs != null)
-                known = ListedRows.ofRuns(runs, segment.rowCount());
+                known = runs;
             return kept;
         }
 
@@ -427,7 +427,7 @@ final class DividedRows
         private boolean areListsWanted;
         private boolean areListsTried;
         @Nullable
-        private int[][] withValue;
+        private ListedRows[] withValue;
 
         private LookUps(PartsWithoutPlace parts)
         {
@@ -436,10 +436,10 @@ final class DividedRows
 
         /**
          * @param size how many rows were looked up
-         * @return the runs of the rows with a value in the segment, {@code null} if there are no lists for it
+         * @return the rows with a value in the segment, {@code null} if there are no lists for it
          */
         @Nullable
-        private int[] add(int size, int source) throws IOException
+        private ListedRows add(int size, int source) throws IOException
         {
             count += size;
             if (count > minLookUps && !areListsWanted)
@@ -465,28 +465,30 @@ final class DividedRows
         private int[][] changedSince(PartsWithoutPlace.Lists lists) throws IOException
         {
             areListsTried = true;
-            return !view.withoutPlace().isFull() && work.tryHold(DividedRows.this, parts, 2 * lists.bytes()) ? DividedRows.this.changedSince(lists, parts.sort.paths) : null;
+            return !view.withoutPlace().isFull() && work.tryHold(DividedRows.this, parts, lists.bytes()) ? DividedRows.this.changedSince(lists, parts.sort.paths) : null;
         }
     }
 
     /**
-     * @return for each segment the runs of the rows with a value, {@code null} for one that is newer than the lists
+     * @return for each segment the rows with a value, {@code null} for one that is newer than the lists
      */
-    private int[][] withValue(PartsWithoutPlace.Lists lists, int[][] changed, ListedInMemory[] inMemory)
+    private ListedRows[] withValue(PartsWithoutPlace.Lists lists, int[][] changed, ListedInMemory[] inMemory)
     {
-        int[][] withValue = new int[view.segments().size()][];
+        ListedRows[] withValue = new ListedRows[view.segments().size()];
         for (int source = 0; source < withValue.length; source++)
         {
-            int[] runs = lists.of(view.segments().get(source).segment);
+            JsonIndexView.Segment segment = view.segments().get(source);
+            int[] runs = lists.of(segment.segment);
             if (runs == null)
                 continue;
+            int[] fromMemory = new int[0];
             // a row can have a value for sure by a part in memory, or share its part with it only
             for (ListedInMemory ofShard : inMemory)
             {
                 if (ofShard != null)
-                    runs = PartsWithoutPlace.with(runs, ofShard.onDisk[source]);
+                    fromMemory = PartsWithoutPlace.merge(fromMemory, ofShard.onDisk[source]);
             }
-            withValue[source] = PartsWithoutPlace.without(runs, PartsWithoutPlace.runsOf(changed[source]));
+            withValue[source] = ListedRows.ofRuns(runs, segment.rowCount(), fromMemory, changed[source]);
         }
         return withValue;
     }
@@ -543,7 +545,7 @@ final class DividedRows
     private SegmentCondition withoutValue(PartsWithoutPlace parts, PartsWithoutPlace.Lists lists, int[][] changed) throws IOException
     {
         ListedInMemory[] listed = listedInMemory(parts.sort, lists);
-        int[][] withValue = withValue(lists, changed, listed);
+        ListedRows[] withValue = withValue(lists, changed, listed);
         Map<SegmentReader, Supplier<ListedRows>> onDisk = new IdentityHashMap<>();
         Map<MemorySearch.Shard, int[]> inMemory = new IdentityHashMap<>();
         for (int i = 0; i < sources.size(); i++)
@@ -557,7 +559,7 @@ final class DividedRows
                 continue;
             }
             JsonIndexView.Segment segment = view.segments().get(source);
-            int[] runs = withValue[source];
+            ListedRows runs = withValue[source];
             if (runs == null)
             {
                 onDisk.put(segment.reader, () -> {
@@ -572,7 +574,7 @@ final class DividedRows
                 });
                 continue;
             }
-            onDisk.put(segment.reader, () -> ListedRows.ofRuns(runs, segment.rowCount()));
+            onDisk.put(segment.reader, () -> runs);
         }
         return SegmentCondition.notRows(onDisk, inMemory);
     }

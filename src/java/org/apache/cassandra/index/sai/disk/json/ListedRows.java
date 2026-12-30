@@ -37,6 +37,15 @@ public interface ListedRows extends Closeable
     int firstFrom(int row) throws IOException;
 
     /**
+     * @param row one of them
+     * @return a row behind it, with no others than these between the two
+     */
+    default int endOfRun(int row)
+    {
+        return row + 1;
+    }
+
+    /**
      * Keeps those of the rows that are among these, in their places from the first one on.
      *
      * @param rows ascending
@@ -105,6 +114,58 @@ public interface ListedRows extends Closeable
         };
     }
 
+    /**
+     * @param list closed with the result
+     * @param size about how many rows are left
+     * @return the rows of the list that aren't among these
+     */
+    default PostingList without(PostingList list, int size)
+    {
+        return new PostingList()
+        {
+            private int listed = -1;
+
+            @Override
+            public int nextPosting() throws IOException
+            {
+                return firstOfOthers(list.nextPosting());
+            }
+
+            @Override
+            public int advance(int row) throws IOException
+            {
+                return firstOfOthers(list.advance(row));
+            }
+
+            private int firstOfOthers(int found) throws IOException
+            {
+                int row = found;
+                while (row != END_OF_STREAM)
+                {
+                    if (listed < row)
+                        listed = firstFrom(row);
+                    if (listed != row)
+                        return row;
+                    int end = endOfRun(row);
+                    row = end == row + 1 ? list.nextPosting() : list.advance(end);
+                }
+                return row;
+            }
+
+            @Override
+            public int size()
+            {
+                return size;
+            }
+
+            @Override
+            public void close() throws IOException
+            {
+                list.close();
+            }
+        };
+    }
+
     @Override
     default void close()
     {
@@ -117,5 +178,16 @@ public interface ListedRows extends Closeable
     {
         RowRuns runs = RowRuns.of(bounds, rowCount);
         return runs == null ? RowRuns.ofAll(rowCount) : runs;
+    }
+
+    /**
+     * @param bounds as for {@link #ofRuns(int[], int)}, not copied
+     * @param with other rows, ascending
+     * @param without rows that aren't among these, ascending
+     */
+    static ListedRows ofRuns(int[] bounds, int rowCount, int[] with, int[] without)
+    {
+        ListedRows runs = ofRuns(bounds, rowCount);
+        return with.length == 0 && without.length == 0 ? runs : new ChangedRuns(runs, with, without);
     }
 }

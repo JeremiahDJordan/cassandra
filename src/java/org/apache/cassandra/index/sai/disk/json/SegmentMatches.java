@@ -571,6 +571,8 @@ final class SegmentMatches implements Closeable
             case NOT:
                 if (members.get(0).isEmpty())
                     return segment.documentRows();
+                if (members.get(0).isRuns())
+                    return members.get(0).condition.rows.without(segment.documentRows(), (int) count);
                 return SortedSearch.Difference.of(segment.documentRows(), () -> members.get(0).rows(isAll), (int) count);
             case PATTERN:
                 return pattern.rows(isAll || isShorterThanWalk());

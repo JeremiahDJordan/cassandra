@@ -97,6 +97,12 @@ public final class RowRuns implements ListedRows
         return next < bounds.length ? bounds[next] : PostingList.END_OF_STREAM;
     }
 
+    @Override
+    public int endOfRun(int row)
+    {
+        return bounds[boundAfter(row)];
+    }
+
     private int boundAfter(int row)
     {
         int place = Arrays.binarySearch(bounds, row);

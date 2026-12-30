@@ -16,11 +16,14 @@
 
 package org.apache.cassandra.index.sai.disk.json;
 
+import java.io.IOException;
 import java.util.Arrays;
 import java.util.BitSet;
 import java.util.Random;
 
 import org.junit.Test;
+
+import org.apache.cassandra.index.sai.disk.PostingList;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -60,5 +63,46 @@ public class RowRunsTest
                 assertThat(Arrays.copyOf(rows, kept)).as("seed %d", seed).isEqualTo(expected);
             }
         }
+    }
+
+    @Test
+    public void testChangedRuns() throws IOException
+    {
+        long seed = System.nanoTime();
+        Random random = new Random(seed);
+        for (int i = 0; i < 2000; i++)
+        {
+            int rowCount = 1 + random.nextInt(random.nextBoolean() ? 20 : 2000);
+            int[] bounds = random.ints(2 * random.nextInt(20), 0, rowCount + 1).sorted().distinct().toArray();
+            bounds = Arrays.copyOf(bounds, bounds.length - bounds.length % 2);
+            int[] with = random.ints(random.nextInt(5), 0, rowCount).sorted().distinct().toArray();
+            int[] without = random.ints(random.nextInt(5), 0, rowCount).sorted().distinct().toArray();
+            BitSet expected = new BitSet();
+            for (int run = 0; run < bounds.length; run += 2)
+                expected.set(bounds[run], bounds[run + 1]);
+            Arrays.stream(with).forEach(expected::set);
+            Arrays.stream(without).forEach(expected::clear);
+            BitSet others = new BitSet();
+            others.set(0, rowCount);
+            others.andNot(expected);
+
+            ListedRows rows = ListedRows.ofRuns(bounds, rowCount, with, without);
+            assertThat(rowsOf(rows.of(new SegmentMatches.AllRows(rowCount)))).as("seed %d", seed).isEqualTo(expected);
+            assertThat(rowsOf(rows.without(new SegmentMatches.AllRows(rowCount), others.cardinality()))).as("seed %d", seed).isEqualTo(others);
+            int[] batch = random.ints(random.nextInt(rowCount + 1), 0, rowCount).sorted().distinct().toArray();
+            int[] expectedOfBatch = Arrays.stream(batch).filter(expected::get).toArray();
+            assertThat(Arrays.copyOf(batch, rows.filter(batch, batch.length))).as("seed %d", seed).isEqualTo(expectedOfBatch);
+            int from = random.nextInt(rowCount);
+            int first = expected.nextSetBit(from);
+            assertThat(rows.firstFrom(from)).as("seed %d", seed).isEqualTo(first < 0 ? PostingList.END_OF_STREAM : first);
+        }
+    }
+
+    private static BitSet rowsOf(PostingList list) throws IOException
+    {
+        BitSet rows = new BitSet();
+        for (int row = list.nextPosting(); row != PostingList.END_OF_STREAM; row = list.nextPosting())
+            rows.set(row);
+        return rows;
     }
 }
