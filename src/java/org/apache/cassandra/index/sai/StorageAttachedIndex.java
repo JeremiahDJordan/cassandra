@@ -1901,7 +1901,7 @@ public class StorageAttachedIndex implements AttachedIndex
         if (operator.isNormalized())
             return analyzerOf(analyze(indexContext.getAnalyzerFactory(), queriedValue));
 
-        if (operator == Operator.FUZZY || operator == Operator.TOKEN_FUZZY)
+        if (operator == Operator.TOKEN_FUZZY)
             return analyzerOf(Collections.singletonList(normalizeFuzzyTerm(operator, queriedValue)));
 
         if (operator.isAnalyzerMatch() && PhraseQuery.isPhrase(indexContext, queriedValue))
@@ -1940,7 +1940,7 @@ public class StorageAttachedIndex implements AttachedIndex
             analyzer.reset(LikePatterns.fuzzyTerm(value));
             if (analyzer.hasNext())
                 term = analyzer.nextNormalized();
-            if (term == null || (operator == Operator.TOKEN_FUZZY && !term.hasRemaining()) || analyzer.hasNext())
+            if (term == null || !term.hasRemaining() || analyzer.hasNext())
                 throw new InvalidRequestException(operator + " requires a single analyzed term");
         }
         finally

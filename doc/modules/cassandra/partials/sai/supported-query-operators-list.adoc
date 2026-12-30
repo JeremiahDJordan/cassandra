@@ -5,8 +5,7 @@ in the order of their bytes
 * Strings with the `case_sensitive`, `normalize`, `ascii` or `index_analyzer` options: `:`, which matches any
 term the analyzer makes of a value, and `ORDER BY ... BM25 OF`
 * String pattern operators match either the whole value (on an unanalyzed index or with `ALLOW FILTERING`) or a single
-indexed word (on an analyzed index outside of the primary key). `FUZZY` currently also matches single words on an
-analyzed index, preferring an unanalyzed index when both exist.
+indexed word (on an analyzed index outside of the primary key):
 +
 [cols="1,2,2"]
 |===
@@ -14,7 +13,7 @@ analyzed index, preferring an unanalyzed index when both exist.
 
 | Wildcards (`%`, `_`, `ESCAPE`)
 | `LIKE` (for example `LIKE 'ab%'`, `LIKE '%bc'`, `LIKE '%b%'`)
-| `TOKEN_LIKE` (`text` columns; literal parts are normalized by the index analyzer without splitting, for example `TOKEN_LIKE 'sho%'`)
+| `TOKEN_LIKE` (literal parts are normalized by the index analyzer without splitting, for example `TOKEN_LIKE 'sho%'`)
 
 | Typing errors (0 to 2 edits, default 2)
 | `FUZZY` (for example `FUZZY 'teh'~1`)

@@ -605,21 +605,6 @@ public enum Operator
         {
             return LikePatterns.accepts(LikePatterns.forPatternOperator(this, rightOperand, null), leftOperand);
         }
-
-        @Override
-        public boolean isSatisfiedByAnalyzed(AbstractType<?> type, List<ByteBuffer> leftTokens, List<ByteBuffer> rightTokens)
-        {
-            if (rightTokens.isEmpty())
-                return false;
-
-            CompiledAutomaton automaton = LikePatterns.forPatternOperator(this, rightTokens.get(0), null);
-            for (ByteBuffer token : leftTokens)
-            {
-                if (LikePatterns.accepts(automaton, token))
-                    return true;
-            }
-            return false;
-        }
     },
     NOT_TOKEN_LIKE(128)
     {
@@ -661,12 +646,6 @@ public enum Operator
         public boolean isSatisfiedBy(AbstractType<?> type, ByteBuffer leftOperand, ByteBuffer rightOperand)
         {
             return !FUZZY.isSatisfiedBy(type, leftOperand, rightOperand);
-        }
-
-        @Override
-        public boolean isSatisfiedByAnalyzed(AbstractType<?> type, List<ByteBuffer> leftTokens, List<ByteBuffer> rightTokens)
-        {
-            return !FUZZY.isSatisfiedByAnalyzed(type, leftTokens, rightTokens);
         }
     },
 
@@ -972,7 +951,7 @@ public enum Operator
 
     public boolean prefersUnanalyzedIndex()
     {
-        return isAnyContains() || withoutNegation() == FUZZY;
+        return isAnyContains();
     }
 
     /**

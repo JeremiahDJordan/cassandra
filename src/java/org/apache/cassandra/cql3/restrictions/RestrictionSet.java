@@ -436,11 +436,11 @@ public abstract class RestrictionSet implements Restrictions
 
                 // merge the new restriction into an existing one. note that there is only ever a single
                 // restriction (per column), UNLESS they are ORDER BY, BM25, MATCH, an IN of matches,
-                // TOKEN_LIKE, TOKEN_REGEX, TOKEN_FUZZY or FUZZY.
+                // TOKEN_LIKE, TOKEN_REGEX or TOKEN_FUZZY.
                 SingleRestriction ordering = null;
                 for (SingleRestriction existing : existingRestrictions)
                 {
-                    // shouldMerge exists for the ORDER BY/BM25/MATCH/IN and token pattern/FUZZY cases
+                    // shouldMerge exists for the ORDER BY/BM25/MATCH/IN and token pattern cases
                     if (separateRestriction(existing) || !existing.shouldMerge(restriction))
                         continue;
                     if (existing instanceof SingleColumnRestriction.OrderRestriction)

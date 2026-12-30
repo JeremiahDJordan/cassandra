@@ -1328,9 +1328,7 @@ public abstract class SingleColumnRestriction implements SingleRestriction
                 if (patternOperator == Operator.FUZZY)
                     pattern = LikePatterns.fuzzyValue(patternOperator, pattern, bindMaxEdits(options), columnDef.name);
 
-                RowFilter.SimpleExpression expression = filter.add(columnDef, operator, pattern);
-                if (expression.analyzer() != null)
-                    pattern = expression.analyzer().queriedTokens().get(0);
+                filter.add(columnDef, operator, pattern);
                 LikePatterns.forPatternOperator(patternOperator, pattern, columnDef.name);
                 return;
             }
@@ -1364,8 +1362,8 @@ public abstract class SingleColumnRestriction implements SingleRestriction
         }
 
         /**
-         * Whether a LIKE restriction on the given column can be evaluated by filtering: string columns, as LIKE
-         * patterns are matched against UTF-8 bytes, without an index with an analyzer, whose terms aren't the values.
+         * Whether a LIKE, REGEX or FUZZY restriction on the given column can be evaluated by filtering: string columns,
+         * as patterns are matched against UTF-8 bytes, without an index with an analyzer, whose terms aren't the values.
          */
         public static boolean supportsFiltering(ColumnMetadata columnDef, IndexRegistry indexRegistry)
         {
@@ -1404,6 +1402,8 @@ public abstract class SingleColumnRestriction implements SingleRestriction
                 return " Use TOKEN_LIKE to match analyzed tokens.";
             if (pattern == Operator.REGEX)
                 return " Use TOKEN_REGEX to match analyzed tokens.";
+            if (pattern == Operator.FUZZY)
+                return " Use TOKEN_FUZZY to match analyzed tokens.";
             return "";
         }
 
@@ -1544,7 +1544,7 @@ public abstract class SingleColumnRestriction implements SingleRestriction
 
         private boolean isTermPattern()
         {
-            return operator.isTokenPattern() || operator == Operator.FUZZY;
+            return operator.isTokenPattern();
         }
 
         @Override
@@ -2031,8 +2031,8 @@ public abstract class SingleColumnRestriction implements SingleRestriction
         @Override
         public boolean shouldMerge(SingleRestriction other)
         {
-            // we don't want to merge MATCH restrictions, nor an IN of them, nor TOKEN_LIKE, TOKEN_REGEX,
-            // TOKEN_FUZZY and FUZZY, with ORDER BY BM25
+            // we don't want to merge MATCH restrictions, nor an IN of them, nor TOKEN_LIKE, TOKEN_REGEX
+            // and TOKEN_FUZZY, with ORDER BY BM25
             // so shouldMerge = false for that scenario, and true for others
             // (because even though we can't meaningfully merge with others, we want doMergeWith to be called to throw)
             //

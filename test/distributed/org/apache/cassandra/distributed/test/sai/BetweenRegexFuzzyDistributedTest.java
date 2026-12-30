@@ -65,8 +65,6 @@ public class BetweenRegexFuzzyDistributedTest extends TestBaseImpl
                     assertThat(Arrays.asList(rows)).extracting(r -> r[0]).containsExactlyInAnyOrder(1, 2);
                     assertRows(coordinator.execute(select + "v FUZZY ?~?", ALL, "teh", 1), row(1));
                     assertRows(coordinator.execute(select + "raw REGEX 'th.' ALLOW FILTERING", ALL), row(1));
-                    rows = coordinator.execute(select + "body FUZZY 'TEH'~1", ALL);
-                    assertThat(Arrays.asList(rows)).extracting(r -> r[0]).containsExactlyInAnyOrder(1, 3);
                     rows = coordinator.execute(select + "body TOKEN_FUZZY 'TEH'~1", ALL);
                     assertThat(Arrays.asList(rows)).extracting(r -> r[0]).containsExactlyInAnyOrder(1, 3);
                     rows = coordinator.execute(select + "body TOKEN_REGEX 'th(e|en)'", ALL);
@@ -81,7 +79,6 @@ public class BetweenRegexFuzzyDistributedTest extends TestBaseImpl
                 for (int i = 1; i <= cluster.size(); i++)
                 {
                     ICoordinator coordinator = cluster.coordinator(i);
-                    assertRows(coordinator.execute(select + "v REGEX 'th.' OR body FUZZY 'teh'~1", ALL), row(4));
                     assertRows(coordinator.execute(select + "v REGEX 'th.' OR body TOKEN_FUZZY 'teh'~1", ALL), row(4));
                     assertRows(coordinator.execute(select + "body TOKEN_REGEX 'do.' AND body TOKEN_FUZZY 'teh'~1", ALL), row(4));
                     assertRows(coordinator.execute(select + "v FUZZY 'teh'~1", ALL), row(4));
@@ -101,7 +98,7 @@ public class BetweenRegexFuzzyDistributedTest extends TestBaseImpl
         for (int i = 1; i <= cluster.size(); i++)
         {
             ICoordinator coordinator = cluster.coordinator(i);
-            for (String restriction : new String[]{ "body FUZZY ?~0", "k = 4 AND body FUZZY ?~0" })
+            for (String restriction : new String[]{ "body TOKEN_FUZZY ?~0", "k = 4 AND body TOKEN_FUZZY ?~0" })
             {
                 assertRows(coordinator.execute(select + restriction, ALL, accepted), row(4));
                 assertThatThrownBy(() -> coordinator.execute(select + restriction, ALL, ' ' + accepted))
@@ -124,7 +121,7 @@ public class BetweenRegexFuzzyDistributedTest extends TestBaseImpl
         cluster.get(2).executeInternal("DELETE FROM " + table + " USING TIMESTAMP 2 WHERE k = 2");
         cluster.get(3).executeInternal(insert, 4, 10, "teh", "teh cat", "teh", 2L);
 
-        String[] restrictions = { "v REGEX 't[eh]{2}'", "v FUZZY 'the'~1", "body FUZZY 'the'~1",
+        String[] restrictions = { "v REGEX 't[eh]{2}'", "v FUZZY 'the'~1",
                                   "body TOKEN_REGEX 't[eh]{2}'", "body TOKEN_FUZZY 'the'~1", "n BETWEEN 5 AND 20",
                                   "raw REGEX 't[eh]{2}' ALLOW FILTERING", "raw FUZZY 'the'~1 ALLOW FILTERING" };
         for (String restriction : restrictions)

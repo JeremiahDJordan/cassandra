@@ -1539,7 +1539,6 @@ public class CompactTextMemtableIndexTest extends SAITester
             "SELECT pk, ck FROM %s WHERE body TOKEN_FUZZY 'alpa'",
             "SELECT pk, ck FROM %s WHERE body TOKEN_FUZZY 'alpa'~1",
             "SELECT pk, ck FROM %s WHERE NOT (body TOKEN_FUZZY 'alpa'~1)",
-            "SELECT pk, ck FROM %s WHERE body FUZZY 'alpa'",
             "SELECT pk, ck FROM %s WHERE token(pk) >= token(10) AND token(pk) <= token(50) AND body : 'alpha'",
             "SELECT pk, ck FROM %s WHERE pk = 10 AND body : 'alpha'",
             "SELECT pk, ck FROM %s WHERE body IS NULL",

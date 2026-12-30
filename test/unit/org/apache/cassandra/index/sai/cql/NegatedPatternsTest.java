@@ -51,8 +51,7 @@ public class NegatedPatternsTest extends SAITester.Versioned
     private static final List<String> TOKEN_PATTERNS = List.of("TOKEN_LIKE '_%%'", "TOKEN_LIKE 'sho%%'", "TOKEN_LIKE 'SHO_'", "TOKEN_LIKE 'red'",
                                                                "TOKEN_REGEX '.*'", "TOKEN_REGEX ''", "TOKEN_REGEX 'red?'", "TOKEN_REGEX 'sho.*'",
                                                                "TOKEN_RLIKE 'SH.*'", "TOKEN_REGEX 'r[ea]d'",
-                                                               "TOKEN_FUZZY 'SHEO'~0", "TOKEN_FUZZY 'SHEO'~1", "TOKEN_FUZZY 'sheo'~2",
-                                                               "FUZZY 'SHEO'~0", "FUZZY 'SHEO'~1", "FUZZY 'sheo'~2");
+                                                               "TOKEN_FUZZY 'SHEO'~0", "TOKEN_FUZZY 'SHEO'~1", "TOKEN_FUZZY 'sheo'~2");
 
     private StorageCompatibilityMode savedMode;
 
@@ -153,9 +152,6 @@ public class NegatedPatternsTest extends SAITester.Versioned
             assertNegation("body", "TOKEN_FUZZY 'SHEO'~0", 1, 2, 3, 4, 5, 6, 7);
             assertNegation("body", "TOKEN_FUZZY 'SHEO'~1", 2, 3, 4, 5, 6, 7);
             assertNegation("body", "TOKEN_FUZZY 'sheo'~2", 3, 4, 5, 6, 7);
-            assertNegation("body", "FUZZY 'SHEO'~0", 1, 2, 3, 4, 5, 6, 7);
-            assertNegation("body", "FUZZY 'SHEO'~1", 2, 3, 4, 5, 6, 7);
-            assertNegation("body", "FUZZY 'sheo'~2", 3, 4, 5, 6, 7);
         });
     }
 
@@ -174,7 +170,6 @@ public class NegatedPatternsTest extends SAITester.Versioned
             assertSelects("body : 'red' AND NOT (body TOKEN_LIKE 'sh%%')", 7);
             assertSelects("body : 'red' AND NOT (body TOKEN_REGEX 'sh.*')", 7);
             assertSelects("body TOKEN_LIKE 'h%%' AND NOT (body TOKEN_FUZZY 'rde'~1)", 5);
-            assertSelects("body TOKEN_LIKE 'h%%' AND NOT (body FUZZY 'rde'~1)", 5);
             assertSelects("v = 'xab' OR NOT (body TOKEN_LIKE '_%%')", 3, 4, 6);
             assertSelects("v NOT LIKE 'a%%' OR NOT (v LIKE '%%c')", 2, 3, 5, 6);
             assertSelects("(NOT (v LIKE 'a%%') OR n = 0) AND body IS NOT NULL", 2, 3, 4, 5);
@@ -292,7 +287,7 @@ public class NegatedPatternsTest extends SAITester.Versioned
         beforeAndAfterFlush(() -> {
             for (String restriction : List.of("NOT (v LIKE 'ab%%')", "v NOT LIKE 'abc'", "NOT (v REGEX 'a.*')", "NOT (v FUZZY 'abd'~1)",
                                               "NOT (body TOKEN_LIKE '_%%')", "NOT (body TOKEN_REGEX '.*')", "NOT (body TOKEN_FUZZY 'rde'~1)",
-                                              "NOT (body FUZZY 'rde'~1)", "NOT (raw LIKE '%%c') ALLOW FILTERING"))
+                                              "NOT (raw LIKE '%%c') ALLOW FILTERING"))
             {
                 assertRowCount(executeAt(now, "SELECT k FROM %s WHERE " + restriction), 0);
                 assertRowCount(executeAt(now + 20000, "SELECT k FROM %s WHERE " + restriction), 1);
@@ -339,8 +334,7 @@ public class NegatedPatternsTest extends SAITester.Versioned
         flush();
 
         for (String restriction : List.of("NOT (v LIKE 'item%%')", "NOT (v LIKE '%%tem%%')", "NOT (v REGEX 'item[0-9]+')",
-                                          "NOT (body TOKEN_LIKE '_%%')", "NOT (body TOKEN_REGEX '.*')", "NOT (body TOKEN_FUZZY 'sheo'~1)",
-                                          "NOT (body FUZZY 'sheo'~1)"))
+                                          "NOT (body TOKEN_LIKE '_%%')", "NOT (body TOKEN_REGEX '.*')", "NOT (body TOKEN_FUZZY 'sheo'~1)"))
         {
             long fetched = rowsFetched();
             assertRows(execute("SELECT c FROM %s WHERE " + restriction), row(7));
@@ -377,10 +371,14 @@ public class NegatedPatternsTest extends SAITester.Versioned
                                  "SELECT FACET(QUERIES (NOT (" + column + " FUZZY 'a'))) FROM %s");
         }
         assertInvalidMessage("Collection column 'tags' (set<text>) cannot be restricted by a 'NOT LIKE' relation", select + "tags NOT LIKE 'a%%'");
-        assertInvalidMessage(String.format(StatementRestrictions.INDEX_DOES_NOT_SUPPORT_LIKE_MESSAGE, "body"), select + "NOT (body LIKE 'a%%') ALLOW FILTERING");
-        assertInvalidMessage("NOT REGEX is not supported on column body", select + "NOT (body REGEX 'a') ALLOW FILTERING");
+        assertInvalidMessage(String.format(StatementRestrictions.INDEX_DOES_NOT_SUPPORT_LIKE_MESSAGE, "body") + " Use TOKEN_LIKE to match analyzed tokens.",
+                             select + "NOT (body LIKE 'a%%') ALLOW FILTERING");
+        assertInvalidMessage("NOT REGEX is not supported on column body. Use TOKEN_REGEX to match analyzed tokens.",
+                             select + "NOT (body REGEX 'a') ALLOW FILTERING");
+        assertInvalidMessage("NOT FUZZY is not supported on column body. Use TOKEN_FUZZY to match analyzed tokens.",
+                             select + "NOT (body FUZZY 'a') ALLOW FILTERING");
         assertInvalidMessage("NOT REGEX requires a text or ascii column", select + "NOT (b REGEX 0x00) ALLOW FILTERING");
-        assertInvalidMessage("NOT TOKEN_LIKE requires an analyzed text index on v", select + "NOT (v TOKEN_LIKE 'a%%')");
+        assertInvalidMessage("NOT TOKEN_LIKE requires an analyzed text index on v. Use LIKE to match whole values.", select + "NOT (v TOKEN_LIKE 'a%%')");
         assertInvalidMessage("NOT TOKEN_REGEX requires an analyzed text index on v. Use REGEX to match whole values.", select + "NOT (v TOKEN_REGEX 'a.*')");
         assertInvalidMessage("NOT TOKEN_FUZZY requires an analyzed text index on v. Use FUZZY to match whole values.", select + "NOT (v TOKEN_FUZZY 'a'~1)");
         assertInvalidMessage(StatementRestrictions.REQUIRES_ALLOW_FILTERING_MESSAGE, select + "raw NOT LIKE 'a%%'");
@@ -392,7 +390,6 @@ public class NegatedPatternsTest extends SAITester.Versioned
         assertInvalidMessage("invalid range", select + "NOT (body TOKEN_REGEX '[z-a]')");
         assertInvalidMessage("The edit limit must be between 0 and 2", select + "NOT (v FUZZY 'a'~3)");
         assertInvalidMessage("The edit limit must be between 0 and 2", select + "NOT (body TOKEN_FUZZY 'a'~3)");
-        assertInvalidMessage("FUZZY requires a single analyzed term", select + "NOT (body FUZZY 'red shoe')");
         assertInvalidMessage("TOKEN_FUZZY requires a single analyzed term", select + "NOT (body TOKEN_FUZZY 'red shoe')");
         assertInvalidMessage("Invalid pattern for LIKE '%<term>' restriction on column v", select + "v NOT LIKE ?", '%' + "ab".repeat(10000));
         assertInvalidMessage("Invalid null or unset value for NOT LIKE on column v", select + "v NOT LIKE ?", (Object) null);

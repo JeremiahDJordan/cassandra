@@ -89,7 +89,7 @@ public class NegatedPatternsDistributedTest extends TestBaseImpl
     {
         String[] restrictions = { "v NOT LIKE 'th%'", "NOT (v LIKE '%he')", "NOT (v REGEX 't[eh]{2}')", "NOT (v FUZZY 'teh'~1)",
                                   "NOT (body TOKEN_LIKE '_%')", "NOT (body TOKEN_REGEX '.*')", "NOT (body TOKEN_RLIKE 't[eh]{2}')",
-                                  "NOT (body TOKEN_FUZZY 'teh'~1)", "NOT (body FUZZY 'teh'~1)",
+                                  "NOT (body TOKEN_FUZZY 'teh'~1)",
                                   "raw NOT LIKE 'th%' ALLOW FILTERING", "NOT (raw RLIKE 'th.') ALLOW FILTERING" };
         for (String restriction : restrictions)
             assertSelects(cluster, table, restriction, keys);

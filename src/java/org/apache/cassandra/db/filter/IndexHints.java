@@ -203,7 +203,7 @@ public class IndexHints
      * The order of preference to determine whether an index is better than another is:
      * <ol>
      *     <li>An index included by these hints is better than an index not included by these hints.</li>
-     *     <li>If it's a contains or fuzzy restriction, then a non-analyzed index is better. See CNDB-13925 for
+     *     <li>If it's a contains restriction, then a non-analyzed index is better. See CNDB-13925 for
      *     details.</li>
      *     <li>An index more selective according to {@link Index#getEstimatedResultRows()} is better. This is done
      *     accordingly to the {@link Index.QueryPlan#getEstimatedResultRows()} method. Please note that some index
@@ -213,7 +213,7 @@ public class IndexHints
      *
      * @param indexes a collection of indexes
      * @param filter a filter to apply to the indexes
-     * @param preferUnanalyzed whether to prefer not-analyzed indexes, as contains and fuzzy operators do (see
+     * @param preferUnanalyzed whether to prefer not-analyzed indexes, as contains operators do (see
      * CNDB-13925)
      * @return the best of the specified indexes that satisfies these index hints and the specified filter
      */
@@ -225,7 +225,7 @@ public class IndexHints
         // prefer included indexes
         candidates = prefer(candidates, this::includes);
 
-        // contains and fuzzy operators prefer indexes without an analyzer (see CNDB-13925)
+        // contains operators prefer indexes without an analyzer (see CNDB-13925)
         if (preferUnanalyzed)
             candidates = prefer(candidates, index -> !index.isAnalyzed());
 

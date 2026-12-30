@@ -103,8 +103,10 @@ public class BetweenRegexFuzzyTest extends SAITester
             assertRows(execute("SELECT c FROM %s WHERE k = 0 AND c >= 'a' AND c <= 'm'"), row("a"), row("f"), row("m"));
             assertRows(execute("SELECT c FROM %s WHERE k = 0 AND c BETWEEN 'a' AND 'm'"), row("a"), row("f"), row("m"));
             assertRowsIgnoringOrder(execute("SELECT c FROM %s WHERE v = 2 OR c BETWEEN 'b' AND 'n' ALLOW FILTERING"), row("f"), row("m"));
-            assertRows(execute("SELECT c FROM %s WHERE c FUZZY 'F!'~0"), row("f"));
-            assertRowsIgnoringOrder(execute("SELECT c FROM %s WHERE k = 0 AND c FUZZY 'fm'~1"), row("f"), row("m"));
+            assertInvalidMessage("FUZZY is not supported on column c",
+                                 "SELECT c FROM %s WHERE c FUZZY 'F!'~0");
+            assertInvalidMessage("TOKEN_FUZZY is not supported on primary key column c",
+                                 "SELECT c FROM %s WHERE k = 0 AND c TOKEN_FUZZY 'fm'~1");
         });
 
         execute("DELETE FROM %s WHERE k = 0 AND c BETWEEN 'b' AND 'm'");
@@ -374,19 +376,21 @@ public class BetweenRegexFuzzyTest extends SAITester
             execute("INSERT INTO %s (k,v,body,folded) VALUES (2,'shoes','Blue shoes','Red SHOE')");
             execute("INSERT INTO %s (k,v,body) VALUES (3,'shoe','one shoe')");
             beforeAndAfterFlush(() -> {
-                assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE body FUZZY 'SOHE'~1"), row(1), row(3));
-                assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE body FUZZY 'shoe'~1"), row(1), row(2), row(3));
-                assertRows(execute("SELECT k FROM %s WHERE folded FUZZY 'sohe'~1"), row(1));
-                assertRows(execute("SELECT k FROM %s WHERE body FUZZY 'SHOE'~1 AND v REGEX 'shoes'"), row(2));
+                assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE body TOKEN_FUZZY 'SOHE'~1"), row(1), row(3));
+                assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE body TOKEN_FUZZY 'shoe'~1"), row(1), row(2), row(3));
+                assertRows(execute("SELECT k FROM %s WHERE folded TOKEN_FUZZY 'sohe'~1"), row(1));
+                assertRows(execute("SELECT k FROM %s WHERE body TOKEN_FUZZY 'SHOE'~1 AND v REGEX 'shoes'"), row(2));
+                assertInvalidMessage("FUZZY is not supported on column body. Use TOKEN_FUZZY to match analyzed tokens.",
+                                     "SELECT k FROM %s WHERE body FUZZY 'SOHE'~1 ALLOW FILTERING");
             });
 
             execute("UPDATE %s SET body = 'Red boot', v = 'boot' WHERE k = 1");
             execute("DELETE FROM %s WHERE k = 3");
             beforeAndAfterFlush(() -> {
-                assertEmpty(execute("SELECT k FROM %s WHERE body FUZZY 'sohe'~1"));
+                assertEmpty(execute("SELECT k FROM %s WHERE body TOKEN_FUZZY 'sohe'~1"));
                 assertEmpty(execute("SELECT k FROM %s WHERE v REGEX 'shoe'"));
                 assertEmpty(execute("SELECT k FROM %s WHERE v FUZZY 'shoe'~0"));
-                assertRows(execute("SELECT k FROM %s WHERE body FUZZY 'sohe'~1 OR v REGEX 'boo.'"), row(1));
+                assertRows(execute("SELECT k FROM %s WHERE body TOKEN_FUZZY 'sohe'~1 OR v REGEX 'boo.'"), row(1));
             });
         }
     }
@@ -406,12 +410,12 @@ public class BetweenRegexFuzzyTest extends SAITester
         beforeAndAfterFlush(() -> {
             for (String term : new String[]{ "shoe", "SHOE!", " shoe ", "\"Shoe\"." })
             {
-                assertRows(execute("SELECT k FROM %s WHERE prefixes FUZZY ?~0", term), row(1));
-                assertRows(execute("SELECT k FROM %s WHERE stems FUZZY ?~0", term), row(2));
+                assertRows(execute("SELECT k FROM %s WHERE prefixes TOKEN_FUZZY ?~0", term), row(1));
+                assertRows(execute("SELECT k FROM %s WHERE stems TOKEN_FUZZY ?~0", term), row(2));
             }
-            assertRows(execute("SELECT k FROM %s WHERE prefixes FUZZY 'sheo.'~1"), row(1));
-            assertRows(execute("SELECT k FROM %s WHERE stems FUZZY 'RUN!'~0"), row(1));
-            assertEmpty(execute("SELECT k FROM %s WHERE stems FUZZY 'running'~0"));
+            assertRows(execute("SELECT k FROM %s WHERE prefixes TOKEN_FUZZY 'sheo.'~1"), row(1));
+            assertRows(execute("SELECT k FROM %s WHERE stems TOKEN_FUZZY 'RUN!'~0"), row(1));
+            assertEmpty(execute("SELECT k FROM %s WHERE stems TOKEN_FUZZY 'running'~0"));
         });
     }
 
@@ -429,11 +433,11 @@ public class BetweenRegexFuzzyTest extends SAITester
         execute("INSERT INTO %s (k,html,mapped) VALUES (2,'<i>run</i>ning','boot')");
         beforeAndAfterFlush(() -> {
             for (String term : new String[]{ "hello", "he<b>ll</b>o", "<i>HELLO</i>" })
-                assertRows(execute("SELECT k FROM %s WHERE html FUZZY ?~0", term), row(1));
-            assertRows(execute("SELECT k FROM %s WHERE html FUZZY 'h<b>lelo</b>'~1"), row(1));
-            assertEmpty(execute("SELECT k FROM %s WHERE html FUZZY '<i>run</i>ning'~0"));
-            assertRows(execute("SELECT k FROM %s WHERE html FUZZY 'run'~0"), row(2));
-            assertRows(execute("SELECT k FROM %s WHERE mapped FUZZY 'shoe'~0"), row(1));
+                assertRows(execute("SELECT k FROM %s WHERE html TOKEN_FUZZY ?~0", term), row(1));
+            assertRows(execute("SELECT k FROM %s WHERE html TOKEN_FUZZY 'h<b>lelo</b>'~1"), row(1));
+            assertEmpty(execute("SELECT k FROM %s WHERE html TOKEN_FUZZY '<i>run</i>ning'~0"));
+            assertRows(execute("SELECT k FROM %s WHERE html TOKEN_FUZZY 'run'~0"), row(2));
+            assertRows(execute("SELECT k FROM %s WHERE mapped TOKEN_FUZZY 'shoe'~0"), row(1));
         });
     }
 
@@ -447,11 +451,17 @@ public class BetweenRegexFuzzyTest extends SAITester
         execute("INSERT INTO %s (k,v) VALUES (2,'The cat')");
         beforeAndAfterFlush(() -> {
             assertRows(execute("SELECT k FROM %s WHERE v FUZZY 'teh'~1"), row(1));
-            assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE v FUZZY 'teh'~1 WITH included_indexes = {tokens}"),
-                                    row(1), row(2));
-            assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE v FUZZY 'teh'~1 WITH excluded_indexes = {plain_value}"),
-                                    row(1), row(2));
+            assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE v TOKEN_FUZZY 'teh'~1"), row(1), row(2));
+            assertInvalidMessage("It's not possible to use all the specified included indexes with this query.",
+                                 "SELECT k FROM %s WHERE v FUZZY 'teh'~1 WITH included_indexes = {tokens}");
+            assertInvalidMessage("FUZZY is not supported on column v. Use TOKEN_FUZZY to match analyzed tokens.",
+                                 "SELECT k FROM %s WHERE v FUZZY 'teh'~1 WITH excluded_indexes = {plain_value}");
+            assertInvalidMessage("It's not possible to use all the specified included indexes with this query.",
+                                 "SELECT k FROM %s WHERE v TOKEN_FUZZY 'teh'~1 WITH included_indexes = {plain_value}");
+            assertInvalidMessage("TOKEN_FUZZY requires an analyzed text index on v. Use FUZZY to match whole values.",
+                                 "SELECT k FROM %s WHERE v TOKEN_FUZZY 'teh'~1 WITH excluded_indexes = {tokens}");
             assertRows(execute("SELECT k FROM %s WHERE v REGEX 'The.*'"), row(2));
+            assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE v TOKEN_REGEX 'the'"), row(1), row(2));
         });
     }
 
@@ -468,7 +478,8 @@ public class BetweenRegexFuzzyTest extends SAITester
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
         assertRows(execute("SELECT k FROM %s WHERE v REGEX 'th.'"), row(1));
         assertRows(execute("SELECT k FROM %s WHERE v FUZZY 'teh'~1"), row(1));
-        assertRows(execute("SELECT k FROM %s WHERE a FUZZY 'teh'~1"), row(1));
+        assertRows(execute("SELECT k FROM %s WHERE a TOKEN_FUZZY 'teh'~1"), row(1));
+        assertRows(execute("SELECT k FROM %s WHERE a TOKEN_REGEX 'th.'"), row(1));
     }
 
     @Test
@@ -482,7 +493,8 @@ public class BetweenRegexFuzzyTest extends SAITester
         flush();
         assertEmpty(execute("SELECT k FROM %s WHERE v REGEX 'th.'"));
         assertEmpty(execute("SELECT k FROM %s WHERE v FUZZY 'teh'~1"));
-        assertEmpty(execute("SELECT k FROM %s WHERE a FUZZY 'teh'~1"));
+        assertEmpty(execute("SELECT k FROM %s WHERE a TOKEN_FUZZY 'teh'~1"));
+        assertEmpty(execute("SELECT k FROM %s WHERE a TOKEN_REGEX 'th.'"));
     }
 
     @Test
@@ -496,7 +508,10 @@ public class BetweenRegexFuzzyTest extends SAITester
         assertInvalidMessage("BETWEEN is not supported on blob columns", "SELECT * FROM %s WHERE b BETWEEN 0x00 AND 0x01 ALLOW FILTERING");
         assertInvalidMessage("BETWEEN is not supported on analyzed column a", "SELECT * FROM %s WHERE a BETWEEN 'a' AND 'z' ALLOW FILTERING");
         assertInvalidMessage("BETWEEN is not supported on list<text> columns", "SELECT * FROM %s WHERE l BETWEEN ['a'] AND ['b'] ALLOW FILTERING");
-        assertInvalidMessage("REGEX is not supported on column a", "SELECT * FROM %s WHERE a REGEX 'abc' ALLOW FILTERING");
+        assertInvalidMessage("REGEX is not supported on column a. Use TOKEN_REGEX to match analyzed tokens.",
+                             "SELECT * FROM %s WHERE a REGEX 'abc' ALLOW FILTERING");
+        assertInvalidMessage("FUZZY is not supported on column a. Use TOKEN_FUZZY to match analyzed tokens.",
+                             "SELECT * FROM %s WHERE a FUZZY 'abc' ALLOW FILTERING");
         assertInvalidMessage("TOKEN_REGEX requires an analyzed text index on v. Use REGEX to match whole values.",
                              "SELECT * FROM %s WHERE v TOKEN_REGEX 'abc' ALLOW FILTERING");
         assertInvalidMessage("TOKEN_REGEX requires an analyzed text index on raw. Use REGEX to match whole values.",
@@ -505,8 +520,6 @@ public class BetweenRegexFuzzyTest extends SAITester
                              "SELECT * FROM %s WHERE v TOKEN_FUZZY 'abc'~1 ALLOW FILTERING");
         assertInvalidMessage("TOKEN_FUZZY requires an analyzed text index on raw. Use FUZZY to match whole values.",
                              "SELECT * FROM %s WHERE raw TOKEN_FUZZY 'abc'~1 ALLOW FILTERING");
-        assertInvalidMessage("single analyzed term", "SELECT * FROM %s WHERE a FUZZY 'red shoe'");
-        assertInvalidMessage("single analyzed term", "SELECT * FROM %s WHERE a FUZZY '!'");
         assertInvalidMessage("TOKEN_FUZZY requires a single analyzed term", "SELECT * FROM %s WHERE a TOKEN_FUZZY 'red shoe'");
         assertInvalidMessage("TOKEN_FUZZY requires a single analyzed term", "SELECT * FROM %s WHERE a TOKEN_FUZZY '!'");
         assertInvalidMessage("on column v: The edit limit must be between 0 and 2", "SELECT * FROM %s WHERE v FUZZY 'abc'~-1");

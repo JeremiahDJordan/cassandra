@@ -64,7 +64,6 @@ import org.apache.cassandra.db.marshal.CompositeType;
 import org.apache.cassandra.db.marshal.DecimalType;
 import org.apache.cassandra.db.marshal.InetAddressType;
 import org.apache.cassandra.db.marshal.IntegerType;
-import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.marshal.VectorType;
 import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.db.rows.Cell;
@@ -1444,9 +1443,7 @@ public class IndexContext implements ComponentsContext
         if (TypeUtil.isGeo(validator) || op == Operator.GEO)
             return TypeUtil.isGeo(validator) && op == Operator.GEO;
 
-        if (op == Operator.TOKEN_LIKE)
-            return isAnalyzed && column.type == UTF8Type.instance && !column.isPrimaryKeyColumn();
-        if (op == Operator.TOKEN_REGEX || op == Operator.TOKEN_FUZZY)
+        if (op.isTokenPattern())
             return isAnalyzed && TypeUtil.isUTF8OrAscii(column.type) && !column.isPrimaryKeyColumn();
         if (op.isNormalized())
             return isAnalyzed && TypeUtil.isUTF8OrAscii(column.type) && !column.isPrimaryKeyColumn()
@@ -1456,12 +1453,10 @@ public class IndexContext implements ComponentsContext
             return !column.isPrimaryKeyColumn();
         if (op == Operator.NOT_ANALYZER_MATCHES)
             return isAnalyzed && !isCollection() && !column.isPrimaryKeyColumn();
-        if (op.isLike() || op == Operator.REGEX)
+        if (op.isLike() || op == Operator.REGEX || op == Operator.FUZZY)
             return supportsLikeQueries();
         if (op.isContainsElement())
             return supportsElementQueries(op);
-        if (op == Operator.FUZZY)
-            return TypeUtil.isUTF8OrAscii(validator) && !isCollection();
         // Analyzed columns store the indexed result, so we are unable to compute raw equality.
         // On a collection, ANALYZER_MATCHES is only a restriction of map entries.
         if (op == Operator.ANALYZER_MATCHES) return isNonFrozenCollection() ? isAnalyzedMapEntries : isAnalyzed;

@@ -207,7 +207,7 @@ public class OperatorTest
         for (Operator operator : Operator.values())
         {
             if (operator == Operator.EQ || operator == Operator.ANALYZER_MATCHES || operator == Operator.NOT_ANALYZER_MATCHES
-                || operator.withoutNegation().isTokenPattern() || operator.withoutNegation() == Operator.FUZZY
+                || operator.withoutNegation().isTokenPattern()
                 || (operator.isNormalized() && !operator.isOrderBy()))
                 continue;
 

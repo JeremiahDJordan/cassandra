@@ -487,7 +487,7 @@ public final class SingleColumnRelation extends Relation
         Operator pattern = operator.withoutNegation();
         checkFalse((operator.isNegatedPattern() || pattern.isTokenPattern()) && columnDef.isPrimaryKeyColumn(),
                    "%s is not supported on primary key column %s", operator, columnDef.name);
-        if (pattern == Operator.REGEX || pattern == Operator.FUZZY || pattern == Operator.TOKEN_REGEX || pattern == Operator.TOKEN_FUZZY)
+        if (pattern == Operator.REGEX || pattern == Operator.FUZZY || pattern.isTokenPattern())
             checkTrue(columnDef.type.unwrap() instanceof StringType, "%s requires a text or ascii column", operator);
 
         Term term = toTerm(toReceivers(columnDef), value, table.keyspace, boundNames);

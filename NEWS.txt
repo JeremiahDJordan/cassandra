@@ -449,7 +449,7 @@ New features
       value whose analyzed terms reach cassandra.sai.max_analyzed_size_kb, reach the client. Replica warnings add to
       write acknowledgements, so a very small internode message size limit (internode_max_message_size) can make those
       acknowledgements fail.
-    - On a text or varchar column with an analyzed SAI index, WHERE body TOKEN_LIKE 'sho%' matches a row if
+    - On a text, varchar or ascii column with an analyzed SAI index, WHERE body TOKEN_LIKE 'sho%' matches a row if
       any indexed token begins with 'sho'. The pattern is matched against the terms stored in the index. The character
       filters and the case and character folding of the index analyzer apply to the literal parts of the pattern, which
       are not split, stemmed, removed as stop words or expanded with synonyms. With a stemming analyzer such as
@@ -519,13 +519,10 @@ New features
       FUZZY defaults to two edits. Append ~0, ~1 or ~2 outside the quotes to set the limit, as in
       c FUZZY 'teh'~1 or c FUZZY ?~?. Lucene's Damerau-Levenshtein distance counts insertion, deletion,
       substitution and adjacent transposition of Unicode characters as one edit each, so 'teh' matches 'the'
-      at distance one. The term can have up to 255 characters, or 9999 with ~0.
-      On an analyzed SAI index, FUZZY takes a single term of the query analyzer and matches any indexed token in a
-      value. The term is normalized, for example to lower case, but not stemmed. So if the analyzer indexes 'running'
-      as 'run', 'running'~0 doesn't match it.
-      If both kinds of index exist, FUZZY prefers the unanalyzed index unless an index hint selects the other.
-      Several FUZZY restrictions, TOKEN_LIKE, TOKEN_REGEX, TOKEN_FUZZY and matches (:) can restrict the same column,
-      also with ORDER BY BM25 OF. They can hold for different tokens.
+      at distance one. The term can have up to 255 characters, or 9999 with ~0. Like LIKE and REGEX, FUZZY
+      matches whole values only, rejects more than one positive restriction on the same column, and requires an
+      unanalyzed column or whole-value index. Columns whose only index is analyzed refuse FUZZY and point to
+      TOKEN_FUZZY.
     - On a text, varchar or ascii column outside of the primary key with an analyzed SAI index,
       WHERE body TOKEN_REGEX 'pattern' (also TOKEN_RLIKE) matches a row if at least one indexed token matches the whole
       regular expression, using the same Lucene RegExp syntax and limits as REGEX. Unlike TOKEN_LIKE, no analyzer or
@@ -535,8 +532,9 @@ New features
       tokenless values.
       WHERE body TOKEN_FUZZY 'term' (with optional ~0, ~1 or ~2, defaulting to 2) matches a row if at least one indexed
       token is within the Damerau-Levenshtein edit distance of the single normalized term that the query analyzer makes
-      of 'term'. Both TOKEN_REGEX and TOKEN_FUZZY require an analyzed SAI index and messaging version DS 23 in the 5.0
-      family on all nodes the query can contact.
+      of 'term', without stemming. Several TOKEN_LIKE, TOKEN_REGEX, TOKEN_FUZZY and match (:) restrictions can restrict
+      the same column, also with ORDER BY BM25 OF, and can hold for different tokens. Both TOKEN_REGEX and TOKEN_FUZZY
+      require an analyzed SAI index and messaging version DS 23 in the 5.0 family on all nodes the query can contact.
     - SELECT accepts the negation of a pattern, as in NOT (c LIKE 'ab%'), NOT (c TOKEN_LIKE 'ab%'),
       NOT (c REGEX 'ab.*'), NOT (c RLIKE 'ab.*'), NOT (c TOKEN_REGEX 'ab.*'), NOT (c TOKEN_RLIKE 'ab.*'),
       NOT (c FUZZY 'abc'~1) and NOT (c TOKEN_FUZZY 'abc'~1). ESCAPE is accepted after the pattern of
