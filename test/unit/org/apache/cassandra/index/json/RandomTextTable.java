@@ -295,8 +295,13 @@ public final class RandomTextTable
             weights.put(path, isRanked ? (1 + random.nextInt(8)) / 2.0 : 1);
         int maxEdits = random.nextInt(3) == 0 ? 1 + random.nextInt(2) : 0;
         boolean hasPrefix = random.nextInt(4) == 0;
-        return new Search(String.join(" ", words), weights, random.nextInt(3) == 0 || !isRanked, maxEdits, random.nextInt(3), hasPrefix,
-                          isRanked && (maxEdits > 0 || hasPrefix) ? random.nextInt(4) : 0, isRanked && (weights.toString().hashCode() >>> 3) % 3 == 0);
+        boolean isAll = random.nextInt(3) == 0 || !isRanked;
+        int prefixLength = random.nextInt(3);
+        int maxExpansions = isRanked && (maxEdits > 0 || hasPrefix) ? random.nextInt(4) : 0;
+        // the random numbers after this one don't depend on the way that the paths are put together
+        int way = isRanked ? (weights.toString().hashCode() >>> 3) % 6 : 0;
+        String type = way == 1 || way == 2 ? "cross_fields" : way == 3 && !isAll ? "most_fields" : "best_fields_per_word";
+        return new Search(String.join(" ", words), weights, isAll, maxEdits, prefixLength, hasPrefix, maxExpansions, type, way == 2 || way == 4 ? 0.3 : way == 5 ? 1 : 0);
     }
 
     /**
@@ -306,13 +311,13 @@ public final class RandomTextTable
     {
         Search search = search(true);
         boolean hasPrefix = random.nextBoolean();
-        search = new Search(search.text, search.paths, search.isAll, hasPrefix ? 0 : 2, 0, hasPrefix, 1, search.isCrossFields);
+        search = new Search(search.text, search.paths, search.isAll, hasPrefix ? 0 : 2, 0, hasPrefix, 1, search.type, search.tieBreaker);
         return new Query("{\"price\": {\"$gt\": " + random.nextInt(3) + "}}", List.of(), false, false, null, search, 60);
     }
 
     public static Query oneCompletion()
     {
-        return new Query(null, List.of(), false, false, null, new Search("sho", Map.of("title", 1.0), false, 0, 0, true, 1, false), 60);
+        return new Query(null, List.of(), false, false, null, new Search("sho", Map.of("title", 1.0), false, 0, 0, true, 1), 60);
     }
 
     public Query query()

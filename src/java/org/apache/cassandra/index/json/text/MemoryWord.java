@@ -85,6 +85,7 @@ final class MemoryWord
     private final int rows;
     @Nullable
     private final RankedText ranked;
+    private final boolean isShare;
     private final int stepsOfEntry;
     private final Steps steps;
     private int row = -1;
@@ -100,14 +101,16 @@ final class MemoryWord
     /**
      * @param rows the number of rows that the search sees
      * @param ranked {@code null} for a search without a score
+     * @param isShare whether it only adds the share of a path to a word that is there too, so that no row needs it
      * @param stepsOfEntry when a list of rows moves to one of its entries
      * @param steps of the search
      */
-    MemoryWord(MemoryText text, int rows, @Nullable RankedText ranked, int stepsOfEntry, Steps steps)
+    MemoryWord(MemoryText text, int rows, @Nullable RankedText ranked, boolean isShare, int stepsOfEntry, Steps steps)
     {
         this.text = text;
         this.rows = rows;
         this.ranked = ranked;
+        this.isShare = isShare;
         this.stepsOfEntry = stepsOfEntry;
         this.steps = steps;
     }
@@ -133,6 +136,11 @@ final class MemoryWord
         for (Term term : terms)
             expected += term.rows.expectedRows();
         return Math.min(rows, expected);
+    }
+
+    boolean isShare()
+    {
+        return isShare;
     }
 
     int row()
@@ -273,14 +281,25 @@ final class MemoryWord
             return first;
         }
         int row = target;
+        boolean hasShares = false;
         for (int i = 0; i < words.size(); i++)
         {
+            if (words.get(i).isShare)
+            {
+                hasShares = true;
+                continue;
+            }
             int next = words.get(i).advance(row);
             if (next == RowIterator.END)
                 return next;
             if (next > row && i > 0)
                 i = -1;
             row = next;
+        }
+        for (int i = 0; hasShares && i < words.size(); i++)
+        {
+            if (words.get(i).isShare)
+                words.get(i).advance(row);
         }
         return words.isEmpty() ? RowIterator.END : row;
     }

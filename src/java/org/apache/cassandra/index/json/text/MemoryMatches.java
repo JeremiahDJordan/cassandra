@@ -40,7 +40,7 @@ final class MemoryMatches implements RowIterator
         HeldTerms held = new HeldTerms(text, query, work);
         for (int next = 0; next < query.words().size(); )
         {
-            MemoryWord rowsOfWord = new MemoryWord(text, rows, null, SearchSteps.ENTRY_OF_SEVERAL, steps);
+            MemoryWord rowsOfWord = new MemoryWord(text, rows, null, false, SearchSteps.ENTRY_OF_SEVERAL, steps);
             do
                 addTerms(text, query, query.words().get(next++), rowsOfWord, held);
             while (next < query.words().size() && query.words().get(next).isAlternative());

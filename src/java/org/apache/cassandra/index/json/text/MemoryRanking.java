@@ -67,25 +67,30 @@ final class MemoryRanking implements RankedSegment
         List<MemoryWord> words = new ArrayList<>(ranked.wordCount());
         if (ranked.isOfAllStartedWords())
         {
-            MemoryWord word = new MemoryWord(text, rows, ranked, SearchSteps.RANKED_ENTRY, steps);
+            MemoryWord word = new MemoryWord(text, rows, ranked, false, SearchSteps.RANKED_ENTRY, steps);
             text.addStartedWords(ranked, rows, worst.get(), word, work);
             words.add(word);
         }
         else
         {
-            for (List<RankedText.Term> terms : ranked.termsIn(text, work))
+            for (List<RankedText.Term> all : ranked.termsIn(text, work))
             {
-                MemoryWord word = new MemoryWord(text, rows, ranked, SearchSteps.RANKED_ENTRY, steps);
-                for (RankedText.Term term : terms)
-                    word.add(term.path(), term.bytes(), term.weight());
-                words.add(word);
+                ranked.visitParts(all, RankedText.Term::field, (terms, factor, isShare) -> {
+                    MemoryWord word = new MemoryWord(text, rows, ranked, isShare, SearchSteps.RANKED_ENTRY, steps);
+                    for (RankedText.Term term : terms)
+                        word.add(term.path(), term.bytes(), term.weight() * factor);
+                    words.add(word);
+                });
             }
         }
         words.sort(Comparator.comparingLong(MemoryWord::expectedRows));
 
         long matching = ranked.isAll() ? rows : 0;
         for (MemoryWord word : words)
-            matching = ranked.isAll() ? Math.min(matching, word.expectedRows()) : matching + word.expectedRows();
+        {
+            if (!word.isShare())
+                matching = ranked.isAll() ? Math.min(matching, word.expectedRows()) : matching + word.expectedRows();
+        }
         RowIterator filtered = matching > 1 && filter != null && filter.costOfRows() <= matching / 2 ? filter.rows() : null;
         // versions of a row with the same score are there once, as they would take the places of other rows
         TreeSet<Hit> best = new TreeSet<>(order);

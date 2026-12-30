@@ -164,6 +164,7 @@ public class SearchMessagesTest extends JsonCQLTester
             {
                 out.writeBoolean(false);
                 out.writeBoolean(false);
+                out.writeFloat(0);
                 out.writeUnsignedVInt32(paths);
                 for (int path = 0; path < paths; path++)
                     writeWeight(path, out);

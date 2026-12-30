@@ -59,6 +59,9 @@ final class TextOperands
     private static final String CROSS_FIELDS = "cross_fields";
     /** The default. */
     private static final String BEST_FIELDS_PER_WORD = "best_fields_per_word";
+    private static final String MOST_FIELDS = "most_fields";
+    private static final String TIE_BREAKER = "tie_breaker";
+    private static final List<String> TYPES = List.of(BEST_FIELDS_PER_WORD, CROSS_FIELDS, MOST_FIELDS);
     private static final String SLOP = "slop";
     private static final Set<String> PHRASE_KEYS = Set.of(QUERY, SLOP);
     private static final String LIKE = "like";
@@ -66,7 +69,7 @@ final class TextOperands
     private static final String ESCAPE = "escape";
     private static final Set<String> LIKE_KEYS = Set.of(LIKE, ESCAPE);
     private static final Set<String> MATCH_KEYS = Set.of(QUERY, MATCH_CRITERIA, FUZZY, PREFIX);
-    private static final Set<String> SEARCH_KEYS = Set.of(QUERY, PATH, MATCH_CRITERIA, FUZZY, PREFIX, MAX_EXPANSIONS, TYPE);
+    private static final Set<String> SEARCH_KEYS = Set.of(QUERY, PATH, MATCH_CRITERIA, FUZZY, PREFIX, MAX_EXPANSIONS, TYPE, TIE_BREAKER);
     private static final Set<String> FUZZY_KEYS = Set.of(MAX_EDITS, PREFIX_LENGTH, PatternOperands.EXACT_EDITS);
     private static final Map<String, String> UNSUPPORTED_KEYS = Map.of("boost", "a boost of the score",
                                                                        "minimumShouldMatch", "a least number of words");
@@ -91,7 +94,7 @@ final class TextOperands
         for (String path : name.split(",", -1))
             addPath(weights, path.trim(), 1, position);
         if (operand.kind() == Kind.STRING)
-            return new Filter.TextMatch(name, query(((TextValue) operand).text(), weights, true, 0, 0, false, false, null, false, position), isNegated);
+            return new Filter.TextMatch(name, query(((TextValue) operand).text(), weights, true, 0, 0, false, false, null, false, 0, position), isNegated);
 
         if (operand.kind() == Kind.OBJECT && ((ObjectValue) operand).get(LIKE) != null)
             return new Filter.TextMatch(name, wordLike((ObjectValue) operand, weights.keySet(), position), isNegated);
@@ -154,7 +157,7 @@ final class TextOperands
     {
         Map<String, Float> weights = new LinkedHashMap<>();
         addPath(weights, path, 1, position);
-        return new SortOrder(query(((TextValue) text).text(), weights, false, 0, 0, false, false, null, false, position));
+        return new SortOrder(query(((TextValue) text).text(), weights, false, 0, 0, false, false, null, false, 0, position));
     }
 
     SortOrder search(JsonValue operand, ValuePath position) throws InvalidExpressionException
@@ -215,14 +218,39 @@ final class TextOperands
     }
 
     /**
-     * @return whether a word has one count for all paths, instead of the one of each path
+     * @return how the parts of a word at several paths are put together
      */
-    private static boolean isCrossFields(JsonValue type, ValuePath position) throws InvalidExpressionException
+    private static String type(ObjectValue members, ValuePath position) throws InvalidExpressionException
     {
+        JsonValue type = members.get(TYPE);
+        if (type == null)
+            return BEST_FIELDS_PER_WORD;
         String name = type.kind() == Kind.STRING ? ((TextValue) type).text() : "";
-        if (!name.equals(CROSS_FIELDS) && !name.equals(BEST_FIELDS_PER_WORD))
-            throw InvalidExpressionException.at(position, "Neither \"" + BEST_FIELDS_PER_WORD + "\" nor \"" + CROSS_FIELDS + '"');
-        return name.equals(CROSS_FIELDS);
+        if (!TYPES.contains(name))
+            throw InvalidExpressionException.at(position.member(TYPE), "None of \"" + String.join("\", \"", TYPES) + '"');
+        return name;
+    }
+
+    /**
+     * @return which part of what a word adds at a path that isn't its best one counts too
+     */
+    private static float shareOfOtherPaths(ObjectValue members, String type, boolean isAll, ValuePath position) throws InvalidExpressionException
+    {
+        JsonValue tieBreaker = members.get(TIE_BREAKER);
+        if (type.equals(MOST_FIELDS))
+        {
+            if (tieBreaker != null)
+                throw InvalidExpressionException.at(position.member(TIE_BREAKER), "Not with \"" + MOST_FIELDS + "\", where all paths count in full");
+            if (isAll)
+                throw QueryExpressionParser.unsupported("\"all\" with \"" + MOST_FIELDS + '"', position.member(MATCH_CRITERIA));
+            return 1;
+        }
+        if (tieBreaker == null)
+            return 0;
+        float share = weight(tieBreaker, position.member(TIE_BREAKER));
+        if (!(share >= 0 && share <= 1))
+            throw InvalidExpressionException.at(position.member(TIE_BREAKER), "Not from 0 to 1");
+        return share;
     }
 
     private TextQuery query(ObjectValue members, Map<String, Float> weights, boolean isRanked, ValuePath position)
@@ -264,18 +292,19 @@ final class TextOperands
         boolean hasPrefix = prefix != null && ((BooleanValue) prefix).value();
         if (members.get(MAX_EXPANSIONS) != null && maxEdits == 0 && !hasPrefix)
             throw InvalidExpressionException.at(position.member(MAX_EXPANSIONS), "Only for " + FUZZY + " and " + PREFIX);
-        boolean isCrossFields = members.get(TYPE) != null && isCrossFields(members.get(TYPE), position.member(TYPE));
+        String type = type(members, position);
         return query(text(members.get(QUERY), position.member(QUERY)), weights, isAll, maxEdits, prefixLength, areEditsExact, hasPrefix,
-                     members.get(MAX_EXPANSIONS) == null ? null : integer(members, MAX_EXPANSIONS, 0, position), isCrossFields, position);
+                     members.get(MAX_EXPANSIONS) == null ? null : integer(members, MAX_EXPANSIONS, 0, position), type.equals(CROSS_FIELDS),
+                     shareOfOtherPaths(members, type, isAll, position), position);
     }
 
     private TextQuery query(String text, Map<String, Float> weights, boolean isAll, int maxEdits, int prefixLength, boolean areEditsExact, boolean hasPrefix,
-                            @Nullable Integer maxExpansions, boolean isCrossFields, ValuePath position) throws InvalidExpressionException
+                            @Nullable Integer maxExpansions, boolean isCrossFields, float shareOfOtherPaths, ValuePath position) throws InvalidExpressionException
     {
         try
         {
             return paths.query(text, Collections.unmodifiableMap(weights),
-                               new TextQuery.Options(isAll, maxEdits, prefixLength, areEditsExact, hasPrefix, maxExpansions, isCrossFields));
+                               new TextQuery.Options(isAll, maxEdits, prefixLength, areEditsExact, hasPrefix, maxExpansions, isCrossFields, shareOfOtherPaths));
         }
         catch (InvalidTextQueryException e)
         {

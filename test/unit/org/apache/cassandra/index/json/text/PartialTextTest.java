@@ -126,7 +126,7 @@ public class PartialTextTest
 
     private static TextQuery query(boolean isCrossFields) throws Exception
     {
-        return PATHS.query("co", Map.of("title", 1f, "body", 1f), new TextQuery.Options(false, 0, 0, false, true, 1, isCrossFields));
+        return PATHS.query("co", Map.of("title", 1f, "body", 1f), new TextQuery.Options(false, 0, 0, false, true, 1, isCrossFields, 0));
     }
 
     private static final class Limits implements SearchLimit
@@ -176,7 +176,7 @@ public class PartialTextTest
         {
             for (RowText text : List.of(onDisk(documents, opened), inMemory(documents)))
             {
-                TextQuery query = PATHS.query("coabcd", Map.of("title", 1f), new TextQuery.Options(false, 2, 0, false, false, 50, false));
+                TextQuery query = PATHS.query("coabcd", Map.of("title", 1f), new TextQuery.Options(false, 2, 0, false, false, 50, false, 0));
                 Limits all = new Limits(Long.MAX_VALUE, Long.MAX_VALUE);
                 assertThat(TextStatistics.of(query, List.of(text), all).isStopped(0)).isFalse();
                 for (int share = 2; share < 10; share++)

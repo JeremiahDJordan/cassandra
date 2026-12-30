@@ -174,16 +174,19 @@ public class RankedTextTest extends JsonSAITester
         private final double[] idfsInTitles;
         private final double[] idfsInBodies;
         private final double titleWeight;
+        private final double shareOfOther;
         private final double averageTitle;
         private final double averageBody;
 
         /**
          * @param isCrossFields whether a word has the largest count for both paths
+         * @param shareOfOther what counts of the path that isn't the best one for a word
          */
-        private Scan(Collection<Document> documents, String[] words, double titleWeight, boolean isCrossFields)
+        private Scan(Collection<Document> documents, String[] words, double titleWeight, boolean isCrossFields, double shareOfOther)
         {
             this.words = words;
             this.titleWeight = titleWeight;
+            this.shareOfOther = shareOfOther;
             averageTitle = average(documents, document -> document.title);
             averageBody = average(documents, document -> document.body);
             double titles = documents.stream().filter(document -> !document.title[0].isEmpty()).count();
@@ -224,7 +227,11 @@ public class RankedTextTest extends JsonSAITester
         {
             double score = 0;
             for (int i = 0; i < words.length; i++)
-                score += Math.max(idfsInTitles[i] * titleWeight * tf(document.title, words[i], averageTitle), idfsInBodies[i] * tf(document.body, words[i], averageBody));
+            {
+                double inTitle = idfsInTitles[i] * titleWeight * tf(document.title, words[i], averageTitle);
+                double inBody = idfsInBodies[i] * tf(document.body, words[i], averageBody);
+                score += Math.max(inTitle, inBody) + shareOfOther * Math.min(inTitle, inBody);
+            }
             return score;
         }
     }
@@ -321,7 +328,8 @@ public class RankedTextTest extends JsonSAITester
         String query = String.join(" ", words);
         String criteria = isAll ? "all" : "any";
         boolean isCrossFields = kinds % 3 == 0;
-        String expression = search(filter, query, "{\"title\": " + title + ", \"body\": 1}", criteria + (isCrossFields ? "\", \"type\": \"cross_fields" : ""));
+        double tieBreaker = kinds % 3 == 1 ? 0.3 : 0;
+        String expression = search(filter, query, "{\"title\": " + title + ", \"body\": 1}", criteria + "\", \"tie_breaker\": " + tieBreaker + ", \"type\": \"" + (isCrossFields ? "cross_fields" : "best_fields_per_word"));
         List<String> found = ids(expression, PAGE_SIZES[random.nextInt(PAGE_SIZES.length)]);
         assertThat(found).as(expression).doesNotHaveDuplicates();
         if (expected.size() <= LIMIT)
@@ -336,7 +344,7 @@ public class RankedTextTest extends JsonSAITester
 
         if (!isCompacted)
             return;
-        Scan scan = new Scan(documents.values(), words, Double.parseDouble(title), isCrossFields);
+        Scan scan = new Scan(documents.values(), words, Double.parseDouble(title), isCrossFields, tieBreaker);
         double last = found.size() < LIMIT ? 0 : scan.score(documents.get(found.get(LIMIT - 1)));
         for (String id : expected)
         {

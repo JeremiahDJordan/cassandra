@@ -155,9 +155,59 @@ public class TextScorerTest
         assertScores(paths, products, "vleo runing shoos", weights, crossFields(false, 2), 1.3366, 0.5356, 0.5356, 1.0504, 0.5717);
     }
 
+    /**
+     * The other paths of a word add a share of what they would add as its best one.
+     */
+    @Test
+    public void testShareOfOtherPaths() throws Exception
+    {
+        TextPaths paths = paths("standard", "title", "body");
+        List<TextDocument> documents = documents(paths, "{\"title\": \"red shoes\", \"body\": \"red red socks\"}",
+                                                 "{\"title\": \"red\"}",
+                                                 "{\"title\": \"blue\", \"body\": \"shoes in blue\"}",
+                                                 "{\"body\": \"green\"}");
+        Map<String, Float> weights = weights("title", 2, "body", 1);
+        double none = Double.NaN;
+        double redInTitle = 2 * partOf(3, 2, 1, 2, 4 / 3.0);
+        double redInBody = partOf(3, 1, 2, 3, 7 / 3.0);
+        double shoesInTitle = 2 * partOf(3, 1, 1, 2, 4 / 3.0);
+        double onlyRed = 2 * partOf(3, 2, 1, 1, 4 / 3.0);
+        double onlyShoes = partOf(3, 1, 1, 3, 7 / 3.0);
+        for (float share : new float[]{ 0, 0.25f, 1 })
+        {
+            double red = Math.max(redInTitle, redInBody) + share * Math.min(redInTitle, redInBody);
+            assertScores(paths, documents, "red shoes", weights, new TextQuery.Options(false, 0, 1, false, false, null, false, share),
+                         red + shoesInTitle, onlyRed, onlyShoes, none);
+            assertScores(paths, documents, "red shoes", weights, new TextQuery.Options(true, 0, 1, false, false, null, false, share),
+                         red + shoesInTitle, none, none, none);
+        }
+    }
+
+    private static double partOf(double texts, double withWord, double frequency, double length, double averageLength)
+    {
+        return Math.log(1 + (texts - withWord + 0.5) / (withWord + 0.5)) * frequency / (frequency + 1.2 * (0.25 + 0.75 * length / averageLength));
+    }
+
+    /**
+     * The field for typing isn't another path.
+     */
+    @Test
+    public void testShareOfOtherPathsWhileTyping() throws Exception
+    {
+        TextPaths paths = typingPaths("english", List.of("title", "body"), "title", "body");
+        List<TextDocument> documents = documents(paths, "{\"title\": \"shoes\"}", "{\"title\": \"hat\", \"body\": \"hat\"}");
+        for (String text : List.of("sho", "shoe", "shoes"))
+        {
+            TextQuery none = paths.query(text, weights("title", 1, "body", 1), options(false, 0, true));
+            TextQuery most = paths.query(text, weights("title", 1, "body", 1), new TextQuery.Options(false, 0, 1, false, true, null, false, 1));
+            float score = new TextScorer(RankedText.of(none, statistics(none, documents), false)).score(documents.get(0));
+            assertThat(new TextScorer(RankedText.of(most, statistics(most, documents), false)).score(documents.get(0))).as(text).isEqualTo(score);
+        }
+    }
+
     private static TextQuery.Options crossFields(boolean isAll, int maxEdits) throws Exception
     {
-        return new TextQuery.Options(isAll, maxEdits, 1, false, false, null, true);
+        return new TextQuery.Options(isAll, maxEdits, 1, false, false, null, true, 0);
     }
 
     @Test
@@ -440,7 +490,7 @@ public class TextScorerTest
         TextQuery query = copy(paths.query("co", weights("body", 1, "title", 1), new TextQuery.Options(false, 0, 0, true, 1)), TextQuery.serializer);
         TextStatistics statistics = TextStatistics.of(query, List.of(new Texts.CountedWords(documents)), steps -> {});
         assertThat(statistics.terms(0).get("coffee".getBytes(StandardCharsets.UTF_8))).containsExactly(10, 100);
-        assertThat(TextStatistics.of(copy(paths.query("co", weights("body", 1, "title", 1), new TextQuery.Options(false, 0, 0, false, true, 1, true)), TextQuery.serializer),
+        assertThat(TextStatistics.of(copy(paths.query("co", weights("body", 1, "title", 1), new TextQuery.Options(false, 0, 0, false, true, 1, true, 0)), TextQuery.serializer),
                                      List.of(new Texts.CountedWords(documents)), steps -> {}).terms(0).get("coffee".getBytes(StandardCharsets.UTF_8))).containsExactly(0, 100);
     }
 
@@ -481,11 +531,11 @@ public class TextScorerTest
         for (int way = 0; way < 2; way++)
         {
             int isPerPath = way;
-            TextQuery query = paths.query("co", weights, new TextQuery.Options(false, 0, 1, false, true, 1, way == 0));
+            TextQuery query = paths.query("co", weights, new TextQuery.Options(false, 0, 1, false, true, 1, way == 0, 0));
             TextStatistics.of(query, List.of(index), limitOnWords(steps -> { spent[isPerPath] += steps; return true; }));
         }
         AtomicLong left = new AtomicLong(spent[0] + 1);
-        TextQuery query = paths.query("co", weights, new TextQuery.Options(false, 0, 1, false, true, 1, false));
+        TextQuery query = paths.query("co", weights, new TextQuery.Options(false, 0, 1, false, true, 1, false, 0));
         AtomicLong after = new AtomicLong();
         TextStatistics statistics = TextStatistics.of(query, List.of(index), limitOnWords(steps -> {
             if (left.addAndGet(-steps) < 0)
@@ -522,7 +572,7 @@ public class TextScorerTest
         Map<String, Float> weights = new LinkedHashMap<>();
         for (String name : names)
             weights.put(name, 1f);
-        TextQuery query = paths.query(word, weights, new TextQuery.Options(false, 0, 0, false, false, null, isCrossFields));
+        TextQuery query = paths.query(word, weights, new TextQuery.Options(false, 0, 0, false, false, null, isCrossFields, 0));
         RankedText ranked = copy(RankedText.of(query, statistics(query, documents), false), RankedText.serializer);
         return ranked.termsIn(new Texts.CountedWords(documents), steps -> {}).stream().flatMap(List::stream)
                      .filter(term -> term.path() == query.path(0)).findFirst().orElseThrow().weight();

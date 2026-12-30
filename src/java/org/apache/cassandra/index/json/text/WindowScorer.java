@@ -83,7 +83,7 @@ final class WindowScorer
             this.ranked = ranked;
             this.path = path;
             this.weight = weight;
-            this.limit = weight + 0x1p-30;
+            this.limit = weight + TextSearch.ROUNDING;
             this.entries = entries;
             this.lengths = lengths;
             this.ofPath = ofPath;
@@ -288,6 +288,8 @@ final class WindowScorer
         private OpenTerm[] terms;
         @Nullable
         private final ShortLists others;
+        /** Whether it only adds the share of a path to a word that is there too, so that no row needs it. */
+        private final boolean isShare;
         private final long count;
         private double limit;
 
@@ -295,10 +297,11 @@ final class WindowScorer
          * @param terms those of a word that is alone in the order of their weights, the largest first
          * @param others of the word's terms that aren't among these
          */
-        OpenWord(List<OpenTerm> terms, @Nullable ShortLists others)
+        OpenWord(List<OpenTerm> terms, @Nullable ShortLists others, boolean isShare)
         {
             this.terms = terms.toArray(new OpenTerm[0]);
             this.others = others;
+            this.isShare = isShare;
             long all = others == null ? 0 : others.size;
             for (OpenTerm term : terms)
                 all += term.count;
@@ -463,8 +466,8 @@ final class WindowScorer
     }
 
     /**
-     * Puts the words in the order of what they can add for each of their entries, and in a search for all words the one with the most entries first. What a word can add in
-     * these rows is only asked for if it could lead.
+     * Puts the words in the order of what they can add for each of their entries, and in a search for all words the one with the most entries first, after the shares.
+     * What a word can add in these rows is only asked for if it could lead.
      *
      * @return the first of the words that lead, or their number if no row can be good enough
      */
@@ -481,7 +484,7 @@ final class WindowScorer
                 word.limit = Math.max(word.limit, term.current);
             }
             reader.step(word.terms.length * SearchSteps.ENTRY);
-            isPossible &= !isAll || word.limit > 0;
+            isPossible &= !isAll || word.isShare || word.limit > 0;
         }
         if (!isPossible)
             return words.length;
@@ -543,6 +546,8 @@ final class WindowScorer
 
     private boolean isBefore(OpenWord word, OpenWord other)
     {
+        if (isAll && word.isShare != other.isShare)
+            return word.isShare;
         return isAll ? word.count > other.count : word.limit * other.count < other.limit * word.count;
     }
 
@@ -796,7 +801,7 @@ final class WindowScorer
         for (int i = 0; i < size; i++)
         {
             double sum = sums[i] + partsOfWord[i];
-            if (sum > needed && !(isAll && partsOfWord[i] == 0))
+            if (sum > needed && !(isAll && !word.isShare && partsOfWord[i] == 0))
             {
                 rows[kept] = rows[i];
                 sums[kept++] = sum;

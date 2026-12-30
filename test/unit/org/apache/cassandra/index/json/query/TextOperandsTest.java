@@ -222,6 +222,11 @@ public class TextOperandsTest
         assertThat(query.isCrossFields()).isFalse();
         assertThat(search("{\"$search\": {\"query\": \"red\", \"path\": \"title\", \"type\": \"cross_fields\"}}").isCrossFields()).isTrue();
         assertThat(search("{\"$search\": {\"query\": \"red\", \"path\": \"title\", \"type\": \"best_fields_per_word\"}}").isCrossFields()).isFalse();
+        assertThat(query.shareOfOtherPaths()).isEqualTo(0);
+        String ofTwo = "{\"$search\": {\"query\": \"red\", \"path\": [\"title\", \"a.b\"], ";
+        assertThat(search(ofTwo + "\"tie_breaker\": 0.3}}").shareOfOtherPaths()).isEqualTo(0.3f);
+        assertThat(search(ofTwo + "\"tie_breaker\": 1, \"type\": \"cross_fields\", \"matchCriteria\": \"all\"}}").shareOfOtherPaths()).isEqualTo(1);
+        assertThat(search(ofTwo + "\"type\": \"most_fields\"}}").shareOfOtherPaths()).isEqualTo(1);
     }
 
     @Test
@@ -234,7 +239,11 @@ public class TextOperandsTest
             assertInvalid("{\"sort\": {\"$search\": {\"query\": \"red\", \"path\": " + path + "}}}", "");
         assertInvalid("{\"sort\": {\"$search\": {\"query\": \"red\", \"path\": \"title\", \"boost\": 1}}}", "does not support a boost");
         for (String type : new String[]{ "\"other\"", "true", "null" })
-            assertInvalid("{\"sort\": {\"$search\": {\"query\": \"red\", \"path\": \"title\", \"type\": " + type + "}}}", "Neither \"best_fields_per_word\" nor \"cross_fields\"");
+            assertInvalid("{\"sort\": {\"$search\": {\"query\": \"red\", \"path\": \"title\", \"type\": " + type + "}}}", "None of \"best_fields_per_word\", \"cross_fields\", \"most_fields\"");
+        for (String share : new String[]{ "-0.1", "1.1", "\"0.1\"", "true", "null" })
+            assertInvalid("{\"sort\": {\"$search\": {\"query\": \"red\", \"path\": \"title\", \"tie_breaker\": " + share + "}}}", "Not ");
+        assertInvalid("{\"sort\": {\"$search\": {\"query\": \"red\", \"path\": \"title\", \"tie_breaker\": 0, \"type\": \"most_fields\"}}}", "where all paths count in full");
+        assertInvalid("{\"sort\": {\"$search\": {\"query\": \"red\", \"path\": \"title\", \"matchCriteria\": \"all\", \"type\": \"most_fields\"}}}", "does not support \"all\"");
         assertInvalid("{\"filter\": {\"title\": {\"$match\": {\"query\": \"red\", \"type\": \"cross_fields\"}}}}", "Unknown key");
         assertInvalid("{\"sort\": {\"$search\": {\"query\": \"red\", \"path\": \"title\"}, \"price\": 1}}", "text score cannot have other fields");
         assertInvalid("{\"sort\": {\"$search\": {\"query\": \"red\", \"path\": \"title\", \"fuzzy\": {}, \"maxExpansions\": 201}}}", "from 1 to 200");

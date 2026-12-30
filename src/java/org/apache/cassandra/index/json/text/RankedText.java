@@ -25,6 +25,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.IntToDoubleFunction;
+import java.util.function.ToIntFunction;
 import javax.annotation.Nullable;
 
 import com.google.common.hash.Hashing;
@@ -48,7 +49,7 @@ import org.apache.cassandra.utils.ByteArrayUtil;
  * <p>
  * The score of a document is the sum over the words of the best {@link #part} of the terms that stand for them. A part is a
  * multiple of 2^-31 and the sum is below 2^22, so it is exact as a double, whatever the order of the words, and is rounded
- * to a float once. With the weights given, every segment and every replica has the same score for a document, in every bit.
+ * to a float once. If the other paths count too, these are 2^-27 and 2^26. With the weights given, every segment and every replica has the same score for a document, in every bit.
  * <p>
  * If too many terms match the pattern of a word, some are chosen. The replicas get them, but a client gets only their
  * hashes, so what comes back in a paging state {@link #needsWords} before it can be used.
@@ -85,12 +86,14 @@ public final class RankedText
     public static final class Term
     {
         private final int path;
+        private final int field;
         private final byte[] bytes;
         private final float weight;
 
-        private Term(int path, byte[] bytes, float weight)
+        private Term(int path, int field, byte[] bytes, float weight)
         {
             this.path = path;
+            this.field = field;
             this.bytes = bytes;
             this.weight = weight;
         }
@@ -101,6 +104,14 @@ public final class RankedText
         public int path()
         {
             return path;
+        }
+
+        /**
+         * @return the number of the path among those of the client. The second field of a path has the same as the path
+         */
+        int field()
+        {
+            return field;
         }
 
         public byte[] bytes()
@@ -123,6 +134,8 @@ public final class RankedText
         private final TextQuery.Word word;
         /** The paths where it is looked for. */
         private final int[] paths;
+        /** Of these paths, see {@link Term#field}. */
+        private final int[] fields;
         /** By path, of the word itself. */
         private final float[] weights;
         /** By path, of another term that is as near as the word itself; empty without a pattern. */
@@ -137,11 +150,12 @@ public final class RankedText
         @Nullable
         private volatile List<Term> terms;
 
-        private Word(TextQuery.Word word, int[] paths, float[] weights, float[] otherWeights, @Nullable List<byte[]> chosen,
+        private Word(TextQuery.Word word, int[] paths, int[] fields, float[] weights, float[] otherWeights, @Nullable List<byte[]> chosen,
                      @Nullable long[] hashes)
         {
             this.word = word;
             this.paths = paths;
+            this.fields = fields;
             this.weights = weights;
             this.otherWeights = otherWeights;
             this.chosen = chosen;
@@ -160,9 +174,9 @@ public final class RankedText
             for (int i = 0; i < paths.length; i++)
             {
                 for (byte[] term : word.terms())
-                    all.add(new Term(paths[i], term, weights[i]));
+                    all.add(new Term(paths[i], fields[i], term, weights[i]));
                 for (int j = 0; chosen != null && j < chosen.size(); j++)
-                    all.add(new Term(paths[i], chosen.get(j), weight(i, chosen.get(j))));
+                    all.add(new Term(paths[i], fields[i], chosen.get(j), weight(i, chosen.get(j))));
             }
             all = Collections.unmodifiableList(all);
             terms = all;
@@ -174,7 +188,7 @@ public final class RankedText
          */
         private Word withChosen(List<byte[]> found)
         {
-            return new Word(word, paths, weights, otherWeights, found, null);
+            return new Word(word, paths, fields, weights, otherWeights, found, null);
         }
 
         private boolean isChosen(byte[] term)
@@ -229,24 +243,36 @@ public final class RankedText
     private final float[] averageLengths;
     private final List<Word> words;
     private final boolean isAll;
+    /** The part of what a word adds at a path that isn't its best one that counts too. */
+    private final float shareOfOtherPaths;
+    /** One more than the largest number of a field. */
+    private final int fieldCount;
     /** Whose documents aren't found by this one, {@code null} if it isn't a search for the other words. */
     @Nullable
     private final RankedText best;
     /** By path and encoded length: what a frequency is multiplied with. */
     private final float[][] lengthFactors;
 
-    private RankedText(int[] paths, float[] averageLengths, List<Word> words, boolean isAll)
+    private RankedText(int[] paths, float[] averageLengths, List<Word> words, boolean isAll, float shareOfOtherPaths)
     {
-        this(paths, averageLengths, words, isAll, null);
+        this(paths, averageLengths, words, isAll, shareOfOtherPaths, null);
     }
 
-    private RankedText(int[] paths, float[] averageLengths, List<Word> words, boolean isAll, @Nullable RankedText best)
+    private RankedText(int[] paths, float[] averageLengths, List<Word> words, boolean isAll, float shareOfOtherPaths, @Nullable RankedText best)
     {
         this.best = best;
         this.paths = paths;
         this.averageLengths = averageLengths;
         this.words = words;
         this.isAll = isAll;
+        this.shareOfOtherPaths = shareOfOtherPaths;
+        int lastField = 0;
+        for (Word word : words)
+        {
+            for (int field : word.fields)
+                lastField = Math.max(lastField, field);
+        }
+        fieldCount = lastField + 1;
         int last = 0;
         for (int path : paths)
             last = Math.max(last, path);
@@ -300,7 +326,7 @@ public final class RankedText
             List<Word> words = new ArrayList<>(found.size());
             for (Found word : found)
                 words.add(weighted(query, word, paths, documents));
-            RankedText ranked = new RankedText(paths, averageLengths, Collections.unmodifiableList(words), query.isAll());
+            RankedText ranked = new RankedText(paths, averageLengths, Collections.unmodifiableList(words), query.isAll(), query.shareOfOtherPaths());
             if (serializer.serializedSize(ranked, MessagingService.current_version) <= MAX_BYTES
                 && stateSerializer.serializedSize(ranked, MessagingService.current_version) <= MAX_BYTES)
                 return ranked;
@@ -409,15 +435,17 @@ public final class RankedText
                 places[size++] = i;
         }
         int[] pathsOf = new int[size];
+        int[] fields = new int[size];
         float[] weights = new float[size];
         for (int i = 0; i < size; i++)
         {
             pathsOf[i] = paths[places[i]];
+            fields[i] = query.field(places[i]);
             long count = query.isCrossFields() ? found.count : found.counts[places[i]];
             weights[i] = (float) (idf(count, documents[places[i]]) * query.weight(places[i]));
         }
         if (word.pattern() == null)
-            return new Word(word, pathsOf, weights, new float[0], null, null);
+            return new Word(word, pathsOf, fields, weights, new float[0], null, null);
 
         List<byte[]> others = new ArrayList<>(found.terms.size());
         for (Expansion expansion : found.terms)
@@ -433,7 +461,7 @@ public final class RankedText
             long most = query.isCrossFields() ? found.most : found.mosts[places[i]];
             otherWeights[i] = (float) (idf(most, documents[places[i]]) * query.weight(places[i]) * (isUsual ? BESIDE_THE_WORD : 1));
         }
-        return new Word(word, pathsOf, weights, otherWeights, found.isChosen ? others : null, null);
+        return new Word(word, pathsOf, fields, weights, otherWeights, found.isChosen ? others : null, null);
     }
 
     private static double idf(long count, long documents)
@@ -469,7 +497,7 @@ public final class RankedText
 
     private RankedText withWords(List<Word> changed)
     {
-        return new RankedText(paths, averageLengths, Collections.unmodifiableList(changed), isAll);
+        return new RankedText(paths, averageLengths, Collections.unmodifiableList(changed), isAll, shareOfOtherPaths);
     }
 
     public boolean hasChosenWords()
@@ -492,8 +520,8 @@ public final class RankedText
             throw new IllegalStateException("There are no other words to search for");
         List<Word> all = new ArrayList<>(words.size());
         for (Word word : words)
-            all.add(new Word(word.word, word.paths, word.weights, word.otherWeights, null, null));
-        return new RankedText(paths, averageLengths, Collections.unmodifiableList(all), isAll, this);
+            all.add(new Word(word.word, word.paths, word.fields, word.weights, word.otherWeights, null, null));
+        return new RankedText(paths, averageLengths, Collections.unmodifiableList(all), isAll, shareOfOtherPaths, this);
     }
 
     /**
@@ -537,6 +565,7 @@ public final class RankedText
             if (word.chosen != null || !word.word.hasPattern())
                 lists += (long) (word.word.terms().size() + (word.chosen == null ? 0 : word.chosen.size())) * word.paths.length;
         }
+        lists *= TextQuery.listsOfTerm(isAll, shareOfOtherPaths);
         return (int) Math.min(lists, TextSearch.MAX_OPEN_TERMS);
     }
 
@@ -651,7 +680,7 @@ public final class RankedText
             if (word.chosen != null || word.hashes != null || !word.word.hasPattern() || !word.word.pattern().isPrefix() || i > 0 && !word.word.isAlternative())
                 return false;
         }
-        return best == null && !words.isEmpty();
+        return best == null && shareOfOtherPaths == 0 && !words.isEmpty();
     }
 
     void visitStarts(StartedWords visitor) throws IOException
@@ -704,7 +733,7 @@ public final class RankedText
                     for (Expansion expansion : word.word.expansions(words, Integer.MAX_VALUE, steps))
                     {
                         if (leftOut != position || !best.words.get(position).isChosen(expansion.word))
-                            terms.add(new Term(word.paths[i], expansion.word, word.weight(i, expansion.word)));
+                            terms.add(new Term(word.paths[i], word.fields[i], expansion.word, word.weight(i, expansion.word)));
                     }
                     // the nodes that gave the counts have fewer words, and no row can be left out without a warning
                     if (steps.isStopped())
@@ -778,7 +807,7 @@ public final class RankedText
     {
         if (best != null)
             return best.isOf(query);
-        if (isAll != query.isAll() || words.size() != query.words().size() || paths.length != query.pathCount())
+        if (isAll != query.isAll() || shareOfOtherPaths != query.shareOfOtherPaths() || words.size() != query.words().size() || paths.length != query.pathCount())
             return false;
         for (int i = 0; i < paths.length; i++)
         {
@@ -796,7 +825,7 @@ public final class RankedText
                 if (!word.word.isAt(j))
                     continue;
                 float most = MAX_IDF * query.weight(j);
-                if (size == word.paths.length || word.paths[size] != paths[j] || word.weights[size] > most
+                if (size == word.paths.length || word.paths[size] != paths[j] || hasFields() && word.fields[size] != query.field(j) || word.weights[size] > most
                     || (word.otherWeights.length > 0 && word.otherWeights[size] > most))
                     return false;
                 size++;
@@ -839,6 +868,8 @@ public final class RankedText
     public float part(int path, float weight, float frequency, byte encodedLength)
     {
         float part = weight - weight / (1f + frequency * lengthFactors[path][encodedLength & 0xFF]);
+        if (shareOfOtherPaths > 0)
+            return (float) (Math.max(1, Math.rint(part * 0x1p27)) * 0x1p-27);
         return (float) (Math.max(1, Math.rint(part * 0x1p31)) * 0x1p-31);
     }
 
@@ -853,23 +884,152 @@ public final class RankedText
     }
 
     /**
-     * @return the largest part of a term that stands for the word, or {@link Float#NaN} when the document has none
+     * Gets one of the sums that make up what a word adds to a score. Each is the largest part of a term.
      */
-    float bestPart(int i, TextDocument document)
+    interface PartVisitor<T>
     {
-        Word word = words.get(i);
+        /**
+         * @param terms that count here
+         * @param factor of their weights
+         * @param isShare whether it is what a path adds to that of the best one, so that no document needs it
+         */
+        void visit(List<T> terms, float factor, boolean isShare);
+    }
+
+    /**
+     * @param terms that stand for one word, maybe not all of them
+     * @param fieldOf see {@link Term#field}
+     */
+    <T> void visitParts(List<T> terms, ToIntFunction<T> fieldOf, PartVisitor<T> visitor)
+    {
+        if (hasBestPath())
+            visitor.visit(terms, 1 - shareOfOtherPaths, false);
+        if (shareOfOtherPaths == 0)
+            return;
+        // the best path has its share here too, so that no path needs the parts of the others
+        for (int field = 0; field < fieldCount; field++)
+        {
+            List<T> ofField = new ArrayList<>();
+            for (T term : terms)
+            {
+                if (fieldOf.applyAsInt(term) == field)
+                    ofField.add(term);
+            }
+            if (!ofField.isEmpty())
+                visitor.visit(ofField, shareOfOtherPaths, hasBestPath());
+        }
+    }
+
+    /**
+     * @return by {@link Term#field}, the largest weight of the terms of a word
+     */
+    float[] largestWeights(List<Term> word)
+    {
+        float[] largest = new float[fieldCount];
+        for (Term term : word)
+            largest[term.field] = Math.max(largest[term.field], term.weight);
+        return largest;
+    }
+
+    /**
+     * @param largest of the word, see {@link #largestWeights}
+     * @param term {@code null} for any
+     * @return more than what the word can add to a score if this is the best term at its path, or the best one of all if no other path counts
+     */
+    double limit(float[] largest, @Nullable Term term)
+    {
+        if (term != null && shareOfOtherPaths == 0)
+            return term.weight + TextSearch.ROUNDING;
+        float best = 0;
+        double limit = 0;
+        for (int field = 0; field < largest.length; field++)
+        {
+            float weight = term != null && term.field == field ? term.weight : largest[field];
+            best = Math.max(best, weight);
+            // rounded as the weights are
+            if (shareOfOtherPaths > 0 && weight > 0)
+                limit += weight * shareOfOtherPaths + TextSearch.ROUNDING;
+        }
+        if (best > 0 && hasBestPath())
+            limit += best * (1 - shareOfOtherPaths) + TextSearch.ROUNDING;
+        return limit;
+    }
+
+    /**
+     * @return whether the messages have the numbers of the paths. Without them all are 0
+     */
+    private boolean hasFields()
+    {
+        return hasFields(shareOfOtherPaths);
+    }
+
+    private static boolean hasFields(float shareOfOtherPaths)
+    {
+        return shareOfOtherPaths > 0;
+    }
+
+    /**
+     * @return whether the best path of a word counts for more than the others, or shows that a document has the word
+     */
+    private boolean hasBestPath()
+    {
+        return shareOfOtherPaths == 0 || TextQuery.listsOfTerm(isAll, shareOfOtherPaths) > 1;
+    }
+
+    /**
+     * What a word adds to the score of a document.
+     */
+    private final class Parts
+    {
+        private float ofBest;
+        @Nullable
+        private final float[] ofFields = shareOfOtherPaths == 0 ? null : new float[fieldCount];
+
+        private void add(Term term, @Nullable TextDocument.Text text, int frequency)
+        {
+            if (frequency == 0)
+                return;
+            byte length = text.encodedLength();
+            if (hasBestPath())
+                ofBest = Math.max(ofBest, part(term.path, term.weight * (1 - shareOfOtherPaths), frequency, length));
+            if (ofFields != null)
+                ofFields[term.field] = Math.max(ofFields[term.field], part(term.path, term.weight * shareOfOtherPaths, frequency, length));
+        }
+
+        private double sum()
+        {
+            double sum = ofBest;
+            for (int i = 0; ofFields != null && i < ofFields.length; i++)
+                sum += ofFields[i];
+            return sum;
+        }
+    }
+
+    /**
+     * @return what the word at this place adds to the score of the document, with the forms after it that are {@link #isAlternative}, or 0 if it has none of them
+     */
+    double part(int i, TextDocument document)
+    {
+        Parts parts = new Parts();
+        do
+            addTerms(words.get(i++), document, parts);
+        while (i < words.size() && isAlternative(i));
+        return parts.sum();
+    }
+
+    private void addTerms(Word word, TextDocument document, Parts parts)
+    {
         if (word.hashes != null)
             checkHasWords();
-        float best = Float.NaN;
         List<Term> terms = word.terms();
         if (terms != null)
         {
             for (Term term : terms)
             {
                 TextDocument.Text text = document.text(term.path);
-                best = larger(best, term, text, text == null ? 0 : text.frequency(term.bytes));
+                parts.add(term, text, text == null ? 0 : text.frequency(term.bytes));
             }
-            return best;
+            return;
         }
 
         for (int j = 0; j < word.paths.length; j++)
@@ -882,18 +1042,9 @@ public final class RankedText
                 if (!text.matches(k, word.word.pattern()))
                     continue;
                 byte[] term = text.unsorted(k);
-                best = larger(best, new Term(word.paths[j], term, word.weight(j, term)), text, text.frequencies()[k]);
+                parts.add(new Term(word.paths[j], word.fields[j], term, word.weight(j, term)), text, text.frequencies()[k]);
             }
         }
-        return best;
-    }
-
-    private float larger(float best, Term term, @Nullable TextDocument.Text text, int frequency)
-    {
-        if (frequency == 0)
-            return best;
-        float part = part(term.path, term.weight, frequency, text.encodedLength());
-        return best >= part ? best : part;
     }
 
     private static final class Serializer implements IVersionedSerializer<RankedText>
@@ -913,6 +1064,7 @@ public final class RankedText
                 ranked.checkHasWords();
             out.writeBoolean(all.best != null);
             out.writeBoolean(ranked.isAll);
+            out.writeFloat(ranked.shareOfOtherPaths);
             out.writeUnsignedVInt32(ranked.paths.length);
             for (int i = 0; i < ranked.paths.length; i++)
             {
@@ -927,6 +1079,8 @@ public final class RankedText
                 for (int i = 0; i < word.paths.length; i++)
                 {
                     out.writeUnsignedVInt32(word.paths[i]);
+                    if (ranked.hasFields())
+                        out.writeUnsignedVInt32(word.fields[i]);
                     out.writeFloat(word.weights[i]);
                     if (word.word.pattern() != null)
                         out.writeFloat(word.otherWeights[i]);
@@ -957,6 +1111,7 @@ public final class RankedText
         {
             boolean hasOtherWords = in.readBoolean();
             boolean isAll = in.readBoolean();
+            float shareOfOtherPaths = TextQuery.readShare(in);
             int[] paths = new int[CheckedInput.readCount(in, TextQuery.MAX_FIELDS)];
             float[] averageLengths = new float[paths.length];
             for (int i = 0; i < paths.length; i++)
@@ -971,12 +1126,15 @@ public final class RankedText
             {
                 TextQuery.Word word = TextQuery.Word.deserialize(in);
                 int[] pathsOf = new int[CheckedInput.readCount(in, paths.length)];
+                int[] fields = new int[pathsOf.length];
                 float[] weights = new float[pathsOf.length];
                 float[] otherWeights = new float[word.hasPattern() ? pathsOf.length : 0];
                 for (int j = 0; j < pathsOf.length; j++)
                 {
                     pathsOf[j] = CheckedInput.readNumber(in, Short.MAX_VALUE);
                     TextQuery.check(contains(paths, pathsOf[j]));
+                    if (hasFields(shareOfOtherPaths))
+                        fields[j] = CheckedInput.readNumber(in, paths.length - 1);
                     weights[j] = readWeight(in);
                     if (word.hasPattern())
                         otherWeights[j] = readWeight(in);
@@ -1001,9 +1159,9 @@ public final class RankedText
                             chosen.add(TextQuery.readTerm(in));
                     }
                 }
-                words.add(new Word(word, pathsOf, weights, otherWeights, chosen, hashes));
+                words.add(new Word(word, pathsOf, fields, weights, otherWeights, chosen, hashes));
             }
-            RankedText ranked = new RankedText(paths, averageLengths, Collections.unmodifiableList(words), isAll);
+            RankedText ranked = new RankedText(paths, averageLengths, Collections.unmodifiableList(words), isAll, shareOfOtherPaths);
             TextQuery.check(!hasOtherWords || ranked.hasChosenWords());
             return hasOtherWords ? ranked.withOtherWords() : ranked;
         }
@@ -1029,7 +1187,7 @@ public final class RankedText
         public long serializedSize(RankedText all, int version)
         {
             RankedText ranked = all.best == null ? all : all.best;
-            long size = TypeSizes.sizeof(all.best != null) + TypeSizes.sizeof(ranked.isAll) + TypeSizes.sizeofUnsignedVInt(ranked.paths.length)
+            long size = TypeSizes.sizeof(all.best != null) + TypeSizes.sizeof(ranked.isAll) + TypeSizes.sizeof(ranked.shareOfOtherPaths) + TypeSizes.sizeofUnsignedVInt(ranked.paths.length)
                         + TypeSizes.sizeofUnsignedVInt(ranked.words.size());
             for (int i = 0; i < ranked.paths.length; i++)
                 size += TypeSizes.sizeofUnsignedVInt(ranked.paths[i]) + TypeSizes.sizeof(ranked.averageLengths[i]);
@@ -1039,6 +1197,8 @@ public final class RankedText
                         + (long) (word.weights.length + word.otherWeights.length) * Float.BYTES;
                 for (int path : word.paths)
                     size += TypeSizes.sizeofUnsignedVInt(path);
+                for (int i = 0; i < word.fields.length && ranked.hasFields(); i++)
+                    size += TypeSizes.sizeofUnsignedVInt(word.fields[i]);
                 if (word.chosen == null && word.hashes == null)
                     continue;
                 int count = word.chosen == null ? word.hashes.length : word.chosen.size();

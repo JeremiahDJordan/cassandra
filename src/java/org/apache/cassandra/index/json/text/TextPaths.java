@@ -695,6 +695,7 @@ public final class TextPaths implements AutoCloseable
         int[] places = new int[TextQuery.MAX_FIELDS];
         String[] members = new String[places.length];
         float[] weightOf = new float[places.length];
+        int[] fieldOf = new int[places.length];
         int size = 0;
         for (Map.Entry<String, Float> entry : weights.entrySet())
         {
@@ -706,6 +707,7 @@ public final class TextPaths implements AutoCloseable
                                                     " to " + TextQuery.MAX_WEIGHT);
             places[size] = place;
             members[size] = member(entry.getKey(), place);
+            fieldOf[size] = size;
             weightOf[size++] = weight;
         }
 
@@ -724,6 +726,7 @@ public final class TextPaths implements AutoCloseable
             form.placesOfTyping |= 1L << size;
             places[size] = ofTyping;
             members[size] = members[i];
+            fieldOf[size] = i;
             weightOf[size++] = weightOf[i];
         }
 
@@ -735,8 +738,8 @@ public final class TextPaths implements AutoCloseable
         markTyped(terms);
         List<WordInForms> words = new ArrayList<>();
         align(terms, Collections.emptyList(), true, words);
-        return new TextQuery(Arrays.copyOf(places, size), Arrays.copyOf(weightOf, size), ofMembers(wordsOfQuery(words, options), members), options.isAll, options.maxExpansions,
-                             options.isCrossFields);
+        return new TextQuery(Arrays.copyOf(places, size), Arrays.copyOf(weightOf, size), Arrays.copyOf(fieldOf, size), ofMembers(wordsOfQuery(words, options), members),
+                             options.isAll, options.maxExpansions, options.isCrossFields, weights.size() == 1 ? 0 : options.shareOfOtherPaths);
     }
 
     /**

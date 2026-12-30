@@ -403,7 +403,7 @@ public class TextQueryTest
         assertMatches("ssoos", options(true, 2, false), document, false);
         assertMatches("4411", options(true, 2, false), document, false);
         assertMatches("4410", options(true, 2, false), document, true);
-        TextQuery.Options exact = new TextQuery.Options(true, 2, 0, true, false, null, false);
+        TextQuery.Options exact = new TextQuery.Options(true, 2, 0, true, false, null, false, 0);
         assertMatches("shirt", exact, "{\"title\": \"shot\"}", true);
         assertMatches("shirt", options(true, 2, false), "{\"title\": \"shot\"}", false);
         assertMatches("mx", exact, "{\"title\": \"my\"}", true);
@@ -587,6 +587,22 @@ public class TextQueryTest
         assertThat(lists(many, 61, 3, 1, true, null)).isBetween(7000L, 8000L);
         // with one for each word at least
         assertThat(lists(many, 500, 16, 1, true, null)).isEqualTo((499 + 3) * 16);
+        // the best path and the share of each path are read apart
+        for (int maxExpansions : new int[]{ 0, 50 })
+        {
+            long lists = lists(many, 20, 3, false, maxExpansions, 0);
+            assertThat(lists(many, 20, 3, false, maxExpansions, 0.3f)).isEqualTo(2 * lists);
+            assertThat(lists(many, 20, 3, false, maxExpansions, 1)).isEqualTo(lists);
+            assertThat(lists(many, 20, 3, true, maxExpansions, 1)).isEqualTo(2 * lists);
+        }
+        assertThat(lists(many, 10, 16, false, 0, 0.3f)).isBetween(7000L, 8000L);
+    }
+
+    private static long lists(TextPaths paths, int words, int pathCount, boolean isAll, int maxExpansions, float shareOfOtherPaths) throws Exception
+    {
+        String[] names = IntStream.range(0, pathCount).mapToObj(i -> "p" + i).toArray(String[]::new);
+        TextQuery.Options options = new TextQuery.Options(isAll, 1, 0, false, false, maxExpansions == 0 ? null : maxExpansions, false, shareOfOtherPaths);
+        return paths.query("zorbex ".repeat(words), weights(names), options).maxLists();
     }
 
     private static long lists(TextPaths paths, int words, int pathCount, int maxEdits, boolean hasPrefix, Integer maxExpansions) throws Exception

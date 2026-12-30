@@ -123,7 +123,8 @@ public final class TextModel
         public final boolean hasPrefix;
         /** 0 for the default. */
         private final int maxExpansions;
-        public final boolean isCrossFields;
+        public final String type;
+        public final double tieBreaker;
 
         public Search(String text, Map<String, Double> paths, boolean isAll, int maxEdits, int prefixLength, boolean hasPrefix)
         {
@@ -132,10 +133,10 @@ public final class TextModel
 
         public Search(String text, Map<String, Double> paths, boolean isAll, int maxEdits, int prefixLength, boolean hasPrefix, int maxExpansions)
         {
-            this(text, paths, isAll, maxEdits, prefixLength, hasPrefix, maxExpansions, false);
+            this(text, paths, isAll, maxEdits, prefixLength, hasPrefix, maxExpansions, "best_fields_per_word", 0);
         }
 
-        public Search(String text, Map<String, Double> paths, boolean isAll, int maxEdits, int prefixLength, boolean hasPrefix, int maxExpansions, boolean isCrossFields)
+        public Search(String text, Map<String, Double> paths, boolean isAll, int maxEdits, int prefixLength, boolean hasPrefix, int maxExpansions, String type, double tieBreaker)
         {
             this.text = text;
             this.paths = paths;
@@ -144,12 +145,14 @@ public final class TextModel
             this.prefixLength = prefixLength;
             this.hasPrefix = hasPrefix;
             this.maxExpansions = maxExpansions;
-            this.isCrossFields = isCrossFields;
+            this.type = type;
+            this.tieBreaker = tieBreaker;
         }
 
+        /** For the counts, which don't depend on how the paths are put together. */
         private Search withAllWords()
         {
-            return new Search(text, paths, isAll, maxEdits, prefixLength, hasPrefix, maxEdits == 0 && !hasPrefix ? 0 : hasPrefix ? 1000 : 200, isCrossFields);
+            return new Search(text, paths, isAll, maxEdits, prefixLength, hasPrefix, maxEdits == 0 && !hasPrefix ? 0 : hasPrefix ? 1000 : 200, type.equals("cross_fields") ? type : "best_fields_per_word", 0);
         }
 
         private String members()
@@ -175,7 +178,7 @@ public final class TextModel
         public String sort()
         {
             String weights = paths.entrySet().stream().map(path -> '"' + path.getKey() + "\": " + path.getValue()).collect(Collectors.joining(", "));
-            return "{\"$search\": {" + members() + (maxExpansions == 0 ? "" : ", \"maxExpansions\": " + maxExpansions) + (isCrossFields ? ", \"type\": \"cross_fields\"" : "") + ", \"path\": {" + weights + "}}}";
+            return "{\"$search\": {" + members() + (maxExpansions == 0 ? "" : ", \"maxExpansions\": " + maxExpansions) + ", \"type\": \"" + type + '"' + (tieBreaker == 0 ? "" : ", \"tie_breaker\": " + tieBreaker) + ", \"path\": {" + weights + "}}}";
         }
     }
 
@@ -369,7 +372,7 @@ public final class TextModel
             }
             weights.add((path, word) -> {
                 boolean isItself = word.equals(words.get(position));
-                double rarity = search.isCrossFields ? rarity(isItself ? count : most, all)
+                double rarity = search.type.equals("cross_fields") ? rarity(isItself ? count : most, all)
                                                          : rarity((isItself ? ofWord : ofBest).getOrDefault(path, 0L), counts.documents.getOrDefault(path, 0L));
                 return isItself ? rarity : rarity * ofOthers * near(position, word);
             });
@@ -569,22 +572,26 @@ public final class TextModel
         {
             ToDoubleBiFunction<String, String> weightOf = weights.get(position);
             double best = 0;
+            double all = 0;
             for (Map.Entry<String, List<String>> text : texts.entrySet())
             {
                 // a row can have a path that none of the counted ones has
                 double average = averageLengths.getOrDefault(text.getKey(), 1.0);
+                double atPath = 0;
                 for (String word : new HashSet<>(text.getValue()))
                 {
                     if (isOfBestWords && !isBest(position, word))
                         continue;
                     long frequency = text.getValue().stream().filter(word::equals).count();
                     double tf = frequency / (frequency + 1.2 * (0.25 + 0.75 * rounded(text.getValue().size()) / average));
-                    best = Math.max(best, weightOf.applyAsDouble(text.getKey(), word) * search.paths.get(text.getKey()) * tf);
+                    atPath = Math.max(atPath, weightOf.applyAsDouble(text.getKey(), word) * search.paths.get(text.getKey()) * tf);
                 }
+                best = Math.max(best, atPath);
+                all += atPath;
             }
             if (best > 0)
                 found++;
-            score += best;
+            score += search.type.equals("most_fields") ? all : best + search.tieBreaker * (all - best);
         }
         return found == 0 || (search.isAll && found < words.size()) ? null : score;
     }

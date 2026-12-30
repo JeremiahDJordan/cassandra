@@ -45,13 +45,10 @@ public final class TextScorer
         boolean isFound = false;
         for (int word = 0; word < ranked.wordCount(); )
         {
-            float part = ranked.bestPart(word++, document);
-            for (; word < ranked.wordCount() && ranked.isAlternative(word); word++)
-            {
-                float other = ranked.bestPart(word, document);
-                part = part >= other || Float.isNaN(other) ? part : other;
-            }
-            if (!Float.isNaN(part))
+            double part = ranked.part(word++, document);
+            while (word < ranked.wordCount() && ranked.isAlternative(word))
+                word++;
+            if (part > 0)
             {
                 isFound = true;
                 sum += part;

@@ -75,7 +75,7 @@ final class TextSearch implements RankedSegment
     static final int[] LETTERS_AFTER_START = { 2, 6, MAX_LETTERS };
 
     /** More than what the part of a term is rounded up by, and an error of a sum of doubles. */
-    static final double ROUNDING = 0x1p-30;
+    static final double ROUNDING = 0x1p-26;
 
     private final TextSegment segment;
     private final RankedText ranked;
@@ -126,13 +126,24 @@ final class TextSearch implements RankedSegment
     private static final class FoundTerm
     {
         private final int path;
+        /** See {@link RankedText.Term#field}. */
+        private final int field;
         private final float weight;
+        /** Whether it only adds the share of a path to a word that is there too. All terms of a list are the same in this. */
+        private final boolean isShare;
         private final V10SectionB.Entry entry;
 
         private FoundTerm(int path, float weight, V10SectionB.Entry entry)
         {
+            this(path, 0, weight, false, entry);
+        }
+
+        private FoundTerm(int path, int field, float weight, boolean isShare, V10SectionB.Entry entry)
+        {
             this.path = path;
+            this.field = field;
             this.weight = weight;
+            this.isShare = isShare;
             this.entry = entry;
         }
     }
@@ -296,13 +307,15 @@ final class TextSearch implements RankedSegment
             long ofWord = 0;
             for (FoundTerm term : found)
                 ofWord += term.entry.docFreq;
+            boolean isShare = isShare(found);
             entries += ofWord;
             terms += found.size();
             if (!found.isEmpty())
                 words.add(found);
             else if (ranked.isAll())
                 return;
-            matching = ranked.isAll() ? Math.min(matching, ofWord) : Math.min(segment.rows(), matching + ofWord);
+            if (!isShare)
+                matching = ranked.isAll() ? Math.min(matching, ofWord) : Math.min(segment.rows(), matching + ofWord);
         }
         if (words.isEmpty())
             return;
@@ -361,26 +374,42 @@ final class TextSearch implements RankedSegment
         List<List<FoundTerm>> foundOfAll = new ArrayList<>(all.size());
         double limit = 0;
         for (List<RankedText.Term> word : all)
-            limit += limitOf(word);
+            limit += ranked.limit(ranked.largestWeights(word), null);
         for (List<RankedText.Term> word : all)
         {
             List<FoundTerm> found = new ArrayList<>();
-            double ofOthers = limit - limitOf(word);
+            float[] largest = ranked.largestWeights(word);
+            double ofOthers = limit - ranked.limit(largest, null);
             for (RankedText.Term term : word)
             {
                 // the best rows of other segments are better than any that has this term as the best one of the word
-                if (ofOthers + term.weight() + ROUNDING < needed)
+                if (ofOthers + ranked.limit(largest, term) < needed)
                     continue;
                 reader.step(word.size() == 1 ? SearchSteps.LOOKUP : SearchSteps.JUMP);
                 V10SectionB.Entry entry = reader.find(term.path(), term.bytes());
                 if (entry != null)
-                    found.add(new FoundTerm(term.path(), term.weight(), entry));
+                    found.add(new FoundTerm(term.path(), term.field(), term.weight(), false, entry));
             }
-            foundOfAll.add(found);
+            ranked.visitParts(found, term -> term.field, (terms, factor, isShare) -> foundOfAll.add(weighted(terms, factor, isShare)));
             if (found.isEmpty() && ranked.isAll())
                 break;
         }
         return foundOfAll;
+    }
+
+    private static List<FoundTerm> weighted(List<FoundTerm> terms, float factor, boolean isShare)
+    {
+        if (factor == 1 && !isShare)
+            return terms;
+        List<FoundTerm> weighted = new ArrayList<>(terms.size());
+        for (FoundTerm term : terms)
+            weighted.add(new FoundTerm(term.path, term.field, term.weight * factor, isShare, term.entry));
+        return weighted;
+    }
+
+    private static boolean isShare(List<FoundTerm> word)
+    {
+        return !word.isEmpty() && word.get(0).isShare;
     }
 
     /**
@@ -627,6 +656,9 @@ final class TextSearch implements RankedSegment
         long[] entries = new long[segment.pathCount()];
         for (List<FoundTerm> word : words)
         {
+            // the lists of the word were asked for before
+            if (isShare(word))
+                continue;
             for (FoundTerm found : word)
             {
                 ahead.addList(found.entry);
@@ -688,17 +720,6 @@ final class TextSearch implements RankedSegment
         }
     }
 
-    /**
-     * @return more than what the word can add to a score
-     */
-    private static double limitOf(List<RankedText.Term> word)
-    {
-        double limit = 0;
-        for (RankedText.Term term : word)
-            limit = Math.max(limit, term.weight() + ROUNDING);
-        return limit;
-    }
-
     private void searchWindows(int first, int end, @Nullable RowFilter filter, boolean asksFirst, List<List<FoundTerm>> words, TextReader reader, Map<Long, float[]> computed, BestRows best)
     throws IOException
     {
@@ -736,7 +757,7 @@ final class TextSearch implements RankedSegment
                 shortLists.order(segment.rows());
             else
                 shortLists = null;
-            open.add(new WindowScorer.OpenWord(terms, shortLists));
+            open.add(new WindowScorer.OpenWord(terms, shortLists, isShare(word)));
         }
         new WindowScorer(open, ranked.isAll(), filter, asksFirst, best, reader, arrays, end - first).search(first, end);
     }
@@ -781,7 +802,7 @@ final class TextSearch implements RankedSegment
         // what a word and the ones after it can add at most
         double[] limits = new double[words.size() + 1];
         for (int i = words.size() - 1; i >= 0; i--)
-            limits[i] = limits[i + 1] + largestWeight(words.get(i)) + 0x1p-31;
+            limits[i] = limits[i + 1] + largestWeight(words.get(i)) + ROUNDING;
 
         int chunk = FIRST_CHUNK;
         int next = all.next();
@@ -803,6 +824,7 @@ final class TextSearch implements RankedSegment
             double needed = Math.nextDown(best.needed());
             for (int word = 0; word < words.size() && size > 0; word++)
             {
+                boolean isNeeded = ranked.isAll() && !isShare(words.get(word));
                 for (FoundTerm term : words.get(word))
                 {
                     // the terms of a word that is alone are in the order of their weights
@@ -816,7 +838,7 @@ final class TextSearch implements RankedSegment
                     double score = scores[i] + parts[i];
                     boolean hasWord = parts[i] != 0;
                     parts[i] = 0;
-                    if (!hasWord && ranked.isAll() || score + limits[word + 1] <= needed)
+                    if (!hasWord && isNeeded || score + limits[word + 1] <= needed)
                         continue;
                     rows[kept] = rows[i];
                     scores[kept++] = score;
