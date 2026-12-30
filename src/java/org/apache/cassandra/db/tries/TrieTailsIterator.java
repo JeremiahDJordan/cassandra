@@ -26,6 +26,7 @@ import java.util.function.Predicate;
 import com.google.common.base.Predicates;
 
 import org.apache.cassandra.utils.CloseableIterator;
+import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 
 /// Iterator of trie entries that constructs tail tries for the content-bearing branches that satisfy the given predicate
@@ -46,50 +47,66 @@ public abstract class TrieTailsIterator<T, V, C extends Cursor<T>> extends TrieP
         this.cursor = cursor;
         this.predicate = predicate;
         this.started = false;
-        cursor.assertFresh();
+        try
+        {
+            cursor.assertFresh();
+        }
+        catch (Throwable t)
+        {
+            Throwables.close(t, cursor);
+            throw t;
+        }
     }
 
     public boolean hasNext()
     {
-        while (!gotNext)
+        try
         {
-            if (started)
+            while (!gotNext)
             {
-                // if we are not just starting, we have returned a branch and must skip over it
-                long pos = cursor.skipTo(Cursor.positionForSkippingBranch(cursor.encodedPosition()));
-                if (Cursor.isExhausted(pos))
-                    return done();
-                int depth = Cursor.depth(pos);
-                if (depth > 0)
+                if (started)
                 {
-                    resetPathLength(depth - 1);
-                    addPathByte(Cursor.incomingTransition(pos));
+                    // if we are not just starting, we have returned a branch and must skip over it
+                    long pos = cursor.skipTo(Cursor.positionForSkippingBranch(cursor.encodedPosition()));
+                    if (Cursor.isExhausted(pos))
+                        return done();
+                    int depth = Cursor.depth(pos);
+                    if (depth > 0)
+                    {
+                        resetPathLength(depth - 1);
+                        addPathByte(Cursor.incomingTransition(pos));
+                    }
+                    else
+                        resetPathLength(0);
                 }
                 else
-                    resetPathLength(0);
-            }
-            else
-                started = true;
+                    started = true;
 
-            boolean gotNextContent = false;
-            T nextContent = cursor.content();
-            if (nextContent != null)
-                gotNextContent = predicate.test(nextContent);
-
-            while (!gotNextContent)
-            {
-                nextContent = cursor.advanceToContent(this);
+                boolean gotNextContent = false;
+                T nextContent = cursor.content();
                 if (nextContent != null)
                     gotNextContent = predicate.test(nextContent);
-                else
-                    return done();
+
+                while (!gotNextContent)
+                {
+                    nextContent = cursor.advanceToContent(this);
+                    if (nextContent != null)
+                        gotNextContent = predicate.test(nextContent);
+                    else
+                        return done();
+                }
+
+                next = getContent(nextContent);
+                gotNext = next != null;
             }
 
-            next = getContent(nextContent);
-            gotNext = next != null;
+            return next != null;
         }
-
-        return next != null;
+        catch (Throwable t)
+        {
+            Throwables.close(t, this);
+            throw t;
+        }
     }
 
     private boolean done()

@@ -42,6 +42,7 @@ import org.apache.cassandra.io.sstable.format.trie.TrieSchemaNormalizer;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.bytecomparable.ByteSource;
 
 /// The rows of a partition without a deletion branch, built in one walk of its trie.
@@ -58,6 +59,7 @@ final class LiveRowIterator extends AbstractUnfilteredRowIterator
     private final Row.Builder builder;
     private final int[] columnEnd = new int[1];
     private boolean isStarted;
+    private boolean closed;
     /// The content that the cursor is at, or null after the last.
     private Object next;
 
@@ -66,42 +68,61 @@ final class LiveRowIterator extends AbstractUnfilteredRowIterator
     {
         super(metadata, key, DeletionTime.LIVE, selectedColumns.fetchedColumns(), staticRow, cursor.direction() == Direction.REVERSE, stats);
         this.cursor = cursor;
-        this.selectedColumns = selectedColumns;
-        this.mayFilterColumns = TrieBackedPartition.mayFilterColumns(selectedColumns, metadata);
-        this.buildingFilter = mayFilterColumns && !isReverseOrder ? RowBuildingFilter.create(selectedColumns, metadata, metadata.regularColumns()) : null;
-        this.regularColumns = metadata.regularColumns();
-        // A walk in reverse gives the cells of each row in reverse too.
-        this.builder = isReverseOrder ? BTreeRow.unsortedBuilder() : BTreeRow.trieOrderedBuilder();
+        try
+        {
+            this.selectedColumns = selectedColumns;
+            this.mayFilterColumns = TrieBackedPartition.mayFilterColumns(selectedColumns, metadata);
+            this.buildingFilter = mayFilterColumns && !isReverseOrder ? RowBuildingFilter.create(selectedColumns, metadata, metadata.regularColumns()) : null;
+            this.regularColumns = metadata.regularColumns();
+            // A walk in reverse gives the cells of each row in reverse too.
+            this.builder = isReverseOrder ? BTreeRow.unsortedBuilder() : BTreeRow.trieOrderedBuilder();
+        }
+        catch (Throwable t)
+        {
+            Throwables.close(t, cursor);
+            throw t;
+        }
     }
 
     @Override
     protected Unfiltered computeNext()
     {
-        if (!isStarted)
-            next = cursor.advanceToContent(path);
-        isStarted = true;
-        while (next != null)
+        try
         {
-            if (!(next instanceof LivenessInfo))
-            {
+            if (!isStarted)
                 next = cursor.advanceToContent(path);
-                continue;
-            }
-            if (TrieBackedPartition.isStaticClusteringPath(path.keyBytes, 0, path.keyPos))
+            isStarted = true;
+            while (next != null)
             {
-                next = skipBranch();
-                continue;
-            }
+                if (!(next instanceof LivenessInfo))
+                {
+                    next = cursor.advanceToContent(path);
+                    continue;
+                }
+                if (TrieBackedPartition.isStaticClusteringPath(path.keyBytes, 0, path.keyPos))
+                {
+                    next = skipBranch();
+                    continue;
+                }
 
-            Row row = readRow();
-            if (buildingFilter != null)
-                row = row.isEmpty() ? null : row;
-            else if (mayFilterColumns)
-                row = row.filter(selectedColumns, metadata);
-            if (row != null)
-                return row;
+                Row row = readRow();
+                if (next == null)
+                    close();
+                if (buildingFilter != null)
+                    row = row.isEmpty() ? null : row;
+                else if (mayFilterColumns)
+                    row = row.filter(selectedColumns, metadata);
+                if (row != null)
+                    return row;
+            }
+            close();
+            return endOfData();
         }
-        return endOfData();
+        catch (Throwable t)
+        {
+            Throwables.close(t, this);
+            throw t;
+        }
     }
 
     private Row readRow()
@@ -177,6 +198,10 @@ final class LiveRowIterator extends AbstractUnfilteredRowIterator
     @Override
     public void close()
     {
-        cursor.close();
+        if (!closed)
+        {
+            closed = true;
+            cursor.close();
+        }
     }
 }

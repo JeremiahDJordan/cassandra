@@ -789,9 +789,11 @@ public class CompactionTask extends AbstractCompactionTask
 
             while (compactionIterator.hasNext())
             {
-                UnfilteredRowIterator partition = compactionIterator.next();
-                if (writer.append(partition) != null)
-                    totalKeysWritten++;
+                try (UnfilteredRowIterator partition = compactionIterator.next())
+                {
+                    if (writer.append(partition) != null)
+                        totalKeysWritten++;
+                }
 
                 long bytesScanned = compactionIterator.currentBytesRead();
 

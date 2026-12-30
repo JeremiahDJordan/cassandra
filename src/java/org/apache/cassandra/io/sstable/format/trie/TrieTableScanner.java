@@ -260,7 +260,7 @@ public class TrieTableScanner extends AbstractUnfilteredPartitionIterator implem
                 }
                 catch (Throwable t)
                 {
-                    close();
+                    Throwables.close(t, this);
                     if (t instanceof UncheckedIOException || t instanceof CorruptSSTableException || t instanceof IllegalArgumentException || t instanceof IndexOutOfBoundsException || t instanceof AssertionError)
                         throw sstable.corrupt(t);
                     throw t;
@@ -320,9 +320,12 @@ public class TrieTableScanner extends AbstractUnfilteredPartitionIterator implem
                 }
                 return next != null;
             }
-            catch (UncheckedIOException | CorruptSSTableException | IllegalArgumentException | IndexOutOfBoundsException | AssertionError e)
+            catch (Throwable t)
             {
-                throw sstable.corrupt(e);
+                Throwables.close(t, this);
+                if (t instanceof UncheckedIOException || t instanceof CorruptSSTableException || t instanceof IllegalArgumentException || t instanceof IndexOutOfBoundsException || t instanceof AssertionError)
+                    throw sstable.corrupt(t);
+                throw t;
             }
         }
 

@@ -25,6 +25,7 @@ import java.util.function.Predicate;
 import com.google.common.base.Predicates;
 
 import org.apache.cassandra.utils.CloseableIterator;
+import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 
 /// Convertor of trie entries to iterator where each entry is passed through [#mapContent] (to be implemented by
@@ -48,26 +49,42 @@ public abstract class TrieEntriesIterator<T, V> extends TriePathReconstructor im
     {
         this.cursor = cursor;
         this.predicate = predicate;
-        long position = cursor.getPositionAndAssertFresh();
-        next = BasicCursor.content(cursor, position);
-        gotNext = next != null && predicate.test(next);
+        try
+        {
+            long position = cursor.getPositionAndAssertFresh();
+            next = BasicCursor.content(cursor, position);
+            gotNext = next != null && predicate.test(next);
+        }
+        catch (Throwable t)
+        {
+            Throwables.close(t, cursor);
+            throw t;
+        }
     }
 
     public boolean hasNext()
     {
-        while (!gotNext)
+        try
         {
-            next = cursor.advanceToContent(this);
-            if (next != null)
-                gotNext = predicate.test(next);
-            else
+            while (!gotNext)
             {
-                gotNext = true;
-                cursor.close();     // exhausted; a file-backed cursor holds a buffer until closed
+                next = cursor.advanceToContent(this);
+                if (next != null)
+                    gotNext = predicate.test(next);
+                else
+                {
+                    gotNext = true;
+                    cursor.close();     // exhausted; a file-backed cursor holds a buffer until closed
+                }
             }
-        }
 
-        return next != null;
+            return next != null;
+        }
+        catch (Throwable t)
+        {
+            Throwables.close(t, cursor);
+            throw t;
+        }
     }
 
     /// Release the cursor of an iterator that is not run to its end, which does so itself.
@@ -160,15 +177,23 @@ public abstract class TrieEntriesIterator<T, V> extends TriePathReconstructor im
         WithNullFiltering(Cursor<T> cursor)
         {
             this.cursor = cursor;
-            cursor.assertFresh();
-            T nextContent = cursor.content();
-            if (nextContent != null)
+            try
             {
-                next = mapContent(nextContent, keyBytes, keyPos);
-                gotNext = next != null;
+                cursor.assertFresh();
+                T nextContent = cursor.content();
+                if (nextContent != null)
+                {
+                    next = mapContent(nextContent, keyBytes, keyPos);
+                    gotNext = next != null;
+                }
+                else
+                    gotNext = false;
             }
-            else
-                gotNext = false;
+            catch (Throwable t)
+            {
+                Throwables.close(t, cursor);
+                throw t;
+            }
         }
 
         public boolean hasNext()
@@ -183,16 +208,24 @@ public abstract class TrieEntriesIterator<T, V> extends TriePathReconstructor im
         /// [#peekNextIfAvailable] returns it. Must not be called when an entry is already prepared.
         protected void advanceToNextContent()
         {
-            T nextContent = cursor.advanceToContent(this);
-            if (nextContent != null)
+            try
             {
-                next = mapContent(nextContent, keyBytes, keyPos);
-                gotNext = next != null;
+                T nextContent = cursor.advanceToContent(this);
+                if (nextContent != null)
+                {
+                    next = mapContent(nextContent, keyBytes, keyPos);
+                    gotNext = next != null;
+                }
+                else
+                {
+                    gotNext = true;
+                    cursor.close();     // exhausted; a file-backed cursor holds a buffer until closed
+                }
             }
-            else
+            catch (Throwable t)
             {
-                gotNext = true;
-                cursor.close();     // exhausted; a file-backed cursor holds a buffer until closed
+                Throwables.close(t, cursor);
+                throw t;
             }
         }
 

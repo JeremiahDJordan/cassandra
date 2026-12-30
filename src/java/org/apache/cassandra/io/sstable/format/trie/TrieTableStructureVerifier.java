@@ -165,8 +165,8 @@ public final class TrieTableStructureVerifier
         sstable.validatePartition(data, start, root, stats);
         DeletionAwareTrie<Object, TrieTombstoneMarker> trie = sstable.partitionTrieAt(data, root);
         TrieBackedPartition partition = sstable.wrapPartitionTrie(key, trie.get(ByteComparable.EMPTY), trie, metadata);
-        try (UnfilteredRowIterator rows = UnfilteredRowIterators.withValidation(partition.unfilteredIterator(ColumnFilter.all(metadata), Slices.ALL, false),
-                                                                                sstable.descriptor.fileFor(TrieTableFormat.Components.DATA)))
+        try (UnfilteredRowIterator raw = partition.unfilteredIterator(ColumnFilter.all(metadata), Slices.ALL, false);
+             UnfilteredRowIterator rows = UnfilteredRowIterators.withValidation(raw, sstable.descriptor.fileFor(TrieTableFormat.Components.DATA)))
         {
             if (!rows.partitionLevelDeletion().validate())
                 throw corrupt("Invalid partition deletion in " + key);

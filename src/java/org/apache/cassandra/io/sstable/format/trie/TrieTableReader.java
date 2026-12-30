@@ -985,24 +985,32 @@ public class TrieTableReader extends SSTableReaderWithFilter
                 return cell.isTombstone() ? cell : null;
             }
         };
-        return Transformation.apply(iter, new Transformation<UnfilteredRowIterator>()
+        try
         {
-            @Override
-            protected Row applyToStatic(Row row)
+            return Transformation.apply(iter, new Transformation<UnfilteredRowIterator>()
             {
-                if (row.isEmpty())
-                    return Rows.EMPTY_STATIC_ROW;
-                Row stripped = row.transformAndFilter(l -> LivenessInfo.EMPTY, tombstoneOnlyCells);
-                return stripped == null || stripped.isEmpty() ? Rows.EMPTY_STATIC_ROW : stripped;
-            }
+                @Override
+                protected Row applyToStatic(Row row)
+                {
+                    if (row.isEmpty())
+                        return Rows.EMPTY_STATIC_ROW;
+                    Row stripped = row.transformAndFilter(l -> LivenessInfo.EMPTY, tombstoneOnlyCells);
+                    return stripped == null || stripped.isEmpty() ? Rows.EMPTY_STATIC_ROW : stripped;
+                }
 
-            @Override
-            protected Row applyToRow(Row row)
-            {
-                Row stripped = row.transformAndFilter(l -> LivenessInfo.EMPTY, tombstoneOnlyCells);
-                return stripped == null || stripped.isEmpty() ? null : stripped;
-            }
-        });
+                @Override
+                protected Row applyToRow(Row row)
+                {
+                    Row stripped = row.transformAndFilter(l -> LivenessInfo.EMPTY, tombstoneOnlyCells);
+                    return stripped == null || stripped.isEmpty() ? null : stripped;
+                }
+            });
+        }
+        catch (Throwable t)
+        {
+            Throwables.close(t, iter);
+            throw t;
+        }
     }
 
     @Override
@@ -1365,7 +1373,7 @@ public class TrieTableReader extends SSTableReaderWithFilter
             }
             catch (Throwable t)
             {
-                wrapped.close();
+                Throwables.close(t, wrapped);
                 throw t;
             }
         }
@@ -1381,11 +1389,17 @@ public class TrieTableReader extends SSTableReaderWithFilter
         {
             try
             {
-                return wrapped.hasNext();
+                boolean hasNext = wrapped.hasNext();
+                if (!hasNext)
+                    close();
+                return hasNext;
             }
-            catch (UncheckedIOException | CorruptSSTableException | IllegalArgumentException | IndexOutOfBoundsException | AssertionError e)
+            catch (Throwable t)
             {
-                throw sstable.corrupt(e);
+                Throwables.close(t, this);
+                if (t instanceof UncheckedIOException || t instanceof CorruptSSTableException || t instanceof IllegalArgumentException || t instanceof IndexOutOfBoundsException || t instanceof AssertionError)
+                    throw sstable.corrupt(t);
+                throw t;
             }
         }
 
@@ -1398,9 +1412,12 @@ public class TrieTableReader extends SSTableReaderWithFilter
                 UnfilteredValidation.maybeValidateUnfiltered(u, sstable.metadata(), wrapped.partitionKey(), sstable);
                 return u;
             }
-            catch (UncheckedIOException | CorruptSSTableException | IllegalArgumentException | IndexOutOfBoundsException | AssertionError e)
+            catch (Throwable t)
             {
-                throw sstable.corrupt(e);
+                Throwables.close(t, this);
+                if (t instanceof UncheckedIOException || t instanceof CorruptSSTableException || t instanceof IllegalArgumentException || t instanceof IndexOutOfBoundsException || t instanceof AssertionError)
+                    throw sstable.corrupt(t);
+                throw t;
             }
         }
 
