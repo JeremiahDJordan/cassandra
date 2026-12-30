@@ -1159,6 +1159,9 @@ public enum CassandraRelevantProperties
 
     // Use non-positive value to disable it. Period in millis to trigger a flush for SAI vector memtable index.
     SAI_VECTOR_FLUSH_PERIOD_IN_MILLIS("cassandra.sai.vector_flush_period_in_millis", "-1"),
+    // The number of threads in the pool that trains the PQ codebooks and encodes the vectors of all memtable flushes, at
+    // least 1. 0 means all the available processors. When not set, a quarter of the available processors.
+    SAI_VECTOR_FLUSH_PQ_NUM_THREADS("cassandra.sai.vector.flush.pq_num_threads"),
     // Use non-positive value to disable it. When num of rows in SAI vector memtable index reaches the threshold, it triggers flush
     SAI_VECTOR_FLUSH_THRESHOLD_MAX_ROWS("cassandra.sai.vector_flush_threshold_max_rows", "-1"),
 

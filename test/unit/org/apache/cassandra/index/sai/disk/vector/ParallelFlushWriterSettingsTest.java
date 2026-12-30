@@ -31,6 +31,7 @@ import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_VECTOR
 import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_VECTOR_COMPACTION_ENCODE_AND_WRITE_GRAPH_IN_PARALLEL_USE_DIRECT_BUFFERS;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_VECTOR_FLUSH_ENCODE_AND_WRITE_GRAPH_IN_PARALLEL_NUM_THREADS;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_VECTOR_FLUSH_ENCODE_AND_WRITE_GRAPH_IN_PARALLEL_USE_DIRECT_BUFFERS;
+import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_VECTOR_FLUSH_PQ_NUM_THREADS;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
@@ -86,6 +87,20 @@ public class ParallelFlushWriterSettingsTest
         try (WithProperties properties = new WithProperties().set(SAI_VECTOR_FLUSH_ENCODE_AND_WRITE_GRAPH_IN_PARALLEL_NUM_THREADS, 0))
         {
             assertEquals(FBUtilities.getAvailableProcessors(), CassandraOnHeapGraph.parallelFlushThreads());
+        }
+    }
+
+    @Test
+    public void testFlushPqThreads()
+    {
+        assertEquals(Math.max(1, FBUtilities.getAvailableProcessors() / 4), CassandraOnHeapGraph.flushPqThreads());
+        try (WithProperties properties = new WithProperties().set(SAI_VECTOR_FLUSH_PQ_NUM_THREADS, 3))
+        {
+            assertEquals(3, CassandraOnHeapGraph.flushPqThreads());
+        }
+        try (WithProperties properties = new WithProperties().set(SAI_VECTOR_FLUSH_PQ_NUM_THREADS, 0))
+        {
+            assertEquals(FBUtilities.getAvailableProcessors(), CassandraOnHeapGraph.flushPqThreads());
         }
     }
 
