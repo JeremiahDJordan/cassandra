@@ -18,6 +18,7 @@
 
 package org.apache.cassandra.service.accord.execution;
 
+import java.lang.invoke.VarHandle;
 import java.util.Arrays;
 
 import accord.utils.ArrayBuffers.BufferList;
@@ -439,6 +440,7 @@ class AccordCacheEntryQueue
         if (tasks != into)
         {
             into[LOCKED_INDEX] = tasks[LOCKED_INDEX];
+            VarHandle.releaseFence(); // see AccordCacheEntry.isLockedBy
             tasks = into;
         }
         validate(null);
