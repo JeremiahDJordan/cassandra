@@ -22,6 +22,7 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -522,7 +523,7 @@ public final class ColumnValues
         if (literal.kind() != Kind.OBJECT)
             return literal;
         Map<String, JsonValue> members = new LinkedHashMap<>();
-        for (int i = 0; i < literal.size(); i++)
+        for (int i : inOrderOfType(type, (ObjectValue) literal))
         {
             String name = ((ObjectValue) literal).name(i);
             AbstractType<?> member = memberType(type, name);
@@ -541,7 +542,53 @@ public final class ColumnValues
             JsonValue element = ((ArrayValue) array).element(i);
             elements.add(member == null ? element : literal(member, element));
         }
+        // those that are containers have to be written in the order of the type
+        if (type instanceof SetType && !memberType(type, "0").isCollection() && !(memberType(type, "0") instanceof TupleType))
+            elements.sort((left, right) -> Arrays.compareUnsigned(Encodings.sortKey(left, Integer.MAX_VALUE), Encodings.sortKey(right, Integer.MAX_VALUE)));
         return ArrayValue.of(elements);
+    }
+
+    /**
+     * Values of CQL have no order of their members, but the documents made of them have that of the type.
+     *
+     * @return the positions of the members, last those that the type can't have
+     */
+    private static List<Integer> inOrderOfType(AbstractType<?> type, ObjectValue literal)
+    {
+        List<Integer> positions = new ArrayList<>(literal.size());
+        List<ByteBuffer> keys = new ArrayList<>(literal.size());
+        for (int i = 0; i < literal.size(); i++)
+        {
+            positions.add(i);
+            keys.add(type instanceof MapType ? key(((MapType<?, ?>) type).getKeysType(), literal.name(i)) : null);
+        }
+        if (type instanceof MapType)
+            positions.sort(Comparator.comparing(keys::get, Comparator.nullsLast(((MapType<?, ?>) type).getKeysType())));
+        else if (type instanceof UserType)
+            positions.sort(Comparator.comparingInt(i -> positionOfField((UserType) type, literal.name(i))));
+        return positions;
+    }
+
+    private static int positionOfField(UserType type, String name)
+    {
+        int position = type.fieldNames().indexOf(FieldIdentifier.forInternalString(name));
+        return position < 0 ? Integer.MAX_VALUE : position;
+    }
+
+    /**
+     * @return the key with the name, {@code null} if the type has none
+     */
+    @Nullable
+    private static ByteBuffer key(AbstractType<?> keyType, String name)
+    {
+        try
+        {
+            return keyType.fromString(name);
+        }
+        catch (RuntimeException e)
+        {
+            return null;
+        }
     }
 
     /**

@@ -826,6 +826,27 @@ public class RowIndexTest extends JsonIndexTester
     }
 
     /**
+     * A literal finds the value with its members in any order, as in CQL.
+     */
+    @Test
+    public void testOrderOfMembers() throws Throwable
+    {
+        String type = createType("CREATE TYPE %s (street text, number int)");
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, z " + type + ", q frozen<" + type + ">, m map<text, int>, i map<int, text>, s set<text>, n set<int>, l list<frozen<" + type + ">>)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        execute("INSERT INTO %s (id, z, q, m, i, s, n, l) VALUES (1, {street: 'a', number: 1}, {street: 'a', number: 1}, {'y': 1, 'x': 2}, {10: 'a', 9: 'b'}, {'x', 'b'}, {10, 9}, [{street: 'a', number: 1}])");
+        beforeAndAfterFlush(() -> {
+            for (String filter : new String[]{ "'z': {'number': 1, 'street': 'a'}", "'z': {'street': 'a', 'number': 1}", "'q': {'number': 1, 'street': 'a'}", "'q': {'$in': [{'number': 1, 'street': 'a'}]}",
+                                               "'m': {'y': 1, 'x': 2}", "'m': {'x': 2, 'y': 1}", "'i': {'10': 'a', '9': 'b'}", "'i': {'9': 'b', '10': 'a'}", "'s': ['x', 'b']", "'s': ['b', 'x']",
+                                               "'n': [10, 9]", "'n': [9, 10]", "'l': [{'number': 1, 'street': 'a'}]", "'l': {'$all': [{'number': 1, 'street': 'a'}]}" })
+                assertRows(search("{\"filter\": {" + filter.replace('\'', '"') + "}}"), row(1));
+            for (String filter : new String[]{ "'z': {'$ne': {'number': 1, 'street': 'a'}}", "'z': {'number': 1}", "'z': {'number': 1, 'street': 'a', 'more': 1}", "'s': ['x']", "'m': {'y': 2, 'x': 1}" })
+                assertRows(search("{\"filter\": {" + filter.replace('\'', '"') + "}}"));
+        });
+    }
+
+    /**
      * What a restart does with a damaged list, and what is left of them after a drop.
      */
     @Test
