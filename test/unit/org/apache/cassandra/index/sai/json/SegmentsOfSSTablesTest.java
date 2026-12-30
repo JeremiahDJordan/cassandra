@@ -47,6 +47,7 @@ import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DataRange;
+import org.apache.cassandra.db.Directories;
 import org.apache.cassandra.db.compaction.CompactionController;
 import org.apache.cassandra.db.compaction.CompactionInterruptedException;
 import org.apache.cassandra.db.compaction.CompactionIterator;
@@ -627,7 +628,7 @@ public class SegmentsOfSSTablesTest extends SegmentsOfSSTablesTester
     public void testVerificationStartsTheBuild() throws Throwable
     {
         withReplicas(() -> {
-            createTableWithSegments(1);
+            createTableWithSegments(4);
             damageBlocks("Keys.db");
             ColumnFamilyStore table = getCurrentColumnFamilyStore();
             Injections.Barrier build = hold(JsonIndexBuilder.class, "build", "SSTableReader", "long");
@@ -644,6 +645,23 @@ public class SegmentsOfSSTablesTest extends SegmentsOfSSTablesTester
             waitForAssert(() -> assertThat(isQueryable()).isTrue(), 60, TimeUnit.SECONDS);
             assertThat(sorted()).isEqualTo(expected());
         });
+    }
+
+    /**
+     * The damaged segments of all sstables are found at once, as an import stops after a few builds.
+     */
+    @Test
+    public void testImportOfManyDamagedSegments() throws Throwable
+    {
+        createTableWithSegments(6);
+        damageBlocks("Keys.db");
+        ColumnFamilyStore table = getCurrentColumnFamilyStore();
+        table.snapshotWithoutMemtable("damaged");
+        String source = Directories.getSnapshotDirectory(table.getDirectories().getCFDirectories().get(0), "damaged").absolutePath();
+        table.truncateBlockingWithoutSnapshot();
+        assertThat(sorted()).isEmpty();
+        assertThat(table.importNewSSTables(Set.of(source), true, true, false, false, true, false, true, false, true)).isEmpty();
+        assertThat(sorted()).isEqualTo(expected());
     }
 
     @Test

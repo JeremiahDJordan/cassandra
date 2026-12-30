@@ -642,6 +642,7 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
     @Override
     public boolean validateSSTableAttachedIndexes(Collection<SSTableReader> sstables, boolean throwOnIncomplete, boolean validateChecksum)
     {
+        boolean isComplete = true;
         for (SSTableReader sstable : sstables)
         {
             // the writer of an sstable that is opened early makes its segment
@@ -649,9 +650,10 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
                 continue;
             if (throwOnIncomplete)
                 throw new IllegalStateException("The JSON index " + name + " is not complete for " + sstable.descriptor);
-            return false;
+            // the others can be damaged too
+            isComplete = false;
         }
-        return true;
+        return isComplete;
     }
 
     @Override
