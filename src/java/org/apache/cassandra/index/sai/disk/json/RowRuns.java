@@ -107,14 +107,33 @@ public final class RowRuns implements ListedRows
     public int filter(int[] rows, int size)
     {
         int kept = 0;
-        for (int i = 0, run = 0; i < size && run < bounds.length; )
+        for (int i = 0, run = 0; i < size && run < bounds.length; i++)
         {
             if (rows[i] >= bounds[run + 1])
-                run += 2;
-            else if (rows[i++] >= bounds[run])
-                rows[kept++] = rows[i - 1];
+                run = runFrom(run + 2, rows[i]);
+            if (run < bounds.length && rows[i] >= bounds[run])
+                rows[kept++] = rows[i];
         }
         return kept;
+    }
+
+    /**
+     * There can be many runs between two rows.
+     *
+     * @return the place of the first run from this one on that ends after the row
+     */
+    private int runFrom(int run, int row)
+    {
+        int from = run;
+        int end = run;
+        for (int step = 2; end < bounds.length && bounds[end] <= row; step *= 2)
+        {
+            from = end;
+            end = Math.min(bounds.length, end + step);
+        }
+        int place = Arrays.binarySearch(bounds, from, end, row);
+        int next = place < 0 ? ~place : place + 1;
+        return next - next % 2;
     }
 
     @Override

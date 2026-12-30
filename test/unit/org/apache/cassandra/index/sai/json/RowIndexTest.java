@@ -31,6 +31,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 
 import com.google.common.net.InetAddresses;
@@ -45,6 +46,7 @@ import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.compaction.CompactionManager;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.AsciiType;
@@ -67,7 +69,13 @@ import org.apache.cassandra.db.marshal.TimeUUIDType;
 import org.apache.cassandra.db.marshal.TimestampType;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.marshal.UUIDType;
+import org.apache.cassandra.db.memtable.AbstractShardedMemtable;
+import org.apache.cassandra.db.rows.Row;
+import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.distributed.shared.WithProperties;
+import org.apache.cassandra.inject.ActionBuilder;
+import org.apache.cassandra.inject.Expression;
+import org.apache.cassandra.inject.Injection;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.File;
@@ -75,6 +83,7 @@ import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * A JSON index whose documents are the rows of a table.
@@ -685,6 +694,75 @@ public class RowIndexTest extends JsonIndexTester
             assertRows(search(search), row(0));
             assertRows(search("{\"filter\": {\"b\": {\"$exists\": false}}}"), row(0));
         });
+    }
+
+    /**
+     * What a sort finds out about the rows in memory is used by the next ones, which can have begun before.
+     */
+    @Test
+    public void testStoppedSearchLeavesNothingBehind() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        ColumnFamilyStore table = getCurrentColumnFamilyStore();
+        AbstractBounds<PartitionPosition> shard = table.localRangeSplits(AbstractShardedMemtable.getDefaultShardCount()).getBounds(0);
+        List<Integer> ids = new ArrayList<>();
+        for (int id = 0; ids.size() < 1200; id++)
+        {
+            if (shard.contains(table.decorateKey(ByteBufferUtil.bytes(id))))
+                ids.add(id);
+        }
+        for (int id : ids)
+            execute("INSERT INTO %s (id, a) VALUES (?, 1)", id);
+        flush();
+        for (int id : ids.subList(0, 500))
+            execute("UPDATE %s SET b = 1 WHERE id = ?", id);
+
+        String sort = "SELECT id FROM %s WHERE expr(" + index + ", '{\"sort\": {\"a\": 1}}') LIMIT 5";
+        int before = JsonSortedEntries.minSkipped;
+        JsonSortedEntries.minSkipped = 1;
+        Injections.Barrier barrier = Injections.newBarrier("hold_first_sort", 2, false)
+                                               .add(InvokePointBuilder.newInvokePoint().onClass(JsonSortedEntries.class.getName()).onMethod("search").atEntry())
+                                               .build();
+        Injections.inject(barrier);
+        try
+        {
+            CompletableFuture<UntypedResultSet> first = CompletableFuture.supplyAsync(() -> executeFormattedQuery(formatQuery(sort)));
+            Util.spinAssertEquals(1L, barrier::getCount, 15);
+            barrier.disable();
+            for (int id : ids.subList(500, ids.size()))
+                execute("UPDATE %s SET b = 1 WHERE id = ?", id);
+
+            lookUps.set(0);
+            Injection stop = Injections.newCustom("stop_at_second_batch")
+                                       .add(InvokePointBuilder.newInvokePoint().onClass(DividedRows.class.getName()).onMethod("values").atEntry())
+                                       .add(ActionBuilder.newActionBuilder()
+                                                         .conditions().when(Expression.expr(RowIndexTest.class.getName()).method("isThirdLookUp").args())
+                                                         .actions().doThrow(RuntimeException.class, Expression.quote("stopped")))
+                                       .build();
+            Injections.inject(stop);
+            assertThatThrownBy(() -> execute(sort)).hasStackTraceContaining("stopped");
+            stop.disable();
+            assertThat(execute(sort)).hasSize(5);
+            barrier.countDown();
+            assertThat(first.get(1, TimeUnit.MINUTES)).hasSize(5);
+        }
+        finally
+        {
+            JsonSortedEntries.minSkipped = before;
+            Injections.deleteAll();
+        }
+    }
+
+    private static final AtomicInteger lookUps = new AtomicInteger();
+
+    /**
+     * The first is for the entries of the sort, and the others for the rows in memory, some at a time.
+     */
+    public static boolean isThirdLookUp()
+    {
+        return lookUps.incrementAndGet() == 3;
     }
 
     /**

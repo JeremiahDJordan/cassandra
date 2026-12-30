@@ -194,6 +194,7 @@ final class SSTableSegments
         /** For merged documents, {@code null} until all of them are compared. */
         @Nullable
         private SharedRows.View shared;
+        final PartsWithoutPlace.Cache withoutPlace = new PartsWithoutPlace.Cache();
         private final AtomicInteger references = new AtomicInteger(1);
 
         private Snapshot()

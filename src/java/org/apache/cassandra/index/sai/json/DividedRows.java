@@ -30,8 +30,10 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.PriorityQueue;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.function.Supplier;
 import javax.annotation.Nullable;
 
@@ -52,6 +54,7 @@ import org.apache.cassandra.index.sai.disk.json.MemorySearch;
 import org.apache.cassandra.index.sai.disk.json.RowSearch;
 import org.apache.cassandra.index.sai.disk.json.SegmentCondition;
 import org.apache.cassandra.index.sai.disk.json.SegmentReader;
+import org.apache.cassandra.index.sai.disk.json.TableRows;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.lucene.search.DocIdSetIterator;
@@ -68,6 +71,8 @@ final class DividedRows
     static volatile int minMatches = 4096;
     private static final int ROWS_BETWEEN_CHECKS = 1024;
     private static final int MAX_LOOKUPS_IN_MEMORY = 1000;
+    /** Of the parts without a place, for each sort and set of sstables that a node keeps them for. */
+    private static final int MAX_BOUNDS_WITHOUT_PLACE = 1 << 20;
     /** About what each match takes until its rows in all sources are found. */
     private static final int BYTES_OF_A_MATCH = 64;
     private static final int BYTES_OF_A_KEY = 200;
@@ -752,15 +757,8 @@ final class DividedRows
      */
     private Values[] values(List<RowKey> keys, List<String> paths) throws IOException
     {
-        boolean areWrittenAlone = true;
-        for (String path : paths)
-            areWrittenAlone &= view.documents().isWrittenAlone(EscapedPaths.split(path));
-        Set<String> columns = new LinkedHashSet<>();
-        for (String path : paths)
-            columns.add(EscapedPaths.join(EscapedPaths.split(path).subList(0, 1)));
-        SegmentCondition canTakeAway = areWrittenAlone ? SegmentCondition.hasDeletion(columns) : hasPart(columns);
         BitSet deleted = new BitSet();
-        BitSet[][] parts = matchingParts(keys, List.of(hasValue(paths), canTakeAway), deleted);
+        BitSet[][] parts = matchingParts(keys, List.of(hasValue(paths), canTakeAway(paths)), deleted);
         Values[] values = new Values[keys.size()];
         for (int i = 0; i < values.length; i++)
         {
@@ -821,6 +819,399 @@ final class DividedRows
     {
         for (int i = 0; i < positions.size(); i++)
             bits.set(positions.get(i));
+    }
+
+    /**
+     * @param paths of the values that give the place
+     * @param isDivisible whether several parts can each have some of these values
+     * @param isWanted whether to look for them if that wasn't done for these sstables yet
+     * @return the parts without a value for the place in rows that have it from another part, of all rows and not only of those that may match, {@code null} if they aren't known
+     */
+    @Nullable
+    PartsWithoutPlace withoutPlace(List<String> paths, boolean isDivisible, boolean isWanted) throws IOException
+    {
+        List<SSTableSegment> segments = new ArrayList<>(view.segments().size());
+        for (JsonIndexView.Segment segment : view.segments())
+            segments.add(segment.segment);
+        PartsWithoutPlace.Key key = new PartsWithoutPlace.Key(paths, isDivisible, view.ranges(), segments);
+        PartsWithoutPlace found = view.withoutPlace().get(key);
+        if (found == null && isWanted)
+            found = view.withoutPlace().put(key, new PartsWithoutPlace(findWithoutPlaceOnDisk(paths, isDivisible)));
+        return found == null || found.onDisk == null ? null : found;
+    }
+
+    /**
+     * @return the condition that a part takes away what another one has at the paths
+     */
+    private SegmentCondition canTakeAway(List<String> paths)
+    {
+        boolean areWrittenAlone = true;
+        Set<String> columns = new LinkedHashSet<>();
+        for (String path : paths)
+        {
+            List<String> segments = EscapedPaths.split(path);
+            areWrittenAlone &= view.documents().isWrittenAlone(segments);
+            columns.add(EscapedPaths.join(segments.subList(0, 1)));
+        }
+        return areWrittenAlone ? SegmentCondition.hasDeletion(columns) : hasPart(columns);
+    }
+
+    /**
+     * Goes through the rows of a segment that another one has a part of, with what each part says about the place.
+     */
+    private final class PartsOnDisk implements Closeable, Comparable<PartsOnDisk>
+    {
+        private final int source;
+        private final JsonIndexView.Segment segment;
+        private final int[] ranges;
+        private final SharedRows.Reader shared;
+        private final Matching withValue;
+        private final Matching takingAway;
+        /** {@code null} if each row has a document. */
+        @Nullable
+        private final Matching documents;
+        private int range;
+        private int row = -1;
+        private long token;
+        private boolean hasValue;
+        private boolean takesAway;
+        /** The last row whose place is in another part, if the token is only that of one key. */
+        private int withoutPlace = -1;
+
+        private PartsOnDisk(int source, SegmentCondition hasValue, SegmentCondition canTakeAway) throws IOException
+        {
+            this.source = source;
+            segment = view.segments().get(source);
+            ranges = segment.rowsIn(work);
+            shared = view.sharedRows().open(segment.segment);
+            withValue = new Matching(hasValue);
+            takingAway = new Matching(canTakeAway);
+            documents = segment.hasDeletions() ? new Matching(SegmentCondition.isDocument()) : null;
+        }
+
+        /**
+         * The rows that match, in their order.
+         */
+        private final class Matching implements Closeable
+        {
+            private final RowSearch search;
+            private final int[] batch = new int[1024];
+            private int size;
+            private int position;
+
+            private Matching(SegmentCondition condition) throws IOException
+            {
+                search = RowSearch.open(segment.reader, segment, List.of(condition), ranges, true, work);
+                size = search.next(batch);
+            }
+
+            private boolean contains(int row) throws IOException
+            {
+                while (size > 0 && batch[size - 1] < row)
+                {
+                    size = search.next(batch);
+                    position = 0;
+                }
+                while (position < size && batch[position] < row)
+                    position++;
+                return position < size && batch[position] == row;
+            }
+
+            @Override
+            public void close()
+            {
+                FileUtils.closeQuietly(search);
+            }
+        }
+
+        private boolean advance() throws IOException
+        {
+            row = shared.firstFrom(row + 1);
+            while (range < ranges.length && row >= ranges[range + 1])
+                range += 2;
+            if (range < ranges.length && row < ranges[range])
+            {
+                row = shared.firstFrom(ranges[range]);
+                while (range < ranges.length && row >= ranges[range + 1])
+                {
+                    range += 2;
+                    if (range < ranges.length && row < ranges[range])
+                        row = shared.firstFrom(ranges[range]);
+                }
+            }
+            if (range == ranges.length || row == DocIdSetIterator.NO_MORE_DOCS)
+                return false;
+            token = segment.token(row);
+            hasValue = withValue.contains(row);
+            // a deletion of the row and a document that isn't indexed whole can take away anything
+            takesAway = takingAway.contains(row) || documents != null && !documents.contains(row) || Arrays.binarySearch(segment.segment.notWhole, row) >= 0;
+            return true;
+        }
+
+        @Override
+        public int compareTo(PartsOnDisk other)
+        {
+            return Long.compare(token, other.token);
+        }
+
+        @Override
+        public void close()
+        {
+            FileUtils.closeQuietly(shared, withValue, takingAway, documents);
+        }
+    }
+
+    /**
+     * Goes through all segments at once in the order of the tokens, with the same rule as {@link #havePlaceElsewhere}.
+     *
+     * @return {@code null} if there are too many runs of them
+     */
+    @Nullable
+    private int[][] findWithoutPlaceOnDisk(List<String> paths, boolean isDivisible) throws IOException
+    {
+        IntArrayList[] found = new IntArrayList[view.segments().size()];
+        List<PartsOnDisk> all = new ArrayList<>();
+        try
+        {
+            PriorityQueue<PartsOnDisk> queue = new PriorityQueue<>();
+            for (int source = 0; source < found.length; source++)
+            {
+                found[source] = new IntArrayList();
+                if (!isShared[source] || view.segments().get(source).rowsIn(work).length == 0)
+                    continue;
+                PartsOnDisk parts = new PartsOnDisk(source, hasValue(paths), canTakeAway(paths));
+                all.add(parts);
+                if (parts.advance())
+                    queue.add(parts);
+            }
+            List<PartsOnDisk> ofToken = new ArrayList<>();
+            long rows = 0;
+            long bounds = 0;
+            while (!queue.isEmpty())
+            {
+                long token = queue.peek().token;
+                boolean hasOneKey = true;
+                while (!queue.isEmpty() && queue.peek().token == token)
+                {
+                    ofToken.clear();
+                    while (!queue.isEmpty() && queue.peek().token == token)
+                        ofToken.add(queue.poll());
+                    findWithoutPlace(ofToken, isDivisible);
+                    for (PartsOnDisk parts : ofToken)
+                    {
+                        if ((++rows & ROWS_BETWEEN_CHECKS - 1) == 0)
+                            work.spend(ROWS_BETWEEN_CHECKS * SearchSteps.ROW_TESTED);
+                        if (!parts.advance())
+                            continue;
+                        // another key, whose parts can be mixed with those of this one
+                        hasOneKey &= parts.token != token;
+                        queue.add(parts);
+                    }
+                    for (PartsOnDisk parts : ofToken)
+                    {
+                        if (!hasOneKey || parts.withoutPlace < 0)
+                            continue;
+                        int before = found[parts.source].size();
+                        PartsWithoutPlace.add(found[parts.source], parts.withoutPlace, parts.withoutPlace + 1);
+                        bounds += found[parts.source].size() - before;
+                    }
+                }
+                if (bounds > MAX_BOUNDS_WITHOUT_PLACE)
+                    return null;
+            }
+            int[][] onDisk = new int[found.length][];
+            for (int source = 0; source < found.length; source++)
+                onDisk[source] = found[source].toArray();
+            Tracing.trace("Found the rows whose place in the order is in another one of {} SSTables, among {} parts", all.size(), rows);
+            return onDisk;
+        }
+        finally
+        {
+            work.release(temporary);
+            FileUtils.closeQuietly(all);
+        }
+    }
+
+    /**
+     * @param ofToken the parts with a token, which can be those of several keys. It tells each of them whether its place is in another one
+     */
+    private static void findWithoutPlace(List<PartsOnDisk> ofToken, boolean isDivisible) throws IOException
+    {
+        PartsOnDisk withValue = null;
+        boolean areSeveral = false;
+        PartsOnDisk takingAway = null;
+        boolean isSure = true;
+        for (PartsOnDisk part : ofToken)
+        {
+            part.withoutPlace = -1;
+            if (part.hasValue)
+            {
+                areSeveral |= withValue != null;
+                withValue = part;
+            }
+            if (!part.takesAway)
+                continue;
+            isSure &= takingAway == null && part.hasValue;
+            takingAway = part;
+        }
+        if (withValue == null || !isSure || areSeveral && isDivisible)
+            return;
+        for (PartsOnDisk part : ofToken)
+        {
+            if (!part.hasValue && TableRows.compareKeys(part.segment, part.row, withValue.segment, withValue.row) == 0)
+                part.withoutPlace = part.row;
+        }
+    }
+
+    /**
+     * Leaves out the parts whose rows a part in a memtable can have changed.
+     *
+     * @return for each source the rows among its parts without a place that are to be searched all the same, ascending, or {@code null} if there are too many
+     */
+    @Nullable
+    private int[][] changedInMemory(List<String> paths) throws IOException
+    {
+        List<TreeSet<Integer>> changed = new ArrayList<>(sources.size());
+        for (int i = 0; i < sources.size(); i++)
+            changed.add(new TreeSet<>());
+        int count = 0;
+        for (int shard = view.segments().size(); shard < sources.size(); shard++)
+        {
+            JsonIndexView.Shard changing = (JsonIndexView.Shard) sources.get(shard);
+            IntArrayList rows = new IntArrayList();
+            RowIterator found = view.searchedShard(shard - view.segments().size()).rows(List.of(canTakeAway(paths)), true, work).iterator();
+            for (int row = found.next(); row != RowIterator.END && rows.size() <= MAX_LOOKUPS_IN_MEMORY; row = found.next())
+                rows.add(row);
+            if (changing.documents.needsRows())
+            {
+                for (int row : allOfShard(shard))
+                {
+                    if (changing.documents.isDeletion(row))
+                        rows.add(row);
+                }
+            }
+            count += rows.size();
+            if (count > MAX_LOOKUPS_IN_MEMORY)
+                return null;
+            for (int i = 0; i < rows.size(); i++)
+            {
+                RowKey key = changing.rowKey(rows.get(i));
+                for (int source = 0; source < sources.size(); source++)
+                {
+                    if (source == shard || !hasRows(source))
+                        continue;
+                    work.spend(source < view.segments().size() ? SearchSteps.LOOKUP_IN_ORDER : SearchSteps.LOOKUP_IN_MEMORY);
+                    int part = sources.get(source).find(key);
+                    if (part >= 0)
+                        changed.get(source).add(part);
+                }
+            }
+        }
+        int[][] ascending = new int[changed.size()][];
+        for (int source = 0; source < ascending.length; source++)
+            ascending[source] = Ints.toArray(changed.get(source));
+        return ascending;
+    }
+
+    /**
+     * Looks at the rows of a shard that were added since the last search.
+     *
+     * @return those of its parts without a value for the place in rows that have it from another part, ascending
+     */
+    private int[] withoutPlaceInMemory(int source, List<String> paths, boolean isDivisible, PartsWithoutPlace parts) throws IOException
+    {
+        JsonIndexView.Shard shard = (JsonIndexView.Shard) sources.get(source);
+        PartsWithoutPlace.InMemory known = parts.inMemory(shard.documents);
+        synchronized (known)
+        {
+            if (known.end() < shard.end)
+            {
+                IntArrayList added = new IntArrayList();
+                try (Walk divided = new Walk(source))
+                {
+                    RowIterator lacking = view.searchedShard(source - view.segments().size()).rows(List.of(SegmentCondition.not(hasValue(paths))), true, work).iterator();
+                    for (int row = lacking.advance(known.end()); row != RowIterator.END; row = lacking.next())
+                    {
+                        if (divided.contains(row))
+                            added.add(row);
+                    }
+                }
+                IntArrayList without = new IntArrayList();
+                List<RowKey> keys = new ArrayList<>(1024);
+                for (int from = 0; from < added.size(); from += keys.size())
+                {
+                    keys.clear();
+                    for (int i = from; i < Math.min(added.size(), from + 1024); i++)
+                        keys.add(shard.rowKey(added.get(i)));
+                    Values[] values = values(keys, paths);
+                    for (int i = 0; i < values.length; i++)
+                    {
+                        if (values[i].isSure && (values[i].source != Values.SEVERAL || !isDivisible))
+                            without.add(added.get(from + i));
+                    }
+                }
+                known.add(without, shard.end);
+            }
+            return known.rows();
+        }
+    }
+
+    /**
+     * What a sort needn't search, as the read would reject it.
+     */
+    static final class SkippedParts
+    {
+        /** For each segment the runs of its rows that are searched. */
+        final int[][] searched;
+        /** Which rows in memory are searched, {@code null} for all. */
+        @Nullable
+        final SegmentCondition inMemory;
+
+        private SkippedParts(int[][] searched, @Nullable SegmentCondition inMemory)
+        {
+            this.searched = searched;
+            this.inMemory = inMemory;
+        }
+    }
+
+    /**
+     * @param isWanted whether to look for them if that wasn't done yet
+     * @return {@code null} if they aren't known, so that each entry has to be looked at
+     */
+    @Nullable
+    SkippedParts skippedParts(List<String> paths, boolean isDivisible, boolean isWanted) throws IOException
+    {
+        PartsWithoutPlace parts = withoutPlace(paths, isDivisible, isWanted);
+        int[][] changed = parts == null ? null : changedInMemory(paths);
+        if (changed == null)
+            return null;
+        int[][] searched = new int[view.segments().size()][];
+        for (int source = 0; source < searched.length; source++)
+            searched[source] = PartsWithoutPlace.without(view.segments().get(source).rowsIn(work), parts.onDisk[source], changed[source]);
+        Map<MemorySearch.Shard, int[]> inMemory = new IdentityHashMap<>();
+        for (int source = searched.length; source < sources.size(); source++)
+        {
+            if (!hasRows(source))
+                continue;
+            int[] without = withoutPlaceInMemory(source, paths, isDivisible, parts);
+            int[] left = without(without, changed[source]);
+            if (left.length > 0)
+                inMemory.put(view.searchedShard(source - searched.length), left);
+        }
+        return new SkippedParts(searched, inMemory.isEmpty() ? null : SegmentCondition.notRows(Collections.emptyMap(), inMemory));
+    }
+
+    private static int[] without(int[] rows, int[] others)
+    {
+        if (others.length == 0)
+            return rows;
+        IntArrayList left = new IntArrayList();
+        for (int row : rows)
+        {
+            if (Arrays.binarySearch(others, row) < 0)
+                left.add(row);
+        }
+        return left.toArray();
     }
 
     private void forEachCandidate(RowConsumer consumer) throws IOException

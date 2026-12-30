@@ -45,6 +45,7 @@ import org.apache.cassandra.index.json.model.EscapedPaths;
 import org.apache.cassandra.index.json.query.SortOrder;
 import org.apache.cassandra.index.json.text.SearchLimit;
 import org.apache.cassandra.index.sai.disk.json.MemorySearch;
+import org.apache.cassandra.index.sai.disk.json.SegmentCondition;
 import org.apache.cassandra.index.sai.disk.json.SegmentKeys;
 import org.apache.cassandra.index.sai.disk.json.SortedFields;
 import org.apache.cassandra.index.sai.disk.json.SortedSearch;
@@ -61,6 +62,9 @@ final class JsonSortedEntries extends BatchedEntries
     static volatile int firstBatch = 32;
     @VisibleForTesting
     static volatile int maxBatch = 1024;
+    /** After so many entries without a value it is found out for all of them at once whether other parts of their rows have one. */
+    @VisibleForTesting
+    static volatile int minSkipped = 1000;
     /** The sort key of a document that lacks the path. */
     private static final byte[] MISSING = Encodings.sortKey(null, SegmentKeys.MAX_STRING_BYTES);
 
@@ -72,6 +76,10 @@ final class JsonSortedEntries extends BatchedEntries
 
     private final List<SortedSearch.Input> inputs = new ArrayList<>();
     private final List<JsonIndexView.Segment> segments = new ArrayList<>();
+    @Nullable
+    private DividedRows.SkippedParts skipped;
+    private boolean isSkippingTried;
+    private long entriesWithoutValue;
 
     @Nullable
     private SortedSearch.Start start;
@@ -92,16 +100,8 @@ final class JsonSortedEntries extends BatchedEntries
         try
         {
             view.askForEdges(work);
-            for (JsonIndexView.Segment segment : view.segments())
-            {
-                if (segment.rowCount() == 0)
-                    continue;
-                int[] runs = segment.rowsIn(cfs, work);
-                if (runs.length == 0)
-                    continue;
-                segments.add(segment);
-                inputs.add(new SortedSearch.Input(segment.reader, segment, segment.token(0), runs));
-            }
+            findInputs();
+            skipParts(false);
         }
         catch (IOException e)
         {
@@ -113,6 +113,39 @@ final class JsonSortedEntries extends BatchedEntries
             close();
             throw t;
         }
+    }
+
+    private void findInputs() throws IOException
+    {
+        segments.clear();
+        inputs.clear();
+        for (int i = 0; i < view.segments().size(); i++)
+        {
+            JsonIndexView.Segment segment = view.segments().get(i);
+            if (segment.rowCount() == 0)
+                continue;
+            int[] runs = skipped == null ? segment.rowsIn(cfs, work) : skipped.searched[i];
+            if (runs.length == 0)
+                continue;
+            segments.add(segment);
+            inputs.add(new SortedSearch.Input(segment.reader, segment, segment.token(0), runs));
+        }
+    }
+
+    /**
+     * @param isWanted whether to look for the parts that needn't be searched if that wasn't done yet
+     */
+    private void skipParts(boolean isWanted) throws IOException
+    {
+        if (filter.divided() == null)
+            return;
+        List<String> columns = columnsOfPlace();
+        List<String> paths = columns != null ? columns : pathsOfPlace();
+        if (paths.isEmpty())
+            return;
+        skipped = filter.divided().skippedParts(paths, columns != null, isWanted);
+        if (skipped != null)
+            findInputs();
     }
 
     private SortedSearch.Start start(SortedPlace after)
@@ -257,6 +290,11 @@ final class JsonSortedEntries extends BatchedEntries
     @Override
     void search() throws IOException
     {
+        if (skipped == null && !isSkippingTried && entriesWithoutValue >= minSkipped)
+        {
+            isSkippingTried = true;
+            skipParts(true);
+        }
         List<Hit> hits = hits(batch);
         boolean isLast = hits.size() < batch;
         if (fields != null)
@@ -319,6 +357,7 @@ final class JsonSortedEntries extends BatchedEntries
         }
         if (missing.isEmpty())
             return Collections.emptySet();
+        entriesWithoutValue += missing.size();
         List<RowKey> keys = new ArrayList<>(missing.size());
         List<JsonIndexView.Source> sources = new ArrayList<>(missing.size());
         for (Hit hit : missing)
@@ -501,7 +540,13 @@ final class JsonSortedEntries extends BatchedEntries
         List<Hit> inMemory = new ArrayList<>();
         SortedFields onShards = fields == null ? null : sortedFields((input, row) -> view.shards().get(input).documents.rowKey(row));
         MemorySearch memtables = onShards == null ? view.memory() : view.memory().withFields(onShards);
-        for (SortedSearch.Hit hit : memtables.page(path, isDescending, conditions.lookedUp(), start, limit, work))
+        List<SegmentCondition> ofShards = conditions.lookedUp();
+        if (skipped != null && skipped.inMemory != null)
+        {
+            ofShards = new ArrayList<>(ofShards);
+            ofShards.add(skipped.inMemory);
+        }
+        for (SortedSearch.Hit hit : memtables.page(path, isDescending, ofShards, start, limit, work))
         {
             JsonIndexView.Shard shard = view.shards().get(hit.input);
             inMemory.add(new Hit(fields == null ? hit.value : hit.sortKey, shard.documents.rowKey(hit.row), shard, hit.row, shard.documents.timestamp(hit.row)));

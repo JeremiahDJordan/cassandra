@@ -611,6 +611,19 @@ final class JsonIndexView implements Closeable
         return documentSource;
     }
 
+    List<AbstractBounds<PartitionPosition>> ranges()
+    {
+        return ranges;
+    }
+
+    /**
+     * @return what is kept as long as the table has the same sstables
+     */
+    PartsWithoutPlace.Cache withoutPlace()
+    {
+        return snapshot.withoutPlace;
+    }
+
     /**
      * @param others ascending, as the rows
      */
