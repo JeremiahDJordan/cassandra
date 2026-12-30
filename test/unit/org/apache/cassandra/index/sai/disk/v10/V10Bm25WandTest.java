@@ -1031,6 +1031,422 @@ public class V10Bm25WandTest
     }
 
     @Test
+    public void testConjunctionLeadFloorAndThreeTermParity() throws IOException
+    {
+        SAIUtil.setCurrentVersion(Version.JA);
+        int numDocs = 4_096;
+        int[] docLens = new int[numDocs];
+        Arrays.fill(docLens, 100);
+
+        String[] vocab = new String[]{ "lead", "other", "third" };
+        List<Integer>[] termRows = newLists(vocab.length);
+        List<Integer>[] termFreqs = newLists(vocab.length);
+        int[] leadHighCycle = new int[]{ 2, 3, 4, 5, 6, 12 };
+
+        // Lead blocks 1..7 keep tf=1 across the first half (overlapping one full block of other/third)
+        // and mix exact boundary/high frequencies in the second half.
+        for (int i = 0; i < 1_024; i++)
+        {
+            int row = i * 4;
+            termRows[0].add(row);
+            int slot = i % 128;
+            int tf;
+            if (i < 10)
+                tf = 5;
+            else if (i < 128 || slot < 64)
+                tf = 1;
+            else
+                tf = leadHighCycle[(slot - 64) % leadHighCycle.length];
+            termFreqs[0].add(tf);
+        }
+        for (int i = 0; i < 2_048; i++)
+        {
+            int row = i * 2;
+            termRows[1].add(row);
+            int tf = (i < 20 || i % 128 == 127) ? 6 : 1;
+            termFreqs[1].add(tf);
+        }
+        for (int row = 0; row < numDocs; row++)
+        {
+            if (row % 4 == 0)
+            {
+                int idx = row / 4;
+                termRows[2].add(row);
+                termFreqs[2].add((idx < 10 || idx % 64 == 63) ? 5 : 1);
+            }
+            else if (row % 2 == 1 && termRows[2].size() < 2_560)
+            {
+                termRows[2].add(row);
+                termFreqs[2].add(1);
+            }
+        }
+
+        long totalTerms = Arrays.stream(docLens).asLongStream().sum();
+        withSearcher(vocab, termRows, termFreqs, docLens, null, (ctx, searcher) -> {
+            for (int[] qTerms : new int[][]{ { 0, 1 }, { 0, 1, 2 } })
+            {
+                List<ScoredRow> expected = computeExactOracle(qTerms, termRows, termFreqs, docLens, numDocs, totalTerms);
+                assertThat(expected.size()).isGreaterThan(200);
+                assertFilteredScores(searcher, buildOrderer(ctx, vocab, qTerms, termRows, numDocs, totalTerms), expected, numDocs);
+
+                for (int limit : new int[]{ 1, 5, 10 })
+                {
+                    V10Bm25Scorer.Stats stats = new V10Bm25Scorer.Stats();
+                    Orderer orderer = buildOrderer(ctx, vocab, qTerms, termRows, numDocs, totalTerms);
+                    try (CloseableIterator<PrimaryKeyWithSortKey> iter = searcher.orderByBM25(orderer, new QueryContext(), limit, stats))
+                    {
+                        assertScores(iter, expected.subList(0, limit));
+                        if (limit == 5)
+                        {
+                            long maxDecoded = qTerms.length == 2 ? 20L : 34L;
+                            assertThat(stats.blocksDecoded)
+                                .as("Lead frequency floor should skip blocks overlapping only tf=1 lead rows for %d terms", qTerms.length)
+                                .isLessThan(maxDecoded);
+                        }
+                        if (limit == 10)
+                        {
+                            assertScores(iter, expected.subList(limit, expected.size()));
+                            assertThat(iter.hasNext()).isFalse();
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testConjunctionDriverSwapAndConstantFreqBlock() throws IOException
+    {
+        SAIUtil.setCurrentVersion(Version.JA);
+        int numDocs = 4_096;
+        int[] docLens = new int[numDocs];
+        Arrays.fill(docLens, 100);
+
+        String[] vocab = new String[]{ "rare", "common", "inline_rare" };
+        List<Integer>[] termRows = newLists(vocab.length);
+        List<Integer>[] termFreqs = newLists(vocab.length);
+
+        // Rarer term has 5 blocks (640 rows), all tf=1 so minCompetitiveFreq stays 1 on cursors[0]
+        // and swaps driver to cursors[1]: block 0 [0..254], blocks 1..3 [256..639], block 4 [1024..1151].
+        for (int k = 0; k < 128; k++)
+        {
+            termRows[0].add(k * 2);
+            termFreqs[0].add(1);
+        }
+        for (int row = 256; row < 640; row++)
+        {
+            termRows[0].add(row);
+            termFreqs[0].add(1);
+        }
+        for (int row = 1_024; row < 1_152; row++)
+        {
+            termRows[0].add(row);
+            termFreqs[0].add(1);
+        }
+
+        // More common term has 8 blocks (1_024 rows):
+        // - Block 0 ([0..254]): 5 matches at tf=4 set pass-1 threshold so later tf>=5 blocks stay competitive.
+        // - Block 1 ([256..671]): spans all three rare blocks 1..3 with tf=1 rows plus one tf=10 row at 671,
+        //   so driverIdx=1 skips decoding rare blocks 1..3 completely.
+        // - Block 2 ([1024..1151]): constant tf=6 (FREQ_MODE_CONSTANT) competitive on pass 1.
+        // - Blocks 3..7 ([2000..2639]): filler rows so common is longer than rare.
+        for (int k = 0; k < 128; k++)
+        {
+            termRows[1].add(k * 2);
+            termFreqs[1].add(k < 5 ? 4 : 1);
+        }
+        for (int k = 0; k < 96; k++)
+        {
+            termRows[1].add(256 + k * 4);
+            termFreqs[1].add(1);
+        }
+        for (int row = 640; row < 672; row++)
+        {
+            termRows[1].add(row);
+            termFreqs[1].add(row == 671 ? 10 : 1);
+        }
+        for (int row = 1_024; row < 1_152; row++)
+        {
+            termRows[1].add(row);
+            termFreqs[1].add(6);
+        }
+        for (int row = 2_000; row < 2_640; row++)
+        {
+            termRows[1].add(row);
+            termFreqs[1].add(1);
+        }
+
+        // Inline in-memory list with all tf=1, 5 matches in block 0 (tf=4) and 5 in constant block 2 (tf=6).
+        int[] inlineRows = new int[]{ 0, 2, 4, 6, 8, 1_024, 1_026, 1_028, 1_030, 1_032 };
+        for (int row : inlineRows)
+        {
+            termRows[2].add(row);
+            termFreqs[2].add(1);
+        }
+
+        long totalTerms = Arrays.stream(docLens).asLongStream().sum();
+        withSearcher(vocab, termRows, termFreqs, docLens, null, (ctx, searcher) -> {
+            int[] pair = new int[]{ 0, 1 };
+            List<ScoredRow> expected = computeExactOracle(pair, termRows, termFreqs, docLens, numDocs, totalTerms);
+            assertThat(expected.size()).isEqualTo(352);
+            assertFilteredScores(searcher, buildOrderer(ctx, vocab, pair, termRows, numDocs, totalTerms), expected, numDocs);
+
+            for (int limit : new int[]{ 1, 5, 10 })
+            {
+                V10Bm25Scorer.Stats stats = new V10Bm25Scorer.Stats();
+                Orderer orderer = buildOrderer(ctx, vocab, pair, termRows, numDocs, totalTerms);
+                try (CloseableIterator<PrimaryKeyWithSortKey> iter = searcher.orderByBM25(orderer, new QueryContext(), limit, stats))
+                {
+                    assertScores(iter, expected.subList(0, limit));
+                    if (limit == 5)
+                    {
+                        // Driver swap skips decoding rare blocks 1..3 (8 blocks decoded without swap vs 5 with swap).
+                        assertThat(stats.blocksDecoded)
+                            .as("Driver swap to common term should skip decoding rare blocks 1..3")
+                            .isEqualTo(5L);
+                    }
+                    assertScores(iter, expected.subList(limit, expected.size()));
+                    assertThat(iter.hasNext()).isFalse();
+                }
+            }
+
+            // Filtered inline + external conjunction exercising in-memory cursor pre-advance with driver swap on pass 1.
+            int[] inlinePair = new int[]{ 2, 1 };
+            List<ScoredRow> inlineExpected = computeExactOracle(inlinePair, termRows, termFreqs, docLens, numDocs, totalTerms);
+            List<PrimaryKey> filterKeys = new ArrayList<>();
+            for (int row = 0; row < numDocs; row += 2)
+                filterKeys.add(KDTreeIndexBuilder.TEST_PRIMARY_KEY_MAP.primaryKeyFromRowId(row));
+            for (int limit : new int[]{ 1, 5 })
+            {
+                V10Bm25Scorer.Stats stats = new V10Bm25Scorer.Stats();
+                Orderer orderer = buildOrderer(ctx, vocab, inlinePair, termRows, numDocs, totalTerms);
+                try (CloseableIterator<PrimaryKeyWithSortKey> iter = searcher.orderByBM25(orderer, new QueryContext(), limit, filterKeys, stats))
+                {
+                    assertScores(iter, inlineExpected.subList(0, limit));
+                    if (limit == 5)
+                    {
+                        // In-memory pre-advance skips decoding common block 1 between row 8 and row 1024.
+                        assertThat(stats.blocksDecoded)
+                            .as("In-memory cursor pre-advance should decode only common blocks overlapping inline rows")
+                            .isEqualTo(2L);
+                    }
+                    assertScores(iter, inlineExpected.subList(limit, inlineExpected.size()));
+                    assertThat(iter.hasNext()).isFalse();
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testConjunctionTiesAndSmallIdfHighFreqBinarySearch() throws IOException
+    {
+        SAIUtil.setCurrentVersion(Version.JA);
+        int numDocs = 6_144;
+        int[] docLens = new int[numDocs];
+        Arrays.fill(docLens, 100);
+        long totalTerms = Arrays.stream(docLens).asLongStream().sum();
+
+        // Cross-block identical scores verifying lowest rowId wins ties, refill emits every tied row,
+        // and the lead frequency floor skips tie_b blocks overlapping only tf=1 rows of tie_a.
+        String[] tieVocab = new String[]{ "tie_a", "tie_b" };
+        List<Integer>[] tieRows = newLists(2);
+        List<Integer>[] tieFreqs = newLists(2);
+        for (int k = 0; k < 128; k++)
+        {
+            tieRows[0].add(k * 2);
+            tieFreqs[0].add(k < 5 ? 8 : 1);
+        }
+        for (int b = 1; b < 6; b++)
+        {
+            int base = b * 1_024;
+            for (int k = 0; k < 124; k++)
+            {
+                tieRows[0].add(base + k * 6);
+                tieFreqs[0].add(1);
+            }
+            tieRows[0].add(base + 900);
+            tieFreqs[0].add(8);
+            tieRows[0].add(base + 950);
+            tieFreqs[0].add(8);
+            tieRows[0].add(base + 1_000);
+            tieFreqs[0].add(8);
+            tieRows[0].add(base + 1_011);
+            tieFreqs[0].add(10);
+        }
+        for (int i = 0; i < 3_072; i++)
+        {
+            int row = i * 2;
+            tieRows[1].add(row);
+            boolean isTied = (row < 10) || (row >= 1_024 && (row % 1_024 == 900 || row % 1_024 == 950 || row % 1_024 == 1_000));
+            tieFreqs[1].add((isTied || i % 128 == 127) ? 4 : 1);
+        }
+        withSearcher(tieVocab, tieRows, tieFreqs, docLens, null, (ctx, searcher) -> {
+            int[] qTerms = new int[]{ 0, 1 };
+            List<ScoredRow> expected = computeExactOracle(qTerms, tieRows, tieFreqs, docLens, numDocs, totalTerms);
+            for (int limit : new int[]{ 1, 5 })
+            {
+                V10Bm25Scorer.Stats stats = new V10Bm25Scorer.Stats();
+                Orderer orderer = buildOrderer(ctx, tieVocab, qTerms, tieRows, numDocs, totalTerms);
+                try (CloseableIterator<PrimaryKeyWithSortKey> iter = searcher.orderByBM25(orderer, new QueryContext(), limit, stats))
+                {
+                    assertScores(iter, expected.subList(0, limit));
+                    if (limit == 5)
+                    {
+                        assertThat(stats.blocksDecoded)
+                            .as("Lead frequency floor should skip tie_b blocks overlapping only tf=1 tie_a rows")
+                            .isLessThan(20L);
+                    }
+                    assertScores(iter, expected.subList(limit, expected.size()));
+                    assertThat(iter.hasNext()).isFalse();
+                }
+            }
+        });
+
+        // Small-IDF terms with maxFreq=100_000 exercising the bounded binary search in minCompetitiveFreq.
+        int smallNumDocs = 4_096;
+        int[] smallDocLens = new int[smallNumDocs];
+        Arrays.fill(smallDocLens, 100);
+        long smallTotalTerms = Arrays.stream(smallDocLens).asLongStream().sum();
+        String[] smallIdfVocab = new String[]{ "common0", "common1" };
+        List<Integer>[] smallRows = newLists(2);
+        List<Integer>[] smallFreqs = newLists(2);
+        int[] highCycle = new int[]{ 1, 2, 5, 50, 500, 10_000, 100_000 };
+        for (int row = 0; row < 3_968; row++)
+        {
+            smallRows[0].add(row);
+            int tf;
+            if (row < 10)
+                tf = 100_000;
+            else if (row % 128 < highCycle.length)
+                tf = highCycle[row % 128];
+            else
+                tf = 1;
+            smallFreqs[0].add(tf);
+        }
+        for (int row = 0; row < 4_000; row++)
+        {
+            smallRows[1].add(row);
+            int tf = (row < 10 || row % 128 == 127) ? 100_000 : 1;
+            smallFreqs[1].add(tf);
+        }
+        withSearcher(smallIdfVocab, smallRows, smallFreqs, smallDocLens, null, (ctx, searcher) -> {
+            int[] qTerms = new int[]{ 0, 1 };
+            List<ScoredRow> expected = computeExactOracle(qTerms, smallRows, smallFreqs, smallDocLens, smallNumDocs, smallTotalTerms);
+            for (int limit : new int[]{ 1, 5, 10 })
+            {
+                Orderer orderer = buildOrderer(ctx, smallIdfVocab, qTerms, smallRows, smallNumDocs, smallTotalTerms);
+                try (CloseableIterator<PrimaryKeyWithSortKey> iter = searcher.orderByBM25(orderer, new QueryContext(), limit, null))
+                {
+                    assertScores(iter, limit == 10 ? expected.subList(0, 200) : expected.subList(0, limit));
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testConjunctionSkipsBlocksViaLeadFreqFloorAndDecodedPreAdvance() throws IOException
+    {
+        SAIUtil.setCurrentVersion(Version.JA);
+        int numDocs = 16_384;
+        int[] docLens = new int[numDocs];
+        Arrays.fill(docLens, 100);
+        long totalTerms = Arrays.stream(docLens).asLongStream().sum();
+
+        // Lead blocks have 127 tf=1 rows followed by one tf=20 row at the end, overlapping 8 blocks of other.
+        String[] vocab = new String[]{ "lead", "other" };
+        List<Integer>[] leadFloorRows = newLists(2);
+        List<Integer>[] leadFloorFreqs = newLists(2);
+        for (int i = 0; i < 128; i++)
+        {
+            leadFloorRows[0].add(i * 2);
+            leadFloorFreqs[0].add(i < 10 ? 20 : 1);
+        }
+        for (int b = 1; b < 8; b++)
+        {
+            int base = b * 2_048;
+            for (int k = 0; k < 127; k++)
+            {
+                leadFloorRows[0].add(base + k * 14);
+                leadFloorFreqs[0].add(1);
+            }
+            leadFloorRows[0].add(base + 2_040);
+            leadFloorFreqs[0].add(20);
+        }
+        for (int i = 0; i < 8_192; i++)
+        {
+            leadFloorRows[1].add(i * 2);
+            int tf = (i < 20 || i % 128 == 127) ? 10 : 1;
+            leadFloorFreqs[1].add(tf);
+        }
+        withSearcher(vocab, leadFloorRows, leadFloorFreqs, docLens, null, (ctx, searcher) -> {
+            int[] qTerms = new int[]{ 0, 1 };
+            List<ScoredRow> expected = computeExactOracle(qTerms, leadFloorRows, leadFloorFreqs, docLens, numDocs, totalTerms);
+            V10Bm25Scorer.Stats stats = new V10Bm25Scorer.Stats();
+            Orderer orderer = buildOrderer(ctx, vocab, qTerms, leadFloorRows, numDocs, totalTerms);
+            try (CloseableIterator<PrimaryKeyWithSortKey> iter = searcher.orderByBM25(orderer, new QueryContext(), 5, stats))
+            {
+                assertScores(iter, expected.subList(0, 5));
+                assertThat(stats.blocksDecoded)
+                    .as("Lead frequency floor should avoid decoding other blocks that only overlap tf=1 lead rows")
+                    .isLessThan(35L);
+                assertScores(iter, expected.subList(5, expected.size()));
+                assertThat(iter.hasNext()).isFalse();
+            }
+        });
+
+        // Already-decoded cursor matches row 127 at the end of block 0 (advancing target to 128) and then jumps
+        // straight to 11_500 past lead blocks 1..5, so pre-advance skips decoding lead block 1 (2 decoded vs 3 without).
+        List<Integer>[] preAdvRows = newLists(2);
+        List<Integer>[] preAdvFreqs = newLists(2);
+        for (int i = 0; i < 128; i++)
+        {
+            preAdvRows[0].add(i);
+            preAdvFreqs[0].add(i < 10 ? 20 : 1);
+        }
+        for (int b = 1; b < 6; b++)
+        {
+            int base = b * 2_048;
+            for (int k = 0; k < 128; k++)
+            {
+                preAdvRows[0].add(base + k);
+                preAdvFreqs[0].add(k == 127 ? 20 : 1);
+            }
+        }
+        for (int i = 0; i < 121; i++)
+        {
+            preAdvRows[1].add(i);
+            preAdvFreqs[1].add(i < 10 ? 10 : 1);
+        }
+        preAdvRows[1].add(127);
+        preAdvFreqs[1].add(1);
+        for (int k = 0; k < 6; k++)
+        {
+            preAdvRows[1].add(11_500 + k);
+            preAdvFreqs[1].add(k == 0 ? 10 : 1);
+        }
+        for (int i = 0; i < 1_152; i++)
+        {
+            preAdvRows[1].add(12_000 + i);
+            preAdvFreqs[1].add(1);
+        }
+        withSearcher(vocab, preAdvRows, preAdvFreqs, docLens, null, (ctx, searcher) -> {
+            int[] qTerms = new int[]{ 0, 1 };
+            List<ScoredRow> expected = computeExactOracle(qTerms, preAdvRows, preAdvFreqs, docLens, numDocs, totalTerms);
+            V10Bm25Scorer.Stats stats = new V10Bm25Scorer.Stats();
+            Orderer orderer = buildOrderer(ctx, vocab, qTerms, preAdvRows, numDocs, totalTerms);
+            try (CloseableIterator<PrimaryKeyWithSortKey> iter = searcher.orderByBM25(orderer, new QueryContext(), 5, stats))
+            {
+                assertScores(iter, expected.subList(0, 5));
+                assertThat(stats.blocksDecoded)
+                    .as("Pre-advancing already-decoded other cursor should decode only block 0 of each term")
+                    .isEqualTo(2L);
+                assertScores(iter, expected.subList(5, expected.size()));
+                assertThat(iter.hasNext()).isFalse();
+            }
+        });
+    }
+
+    @Test
     public void testMultiBlockFuzzyAndPrefixRanges() throws IOException
     {
         SAIUtil.setCurrentVersion(Version.JA);

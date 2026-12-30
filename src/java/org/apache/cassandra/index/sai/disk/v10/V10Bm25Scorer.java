@@ -173,6 +173,71 @@ public final class V10Bm25Scorer
         return best;
     }
 
+    // Later rows have higher rowId and lose ties at thresh, so <= thresh can be skipped.
+    private static int minCompetitiveFreq(int maxFreq,
+                                          double idf,
+                                          double lenTerm,
+                                          double otherUpper,
+                                          float thresh)
+    {
+        if (maxFreq <= 1 || maxFreq == Integer.MAX_VALUE)
+            return 1;
+        if (Math.nextUp((float) (idf / (1.0 + lenTerm) + otherUpper)) > thresh)
+            return 1;
+        if (idf <= 0.0)
+            return maxFreq;
+        double need = (double) thresh - otherUpper;
+        if (need <= 0.0)
+            return 1;
+        double denom = idf - need;
+        int seed;
+        if (denom <= 0.0)
+        {
+            seed = maxFreq;
+        }
+        else
+        {
+            double raw = (lenTerm * need) / denom;
+            seed = raw >= maxFreq ? maxFreq : Math.max(2, (int) raw);
+        }
+
+        if (Math.nextUp((float) (idf / (1.0 + lenTerm / seed) + otherUpper)) > thresh)
+        {
+            if (seed == 2 || Math.nextUp((float) (idf / (1.0 + lenTerm / (seed - 1)) + otherUpper)) <= thresh)
+                return seed;
+            if (seed == 3 || Math.nextUp((float) (idf / (1.0 + lenTerm / (seed - 2)) + otherUpper)) <= thresh)
+                return seed - 1;
+            int lo = 2;
+            int hi = seed - 2;
+            while (lo < hi)
+            {
+                int mid = (lo + hi) >>> 1;
+                if (Math.nextUp((float) (idf / (1.0 + lenTerm / mid) + otherUpper)) > thresh)
+                    hi = mid;
+                else
+                    lo = mid + 1;
+            }
+            return lo;
+        }
+        if (seed == maxFreq)
+            return maxFreq;
+        if (Math.nextUp((float) (idf / (1.0 + lenTerm / (seed + 1)) + otherUpper)) > thresh)
+            return seed + 1;
+        if (seed + 1 == maxFreq)
+            return maxFreq;
+        int lo = seed + 2;
+        int hi = maxFreq;
+        while (lo < hi)
+        {
+            int mid = (lo + hi) >>> 1;
+            if (Math.nextUp((float) (idf / (1.0 + lenTerm / mid) + otherUpper)) > thresh)
+                hi = mid;
+            else
+                lo = mid + 1;
+        }
+        return lo;
+    }
+
     private static final class V10Bm25Iterator extends AbstractIterator<PrimaryKeyWithSortKey>
     {
         private final SSTableId<?> sstableId;
@@ -1345,6 +1410,77 @@ public final class V10Bm25Scorer
                     }
                 }
 
+                int driverIdx = 0;
+                int minDriverTf = 1;
+                if (pruneActive)
+                {
+                    float thresh = heap.threshold();
+                    double baseLenTerm = K1_ONE_MINUS_B + normLenTerm[sharedMinNorm];
+                    TermCursor c0 = cursors[0];
+                    if (c0.external != null && c0.hasImpacts && c0.curBlockCount > 0)
+                        minDriverTf = minCompetitiveFreq(c0.curBlockFreqs[c0.curBlockCount - 1], sortedIdfs[0], baseLenTerm, suffixUpper[0], thresh);
+                    if (minDriverTf == 1 && termCount == 2)
+                    {
+                        TermCursor c1 = cursors[1];
+                        if (c1.external != null && c1.hasImpacts && c1.curBlockCount > 0)
+                        {
+                            int minOtherTf = minCompetitiveFreq(c1.curBlockFreqs[c1.curBlockCount - 1], sortedIdfs[1], baseLenTerm, termWindowUpper[0], thresh);
+                            if (minOtherTf > 1)
+                            {
+                                driverIdx = 1;
+                                minDriverTf = minOtherTf;
+                            }
+                        }
+                    }
+                }
+
+                TermCursor driver = cursors[driverIdx];
+                if (driver.decodedBlockIdx != driver.curBlockIdx)
+                {
+                    boolean skippedWindow = false;
+                    for (int t = 0; t < termCount; t++)
+                    {
+                        if (t == driverIdx)
+                            continue;
+                        TermCursor c = cursors[t];
+                        if ((c.inMemory != null || c.decodedBlockIdx == c.curBlockIdx) && c.curBlockMaxRowId > windowEnd)
+                        {
+                            int r = c.advanceRowInBlock(target, stats);
+                            if (r == PostingList.END_OF_STREAM || r > windowEnd)
+                            {
+                                target = r != PostingList.END_OF_STREAM ? r : windowEnd + 1;
+                                skippedWindow = true;
+                                break;
+                            }
+                            if (r > target)
+                                target = r;
+                        }
+                    }
+                    if (skippedWindow)
+                        continue;
+                }
+
+                if (minDriverTf > 1)
+                {
+                    int cand = driver.advanceRowInBlock(target, stats);
+                    if (cand != PostingList.END_OF_STREAM && cand <= windowEnd)
+                    {
+                        driver.external.prepareCurrentBlockFrequencies(Bp128.BLOCK_SIZE);
+                        cand = scoreMultiTermFreqFiltered(driverIdx, driver, minDriverTf, windowEnd, termCount, sharedMinNorm, useCeiling, heap);
+                    }
+                    if (cand != PostingList.END_OF_STREAM && cand > windowEnd)
+                    {
+                        target = cand;
+                    }
+                    else
+                    {
+                        if (windowEnd == Integer.MAX_VALUE)
+                            break;
+                        target = windowEnd + 1;
+                    }
+                    continue;
+                }
+
                 TermCursor lead = cursors[0];
                 int cand = lead.advanceRowInBlock(target, stats);
                 while (cand != PostingList.END_OF_STREAM && cand <= windowEnd)
@@ -1457,6 +1593,132 @@ public final class V10Bm25Scorer
                     target = windowEnd + 1;
                 }
             }
+        }
+
+        private int scoreMultiTermFreqFiltered(int driverIdx,
+                                               TermCursor driver,
+                                               int minDriverTf,
+                                               int windowEnd,
+                                               int termCount,
+                                               int sharedMinNorm,
+                                               boolean useCeiling,
+                                               TopKHeap heap) throws IOException
+        {
+            V10PostingList driverPl = driver.external;
+            boolean constDriverFreq = driverPl.isCurrentBlockFreqConstant();
+            int[] driverRows = driverPl.currentBlockRows();
+            int[] driverFreqs = constDriverFreq ? null : driverPl.currentBlockFreqs();
+            int constTf = constDriverFreq ? driverPl.currentBlockConstantFreq() : 0;
+            int driverLim = driverPl.currentBlockRowLimit();
+            int p = driver.posInBlock;
+            int filterLen = filter != null ? filter.length() : 0;
+            double driverRemUpper = driverIdx == 0 ? suffixUpper[0] : termWindowUpper[0];
+
+            while (p < driverLim)
+            {
+                int cand = driverRows[p];
+                if (cand > windowEnd)
+                {
+                    driver.posInBlock = p;
+                    return cand;
+                }
+                int driverTf = constDriverFreq ? constTf : driverFreqs[p];
+                if (driverTf < minDriverTf)
+                {
+                    p++;
+                    continue;
+                }
+                if (filter != null && (cand >= filterLen || !filter.get(cand)))
+                {
+                    p++;
+                    continue;
+                }
+
+                boolean matched = true;
+                int nextCand = cand;
+                for (int t = 0; t < termCount; t++)
+                {
+                    if (t == driverIdx)
+                        continue;
+                    int r = cursors[t].advanceRowInBlock(cand, stats);
+                    if (r != cand)
+                    {
+                        matched = false;
+                        nextCand = r;
+                        break;
+                    }
+                }
+
+                if (!matched)
+                {
+                    if (nextCand == PostingList.END_OF_STREAM || nextCand > windowEnd)
+                    {
+                        driver.posInBlock = p + 1;
+                        return nextCand;
+                    }
+                    p = driverPl.advanceInCurrentBlock(p + 1, nextCand);
+                    continue;
+                }
+
+                float thresh = heap.threshold();
+                boolean pruned = false;
+                int docMinNorm = sharedMinNorm;
+                matchedFreqs[driverIdx] = driverTf;
+                int driverMinNorm = V10Bm25Impacts.minUnsignedNormForFreq(driver.curBlockFreqs, driver.curBlockNorms, driver.curBlockCount, driverTf);
+                if (driverMinNorm > docMinNorm)
+                    docMinNorm = driverMinNorm;
+                double partialUpper = sortedIdfs[driverIdx] / (1.0 + (K1_ONE_MINUS_B + normLenTerm[docMinNorm]) / driverTf);
+                if (Math.nextUp((float) (partialUpper + driverRemUpper)) <= thresh)
+                {
+                    pruned = true;
+                    if (stats != null)
+                        stats.docLenReadsAvoided++;
+                }
+                else
+                {
+                    for (int t = 0; t < termCount; t++)
+                    {
+                        if (t == driverIdx)
+                            continue;
+                        TermCursor c = cursors[t];
+                        int tf = c.currentFreq();
+                        matchedFreqs[t] = tf;
+                        int tMinNorm = V10Bm25Impacts.minUnsignedNormForFreq(c.curBlockFreqs, c.curBlockNorms, c.curBlockCount, tf);
+                        if (tMinNorm > docMinNorm)
+                            docMinNorm = tMinNorm;
+                        partialUpper += sortedIdfs[t] / (1.0 + (K1_ONE_MINUS_B + normLenTerm[docMinNorm]) / tf);
+                        double rem = driverIdx == 0 ? suffixUpper[t] : 0.0;
+                        if (Math.nextUp((float) (partialUpper + rem)) <= thresh)
+                        {
+                            pruned = true;
+                            if (stats != null)
+                                stats.docLenReadsAvoided++;
+                            break;
+                        }
+                    }
+                }
+
+                if (!pruned)
+                {
+                    if (stats != null)
+                        stats.docLenReads++;
+                    int docLen = docLengthsReader.get(cand);
+                    double exactScore = 0.0;
+                    for (int orig = 0; orig < termCount; orig++)
+                    {
+                        int slot = origToSorted[orig];
+                        exactScore += BM25Utils.termScore(matchedFreqs[slot], docLen, avgDocLength, sortedIdfs[slot]);
+                    }
+                    float finalScore = (float) exactScore;
+                    if (!useCeiling || !isAlreadyEmitted(finalScore, cand, ceilingScore, ceilingRowId))
+                        heap.offer(finalScore, cand);
+                }
+
+                p++;
+            }
+
+            driver.posInBlock = driverLim;
+            return PostingList.END_OF_STREAM;
         }
 
         private void resetPostings()
