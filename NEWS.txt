@@ -129,6 +129,14 @@ New features
 
 Upgrading
 ---------
+    - Iterator-based compactions and offline sstableupgrade runs now close each partition iterator so
+      DuplicateRowChecker runs as configured by check_for_duplicate_rows_during_compaction (default true).
+      Clusters that already contain duplicate clustering rows in SSTables will begin logging one WARN line
+      for each affected partition during those operations, and will issue at most one diagnostic snapshot
+      per table per calendar day on daemon compactions where snapshot_on_duplicate_row_detection is enabled
+      (default false). Duplicate rows with identical clustering bytes can be merged with nodetool scrub or
+      sstablescrub; if the warning notes different byte representations, inspect and rewrite the affected
+      partitions.
     - Queries with OR over static columns, or over static and regular columns together, now return the right rows:
       before, they could miss rows or return extra ones. Queries with OR over regular or clustering columns no longer
       return the static row of a partition none of whose rows match, which they did when the partition had deleted

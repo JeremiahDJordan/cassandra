@@ -19,6 +19,7 @@
 package org.apache.cassandra.db.transform;
 
 import java.nio.ByteBuffer;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Iterator;
@@ -29,16 +30,28 @@ import org.junit.*;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.db.*;
+import org.apache.cassandra.db.compaction.CompactionTask;
+import org.apache.cassandra.db.compaction.OperationType;
+import org.apache.cassandra.db.compaction.Upgrader;
+import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.partitions.*;
 import org.apache.cassandra.db.rows.*;
+import org.apache.cassandra.distributed.shared.WithProperties;
+import org.apache.cassandra.io.sstable.Descriptor;
+import org.apache.cassandra.io.sstable.SSTableTxnWriter;
+import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.*;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.DiagnosticSnapshotService;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.OutputHandler;
 
+import static org.apache.cassandra.config.CassandraRelevantProperties.ALLOW_CURSOR_COMPACTION;
 import static org.apache.cassandra.config.CassandraRelevantProperties.DIAGNOSTIC_SNAPSHOT_INTERVAL_NANOS;
+import static org.apache.cassandra.service.ActiveRepairService.NO_PENDING_REPAIR;
 import static org.apache.cassandra.utils.ByteBufferUtil.bytes;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
@@ -154,6 +167,84 @@ public class DuplicateRowCheckerTest extends CQLTester
                      makeRow(metadata, 0, 2),
                      makeRow(metadata, 0, 2)));
         assertCommandIssued(sentMessages, true);
+    }
+
+    @Test
+    public void duplicateRowsDuringCompactionTask()
+    {
+        boolean prevCheck = DatabaseDescriptor.checkForDuplicateRowsDuringCompaction();
+        DatabaseDescriptor.setCheckForDuplicateRowsDuringCompaction(true);
+        try
+        {
+            cfs.disableAutoCompaction();
+            cfs.truncateBlocking();
+            SSTableReader sstable = writeSSTable(makeRow(metadata, 0, 0),
+                                                 makeRow(metadata, 0, 1),
+                                                 makeRow(metadata, 0, 1));
+            cfs.addSSTable(sstable);
+            sentMessages.clear();
+
+            try (WithProperties properties = new WithProperties().set(ALLOW_CURSOR_COMPACTION, false);
+                 LifecycleTransaction txn = cfs.getTracker().tryModify(Collections.singleton(sstable), OperationType.MAJOR_COMPACTION))
+            {
+                CompactionTask task = new CompactionTask(cfs, txn, 0, false, null);
+                task.setCompactionType(OperationType.MAJOR_COMPACTION);
+                task.execute();
+            }
+
+            assertCommandIssued(sentMessages, true);
+        }
+        finally
+        {
+            DatabaseDescriptor.setCheckForDuplicateRowsDuringCompaction(prevCheck);
+        }
+    }
+
+    @Test
+    public void duplicateRowsDuringUpgrade()
+    {
+        boolean prevCheck = DatabaseDescriptor.checkForDuplicateRowsDuringCompaction();
+        DatabaseDescriptor.setCheckForDuplicateRowsDuringCompaction(true);
+        try
+        {
+            cfs.disableAutoCompaction();
+            cfs.truncateBlocking();
+            SSTableReader sstable = writeSSTable(makeRow(metadata, 0, 0),
+                                                 makeRow(metadata, 0, 1),
+                                                 makeRow(metadata, 0, 1));
+            cfs.addSSTable(sstable);
+            sentMessages.clear();
+
+            try (LifecycleTransaction txn = cfs.getTracker().tryModify(Collections.singleton(sstable), OperationType.UPGRADE_SSTABLES))
+            {
+                Upgrader upgrader = new Upgrader(cfs, txn, new OutputHandler.LogOutput());
+                upgrader.upgrade(false);
+            }
+
+            assertCommandIssued(sentMessages, true);
+        }
+        finally
+        {
+            DatabaseDescriptor.setCheckForDuplicateRowsDuringCompaction(prevCheck);
+        }
+    }
+
+    private SSTableReader writeSSTable(Unfiltered... unfiltereds)
+    {
+        File dir = cfs.getDirectories().getDirectoryForNewSSTables();
+        Descriptor desc = cfs.newSSTableDescriptor(dir);
+        DecoratedKey key = metadata.partitioner.decorateKey(bytes("key"));
+        SerializationHeader header = new SerializationHeader(true,
+                                                             metadata,
+                                                             metadata.regularAndStaticColumns(),
+                                                             EncodingStats.NO_STATS);
+        try (SSTableTxnWriter writer = SSTableTxnWriter.create(cfs, desc, 1, 0, NO_PENDING_REPAIR, false, header))
+        {
+            writer.append(partition(metadata, key, false, unfiltereds));
+            Collection<SSTableReader> sstables = writer.finish(true, null);
+            assertEquals(1, sstables.size());
+            return sstables.iterator().next();
+        }
     }
 
     public static void assertCommandIssued(HashMap<InetAddressAndPort, Message<?>> sent, boolean isExpected)
