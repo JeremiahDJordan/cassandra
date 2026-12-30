@@ -182,23 +182,27 @@ public class SharedRowsTest extends JsonIndexTester
         write("b", 0, 50, 1);
         assertThat(find(BOTH)).isEqualTo(50);
         slowDownBackground(3000);
-        importCopies();
+        importCopies(getCurrentColumnFamilyStore());
         assertThat(getCurrentColumnFamilyStore().getLiveSSTables()).hasSize(4);
         assertThat(find(BOTH)).isEqualTo(50);
     }
 
-    private void importCopies()
+    /**
+     * Adds a copy of each SSTable to the table.
+     */
+    static void importCopies(ColumnFamilyStore table)
     {
-        ColumnFamilyStore table = getCurrentColumnFamilyStore();
-        table.snapshotWithoutMemtable("copies");
+        String name = "copies" + UUID.randomUUID();
+        table.snapshotWithoutMemtable(name);
         Set<String> directories = new HashSet<>();
         for (File directory : table.getDirectories().getCFDirectories())
         {
-            File snapshot = Directories.getSnapshotDirectory(directory, "copies");
+            File snapshot = Directories.getSnapshotDirectory(directory, name);
             if (snapshot.exists())
                 directories.add(snapshot.absolutePath());
         }
         assertThat(table.importNewSSTables(directories, false, false, false, false, false, false, true)).isEmpty();
+        table.clearSnapshot(name);
     }
 
     /**

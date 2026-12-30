@@ -19,6 +19,7 @@ package org.apache.cassandra.index.sai.json;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashSet;
@@ -30,20 +31,31 @@ import java.util.Random;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import javax.annotation.Nullable;
 
+import org.junit.After;
 import org.junit.BeforeClass;
 import org.junit.Ignore;
 import org.junit.Test;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.cql3.UntypedResultSet;
+import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.compaction.CompactionManager;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.UTF8Type;
+import org.apache.cassandra.exceptions.ReadFailureException;
+import org.apache.cassandra.index.IndexBuildInProgressException;
+import org.apache.cassandra.index.json.search.RowsNotComparedException;
+import org.apache.cassandra.io.sstable.Descriptor;
+import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.JsonUtils;
 
 import static com.google.common.util.concurrent.Uninterruptibles.sleepUninterruptibly;
@@ -59,25 +71,33 @@ public class RandomRowIndexTest extends JsonIndexTester
     private static final String[] WORDS = { "red", "fox", "dog", "blue", "\u00e4\"\\" };
 
     /** The type of each column, and its values. There are few of them, so that many rows have the same. */
-    private static final Map<String, Object[]> COLUMNS = new TreeMap<>(Map.of("dept text", new Object[]{ "a", "b", "B", "\u00e4", "it's \"b\"\\" },
-                                                                              "title text", new Object[]{ "red fox", "red dog", "blue", "blue red fox dog" },
-                                                                              "body text", new Object[]{ "red", "blue", "dog blue", "none" },
-                                                                              "price int", new Object[]{ -2, 0, 1, 2, 3, 40 },
-                                                                              "size bigint", new Object[]{ -1L, 0L, 9007199254740992L, 9007199254740993L },
-                                                                              "sold timestamp", new Object[]{ -1L, 0L, 1000L, 1766966400000L },
-                                                                              "ok boolean", new Object[]{ true, false },
-                                                                              "tags set<text>", new Object[]{ Set.of("x"), Set.of("x", "y"), Set.of("z") },
-                                                                              "attr map<text, int>", new Object[]{ Map.of("w", 1), Map.of("w", 2, "h", 1), Map.of("h", 3) }));
+    private static final Map<String, Object[]> COLUMNS = new TreeMap<>(Map.ofEntries(Map.entry("dept text", new Object[]{ "a", "b", "B", "\u00e4", "it's \"b\"\\" }),
+                                                                              Map.entry("title text", new Object[]{ "red fox", "red dog", "blue", "blue red fox dog" }),
+                                                                              Map.entry("body text", new Object[]{ "red", "blue", "dog blue", "none" }),
+                                                                              Map.entry("price int", new Object[]{ -2, 0, 1, 2, 3, 40 }),
+                                                                              Map.entry("size bigint", new Object[]{ -1L, 0L, 9007199254740992L, 9007199254740993L }),
+                                                                              Map.entry("sold timestamp", new Object[]{ -1L, 0L, 1000L, 1766966400000L }),
+                                                                              Map.entry("ok boolean", new Object[]{ true, false }),
+                                                                              Map.entry("tags set<text>", new Object[]{ Set.of("x"), Set.of("x", "y"), Set.of("z") }),
+                                                                              Map.entry("attr map<text, int>", new Object[]{ Map.of("w", 1), Map.of("w", 2, "h", 1), Map.of("h", 3) }),
+                                                                              // not in the index
+                                                                              Map.entry("v vector<float, 2>", new Object[]{ List.of(1, 2), List.of(3, 4) }),
+                                                                              Map.entry("nums list<int>", new Object[]{ List.of(1), List.of(1, 2), List.of(3, 1), List.of(2) })));
     /** The paths that have one value, for ranges and sorts. */
-    private static final String[] SCALARS = { "dept", "price", "size", "sold", "attr.w", "tags.0" };
+    private static final String[] SCALARS = { "dept", "price", "size", "sold", "attr.w", "tags.0", "nums.0" };
 
     private static final String FLUSH = "-- flush";
     private static final String COMPACT = "-- flush and compact";
     private static final String OPEN_AGAIN = "-- flush and open the index again";
-    private static final String EXPIRE = "-- wait until values expire";
+    private static final String COMPACT_SOME = "-- flush and compact some";
+    private static final String IMPORT = "-- flush and import a copy of all sstables";
 
     private Random random;
     private boolean hasClusterings;
+    /** Whether a compaction drops deletions at once. */
+    private boolean purges;
+    /** Whether sstables come and go during the searches. */
+    private boolean isBusy;
     private List<String> steps;
     /** The rows that are there, for writes of whole rows only. */
     private Set<String> written;
@@ -103,6 +123,20 @@ public class RandomRowIndexTest extends JsonIndexTester
         checkForSomeTime(false, false);
     }
 
+    @Test
+    public void testSearchesDuringMaintenance() throws Throwable
+    {
+        isBusy = true;
+        checkForSomeTime(false, false);
+    }
+
+    @After
+    public void restore()
+    {
+        DividedRows.minMatches = 4096;
+        SharedRows.rowsOfAPart = 1 << 18;
+    }
+
     @Ignore("The index needs a table without clustering columns")
     @Test
     public void testClusterings() throws Throwable
@@ -125,6 +159,10 @@ public class RandomRowIndexTest extends JsonIndexTester
         // no write is older than 1970, as not every format of sstables has the deletion of a partition with a negative time
         time = 10;
         lastTimestamp = 1000 * time;
+        purges = random.nextInt(3) == 0;
+        // the ways for many rows
+        DividedRows.minMatches = random.nextBoolean() ? 1 : 4096;
+        SharedRows.rowsOfAPart = random.nextBoolean() ? 2 : 1 << 18;
         create();
         int keys = 1 + random.nextInt(20);
         try
@@ -134,9 +172,23 @@ public class RandomRowIndexTest extends JsonIndexTester
                 for (int i = random.nextInt(keys + 2); i >= 0; i--)
                     run(hasWholeRows ? wholeRow(keys) : anyWrite(keys));
                 maintain();
-                for (int i = 0; i < 12; i++)
-                    compare();
-                compareRanked();
+                AtomicBoolean isOver = new AtomicBoolean(!isBusy);
+                CompletableFuture<Void> maintenance = CompletableFuture.runAsync(() -> maintainUntil(isOver, new Random(seed)));
+                try
+                {
+                    for (int i = 0; i < 12; i++)
+                    {
+                        if (isBusy)
+                            run(anyWrite(keys));
+                        compare();
+                    }
+                    compareRanked();
+                }
+                finally
+                {
+                    isOver.set(true);
+                    maintenance.join();
+                }
             }
         }
         catch (Throwable t)
@@ -149,22 +201,24 @@ public class RandomRowIndexTest extends JsonIndexTester
     {
         steps = new ArrayList<>();
         createTable("CREATE TABLE %s (id text, " + (hasClusterings ? "c int, " : "") + String.join(", ", COLUMNS.keySet()) +
-                    ", PRIMARY KEY (id" + (hasClusterings ? ", c))" : "))"));
+                    ", PRIMARY KEY (id" + (hasClusterings ? ", c))" : "))") + (purges ? " WITH gc_grace_seconds = 0" : ""));
         disableCompaction();
         index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + indexClass() + "' WITH OPTIONS = {'text_paths': 'title, body'}");
     }
 
     private void maintain() throws Throwable
     {
-        int step = random.nextInt(10);
+        int step = random.nextInt(13);
         if (step < 4)
             run(FLUSH);
         else if (step == 4)
             run(COMPACT);
         else if (step == 5)
             run(OPEN_AGAIN);
-        else if (step == 6 && steps.stream().anyMatch(cql -> cql.contains("TTL")))
-            run(EXPIRE);
+        else if (step == 6 || step == 7)
+            run(COMPACT_SOME);
+        else if (step == 8)
+            run(IMPORT);
     }
 
     private void run(String step) throws Throwable
@@ -183,11 +237,79 @@ public class RandomRowIndexTest extends JsonIndexTester
                 flush();
                 ReplacedJsonDocumentsTest.openAgain(getCurrentColumnFamilyStore(), index);
                 break;
-            case EXPIRE:
-                sleepUninterruptibly(1100, TimeUnit.MILLISECONDS);
+            case COMPACT_SOME:
+                flush();
+                compactSome(random);
+                break;
+            case IMPORT:
+                flush();
+                importCopies();
                 break;
             default:
                 execute(step);
+        }
+    }
+
+    private void maintainUntil(AtomicBoolean isOver, Random random)
+    {
+        while (!isOver.get())
+        {
+            sleepUninterruptibly(random.nextInt(30), TimeUnit.MILLISECONDS);
+            int step = random.nextInt(12);
+            if (step < 6)
+                flush();
+            else if (step < 9)
+                compactSome(random);
+            else if (step == 9)
+                importCopies();
+            else if (step == 10)
+                compact();
+            else
+                getCurrentColumnFamilyStore().indexManager.rebuildIndexesBlocking(Set.of(index));
+        }
+    }
+
+    private void importCopies()
+    {
+        // each time there are twice as many
+        if (getCurrentColumnFamilyStore().getLiveSSTables().size() <= 8)
+            SharedRowsTest.importCopies(getCurrentColumnFamilyStore());
+    }
+
+    private void compactSome(Random random)
+    {
+        ColumnFamilyStore table = getCurrentColumnFamilyStore();
+        List<Descriptor> some = new ArrayList<>();
+        for (SSTableReader sstable : table.getLiveSSTables())
+        {
+            if (random.nextBoolean())
+                some.add(sstable.descriptor);
+        }
+        // also what was deleted in this second
+        if (!some.isEmpty())
+            FBUtilities.waitOnFuture(CompactionManager.instance.submitUserDefined(table, some, purges ? FBUtilities.nowInSeconds() + 1 : CompactionManager.NO_GC));
+    }
+
+    private interface Search<T>
+    {
+        T run() throws Throwable;
+    }
+
+    /** A search can be refused while new sstables are compared or the index is built again. */
+    private <T> T find(Search<T> search) throws Throwable
+    {
+        for (int attempt = 0; ; attempt++)
+        {
+            try
+            {
+                return search.run();
+            }
+            catch (RowsNotComparedException | IndexBuildInProgressException | ReadFailureException | com.datastax.driver.core.exceptions.ReadFailureException e)
+            {
+                if (!isBusy || attempt == 1000)
+                    throw e;
+                sleepUninterruptibly(10, TimeUnit.MILLISECONDS);
+            }
         }
     }
 
@@ -213,22 +335,26 @@ public class RandomRowIndexTest extends JsonIndexTester
             timestamp = lastTimestamp;
         lastTimestamp = timestamp;
         String at = " USING TIMESTAMP " + timestamp;
-        String expiring = at;
         String column = anyOf(COLUMNS.keySet().toArray(new String[0]));
         String name = name(column);
+        if (random.nextInt(6) == 0)
+        {
+            int element = random.nextInt(4);
+            return "UPDATE %s" + at + " SET nums = " + anyOf("nums + [" + element + "]", "[" + element + "] + nums", "nums - [" + element + "]") + " WHERE " + key;
+        }
         switch (random.nextInt(hasClusterings ? 12 : 10))
         {
             case 0:
             case 1:
             case 2:
-                return insert(key, someColumns(), expiring);
+                return insert(key, someColumns(), at);
             case 3:
             case 4:
-                return "UPDATE %s" + expiring + " SET " + name + " = " + literal(anyOf(COLUMNS.get(column))) + " WHERE " + key;
+                return "UPDATE %s" + at + " SET " + name + " = " + literal(anyOf(COLUMNS.get(column))) + " WHERE " + key;
             case 5:
-                return "UPDATE %s" + expiring + " SET attr['" + anyOf("w", "h") + "'] = " + random.nextInt(4) + " WHERE " + key;
+                return "UPDATE %s" + at + " SET attr['" + anyOf("w", "h") + "'] = " + random.nextInt(4) + " WHERE " + key;
             case 6:
-                return "UPDATE %s" + expiring + " SET tags = tags " + anyOf("+", "-") + " {'" + anyOf("x", "y", "z") + "'} WHERE " + key;
+                return "UPDATE %s" + at + " SET tags = tags " + anyOf("+", "-") + " {'" + anyOf("x", "y", "z") + "'} WHERE " + key;
             case 7:
                 return "DELETE " + anyOf(name, "attr['w']") + " FROM %s" + at + " WHERE " + key;
             case 8:
@@ -292,10 +418,13 @@ public class RandomRowIndexTest extends JsonIndexTester
         do
         {
             rows = rows();
-            found = new ArrayList<>();
-            for (com.datastax.driver.core.Row row : executeNetWithPaging(query, pageSize))
-                found.add(row.getString("id") + (hasClusterings ? "/" + row.getInt("c") : ""));
-            count = execute("SELECT count(*)" + where).one().getLong("count");
+            found = find(() -> {
+                List<String> ids = new ArrayList<>();
+                for (com.datastax.driver.core.Row row : executeNetWithPaging(query, pageSize))
+                    ids.add(row.getString("id") + (hasClusterings ? "/" + row.getInt("c") : ""));
+                return ids;
+            });
+            count = find(() -> execute("SELECT count(*)" + where).one().getLong("count"));
         }
         // a value can expire in between
         while (!rows.equals(rows()));
@@ -303,7 +432,7 @@ public class RandomRowIndexTest extends JsonIndexTester
         List<Row> expected = rows.stream()
                                  .filter(row -> condition.test.test(row) && (partition == null || row.key.startsWith(partition + '/')))
                                  .collect(Collectors.toList());
-        String message = inCql(query) + "\nin pages of " + pageSize + " of the rows " + rows + '\n';
+        String message = "\n" + inCql(query) + "\nin pages of " + pageSize + " of the rows " + rows + '\n';
         assertThat(count).as(message + "count").isEqualTo(expected.size());
         // rows with the same values stay in the order of the table
         Comparator<Row> order = (left, right) -> 0;
@@ -330,7 +459,7 @@ public class RandomRowIndexTest extends JsonIndexTester
                        ") LIMIT 1000";
         List<Row> rows = rows();
         Set<String> found = new TreeSet<>();
-        for (UntypedResultSet.Row row : execute(query))
+        for (UntypedResultSet.Row row : find(() -> execute(query)))
             found.add(row.getString("id") + (hasClusterings ? "/" + row.getInt("c") : ""));
         Predicate<Row> hasWord = row -> Stream.of("title", "body").filter(row::has).flatMap(path -> Stream.of(((String) row.get(path)).split(" "))).anyMatch(text -> text.equals(word) || text.equals(other));
         assertThat(found).as(inCql(query) + "\nof the rows " + rows + '\n').isEqualTo(rows.stream().filter(condition.test.and(hasWord)).map(row -> row.key).collect(Collectors.toCollection(TreeSet::new)));
@@ -352,6 +481,7 @@ public class RandomRowIndexTest extends JsonIndexTester
             putIfPresent(values, "ok", row.has("ok") ? row.getBoolean("ok") : null);
             putIfPresent(values, "tags", row.has("tags") ? new TreeSet<>(row.getSet("tags", UTF8Type.instance)) : null);
             putIfPresent(values, "attr", row.has("attr") ? new TreeMap<>(row.getMap("attr", UTF8Type.instance, Int32Type.instance)) : null);
+            putIfPresent(values, "nums", row.has("nums") ? row.getList("nums", Int32Type.instance) : null);
             rows.add(new Row(row.getString("id") + (hasClusterings ? "/" + row.getInt("c") : ""), values));
         }
         return rows;
@@ -380,6 +510,8 @@ public class RandomRowIndexTest extends JsonIndexTester
                 return parts.get(0).negation == null ? parts.get(0) : parts.get(0).negated();
             return kind == 8 ? Condition.and(parts) : Condition.or(parts);
         }
+        if (random.nextInt(4) == 0)
+            return ofElements();
         if (kind == 0)
         {
             String word = anyOf(WORDS);
@@ -395,7 +527,7 @@ public class RandomRowIndexTest extends JsonIndexTester
         }
         if (kind == 2)
         {
-            String path = anyOf("dept", "title", "price", "size", "sold", "ok", "tags", "attr", "attr.h");
+            String path = anyOf("dept", "title", "price", "size", "sold", "ok", "tags", "attr", "attr.h", "nums");
             boolean exists = random.nextBoolean();
             return new Condition("{\"" + path + "\": {\"$exists\": " + exists + "}}", row -> row.has(path) == exists, row -> row.has(path) != exists);
         }
@@ -421,9 +553,42 @@ public class RandomRowIndexTest extends JsonIndexTester
         return isNegated ? new Condition(filter, isEqual.negate(), isEqual) : new Condition(filter, isEqual, isEqual.negate());
     }
 
+    /**
+     * A condition on several elements of a list or a set, or on a place in it.
+     */
+    private Condition ofElements()
+    {
+        boolean isList = random.nextBoolean();
+        String path = isList ? "nums" : "tags";
+        List<Object> values = new ArrayList<>();
+        for (int i = random.nextInt(3); i >= 0; i--)
+        {
+            Object value = isList ? (Object) random.nextInt(4) : anyOf("x", "y", "z");
+            if (isList || !values.contains(value))
+                values.add(value);
+        }
+        String array = values.stream().map(RandomRowIndexTest::json).collect(Collectors.joining(", ", "[", "]"));
+        switch (random.nextInt(4))
+        {
+            case 0:
+                int size = 1 + random.nextInt(3);
+                return new Condition("{\"" + path + "\": {\"$size\": " + size + "}}", row -> row.has(path) && ((Collection<?>) row.get(path)).size() == size, null);
+            case 1:
+                return new Condition("{\"" + path + "\": {\"$all\": " + array + "}}", row -> row.has(path) && ((Collection<?>) row.get(path)).containsAll(values), null);
+            case 2:
+                // a set has its elements in their order
+                List<Object> whole = isList ? values : new ArrayList<>(new TreeSet<>(values));
+                String literal = whole.stream().map(RandomRowIndexTest::json).collect(Collectors.joining(", ", "[", "]"));
+                return new Condition("{\"" + path + "\": " + literal + "}", row -> row.has(path) && new ArrayList<>((Collection<?>) row.get(path)).equals(whole), null);
+            default:
+                Object first = values.get(0);
+                return new Condition("{\"" + path + ".0\": " + json(first) + "}", row -> first.equals(row.get(path + ".0")), null);
+        }
+    }
+
     private Object anyValue(String path)
     {
-        if (path.startsWith("attr."))
+        if (path.startsWith("attr.") || path.equals("nums.0"))
             return random.nextInt(4);
         if (path.equals("tags.0"))
             return anyOf("x", "y", "z");
@@ -466,6 +631,8 @@ public class RandomRowIndexTest extends JsonIndexTester
             return '\'' + ((String) value).replace("'", "''").replace("%", "%%") + '\'';
         if (value instanceof Set)
             return ((Set<?>) value).stream().map(RandomRowIndexTest::literal).collect(Collectors.joining(", ", "{", "}"));
+        if (value instanceof List)
+            return value.toString();
         if (value instanceof Map)
             return ((Map<?, ?>) value).entrySet().stream().map(entry -> literal(entry.getKey()) + ": " + entry.getValue()).collect(Collectors.joining(", ", "{", "}"));
         return value.toString();
@@ -495,6 +662,8 @@ public class RandomRowIndexTest extends JsonIndexTester
                 return values.get(path);
             if (path.equals("tags.0"))
                 return has("tags") ? ((TreeSet<?>) get("tags")).first() : null;
+            if (path.equals("nums.0"))
+                return has("nums") ? ((List<?>) get("nums")).get(0) : null;
             Map<?, ?> map = (Map<?, ?>) values.get(path.substring(0, dot));
             return map == null ? null : map.get(path.substring(dot + 1));
         }
