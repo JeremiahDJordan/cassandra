@@ -400,6 +400,26 @@ final class TextWordsReader implements Closeable
         }
     }
 
+    private static byte[] key(int path, byte[] word)
+    {
+        byte[] key = new byte[2 + word.length];
+        key[0] = (byte) (path >>> 8);
+        key[1] = (byte) path;
+        System.arraycopy(word, 0, key, 2, word.length);
+        return key;
+    }
+
+    /**
+     * @return a key after those of all words that begin with the prefix, and not after any other one that is after these
+     */
+    private static byte[] keyAfter(int path, byte[] prefix)
+    {
+        byte[] key = key(path, prefix);
+        // no byte of UTF-8 is the largest one, and there are never so many paths
+        for (int i = key.length - 1; ++key[i] == 0; i--);
+        return key;
+    }
+
     /**
      * @param prefix of words, in UTF-8
      * @return about how many blocks have words that begin with it
@@ -408,13 +428,8 @@ final class TextWordsReader implements Closeable
     {
         if (numBlocks <= 1)
             return numBlocks;
-        byte[] from = new byte[2 + prefix.length];
-        from[0] = (byte) (path >>> 8);
-        from[1] = (byte) path;
-        System.arraycopy(prefix, 0, from, 2, prefix.length);
-        // no byte of UTF-8 is the largest one, and there are never so many paths
-        byte[] to = from.clone();
-        for (int i = to.length - 1; ++to[i] == 0; i--);
+        byte[] from = key(path, prefix);
+        byte[] to = keyAfter(path, prefix);
         Tree tree = new Tree();
         long bytes = tree.floor(to, to.length) - tree.floor(from, from.length);
         return 1 + bytes * numBlocks / blocksEnd;
@@ -643,10 +658,77 @@ final class TextWordsReader implements Closeable
         public void collectRows(V10SectionB.RowCollector rows) throws IOException
         {
             int entryIdx = inPatternWalk ? walk.entryIndices[walk.matchPos] : termCursor.currentEntryIdx();
+            collectRows(entryIdx, entryIdx + 1, rows);
+        }
+
+        @Override
+        public void collectRows(StringPattern pattern, V10SectionB.RowCollector rows, IntPredicate canGoOn) throws IOException
+        {
+            if (pattern.isPrefix())
+            {
+                collectRowsOfPrefix(pattern.prefix(), rows, canGoOn);
+                return;
+            }
+            try
+            {
+                for (boolean hasMatch = startMatching(pattern, canGoOn); hasMatch; hasMatch = canGoOn.test(walk.matchCount * SearchSteps.MIN_WALKED) && advanceMatchBlock(canGoOn))
+                {
+                    int[] entries = walk.entryIndices;
+                    for (int i = 0, end; i < walk.matchCount; i = end)
+                    {
+                        end = i + 1;
+                        while (end < walk.matchCount && entries[end] == entries[end - 1] + 1)
+                            end++;
+                        collectRows(entries[i], entries[end - 1] + 1, rows);
+                    }
+                }
+            }
+            finally
+            {
+                valid = false;
+                view.clearBuffers();
+            }
+        }
+
+        /**
+         * Compares no words but those where a block is searched for the first and the last one.
+         */
+        private void collectRowsOfPrefix(byte[] prefix, V10SectionB.RowCollector rows, IntPredicate canGoOn) throws IOException
+        {
+            byte[] after = keyAfter(path, prefix);
+            try
+            {
+                boolean hasBlock = canGoOn.test(SearchSteps.JUMP) && seek(ByteBuffer.wrap(prefix));
+                int from = hasBlock ? termCursor.currentEntryIdx() : 0;
+                while (hasBlock)
+                {
+                    int found = V10StringLeafBlock.search(view.secABuf, view.secAOff, view.secALen, view.entryCount, view.flags, after, 0, after.length, wordsCursor.filePath());
+                    int to = found >= 0 ? found : ~found;
+                    if (from < to)
+                        collectRows(from, to, rows);
+                    hasBlock = canGoOn.test(SearchSteps.BLOCK + (to - from) * SearchSteps.MIN_WALKED) && to == view.entryCount && view.nextBlockStart < blocksEnd;
+                    if (hasBlock)
+                    {
+                        currentBlockStart = view.nextBlockStart;
+                        V10BlockCodec.readSectionAOnly(wordsCursor, currentBlockStart, blocksEnd, null, MAX_ENTRIES_OF_BLOCK, view);
+                        from = 0;
+                    }
+                }
+            }
+            finally
+            {
+                valid = false;
+                termCursor.clear();
+                view.clearBuffers();
+            }
+        }
+
+        private void collectRows(int from, int to, V10SectionB.RowCollector rows) throws IOException
+        {
             V10BlockCodec.ensureSectionBLoaded(wordsCursor, currentBlockStart, view);
             if ((view.flags & V10BlockCodec.FLAG_HAS_FREQUENCIES) == 0)
                 throw new CorruptIndexException("A word without frequencies", wordsCursor.filePath());
-            V10SectionB.collectRange(view.secBBuf, view.secBOff, view.secBLen, view.entryCount, view.flags, entryIdx, entryIdx + 1, rows, wordsCursor.filePath());
+            V10SectionB.collectRange(view.secBBuf, view.secBOff, view.secBLen, view.entryCount, view.flags, from, to, rows, wordsCursor.filePath());
         }
 
         @Override

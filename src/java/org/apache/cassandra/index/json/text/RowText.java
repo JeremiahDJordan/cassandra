@@ -16,7 +16,9 @@
 package org.apache.cassandra.index.json.text;
 
 import java.io.IOException;
+import java.util.function.IntPredicate;
 
+import org.apache.cassandra.index.json.pattern.StringPattern;
 import org.apache.cassandra.index.json.pattern.Words;
 import org.apache.cassandra.index.sai.disk.v10.dict.V10SectionB;
 import org.apache.cassandra.io.util.Prefetches;
@@ -73,6 +75,17 @@ public interface RowText extends TextIndex
          * @return where the rows of the current word are, so that a search needn't look it up again
          */
         default V10SectionB.Entry entry() throws IOException
+        {
+            throw new UnsupportedOperationException();
+        }
+
+        /**
+         * Gives the rows with each word that matches, or the place of their list, in the order of the words. Only for a {@link #supportsPatternWalk pattern that can be walked}
+         * and for the beginning of a word.
+         *
+         * @param canGoOn gets the steps of the walk after each block of words, and tells whether there is a next one
+         */
+        default void collectRows(StringPattern pattern, V10SectionB.RowCollector rows, IntPredicate canGoOn) throws IOException
         {
             throw new UnsupportedOperationException();
         }

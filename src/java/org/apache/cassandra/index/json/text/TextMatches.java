@@ -217,6 +217,9 @@ public final class TextMatches
         return rows;
     }
 
+    /**
+     * @return whether there can be more words
+     */
     private boolean collect(TextQuery.Word word, int path, RowsOfWords rows, LimitedWords.Steps steps, long most) throws IOException
     {
         RowText.RowWords words = segment.wordList(path);
@@ -229,13 +232,22 @@ public final class TextMatches
                 if (words.seek(wanted) && words.word().equals(wanted))
                     words.collectRows(rows);
             }
-            return rows.rows() < most;
         }
-        Expansions.forEach(word.pattern(), new LimitedWords(words, steps), () -> {
-            steps.add(SearchSteps.MATCH);
-            words.collectRows(rows);
-            return rows.rows() < most;
-        });
+        else if (word.pattern().isPrefix() || words.supportsPatternWalk(word.pattern()))
+        {
+            words.collectRows(word.pattern(), rows, more -> {
+                steps.add(more);
+                return rows.rows() < most;
+            });
+        }
+        else
+        {
+            Expansions.forEach(word.pattern(), new LimitedWords(words, steps), () -> {
+                steps.add(SearchSteps.MATCH);
+                words.collectRows(rows);
+                return rows.rows() < most;
+            });
+        }
         return rows.rows() < most;
     }
 }
