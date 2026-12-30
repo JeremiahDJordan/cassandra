@@ -40,6 +40,7 @@ import org.apache.cassandra.service.consensus.TransactionalMode;
 import org.apache.cassandra.service.consensus.migration.TransactionalMigrationFromMode;
 import org.apache.cassandra.service.paxos.Paxos;
 
+import static org.apache.cassandra.Util.spinUntilTrue;
 import static org.apache.cassandra.cql3.ast.Conditional.Where.Inequality.LESS_THAN;
 import static org.junit.Assert.assertTrue;
 
@@ -158,6 +159,8 @@ public class CoordinatorReadLatencyMetricTest extends TestBaseImpl
         long startTime = System.nanoTime();
         query.run();
         long elapsedTime = System.nanoTime() - startTime;
+        // Accord records the latency after it has answered
+        spinUntilTrue(() -> cluster.get(1).callOnInstance(() -> ClientRequestsMetricsHolder.readMetrics.latency.getCount()) - countBefore >= expectedQueries);
         long countAfter = cluster.get(1).callOnInstance(() -> ClientRequestsMetricsHolder.readMetrics.latency.getCount());
         long totalLatencyAfter = cluster.get(1).callOnInstance(() -> ClientRequestsMetricsHolder.readMetrics.totalLatency.getCount());
 
