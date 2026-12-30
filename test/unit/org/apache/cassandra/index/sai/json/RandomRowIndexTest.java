@@ -276,13 +276,13 @@ public class RandomRowIndexTest extends JsonIndexTester
     {
         Condition condition = condition(2);
         String partition = hasClusterings && random.nextInt(3) == 0 ? "k" + random.nextInt(3) : null;
-        // the paths with whether they are descending
-        Map<String, Boolean> sort = new LinkedHashMap<>();
+        // the paths with their operands
+        Map<String, String> sort = new LinkedHashMap<>();
         for (int fields = Math.max(0, random.nextInt(6) - 2); fields > 0; fields--)
-            sort.put(anyOf(SCALARS), random.nextBoolean());
+            sort.put(anyOf(SCALARS), anyOf("1", "-1", "{\"order\": \"asc\", \"missing\": \"_last\"}", "{\"order\": \"desc\", \"missing\": \"_first\"}", "{\"order\": \"desc\", \"missing\": \"_last\"}"));
         int limit = random.nextInt(3) == 0 ? 1 + random.nextInt(10) : Integer.MAX_VALUE;
         int pageSize = PAGE_SIZES[random.nextInt(PAGE_SIZES.length)];
-        String expression = "{\"filter\": " + condition.filter + (sort.isEmpty() ? "" : sort.entrySet().stream().map(field -> "\"" + field.getKey() + "\": " + (field.getValue() ? -1 : 1)).collect(Collectors.joining(", ", ", \"sort\": {", "}"))) + '}';
+        String expression = "{\"filter\": " + condition.filter + (sort.isEmpty() ? "" : sort.entrySet().stream().map(field -> "\"" + field.getKey() + "\": " + field.getValue()).collect(Collectors.joining(", ", ", \"sort\": {", "}"))) + '}';
         String where = " FROM %s WHERE " + (partition == null ? "" : "id = '" + partition + "' AND ") + "expr(" + index + ", " + literal(expression) + ')';
         String query = "SELECT *" + where + (limit == Integer.MAX_VALUE ? "" : " LIMIT " + limit);
 
@@ -307,10 +307,13 @@ public class RandomRowIndexTest extends JsonIndexTester
         assertThat(count).as(message + "count").isEqualTo(expected.size());
         // rows with the same values stay in the order of the table
         Comparator<Row> order = (left, right) -> 0;
-        for (Map.Entry<String, Boolean> field : sort.entrySet())
+        for (Map.Entry<String, String> field : sort.entrySet())
         {
-            Comparator<Row> ofField = Comparator.comparing(row -> row.get(field.getKey()), Comparator.nullsFirst(RandomRowIndexTest::compareValues));
-            order = order.thenComparing(field.getValue() ? ofField.reversed() : ofField);
+            String operand = field.getValue();
+            boolean isDescending = operand.contains("desc") || operand.equals("-1");
+            boolean isMissingFirst = operand.contains("missing") ? operand.contains("_first") : !isDescending;
+            Comparator<Object> ofValue = isDescending ? (left, right) -> compareValues(right, left) : RandomRowIndexTest::compareValues;
+            order = order.thenComparing(row -> row.get(field.getKey()), isMissingFirst ? Comparator.nullsFirst(ofValue) : Comparator.nullsLast(ofValue));
         }
         expected.sort(order);
         assertThat(found).as(message).isEqualTo(expected.stream().map(row -> row.key).limit(limit).collect(Collectors.toList()));

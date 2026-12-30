@@ -964,6 +964,35 @@ public class RowIndexTest extends JsonIndexTester
     }
 
     /**
+     * So many rows have the same first value that the second path is walked. Some of them have the other value from another part.
+     */
+    @Test
+    public void testSortWithinLargeTie() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int, c int)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        int rows = 4000;
+        for (int id = 0; id < rows; id++)
+            execute("INSERT INTO %s (id, a, b, c) VALUES (?, 1, ?, ?)", id, id, id);
+        flush();
+        // the first ones before all others, the next ones out of the tie, then without a value, and one that is the last by its old part
+        execute("UPDATE %s SET b = -1 WHERE id = 3000");
+        execute("UPDATE %s SET b = -2 WHERE id = 3001");
+        execute("UPDATE %s SET a = 2 WHERE id = 0");
+        execute("UPDATE %s SET a = 0 WHERE id = 1");
+        execute("DELETE b FROM %s WHERE id = 2");
+        execute("DELETE a FROM %s WHERE id = 3");
+        execute("UPDATE %s SET b = 100000 WHERE id = 4");
+        beforeAndAfterFlushAndCompaction(() -> {
+            assertThat(search("{\"sort\": {\"a\": 1, \"b\": 1}}").stream().map(row -> row.getInt("id"))).startsWith(3, 1, 2, 3001, 3000, 5, 6);
+            assertThat(search("{\"sort\": {\"a\": -1, \"b\": -1}}").stream().map(row -> row.getInt("id"))).startsWith(0, 4, 3999, 3998);
+            assertThat(search("{\"sort\": {\"a\": {\"order\": \"asc\", \"missing\": \"_last\"}, \"b\": {\"order\": \"asc\", \"missing\": \"_last\"}}}").stream().map(row -> row.getInt("id"))).startsWith(1, 3001, 3000, 5, 6);
+            assertThat(search("{\"sort\": {\"a\": 1, \"b\": {\"order\": \"desc\", \"missing\": \"_first\"}, \"c\": 1}}").stream().map(row -> row.getInt("id"))).startsWith(3, 1, 2, 4, 3999);
+        });
+    }
+
+    /**
      * What a restart does with a damaged list, and what is left of them after a drop.
      */
     @Test
