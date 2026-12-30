@@ -212,6 +212,28 @@ public final class StringPattern
     }
 
     /**
+     * @param expression as of {@code REGEX} in CQL. It matches a whole string, which can be the empty one
+     * @throws IllegalArgumentException if the expression is invalid or needs too large an automaton. The message is for the client
+     */
+    public static StringPattern regex(String expression)
+    {
+        CompiledAutomaton compiled;
+        try
+        {
+            compiled = LikePatterns.compileRegex(LikePatterns.regexAutomaton(expression));
+        }
+        catch (TooComplexToDeterminizeException e)
+        {
+            throw new IllegalArgumentException("The regular expression is too complex");
+        }
+        String like = LikePatterns.regexToLike(expression);
+        // not the internal form of a pattern, as in the one of a word with edits
+        return new StringPattern(LikePatterns.ESCAPE + "^" + expression, compiled, Grams.ofPattern(like), expression.startsWith(".*") ? longestPart(like) : NO_PART);
+    }
+
+    /**
+     * For a word, among others that have more characters before it.
+     *
      * @param expression as of {@code REGEX} in CQL. It matches a whole string, and never the empty one
      * @param automaton of the expression, from {@link LikePatterns#regexAutomaton}
      * @param before the characters that all strings begin with, before those that match the expression

@@ -245,7 +245,7 @@ public class QueryExpressionParserTest
         assertInvalidFilter("{\"a\": {\"$gt\": 1, \"x\": 2}}", "Unknown operator, at path 'filter.a.x'");
         assertInvalidFilter("{\"a\": {\"x\": 2, \"$gt\": 1}}", "Unknown operator, at path 'filter.a.x'");
         assertInvalidFilter("{\"a\": {\"$date\": 1, \"$gt\": 1}}", "Unknown operator, at path 'filter.a.$date'");
-        for (String operator : List.of("$not", "$and", "$or", "$nor", "$regex", "$", "$EQ"))
+        for (String operator : List.of("$not", "$and", "$or", "$nor", "$", "$EQ"))
             assertInvalidFilter("{\"a\": {\"" + operator + "\": {\"$gt\": 1}}}",
                                 "Unknown operator, at path 'filter.a." + operator + '\'');
     }
@@ -468,6 +468,25 @@ public class QueryExpressionParserTest
         assertRejected("{\"a\": {\"$like\": \"x\", \"$ne\": 1}}", new FilterLimits(1_000, 1, 256, 16),
                        "More than 1 operators, at path 'filter.a.$ne'");
         assertAccepted("{\"a\": {\"$like\": \"x\", \"$escape\": \"!\"}}", new FilterLimits(1_000, 1, 256, 16));
+    }
+
+    @Test
+    public void testRegexp() throws Exception
+    {
+        assertFilter("{\"a\": {\"$regexp\": \"x.*\"}}", "{\"a\":{\"$regexp\":\"x.*\"}}");
+        assertFilter("{\"$not\": {\"a\": {\"$regexp\": \"x+\"}}}", "{\"$not\":{\"a\":{\"$regexp\":\"x+\"}}}");
+        assertFilter("{\"$not\": {\"$not\": {\"a\": {\"$regexp\": \"\"}}}}", "{\"a\":{\"$regexp\":\"\"}}");
+        assertThat(condition("{\"a\": {\"$regexp\": \"x\\\\.[a-z]\"}}").pattern().matches("x.y")).isTrue();
+        assertInvalidFilter("{\"a\": {\"$regexp\": 1}}", "Not a string, at path 'filter.a.$regexp'");
+        assertInvalidFilter("{\"a\": {\"$regexp\": \"(a|b)*a(a|b){20}\"}}", "The regular expression is too complex, at path 'filter.a.$regexp'");
+        for (String operand : List.of("(a", "(?i)a", "a".repeat(1001)))
+            assertThatThrownBy(() -> filter("{\"a\": {\"$regexp\": \"" + operand + "\"}}")).as(operand)
+                                                                                       .isInstanceOf(InvalidExpressionException.class)
+                                                                                       .hasMessageContaining("at path 'filter.a.$regexp'");
+        assertInvalidFilter("{\"_id\": {\"$regexp\": \"x\"}}", "The operator is not accepted on _id, at path 'filter._id.$regexp'");
+        for (String operators : List.of("{\"$regex\": \"x\"}", "{\"$options\": \"i\", \"$regex\": \"x\"}"))
+            assertInvalidFilter("{\"a\": " + operators + '}',
+                                "Unknown operator, use $regexp, which matches the whole string (.*text.* for a part), at path 'filter.a.$regex'");
     }
 
     @Test

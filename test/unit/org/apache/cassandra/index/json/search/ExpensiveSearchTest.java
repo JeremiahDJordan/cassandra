@@ -117,6 +117,9 @@ public class ExpensiveSearchTest extends JsonCQLTester
         assertRefused("{\"filter\": {\"sku\": {\"$fuzzy\": \"shoos\"}}}", "$fuzzy", String.format(fuzzy, "sku") + CONDITION);
         assertRefused("{\"filter\": {\"code\": {\"$fuzzy\": \"shoos\"}}}", "$fuzzy", String.format(fuzzy, "code") + CONDITION);
         assertRefused("{\"filter\": {\"$not\": {\"code\": {\"$fuzzy\": {\"value\": \"shoos\", \"exactEdits\": true}}}}}", "$fuzzy", String.format(fuzzy, "code") + CONDITION);
+        String regexp = "The $regexp '%s' at '%s' may have to be compared with too many strings. Give it more letters in a row, best at its beginning";
+        assertRefused("{\"filter\": {\"sku\": {\"$regexp\": \".*4410.*\"}}}", "$regexp", String.format(regexp, ".*4410.*", "sku") + String.format(option, "sku") + CONDITION);
+        assertRefused("{\"filter\": {\"$not\": {\"sku\": {\"$regexp\": \"[4-9]*\"}}}}", "$regexp", String.format(regexp, "[4-9]*", "sku") + CONDITION);
         // the beginning of a long value
         assertRefused("{\"filter\": {\"code\": {\"$like\": \"" + "x".repeat(900) + "%\"}}}", "$like", String.format(like, "x".repeat(200) + "...", "code") + CONDITION);
     }

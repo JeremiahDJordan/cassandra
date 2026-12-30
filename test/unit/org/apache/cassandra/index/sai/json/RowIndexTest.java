@@ -134,8 +134,9 @@ public class RowIndexTest extends JsonIndexTester
                                                "'n': '50554d6e-29bb-11e5-b345-feff819cdc9f'", "'n': {'$uuid': '50554d6e-29bb-11e5-b345-feff819cdc9f'}", "'e': '10.0.0.1'", "'y': '2020-02-03'", "'y': {'$gte': '2020-02-03'}",
                                                "'m': '10:11:12'", "'x': '0xCAFE'", "'l': 8", "'l': [7, 8]", "'l.0': 7", "'k': '123E4567-e89b-12d3-a456-426614174000'",
                                                "'k': ['123E4567-e89b-12d3-a456-426614174000']", "'h.a&.b': 0.7", "'p.1': 'four'", "'p': [4, 'four']",
-                                               "'z.number': 5", "'q.street': 'Side'", "'r': '2021-01-01'", "'j': '2020-01-02T03:04:05Z'", "'j': {'$size': 1}" })
+                                               "'z.number': 5", "'q.street': 'Side'", "'r': '2021-01-01'", "'a': {'$regexp': 'te.t'}", "'r': {'$regexp': '2021-.*'}", "'e': {'$regexp': '10[.].*'}", "'j': '2020-01-02T03:04:05Z'", "'j': {'$size': 1}" })
                 assertRows(search("{\"filter\": {" + filter.replace('\'', '"') + "}}"), row("1"));
+            assertRows(search("{\"filter\": {\"u\": {\"$regexp\": \".*\"}}}"));
             assertRows(search("{\"filter\": {\"g\": {\"$exists\": true}, \"f\": {\"$exists\": true}, \"i\": 5}}"), row("2"));
             assertRows(search("{\"filter\": {\"$not\": {\"j\": {\"$elemMatch\": {\"$gte\": \"2021-01-01\", \"$lt\": 1700000000000}}}, \"i\": {\"$lt\": 0}}}"), row("1"));
         });

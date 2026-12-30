@@ -66,6 +66,9 @@ public final class QueryExpressionParser
     private static final String LIKE = "$like";
     /** Not an operator, but an option of {@link #LIKE}. */
     private static final String ESCAPE = "$escape";
+    private static final String REGEXP = "$regexp";
+    /** The one of other databases, which also finds a part of a string. */
+    private static final String REGEX = "$regex";
 
     private static final Map<String, Operator> OPERATORS = Map.ofEntries(Map.entry("$eq", Operator.EQ),
                                                                          Map.entry("$ne", Operator.NE),
@@ -81,6 +84,7 @@ public final class QueryExpressionParser
                                                                          Map.entry("$elemMatch", Operator.ELEM_MATCH),
                                                                          Map.entry(LIKE, Operator.LIKE),
                                                                          Map.entry("$fuzzy", Operator.FUZZY),
+                                                                         Map.entry(REGEXP, Operator.REGEXP),
                                                                          Map.entry("$geoWithin", Operator.GEO_WITHIN));
 
     private static final String VECTOR = "$vector";
@@ -477,6 +481,8 @@ public final class QueryExpressionParser
         }
 
         ObjectValue operators = (ObjectValue) operand;
+        if (operators.get(REGEX) != null)
+            throw InvalidExpressionException.at(position.member(REGEX), "Unknown operator, use " + REGEXP + ", which matches the whole string (.*text.* for a part)");
         for (int i = 0; i < operators.size(); i++)
         {
             String operator = operators.name(i);
@@ -615,6 +621,8 @@ public final class QueryExpressionParser
                 return patternCondition(field, isNegated ? Operator.NOT_LIKE : Operator.LIKE, value, PatternOperands.like(value, position, escape));
             case FUZZY:
                 return patternCondition(field, isNegated ? Operator.NOT_FUZZY : Operator.FUZZY, value, PatternOperands.fuzzy(value, position));
+            case REGEXP:
+                return patternCondition(field, isNegated ? Operator.NOT_REGEXP : Operator.REGEXP, value, PatternOperands.regexp(value, position));
             case GEO_WITHIN:
                 if (isNegated)
                     throw InvalidExpressionException.at(position, "The operator can't be negated");

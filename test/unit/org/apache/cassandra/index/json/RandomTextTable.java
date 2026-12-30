@@ -222,17 +222,19 @@ public final class RandomTextTable
      */
     private String filter()
     {
+        String pattern = PATTERNS[random.nextInt(PATTERNS.length)];
+        String ofSku = "{\"sku\": " + (random.nextInt(3) == 0 ? "{\"$regexp\": \"" + pattern.replace("%", ".*").replace('_', '.') : "{\"$like\": \"" + pattern) + "\"}}";
         String comparison = "{\"price\": {\"$" + (random.nextBoolean() ? "lte" : "gt") + "\": " + random.nextInt(5) + "}}";
         switch (random.nextInt(12))
         {
             case 0:
-                return "{\"sku\": {\"$like\": \"" + PATTERNS[random.nextInt(PATTERNS.length)] + "\"}}";
+                return ofSku;
             case 1:
-                return "{\"$not\": {\"sku\": {\"$like\": \"" + PATTERNS[random.nextInt(PATTERNS.length)] + "\"}}}";
+                return "{\"$not\": " + ofSku + '}';
             case 2:
                 return "{\"sku\": {\"$fuzzy\": {\"value\": \"44-32\", \"prefixLength\": 0}}}";
             case 3:
-                return "{\"$or\": [" + comparison + ", {\"sku\": {\"$like\": \"" + PATTERNS[random.nextInt(PATTERNS.length)] + "\"}}]}";
+                return "{\"$or\": [" + comparison + ", " + ofSku + "]}";
             case 4:
                 return "{\"price\": {\"$" + (random.nextBoolean() ? "in" : "nin") + "\": [1, 3]}}";
             case 5:

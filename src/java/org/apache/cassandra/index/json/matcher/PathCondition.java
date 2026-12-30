@@ -120,9 +120,11 @@ final class PathCondition
                 return !hasElementInRanges(value);
             case LIKE:
             case FUZZY:
+            case REGEXP:
                 return matchesPattern(value);
             case NOT_LIKE:
             case NOT_FUZZY:
+            case NOT_REGEXP:
                 return !matchesPattern(value);
             case GEO_WITHIN:
                 return isInArea(value);

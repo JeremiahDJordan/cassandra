@@ -232,6 +232,21 @@ public class PatternSearchTest
         return new Wanted(pattern, StringPattern.like(pattern, null), value -> compiled.matcher(value).matches());
     }
 
+    /**
+     * @param pattern of a few characters, whose wildcards and some others stand for a part of a regular expression
+     */
+    private static Wanted regex(Random random, String pattern)
+    {
+        StringBuilder regex = new StringBuilder();
+        pattern.codePoints().forEach(c -> {
+            regex.append(c == '%' ? ".*" : c == '_' ? "[^x]" : Character.toString(c));
+            if (c != '%' && random.nextInt(6) == 0)
+                regex.append(List.of("?", "+", "|a", "{1,2}").get(random.nextInt(4)));
+        });
+        Pattern compiled = Pattern.compile(regex.toString(), Pattern.DOTALL);
+        return new Wanted("regex " + regex, StringPattern.regex(regex.toString()), value -> compiled.matcher(value).matches());
+    }
+
     private static Wanted fuzzy(String word, int edits, int prefix)
     {
         return new Wanted(word + " with " + edits, StringPattern.fuzzy(word, edits, prefix), value -> {
@@ -298,6 +313,8 @@ public class PatternSearchTest
             pattern.append(random.nextInt(8) == 0 ? "_" : random.nextInt(12) == 0 ? "%" : new String(letters, i, 1));
         if (to < letters.length || random.nextInt(4) == 0)
             pattern.append('%');
+        if (pattern.length() < 12 && random.nextInt(3) == 0)
+            return regex(random, pattern.toString());
         return like(pattern.toString().replace("%", "").isEmpty() ? pattern + "a" : pattern.toString());
     }
 

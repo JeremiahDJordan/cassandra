@@ -75,6 +75,23 @@ public class GramsTest
         assertThat(StringPattern.fuzzy("lantern", 2, 1).grams()).isEmpty();
     }
 
+    @Test
+    public void testOfRegularExpressions()
+    {
+        assertThat(ofRegex(".*-4410-.*")).containsExactly("-44", "441", "410", "10-");
+        assertThat(ofRegex("(a|b)+card[0-9]?en")).containsExactly("car", "ard", "en" + END);
+        assertThat(ofRegex(".*a%b_c\\.\"d*\".*")).containsExactly("a%b", "%b_", "b_c", "_c.", "c.d", ".d*");
+        assertThat(ofRegex("abcd*")).containsExactly("abc");
+        // no part is in all strings
+        for (String regex : List.of(".*", "", "(card)?.*", "card|.*", "(card){0}.*", "[^card].*", "abc|abd"))
+            assertThat(ofRegex(regex)).as(regex).isEmpty();
+    }
+
+    private static List<String> ofRegex(String expression)
+    {
+        return text(StringPattern.regex(expression).grams());
+    }
+
     /**
      * Whatever matches a pattern has all its grams.
      */
@@ -95,12 +112,19 @@ public class GramsTest
                 int wildcard = random.nextInt(8);
                 pattern.append(wildcard == 0 ? "%" : wildcard == 1 ? "_" : letter);
             }
-            StringPattern like = StringPattern.like(pattern + "a", null);
+            pattern.append('a');
+            StringPattern like = StringPattern.like(pattern.toString(), null);
             String wanted = value + "a";
             assertThat(like.matches(wanted)).isTrue();
             Set<String> grams = Set.copyOf(of(wanted));
-            assertThat(grams).as(pattern + "a and " + wanted).containsAll(text(like.grams()));
+            assertThat(grams).as(pattern + " and " + wanted).containsAll(text(like.grams()));
             matches += like.grams().isEmpty() ? 0 : 1;
+
+            StringBuilder regex = new StringBuilder();
+            pattern.codePoints().forEach(c -> regex.append(c == '%' ? ".*" : c == '_' ? "[^x]" : Character.toString(c)).append(random.nextInt(8) == 0 ? "+" : ""));
+            StringPattern regular = StringPattern.regex(regex.toString());
+            assertThat(regular.matches(wanted)).isTrue();
+            assertThat(grams).as(regex + " and " + wanted).containsAll(text(regular.grams()));
         }
         assertThat(matches).isGreaterThan(50_000);
     }

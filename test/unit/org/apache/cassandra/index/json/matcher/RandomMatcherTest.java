@@ -32,6 +32,7 @@ import java.util.Random;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.Predicate;
+import java.util.regex.Pattern;
 
 import org.junit.Test;
 import org.slf4j.Logger;
@@ -119,6 +120,8 @@ public class RandomMatcherTest
                DecimalType.instance, new byte[]{ 0, 0, 0, 1 },
                IntegerType.instance, bytes(IntegerType.instance, BigInteger.TEN.pow(120)));
     private static final String[] PATTERNS = { "x%", "%x", "%y%", "x", "_", "_%", "x_", "%_y", "%x%x", "\ud83d\ude00%", "0123%4567", "5b6962dd%" };
+    /** With the same meaning in {@link Pattern}. */
+    private static final String[] EXPRESSIONS = { ".*", "", "x*", "(xy?)+", ".*x", "[^x].*", "x|yx?", ".", "0123.*4567", "[0-9a-f]{24}", "\ud83d\ude00.*" };
     private static final String[] WORDS = { "x", "xy", "xyx", "yxy", "xyxxyx", Ids.FIRST, "0123456789abcdef01234567", "abcdefg", "\ud83d\ude00x1" };
     private static final long[] SIZES = { 0, 1, 2, 3, 2147483648L, 4294967297L };
 
@@ -782,7 +785,7 @@ public class RandomMatcherTest
             }
 
             String[] operators = { "$eq", "$ne", "$in", "$nin", "$exists", "$gt", "$gte", "$lt", "$lte", "$all",
-                                   "$size", "$like", "$like", "$fuzzy", "$elemMatch" };
+                                   "$size", "$like", "$like", "$fuzzy", "$regexp", "$elemMatch" };
             int choices = path != null ? operators.length : keyType.isOrdered() ? 9 : 5;
             List<Node> members = new ArrayList<>();
             List<String> texts = new ArrayList<>();
@@ -810,7 +813,8 @@ public class RandomMatcherTest
                     return Boolean.toString(exists);
                 case "$like":
                 case "$fuzzy":
-                    String[] patterns = operator.equals("$like") ? PATTERNS : WORDS;
+                case "$regexp":
+                    String[] patterns = operator.equals("$like") ? PATTERNS : operator.equals("$fuzzy") ? WORDS : EXPRESSIONS;
                     String pattern = patterns[random.nextInt(patterns.length)];
                     literals.add(pattern);
                     return '"' + pattern + '"';
@@ -965,6 +969,8 @@ public class RandomMatcherTest
                     return hasText(value, text -> isLike(text, ((String) literals.get(0)).codePoints().toArray()));
                 case "$fuzzy":
                     return hasText(value, text -> isNear(text, ((String) literals.get(0)).codePoints().toArray()));
+                case "$regexp":
+                    return hasText(value, text -> Pattern.compile((String) literals.get(0), Pattern.DOTALL).matcher(new String(text, 0, text.length)).matches());
                 case "$elemMatch":
                     return value instanceof List && ((List<?>) value).stream().anyMatch(element -> RandomMatcherTest.isInRange((String) literals.get(0), element, literals.get(1), maxLength));
                 case "$size":

@@ -67,7 +67,9 @@ public final class ReferenceExample
         new ReferenceExample("$like", "\"81234567%\"", UUID_TEXT, OBJECT_ID_TEXT, ARRAY),
         new ReferenceExample("$like", "\"%4567-89ab%\"", UUID_TEXT, ARRAY),
         new ReferenceExample("$fuzzy", UUID_TEXT, UUID_TEXT, ARRAY),
-        new ReferenceExample("$fuzzy", OBJECT_ID_TEXT, OBJECT_ID_TEXT));
+        new ReferenceExample("$fuzzy", OBJECT_ID_TEXT, OBJECT_ID_TEXT),
+        new ReferenceExample("$regexp", "\"81234567.*\"", UUID_TEXT, OBJECT_ID_TEXT, ARRAY),
+        new ReferenceExample("$regexp", "\".*4567-89ab.*\"", UUID_TEXT, ARRAY));
 
     public final String operator;
     private final String operand;

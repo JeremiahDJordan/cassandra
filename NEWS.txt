@@ -951,8 +951,9 @@ New features
       A word that is typed twice counts twice. One that the analyzer of a path leaves out doesn't count, unless no other word
       is there. With "best_fields" one path has to have so many of them, and "most_fields" takes no more than 1.
       A {"$date": ...}, a {"$uuid": "..."} and an {"$objectId": "..."} are types of their own, so a string with the same text
-      isn't equal to them, and "$like" and "$fuzzy" don't find them. A UUID that a client writes as a plain string stays a
-      string, and is found with a string. UUIDs, and object ids after them, are sorted between arrays and booleans.
+      isn't equal to them, and "$like", "$fuzzy" and "$regexp" don't find them. A UUID that a client writes as a plain
+      string stays a string, and is found with a string. UUIDs, and object ids after them, are sorted between arrays and
+      booleans.
       UUIDs have the order of the CQL type uuid, by version first and those of version 1 by their times. Object ids are
       in the order of their bytes.
       In a filter, "$not" and "$nor" (none of an array of filters) can also be around a "$match". They then find all
@@ -981,6 +982,12 @@ New features
       A word below three letters has no typing errors in a search, and one below six at most one. With "exactEdits": true
       in "$fuzzy" and in "fuzzy" of "$match" and "$search", short words have as many as long ones, which is "maxEdits" or
       2, but at least one letter of both words has to stay. "$fuzzy" can be under "$not" and "$nor".
+      "$regexp" in a filter finds a string, or an array with one, that matches a regular expression as a whole, with the
+      syntax and limits of REGEX in CQL:
+        {"sku": {"$regexp": "MX-[0-9]{4}(-B)?"}}
+      The expression is compared as it is written, so upper and lower case differ. ".*text.*" finds a part of a string,
+      and ".*" finds any string, also an empty one. A path in pattern_paths helps an expression with three fixed
+      characters in a row, as it helps "$like". "$regex" is refused, as it finds parts of strings in other databases.
       A path in text_paths can end with a wildcard, as in 'attributes.*', and then has the words of all members of an
       object, however many names these have. A search names one of them, as "attributes.color". The score of a text takes
       the length of all of them together, unless the member is in text_paths by itself.
@@ -1000,7 +1007,7 @@ New features
       LIMIT, a condition on a clustering column or the path _id.
     - SELECT count(*) with only expr(...) can count from a JSON index at ONE and LOCAL_ONE. One replica counts
       each token range. The index counts equality, ranges, $match (including prefixes and word patterns)
-      and combinations it can decide. Tables with clustering columns, data with TTLs, $like, $fuzzy, $phrase,
+      and combinations it can decide. Tables with clustering columns, data with TTLs, $like, $regexp, $fuzzy, $phrase,
       $geoWithin and higher consistency levels still need row reads. The first counts after writes or flushes can
       read rows while the index compares versions in the memtables and SSTables.
       One value with a TTL, in any column, makes a replica read the rows of all its matches, not only that row, as long as

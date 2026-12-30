@@ -28,7 +28,7 @@ import org.apache.cassandra.index.json.model.ValuePath;
 import org.apache.cassandra.index.json.pattern.StringPattern;
 
 /**
- * Checks the operands of {@code $like} and {@code $fuzzy}.
+ * Checks the operands of {@code $like}, {@code $fuzzy} and {@code $regexp}.
  */
 final class PatternOperands
 {
@@ -53,6 +53,22 @@ final class PatternOperands
         try
         {
             return StringPattern.like(pattern, escape == null ? null : ((TextValue) escape).text());
+        }
+        catch (IllegalArgumentException e)
+        {
+            throw InvalidExpressionException.at(position, e.getMessage());
+        }
+    }
+
+    /**
+     * @param position of the operand in the expression
+     */
+    static StringPattern regexp(JsonValue operand, ValuePath position) throws InvalidExpressionException
+    {
+        String expression = text(operand, position);
+        try
+        {
+            return StringPattern.regex(expression);
         }
         catch (IllegalArgumentException e)
         {

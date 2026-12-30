@@ -66,6 +66,36 @@ final class RegexAutomaton
         }
     }
 
+    /**
+     * @param pattern that {@link #build} accepts
+     * @return a pattern in the internal form of {@link LikePatterns} that matches all strings that this one does, and maybe others
+     */
+    static String toLike(String pattern)
+    {
+        StringBuilder like = new StringBuilder();
+        addLike(new RegExp(pattern, RegExp.NONE), like);
+        return like.toString();
+    }
+
+    private static void addLike(RegExp expression, StringBuilder like)
+    {
+        switch (expression.kind)
+        {
+            case REGEXP_CONCATENATION:
+                addLike(expression.exp1, like);
+                addLike(expression.exp2, like);
+                break;
+            case REGEXP_CHAR:
+                like.append(LikePatterns.escape(Character.toString(expression.c)));
+                break;
+            case REGEXP_STRING:
+                like.append(LikePatterns.escape(expression.s));
+                break;
+            default:
+                like.append('%');
+        }
+    }
+
     private static void checkUnsupportedSyntax(String pattern)
     {
         for (int i = 0; i < pattern.length(); i = nextIndex(pattern, i))

@@ -46,6 +46,7 @@ public final class RandomJsonTable
     private static final String[] SORT_PATHS = { "price", "created", "name.first", "ref" };
     private static final String[] TEXT_PATHS = { "status", "name", "name.first", "name.last", "tags", "price", "address.a", "address.c&.d", "items", "items.0" };
     private static final String[] PATTERNS = { "a%", "%t", "%e%", "_e%", "b_e", "ant", "%a_", "d%g", "%o%e", "%l%", "long%", "%long1", "%longlong_", "long%1", "%0" };
+    private static final String[] EXPRESSIONS = { "a.*", ".*t", ".*(e|o).*", "(bee|cat)", ".*", "", "(ant)?", ".*nglong[01].*", "(long)+1", ".*ew", "[^a-m]+" };
     private static final String[] MISTYPED = { "atn", "bea", "cot", "dgo", "neew", "piad", "dnoe" };
     /** Longer than what an index has of a string. */
     private static final String LONG_TEXT = String.join("", Collections.nCopies(40, "long"));
@@ -447,6 +448,12 @@ public final class RandomJsonTable
         }
     }
 
+    private String pattern()
+    {
+        int pattern = random.nextInt(PATTERNS.length + EXPRESSIONS.length);
+        return pattern < PATTERNS.length ? "{\"$like\": " + quote(PATTERNS[pattern]) + '}' : "{\"$regexp\": " + quote(EXPRESSIONS[pattern - PATTERNS.length]) + '}';
+    }
+
     private String condition()
     {
         switch (random.nextInt(16))
@@ -455,9 +462,9 @@ public final class RandomJsonTable
                 String within = "\"place\": {\"$geoWithin\": " + geoWithin() + '}';
                 return isNegated ? "\"$not\": {" + within + '}' : within;
             case 11:
-                return "\"" + textPath() + "\": {\"$like\": " + quote(PATTERNS[random.nextInt(PATTERNS.length)]) + '}';
+                return "\"" + textPath() + "\": " + pattern();
             case 12:
-                return "\"$not\": {\"" + textPath() + "\": {\"$like\": " + quote(PATTERNS[random.nextInt(PATTERNS.length)]) + "}}";
+                return "\"$not\": {\"" + textPath() + "\": " + pattern() + '}';
             case 13:
                 String fuzzy = "\"" + textPath() + "\": {\"$fuzzy\": " + quote(MISTYPED[random.nextInt(MISTYPED.length)]) + '}';
                 return random.nextBoolean() ? "\"$not\": {" + fuzzy + '}' : fuzzy;

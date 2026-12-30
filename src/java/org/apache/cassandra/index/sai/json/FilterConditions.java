@@ -173,6 +173,7 @@ final class FilterConditions
                 break;
             case LIKE:
             case FUZZY:
+            case REGEXP:
                 conditions.add(SegmentCondition.matching(path, condition.pattern(), patternPaths.contains(path), work));
                 break;
             case GEO_WITHIN:
@@ -181,6 +182,7 @@ final class FilterConditions
             case NOT_ALL:
             case NOT_LIKE:
             case NOT_FUZZY:
+            case NOT_REGEXP:
                 isComplete = false;
                 break;
             default:

@@ -221,7 +221,7 @@ public final class ExpensiveSearch extends InvalidRequestException
             case CONDITION:
                 Filter.Condition condition = (Filter.Condition) filter;
                 if (condition.operator().isPattern())
-                    causes.add(isFuzzy(condition) ? "$fuzzy" : "$like", ofPattern(condition, index.hasPatternPath(condition.path())));
+                    causes.add(patternOperator(condition), ofPattern(condition, index.hasPatternPath(condition.path())));
                 else if (condition.operator() == Operator.ELEM_MATCH || condition.operator() == Operator.NOT_ELEM_MATCH)
                     causes.add("$elemMatch", String.format("The arrays with an element in the range of the $elemMatch at %s may be too many. Make the range narrower",
                                                            EscapedPaths.quote(condition.path())));
@@ -234,20 +234,30 @@ public final class ExpensiveSearch extends InvalidRequestException
         }
     }
 
-    private static boolean isFuzzy(Filter.Condition condition)
+    private static String patternOperator(Filter.Condition condition)
     {
-        return condition.operator() == Operator.FUZZY || condition.operator() == Operator.NOT_FUZZY;
+        switch (condition.operator())
+        {
+            case FUZZY:
+            case NOT_FUZZY:
+                return "$fuzzy";
+            case REGEXP:
+            case NOT_REGEXP:
+                return "$regexp";
+            default:
+                return "$like";
+        }
     }
 
     private static String ofPattern(Filter.Condition condition, boolean isPatternPath)
     {
-        boolean isFuzzy = isFuzzy(condition);
+        String operator = patternOperator(condition);
         String path = EscapedPaths.quote(condition.path());
         JsonValue operand = condition.literals().get(0);
         // the one of $fuzzy can have options beside the text
         String text = EscapedPaths.quote(((TextValue) (operand.kind() == JsonValue.Kind.OBJECT ? ((ObjectValue) operand).get("value") : operand)).text());
-        String cause = String.format("The %s %s at %s may have to be compared with too many strings. ", isFuzzy ? "$fuzzy" : "$like", text, path);
-        cause += isFuzzy ? "Allow fewer edits, or give it a longer prefixLength" : "Give it more letters in a row, best at its beginning";
+        String cause = String.format("The %s %s at %s may have to be compared with too many strings. ", operator, text, path);
+        cause += operator.equals("$fuzzy") ? "Allow fewer edits, or give it a longer prefixLength" : "Give it more letters in a row, best at its beginning";
         // a pattern with a fixed beginning is looked up by that, and the option helps only one that has parts of three characters
         if (!isPatternPath && condition.pattern().prefix().length == 0 && !condition.pattern().grams().isEmpty())
             cause += ". To have " + path + " in the " + AbstractJsonIndex.PATTERN_PATHS_OPTION + " of the index helps";

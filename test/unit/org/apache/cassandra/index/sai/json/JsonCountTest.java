@@ -622,7 +622,7 @@ public class JsonCountTest extends JsonSAITester
                                          "{\"n\": 2, \"title\": \"reed\"}", "{\"n\": [1, 2, 2], \"title\": \"red\"}");
         List<String> filters = List.of("{}", MISSING, NOT_TWO, RED, ELEMENT, "{\"$not\": " + ELEMENT + '}', "{\"n\": {\"$all\": [1, 2]}}", PREFIX, NOT_RED, NOT_PREFIX, NEITHER, MIXED, "{\"n\": null}", "{\"n\": {\"$size\": 3}}",
                                        "{\"n\": {\"$in\": [1, 2]}}", "{\"n\": {\"$gt\": 0, \"$lte\": 2}}",
-                                       "{\"$or\": [" + RED + ", {\"n\": 1}]}", "{\"title\": {\"$like\": \"r%\"}}");
+                                       "{\"$or\": [" + RED + ", {\"n\": 1}]}", "{\"title\": {\"$like\": \"r%\"}}", "{\"title\": {\"$regexp\": \"r.*\"}}");
         List<String> phrases = List.of(PHRASE, "{\"$not\": " + PHRASE + '}', "{\"$or\": [" + RED + ", " + PHRASE + "]}",
                                        "{\"$nor\": [" + RED + ", " + PHRASE + "]}", "{\"$and\": [" + ELEMENT + ", " + PHRASE + "]}");
         for (int step = 0; step < 80; step++)

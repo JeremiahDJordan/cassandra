@@ -44,13 +44,14 @@ import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.exceptions.QueryCancelledException;
 import org.apache.cassandra.index.json.JsonCQLTester;
 import org.apache.cassandra.index.json.search.SearchTooExpensiveException;
+import org.apache.cassandra.utils.JsonUtils;
 
 import static org.apache.cassandra.utils.MonotonicClock.Global.approxTime;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * {@code $like} and {@code $fuzzy} on a table, compared with rows found by hand or by a look at all of them.
+ * {@code $like}, {@code $fuzzy} and {@code $regexp} on a table, compared with rows found by hand or by a look at all of them.
  */
 @RunWith(Parameterized.class)
 public class PatternQueriesTest extends JsonCQLTester
@@ -185,6 +186,86 @@ public class PatternQueriesTest extends JsonCQLTester
         }
         for (String filter : new String[]{ "{\"sku\":{\"$like\":\"%\"}}", "{\"sku\":{\"$like\":\"\"}}", "{\"sku\":{\"$like\":5}}", "{\"_id\":{\"$like\":\"A%\"}}" })
             assertThatThrownBy(() -> ids("{\"filter\": " + filter + '}', 10)).as(filter).isInstanceOf(InvalidQueryException.class);
+    }
+
+    @Test
+    public void testRegularExpressions()
+    {
+        createTableWithIndex();
+        String longText = "0123456789".repeat(13);
+        insert("A", "{\"sku\":\"MX-4410-B\",\"t\":[\"ab\",\"cd\"],\"n\":4410}");
+        insert("B", "{\"sku\":null}");
+        insert("C", "{\"sku\":\"mx_4410\",\"t\":[]}");
+        insert("D", "{\"sku\":\"\",\"t\":[\"\"]}");
+        insert("E", "{\"sku\":\"two\\nlines\"}");
+        insert("F", "{\"long\":\"" + longText + "x\"}");
+        insert("G", "{\"long\":\"" + longText + "yellow\"}");
+        for (int i = 0; i < 3; i++)
+        {
+            assertFilter("{\"sku\":{\"$regexp\":\"(MX|mx).[0-9]+(-B)?\"}}", "A", "C");
+            assertFilter("{\"sku\":{\"$regexp\":\"MX-.*\"}}", "A");
+            assertFilter("{\"sku\":{\"$regexp\":\"4410\"}}");
+            assertFilter("{\"sku\":{\"$regexp\":\".*4410.*\"}}", "A", "C");
+            assertFilter("{\"sku\":{\"$regexp\":\"mx_4410\"}}", "C");
+            assertFilter("{\"sku\":{\"$regexp\":\".*\"}}", "A", "C", "D", "E");
+            assertFilter("{\"sku\":{\"$regexp\":\".+\"}}", "A", "C", "E");
+            assertFilter("{\"sku\":{\"$regexp\":\"\"}}", "D");
+            assertFilter("{\"$not\":{\"sku\":{\"$regexp\":\".*\"}}}", "B", "F", "G");
+            // an expression that matches nothing
+            assertFilter("{\"sku\":{\"$regexp\":\"[^\\\\w\\\\W]\"}}");
+            assertFilter("{\"$not\":{\"sku\":{\"$regexp\":\"[^\\\\w\\\\W]\"}}}", "A", "B", "C", "D", "E", "F", "G");
+            assertFilter("{\"n\":{\"$regexp\":\"44.*\"}}");
+            assertFilter("{\"t\":{\"$regexp\":\"c.\"}}", "A");
+            assertFilter("{\"t\":{\"$regexp\":\".*\"}}", "A", "D");
+            assertFilter("{\"t\":{\"$regexp\":\"\"}}", "D");
+            // the index has the first 128 bytes of these
+            assertFilter("{\"long\":{\"$regexp\":\"[0-9]*yel+ow\"}}", "G");
+            assertFilter("{\"long\":{\"$regexp\":\"" + longText + "x\"}}", "F");
+            assertFilter("{\"long\":{\"$regexp\":\"" + longText + "\"}}");
+            assertFilter("{\"$or\":[{\"sku\":{\"$regexp\":\"(two.*)?\"}},{\"n\":4410}]}", "A", "D", "E");
+            assertThat(ids("{\"filter\":{\"sku\":{\"$regexp\":\".*\"}},\"sort\":{\"sku\":-1}}", 1)).containsExactly("E", "C", "A", "D");
+            if (i == 0)
+                flush();
+            else
+                compact();
+        }
+    }
+
+    /**
+     * The same rows as with an index on a column that has the same strings.
+     */
+    @Test
+    public void testRegularExpressionsAsInCql()
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, doc text, title text)");
+        disableCompaction();
+        createIndex("CREATE INDEX ON %s (title) USING 'sai'");
+        index = createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + JsonIndex.class.getName() + '\'' +
+                            (patternPaths.isEmpty() ? "" : " WITH OPTIONS = {'pattern_paths': '" + patternPaths + "'}"));
+        Random random = new Random(3);
+        String[] titles = { "", "a", "Error", "error 404", "err.404", "two\nlines", "100%", "a\\b", "\"quoted\"", "\uFFFF" };
+        for (int id = 0; id < 200; id++)
+        {
+            String title = id < titles.length ? titles[id] : text(random);
+            execute("INSERT INTO %s (id, doc, title) VALUES (?, ?, ?)", id, "{\"title\":" + JsonUtils.writeAsJsonString(title) + '}', title);
+            if (id == 100)
+                flush();
+        }
+        String[] expressions = { ".*", ".+", "", "()", ".", "[^a-z]*", "err.*", "(E|e)rror( [0-9]{3})?", "err\\.404", ".*[0-9]%?", ".*\\\\.*", "\\\"quoted\\\"", "[\\s\\S]*\n.*",
+                                 "(red|blue)( .*)?", ".*shoes?", ".*running shoe.*", "x*(red|Velo)", ".*g.rten.*", "(\uD83D\uDE00 ?)+", "\\w+ \\w+", "\uFFFF", "none" };
+        for (int i = 0; i < 2; i++)
+        {
+            int found = 0;
+            for (String expression : expressions)
+            {
+                Object[][] expected = getRows(execute("SELECT id FROM %s WHERE title REGEX ?", expression));
+                String filter = "{\"filter\":{\"title\":{\"$regexp\":" + JsonUtils.writeAsJsonString(expression) + "}}}";
+                assertRowsIgnoringOrder(execute("SELECT id FROM %s WHERE expr(" + index + ", ?)", filter), expected);
+                found += expected.length;
+            }
+            assertThat(found).isGreaterThan(600);
+            flush();
+        }
     }
 
     /**
@@ -344,7 +425,8 @@ public class PatternQueriesTest extends JsonCQLTester
                         if (strings.stream().anyMatch(like) != isNegated && (price < 0 || prices.get(id) == price))
                             expected.add(id);
                     });
-                    String condition = "{\"title\":{\"$like\":\"" + pattern + "\"}}";
+                    String condition = random.nextBoolean() ? "{\"title\":{\"$like\":\"" + pattern + "\"}}"
+                                                            : "{\"title\":{\"$regexp\":\"" + pattern.replace("%", ".*").replace('_', '.') + "\"}}";
                     if (isNegated)
                         condition = "{\"$not\":" + condition + '}';
                     if (price >= 0)

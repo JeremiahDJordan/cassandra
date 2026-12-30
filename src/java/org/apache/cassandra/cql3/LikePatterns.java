@@ -423,9 +423,7 @@ public final class LikePatterns
         switch (operator)
         {
             case REGEX:
-                // Lucene would compute the finiteness by a recursive walk that gives up past 1000 states. It is only
-                // used to optimize the automata of infinite languages.
-                return boundedCompile(regexAutomaton(utf8(value)), false, MAX_STATES);
+                return compileRegex(regexAutomaton(utf8(value)));
             case TOKEN_REGEX:
                 return compileRegex(regexAutomaton(utf8(value)), "");
             case FUZZY:
@@ -486,6 +484,27 @@ public final class LikePatterns
     }
 
     /**
+     * @param pattern that {@link #regexAutomaton} accepts
+     * @return a pattern in internal form that matches all strings that this one does, and maybe others
+     */
+    public static String regexToLike(String pattern)
+    {
+        return RegexAutomaton.toLike(pattern);
+    }
+
+    /**
+     * @param automaton of {@link #regexAutomaton}
+     * @throws IllegalArgumentException if the automaton is too large
+     * @throws TooComplexToDeterminizeException if the automaton is too large
+     */
+    public static CompiledAutomaton compileRegex(Automaton automaton)
+    {
+        // Lucene would compute the finiteness by a recursive walk that gives up past 1000 states. It is only
+        // used to optimize the automata of infinite languages.
+        return boundedCompile(automaton, false, MAX_STATES);
+    }
+
+    /**
      * For a search that has more in its index than the strings themselves.
      *
      * @param automaton of {@link #regexAutomaton}. The empty string is left out
@@ -496,8 +515,7 @@ public final class LikePatterns
     public static CompiledAutomaton compileRegex(Automaton automaton, String before)
     {
         Automaton matching = acceptsAll(automaton) ? nonEmptyAnyString() : nonEmpty(automaton);
-        return boundedCompile(before.isEmpty() ? matching : Operations.concatenate(Automata.makeString(before), matching),
-                              false, MAX_STATES);
+        return compileRegex(before.isEmpty() ? matching : Operations.concatenate(Automata.makeString(before), matching));
     }
 
     private static Automaton nonEmpty(Automaton automaton)

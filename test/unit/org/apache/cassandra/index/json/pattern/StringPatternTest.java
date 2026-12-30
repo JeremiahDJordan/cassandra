@@ -362,12 +362,14 @@ public class StringPatternTest
     {
         Random random = new Random(4);
         int matching = 0;
+        int empty = 0;
         for (int i = 0; i < 3000; i++)
         {
             int characters = 2 + random.nextInt(CHARACTERS.length - 1);
             String regex = randomRegex(random, 4, characters);
             String before = random.nextBoolean() ? "" : "é ";
             StringPattern pattern = regex(regex, before);
+            StringPattern whole = StringPattern.regex(regex);
             Pattern expected = Pattern.compile(regex, Pattern.DOTALL);
             for (int j = 0; j < 30; j++)
             {
@@ -376,9 +378,14 @@ public class StringPatternTest
                 matching += isMatch ? 1 : 0;
                 assertThat(pattern.matches(utf8(before + value))).as(regex + " and " + value).isEqualTo(isMatch);
                 assertThat(pattern.matches(before + value)).isEqualTo(isMatch);
+                boolean isWholeMatch = expected.matcher(value).matches();
+                assertThat(whole.matches(utf8(value))).as(regex + " and " + value).isEqualTo(isWholeMatch);
+                assertThat(whole.matches(value)).isEqualTo(isWholeMatch);
+                empty += isWholeMatch && value.isEmpty() ? 1 : 0;
             }
         }
         assertThat(matching).isGreaterThan(5000);
+        assertThat(empty).isGreaterThan(500);
     }
 
     @Test
@@ -397,10 +404,42 @@ public class StringPatternTest
             assertThatThrownBy(() -> regex(refused, "")).as(refused).isInstanceOfAny(IllegalArgumentException.class, TooComplexToDeterminizeException.class);
     }
 
+    @Test
+    public void testRegexOfWholeStrings()
+    {
+        for (String all : new String[]{ ".*", "(.|a)*", "a*|.+" })
+        {
+            for (String value : new String[]{ "", "a", "\n", "😀 b" })
+                assertThat(StringPattern.regex(all).matches(value)).as(all + " and " + value).isTrue();
+        }
+        for (String empty : new String[]{ "", "()", "a{0}" })
+        {
+            assertThat(StringPattern.regex(empty).matches("")).as(empty).isTrue();
+            assertThat(StringPattern.regex(empty).matches("a")).as(empty).isFalse();
+        }
+        for (String none : new String[]{ "[^\\w\\W]", "a[^\\w\\W]", ".*[^\\w\\W]abc" })
+        {
+            for (String value : new String[]{ "", "a", "abc" })
+                assertThat(StringPattern.regex(none).matches(value)).as(none + " and " + value).isFalse();
+        }
+        assertThat(StringPattern.regex("err(or)?[0-9]*").prefix()).isEqualTo(utf8("err"));
+        assertThat(StringPattern.regex("(err)?").prefix()).isEmpty();
+        assertThat(StringPattern.regex("a[.]b").isOneString()).isTrue();
+        assertThat(StringPattern.regex("a*")).isEqualTo(StringPattern.regex("a*")).isNotEqualTo(regex("a*", "")).isNotEqualTo(StringPattern.like("a*", null));
+
+        assertRefused(() -> StringPattern.regex("(a|b)*a(a|b){20}"), "The regular expression is too complex");
+        assertRefused(() -> StringPattern.regex("a".repeat(1001)), "1000 characters");
+        for (String refused : new String[]{ "(a", "[a", "(?i)a", "(a)\\1", "a{100000}" })
+            assertThatThrownBy(() -> StringPattern.regex(refused)).as(refused).isInstanceOf(IllegalArgumentException.class);
+    }
+
     private static StringPattern random(Random random, int characters)
     {
         if (random.nextInt(4) == 0)
-            return regex(randomRegex(random, 3, characters), "");
+        {
+            String regex = randomRegex(random, 3, characters);
+            return random.nextBoolean() ? regex(regex, "") : StringPattern.regex(regex);
+        }
         return random.nextInt(3) == 0 ? StringPattern.fuzzy("a" + randomString(random, 5, characters), random.nextInt(3), random.nextInt(3))
                                       : StringPattern.like(randomPattern(random, 6, characters), "\\");
     }
@@ -466,6 +505,11 @@ public class StringPatternTest
         assertThat(StringPattern.like("%a!%b!_c%d", "!").part()).isEqualTo("a%b_c".getBytes(StandardCharsets.UTF_8));
         assertThat(StringPattern.like("%a\\b%", null).part()).isEqualTo("a\\b".getBytes(StandardCharsets.UTF_8));
         assertThat(StringPattern.fuzzy("word", 1, 0).part()).isEmpty();
+        assertThat(StringPattern.regex(".*a[0-9]+longer(b|c)").part()).isEqualTo(utf8("longer"));
+        assertThat(StringPattern.regex(".*a%b_c.*").part()).isEqualTo(utf8("a%b_c"));
+        // these can't begin with any bytes, or have no part in all strings
+        for (String regex : new String[]{ "word.*", "[0-9]word.*", ".*(word)?", ".*word|a" })
+            assertThat(StringPattern.regex(regex).part()).as(regex).isEmpty();
     }
 
     private static void assertPart(String pattern, String part)

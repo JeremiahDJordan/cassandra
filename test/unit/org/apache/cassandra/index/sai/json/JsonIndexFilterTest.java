@@ -242,6 +242,9 @@ public class JsonIndexFilterTest extends JsonCQLTester
             case FUZZY:
             case NOT_FUZZY:
                 return List.of("\"MX-4402\"", "{\"value\": \"rat\", \"exactEdits\": true}", "{\"value\": \"rad\", \"maxEdits\": 1, \"prefixLength\": 0}");
+            case REGEXP:
+            case NOT_REGEXP:
+                return List.of("\".*4410.*\"", "\"MX.*\"", "\"(r|b)ed\"", "\"MX-4410-B\"", "\"\"", "\".*\"");
             case GEO_WITHIN:
                 return List.of("{\"circle\": {\"center\": {\"lat\": 52.3, \"lon\": 4.8}, \"radius\": 20000}}",
                                "{\"box\": {\"southwest\": {\"lat\": 0, \"lon\": 170}, \"northeast\": {\"lat\": 90, \"lon\": 10}}}");
@@ -261,6 +264,7 @@ public class JsonIndexFilterTest extends JsonCQLTester
             case NOT_SIZE:
             case NOT_LIKE:
             case NOT_FUZZY:
+            case NOT_REGEXP:
             case NOT_ELEM_MATCH:
                 // only under a $not
                 return name(operator.negation());

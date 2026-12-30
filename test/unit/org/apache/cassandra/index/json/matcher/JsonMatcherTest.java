@@ -229,6 +229,22 @@ public class JsonMatcherTest
     }
 
     @Test
+    public void testRegexp() throws Exception
+    {
+        accepts("{\"sku\":{\"$regexp\":\"MX-[0-9]{4}(-B)?\"}}", "{\"sku\":\"MX-4410-B\"}", "{\"sku\":\"MX-4410\"}", "{\"sku\":[1,\"MX-1234\"]}");
+        // the whole string has to match, with the same letters
+        rejects("{\"sku\":{\"$regexp\":\"MX-[0-9]{4}(-B)?\"}}", "{\"sku\":\"MX-44100\"}", "{\"sku\":\"mx-4410\"}", "{\"sku\":[[\"MX-4410\"]]}", "{\"sku\":null}", "{}");
+        rejects("{\"n\":{\"$regexp\":\"[0-9]+\"}}", "{\"n\":4410}");
+        // the empty string is a value
+        String[] strings = { "{\"sku\":\"\"}", "{\"sku\":\"x\\ny\"}", "{\"sku\":[\"\"]}" };
+        String[] others = { "{\"sku\":5}", "{\"sku\":null}", "{\"sku\":[]}", "{}", "{\"sku\":" + UUID_LITERAL + "}" };
+        accepts("{\"sku\":{\"$regexp\":\".*\"}}", strings);
+        rejects("{\"sku\":{\"$regexp\":\".*\"}}", others);
+        accepts("{\"$not\":{\"sku\":{\"$regexp\":\".*\"}}}", others);
+        rejects("{\"$not\":{\"sku\":{\"$regexp\":\".*\"}}}", strings);
+    }
+
+    @Test
     public void testFuzzy() throws Exception
     {
         String fuzzy = "{\"a\":{\"$fuzzy\":" + ID_STRING + "}}";
