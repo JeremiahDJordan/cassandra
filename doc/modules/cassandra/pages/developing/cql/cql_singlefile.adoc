@@ -630,9 +630,8 @@ link:#cachingOptions[below].
 should be checked during reads to detect bit rot and prevent the propagation of corruption
 to other replicas. The default value is 1 to apply a checksum every time a data chunk is read.
 Set to 0 to disable checksum checking and to 0.5 for instance to check every other read.
-
-Due to technical limitations we only currently apply this for compressed files.
-If compression is not enabled on the table, no checksums will be verified.
+It applies to tables with and without compression, but not to uncompressed data that is memory-mapped
+(`disk_access_mode: mmap`).
 |===
 
 [[compactionOptions]]

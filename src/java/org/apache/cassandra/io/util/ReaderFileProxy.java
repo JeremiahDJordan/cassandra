@@ -30,7 +30,7 @@ public interface ReaderFileProxy extends AutoCloseable
     long fileLength();
 
     /**
-     * Needed for tests. Returns the table's CRC check chance, which is only set for compressed tables.
+     * Needed for tests. Returns the table's CRC check chance, which is only set for files with checksums.
      */
     double getCrcCheckChance();
 

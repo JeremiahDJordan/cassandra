@@ -20,6 +20,8 @@
  */
 package org.apache.cassandra.io.util;
 
+import javax.annotation.Nullable;
+
 /**
  * Rebufferer for memory-mapped files. Thread-safe and shared among reader instances.
  * This is simply a thin wrapper around MmappedRegions as the buffers there can be used directly after duplication.
@@ -27,11 +29,27 @@ package org.apache.cassandra.io.util;
 class MmapRebufferer extends AbstractReaderFileProxy implements Rebufferer, RebuffererFactory
 {
     protected final MmappedRegions regions;
+    /** Reads the file with its checksums, or null if it has none. */
+    @Nullable
+    private final SimpleChunkReader verifyingReader;
 
-    MmapRebufferer(ChannelProxy channel, long fileLength, MmappedRegions regions)
+    MmapRebufferer(ChannelProxy channel, long fileLength, MmappedRegions regions, @Nullable SimpleChunkReader verifyingReader)
     {
         super(channel, fileLength);
         this.regions = regions;
+        this.verifyingReader = verifyingReader;
+    }
+
+    @Override
+    public RebuffererFactory verifying()
+    {
+        return verifyingReader != null ? verifyingReader.verifying() : this;
+    }
+
+    @Override
+    public RebuffererFactory verifyingSmallestChunks()
+    {
+        return verifyingReader != null ? verifyingReader.verifyingSmallestChunks() : this;
     }
 
     @Override
@@ -62,6 +80,8 @@ class MmapRebufferer extends AbstractReaderFileProxy implements Rebufferer, Rebu
     public void close()
     {
         regions.closeQuietly();
+        if (verifyingReader != null)
+            verifyingReader.close();
     }
 
     @Override

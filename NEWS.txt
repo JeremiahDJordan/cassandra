@@ -321,6 +321,14 @@ cluster that mixes it with this version. All but the last affect which schemas a
 
 New features
 ------------
+    - crc_check_chance also applies to tables without compression. Reads check uncompressed data with the checksums in
+      CRC.db by that chance, which is 1.0 by default, and fail with a CorruptSSTableException if it is damaged, as they
+      do for compressed data. Compactions, which used to copy damaged values, do the same. ALTER TABLE ... WITH
+      crc_check_chance = 0 turns it off. nodetool scrub still reads uncompressed data without these checksums, to keep
+      all that it can read of a damaged SSTable. SSTables written from now on have a checksum for every 4KiB instead of
+      every 64KiB. Of older SSTables only those read in 64KiB chunks, which have large partitions, are checked, until
+      they are rewritten by a compaction or nodetool upgradesstables -a. Data that is memory-mapped (disk_access_mode:
+      mmap) and SSTables without CRC.db are not checked.
     - Compaction threads run at a lower priority than the threads serving requests again, as they did before Apache
       Cassandra 4.1, so that requests take precedence when the CPUs are busy. This covers compactions, repair
       validations, materialized view builds, cache cleanups and secondary index builds. The new cassandra.yaml setting

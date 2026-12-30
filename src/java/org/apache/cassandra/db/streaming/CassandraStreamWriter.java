@@ -18,9 +18,11 @@
 package org.apache.cassandra.db.streaming;
 
 import java.io.IOException;
+import java.math.RoundingMode;
 import java.nio.ByteBuffer;
 import java.util.Collection;
 
+import com.google.common.math.IntMath;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -87,7 +89,8 @@ public class CassandraStreamWriter
         try(ChannelProxy proxy = sstable.getDataChannel().newChannel();
             ChecksumValidator validator = sstable.maybeGetChecksumValidator())
         {
-            int bufferSize = validator == null ? DEFAULT_CHUNK_SIZE: validator.chunkSize;
+            // as many chunks of the validator as fit in the default size, and at least one
+            int bufferSize = validator == null ? DEFAULT_CHUNK_SIZE : Math.max(1, DEFAULT_CHUNK_SIZE / validator.chunkSize) * validator.chunkSize;
 
             // setting up data compression stream
             long progress = 0L;
@@ -109,7 +112,7 @@ public class CassandraStreamWriter
                 while (bytesRead < length)
                 {
                     int toTransfer = (int) Math.min(bufferSize, length - bytesRead);
-                    long lastBytesRead = write(proxy, validator, out, start, transferOffset, toTransfer, bufferSize, version);
+                    long lastBytesRead = write(proxy, validator, out, start, transferOffset, toTransfer, version);
                     start += lastBytesRead;
                     bytesRead += lastBytesRead;
                     long delta = lastBytesRead - transferOffset;
@@ -144,10 +147,12 @@ public class CassandraStreamWriter
      *
      * @throws java.io.IOException on any I/O error
      */
-    protected long write(ChannelProxy proxy, ChecksumValidator validator, StreamingDataOutputPlus output, long start, int transferOffset, int toTransfer, int bufferSize, int version) throws IOException
+    protected long write(ChannelProxy proxy, ChecksumValidator validator, StreamingDataOutputPlus output, long start, int transferOffset, int toTransfer, int version) throws IOException
     {
+        // Only the chunks of the validator that overlap the section, as damage in those after it doesn't matter
+        int toRead = validator == null ? toTransfer : IntMath.divide(toTransfer, validator.chunkSize, RoundingMode.CEILING) * validator.chunkSize;
         // the count of bytes to read off disk
-        int minReadable = (int) Math.min(bufferSize, proxy.size() - (start - sstable.getDataFileSliceDescriptor().sliceStart));
+        int minReadable = (int) Math.min(toRead, proxy.size() - (start - sstable.getDataFileSliceDescriptor().sliceStart));
 
         // this buffer will hold the data from disk. as it will be compressed on the fly by
         // AsyncChannelCompressedStreamWriter.write(ByteBuffer), we can release this buffer as soon as we can.

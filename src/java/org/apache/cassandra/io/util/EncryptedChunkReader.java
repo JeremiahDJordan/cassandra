@@ -157,11 +157,11 @@ public abstract class EncryptedChunkReader extends AbstractReaderFileProxy imple
         return compressionParams.shouldCheckCrc();
     }
 
-    protected ByteBuffer decrypt(ByteBuffer input, int start, ByteBuffer output, long position) throws CorruptBlockException
+    protected ByteBuffer decrypt(ByteBuffer input, int start, ByteBuffer output, long position, boolean shouldCheckCrc) throws CorruptBlockException
     {
         assert output.capacity() == CHUNK_SIZE;
 
-        if (shouldCheckCrc())
+        if (shouldCheckCrc)
         {
             input.position(start).limit(start + CHUNK_SIZE - 4);
             int checksum = (int) ChecksumType.CRC32.of(input);
@@ -290,7 +290,7 @@ public abstract class EncryptedChunkReader extends AbstractReaderFileProxy imple
         }
 
         @Override
-        public void readChunk(long position, ByteBuffer buffer)
+        public boolean readChunk(long position, ByteBuffer buffer)
         {
             assert inChunkOffset(position) == 0 : "Access must always be aligned";
             assert buffer.capacity() >= CHUNK_SIZE;
@@ -311,7 +311,9 @@ public abstract class EncryptedChunkReader extends AbstractReaderFileProxy imple
                 input.position(0).limit(CHUNK_SIZE);
                 if (channel.read(input, position) != CHUNK_SIZE)
                     throw new CorruptBlockException(channel.getFile(), position, CHUNK_SIZE);
-                decrypt(input, 0, buffer, position);
+                boolean shouldCheckCrc = shouldCheckCrc();
+                decrypt(input, 0, buffer, position, shouldCheckCrc);
+                return shouldCheckCrc;
             }
             catch (CorruptBlockException e)
             {
@@ -348,7 +350,7 @@ public abstract class EncryptedChunkReader extends AbstractReaderFileProxy imple
         }
 
         @Override
-        public void readChunk(long position, ByteBuffer buffer)
+        public boolean readChunk(long position, ByteBuffer buffer)
         {
             assert inChunkOffset(position) == 0 : "Access must always be aligned";
             assert buffer.capacity() >= CHUNK_SIZE;
@@ -360,7 +362,9 @@ public abstract class EncryptedChunkReader extends AbstractReaderFileProxy imple
                 int start = (int) (position - r.offset());
                 if (start + CHUNK_SIZE > input.capacity())
                     throw new CorruptBlockException(channel.getFile(), position, CHUNK_SIZE);
-                decrypt(input, start, buffer, position);
+                boolean shouldCheckCrc = shouldCheckCrc();
+                decrypt(input, start, buffer, position, shouldCheckCrc);
+                return shouldCheckCrc;
             }
             catch (CorruptBlockException e)
             {

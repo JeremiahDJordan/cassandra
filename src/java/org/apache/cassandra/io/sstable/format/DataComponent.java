@@ -18,6 +18,9 @@
 
 package org.apache.cassandra.io.sstable.format;
 
+import javax.annotation.Nullable;
+
+import org.apache.cassandra.cache.ChunkCache;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DseCompatibilityConfig;
 import org.apache.cassandra.db.compaction.OperationType;
@@ -26,7 +29,10 @@ import org.apache.cassandra.io.sstable.Component;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.format.SSTableFormat.Components;
 import org.apache.cassandra.io.sstable.metadata.MetadataCollector;
+import org.apache.cassandra.io.storage.StorageProvider;
 import org.apache.cassandra.io.util.ChecksummedSequentialWriter;
+import org.apache.cassandra.io.util.DiskOptimizationStrategy;
+import org.apache.cassandra.io.util.FileHandle;
 import org.apache.cassandra.io.util.SequentialWriter;
 import org.apache.cassandra.io.util.SequentialWriterOption;
 import org.apache.cassandra.schema.CompressionParams;
@@ -36,6 +42,9 @@ public class DataComponent
 {
     private static final ChecksumType checksumType = CassandraRelevantProperties.SSTABLE_CHECKSUM_TYPE.getEnum(ChecksumType.CRC32);
     static final Component digestComponent = getDigestComponent();
+
+    /** The smallest size of the chunks that uncompressed data is read in, which all others are a multiple of. */
+    private static final int CRC_CHUNK_SIZE = DiskOptimizationStrategy.MIN_BUFFER_SIZE;
 
     private static Component getDigestComponent()
     {
@@ -79,10 +88,30 @@ public class DataComponent
         {
             return new ChecksummedSequentialWriter(descriptor.fileFor(Components.DATA),
                                                    descriptor.fileFor(Components.CRC),
+                                                   CRC_CHUNK_SIZE,
                                                    descriptor.fileFor(digestComponent),
                                                    checksumType,
                                                    options);
         }
+    }
+
+    /**
+     * @return the CRC file written by {@code dataWriter}, or null if it has none or did not finish it yet
+     */
+    @Nullable
+    public static FileHandle.Builder completeCrcFile(Descriptor descriptor, SequentialWriter dataWriter, ChunkCache chunkCache)
+    {
+        return dataWriter instanceof ChecksummedSequentialWriter && ((ChecksummedSequentialWriter) dataWriter).isCrcFileComplete()
+               ? crcFileBuilder(descriptor, chunkCache)
+               : null;
+    }
+
+    /** What opens the file with the checksums of an uncompressed sstable, which are read as the data is, one page at a time. */
+    public static FileHandle.Builder crcFileBuilder(Descriptor descriptor, ChunkCache chunkCache)
+    {
+        return StorageProvider.instance.fileHandleBuilderFor(descriptor, Components.CRC)
+                                       .withChunkCache(chunkCache)
+                                       .bufferSize(DiskOptimizationStrategy.MIN_BUFFER_SIZE);
     }
 
     /**

@@ -31,6 +31,33 @@ public interface RebuffererFactory extends ReaderFileProxy
     Rebufferer instantiateRebufferer(boolean isScan);
 
     /**
+     * A factory for the same file that bypasses the chunk cache, and whose rebufferers check the checksum of every chunk
+     * they read that has one, whatever {@code crc_check_chance} is. It is only valid while this factory is.
+     */
+    default RebuffererFactory verifying()
+    {
+        return this;
+    }
+
+    /**
+     * Like {@link #verifying()}, with chunks of the smallest size that has a checksum, so that not more than necessary cannot
+     * be read of damaged data.
+     */
+    default RebuffererFactory verifyingSmallestChunks()
+    {
+        return verifying();
+    }
+
+    /**
+     * A factory for the same file that bypasses the chunk cache, and whose rebufferers also give uncompressed data whose
+     * checksum is wrong. It is only valid while this factory is.
+     */
+    default RebuffererFactory withoutChecksums()
+    {
+        return this;
+    }
+
+    /**
      * If the {@link Rebufferer} created by this factory rebuffered in "chunks" of a fixed size, the size (> 0) of those
      * chunks. Otherwise, this should return a value <= 0.
      */

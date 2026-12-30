@@ -18,6 +18,8 @@
 
 package org.apache.cassandra.io.util;
 
+import java.util.concurrent.ThreadLocalRandom;
+
 public abstract class AbstractReaderFileProxy implements ReaderFileProxy
 {
     protected final ChannelProxy channel;
@@ -56,7 +58,12 @@ public abstract class AbstractReaderFileProxy implements ReaderFileProxy
     @Override
     public double getCrcCheckChance()
     {
-        return 0; // Only valid for compressed files.
+        return 0; // Only valid for files with checksums.
+    }
+
+    static boolean shouldCheckCrc(double checkChance)
+    {
+        return checkChance >= 1d || (checkChance > 0d && checkChance > ThreadLocalRandom.current().nextDouble());
     }
 
     @Override

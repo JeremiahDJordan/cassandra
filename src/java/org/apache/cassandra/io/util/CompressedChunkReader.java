@@ -20,7 +20,6 @@ package org.apache.cassandra.io.util;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
-import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.Supplier;
 
 import com.google.common.annotations.VisibleForTesting;
@@ -57,10 +56,15 @@ public abstract class CompressedChunkReader extends AbstractReaderFileProxy impl
 
     protected CompressedChunkReader(CompressedChunkReader parent)
     {
+        this(parent, parent.crcCheckChanceSupplier);
+    }
+
+    private CompressedChunkReader(CompressedChunkReader parent, Supplier<Double> crcCheckChanceSupplier)
+    {
         super(parent.channel, parent.metadata.dataLength + parent.startOffset);
         this.metadata = parent.metadata;
         this.maxCompressedLength = parent.maxCompressedLength;
-        this.crcCheckChanceSupplier = parent.crcCheckChanceSupplier;
+        this.crcCheckChanceSupplier = crcCheckChanceSupplier;
         this.startOffset = parent.startOffset;
         this.onDiskStartOffset = parent.onDiskStartOffset;
     }
@@ -74,12 +78,6 @@ public abstract class CompressedChunkReader extends AbstractReaderFileProxy impl
     public double getCrcCheckChance()
     {
         return crcCheckChanceSupplier.get();
-    }
-
-    boolean shouldCheckCrc()
-    {
-        double checkChance = getCrcCheckChance();
-        return checkChance >= 1d || (checkChance > 0d && checkChance > ThreadLocalRandom.current().nextDouble());
     }
 
     @Override
@@ -256,6 +254,20 @@ public abstract class CompressedChunkReader extends AbstractReaderFileProxy impl
             this.readAheadBufferSize = 0;
         }
 
+        private Standard(Standard parent, Supplier<Double> crcCheckChanceSupplier)
+        {
+            super(parent, crcCheckChanceSupplier);
+            this.reader = parent.reader;
+            this.scanReader = null;
+            this.readAheadBufferSize = parent.readAheadBufferSize;
+        }
+
+        @Override
+        public RebuffererFactory verifying()
+        {
+            return new Standard(this, () -> 1.0);
+        }
+
         @Override
         protected CompressedChunkReader forScan()
         {
@@ -274,7 +286,7 @@ public abstract class CompressedChunkReader extends AbstractReaderFileProxy impl
         }
 
         @Override
-        public void readChunk(long position, ByteBuffer uncompressed)
+        public boolean readChunk(long position, ByteBuffer uncompressed)
         {
             try
             {
@@ -283,7 +295,7 @@ public abstract class CompressedChunkReader extends AbstractReaderFileProxy impl
                 assert position <= fileLength;
 
                 CompressionMetadata.Chunk chunk = metadata.chunkFor(position);
-                boolean shouldCheckCrc = shouldCheckCrc();
+                boolean shouldCheckCrc = shouldCheckCrc(getCrcCheckChance());
                 int length = shouldCheckCrc ? chunk.length + Integer.BYTES // compressed length + checksum length
                                             : chunk.length;
 
@@ -328,6 +340,7 @@ public abstract class CompressedChunkReader extends AbstractReaderFileProxy impl
                         throw new CorruptBlockException(channel.getFile(), chunk);
                 }
                 uncompressed.flip();
+                return shouldCheckCrc;
             }
             catch (CorruptBlockException e)
             {
@@ -369,8 +382,20 @@ public abstract class CompressedChunkReader extends AbstractReaderFileProxy impl
             this.regions = regions;
         }
 
+        private Mmap(Mmap parent, Supplier<Double> crcCheckChanceSupplier)
+        {
+            super(parent, crcCheckChanceSupplier);
+            this.regions = parent.regions;
+        }
+
         @Override
-        public void readChunk(long position, ByteBuffer uncompressed)
+        public RebuffererFactory verifying()
+        {
+            return new Mmap(this, () -> 1.0);
+        }
+
+        @Override
+        public boolean readChunk(long position, ByteBuffer uncompressed)
         {
             try
             {
@@ -379,6 +404,7 @@ public abstract class CompressedChunkReader extends AbstractReaderFileProxy impl
                 assert position <= fileLength;
 
                 CompressionMetadata.Chunk chunk = metadata.chunkFor(position);
+                boolean shouldCheckCrc = shouldCheckCrc(getCrcCheckChance());
 
                 MmappedRegions.Region region = regions.floor(chunk.offset);
                 long segmentOffset = region.offset();
@@ -387,7 +413,7 @@ public abstract class CompressedChunkReader extends AbstractReaderFileProxy impl
 
                 try
                 {
-                    if (shouldCheckCrc())
+                    if (shouldCheckCrc)
                     {
                         compressedChunk.position(chunkOffsetInSegment).limit(chunkOffsetInSegment + chunk.length);
                         int checksum = (int) ChecksumType.CRC32.of(compressedChunk);
@@ -416,6 +442,7 @@ public abstract class CompressedChunkReader extends AbstractReaderFileProxy impl
                     throw new CorruptBlockException(channel.getFile(), chunk, e);
                 }
                 uncompressed.flip();
+                return shouldCheckCrc;
             }
             catch (CorruptBlockException e)
             {

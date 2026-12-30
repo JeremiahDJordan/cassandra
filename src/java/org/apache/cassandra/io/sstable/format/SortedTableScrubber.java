@@ -167,9 +167,8 @@ public abstract class SortedTableScrubber<R extends SSTableReaderWithFilter> imp
         // partition header (key or data size) is corrupt. (This means our position in the index file will be one
         // partition "ahead" of the data file.)
         boolean isOffline = options.overrideTxnIsOffline ? false : transaction.isOffline();
-        this.dataFile = isOffline
-                        ? sstable.openDataReaderForScan()
-                        : sstable.openDataReaderForScan(CompactionManager.instance.getRateLimiter());
+        // Uncompressed data is read without its checksums, as a damaged chunk can have partitions that are readable.
+        this.dataFile = sstable.dfile.createReaderForScanWithoutChecksums(isOffline ? null : CompactionManager.instance.getRateLimiter());
 
         this.scrubInfo = new ScrubInfo(dataFile, sstable, fileAccessLock.readLock());
 

@@ -20,14 +20,11 @@ package org.apache.cassandra.io.compress;
 import java.io.DataOutputStream;
 import java.io.EOFException;
 import java.io.IOException;
-import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.nio.channels.Channels;
 import java.nio.channels.FileChannel;
 import java.util.Optional;
 import java.util.zip.CRC32;
-import java.util.zip.CheckedInputStream;
-import java.util.zip.Checksum;
 
 import com.google.common.base.Preconditions;
 import org.slf4j.Logger;
@@ -501,31 +498,9 @@ public class CompressedSequentialWriter extends SequentialWriter
 
         File digest = digestFile.get();
         if (recomputeChecksum)
-        {
-            logger.info("Rescanning data file to populate digest into {} because file writer has been reset and truncated", digest);
-            try (FileChannel fileChannel = StorageProvider.instance.writeTimeReadFileChannelFor(file);
-                 InputStream stream = Channels.newInputStream(fileChannel))
-            {
-                Checksum checksum = checksumType.newInstance();
-                try (CheckedInputStream checkedInputStream = new CheckedInputStream(stream, checksum))
-                {
-                    byte[] chunk = new byte[64 * 1024];
-                    while (checkedInputStream.read(chunk) >= 0) {}
-
-                    long digestValue = checkedInputStream.getChecksum().getValue();
-                    ChecksumWriter.writeFullChecksum(digest, digestValue);
-                }
-            }
-            catch (IOException e)
-            {
-                throw new FSWriteError(e, digest);
-            }
-            logger.info("Successfully recomputed checksum for {}", digest);
-        }
+            ChecksumWriter.recomputeFullChecksum(file, checksumType, digest);
         else
-        {
             crcMetadata.writeFullChecksum(digest);
-        }
     }
 
     @Override

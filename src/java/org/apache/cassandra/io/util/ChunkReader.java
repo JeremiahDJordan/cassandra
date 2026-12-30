@@ -39,8 +39,10 @@ public interface ChunkReader extends RebuffererFactory
      * If the reader is created for a partial file described by {@link SliceDescriptor}, the provided position refers
      * to the original file, not the slice, that is, the caller can provide only the position from the range of the
      * slice (i.e. {@link SliceDescriptor#sliceStart} (incl) ... {@link SliceDescriptor#sliceEnd} (excl)).
+     *
+     * @return whether all of the data was checked with its checksums
      */
-    void readChunk(long position, ByteBuffer buffer);
+    boolean readChunk(long position, ByteBuffer buffer);
 
     /**
      * Buffer size required for this rebufferer. Must be power of 2 if alignment is required.

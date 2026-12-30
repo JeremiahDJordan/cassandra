@@ -64,6 +64,7 @@ extends SSTableReaderLoadingBuilder<R, B>
         dataFileBuilder.bufferSize(bufferSize);
         dataFileBuilder.withChunkCache(chunkCache);
         dataFileBuilder.mmapped(ioOptions.defaultDiskAccessMode);
+        dataFileBuilder.withCrcFile(DataComponent.crcFileBuilder(descriptor, chunkCache));
         dataFileBuilder.slice(statsMetadata.zeroCopyMetadata);
 
         return dataFileBuilder;
