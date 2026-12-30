@@ -24,10 +24,18 @@ import com.datastax.driver.core.Session;
 import org.assertj.core.api.Assertions;
 import org.junit.Test;
 
+import org.apache.cassandra.cql3.ColumnIdentifier;
+import org.apache.cassandra.cql3.functions.UserFunction;
 import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.io.util.DataInputBuffer;
+import org.apache.cassandra.io.util.DataOutputBuffer;
+import org.apache.cassandra.schema.Schema;
+import org.apache.cassandra.tcm.ClusterMetadata;
+import org.apache.cassandra.tcm.membership.NodeVersion;
 
 import static java.lang.String.format;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
 
 /**
  * {@link ColumnMaskTester} for column masks using a UDF.
@@ -258,6 +266,71 @@ public class ColumnMaskWithUDFTest extends ColumnMaskTester
                   .isInstanceOf(InvalidRequestException.class)
                   .hasMessageContaining(message);
         assertColumnIsNotMasked(table, "v");
+    }
+
+    /**
+     * The argument of the function isn't exactly of the type of the column, and overloads return other types.
+     */
+    @Test
+    public void testReadFromMetadata() throws Throwable
+    {
+        String function = createFunction(KEYSPACE, "text", "CREATE FUNCTION %s (v text) CALLED ON NULL INPUT RETURNS ascii LANGUAGE java AS 'return \"masked\";'");
+        String table = createTable(KEYSPACE, "CREATE TABLE %s (k int PRIMARY KEY, v ascii MASKED WITH " + function + "())");
+        assertMaskIsRead(table);
+        createFunctionOverload(function, "int", "CREATE FUNCTION %s (v int) CALLED ON NULL INPUT RETURNS int LANGUAGE java AS 'return v;'");
+        createFunctionOverload(function, "blob", "CREATE FUNCTION %s (v blob) CALLED ON NULL INPUT RETURNS int LANGUAGE java AS 'return 0;'");
+        assertMaskIsRead(table);
+        String state = createFunction(KEYSPACE, "ascii, ascii", "CREATE FUNCTION %s (s ascii, v ascii) CALLED ON NULL INPUT RETURNS ascii LANGUAGE java AS 'return s;'");
+        createAggregateOverload(function, "ascii", "CREATE AGGREGATE %s (ascii) SFUNC " + shortFunctionName(state) + " STYPE ascii");
+        assertMaskIsRead(table);
+        schemaChange("CREATE OR REPLACE FUNCTION " + function + " (v text) CALLED ON NULL INPUT RETURNS text LANGUAGE java AS 'return \"replaced\";'");
+        assertMaskIsRead(table);
+
+        // an overload returns a compatible type
+        function = createFunction(KEYSPACE, "text", "CREATE FUNCTION %s (v text) CALLED ON NULL INPUT RETURNS ascii LANGUAGE java AS 'return \"masked\";'");
+        table = createTable(KEYSPACE, "CREATE TABLE %s (k int PRIMARY KEY, v ascii MASKED WITH " + function + "())");
+        createFunctionOverload(function, "blob", "CREATE FUNCTION %s (v blob) CALLED ON NULL INPUT RETURNS text LANGUAGE java AS 'return \"other\";'");
+        assertMaskIsRead(table);
+
+        // an overload differs in the second argument
+        function = createFunction(KEYSPACE, "text, int", "CREATE FUNCTION %s (v text, i int) CALLED ON NULL INPUT RETURNS ascii LANGUAGE java AS 'return \"masked\";'");
+        table = createTable(KEYSPACE, "CREATE TABLE %s (k int PRIMARY KEY, v ascii MASKED WITH " + function + "(1))");
+        createFunctionOverload(function, "text, blob", "CREATE FUNCTION %s (v text, b blob) CALLED ON NULL INPUT RETURNS ascii LANGUAGE java AS 'return \"other\";'");
+        assertMaskIsRead(table);
+    }
+
+    @Test
+    public void testAlterTableWithOverloadedFunction() throws Throwable
+    {
+        String function = createFunction(KEYSPACE, "text", "CREATE FUNCTION %s (v text) CALLED ON NULL INPUT RETURNS ascii LANGUAGE java AS 'return \"masked\";'");
+        String table = createTable(KEYSPACE, "CREATE TABLE %s (k int PRIMARY KEY, v ascii MASKED WITH " + function + "())");
+        createFunctionOverload(function, "blob", "CREATE FUNCTION %s (v blob) CALLED ON NULL INPUT RETURNS int LANGUAGE java AS 'return 0;'");
+        alterTable("ALTER TABLE %s ADD a int");
+        assertMaskIsRead(table);
+    }
+
+    @Test
+    public void testAlterTableAfterCommentOnType() throws Throwable
+    {
+        String type = createType("CREATE TYPE %s (a int)");
+        String function = createFunction(KEYSPACE, "int, " + type, "CREATE FUNCTION %s (v int, u " + type + ") CALLED ON NULL INPUT RETURNS int LANGUAGE java AS 'return 0;'");
+        String table = createTable(KEYSPACE, "CREATE TABLE %s (k int PRIMARY KEY, v int MASKED WITH " + function + "(null))");
+        schemaChange("COMMENT ON TYPE " + KEYSPACE + '.' + type + " IS 'commented'");
+        alterTable("ALTER TABLE %s ADD a int");
+        assertMaskIsRead(table);
+    }
+
+    private void assertMaskIsRead(String table) throws Throwable
+    {
+        ColumnIdentifier column = ColumnIdentifier.getInterned("v", false);
+        ColumnMask mask = Schema.instance.getTableMetadata(KEYSPACE, table).getColumn(column).getMask();
+
+        DataOutputBuffer out = new DataOutputBuffer();
+        ClusterMetadata.serializer.serialize(ClusterMetadata.current(), out, NodeVersion.CURRENT_METADATA_VERSION);
+        ClusterMetadata metadata = ClusterMetadata.serializer.deserialize(new DataInputBuffer(out.toByteArray()), NodeVersion.CURRENT_METADATA_VERSION);
+
+        ColumnMask read = metadata.schema.getTableMetadata(KEYSPACE, table).getColumn(column).getMask();
+        assertTrue(mask.function + " and " + read.function, ((UserFunction) read.function).typesMatch(mask.function.argTypes()));
     }
 
     private String createAddFunction() throws Throwable

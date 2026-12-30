@@ -32,6 +32,7 @@ import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.utils.ByteBufferUtil;
 
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 
 /**
@@ -95,11 +96,35 @@ public class ColumnMaskMetadataSnapshotTest extends TestBaseImpl
         }
     }
 
+    /**
+     * Tests that a node can restart from a snapshot if the function of a mask has an overload that also accepts the type
+     * of the masked column.
+     */
+    @Test
+    public void testRestartWithOverloadedFunction() throws Throwable
+    {
+        try (Cluster cluster = init(build(1)))
+        {
+            cluster.schemaChange(withKeyspace("CREATE FUNCTION %s.m (v text) CALLED ON NULL INPUT RETURNS ascii LANGUAGE java AS 'return \"masked\";'"));
+            cluster.schemaChange(withKeyspace("CREATE TABLE %s." + TABLE + " (k int PRIMARY KEY, v ascii MASKED WITH m())"));
+            cluster.schemaChange(withKeyspace("CREATE FUNCTION %s.m (v blob) CALLED ON NULL INPUT RETURNS int LANGUAGE java AS 'return 0;'"));
+
+            IInvokableInstance node = cluster.get(1);
+            node.nodetoolResult("cms", "snapshot").asserts().success();
+
+            node.shutdown().get();
+            node.startup();
+
+            assertEquals("text", node.callOnInstance(maskedType(KEYSPACE)));
+        }
+    }
+
     private static Cluster build(int nodeCount) throws IOException
     {
         return Cluster.build()
                       .withNodes(nodeCount)
-                      .withConfig(conf -> conf.set("dynamic_data_masking_enabled", "true"))
+                      .withConfig(conf -> conf.set("dynamic_data_masking_enabled", "true")
+                                              .set("user_defined_functions_enabled", "true"))
                       .start();
     }
 
@@ -152,6 +177,18 @@ public class ColumnMaskMetadataSnapshotTest extends TestBaseImpl
                     return false;
             }
             return true;
+        };
+    }
+
+    /**
+     * @return a task returning the type that the function masking the column {@code v} takes
+     */
+    private static SerializableCallable<String> maskedType(String keyspace)
+    {
+        String tableName = TABLE; // capture as a local, see snapshotMasksMatchCurrent
+        return () -> {
+            TableMetadata table = ClusterMetadata.current().schema.getKeyspaceMetadata(keyspace).tables.getNullable(tableName);
+            return table.getColumn(ByteBufferUtil.bytes("v")).getMask().function.argTypes().get(0).asCQL3Type().toString();
         };
     }
 }

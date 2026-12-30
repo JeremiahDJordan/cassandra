@@ -56,7 +56,6 @@ import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.cql3.WhereClause;
 import org.apache.cassandra.cql3.functions.Function;
 import org.apache.cassandra.cql3.functions.FunctionName;
-import org.apache.cassandra.cql3.functions.FunctionResolver;
 import org.apache.cassandra.cql3.functions.ScalarFunction;
 import org.apache.cassandra.cql3.functions.UDAggregate;
 import org.apache.cassandra.cql3.functions.UDFunction;
@@ -1879,7 +1878,7 @@ public final class SchemaKeyspace
                 argumentTypes.add(CQLTypeParser.parse(keyspace, argumentType, types));
             }
 
-            Function function = FunctionResolver.get(keyspace, functionName, argumentTypes, null, null, null, functions);
+            Function function = ColumnMask.findFunction(keyspace, functionName, argumentTypes, functions);
             if (function == null)
             {
                 throw new AssertionError(format("Unable to find masking function %s(%s) for column %s.%s.%s",
