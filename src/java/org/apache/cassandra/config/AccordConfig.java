@@ -311,6 +311,8 @@ public class AccordConfig
     public enum CatchupFallbackMode
     {
         IGNORE,
+        /** Go on until it succeeds. As {@link #IGNORE} on a node with ranges that have fewer than three replicas. */
+        CONTINUE,
         EXIT,
         REBOOTSTRAP,
         REBOOTSTRAP_AND_CATCHUP

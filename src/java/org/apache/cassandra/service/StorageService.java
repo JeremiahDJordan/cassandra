@@ -348,6 +348,7 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
     // Held by a drain instead of the monitor of this object, which a join holds until it ends. Otherwise a node that joins
     // couldn't be stopped.
     private final Object drainLock = new Object();
+    private volatile boolean isDrainRequested;
     private final List<Runnable> preShutdownHooks = new CopyOnWriteArrayList<>();
     private final List<Runnable> postShutdownHooks = new CopyOnWriteArrayList<>();
 
@@ -639,6 +640,23 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
     public boolean isGossipRunning()
     {
         return Gossiper.instance.isEnabled();
+    }
+
+    /**
+     * Unlike {@link #isShutdown()}, also true if a drain is waiting for the start
+     */
+    public boolean isStopRequested()
+    {
+        return isDrainRequested || isShutdown();
+    }
+
+    synchronized boolean startUnlessDrained(Runnable startClientTransports)
+    {
+        if (isStopRequested())
+            return false;
+
+        startClientTransports.run();
+        return true;
     }
 
     public synchronized void startNativeTransport()
@@ -4466,9 +4484,14 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
     /**
      * Shuts node off to writes, empties memtables and the commit log.
      */
-    public synchronized void drain() throws IOException, InterruptedException, ExecutionException
+    public void drain() throws IOException, InterruptedException, ExecutionException
     {
-        drain(false);
+        // a start holds our monitor, and can wait for the catchup of Accord until this is set
+        isDrainRequested = true;
+        synchronized (this)
+        {
+            drain(false);
+        }
     }
 
     /**
@@ -4823,6 +4846,9 @@ public class StorageService extends NotificationBroadcasterSupport implements IE
 
         if (isShutdown()) // do not rely on operationMode in case it gets changed to decommissioned or other
             throw new IllegalStateException(String.format("Unable to start %s because the node was drained.", service));
+
+        if (isDrainRequested)
+            throw new IllegalStateException(String.format("Unable to start %s because the node is about to be drained.", service));
 
         if (!isNormal() && joinRing) // if the node is not joining the ring, it is gossipping-only member which is in STARTING state forever
             throw new IllegalStateException(String.format("Unable to start %s because the node is not in the normal state.", service));

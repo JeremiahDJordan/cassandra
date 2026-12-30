@@ -183,6 +183,11 @@ public class AccordNodeInfos implements MetadataValue<AccordNodeInfos>
             return 0 != (encodedStatus & STALE_BIT);
         }
 
+        public Ready ready()
+        {
+            return Ready.VALUES[(int) ((encodedStatus & READY_SHIFTED_MASK) >>> READY_SHIFT)];
+        }
+
         public boolean is(Ready ready)
         {
             return (encodedStatus & READY_SHIFTED_MASK) == (ready.ordinal() << READY_SHIFT);

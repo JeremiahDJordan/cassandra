@@ -959,6 +959,10 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
             FBUtilities.getBroadcastAddressAndPort().getPort() != broadcastAddress().getPort())
             throw new IllegalStateException(String.format("%s != %s", FBUtilities.getBroadcastAddressAndPort(), broadcastAddress()));
 
+        // the rest needs the network, which a node that is drained during its start has shut down
+        if (StorageService.instance.isStopRequested())
+            return;
+
         if (!gossipMode)
             ClusterMetadataService.instance().processor().fetchLogAndWait();
 

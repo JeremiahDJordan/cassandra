@@ -97,6 +97,34 @@ to start although it has been rebuilt.
 was marked by mistake, and was up and connected to the others all the time since then. If it is run where a node looks down that is
 up, the others don't ask this node for its vote until it has been stopped and rebuilt. `--force` doesn't undo that.
 
+=== Nodes that start
+
+A node that starts waits until Accord has caught up with the transactions that it missed while it was down.
+`accord.catchup_on_start_fail_latency` limits this, 15 minutes by default. `accord.catchup_on_start_on_timeout` tells what happens
+after that:
+
+* `IGNORE`, the default: the node serves clients. Transactions through it can time out until it has caught up.
+* `CONTINUE`: the node goes on until it has caught up. Before that, it takes part in the transactions of other nodes, but serves no
+clients, also none that only use tables without transactions. This also applies if the catch-up fails with an error, unless
+`accord.catchup_on_start_on_error` is set to something other than `IGNORE`. On a node with ranges that have fewer than three replicas,
+`CONTINUE` is the same as `IGNORE`.
+* `REBOOTSTRAP`: the node rebuilds the state of Accord from the other replicas. This needs a quorum of them.
+* `EXIT`: the start fails.
+
+With `CONTINUE`, the node logs a warning after the limit and every few minutes from then on. It shows how many transactions the node
+knows of and still has to fetch, and which nodes are down. The number can also rise for a while, as clients of other nodes go on
+writing and the node learns of more transactions that it has missed:
+
+* If too few replicas are up, start them. The node goes on by itself.
+* If the replicas are up, but the node doesn't catch up and the number hasn't gone down for a long time, restart the node with `REBOOTSTRAP` and a short
+`accord.catchup_on_start_fail_latency`, such as `10s`. Set both back after the start.
+* If a quorum of the replicas is lost, restart the node with `IGNORE`. Tables without transactions can be used again then.
+
+`nodetool drain` and a normal stop of the node end the wait. After `nodetool drain`, stop the node. `nodetool` works during the wait,
+except for `enablebinary`, `enablegossip`, `join`, `enableautocompaction`, `enablehandoff` and `disablehandoff`, which wait for the
+end of the start. If JMX uses the roles of Cassandra for the login, `nodetool` can't log in before the start has ended. Stop the
+process as usual then.
+
 === Table parameters
 
 `transactional++_++mode` can be set when a table is created

@@ -3118,6 +3118,16 @@ storage_compatibility_mode: HCD_2
 #
 #  # how quickly the fast path is reconfigured when nodes go up/down
 #  fast_path_update_delay: 5s
+#
+#  # What a node that starts does if Accord hasn't caught up with the transactions that it missed after
+#  # catchup_on_start_fail_latency.
+#  # IGNORE: serve clients anyway. Transactions through this node and reads from it can fail until it has caught up.
+#  # CONTINUE: go on until it has caught up, and serve no clients before. It logs a warning every few minutes. With
+#  #   ranges that have fewer than three replicas, it does the same as IGNORE.
+#  # REBOOTSTRAP: rebuild the state of Accord from the other replicas.
+#  # EXIT: stop the node.
+#  catchup_on_start_on_timeout: IGNORE
+#  catchup_on_start_fail_latency: 900s
 
 # Prevents preparing a repair session or beginning a repair streaming session if pending compactions is over
 # the given value.  Defaults to disabled.

@@ -43,6 +43,7 @@ import org.apache.cassandra.Util;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
+import org.apache.cassandra.distributed.api.Feature;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.api.IMessage;
 import org.apache.cassandra.distributed.api.IMessageFilters.Filter;
@@ -77,7 +78,7 @@ import static org.junit.Assert.assertTrue;
 @RequiresClusterMetadataService
 public class AccordRestartCatchupTest extends TestBaseImpl
 {
-    private static final int KEYS = 20;
+    static final int KEYS = 20;
 
     @Test
     public void testRestartOfOnlyReplica() throws Throwable
@@ -108,6 +109,8 @@ public class AccordRestartCatchupTest extends TestBaseImpl
             write(cluster, 1);
             List<Filter> undecided = replicas > 1 ? writeWithoutDecision(cluster, 2) : Collections.emptyList();
 
+            if (replicas > 2)
+                cluster.forEach(node -> node.config().set("accord.catchup_on_start_on_timeout", "CONTINUE"));
             restart(cluster, undecided, restarted);
             assertSameValues(cluster);
 
@@ -250,16 +253,16 @@ public class AccordRestartCatchupTest extends TestBaseImpl
         });
     }
 
-    private static Cluster startCluster(int replicas) throws IOException
+    static Cluster startCluster(int replicas) throws IOException
     {
         return startCluster(replicas, replicas);
     }
 
-    private static Cluster startCluster(int nodes, int replicas) throws IOException
+    static Cluster startCluster(int nodes, int replicas, Feature... features) throws IOException
     {
         return init(Cluster.build(nodes)
                            .withoutVNodes()
-                           .withConfig(c -> c.with(NETWORK, GOSSIP)
+                           .withConfig(c -> c.with(NETWORK, GOSSIP).with(features)
                                              .set("accord.recover_syncpoint", "5s")
                                              .set("accord.catchup_on_start_fail_latency", "90s"))
                            .start(), replicas);
@@ -316,7 +319,7 @@ public class AccordRestartCatchupTest extends TestBaseImpl
         return values;
     }
 
-    private static Future<?> startAsync(IInvokableInstance node)
+    static Future<?> startAsync(IInvokableInstance node)
     {
         AsyncPromise<Void> promise = new AsyncPromise<>();
         new Thread(() -> {
@@ -333,12 +336,12 @@ public class AccordRestartCatchupTest extends TestBaseImpl
         return promise;
     }
 
-    private static void createTable(Cluster cluster)
+    static void createTable(Cluster cluster)
     {
         cluster.schemaChange(withKeyspace("CREATE TABLE %s.tbl (k int PRIMARY KEY, v int) WITH transactional_mode='full'"));
     }
 
-    private static void write(Cluster cluster, int v)
+    static void write(Cluster cluster, int v)
     {
         for (int k = 0; k < KEYS; k++)
             cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.tbl (k, v) VALUES (?, ?)"), ConsistencyLevel.QUORUM, k, v);

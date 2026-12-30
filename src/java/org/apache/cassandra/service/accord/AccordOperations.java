@@ -42,6 +42,7 @@ import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.service.accord.topology.AccordDecommission;
 import org.apache.cassandra.service.accord.topology.AccordNodeInfos;
+import org.apache.cassandra.service.accord.topology.AccordNodeInfos.AccordNodeInfo;
 import org.apache.cassandra.service.accord.topology.AccordNodeInfos.AccordNodeInfo.Delta;
 import org.apache.cassandra.service.accord.topology.AccordTopology;
 import org.apache.cassandra.tcm.ClusterMetadata;
@@ -87,6 +88,8 @@ public class AccordOperations implements AccordOperationsMBean
         info.put("EPOCH", Long.toString(metadata.epoch.getEpoch()));
         String staleReplicas = metadata.accordNodeInfos.stale().stream().sorted().map(Object::toString).collect(Collectors.joining(","));
         info.put("STALE_REPLICAS", staleReplicas);
+        AccordNodeInfo self = metadata.accordNodeInfos.getOrDefault(AccordTopology.tcmIdToAccord(metadata.myNodeId()));
+        info.put("LOCAL_STATUS", DatabaseDescriptor.getAccordTransactionsEnabled() ? self.status() + ", " + self.ready() : "Accord is disabled");
         return info;
     }
 

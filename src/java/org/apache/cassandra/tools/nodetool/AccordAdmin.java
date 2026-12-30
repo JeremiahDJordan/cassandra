@@ -56,6 +56,7 @@ public class AccordAdmin extends AbstractCommand
             output.out.printf("Accord Service:%n");
             output.out.printf("Epoch: %s%n", info.get("EPOCH"));
             output.out.printf("Stale Replicas: %s%n", info.get("STALE_REPLICAS"));
+            output.out.printf("Status of this node: %s%n", info.get("LOCAL_STATUS"));
         }
     }
 

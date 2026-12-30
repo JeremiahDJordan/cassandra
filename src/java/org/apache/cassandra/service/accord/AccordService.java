@@ -68,6 +68,7 @@ import accord.impl.RequestCallbacks;
 import accord.impl.SizeOfIntersectionSorter;
 import accord.impl.progresslog.DefaultProgressLog;
 import accord.impl.progresslog.DefaultProgressLogs;
+import accord.impl.progresslog.Progress;
 import accord.local.BootstrapReason;
 import accord.local.Catchup;
 import accord.local.Catchup.Unsuccessful;
@@ -131,6 +132,7 @@ import org.apache.cassandra.db.lifecycle.View;
 import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.RequestExecutionException;
+import org.apache.cassandra.gms.FailureDetector;
 import org.apache.cassandra.journal.Descriptor;
 import org.apache.cassandra.journal.Params;
 import org.apache.cassandra.journal.RecordPointer;
@@ -150,6 +152,7 @@ import org.apache.cassandra.repair.SharedContext;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.service.accord.AccordKeyspace.AccordColumnFamilyStores;
 import org.apache.cassandra.service.accord.TimeOnlyRequestBookkeeping.LatencyRequestBookkeeping;
 import org.apache.cassandra.service.accord.api.AccordAgent;
@@ -216,6 +219,7 @@ import static accord.local.BootstrapReason.CATCHUP;
 import static accord.local.BootstrapReason.GAIN_OWNERSHIP;
 import static accord.local.BootstrapReason.LOG_CORRUPTED;
 import static accord.local.BootstrapReason.LOG_INCOMPLETE;
+import static accord.local.ExecutionContext.Empty;
 import static accord.local.durability.DurabilityService.SyncLocal.NoLocal;
 import static accord.local.durability.DurabilityService.SyncReadable.UnknownReadable;
 import static accord.local.durability.DurabilityService.SyncRemote.All;
@@ -226,6 +230,7 @@ import static accord.primitives.Txn.Kind.ExclusiveSyncPoint;
 import static accord.primitives.Txn.Kind.Write;
 import static accord.primitives.TxnId.MediumPath.NoMediumPath;
 import static accord.primitives.TxnId.MediumPath.TrackStable;
+import static java.util.concurrent.TimeUnit.DAYS;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.MINUTES;
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
@@ -233,7 +238,9 @@ import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.apache.cassandra.concurrent.ExecutorFactory.Global.executorFactory;
 import static org.apache.cassandra.concurrent.ExecutorFactory.SimulatorThreadTag.JOB;
 import static org.apache.cassandra.concurrent.ExecutorFactory.SystemThreadTag.DAEMON;
+import static org.apache.cassandra.config.AccordConfig.CatchupFallbackMode.CONTINUE;
 import static org.apache.cassandra.config.AccordConfig.CatchupFallbackMode.EXIT;
+import static org.apache.cassandra.config.AccordConfig.CatchupFallbackMode.IGNORE;
 import static org.apache.cassandra.config.AccordConfig.CatchupFallbackMode.REBOOTSTRAP;
 import static org.apache.cassandra.config.AccordConfig.CatchupFallbackMode.REBOOTSTRAP_AND_CATCHUP;
 import static org.apache.cassandra.config.AccordConfig.JournalConfig.ReplayMode.REBOOTSTRAP_INCOMPLETE;
@@ -362,6 +369,8 @@ public class AccordService implements IAccordService, Shutdownable
         ProtocolModifiers.Configure.setFastReadExecution(MAY_BYPASS_SAFESTORE);
         ProtocolModifiers.Configure.setFastWriteExecution(MAY_BYPASS_SAFESTORE);
     }
+
+    private static final int CATCHUP_RETRY_SECONDS = 10;
 
     private enum State { INIT, STARTING, STARTED, STOPPED, SHUTTING_DOWN, SHUTDOWN }
 
@@ -1085,7 +1094,8 @@ public class AccordService implements IAccordService, Shutdownable
         }
         // trigger catchup only after our progress mechanisms are initialised
         catchup();
-        nodeStatusCoordinator.declareStarted(READY);
+        if (!isStopRequested())
+            nodeStatusCoordinator.declareStarted(READY);
     }
 
     // the bootstrap state is no substitute, as it is COMPLETED before a node that is joining becomes a member
@@ -1110,17 +1120,22 @@ public class AccordService implements IAccordService, Shutdownable
             node.commandStores().forAllUnsafe(commandStore -> ((DefaultProgressLog)commandStore.unsafeProgressLog()).setMode(CATCH_UP));
             try
             {
-                CatchupFallbackMode onError = config.catchup_on_start_on_error;
-                CatchupFallbackMode onTimeout = config.catchup_on_start_on_timeout;
+                CatchupFallbackMode onError = supportedFallbackMode(config.catchup_on_start_on_error);
+                CatchupFallbackMode onTimeout = supportedFallbackMode(config.catchup_on_start_on_timeout);
+                if (onTimeout == CONTINUE && onError == IGNORE)
+                    onError = CONTINUE;
 
                 long maxLatencyNanos = config.catchup_on_start_fail_latency.toNanoseconds();
                 int attempts = 1;
+                UnlimitedCatchup unlimited = new UnlimitedCatchup(maxLatencyNanos);
                 while (true)
                 {
                     logger.info("Catchup with quorum...");
                     long start = nanoTime();
                     long failAt = start + maxLatencyNanos;
-                    Future<Unsuccessful> f = toFuture(Catchup.catchup(node, failAt, NANOSECONDS));
+                    Future<Unsuccessful> f = toFuture(Catchup.catchup(node, onTimeout == CONTINUE ? start + DAYS.toNanos(1) : failAt, NANOSECONDS));
+                    if (onTimeout == CONTINUE && !unlimited.await(f))
+                        return;
 
                     Unsuccessful result = null;
                     if (f.awaitUntilThrowUncheckedOnInterrupt(failAt))
@@ -1133,6 +1148,11 @@ public class AccordService implements IAccordService, Shutdownable
                             switch (onError)
                             {
                                 default: throw new UnhandledEnum(onError);
+                                case CONTINUE:
+                                    logger.error("Could not catchup with peers; retrying", failed);
+                                    if (!unlimited.awaitRetry())
+                                        return;
+                                    continue;
                                 case EXIT:
                                     logger.error("Could not catchup with peers; exiting", failed);
                                     throw new RuntimeException("Could not catchup with peers", failed);
@@ -1168,6 +1188,11 @@ public class AccordService implements IAccordService, Shutdownable
                     switch (onTimeout)
                     {
                         default: throw new UnhandledEnum(onTimeout);
+                        case CONTINUE:
+                            logger.warn("Catchup was incomplete for {}; retrying", result.ranges);
+                            if (!unlimited.awaitRetry())
+                                return;
+                            continue;
                         case EXIT:
                             if (result == null) logger.error("Catchup timed out; aborting after {} attempts and shutting down", attempts);
                             else logger.error("Catchup was incomplete for {}; aborting after {} attempts and shutting down", result.ranges, attempts);
@@ -1200,9 +1225,114 @@ public class AccordService implements IAccordService, Shutdownable
         }
     }
 
-    private static CatchupFallbackMode rebootstrapFallbackMode(AccordConfig config)
+    /**
+     * Waits for a catchup however long it takes, and once it has taken longer than the limit, reports from time to time how far it is
+     */
+    private class UnlimitedCatchup
     {
-        CatchupFallbackMode mode = config.catchup_on_start_on_rebootstrap_fallback;
+        final long start = nanoTime();
+        final long reportInterval;
+        long reportAt;
+        String prevMissing;
+
+        UnlimitedCatchup(long maxLatencyNanos)
+        {
+            reportInterval = Math.min(MINUTES.toNanos(5), Math.max(MINUTES.toNanos(1), maxLatencyNanos));
+            reportAt = start + maxLatencyNanos;
+        }
+
+        /**
+         * @return false if the node is stopped or drained
+         */
+        boolean await(Future<Unsuccessful> catchup)
+        {
+            while (!catchup.awaitUntilThrowUncheckedOnInterrupt(nanoTime() + SECONDS.toNanos(1)))
+            {
+                if (isStopRequested())
+                    return false;
+                maybeReport();
+            }
+            return !isStopRequested();
+        }
+
+        /**
+         * @return false if the node is stopped or drained
+         */
+        boolean awaitRetry()
+        {
+            for (int i = 0; i < CATCHUP_RETRY_SECONDS && !isStopRequested(); ++i)
+            {
+                maybeReport();
+                Uninterruptibles.sleepUninterruptibly(1, SECONDS);
+            }
+            return !isStopRequested();
+        }
+
+        private void maybeReport()
+        {
+            if (nanoTime() - reportAt < 0)
+                return;
+
+            String missing = countMissing();
+            List<InetAddressAndPort> down = new ArrayList<>();
+            for (InetAddressAndPort endpoint : ClusterMetadata.current().directory.allJoinedEndpoints())
+            {
+                if (!FailureDetector.instance.isAlive(endpoint))
+                    down.add(endpoint);
+            }
+            logger.warn("Accord has been catching up for {}s, and this node doesn't serve clients until it has caught up. Transactions that it knows of and still has to fetch, " +
+                        "counted per command store: {}{}. Nodes that are down: {}. If too few replicas are up, start them. If this doesn't get on for long although they are up, " +
+                        "restart this node with accord.catchup_on_start_on_timeout: REBOOTSTRAP and a short accord.catchup_on_start_fail_latency. If a quorum of the replicas is lost, restart it with IGNORE instead.",
+                        NANOSECONDS.toSeconds(nanoTime() - start), missing, prevMissing == null ? "" : " (" + prevMissing + " in the last message)", down);
+            prevMissing = missing;
+            reportAt = nanoTime() + reportInterval;
+        }
+
+        private String countMissing()
+        {
+            List<AsyncChain<Integer>> chains = new ArrayList<>();
+            for (CommandStore commandStore : node.commandStores().all())
+            {
+                chains.add(commandStore.chain((Empty) () -> "Report catchup", safeStore -> {
+                    int count = 0;
+                    DefaultProgressLog.ImmutableView view = ((DefaultProgressLog) commandStore.unsafeProgressLog()).immutableView();
+                    while (view.advance())
+                    {
+                        if (view.waitingProgress() != Progress.NoneExpected)
+                            ++count;
+                    }
+                    return count;
+                }));
+            }
+            Future<Integer> count = toFuture(AsyncChains.reduce(chains, Integer::sum, 0));
+            return count.awaitUntilThrowUncheckedOnInterrupt(nanoTime() + SECONDS.toNanos(10)) && count.isSuccess() ? count.getNow().toString() : "unknown";
+        }
+    }
+
+    private boolean isStopRequested()
+    {
+        return state.compareTo(State.STOPPED) >= 0 || StorageService.instance.isStopRequested();
+    }
+
+    private CatchupFallbackMode supportedFallbackMode(CatchupFallbackMode mode)
+    {
+        if (mode != CONTINUE)
+            return mode;
+
+        for (Shard shard : node.topology().current().shards())
+        {
+            if (shard.contains(node.id()) && shard.nodes.size() - shard.hardRemoved.size() < 3)
+            {
+                logger.warn("Converting {} to {} for the catchup, as {} has fewer than three replicas and may not be able to catch up", mode, IGNORE, shard.range);
+                return IGNORE;
+            }
+        }
+        return mode;
+    }
+
+    private CatchupFallbackMode rebootstrapFallbackMode(AccordConfig config)
+    {
+        CatchupFallbackMode mode = supportedFallbackMode(config.catchup_on_start_on_rebootstrap_fallback);
         if (mode == REBOOTSTRAP_AND_CATCHUP)
         {
             CatchupFallbackMode newMode = EXIT;

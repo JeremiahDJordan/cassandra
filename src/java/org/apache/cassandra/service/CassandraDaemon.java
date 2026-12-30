@@ -891,7 +891,8 @@ public class CassandraDaemon
             return;
         }
 
-        startClientTransports();
+        if (!StorageService.instance.startUnlessDrained(this::startClientTransports))
+            logger.warn("Not starting client transports, as the node has been drained");
     }
 
     private void startClientTransports()
