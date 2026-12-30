@@ -20,9 +20,12 @@ package org.apache.cassandra.service.accord.execution;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.Assert;
 import org.junit.Test;
+import org.mockito.MockSettings;
 
 import accord.local.Command;
 import accord.local.ExecutionContext;
@@ -44,6 +47,7 @@ import static org.junit.Assert.fail;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.withSettings;
 
 public class AccordCacheEntryTest
 {
@@ -211,8 +215,13 @@ public class AccordCacheEntryTest
      */
     private static SafeTask<?> fifoClaim(String name, long fifoAt)
     {
-        SafeTask<?> task = mock(SafeTask.class);
-        ExecutionContext context = mock(ExecutionContext.class);
+        return fifoClaim(name, fifoAt, withSettings());
+    }
+
+    private static SafeTask<?> fifoClaim(String name, long fifoAt, MockSettings settings)
+    {
+        SafeTask<?> task = mock(SafeTask.class, settings);
+        ExecutionContext context = mock(ExecutionContext.class, settings);
         when(context.executionKind()).thenReturn(ExecutionKind.OTHER);
         when(task.executionContext()).thenReturn(context);
         when(task.toString()).thenReturn(name);
@@ -358,6 +367,54 @@ public class AccordCacheEntryTest
 
         entry.remove(t1, false, AccordCacheEntryQueue.RemoveMode.IF_PRESENT);
         assertUnclaimed(entry);
+    }
+
+    /**
+     * The holder of the lock checks that it has it without the executor's lock, while other tasks join and leave the queue.
+     */
+    @Test
+    public void holderSeesItsLockWhileOthersQueue() throws InterruptedException
+    {
+        CacheEntry entry = loadedEntry();
+        // these mocks don't record their calls, which would fill the heap
+        SafeTask<?> holder = fifoClaim("holder", 1, withSettings().stubOnly());
+        SafeTask<?> t1 = fifoClaim("t1", 2, withSettings().stubOnly()), t2 = fifoClaim("t2", 3, withSettings().stubOnly());
+
+        entry.addFifo(holder);
+        entry.lockExclusive(holder, LockMode.HOLD_QUEUE);
+
+        AtomicBoolean done = new AtomicBoolean();
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        Thread checker = new Thread(() -> {
+            try
+            {
+                while (!done.get())
+                    assertTrue(entry.isLockedBy(holder));
+            }
+            catch (Throwable t)
+            {
+                failure.set(t);
+            }
+        });
+        checker.start();
+
+        try
+        {
+            for (int i = 0; i < 20_000 && failure.get() == null; i++)
+            {
+                entry.addFifo(t1);
+                entry.addFifo(t2);
+                entry.remove(t1, false, AccordCacheEntryQueue.RemoveMode.IF_PRESENT);
+                entry.remove(t2, false, AccordCacheEntryQueue.RemoveMode.IF_PRESENT);
+            }
+        }
+        finally
+        {
+            done.set(true);
+            checker.join();
+        }
+        if (failure.get() != null)
+            throw new AssertionError(failure.get());
     }
 
     /**
