@@ -902,10 +902,53 @@ public class RowIndexTest extends JsonIndexTester
             beforeAndAfterFlush(() -> {
                 assertReads(30, "{\"sort\": {\"price\": 1}}", 1999, 0, 1);
                 assertReads(30, "{\"sort\": {\"price\": -1}}", 1998, 1997, 1996);
+                assertReads(30, "{\"sort\": {\"price\": 1, \"id\": -1}}", 1999, 0, 1);
+                assertReads(30, "{\"sort\": {\"price\": 1, \"title\": 1}}", 1999, 0, 1);
                 assertReads(30, "{\"filter\": {\"price\": {\"$exists\": true}}, \"sort\": {\"price\": 1}}", 0, 1, 2);
                 assertReads(30, "{\"filter\": {\"price\": {\"$gt\": 1500}}, \"sort\": {\"price\": 1}}", 1501, 1502, 1503);
                 assertReads(60, "{\"filter\": {\"price\": {\"$lt\": 250}}, \"sort\": {\"$search\": {\"query\": \"red\", \"path\": [\"title\", \"body\"]}}}", (Integer[]) null);
             });
+        }
+    }
+
+    /**
+     * The place comes from columns that can have a part in each SSTable, of which many have a value.
+     */
+    @Test
+    public void testReadsForPlacesInSeveralColumns() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, b int, title text, body text, nums list<int>)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "' WITH OPTIONS = {'text_paths': 'title, body'}");
+        int rows = 4000;
+        for (int part = 0; part < 2; part++)
+        {
+            for (int id = part; id < rows; id += 2)
+                execute("INSERT INTO %s (id, b, title, body, nums) VALUES (?, 0, 'red', 'fox', ?)", id, list(id, 1));
+            flush();
+        }
+        for (int id = 0; id < rows; id += 4)
+            execute("UPDATE %s SET b = 1 WHERE id = ?", id);
+        // these can have another place than each of their parts
+        execute("UPDATE %s SET title = 'blue' WHERE id = 17");
+        execute("UPDATE %s SET nums = nums + [5] WHERE id = 18");
+        execute("UPDATE %s SET nums = [-7] WHERE id = 20");
+        int before = DividedRows.minMatches;
+        try
+        {
+            beforeAndAfterFlush(() -> {
+                for (int minMatches : new int[]{ 4096, 100 })
+                {
+                    DividedRows.minMatches = minMatches;
+                    assertReads(60, "{\"sort\": {\"$search\": {\"query\": \"red fox\", \"path\": [\"title\", \"body\"]}}}", (Integer[]) null);
+                    assertReads(60, "{\"filter\": {\"b\": {\"$gte\": 0}}, \"sort\": {\"nums.0\": 1}}", 20, 0, 1, 2);
+                    assertReads(60, "{\"sort\": {\"nums.0\": -1}}", rows - 1, rows - 2);
+                }
+            });
+        }
+        finally
+        {
+            DividedRows.minMatches = before;
         }
     }
 
@@ -961,6 +1004,25 @@ public class RowIndexTest extends JsonIndexTester
             DatabaseDescriptor.setReadRpcTimeout(read);
             DatabaseDescriptor.setRangeRpcTimeout(range);
         }
+    }
+
+    /**
+     * The part with the deletion isn't a document, so it has no place in the sort.
+     */
+    @Test
+    public void testSortWithPartThatOnlyDeletes() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, m map<text, int>)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        execute("INSERT INTO %s (id, a) VALUES (1, 1)");
+        execute("INSERT INTO %s (id, a) VALUES (2, 1)");
+        flush();
+        execute("DELETE m['x'] FROM %s WHERE id = 1");
+        beforeAndAfterFlushAndCompaction(() -> {
+            assertRows(search("{\"filter\": {\"a\": 1}, \"sort\": {\"m.x\": 1, \"id\": 1}}"), row(1), row(2));
+            assertRows(search("{\"filter\": {\"a\": 1}, \"sort\": {\"m.x\": 1, \"a\": 1, \"id\": 1}}"), row(1), row(2));
+        });
     }
 
     /**

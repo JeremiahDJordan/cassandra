@@ -254,8 +254,9 @@ final class JsonSortedEntries extends BatchedEntries
         boolean isLast = hits.size() < batch;
         if (fields != null)
         {
+            Set<Hit> withoutPlace = withoutPlace(hits);
             for (Hit hit : hits)
-                if (JsonIndexView.isIn(ranges, hit.key.partitionKey))
+                if (JsonIndexView.isIn(ranges, hit.key.partitionKey) && !withoutPlace.contains(hit))
                     found.add(hit.found(expression.compact(hit.value)));
             if (isLast)
                 isOver = true;
@@ -298,25 +299,59 @@ final class JsonSortedEntries extends BatchedEntries
      */
     private Set<Hit> withoutPlace(List<Hit> hits) throws IOException
     {
-        String place = group.index.pathOfPlace(expression.query().sort());
-        if (place == null || filter.divided() == null)
+        if (filter.divided() == null)
             return Collections.emptySet();
         List<Hit> missing = new ArrayList<>();
         for (Hit hit : hits)
         {
-            if (hit.value == null)
+            if (isMissing(hit))
                 missing.add(hit);
         }
         if (missing.isEmpty())
             return Collections.emptySet();
         List<RowKey> keys = new ArrayList<>(missing.size());
+        List<JsonIndexView.Source> sources = new ArrayList<>(missing.size());
         for (Hit hit : missing)
+        {
             keys.add(hit.key);
-        BitSet withValue = filter.divided().haveValue(keys, place);
+            sources.add(hit.source);
+        }
+        List<String> columns = columnsOfPlace();
+        BitSet left = columns != null ? filter.divided().havePlaceElsewhere(keys, sources, columns) : filter.divided().haveValue(keys, pathsOfPlace());
         Set<Hit> withoutPlace = Collections.newSetFromMap(new IdentityHashMap<>());
-        for (int i = withValue.nextSetBit(0); i >= 0; i = withValue.nextSetBit(i + 1))
+        for (int i = left.nextSetBit(0); i >= 0; i = left.nextSetBit(i + 1))
             withoutPlace.add(missing.get(i));
         return withoutPlace;
+    }
+
+    /**
+     * @return the paths of the sort without columns of the key
+     */
+    private List<String> pathsOfPlace()
+    {
+        List<String> paths = new ArrayList<>();
+        for (SortOrder.Field field : expression.query().sort().fields())
+        {
+            if (!cfs.metadata().getColumn(ColumnIdentifier.getInterned(EscapedPaths.split(field.path).get(0), true)).isPrimaryKeyColumn())
+                paths.add(field.path);
+        }
+        return paths;
+    }
+
+    /**
+     * @return whether the part of the row lacks one of the values that give its place
+     */
+    private boolean isMissing(Hit hit)
+    {
+        if (fields == null || hit.value == null)
+            return hit.value == null;
+        byte[][] values = fields.split(hit.value);
+        for (int i = 0; i < values.length; i++)
+        {
+            if (fields.fields().get(i).keyColumn == null && typedValue(values[i]) == null)
+                return true;
+        }
+        return false;
     }
 
     /**

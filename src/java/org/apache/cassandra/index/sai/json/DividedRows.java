@@ -20,17 +20,20 @@ import java.io.Closeable;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.TreeMap;
 import java.util.function.Supplier;
 import javax.annotation.Nullable;
 
 import com.carrotsearch.hppc.IntArrayList;
-import com.carrotsearch.hppc.IntIntHashMap;
 import com.carrotsearch.hppc.LongArrayList;
 import com.carrotsearch.hppc.LongHashSet;
-import com.carrotsearch.hppc.LongIntHashMap;
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.primitives.Ints;
 
 import org.apache.cassandra.index.json.RowKey;
 import org.apache.cassandra.index.json.model.EscapedPaths;
@@ -43,6 +46,7 @@ import org.apache.cassandra.index.sai.disk.json.MemorySearch;
 import org.apache.cassandra.index.sai.disk.json.RowSearch;
 import org.apache.cassandra.index.sai.disk.json.SegmentCondition;
 import org.apache.cassandra.index.sai.disk.json.SegmentReader;
+import org.apache.cassandra.io.util.FileUtils;
 import org.apache.lucene.search.DocIdSetIterator;
 
 /**
@@ -53,9 +57,9 @@ final class DividedRows
 {
     /** A condition that matches more than one row of so many in a source is left to the read, as finding its rows would take longer than the search. */
     private static final int ROWS_FOR_A_MATCH = 64;
-    private static final int MIN_MATCHES = 4096;
+    @VisibleForTesting
+    static volatile int minMatches = 4096;
     private static final int ROWS_BETWEEN_CHECKS = 1024;
-    private static final int SEVERAL = -1;
     /** About what each match takes until its rows in all sources are found. */
     private static final int BYTES_OF_A_MATCH = 64;
 
@@ -189,7 +193,7 @@ final class DividedRows
 
         private boolean contains(int row) throws IOException
         {
-            return inMemory != null && inMemory.contains(row) || onDisk != null && onDisk.contains(row);
+            return firstFrom(row) == row;
         }
 
         /**
@@ -329,14 +333,16 @@ final class DividedRows
         if (sources.get(source) instanceof JsonIndexView.Shard)
         {
             RowIterator found = view.searchedShard(source - view.segments().size()).rows(List.of(condition), true, work).iterator();
-            SharedInMemory.Walk divided = new SharedInMemory.Walk(inMemory.get(source));
-            for (int row = found.next(); row != RowIterator.END; row = found.next())
+            try (Walk divided = new Walk(source))
             {
-                if (!divided.contains(row))
-                    continue;
-                matches.add(token(source, row), place(source, row));
-                if ((matches.tokens.size() & ROWS_BETWEEN_CHECKS - 1) == 0 && !work.tryHold(temporary, condition, (long) BYTES_OF_A_MATCH * (matches.tokens.size() + ROWS_BETWEEN_CHECKS)))
-                    return false;
+                for (int row = found.next(); row != RowIterator.END; row = found.next())
+                {
+                    if (!divided.contains(row))
+                        continue;
+                    matches.add(token(source, row), place(source, row));
+                    if ((matches.tokens.size() & ROWS_BETWEEN_CHECKS - 1) == 0 && !work.tryHold(temporary, condition, (long) BYTES_OF_A_MATCH * (matches.tokens.size() + ROWS_BETWEEN_CHECKS)))
+                        return false;
+                }
             }
             return true;
         }
@@ -345,30 +351,40 @@ final class DividedRows
         int[] ranges = segment.rowsIn(work);
         if (ranges.length == 0)
             return true;
-        int limit = Math.max(MIN_MATCHES, segment.rowCount() / ROWS_FOR_A_MATCH);
-        int count = 0;
+        int limit = Math.max(minMatches, segment.rowCount() / ROWS_FOR_A_MATCH);
         int[] batch = new int[1024];
         IntArrayList rows = new IntArrayList();
-        try (Walk divided = new Walk(source); RowSearch search = RowSearch.open(segment.reader, segment, List.of(condition), ranges, true, work))
+        try (ListedRows divided = listed(source); RowSearch search = search(segment, divided, condition, ranges))
         {
             for (int size = search.next(batch); size > 0; size = search.next(batch))
             {
-                count += size;
-                if (count > limit)
+                if (rows.size() + size > limit || !work.tryHold(temporary, condition, (long) BYTES_OF_A_MATCH * (matches.tokens.size() + rows.size() + size)))
                     return false;
-                for (int i = 0; i < size; i++)
-                {
-                    if (divided.contains(batch[i]))
-                        rows.add(batch[i]);
-                }
-                if (!work.tryHold(temporary, condition, (long) BYTES_OF_A_MATCH * (matches.tokens.size() + rows.size())))
-                    return false;
+                rows.add(batch, 0, size);
             }
         }
         work.spend(SearchSteps.ROW_TESTED * rows.size());
         for (int i = 0; i < rows.size(); i++)
             matches.add(token(source, rows.get(i)), place(source, rows.get(i)));
         return true;
+    }
+
+    /**
+     * @return the rows of a segment that are divided and can match, as far as that is known
+     */
+    private ListedRows listed(int source) throws IOException
+    {
+        return candidates == null ? new AllOfSegment(source) : ListedRows.ofRuns(runs(candidates[source]), view.segments().get(source).rowCount());
+    }
+
+    /**
+     * Begins with what has fewer rows, as a few divided ones mustn't cost a walk through all that match, or the other way round.
+     */
+    private RowSearch search(JsonIndexView.Segment segment, ListedRows divided, SegmentCondition condition, int[] ranges) throws IOException
+    {
+        // a condition that is only such a list stands for the ranges themselves
+        SegmentCondition isDivided = SegmentCondition.union(List.of(SegmentCondition.rows(Collections.singletonMap(segment.reader, () -> divided), Collections.emptyMap())));
+        return RowSearch.open(segment.reader, segment, List.of(isDivided, condition), ranges, true, work);
     }
 
     private static long place(int source, int row)
@@ -440,7 +456,7 @@ final class DividedRows
                 continue;
             }
             JsonIndexView.Segment segment = (JsonIndexView.Segment) sources.get(source);
-            ListedRows known = candidates == null ? null : ListedRows.ofRuns(runs(candidates[source]), segment.rowCount());
+            ListedRows known = candidates == null ? null : listed(source);
             lists.put(segment.reader, () -> known != null ? known : new AllOfSegment(source));
         }
         return SegmentCondition.rows(lists, rows);
@@ -506,7 +522,7 @@ final class DividedRows
                 withPlace = null;
         }
         Matches wanted = new Matches();
-        if (columns != null && (!addInSeveral(columns, wanted) || !addWithDeletions(columns, wanted)))
+        if (columns != null && !addInSeveral(hasPart(columns), wanted))
         {
             if (withPlace == null)
             {
@@ -532,43 +548,96 @@ final class DividedRows
     }
 
     /**
-     * @param path of one value
-     * @return which of the rows have the value in one of their parts and nothing that deletes it
+     * @param paths in one column, which one write has as a whole
+     * @return which of the rows have one of the values in one of their parts and nothing that deletes it
      */
-    java.util.BitSet haveValue(List<RowKey> keys, String path) throws IOException
+    java.util.BitSet haveValue(List<RowKey> keys, List<String> paths) throws IOException
     {
+        java.util.BitSet deleted = new java.util.BitSet();
+        String column = EscapedPaths.join(EscapedPaths.split(paths.get(0)).subList(0, 1));
+        List<SegmentCondition> any = new ArrayList<>(paths.size());
+        for (String path : paths)
+            any.add(SegmentCondition.exists(path));
+        java.util.BitSet[][] parts = matchingParts(keys, List.of(SegmentCondition.union(any), SegmentCondition.hasDeletion(List.of(column))), deleted);
         java.util.BitSet withValue = new java.util.BitSet();
-        java.util.BitSet withDeletion = new java.util.BitSet();
-        SegmentCondition hasValue = SegmentCondition.exists(path);
-        SegmentCondition hasDeletion = SegmentCondition.hasDeletion(List.of(EscapedPaths.join(EscapedPaths.split(path).subList(0, 1))));
         for (int source = 0; source < sources.size(); source++)
         {
-            if (!hasRows(source))
-                continue;
-            IntIntHashMap keyOfRow = new IntIntHashMap();
-            for (int i = 0; i < keys.size(); i++)
-            {
-                work.spend(source < view.segments().size() ? SearchSteps.LOOKUP_IN_ORDER : SearchSteps.LOOKUP_IN_MEMORY);
-                int row = sources.get(source).find(keys.get(i));
-                if (row < 0)
-                    continue;
-                keyOfRow.put(row, i);
-                if (sources.get(source).hash(row) == KeyedRows.DELETION)
-                    withDeletion.set(i);
-            }
-            int[] rows = keyOfRow.keys().toArray();
-            Arrays.sort(rows);
-            set(matching(source, hasValue, rows), keyOfRow, withValue);
-            set(matching(source, hasDeletion, rows), keyOfRow, withDeletion);
+            withValue.or(parts[0][source]);
+            deleted.or(parts[1][source]);
         }
-        withValue.andNot(withDeletion);
+        withValue.andNot(deleted);
         return withValue;
     }
 
-    private static void set(IntArrayList rows, IntIntHashMap keyOfRow, java.util.BitSet keys)
+    /**
+     * For parts without a value for the place, of rows whose place several columns or parts of a column give.
+     *
+     * @param sourceOfKey the source of each part
+     * @return which of the rows have the place of another part, or were given by {@link #forEachWithoutPlace}
+     */
+    java.util.BitSet havePlaceElsewhere(List<RowKey> keys, List<JsonIndexView.Source> sourceOfKey, List<String> columns) throws IOException
     {
-        for (int i = 0; i < rows.size(); i++)
-            keys.set(keyOfRow.get(rows.get(i)));
+        java.util.BitSet deleted = new java.util.BitSet();
+        java.util.BitSet[][] parts = matchingParts(keys, List.of(hasPart(columns), hasValue(columns)), deleted);
+        java.util.BitSet once = new java.util.BitSet();
+        java.util.BitSet elsewhere = new java.util.BitSet();
+        for (int source = 0; source < sources.size(); source++)
+        {
+            for (int key = parts[0][source].nextSetBit(0); key >= 0; key = parts[0][source].nextSetBit(key + 1))
+            {
+                // a part that only deletes something isn't found at any place
+                if (once.get(key) || parts[1][source].get(key) && sourceOfKey.get(key) != sources.get(source))
+                    elsewhere.set(key);
+                once.set(key);
+            }
+        }
+        // the value of the other part can be gone with the row
+        elsewhere.andNot(deleted);
+        return elsewhere;
+    }
+
+    /**
+     * @param deleted gets the keys with a deletion of the row in a source
+     * @return for each of the conditions and each source the keys with a part there that matches
+     */
+    private java.util.BitSet[][] matchingParts(List<RowKey> keys, List<SegmentCondition> conditions, java.util.BitSet deleted) throws IOException
+    {
+        Map<RowKey, IntArrayList> positions = new LinkedHashMap<>();
+        for (int i = 0; i < keys.size(); i++)
+            positions.computeIfAbsent(keys.get(i), key -> new IntArrayList()).add(i);
+        java.util.BitSet[][] matching = new java.util.BitSet[conditions.size()][sources.size()];
+        for (int source = 0; source < sources.size(); source++)
+        {
+            for (java.util.BitSet[] ofCondition : matching)
+                ofCondition[source] = new java.util.BitSet();
+            if (!hasRows(source))
+                continue;
+            Map<Integer, IntArrayList> byRow = new TreeMap<>();
+            for (Map.Entry<RowKey, IntArrayList> key : positions.entrySet())
+            {
+                work.spend(source < view.segments().size() ? SearchSteps.LOOKUP_IN_ORDER : SearchSteps.LOOKUP_IN_MEMORY);
+                int row = sources.get(source).find(key.getKey());
+                if (row < 0)
+                    continue;
+                byRow.put(row, key.getValue());
+                if (sources.get(source).hash(row) == KeyedRows.DELETION)
+                    set(deleted, key.getValue());
+            }
+            int[] rows = Ints.toArray(byRow.keySet());
+            for (int i = 0; i < matching.length; i++)
+            {
+                IntArrayList found = matching(source, conditions.get(i), rows);
+                for (int n = 0; n < found.size(); n++)
+                    set(matching[i][source], byRow.get(found.get(n)));
+            }
+        }
+        return matching;
+    }
+
+    private static void set(java.util.BitSet bits, IntArrayList positions)
+    {
+        for (int i = 0; i < positions.size(); i++)
+            bits.set(positions.get(i));
     }
 
     private void forEachCandidate(RowConsumer consumer) throws IOException
@@ -629,31 +698,31 @@ final class DividedRows
     }
 
     /**
-     * Adds the parts of rows that have values of the columns in more than one source.
+     * Adds the parts of rows that match in more than one source.
      *
-     * @return false if that takes too long to find out
+     * @param condition that a part has a value of a column or deletes one. It can only change what another part gives if that matches, too
+     * @return false if that takes too much memory
      */
-    private boolean addInSeveral(List<String> columns, Matches several) throws IOException
+    private boolean addInSeveral(SegmentCondition condition, Matches several) throws IOException
     {
-        SegmentCondition condition = hasValue(columns);
         Matches all = new Matches();
         LongHashSet once = new LongHashSet();
         LongHashSet again = new LongHashSet();
-        // the only source where too many rows match
-        int wide = -1;
+        // the segments where too many rows match
+        List<Integer> wide = new ArrayList<>();
         int withMatches = 0;
         for (int source = 0; source < sources.size(); source++)
         {
             Matches matches = new Matches();
-            boolean isKnownHere = addMatches(source, condition, matches);
-            if (!isKnownHere && wide >= 0)
-                return false;
-            if (!isKnownHere)
+            if (!addMatches(source, condition, matches))
             {
-                wide = source;
-                matches = new Matches();
+                if (source >= view.segments().size())
+                    return false;
+                wide.add(source);
+                withMatches++;
+                continue;
             }
-            if (!isKnownHere || !matches.tokens.isEmpty())
+            if (!matches.tokens.isEmpty())
                 withMatches++;
             for (int i = 0; i < matches.tokens.size(); i++)
             {
@@ -667,15 +736,116 @@ final class DividedRows
         // most updates don't touch the columns of a search
         if (withMatches < 2)
             return true;
-        if (wide >= 0)
+        if (!wide.isEmpty() && !all.tokens.isEmpty())
         {
-            IntArrayList inWide = matching(wide, condition, inAllSources(all)[wide]);
-            for (int i = 0; i < inWide.size(); i++)
-                again.add(token(wide, inWide.get(i)));
+            int[][] rows = inAllSources(all);
+            for (int source : wide)
+            {
+                IntArrayList inWide = matching(source, condition, rows[source]);
+                for (int i = 0; i < inWide.size(); i++)
+                    again.add(token(source, inWide.get(i)));
+            }
         }
         all.retain(again);
         several.addAll(all);
-        return true;
+        return wide.size() < 2 || addInSeveral(wide, condition, several);
+    }
+
+    /**
+     * The matches of a segment in the order of their tokens.
+     */
+    private final class TokensOfMatches implements Closeable
+    {
+        private final int source;
+        private final ListedRows divided;
+        private final RowSearch search;
+        private final int[] batch = new int[1024];
+        private int size;
+        private int position = -1;
+        private long token;
+
+        private TokensOfMatches(int source, SegmentCondition condition) throws IOException
+        {
+            JsonIndexView.Segment segment = view.segments().get(source);
+            this.source = source;
+            divided = listed(source);
+            search = search(segment, divided, condition, segment.rowsIn(work));
+            advance();
+        }
+
+        private void advance() throws IOException
+        {
+            if (++position >= size)
+            {
+                size = search.next(batch);
+                position = 0;
+                work.spend(SearchSteps.ROW_TESTED * size);
+            }
+            if (size > 0)
+                token = view.segments().get(source).token(batch[position]);
+        }
+
+        private boolean isAtEnd()
+        {
+            return size == 0;
+        }
+
+        @Override
+        public void close()
+        {
+            FileUtils.closeQuietly(search, divided);
+        }
+    }
+
+    /**
+     * Goes through all matches of some segments at the same time, as the keys have the same order in each of them.
+     */
+    private boolean addInSeveral(List<Integer> segments, SegmentCondition condition, Matches several) throws IOException
+    {
+        List<TokensOfMatches> walks = new ArrayList<>(segments.size());
+        try
+        {
+            for (int source : segments)
+                walks.add(new TokensOfMatches(source, condition));
+            while (true)
+            {
+                long least = Long.MAX_VALUE;
+                int count = 0;
+                for (int i = 0; i < walks.size(); i++)
+                {
+                    TokensOfMatches walk = walks.get(i);
+                    if (walk.isAtEnd() || walk.token > least)
+                        continue;
+                    count = walk.token == least ? count + 1 : 1;
+                    least = walk.token;
+                }
+                if (count == 0)
+                    return true;
+                for (int i = 0; i < walks.size(); i++)
+                {
+                    TokensOfMatches walk = walks.get(i);
+                    if (walk.isAtEnd() || walk.token != least)
+                        continue;
+                    if (count > 1)
+                        several.add(least, place(walk.source, walk.batch[walk.position]));
+                    walk.advance();
+                }
+                if ((several.tokens.size() & ROWS_BETWEEN_CHECKS - 1) == 0 && !work.tryHold(temporary, several, (long) BYTES_OF_A_MATCH * (several.tokens.size() + ROWS_BETWEEN_CHECKS)))
+                    return false;
+            }
+        }
+        finally
+        {
+            FileUtils.closeQuietly(walks);
+        }
+    }
+
+    /**
+     * @return the condition that a part has a value of one of the columns or deletes one
+     */
+    private static SegmentCondition hasPart(List<String> columns)
+    {
+        return SegmentCondition.union(List.of(hasValue(columns), SegmentCondition.hasDeletion(columns)));
     }
 
     private static SegmentCondition hasValue(List<String> columns)
@@ -684,45 +854,6 @@ final class DividedRows
         for (String column : columns)
             any.add(SegmentCondition.exists(column));
         return SegmentCondition.union(any);
-    }
-
-    /**
-     * Adds the parts of rows that delete something of the columns if another part has a value of them. That part can have a place that the row doesn't have any more.
-     *
-     * @return false if there are too many deletions
-     */
-    private boolean addWithDeletions(List<String> columns, Matches wanted) throws IOException
-    {
-        SegmentCondition isDeleting = SegmentCondition.hasDeletion(columns);
-        Matches deleting = new Matches();
-        for (int source = 0; source < sources.size(); source++)
-        {
-            if (!addMatches(source, isDeleting, deleting))
-                return false;
-        }
-        if (deleting.tokens.isEmpty())
-            return true;
-        // the only source with a deletion of the row
-        LongIntHashMap sourceByToken = new LongIntHashMap();
-        for (int i = 0; i < deleting.tokens.size(); i++)
-        {
-            int source = (int) (deleting.places.get(i) >>> 32);
-            int other = sourceByToken.getOrDefault(deleting.tokens.get(i), source);
-            sourceByToken.put(deleting.tokens.get(i), other == source ? source : SEVERAL);
-        }
-        SegmentCondition hasValue = hasValue(columns);
-        int[][] rows = inAllSources(deleting);
-        for (int source = 0; source < sources.size(); source++)
-        {
-            IntArrayList withValue = matching(source, hasValue, rows[source]);
-            for (int i = 0; i < withValue.size(); i++)
-            {
-                long token = token(source, withValue.get(i));
-                if (sourceByToken.get(token) != source)
-                    wanted.add(token, place(source, withValue.get(i)));
-            }
-        }
-        return true;
     }
 
     /**

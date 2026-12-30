@@ -57,7 +57,7 @@ public class SharedInMemoryTest
                 assertThat(found).containsExactlyElementsOf(expected);
                 walk = new SharedInMemory.Walk(all);
                 for (int row = random.nextInt(50); row < 10_000; row += random.nextInt(50))
-                    assertThat(walk.contains(row)).isEqualTo(expected.contains(row));
+                    assertThat(walk.firstFrom(row) == row).isEqualTo(expected.contains(row));
             }
         }
     }

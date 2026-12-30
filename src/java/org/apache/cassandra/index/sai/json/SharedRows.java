@@ -227,16 +227,6 @@ final class SharedRows implements Closeable
             this.lists = lists;
         }
 
-        boolean contains(int row) throws IOException
-        {
-            for (int i = 0; i < lists.size(); i++)
-            {
-                if (lists.get(i).firstFrom(row) == row)
-                    return true;
-            }
-            return false;
-        }
-
         @Override
         public int firstFrom(int row) throws IOException
         {

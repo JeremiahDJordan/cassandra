@@ -162,16 +162,6 @@ final class SharedInMemory
             this.places = new int[all.size()];
         }
 
-        boolean contains(int row)
-        {
-            for (int i = 0; i < places.length; i++)
-            {
-                if (firstFrom(i, row) == row)
-                    return true;
-            }
-            return false;
-        }
-
         /**
          * @return the first row that isn't less, or {@link DocIdSetIterator#NO_MORE_DOCS}
          */
