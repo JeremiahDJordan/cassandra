@@ -43,6 +43,7 @@ import org.apache.cassandra.io.util.PageAware;
 import org.apache.cassandra.io.util.PageChecksums;
 import org.apache.cassandra.schema.CompressionParams;
 import org.apache.cassandra.utils.Throwables;
+import org.apache.cassandra.utils.vint.VIntCoding;
 
 /**
  * Unified SAI format JA dictionary writer for both strings (literals) and 1D numerics.
@@ -59,6 +60,7 @@ public final class V10DictionaryWriter implements Closeable
     public static final int DEFAULT_TARGET_BLOCK_BYTES = PageAware.PAGE_SIZE;
     public static final int DEFAULT_UNCOMPRESSED_STRING_BLOCK_BYTES = PageAware.PAGE_SIZE;
     public static final int MAX_UNCOMPRESSED_STRING_ENTRIES = 128;
+    private static final int MAX_BUFFERED_LEAF_POS_BYTES = 1 << 20;
     private static final int PAGE_PAD_THRESHOLD = 128;
     private static final int FILTER_ALIGNMENT = V10SegmentFilter.BLOCK_BYTES;
     private static final byte[] ZERO_PAD = new byte[FILTER_ALIGNMENT];
@@ -102,7 +104,9 @@ public final class V10DictionaryWriter implements Closeable
     private final int[] inlineRowBuf = new int[V10PostingsWriter.MAX_INLINE_ROWS + 1];
     @Nullable
     private final int[] inlineFreqBuf;
-    private final DataOutputBuffer inlinePosBuf = new DataOutputBuffer(512);
+    private static final int INLINE_POS_BUF_TRIM_BYTES = 64 * 1024;
+    private static final int INLINE_POS_BUF_INIT_BYTES = 1024;
+    private DataOutputBuffer inlinePosBuf = new DataOutputBuffer(INLINE_POS_BUF_INIT_BYTES);
     private final int[] inlinePosOffsets = new int[V10PostingsWriter.MAX_INLINE_ROWS + 1];
     private final int[] inlinePosLens = new int[V10PostingsWriter.MAX_INLINE_ROWS + 1];
     private final DataOutputBuffer posEncodeScratch = new DataOutputBuffer(256);
@@ -330,6 +334,14 @@ public final class V10DictionaryWriter implements Closeable
         finishTerm();
     }
 
+    private void resetInlinePosBuf()
+    {
+        if (inlinePosBuf.getData().length > INLINE_POS_BUF_TRIM_BYTES)
+            inlinePosBuf = new DataOutputBuffer(INLINE_POS_BUF_INIT_BYTES);
+        else
+            inlinePosBuf.clear();
+    }
+
     private void checkNotFailed()
     {
         if (failed)
@@ -367,7 +379,7 @@ public final class V10DictionaryWriter implements Closeable
         activeBufferedRows = 0;
         activePrevRowId = -1;
         activeStreamingExternal = false;
-        inlinePosBuf.clear();
+        resetInlinePosBuf();
         termActive = true;
     }
 
@@ -470,7 +482,7 @@ public final class V10DictionaryWriter implements Closeable
         }
 
         if (count <= maxInlineRows - activeBufferedRows
-            && inlinePosBuf.getLength() + chunkPosBytes <= V10PostingsWriter.MAX_INLINE_POSITIONS_BYTES)
+            && (long) inlinePosBuf.getLength() + chunkPosBytes <= Integer.MAX_VALUE - 8)
         {
             for (int i = from; i < end; i++)
             {
@@ -594,7 +606,7 @@ public final class V10DictionaryWriter implements Closeable
                     setAuxRow(inlineRowBuf[i]);
             }
         }
-        inlinePosBuf.clear();
+        resetInlinePosBuf();
     }
 
     private int validateRowSlice(int[] rowIds, @Nullable int[] freqs, int from, int count, int prev)
@@ -687,7 +699,7 @@ public final class V10DictionaryWriter implements Closeable
         activeBufferedRows = 0;
         if (count == 0)
         {
-            inlinePosBuf.clear();
+            resetInlinePosBuf();
             return;
         }
         if (activeTermHasPositions)
@@ -700,45 +712,44 @@ public final class V10DictionaryWriter implements Closeable
     {
         int posLen = inlinePosBuf.getLength();
         boolean isSingletonFreq1 = count == 1 && maxInlineRows >= 1 && inlineFreqBuf[0] == 1;
-        boolean inlineEncodedFits = isSingletonFreq1
-                                    || (count <= maxInlineRows
-                                        && V10PostingsWriter.tryEncodeInlineList(inlineScratch, inlineRowBuf, inlineFreqBuf, count,
-                                                                                 writeFrequencies, V10PostingsWriter.MAX_INLINE_BYTES));
-
-        boolean keepInLeaf = false;
-        int inlineBytes = isSingletonFreq1 ? 0 : inlineScratch.getLength();
-        if (inlineEncodedFits && posLen <= V10PostingsWriter.MAX_INLINE_POSITIONS_BYTES)
-        {
-            int basePostingDelta = estimateNextBasePostingBytes(count, isSingletonFreq1 ? inlineRowBuf[0] : -1,
-                                                                !isSingletonFreq1, inlineBytes);
-            int trailerDelta = sectionB.estimatedTrailerBytesWithNext(posLen) - sectionB.estimatedTrailerBytes();
-            if (shouldFlushCurrentBlock(termBytes, termOff, termLen, basePostingDelta + trailerDelta))
-                flushCurrentBlock(false);
-
-            // Recompute on the (possibly fresh) leaf and enforce the per-leaf trailer cap.
-            int overhead = leafHeaderOverhead();
-            int budget = leafByteBudget();
-            int nextSecA = estimatedSectionABytesWithNext(termBytes, termOff, termLen);
-            int nextBaseDelta = estimateNextBasePostingBytes(count, isSingletonFreq1 ? inlineRowBuf[0] : -1,
-                                                             !isSingletonFreq1, inlineBytes);
-            int restOfLeaf = overhead + nextSecA + sectionB.estimatedBaseBytes() + nextBaseDelta;
-            int nextTrailer = sectionB.estimatedTrailerBytesWithNext(posLen);
-            keepInLeaf = nextTrailer <= restOfLeaf && restOfLeaf + nextTrailer <= budget;
-        }
+        boolean keepInLeaf = isSingletonFreq1
+                             || (count <= maxInlineRows
+                                 && V10PostingsWriter.tryEncodeInlineList(inlineScratch, inlineRowBuf, inlineFreqBuf, count,
+                                                                          writeFrequencies, V10PostingsWriter.MAX_INLINE_BYTES));
 
         if (keepInLeaf)
         {
-            recordTermKey(termBytes, termOff, termLen);
-            if (auxEnabled)
-            {
-                for (int i = 0; i < count; i++)
-                    setAuxRow(inlineRowBuf[i]);
-            }
+            long approxBase = postingsWriter.positionsFilePointer();
             if (isSingletonFreq1)
-                sectionB.addSingletonWithPositions(inlineRowBuf[0], 1, inlinePosBuf.getData(), 0, posLen);
+            {
+                int singlePos = V10PositionsCodec.decodeSingleLeb128(inlinePosBuf.getData(), 0, posLen);
+                int basePostingDelta = estimateNextBasePostingBytes(1, inlineRowBuf[0], false, 0);
+                int trailerDelta = sectionB.estimatedTrailerBytesWithNext(VIntCoding.computeUnsignedVIntSize(singlePos), false, approxBase)
+                                   - sectionB.estimatedTrailerBytes(approxBase);
+                if (shouldFlushCurrentBlock(termBytes, termOff, termLen, basePostingDelta + trailerDelta))
+                    flushCurrentBlock(false);
+                recordTermKey(termBytes, termOff, termLen);
+                if (auxEnabled)
+                    setAuxRow(inlineRowBuf[0]);
+                sectionB.addSingletonWithPosition(inlineRowBuf[0], singlePos);
+            }
             else
-                sectionB.addInlineListWithPositions(inlineScratch.getData(), inlineScratch.getLength(),
-                                                    inlinePosBuf.getData(), 0, posLen);
+            {
+                int basePostingDelta = estimateNextBasePostingBytes(count, -1, true, inlineScratch.getLength());
+                int trailerDelta = sectionB.estimatedTrailerBytesWithNext(VIntCoding.computeUnsignedVIntSize(posLen), true, approxBase)
+                                   - sectionB.estimatedTrailerBytes(approxBase);
+                if (shouldFlushCurrentBlock(termBytes, termOff, termLen, basePostingDelta + trailerDelta)
+                    || (sectionB.count() > 0 && sectionB.leafExtPosBytes() + (long) posLen > MAX_BUFFERED_LEAF_POS_BYTES))
+                    flushCurrentBlock(false);
+                recordTermKey(termBytes, termOff, termLen);
+                if (auxEnabled)
+                {
+                    for (int i = 0; i < count; i++)
+                        setAuxRow(inlineRowBuf[i]);
+                }
+                sectionB.addInlineListWithExternalPositions(inlineScratch.getData(), inlineScratch.getLength(),
+                                                            inlinePosBuf.getData(), 0, posLen);
+            }
         }
         else
         {
@@ -760,7 +771,7 @@ public final class V10DictionaryWriter implements Closeable
                                          postingsWriter.lastDirLen());
             }
         }
-        inlinePosBuf.clear();
+        resetInlinePosBuf();
         termCount++;
         postingCount += count;
     }
@@ -832,7 +843,7 @@ public final class V10DictionaryWriter implements Closeable
         }
 
         // Position-enabled PostingList streaming path
-        inlinePosBuf.clear();
+        resetInlinePosBuf();
         int buffered = 0;
         boolean overflowed = false;
         int overflowRowId = -1;
@@ -845,11 +856,12 @@ public final class V10DictionaryWriter implements Closeable
             int[] pos = postings.positions();
             if (pos == null || freq <= 0 || pos.length != freq)
             {
+                failed = true;
                 throw new IllegalArgumentException("Position count mismatch for row " + rowId
                                                    + ": freq=" + freq
                                                    + ", positions=" + (pos == null ? "null" : pos.length));
             }
-            if (buffered >= maxInlineRows || freq > V10PostingsWriter.MAX_INLINE_POSITIONS_BYTES - inlinePosBuf.getLength())
+            if (buffered >= maxInlineRows || (long) inlinePosBuf.getLength() + freq > Integer.MAX_VALUE - 8)
             {
                 overflowed = true;
                 overflowRowId = rowId;
@@ -859,7 +871,7 @@ public final class V10DictionaryWriter implements Closeable
             }
             posEncodeScratch.clear();
             int encodedLen = V10PositionsCodec.encodePositions(pos, 0, freq, posEncodeScratch);
-            if (inlinePosBuf.getLength() + encodedLen <= V10PostingsWriter.MAX_INLINE_POSITIONS_BYTES)
+            if ((long) inlinePosBuf.getLength() + encodedLen <= Integer.MAX_VALUE - 8)
             {
                 inlineRowBuf[buffered] = rowId;
                 inlineFreqBuf[buffered] = freq;
@@ -905,7 +917,7 @@ public final class V10DictionaryWriter implements Closeable
                 }
                 totalRows += buffered;
             }
-            inlinePosBuf.clear();
+            resetInlinePosBuf();
 
             postingsWriter.addRow(overflowRowId, overflowFreq, overflowPositions);
             if (auxEnabled)
@@ -1145,7 +1157,7 @@ public final class V10DictionaryWriter implements Closeable
         int overhead = leafHeaderOverhead();
         int budget = leafByteBudget();
         int est = overhead + stringBlock.estimatedSectionABytesWithNext(nextTerm, nextTermOff, nextTermLen)
-                  + sectionB.estimatedBytes() + nextPostingDelta;
+                  + sectionB.estimatedBytes(postingsWriter.positionsFilePointer()) + nextPostingDelta;
         return est > budget;
     }
 
@@ -1196,6 +1208,15 @@ public final class V10DictionaryWriter implements Closeable
             secALen = stringBlock.secALength();
         }
 
+        if (sectionB.leafExtPosBytes() > 0)
+        {
+            long basePosStart = postingsWriter.writeLeafPositions(sectionB.leafExtPosData(), 0, sectionB.leafExtPosBytes());
+            sectionB.setLeafBasePosStart(basePosStart);
+        }
+        else
+        {
+            sectionB.setLeafBasePosStart(0L);
+        }
         sectionBBuf.clear();
         blockFlags |= sectionB.writeTo(sectionBBuf);
         int posSectionLen = sectionB.lastPosSectionLen();

@@ -1786,6 +1786,19 @@ public final class V10DictionaryReader implements Closeable
         private final V10PageCursor cursor = new V10PageCursor(source);
         private final V10BlockCodec.BlockView view = new V10BlockCodec.BlockView();
         private final V10StringLeafBlock.TermCursor terms = new V10StringLeafBlock.TermCursor();
+        private final V10SectionB.BlockCursor secBCursor = new V10SectionB.BlockCursor();
+        @Nullable
+        private V10RebuffererPageSource sharedPostingsSource;
+        @Nullable
+        private V10PageCursor sharedPostingsCursor;
+        @Nullable
+        private V10RebuffererPageSource sharedInlinePositionsSource;
+        @Nullable
+        private V10PageCursor sharedInlinePositionsCursor;
+        @Nullable
+        private V10RebuffererPageSource sharedExtPositionsSource;
+        @Nullable
+        private V10PageCursor sharedExtPositionsCursor;
         private long nextBlock = meta.blocksStart;
         private PostingList postings = PostingList.EMPTY;
 
@@ -1803,6 +1816,7 @@ public final class V10DictionaryReader implements Closeable
                 V10BlockCodec.readBlock(cursor, nextBlock, meta.blocksEnd, meta.compression, view);
                 terms.reset(view.secABuf, view.secAOff, view.secALen, view.entryCount, view.flags,
                             0, view.entryCount, true, termsPath);
+                secBCursor.reset(view.secBBuf, view.secBOff, view.secBLen, view.entryCount, view.flags, termsPath);
                 nextBlock = nextBlock == meta.lastBlockStart ? -1L : view.nextBlockStart;
             }
             return true;
@@ -1818,10 +1832,32 @@ public final class V10DictionaryReader implements Closeable
          */
         public PostingList postings(boolean readFrequencies) throws IOException
         {
+            return postings(readFrequencies, false);
+        }
+
+        /**
+         * Opens the postings of the current term, decoding each leaf's positions trailer at most once
+         * and reusing shared postings and positions cursors across the segment.
+         */
+        public PostingList postings(boolean readFrequencies, boolean readPositions) throws IOException
+        {
             closePostings();
-            postings = V10SectionB.readPostingAt(view.secBBuf, view.secBOff, view.secBLen, view.entryCount, view.flags,
-                                                 terms.currentEntryIdx(), readFrequencies, false, postingsFile,
-                                                 positionsFile, expectedPositionsPath, null, termsPath, true);
+            if (sharedPostingsCursor == null && postingsFile != null)
+            {
+                sharedPostingsSource = new V10RebuffererPageSource(postingsFile, true);
+                sharedPostingsCursor = new V10PageCursor(sharedPostingsSource);
+            }
+            if (readPositions && sharedInlinePositionsCursor == null && positionsFile != null)
+            {
+                sharedInlinePositionsSource = new V10RebuffererPageSource(positionsFile, true);
+                sharedInlinePositionsCursor = new V10PageCursor(sharedInlinePositionsSource);
+                sharedExtPositionsSource = new V10RebuffererPageSource(positionsFile, true);
+                sharedExtPositionsCursor = new V10PageCursor(sharedExtPositionsSource);
+            }
+            postings = secBCursor.openPostingAt(terms.currentEntryIdx(), readFrequencies, readPositions,
+                                                postingsFile, sharedPostingsCursor,
+                                                positionsFile, sharedInlinePositionsCursor, sharedExtPositionsCursor,
+                                                expectedPositionsPath, null, true);
             return postings;
         }
 
@@ -1835,7 +1871,8 @@ public final class V10DictionaryReader implements Closeable
         public void close()
         {
             closePostings();
-            FileUtils.closeQuietly(view, source);
+            secBCursor.clear();
+            FileUtils.closeQuietly(view, source, sharedPostingsSource, sharedInlinePositionsSource, sharedExtPositionsSource);
         }
     }
 

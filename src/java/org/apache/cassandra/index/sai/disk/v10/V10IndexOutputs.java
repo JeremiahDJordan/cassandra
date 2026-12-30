@@ -37,9 +37,9 @@ import org.apache.lucene.index.CorruptIndexException;
 
 /**
  * Long-lived format JA output session holding sequential writers for {@code TERMS_DATA}, {@code POSTING_LISTS},
- * and optional {@code POSTING_POSITIONS} (created lazily only when an external posting list writes positions)
- * across all segments of an index build, streaming per-page {@link java.util.zip.CRC32C} checksums into
- * {@link IndexComponentType#PAGE_CHECKSUMS} on {@link #finish()}.
+ * and optional {@code POSTING_POSITIONS} (created lazily only when positions are written for external or
+ * multi-occurrence inline lists) across all segments of an index build, streaming per-page
+ * {@link java.util.zip.CRC32C} checksums into {@link IndexComponentType#PAGE_CHECKSUMS} on {@link #finish()}.
  */
 @NotThreadSafe
 public final class V10IndexOutputs implements Closeable
@@ -131,7 +131,8 @@ public final class V10IndexOutputs implements Closeable
     }
 
     /**
-     * Lazily creates and returns the {@code POSTING_POSITIONS} output on first external position write.
+     * Lazily creates and returns the {@code POSTING_POSITIONS} output on first position write for
+     * external or multi-occurrence inline lists.
      */
     public PageChecksums.Output positionsOutput() throws IOException
     {

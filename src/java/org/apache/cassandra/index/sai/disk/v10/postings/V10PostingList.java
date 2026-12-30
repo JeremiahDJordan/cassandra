@@ -80,13 +80,18 @@ public final class V10PostingList implements PostingList
 
     private static final int UNKNOWN_DIR_LEN = -1;
 
+    @Nullable
     private final FileHandle postingsFile;
     @Nullable
     private final FileHandle positionsFile;
     @Nullable
     private final String expectedPositionsPath;
+    @Nullable
     private final V10RebuffererPageSource source;
+    @Nullable
     private final V10PageCursor cursor;
+    private final boolean ownsCursor;
+    private final String sourcePath;
     @Nullable
     private final QueryEventListener.PostingListEventListener listener;
     private final long blocksStart;
@@ -94,6 +99,9 @@ public final class V10PostingList implements PostingList
     private final int totalCount;
     private final int dirLen;
     private final int blockCount;
+    private final boolean isInMemory;
+    private final int inlineSingletonPos;
+    private boolean inlineSingletonConsumed;
     private final boolean hasFrequenciesOnDisk;
     private final boolean hasPositionsOnDisk;
     private final boolean readFrequencies;
@@ -156,6 +164,7 @@ public final class V10PostingList implements PostingList
     private V10RebuffererPageSource posSource;
     @Nullable
     private V10PageCursor posCursor;
+    private final boolean ownsPosCursor;
     private int posBlockIdx = -1;
     private int posRowInBlock = 0;
     private long posCursorOffset = -1L;
@@ -163,8 +172,12 @@ public final class V10PostingList implements PostingList
     private long posBlockEnd = -1L;
     private int posStreamRow = -1;
     private int posStreamRemaining = 0;
-    private final int[] posAccumScratch = new int[1];
-    private final int[] singlePosScratch = new int[1];
+    @Nullable
+    private int[] posAccumScratch;
+    @Nullable
+    private int[] singlePosScratch;
+    @Nullable
+    private long[] posRangeScratch;
     private int lastPositionsBlockIdx = -1;
     private int lastPositionsRow = -1;
     @Nullable
@@ -174,7 +187,8 @@ public final class V10PostingList implements PostingList
     @Nullable
     private Runnable positionAbortCheck;
     private long maxPositionSkipBytes = Long.MAX_VALUE;
-    private final long[] positionBytesSkipped = new long[1];
+    @Nullable
+    private long[] positionBytesSkipped;
 
     private int currentBlockIdx = -1;
     private long nextBlockPos;
@@ -182,7 +196,7 @@ public final class V10PostingList implements PostingList
     private boolean closed = false;
     private long postingsDecoded;
 
-    private final int[] rows = new int[BP128_SIZE];
+    private final int[] rows;
     private int rowPos = 0;
     private int rowLimit = 0;
 
@@ -196,10 +210,13 @@ public final class V10PostingList implements PostingList
     private byte[] packedScratch;
     private int[] wordScratch;
 
-    private V10PostingList(FileHandle postingsFile,
+    private V10PostingList(@Nullable FileHandle postingsFile,
                            @Nullable FileHandle positionsFile,
+                           @Nullable V10PageCursor sharedPositionsCursor,
                            @Nullable String expectedPositionsPath,
-                           V10RebuffererPageSource source,
+                           @Nullable V10RebuffererPageSource source,
+                           V10PageCursor cursor,
+                           boolean ownsCursor,
                            long blocksStart,
                            long footerOffset,
                            int totalCount,
@@ -213,24 +230,32 @@ public final class V10PostingList implements PostingList
     {
         this.postingsFile = postingsFile;
         this.positionsFile = positionsFile;
+        this.posCursor = sharedPositionsCursor;
+        this.ownsPosCursor = sharedPositionsCursor == null;
         this.expectedPositionsPath = expectedPositionsPath != null
                                      ? expectedPositionsPath
-                                     : (positionsFile != null ? positionsFile.path() : null);
+                                     : (positionsFile != null ? positionsFile.path()
+                                                              : (sharedPositionsCursor != null ? sharedPositionsCursor.filePath() : null));
         this.source = source;
-        this.cursor = new V10PageCursor(source);
+        this.cursor = cursor;
+        this.ownsCursor = ownsCursor;
+        this.sourcePath = this.cursor.filePath();
         this.blocksStart = blocksStart;
         this.footerOffset = footerOffset;
         this.totalCount = totalCount;
         this.dirLen = dirLen;
         this.blockCount = (totalCount + BP128_SIZE - 1) >>> 7;
+        this.isInMemory = false;
+        this.inlineSingletonPos = -1;
         this.hasFrequenciesOnDisk = hasFrequenciesOnDisk;
         this.hasPositionsOnDisk = hasPositionsOnDisk;
         this.readFrequencies = readFrequencies && hasFrequenciesOnDisk;
         this.forScan = forScan;
         this.listener = listener;
         this.nextBlockPos = blocksStart;
+        this.rows = new int[BP128_SIZE];
 
-        String path = cursor.filePath();
+        String path = sourcePath;
         if (totalCount <= 0 || blocksStart < 0L || footerOffset <= blocksStart || footerOffset > cursor.fileLength())
             throw new CorruptIndexException("Invalid external posting list bounds: start=" + blocksStart
                                             + ", footer=" + footerOffset + ", count=" + totalCount, path);
@@ -251,7 +276,7 @@ public final class V10PostingList implements PostingList
         {
             if (!hasFrequenciesOnDisk)
                 throw new CorruptIndexException("Posting positions require term frequencies", path);
-            if (positionsFile == null)
+            if (!hasPositionsHandle() && (postingsFile != null || this.expectedPositionsPath != null))
             {
                 String posPath = this.expectedPositionsPath != null ? this.expectedPositionsPath : path;
                 throw new CorruptIndexException("Missing POSTING_POSITIONS file for position-enabled external posting list", posPath);
@@ -259,18 +284,139 @@ public final class V10PostingList implements PostingList
         }
     }
 
-    public static PostingList singleton(int rowId, @Nullable QueryEventListener.PostingListEventListener listener)
+    private V10PostingList(int rowId,
+                           int singlePosition,
+                           @Nullable QueryEventListener.PostingListEventListener listener,
+                           String filePath)
     {
-        return new SingletonPostingList(rowId, 1, null, listener, null);
+        this.postingsFile = null;
+        this.positionsFile = null;
+        this.expectedPositionsPath = null;
+        this.source = null;
+        this.cursor = null;
+        this.ownsCursor = false;
+        this.ownsPosCursor = false;
+        this.sourcePath = filePath;
+        this.listener = listener;
+        this.blocksStart = -1L;
+        this.footerOffset = -1L;
+        this.totalCount = 1;
+        this.dirLen = 0;
+        this.blockCount = 1;
+        this.isInMemory = true;
+        this.inlineSingletonPos = singlePosition;
+        this.hasFrequenciesOnDisk = true;
+        this.hasPositionsOnDisk = false;
+        this.readFrequencies = true;
+        this.forScan = false;
+        this.rows = new int[]{ rowId };
+        this.rowLimit = 1;
+        this.currentBlockIdx = 0;
+        this.freqState = FREQ_STATE_CONSTANT;
+        this.constantFreq = 1;
+        this.postingsDecoded = 1L;
     }
 
-    public static PostingList singletonWithPositions(int rowId,
-                                                     int freq,
-                                                     byte[] posBytes,
-                                                     @Nullable QueryEventListener.PostingListEventListener listener,
-                                                     String filePath)
+    private V10PostingList(int[] rows,
+                           @Nullable int[] freqs,
+                           int count,
+                           @Nullable FileHandle positionsFile,
+                           @Nullable V10PageCursor sharedPositionsCursor,
+                           @Nullable String expectedPositionsPath,
+                           long posStart,
+                           int posLen,
+                           boolean forScan,
+                           @Nullable QueryEventListener.PostingListEventListener listener,
+                           String filePath) throws CorruptIndexException
     {
-        return new SingletonPostingList(rowId, freq, posBytes, listener, filePath);
+        this.postingsFile = null;
+        this.positionsFile = positionsFile;
+        this.posCursor = sharedPositionsCursor;
+        this.ownsPosCursor = sharedPositionsCursor == null;
+        this.expectedPositionsPath = expectedPositionsPath != null
+                                     ? expectedPositionsPath
+                                     : (positionsFile != null ? positionsFile.path()
+                                                              : (sharedPositionsCursor != null ? sharedPositionsCursor.filePath() : null));
+        this.source = null;
+        this.cursor = null;
+        this.ownsCursor = false;
+        this.sourcePath = filePath;
+        this.listener = listener;
+        this.blocksStart = -1L;
+        this.footerOffset = -1L;
+        this.totalCount = count;
+        this.dirLen = 0;
+        this.blockCount = 1;
+        this.isInMemory = true;
+        this.inlineSingletonPos = -1;
+        this.hasFrequenciesOnDisk = true;
+        this.hasPositionsOnDisk = true;
+        this.readFrequencies = true;
+        this.forScan = forScan;
+        this.rows = rows;
+        this.rowLimit = count;
+        this.currentBlockIdx = 0;
+        this.postingsDecoded = count;
+        if (freqs != null)
+        {
+            this.freqs = freqs;
+            this.pendingFreqCount = count;
+            this.freqState = FREQ_STATE_ARRAY;
+        }
+        else
+        {
+            this.freqState = FREQ_STATE_CONSTANT;
+            this.constantFreq = 1;
+        }
+
+        if (!hasPositionsHandle())
+        {
+            String posPath = this.expectedPositionsPath != null ? this.expectedPositionsPath : filePath;
+            throw new CorruptIndexException("Missing POSTING_POSITIONS file for inline posting list", posPath);
+        }
+        long posFileLen = positionsLength();
+        if (posStart < 0L || posLen <= 0 || posStart > posFileLen || posLen > posFileLen - posStart)
+        {
+            throw new CorruptIndexException("Invalid inline position range: start=" + posStart + ", len=" + posLen
+                                            + ", fileLength=" + posFileLen, positionsPath());
+        }
+        this.posSectionStart = posStart;
+        this.singleBlockPosLen = posLen;
+        this.posDirLoaded = true;
+    }
+
+    private boolean hasPositionsHandle()
+    {
+        return positionsFile != null || posCursor != null;
+    }
+
+    private long positionsLength()
+    {
+        return positionsFile != null ? positionsFile.dataLength() : posCursor.fileLength();
+    }
+
+    private String positionsPath()
+    {
+        if (positionsFile != null)
+            return positionsFile.path();
+        if (posCursor != null)
+            return posCursor.filePath();
+        return expectedPositionsPath != null ? expectedPositionsPath : sourcePath;
+    }
+
+    public static PostingList singleton(int rowId, @Nullable QueryEventListener.PostingListEventListener listener)
+    {
+        return new SingletonPostingList(rowId, 1, listener);
+    }
+
+    public static V10PostingList singletonWithPosition(int rowId,
+                                                       int position,
+                                                       @Nullable QueryEventListener.PostingListEventListener listener,
+                                                       String filePath)
+    {
+        if (position < 0)
+            throw new IllegalArgumentException("Negative singleton position: " + position);
+        return new V10PostingList(rowId, position, listener, filePath);
     }
 
     public static PostingList ofArray(int[] rows, int count)
@@ -278,8 +424,8 @@ public final class V10PostingList implements PostingList
         if (count <= 0)
             return PostingList.EMPTY;
         if (count == 1)
-            return new SingletonPostingList(rows[0], 1, null, null, null);
-        return new InlineArrayPostingList(rows, null, count, null, null, null);
+            return new SingletonPostingList(rows[0], 1, null);
+        return new InlineArrayPostingList(rows, null, count, null);
     }
 
     public static PostingList ofBitset(long[] words, int wordCount, int baseRowId, int count)
@@ -362,6 +508,26 @@ public final class V10PostingList implements PostingList
                                     readFrequencies, forScan, listener);
     }
 
+    /**
+     * Opens an external posting list reusing caller-owned postings and positions cursors during sequential scans.
+     */
+    public static V10PostingList openExternal(V10PageCursor reusableCursor,
+                                              @Nullable V10PageCursor sharedPositionsCursor,
+                                              @Nullable String expectedPositionsPath,
+                                              long blocksStart,
+                                              long footerOffset,
+                                              int totalCount,
+                                              int dirLen,
+                                              boolean hasFrequenciesOnDisk,
+                                              boolean hasPositionsOnDisk,
+                                              boolean readFrequencies) throws IOException
+    {
+        return new V10PostingList(null, null, sharedPositionsCursor, expectedPositionsPath,
+                                  null, reusableCursor, false, blocksStart, footerOffset,
+                                  totalCount, dirLen, false, hasFrequenciesOnDisk, hasPositionsOnDisk,
+                                  readFrequencies, false, null);
+    }
+
     private static V10PostingList openExternalInternal(FileHandle postingsFile,
                                                        @Nullable FileHandle positionsFile,
                                                        @Nullable String expectedPositionsPath,
@@ -379,7 +545,8 @@ public final class V10PostingList implements PostingList
         V10RebuffererPageSource source = new V10RebuffererPageSource(postingsFile, forScan);
         try
         {
-            return new V10PostingList(postingsFile, positionsFile, expectedPositionsPath, source, blocksStart, footerOffset,
+            return new V10PostingList(postingsFile, positionsFile, null, expectedPositionsPath,
+                                      source, new V10PageCursor(source), true, blocksStart, footerOffset,
                                       totalCount, dirLen, allowUnknownDirLen, hasFrequenciesOnDisk, hasPositionsOnDisk,
                                       readFrequencies, forScan, listener);
         }
@@ -401,22 +568,6 @@ public final class V10PostingList implements PostingList
                                                @Nullable QueryEventListener.PostingListEventListener listener,
                                                String filePath) throws IOException
     {
-        return decodeInlineList(data, off, limit, hasFrequencies, readFrequencies, null, listener, filePath);
-    }
-
-    /**
-     * Decodes an inline posting list ({@code count >= 1}) with optional LEB128 position bytes copied
-     * from the leaf positions trailer.
-     */
-    public static PostingList decodeInlineList(ByteBuffer data,
-                                               int off,
-                                               int limit,
-                                               boolean hasFrequencies,
-                                               boolean readFrequencies,
-                                               @Nullable byte[] posBytes,
-                                               @Nullable QueryEventListener.PostingListEventListener listener,
-                                               String filePath) throws IOException
-    {
         if (off < 0 || off >= limit || limit > data.limit())
             throw new CorruptIndexException("Invalid inline posting offset " + off + " for limit " + limit, filePath);
 
@@ -434,31 +585,109 @@ public final class V10PostingList implements PostingList
         if (count == 1)
         {
             int freq = 1;
-            if (hasFreqPayload && (readFrequencies || posBytes != null))
-            {
-                if (p >= limit)
-                    throw new CorruptIndexException("Truncated inline posting frequency mode", filePath);
-                int fMode = data.get(p++) & 0xFF;
-                if (fMode == INLINE_FREQ_RAW_BYTE)
-                {
-                    if (p >= limit)
-                        throw new CorruptIndexException("Truncated inline raw byte frequency", filePath);
-                    freq = data.get(p) & 0xFF;
-                }
-                else if (fMode == INLINE_FREQ_VINT)
-                {
-                    freq = V10PageCursor.readVInt(data, p, limit, filePath);
-                }
-                else if (fMode != INLINE_FREQ_ALL_ONE)
-                {
-                    throw new CorruptIndexException("Unknown inline posting frequency mode " + fMode, filePath);
-                }
-            }
-            return new SingletonPostingList(firstRow, freq, posBytes, listener, filePath);
+            if (hasFreqPayload && readFrequencies)
+                freq = decodeInlineSingleFreq(data, p, limit, filePath);
+            return new SingletonPostingList(firstRow, freq, listener);
         }
 
         int[] rows = new int[count];
         rows[0] = firstRow;
+        p = decodeInlineRowDeltas(data, p, limit, rows, firstRow, count, filePath);
+        int[] freqs = (hasFreqPayload && readFrequencies)
+                      ? decodeInlineFreqs(data, p, limit, count, filePath)
+                      : null;
+        return new InlineArrayPostingList(rows, freqs, count, listener);
+    }
+
+    /**
+     * Decodes an inline posting list ({@code count >= 1}) whose LEB128 positions reside in
+     * {@code POSTING_POSITIONS[posStart .. posStart + posLen)}, returning a {@link V10PostingList}
+     * that exposes {@link #positionBlockRange(long[])} and opens {@code POSTING_POSITIONS} lazily.
+     */
+    public static V10PostingList decodeInlineListWithExternalPositions(ByteBuffer data,
+                                                                       int off,
+                                                                       int limit,
+                                                                       boolean hasFrequencies,
+                                                                       @Nullable FileHandle positionsFile,
+                                                                       @Nullable String expectedPositionsPath,
+                                                                       long posStart,
+                                                                       int posLen,
+                                                                       boolean forScan,
+                                                                       @Nullable QueryEventListener.PostingListEventListener listener,
+                                                                       String filePath) throws IOException
+    {
+        return decodeInlineListWithExternalPositions(data, off, limit, hasFrequencies, positionsFile, null,
+                                                     expectedPositionsPath, posStart, posLen, forScan, listener, filePath);
+    }
+
+    public static V10PostingList decodeInlineListWithExternalPositions(ByteBuffer data,
+                                                                       int off,
+                                                                       int limit,
+                                                                       boolean hasFrequencies,
+                                                                       @Nullable FileHandle positionsFile,
+                                                                       @Nullable V10PageCursor sharedPositionsCursor,
+                                                                       @Nullable String expectedPositionsPath,
+                                                                       long posStart,
+                                                                       int posLen,
+                                                                       boolean forScan,
+                                                                       @Nullable QueryEventListener.PostingListEventListener listener,
+                                                                       String filePath) throws IOException
+    {
+        if (!hasFrequencies)
+            throw new CorruptIndexException("Posting positions require term frequencies", filePath);
+        if (off < 0 || off >= limit || limit > data.limit())
+            throw new CorruptIndexException("Invalid inline posting offset " + off + " for limit " + limit, filePath);
+
+        int p = off;
+        int rawCount = V10PageCursor.readVInt(data, p, limit, filePath);
+        p += V10PageCursor.unsignedVIntSize(data, p);
+        boolean hasFreqPayload = (rawCount & 1) != 0;
+        int count = rawCount >>> 1;
+        if (count < 1 || count > V10PostingsWriter.MAX_INLINE_ROWS)
+            throw new CorruptIndexException("Invalid inline posting list count " + count, filePath);
+
+        int firstRow = V10PageCursor.readVInt(data, p, limit, filePath);
+        p += V10PageCursor.unsignedVIntSize(data, p);
+
+        int[] rows;
+        int[] freqs;
+        if (count == 1)
+        {
+            rows = new int[]{ firstRow };
+            int freq = hasFreqPayload ? decodeInlineSingleFreq(data, p, limit, filePath) : 1;
+            freqs = freq == 1 ? null : new int[]{ freq };
+        }
+        else
+        {
+            rows = new int[count];
+            rows[0] = firstRow;
+            p = decodeInlineRowDeltas(data, p, limit, rows, firstRow, count, filePath);
+            freqs = hasFreqPayload ? decodeInlineFreqs(data, p, limit, count, filePath) : null;
+        }
+        return new V10PostingList(rows, freqs, count, positionsFile, sharedPositionsCursor, expectedPositionsPath,
+                                  posStart, posLen, forScan, listener, filePath);
+    }
+
+    private static int decodeInlineSingleFreq(ByteBuffer data, int p, int limit, String filePath) throws CorruptIndexException
+    {
+        if (p >= limit)
+            throw new CorruptIndexException("Truncated inline posting frequency mode", filePath);
+        int fMode = data.get(p++) & 0xFF;
+        if (fMode == INLINE_FREQ_RAW_BYTE)
+        {
+            if (p >= limit)
+                throw new CorruptIndexException("Truncated inline raw byte frequency", filePath);
+            return data.get(p) & 0xFF;
+        }
+        if (fMode == INLINE_FREQ_VINT)
+            return V10PageCursor.readVInt(data, p, limit, filePath);
+        if (fMode == INLINE_FREQ_ALL_ONE)
+            return 1;
+        throw new CorruptIndexException("Unknown inline posting frequency mode " + fMode, filePath);
+    }
+
+    private static int decodeInlineRowDeltas(ByteBuffer data, int p, int limit, int[] rows, int firstRow, int count, String filePath) throws CorruptIndexException
+    {
         int cur = firstRow;
         for (int i = 1; i < count; i++)
         {
@@ -467,57 +696,59 @@ public final class V10PostingList implements PostingList
             cur += deltaMinus1 + 1;
             rows[i] = cur;
         }
+        return p;
+    }
 
-        int[] freqs = null;
-        if (hasFreqPayload && (readFrequencies || posBytes != null))
+    @Nullable
+    private static int[] decodeInlineFreqs(ByteBuffer data, int p, int limit, int count, String filePath) throws CorruptIndexException
+    {
+        if (p >= limit)
+            throw new CorruptIndexException("Truncated inline posting frequency mode", filePath);
+        int fMode = data.get(p++) & 0xFF;
+        if (fMode == INLINE_FREQ_SPARSE)
         {
             if (p >= limit)
-                throw new CorruptIndexException("Truncated inline posting frequency mode", filePath);
-            int fMode = data.get(p++) & 0xFF;
-            if (fMode == INLINE_FREQ_SPARSE)
+                throw new CorruptIndexException("Truncated inline sparse frequency count", filePath);
+            int gt1Count = data.get(p++) & 0xFF;
+            if (gt1Count <= 0 || gt1Count > count)
+                throw new CorruptIndexException("Invalid inline sparse frequency count " + gt1Count, filePath);
+            int[] freqs = new int[count];
+            Arrays.fill(freqs, 1);
+            for (int i = 0; i < gt1Count; i++)
             {
                 if (p >= limit)
-                    throw new CorruptIndexException("Truncated inline sparse frequency count", filePath);
-                int gt1Count = data.get(p++) & 0xFF;
-                if (gt1Count <= 0 || gt1Count > count)
-                    throw new CorruptIndexException("Invalid inline sparse frequency count " + gt1Count, filePath);
-                freqs = new int[count];
-                Arrays.fill(freqs, 1);
-                for (int i = 0; i < gt1Count; i++)
-                {
-                    if (p >= limit)
-                        throw new CorruptIndexException("Truncated inline sparse frequency entry " + i, filePath);
-                    int idx = data.get(p++) & 0xFF;
-                    if (idx >= count)
-                        throw new CorruptIndexException("Invalid inline sparse frequency index " + idx, filePath);
-                    int fMinus2 = V10PageCursor.readVInt(data, p, limit, filePath);
-                    p += V10PageCursor.unsignedVIntSize(data, p);
-                    freqs[idx] = fMinus2 + 2;
-                }
+                    throw new CorruptIndexException("Truncated inline sparse frequency entry " + i, filePath);
+                int idx = data.get(p++) & 0xFF;
+                if (idx >= count)
+                    throw new CorruptIndexException("Invalid inline sparse frequency index " + idx, filePath);
+                int fMinus2 = V10PageCursor.readVInt(data, p, limit, filePath);
+                p += V10PageCursor.unsignedVIntSize(data, p);
+                freqs[idx] = fMinus2 + 2;
             }
-            else if (fMode == INLINE_FREQ_RAW_BYTE)
-            {
-                if (limit - p < count)
-                    throw new CorruptIndexException("Truncated inline raw byte frequencies for count " + count, filePath);
-                freqs = new int[count];
-                for (int i = 0; i < count; i++)
-                    freqs[i] = data.get(p++) & 0xFF;
-            }
-            else if (fMode == INLINE_FREQ_VINT)
-            {
-                freqs = new int[count];
-                for (int i = 0; i < count; i++)
-                {
-                    freqs[i] = V10PageCursor.readVInt(data, p, limit, filePath);
-                    p += V10PageCursor.unsignedVIntSize(data, p);
-                }
-            }
-            else if (fMode != INLINE_FREQ_ALL_ONE)
-            {
-                throw new CorruptIndexException("Unknown inline posting frequency mode " + fMode, filePath);
-            }
+            return freqs;
         }
-        return new InlineArrayPostingList(rows, freqs, count, posBytes, listener, filePath);
+        if (fMode == INLINE_FREQ_RAW_BYTE)
+        {
+            if (limit - p < count)
+                throw new CorruptIndexException("Truncated inline raw byte frequencies for count " + count, filePath);
+            int[] freqs = new int[count];
+            for (int i = 0; i < count; i++)
+                freqs[i] = data.get(p++) & 0xFF;
+            return freqs;
+        }
+        if (fMode == INLINE_FREQ_VINT)
+        {
+            int[] freqs = new int[count];
+            for (int i = 0; i < count; i++)
+            {
+                freqs[i] = V10PageCursor.readVInt(data, p, limit, filePath);
+                p += V10PageCursor.unsignedVIntSize(data, p);
+            }
+            return freqs;
+        }
+        if (fMode == INLINE_FREQ_ALL_ONE)
+            return null;
+        throw new CorruptIndexException("Unknown inline posting frequency mode " + fMode, filePath);
     }
 
     public long blocksStart()
@@ -556,7 +787,7 @@ public final class V10PostingList implements PostingList
      */
     public void prefetchDirectory(Prefetches prefetches)
     {
-        if (dirLen > 0)
+        if (dirLen > 0 && postingsFile != null)
             prefetches.ask(postingsFile, footerOffset, footerOffset + dirLen);
     }
 
@@ -577,7 +808,7 @@ public final class V10PostingList implements PostingList
 
     public long positionBytesSkipped()
     {
-        return positionBytesSkipped[0];
+        return positionBytesSkipped == null ? 0L : positionBytesSkipped[0];
     }
 
     /**
@@ -589,8 +820,14 @@ public final class V10PostingList implements PostingList
      */
     public boolean positionBlockRange(long[] outStartEnd) throws IOException
     {
-        if (!hasPositionsOnDisk || currentBlockIdx < 0)
+        if (inlineSingletonPos >= 0 || !hasPositionsOnDisk || currentBlockIdx < 0)
             return false;
+        if (isInMemory)
+        {
+            outStartEnd[0] = posSectionStart;
+            outStartEnd[1] = posSectionStart + singleBlockPosLen;
+            return true;
+        }
         ensurePosDirectoryLoaded();
         resolvePosBlockRange(currentBlockIdx, outStartEnd);
         return true;
@@ -1147,15 +1384,25 @@ public final class V10PostingList implements PostingList
 
     public void reset()
     {
-        currentBlockIdx = -1;
-        nextBlockPos = blocksStart;
-        exhausted = false;
-        rowPos = 0;
-        rowLimit = 0;
-        pendingFreqPos = -1L;
-        pendingFreqCount = 0;
-        freqState = FREQ_STATE_CONSTANT;
-        constantFreq = 1;
+        if (isInMemory)
+        {
+            currentBlockIdx = 0;
+            rowPos = 0;
+            exhausted = false;
+            inlineSingletonConsumed = false;
+        }
+        else
+        {
+            currentBlockIdx = -1;
+            nextBlockPos = blocksStart;
+            exhausted = false;
+            rowPos = 0;
+            rowLimit = 0;
+            pendingFreqPos = -1L;
+            pendingFreqCount = 0;
+            freqState = FREQ_STATE_CONSTANT;
+            constantFreq = 1;
+        }
         posBlockIdx = -1;
         posRowInBlock = 0;
         posCursorOffset = -1L;
@@ -1163,7 +1410,8 @@ public final class V10PostingList implements PostingList
         posBlockEnd = -1L;
         posStreamRow = -1;
         posStreamRemaining = 0;
-        posAccumScratch[0] = 0;
+        if (posAccumScratch != null)
+            posAccumScratch[0] = 0;
         lastPositionsBlockIdx = -1;
         lastPositionsRow = -1;
         currentPositions = null;
@@ -1171,10 +1419,11 @@ public final class V10PostingList implements PostingList
 
     public void releaseBuffers()
     {
-        source.release();
-        if (dirSource != null)
+        if (ownsCursor && source != null)
+            source.release();
+        if (dirSource != null && dirSource != source)
             dirSource.release();
-        if (posSource != null)
+        if (ownsPosCursor && posSource != null)
             posSource.release();
     }
 
@@ -1182,8 +1431,15 @@ public final class V10PostingList implements PostingList
     {
         if (dirCursor == null)
         {
-            dirSource = new V10RebuffererPageSource(postingsFile, forScan);
-            dirCursor = new V10PageCursor(dirSource);
+            if (postingsFile != null)
+            {
+                dirSource = new V10RebuffererPageSource(postingsFile, forScan);
+                dirCursor = new V10PageCursor(dirSource);
+            }
+            else
+            {
+                dirCursor = cursor;
+            }
         }
     }
 
@@ -1337,15 +1593,15 @@ public final class V10PostingList implements PostingList
         if (posDirLoaded)
             return;
         if (!hasPositionsOnDisk)
-            throw new CorruptIndexException("Missing token positions", cursor.filePath());
-        if (positionsFile == null)
+            throw new CorruptIndexException("Missing token positions", sourcePath);
+        if (!hasPositionsHandle())
         {
-            String posPath = expectedPositionsPath != null ? expectedPositionsPath : cursor.filePath();
+            String posPath = expectedPositionsPath != null ? expectedPositionsPath : sourcePath;
             throw new CorruptIndexException("Missing POSTING_POSITIONS file", posPath);
         }
 
-        long posFileLen = positionsFile.dataLength();
-        String posPath = positionsFile.path();
+        long posFileLen = positionsLength();
+        String posPath = positionsPath();
 
         if (blockCount == 1)
         {
@@ -1458,8 +1714,8 @@ public final class V10PostingList implements PostingList
 
         int blocksInGroup = Math.min(SKIP_FANOUT, blockCount - (groupIdx << SKIP_FANOUT_SHIFT));
         long firstRel = groupIdx == 0 ? 0L : readGroupFirstPosRel(groupIdx);
-        long posFileLen = positionsFile.dataLength();
-        String posPath = positionsFile.path();
+        long posFileLen = positionsLength();
+        String posPath = positionsPath();
         String dirPath = dirCursor.filePath();
 
         long offPos = posDirGroupDataOffsetsPos + (long) groupIdx * Integer.BYTES;
@@ -1559,10 +1815,10 @@ public final class V10PostingList implements PostingList
             long pos = posDirGroupFirstRelsPos + (long) (groupIdx - 1) * Integer.BYTES;
             rel = dirCursor.readIntAt(pos) & 0xFFFFFFFFL;
         }
-        long posFileLen = positionsFile.dataLength();
+        long posFileLen = positionsLength();
         if (rel < 0L || posSectionStart > posFileLen || rel >= posFileLen - posSectionStart)
             throw new CorruptIndexException("Invalid group position offset: sectionStart=" + posSectionStart + ", rel=" + rel
-                                            + ", fileLength=" + posFileLen + " for group " + groupIdx, positionsFile.path());
+                                            + ", fileLength=" + posFileLen + " for group " + groupIdx, positionsPath());
         return rel;
     }
 
@@ -1940,15 +2196,26 @@ public final class V10PostingList implements PostingList
 
         if (posBlockIdx != currentBlockIdx)
         {
-            long[] range = new long[2];
-            resolvePosBlockRange(currentBlockIdx, range);
+            if (isInMemory)
+            {
+                posBlockStart = posSectionStart;
+                posBlockEnd = posSectionStart + singleBlockPosLen;
+            }
+            else
+            {
+                if (posRangeScratch == null)
+                    posRangeScratch = new long[2];
+                resolvePosBlockRange(currentBlockIdx, posRangeScratch);
+                posBlockStart = posRangeScratch[0];
+                posBlockEnd = posRangeScratch[1];
+            }
             posBlockIdx = currentBlockIdx;
-            posBlockStart = range[0];
-            posBlockEnd = range[1];
             posCursorOffset = posBlockStart;
             posRowInBlock = 0;
             posStreamRow = -1;
             posStreamRemaining = 0;
+            if (posAccumScratch == null)
+                posAccumScratch = new int[1];
             posAccumScratch[0] = 0;
         }
 
@@ -1968,12 +2235,14 @@ public final class V10PostingList implements PostingList
         {
             int f = currentBlockFreqInternal(r);
             if (f <= 0)
-                throw new CorruptIndexException("Invalid posting frequency " + f + " at row " + r, cursor.filePath());
+                throw new CorruptIndexException("Invalid posting frequency " + f + " at row " + r, sourcePath);
             valuesToSkip += f;
         }
 
         if (valuesToSkip > 0L)
         {
+            if (positionBytesSkipped == null)
+                positionBytesSkipped = new long[1];
             long remainingBudget = maxPositionSkipBytes == Long.MAX_VALUE
                                    ? Long.MAX_VALUE
                                    : Math.max(0L, maxPositionSkipBytes - positionBytesSkipped[0]);
@@ -1983,15 +2252,17 @@ public final class V10PostingList implements PostingList
             if (posCursorOffset >= posBlockEnd)
                 throw new CorruptIndexException("Position block ended before row " + targetRow
                                                 + " (offset=" + posCursorOffset + ", blockEnd=" + posBlockEnd + ')',
-                                                positionsFile.path());
+                                                positionsPath());
         }
 
         int targetFreq = currentBlockFreqInternal(targetRow);
         if (targetFreq <= 0)
-            throw new CorruptIndexException("Invalid posting frequency " + targetFreq + " at row " + targetRow, cursor.filePath());
+            throw new CorruptIndexException("Invalid posting frequency " + targetFreq + " at row " + targetRow, sourcePath);
 
         posStreamRow = targetRow;
         posStreamRemaining = targetFreq;
+        if (posAccumScratch == null)
+            posAccumScratch = new int[1];
         posAccumScratch[0] = 0;
         posRowInBlock = targetRow + 1;
     }
@@ -1999,12 +2270,27 @@ public final class V10PostingList implements PostingList
     @Override
     public int[] positions() throws IOException
     {
+        if (inlineSingletonPos >= 0)
+        {
+            if (rowPos != 1)
+                throw new IllegalStateException("No current posting row");
+            if (currentPositions == null)
+            {
+                if (inlineSingletonConsumed)
+                    throw new IllegalStateException("Positions for singleton row were already read");
+                currentPositions = new int[]{ inlineSingletonPos };
+                inlineSingletonConsumed = true;
+            }
+            return currentPositions;
+        }
         int targetRow = rowPos - 1;
-        if (currentBlockIdx >= 0 && currentBlockIdx == lastPositionsBlockIdx && targetRow == lastPositionsRow && currentPositions != null)
+        if (currentBlockIdx < 0 || targetRow < 0 || targetRow >= rowLimit)
+            throw new IllegalStateException("No current posting row");
+        if (currentBlockIdx == lastPositionsBlockIdx && targetRow == lastPositionsRow && currentPositions != null)
             return currentPositions;
         int freq = currentBlockFreqInternal(targetRow);
         if (freq <= 0)
-            throw new CorruptIndexException("Invalid posting frequency " + freq, cursor.filePath());
+            throw new CorruptIndexException("Invalid posting frequency " + freq, sourcePath);
         int[] result = new int[freq];
         readPositions(result);
         currentPositions = result;
@@ -2016,6 +2302,19 @@ public final class V10PostingList implements PostingList
     @Override
     public int readPositions(int[] dst) throws IOException
     {
+        if (inlineSingletonPos >= 0)
+        {
+            if (rowPos != 1)
+                throw new IllegalStateException("No current posting row");
+            if (inlineSingletonConsumed)
+                throw new IllegalStateException("Positions for singleton row were already read");
+            if (dst.length < 1)
+                throw new IllegalArgumentException("Destination buffer length " + dst.length + " is smaller than frequency 1");
+            dst[0] = inlineSingletonPos;
+            inlineSingletonConsumed = true;
+            currentPositions = null;
+            return 1;
+        }
         int targetRow = rowPos - 1;
         prepareRowPositions(targetRow);
         int freq = currentBlockFreqInternal(targetRow);
@@ -2025,7 +2324,7 @@ public final class V10PostingList implements PostingList
             throw new IllegalArgumentException("Destination buffer length " + dst.length + " is smaller than frequency " + freq);
         currentPositions = null;
         lastPositionsRow = -1;
-        return readPositions(dst, 0, freq);
+        return readPositionsPrepared(dst, 0, freq, targetRow);
     }
 
     @Override
@@ -2033,8 +2332,23 @@ public final class V10PostingList implements PostingList
     {
         if (off < 0 || maxCount < 0 || off > dst.length - maxCount)
             throw new IllegalArgumentException("Invalid destination slice [" + off + ", " + maxCount + ") for length " + dst.length);
+        if (inlineSingletonPos >= 0)
+        {
+            if (rowPos != 1)
+                throw new IllegalStateException("No current posting row");
+            if (inlineSingletonConsumed || maxCount == 0)
+                return 0;
+            dst[off] = inlineSingletonPos;
+            inlineSingletonConsumed = true;
+            return 1;
+        }
         int targetRow = rowPos - 1;
         prepareRowPositions(targetRow);
+        return readPositionsPrepared(dst, off, maxCount, targetRow);
+    }
+
+    private int readPositionsPrepared(int[] dst, int off, int maxCount, int targetRow) throws IOException
+    {
         if (posStreamRemaining == 0 || maxCount == 0)
             return 0;
 
@@ -2046,7 +2360,7 @@ public final class V10PostingList implements PostingList
         {
             throw new CorruptIndexException("Position block boundary mismatch at block " + posBlockIdx
                                             + ": cursor=" + posCursorOffset + ", blockEnd=" + posBlockEnd,
-                                            positionsFile.path());
+                                            positionsPath());
         }
         return take;
     }
@@ -2054,6 +2368,8 @@ public final class V10PostingList implements PostingList
     @Override
     public int nextPosition() throws IOException
     {
+        if (singlePosScratch == null)
+            singlePosScratch = new int[1];
         int n = readPositions(singlePosScratch, 0, 1);
         return n == 0 ? -1 : singlePosScratch[0];
     }
@@ -2081,18 +2397,19 @@ public final class V10PostingList implements PostingList
             listener.postingDecoded(postingsDecoded);
         try
         {
-            source.close();
+            if (ownsCursor && source != null)
+                source.close();
         }
         finally
         {
             try
             {
-                if (dirSource != null)
+                if (dirSource != null && dirSource != source)
                     dirSource.close();
             }
             finally
             {
-                if (posSource != null)
+                if (ownsPosCursor && posSource != null)
                     posSource.close();
             }
         }
@@ -2105,30 +2422,16 @@ public final class V10PostingList implements PostingList
         private int rowId;
         private final int freq;
         @Nullable
-        private final byte[] posBytes;
-        @Nullable
         private final QueryEventListener.PostingListEventListener listener;
-        @Nullable
-        private final String filePath;
-        private boolean posStarted;
-        private int posRemaining;
-        private final int[] posState = new int[2];
-        private final int[] singleScratch = new int[1];
-        @Nullable
-        private int[] cachedPositions;
 
         SingletonPostingList(int rowId,
                              int freq,
-                             @Nullable byte[] posBytes,
-                             @Nullable QueryEventListener.PostingListEventListener listener,
-                             @Nullable String filePath)
+                             @Nullable QueryEventListener.PostingListEventListener listener)
         {
             this.initialRowId = rowId;
             this.rowId = rowId;
             this.freq = freq;
-            this.posBytes = posBytes;
             this.listener = listener;
-            this.filePath = filePath;
         }
 
         @Override
@@ -2153,11 +2456,6 @@ public final class V10PostingList implements PostingList
         public void reset()
         {
             rowId = initialRowId;
-            posStarted = false;
-            posRemaining = 0;
-            posState[0] = 0;
-            posState[1] = 0;
-            cachedPositions = null;
         }
 
         @Override
@@ -2204,69 +2502,9 @@ public final class V10PostingList implements PostingList
         {
             return 1;
         }
-
-        private void ensurePositionsStarted() throws CorruptIndexException
-        {
-            if (posBytes == null)
-                throw new IllegalStateException("Posting list has no token positions");
-            if (!posStarted)
-            {
-                if (freq <= 0)
-                    throw new CorruptIndexException("Invalid singleton position frequency " + freq, filePath);
-                posStarted = true;
-                posRemaining = freq;
-                posState[0] = 0;
-                posState[1] = 0;
-            }
-        }
-
-        @Override
-        public int[] positions() throws IOException
-        {
-            if (cachedPositions != null)
-                return cachedPositions;
-            int[] dst = new int[freq];
-            readPositions(dst);
-            cachedPositions = dst;
-            return dst;
-        }
-
-        @Override
-        public int readPositions(int[] dst) throws IOException
-        {
-            ensurePositionsStarted();
-            if (posRemaining != freq)
-                throw new IllegalStateException("Positions for singleton row were already read");
-            if (dst.length < freq)
-                throw new IllegalArgumentException("Destination buffer length " + dst.length + " is smaller than frequency " + freq);
-            return readPositions(dst, 0, freq);
-        }
-
-        @Override
-        public int readPositions(int[] dst, int off, int maxCount) throws IOException
-        {
-            if (off < 0 || maxCount < 0 || off > dst.length - maxCount)
-                throw new IllegalArgumentException("Invalid destination slice [" + off + ", " + maxCount + ") for length " + dst.length);
-            ensurePositionsStarted();
-            if (posRemaining == 0 || maxCount == 0)
-                return 0;
-            int take = Math.min(maxCount, posRemaining);
-            V10PositionsCodec.readPositionsArray(posBytes, posState[0], posBytes.length, take, dst, off, posState, filePath);
-            posRemaining -= take;
-            if (posRemaining == 0 && posState[0] != posBytes.length)
-                throw new CorruptIndexException("Singleton position boundary mismatch: cursor=" + posState[0] + ", len=" + posBytes.length, filePath);
-            return take;
-        }
-
-        @Override
-        public int nextPosition() throws IOException
-        {
-            int n = readPositions(singleScratch, 0, 1);
-            return n == 0 ? -1 : singleScratch[0];
-        }
     }
 
-    /** Compact inline-array posting list with binary-search advance, optional frequencies, and lazy LEB128 positions. */
+    /** Compact inline-array posting list with binary-search advance and optional frequencies. */
     private static final class InlineArrayPostingList implements PostingList, InMemoryView
     {
         private final int[] rows;
@@ -2274,34 +2512,18 @@ public final class V10PostingList implements PostingList
         private final int[] freqs;
         private final int count;
         @Nullable
-        private final byte[] posBytes;
-        @Nullable
         private final QueryEventListener.PostingListEventListener listener;
-        @Nullable
-        private final String filePath;
         private int pos;
-        private int posRowInList = 0;
-        private int posStreamRow = -1;
-        private int posStreamRemaining = 0;
-        private final int[] posState = new int[2];
-        private final int[] singleScratch = new int[1];
-        private int lastCachedRow = -1;
-        @Nullable
-        private int[] cachedPositions;
 
         InlineArrayPostingList(int[] rows,
                                @Nullable int[] freqs,
                                int count,
-                               @Nullable byte[] posBytes,
-                               @Nullable QueryEventListener.PostingListEventListener listener,
-                               @Nullable String filePath)
+                               @Nullable QueryEventListener.PostingListEventListener listener)
         {
             this.rows = rows;
             this.freqs = freqs;
             this.count = count;
-            this.posBytes = posBytes;
             this.listener = listener;
-            this.filePath = filePath;
         }
 
         @Override
@@ -2326,13 +2548,6 @@ public final class V10PostingList implements PostingList
         public void reset()
         {
             pos = 0;
-            posRowInList = 0;
-            posStreamRow = -1;
-            posStreamRemaining = 0;
-            posState[0] = 0;
-            posState[1] = 0;
-            lastCachedRow = -1;
-            cachedPositions = null;
         }
 
         @Override
@@ -2422,95 +2637,6 @@ public final class V10PostingList implements PostingList
         public int size()
         {
             return count;
-        }
-
-        private void prepareInlineRowPositions(int targetRow) throws CorruptIndexException
-        {
-            if (posBytes == null)
-                throw new IllegalStateException("Posting list has no token positions");
-            if (targetRow < 0 || targetRow >= count)
-                throw new IllegalStateException("No current posting row");
-            if (posStreamRow == targetRow)
-                return;
-            if (targetRow < posRowInList)
-                throw new IllegalStateException("Cannot seek backwards in inline positions: cur=" + posRowInList + ", target=" + targetRow);
-
-            long valuesToSkip = 0L;
-            if (posStreamRow >= 0 && posStreamRemaining > 0)
-            {
-                valuesToSkip += posStreamRemaining;
-                posStreamRemaining = 0;
-            }
-            for (int r = posRowInList; r < targetRow; r++)
-            {
-                int f = freqAt(r);
-                if (f <= 0)
-                    throw new CorruptIndexException("Invalid inline posting frequency " + f, filePath);
-                valuesToSkip += f;
-            }
-            if (valuesToSkip > 0L)
-                posState[0] = V10PositionsCodec.skipLeb128Array(posBytes, posState[0], posBytes.length, valuesToSkip, filePath);
-
-            int f = freqAt(targetRow);
-            if (f <= 0)
-                throw new CorruptIndexException("Invalid inline posting frequency " + f, filePath);
-            posStreamRow = targetRow;
-            posStreamRemaining = f;
-            posState[1] = 0;
-            posRowInList = targetRow + 1;
-        }
-
-        @Override
-        public int[] positions() throws IOException
-        {
-            int targetRow = pos - 1;
-            if (targetRow == lastCachedRow && cachedPositions != null)
-                return cachedPositions;
-            int f = freqAt(targetRow);
-            int[] dst = new int[f];
-            readPositions(dst);
-            lastCachedRow = targetRow;
-            cachedPositions = dst;
-            return dst;
-        }
-
-        @Override
-        public int readPositions(int[] dst) throws IOException
-        {
-            int targetRow = pos - 1;
-            prepareInlineRowPositions(targetRow);
-            int f = freqAt(targetRow);
-            if (posStreamRemaining != f)
-                throw new IllegalStateException("Positions for current inline row were already read");
-            if (dst.length < f)
-                throw new IllegalArgumentException("Destination buffer length " + dst.length + " is smaller than frequency " + f);
-            cachedPositions = null;
-            lastCachedRow = -1;
-            return readPositions(dst, 0, f);
-        }
-
-        @Override
-        public int readPositions(int[] dst, int off, int maxCount) throws IOException
-        {
-            if (off < 0 || maxCount < 0 || off > dst.length - maxCount)
-                throw new IllegalArgumentException("Invalid destination slice [" + off + ", " + maxCount + ") for length " + dst.length);
-            int targetRow = pos - 1;
-            prepareInlineRowPositions(targetRow);
-            if (posStreamRemaining == 0 || maxCount == 0)
-                return 0;
-            int take = Math.min(maxCount, posStreamRemaining);
-            V10PositionsCodec.readPositionsArray(posBytes, posState[0], posBytes.length, take, dst, off, posState, filePath);
-            posStreamRemaining -= take;
-            if (posStreamRemaining == 0 && targetRow == count - 1 && posState[0] != posBytes.length)
-                throw new CorruptIndexException("Inline position boundary mismatch: cursor=" + posState[0] + ", len=" + posBytes.length, filePath);
-            return take;
-        }
-
-        @Override
-        public int nextPosition() throws IOException
-        {
-            int n = readPositions(singleScratch, 0, 1);
-            return n == 0 ? -1 : singleScratch[0];
         }
     }
 

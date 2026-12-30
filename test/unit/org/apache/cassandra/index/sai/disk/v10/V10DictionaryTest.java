@@ -2862,7 +2862,8 @@ public class V10DictionaryTest
         SAIUtil.setCurrentVersion(Version.JA);
         IndexContext ctx = SAITester.createIndexContext("mixed_pos_idx", UTF8Type.instance);
 
-        // 1. Leaf-only positions dictionary (all singletons and small inline lists) creates no POSTING_POSITIONS file.
+        // 1. Freq-1 singleton-only positions dictionary (including pos 0, large positions, and mixed
+        //    entries without positions) creates no POSTING_POSITIONS file.
         int leafTerms = 140;
         byte[][] leafKeys = new byte[leafTerms][];
         int[][] leafRows = new int[leafTerms][];
@@ -2871,46 +2872,39 @@ public class V10DictionaryTest
         for (int t = 0; t < leafTerms; t++)
         {
             leafKeys[t] = String.format("leaf_%04d", t).getBytes(StandardCharsets.UTF_8);
-            int cnt = t < 128 ? 1 : (1 + (t % 5));
-            leafRows[t] = new int[cnt];
-            leafFreqs[t] = new int[cnt];
-            leafPositions[t] = new int[cnt][];
-            for (int i = 0; i < cnt; i++)
-            {
-                leafRows[t][i] = t * 10 + i * 2;
-                int f = (t < 128) ? 1 : (1 + (i % 3));
-                leafFreqs[t][i] = f;
-                leafPositions[t][i] = new int[f];
-                for (int k = 0; k < f; k++)
-                    leafPositions[t][i][k] = k * 7 + (t % 11);
-            }
+            leafRows[t] = new int[]{ t * 10 + 1 };
+            leafFreqs[t] = new int[]{ 1 };
+            int posVal;
+            if (t == 0)
+                posVal = 0;
+            else if (t == 1)
+                posVal = 30_000_000;
+            else if (t == 2)
+                posVal = Integer.MAX_VALUE;
+            else
+                posVal = (t * 7) % 500;
+            leafPositions[t] = new int[][]{ new int[]{ posVal } };
         }
 
         IndexComponents.ForWrite leafComps = newWriteComponents(ctx);
         SegmentMetadata.ComponentMetadataMap leafMetas;
         try (V10IndexOutputs outputs = new V10IndexOutputs(leafComps);
              V10DictionaryWriter writer = new V10DictionaryWriter(outputs, false, true, 0, null, Integer.MAX_VALUE, leafTerms);
-             DataOutputBuffer enc = new DataOutputBuffer(256))
+             DataOutputBuffer enc = new DataOutputBuffer(32))
         {
             for (int t = 0; t < leafTerms; t++)
             {
                 boolean withPos = (t % 4 != 3); // Mix entries with and without positions in the same leaves
                 if (!withPos)
                 {
-                    writer.addTerm(leafKeys[t], 0, leafKeys[t].length, leafRows[t], leafFreqs[t], leafRows[t].length);
+                    writer.addTerm(leafKeys[t], 0, leafKeys[t].length, leafRows[t], leafFreqs[t], 1);
                 }
                 else
                 {
                     enc.clear();
-                    int[] posOffs = new int[leafRows[t].length];
-                    int[] posLens = new int[leafRows[t].length];
-                    for (int i = 0; i < leafRows[t].length; i++)
-                    {
-                        posOffs[i] = enc.getLength();
-                        posLens[i] = V10PositionsCodec.encodePositions(leafPositions[t][i], 0, leafPositions[t][i].length, enc);
-                    }
-                    writer.addTerm(leafKeys[t], 0, leafKeys[t].length, leafRows[t], leafFreqs[t], leafRows[t].length,
-                                   enc.getData(), posOffs, posLens);
+                    int pLen = V10PositionsCodec.encodePositions(leafPositions[t][0], 0, 1, enc);
+                    writer.addTerm(leafKeys[t], 0, leafKeys[t].length, leafRows[t], leafFreqs[t], 1,
+                                   enc.getData(), new int[]{ 0 }, new int[]{ pLen });
                 }
             }
             leafMetas = writer.complete();
@@ -2924,6 +2918,7 @@ public class V10DictionaryTest
         try (V10DictionaryReader reader = openReader(ctx, leafComps, leafMetas, false))
         {
             assertThat(reader.meta().hasExternalPositions()).isFalse();
+            long[] posRange = new long[2];
             for (int t = 0; t < leafTerms; t++)
             {
                 boolean withPos = (t % 4 != 3);
@@ -2931,24 +2926,21 @@ public class V10DictionaryTest
                 try (PostingList pl = reader.exactMatch(leafKeys[t], 0, leafKeys[t].length, true, false, null))
                 {
                     assertThat(pl).isNotNull();
-                    for (int i = 0; i < leafRows[t].length; i++)
-                    {
-                        assertThat(pl.nextPosting()).isEqualTo(leafRows[t][i]);
-                        assertThat(pl.frequency()).isEqualTo(leafFreqs[t][i]);
-                    }
+                    assertThat(pl.nextPosting()).isEqualTo(leafRows[t][0]);
+                    assertThat(pl.frequency()).isEqualTo(1);
                     assertThat(pl.nextPosting()).isEqualTo(PostingList.END_OF_STREAM);
                 }
                 if (withPos)
                 {
                     try (PostingList pl = reader.exactMatch(leafKeys[t], 0, leafKeys[t].length, true, true, null))
                     {
-                        assertThat(pl).isNotNull();
-                        for (int i = 0; i < leafRows[t].length; i++)
-                        {
-                            assertThat(pl.nextPosting()).isEqualTo(leafRows[t][i]);
-                            assertThat(pl.positions()).containsExactly(leafPositions[t][i]);
-                        }
-                        assertThat(pl.nextPosting()).isEqualTo(PostingList.END_OF_STREAM);
+                        assertThat(pl).isInstanceOf(V10PostingList.class);
+                        V10PostingList vpl = (V10PostingList) pl;
+                        assertThat(vpl.positionBlockRange(posRange)).isFalse();
+                        assertThat(vpl.nextPosting()).isEqualTo(leafRows[t][0]);
+                        assertThat(vpl.positionBlockRange(posRange)).isFalse();
+                        assertThat(vpl.positions()).containsExactly(leafPositions[t][0]);
+                        assertThat(vpl.nextPosting()).isEqualTo(PostingList.END_OF_STREAM);
                     }
                 }
                 else
@@ -2960,10 +2952,11 @@ public class V10DictionaryTest
             }
         }
 
-        // 2. Mixed dictionary with singletons, inline, 1-block spilled (>256 pos bytes), and multi-block external lists
-        //    verifying addTerm, chunked startTerm/addTermRowsWithPositions, and V10LiteralIndexWriter produce byte-identical files.
-        int[] counts = new int[]{ 1, 1, 4, 10, 128, 300, 1100 };
-        boolean[] hasPos = new boolean[]{ true, false, true, true, false, true, true };
+        // 2. Mixed dictionary in the same leaves with freq-1 singletons (pos 0 and large), df=1 freq>1 inline,
+        //    multi-row inline (>256 pos bytes, staying inline with external position pointers), mixed entries
+        //    without positions, and external lists interleaved before later inline lists.
+        int[] counts = new int[]{ 1, 1, 1, 1, 4, 10, 128, 300, 5, 1100 };
+        boolean[] hasPos = new boolean[]{ true, true, false, true, true, true, false, true, true, true };
         byte[][] keys = new byte[counts.length][];
         int[][] rows = new int[counts.length][];
         int[][] freqs = new int[counts.length][];
@@ -2989,12 +2982,29 @@ public class V10DictionaryTest
                 for (int i = 0; i < n; i++)
                 {
                     rows[t][i] = i * 3 + 1;
-                    // Term 3 has 10 rows × 40 positions = 400+ bytes (>256 B per-entry cap -> spills to 1-block external)
-                    int f = (t == 3) ? 40 : (1 + (i % 4));
+                    // Term 0 is freq-1 singleton at pos 0, term 1 is freq-1 at pos 30M, term 3 is df=1 freq=4 inline,
+                    // term 5 has 10 rows x 40 positions (>400 pos bytes) staying inline with external position pointer,
+                    // term 8 is inline after external term 7 in the same leaf.
+                    int f;
+                    if (t == 0 || t == 1 || t == 2)
+                        f = 1;
+                    else if (t == 3)
+                        f = 4;
+                    else if (t == 5)
+                        f = 40;
+                    else
+                        f = 1 + (i % 4);
                     freqs[t][i] = f;
                     rawPos[t][i] = new int[f];
-                    for (int k = 0; k < f; k++)
-                        rawPos[t][i][k] = k == 1 ? rawPos[t][i][0] : (k * 10 + (i % 5));
+                    if (t == 0)
+                        rawPos[t][i][0] = 0;
+                    else if (t == 1)
+                        rawPos[t][i][0] = 30_000_000;
+                    else
+                    {
+                        for (int k = 0; k < f; k++)
+                            rawPos[t][i][k] = k == 1 ? rawPos[t][i][0] : (k * 10 + (i % 5));
+                    }
                     if (hasPos[t])
                     {
                         encPosOffs[t][i] = enc.getLength();
@@ -3058,17 +3068,35 @@ public class V10DictionaryTest
         assertComponentsEqual(bulkComps, chunkComps, expectedTerms, expectedPostings, expectedCrc);
         assertThat(Files.readAllBytes(chunkComps.get(IndexComponentType.POSTING_POSITIONS).file().toPath())).isEqualTo(expectedPositions);
 
-        // Verify reader round-trip on all entries (singleton, inline, 1-block spilled external, multi-block external).
+        // Verify reader round-trip, inline vs external placement, and positionBlockRange without touching POSTING_POSITIONS.
         try (V10DictionaryReader reader = openReader(ctx, bulkComps, bulkMetas, false))
         {
             assertThat(reader.meta().hasExternalPositions()).isTrue();
+            long[] posRange = new long[2];
             for (int t = 0; t < counts.length; t++)
             {
                 try (PostingList pl = reader.exactMatch(keys[t], 0, keys[t].length, true, hasPos[t], null))
                 {
                     assertThat(pl).isNotNull();
-                    if (t == 3 || t >= 5)
+                    if (hasPos[t])
+                    {
                         assertThat(pl).isInstanceOf(V10PostingList.class);
+                        V10PostingList vpl = (V10PostingList) pl;
+                        boolean isSingletonFreq1 = (t == 0 || t == 1);
+                        boolean isExternal = (t == 7 || t == 9);
+                        if (isExternal)
+                            assertThat(vpl.blocksStart()).isGreaterThanOrEqualTo(0L);
+                        else
+                            assertThat(vpl.blocksStart()).isLessThan(0L);
+
+                        if (isSingletonFreq1)
+                            assertThat(vpl.positionBlockRange(posRange)).isFalse();
+                        else if (!isExternal)
+                        {
+                            assertThat(vpl.positionBlockRange(posRange)).isTrue();
+                            assertThat(posRange[1] - posRange[0]).isEqualTo(encPosBytes[t].length);
+                        }
+                    }
                     int[] buf = new int[64];
                     for (int i = 0; i < counts[t]; i++)
                     {
@@ -3086,8 +3114,30 @@ public class V10DictionaryTest
             }
         }
 
+        // Verify inline-rows + external-positions throws CorruptIndexException naming POSTING_POSITIONS when truncated.
+        File posFile = bulkComps.get(IndexComponentType.POSTING_POSITIONS).file();
+        File truncPosFile = new File(tempFolder.newFile("truncated_pos.db"));
+        Files.write(truncPosFile.toPath(), Arrays.copyOf(expectedPositions, 16));
+        try (FileHandle truncHandle = new FileHandle.Builder(truncPosFile).complete())
+        {
+            long termsPages = bulkComps.get(IndexComponentType.TERMS_DATA).file().length() >>> PageChecksums.PAGE_SHIFT;
+            File crcFile = bulkComps.get(IndexComponentType.PAGE_CHECKSUMS).file();
+            try (V10DictionaryReader reader = new V10DictionaryReader(ctx,
+                                                                      openChecked(bulkComps.get(IndexComponentType.TERMS_DATA).file(), crcFile, 0L, false),
+                                                                      openChecked(bulkComps.get(IndexComponentType.POSTING_LISTS).file(), crcFile, termsPages, false),
+                                                                      truncHandle.sharedCopy(),
+                                                                      bulkMetas.get(IndexComponentType.TERMS_DATA),
+                                                                      truncPosFile.path(),
+                                                                      ByteComparable.Version.OSS50))
+            {
+                assertThatThrownBy(() -> reader.exactMatch(keys[5], 0, keys[5].length, true, true, null))
+                    .isInstanceOf(CorruptIndexException.class)
+                    .hasMessageContaining(truncPosFile.path());
+            }
+        }
+
         // Missing POSTING_POSITIONS when segment metadata hasExternalPositions=true must throw naming the file.
-        String expectedMissingPath = V10OnDiskFormat.expectedComponentPath(bulkComps, IndexComponentType.POSTING_POSITIONS);
+        String expectedMissingPath = posFile.path();
         long termsPages = bulkComps.get(IndexComponentType.TERMS_DATA).file().length() >>> PageChecksums.PAGE_SHIFT;
         File crcFile = bulkComps.get(IndexComponentType.PAGE_CHECKSUMS).file();
         assertThatThrownBy(() -> new V10DictionaryReader(ctx,
@@ -3102,12 +3152,13 @@ public class V10DictionaryTest
     }
 
     @Test
-    public void testPositionsPrefixLikeTwoByteLeafOffsetsAndTrailerCapSpill() throws IOException
+    public void testPositionsPrefixLikePointerTrailerAndCorruptionChecks() throws IOException
     {
         SAIUtil.setCurrentVersion(Version.JA);
         IndexContext ctx = SAITester.createIndexContext("pos_leaf_edge_idx", UTF8Type.instance);
 
-        // 1. 2-byte leaf posOffsets (posPool > 255 B in one leaf) plus prefix/automaton walks (collectRange + BlockCursor).
+        // 1. Mixed leaves with freq-1 singletons, multi-occurrence inline lists, and interleaved external lists
+        //    plus prefix/automaton walks (collectRange + BlockCursor).
         int numTerms = 40;
         byte[][] keys = new byte[numTerms][];
         int[][] rows = new int[numTerms][];
@@ -3117,9 +3168,6 @@ public class V10DictionaryTest
         {
             String prefix = (t < 20) ? "alpha_" : "beta_";
             keys[t] = String.format("%s%03d", prefix, t).getBytes(StandardCharsets.UTF_8);
-            // Terms 0..15 have 4 rows x 6 positions (~24 pos bytes each -> 384+ bytes total in one leaf -> 2-byte posOffsets).
-            // Terms 16..24 are singletons (mixed with and without positions).
-            // Terms 25..39 have larger inline lists (~160 pos bytes each) to force per-leaf trailer cap spilling.
             int cnt;
             int f;
             if (t < 16)
@@ -3132,10 +3180,15 @@ public class V10DictionaryTest
                 cnt = 1;
                 f = 1;
             }
+            else if (t == 30)
+            {
+                cnt = 300; // external list interleaved inside a leaf with inline position pointers
+                f = 2;
+            }
             else
             {
                 cnt = 12;
-                f = 14; // ~168..220 pos bytes per entry -> triggers per-leaf trailer cap spill while <= 256 B per entry
+                f = 14;
             }
             rows[t] = new int[cnt];
             freqs[t] = new int[cnt];
@@ -3146,7 +3199,7 @@ public class V10DictionaryTest
                 freqs[t][i] = f;
                 pos[t][i] = new int[f];
                 for (int k = 0; k < f; k++)
-                    pos[t][i][k] = 200 + k * 5; // >= 128 so first position is 2 bytes LEB128
+                    pos[t][i][k] = 200 + k * 5;
             }
         }
 
@@ -3154,7 +3207,7 @@ public class V10DictionaryTest
         SegmentMetadata.ComponentMetadataMap metas;
         try (V10IndexOutputs outputs = new V10IndexOutputs(comps);
              V10DictionaryWriter writer = new V10DictionaryWriter(outputs, false, true, 0, null, Integer.MAX_VALUE, numTerms);
-             DataOutputBuffer enc = new DataOutputBuffer(512))
+             DataOutputBuffer enc = new DataOutputBuffer(1024))
         {
             for (int t = 0; t < numTerms; t++)
             {
@@ -3179,13 +3232,11 @@ public class V10DictionaryTest
             }
             metas = writer.complete();
             outputs.finish();
-            // Per-leaf trailer cap must have spilled at least one entry from terms 25..39 to external POSTING_POSITIONS.
             assertThat(outputs.hasPositionsOutput()).isTrue();
         }
 
         try (V10DictionaryReader reader = openReader(ctx, comps, metas, false))
         {
-            // Verify every term's exact rows, frequencies, and positions (covering 2-byte leaf offsets + spilled external).
             for (int t = 0; t < numTerms; t++)
             {
                 boolean withPos = (t != 18 && t != 21);
@@ -3245,9 +3296,119 @@ public class V10DictionaryTest
             List<Integer> orderedAlpha = drainOrdered(reader.orderedPostings(lo, true, hi, false, null, true,
                                                                              queryContext(), null, -1));
             assertThat(orderedAlpha).containsExactlyInAnyOrderElementsOf(expectedAlphaRows);
+
+            // Sequential TermsCursor with shared postings/positions cursors and one-pass leaf-trailer decoding.
+            try (V10DictionaryReader.TermsCursor tc = reader.terms())
+            {
+                for (int t = 0; t < numTerms; t++)
+                {
+                    assertThat(tc.next()).isTrue();
+                    assertThat(tc.term()).isEqualTo(keys[t]);
+                    boolean withPos = (t != 18 && t != 21);
+                    PostingList pl = tc.postings(true, withPos);
+                    for (int i = 0; i < rows[t].length; i++)
+                    {
+                        assertThat(pl.nextPosting()).isEqualTo(rows[t][i]);
+                        assertThat(pl.frequency()).isEqualTo(freqs[t][i]);
+                        if (withPos)
+                            assertThat(pl.positions()).containsExactly(pos[t][i]);
+                    }
+                    assertThat(pl.nextPosting()).isEqualTo(PostingList.END_OF_STREAM);
+                }
+                assertThat(tc.next()).isFalse();
+            }
+
+            // Sequential TermsCursor without positions does not require POSTING_POSITIONS.
+            try (V10DictionaryReader.TermsCursor tc = reader.terms())
+            {
+                for (int t = 0; t < numTerms; t++)
+                {
+                    assertThat(tc.next()).isTrue();
+                    PostingList pl = tc.postings(true);
+                    for (int i = 0; i < rows[t].length; i++)
+                    {
+                        assertThat(pl.nextPosting()).isEqualTo(rows[t][i]);
+                        assertThat(pl.frequency()).isEqualTo(freqs[t][i]);
+                    }
+                    assertThat(pl.nextPosting()).isEqualTo(PostingList.END_OF_STREAM);
+                }
+                assertThat(tc.next()).isFalse();
+            }
         }
 
-        // 2. Reject negative on-disk dirLen in Section B (uniform-slot external entry).
+        // 2. Reject corrupt leaf trailers (missing FLAG_HAS_FREQUENCIES, non-zero trailing bitset bits,
+        //    non-zero basePosStart on all-singletons, and external entry bit set in posBitset).
+        int singFlags = V10BlockCodec.FLAG_ALL_SINGLETONS | V10BlockCodec.FLAG_HAS_FREQUENCIES | V10BlockCodec.FLAG_HAS_LEAF_POSITIONS;
+        int noFreqLeafPosFlags = V10BlockCodec.FLAG_ALL_SINGLETONS | V10BlockCodec.FLAG_HAS_LEAF_POSITIONS;
+        ByteBuffer noFreqBuf = ByteBuffer.allocate(32).order(ByteOrder.BIG_ENDIAN);
+        noFreqBuf.put((byte) 7);
+        noFreqBuf.put((byte) 0x01);
+        noFreqBuf.put((byte) 0);
+        noFreqBuf.put((byte) 5);
+        noFreqBuf.putShort((short) 3);
+        int noFreqLen = noFreqBuf.position();
+        noFreqBuf.flip();
+        assertThatThrownBy(() -> V10SectionB.readPostingAt(noFreqBuf, 0, noFreqLen, 1, noFreqLeafPosFlags, 0,
+                                                           false, false, null, null, null, null, "no_freq_leaf_pos"))
+            .isInstanceOf(CorruptIndexException.class)
+            .hasMessageContaining("Leaf token positions require term frequencies");
+        assertThatThrownBy(() -> new V10SectionB.BlockCursor().reset(noFreqBuf, 0, noFreqLen, 1, noFreqLeafPosFlags, "no_freq_leaf_pos"))
+            .isInstanceOf(CorruptIndexException.class)
+            .hasMessageContaining("Leaf token positions require term frequencies");
+
+        ByteBuffer badBitset = ByteBuffer.allocate(32).order(ByteOrder.BIG_ENDIAN);
+        badBitset.put((byte) 7); // singleton row 7 (width 1)
+        badBitset.put((byte) 0x81); // bit 0 set plus invalid trailing bit 7 for entryCount=1
+        badBitset.put((byte) 0); // basePosStart=0
+        badBitset.put((byte) 5); // pos=5
+        badBitset.putShort((short) 3); // posSectionLen
+        int badBitsetLen = badBitset.position();
+        badBitset.flip();
+        assertThatThrownBy(() -> V10SectionB.readPostingAt(badBitset, 0, badBitsetLen, 1, singFlags, 0,
+                                                           true, true, null, null, null, null, "bad_bitset"))
+            .isInstanceOf(CorruptIndexException.class);
+
+        ByteBuffer badBase = ByteBuffer.allocate(32).order(ByteOrder.BIG_ENDIAN);
+        badBase.put((byte) 7);
+        badBase.put((byte) 0x01); // bit 0 set
+        badBase.put((byte) 12); // non-zero basePosStart on all-singletons leaf
+        badBase.put((byte) 5);
+        badBase.putShort((short) 3);
+        int badBaseLen = badBase.position();
+        badBase.flip();
+        assertThatThrownBy(() -> V10SectionB.readPostingAt(badBase, 0, badBaseLen, 1, singFlags, 0,
+                                                           true, true, null, null, null, null, "bad_base"))
+            .isInstanceOf(CorruptIndexException.class);
+
+        int extLeafPosFlags = V10BlockCodec.FLAG_HAS_FREQUENCIES | V10BlockCodec.FLAG_HAS_LEAF_POSITIONS;
+        ByteBuffer badExtBit = ByteBuffer.allocate(64).order(ByteOrder.BIG_ENDIAN);
+        badExtBit.put((byte) ((V10SectionB.TAG_SINGLETON_FREQ1) | (V10SectionB.TAG_EXTERNAL_LIST << 2))); // entry 0 sing, entry 1 ext
+        badExtBit.put((byte) 7); // entry 0 singleton row=7
+        badExtBit.put((byte) 0); // entry 1 ext slot=0
+        badExtBit.putInt(1); // extCount=1
+        badExtBit.putLong(0L); // blocksStart
+        badExtBit.putLong(16L); // footerOffset
+        badExtBit.putInt(10); // totalCount
+        badExtBit.putInt(0); // dirLen
+        badExtBit.put((byte) 0x03); // posBitset: bits 0 and 1 set (external entry 1 illegally flagged)
+        badExtBit.put((byte) 0); // basePosStart=0
+        badExtBit.put((byte) 5); // entry 0 pos=5
+        badExtBit.put((byte) 3); // bogus entry 1 val
+        badExtBit.putShort((short) 4); // posSectionLen
+        int badExtBitLen = badExtBit.position();
+        badExtBit.flip();
+        assertThatThrownBy(() -> V10SectionB.readPostingAt(badExtBit, 0, badExtBitLen, 2, extLeafPosFlags, 0,
+                                                           true, true, null, null, null, null, "bad_ext_bit"))
+            .isInstanceOf(CorruptIndexException.class)
+            .hasMessageContaining("External entry 1 has leaf position bit set");
+        assertThatThrownBy(() -> {
+            V10SectionB.BlockCursor bc = new V10SectionB.BlockCursor();
+            bc.reset(badExtBit, 0, badExtBitLen, 2, extLeafPosFlags, "bad_ext_bit");
+            bc.openPostingAt(0, true, true, null, null, null, null, null, null, null, false);
+        }).isInstanceOf(CorruptIndexException.class)
+          .hasMessageContaining("External entry 1 has leaf position bit set");
+
+        // 3. Reject negative on-disk dirLen in Section B (uniform-slot external entry).
         ByteBuffer badSecB = ByteBuffer.allocate(64).order(ByteOrder.BIG_ENDIAN);
         badSecB.put((byte) (V10SectionB.TAG_EXTERNAL_LIST)); // 1 entry, tag=2
         badSecB.put((byte) 0); // slot=0 (width 1)
@@ -3271,7 +3432,7 @@ public class V10DictionaryTest
             @Override public void addExternalList(long s, long f, int c, int d, boolean hf, boolean hp) {}
         }, "bad_dirlen")).isInstanceOf(CorruptIndexException.class);
 
-        // 3. Failed add(PostingList) with bad positions after external spill latches failed state on V10DictionaryWriter.
+        // 4. Failed add(PostingList) with bad positions after external spill latches failed state on V10DictionaryWriter.
         Map<String, String> posOpts = new HashMap<>();
         posOpts.put("index_analyzer", "standard");
         posOpts.put("positions", "true");
@@ -3330,6 +3491,143 @@ public class V10DictionaryTest
                 .isInstanceOf(IllegalStateException.class);
             assertThatThrownBy(writer::complete)
                 .isInstanceOf(IllegalStateException.class);
+        }
+    }
+
+    @Test
+    public void testInlinePositionsMissingTruncatedEarlyFlushAndSingletonGuard() throws IOException
+    {
+        SAIUtil.setCurrentVersion(Version.JA);
+        IndexContext ctx = SAITester.createIndexContext("inline_pos_edge_idx", UTF8Type.instance);
+
+        // 1. Missing and truncated POSTING_POSITIONS on multi-occurrence inline lists.
+        ByteBuffer inlineSecB = ByteBuffer.allocate(64).order(ByteOrder.BIG_ENDIAN);
+        inlineSecB.put((byte) V10SectionB.TAG_INLINE_LIST); // 1 entry, tag=1
+        inlineSecB.put((byte) 0); // slot=0
+        inlineSecB.putInt(0); // extCount=0
+        inlineSecB.put((byte) 4); // count=2, hasFreq=0 -> (2<<1)=4
+        inlineSecB.put((byte) 3); // row 3
+        inlineSecB.put((byte) 4); // delta-1=4 -> row 8
+        inlineSecB.put((byte) 0x01); // posBitset bit 0
+        inlineSecB.put((byte) 0); // basePosStart=0
+        inlineSecB.put((byte) 20); // posLen=20
+        inlineSecB.putShort((short) 3); // posSectionLen=3
+        int inlineSecBLen = inlineSecB.position();
+        inlineSecB.flip();
+        int inlFlags = V10BlockCodec.FLAG_HAS_FREQUENCIES | V10BlockCodec.FLAG_HAS_LEAF_POSITIONS;
+
+        String expectedMissing = "/missing/inline-PostingPositions.db";
+        assertThatThrownBy(() -> V10SectionB.readPostingAt(inlineSecB, 0, inlineSecBLen, 1, inlFlags, 0,
+                                                           true, true, null, null, expectedMissing, null, "inline_missing"))
+            .isInstanceOf(CorruptIndexException.class)
+            .hasMessageContaining(expectedMissing);
+
+        // Truncated POSTING_POSITIONS (file length < posStart + posLen) fails naming the positions file.
+        java.nio.file.Path shortPosPath = Files.createTempFile("short_pos", ".db");
+        try
+        {
+            Files.write(shortPosPath, new byte[8]);
+            File shortPosFile = new File(shortPosPath.toFile());
+            try (FileHandle shortPosHandle = new FileHandle.Builder(shortPosFile).bufferSize(4096).complete())
+            {
+                assertThatThrownBy(() -> V10SectionB.readPostingAt(inlineSecB, 0, inlineSecBLen, 1, inlFlags, 0,
+                                                                   true, true, null, shortPosHandle, shortPosFile.path(),
+                                                                   null, "inline_trunc"))
+                    .isInstanceOf(CorruptIndexException.class)
+                    .hasMessageContaining(shortPosFile.path());
+            }
+        }
+        finally
+        {
+            Files.deleteIfExists(shortPosPath);
+        }
+
+        // 2. MAX_BUFFERED_LEAF_POS_BYTES triggers an early leaf flush when inline positions exceed 1 MiB.
+        int termCount = 64;
+        int rowsPerTerm = 10;
+        int freqPerRow = 2000; // 20 KiB per term -> 1.28 MiB total (> 1 MiB cap) with ~2 KiB leaf payload
+        byte[][] keys = new byte[termCount][];
+        int[][] rows = new int[termCount][];
+        int[][] freqs = new int[termCount][];
+        int[] rowPositions = new int[freqPerRow];
+        for (int k = 0; k < freqPerRow; k++)
+            rowPositions[k] = k * 2;
+
+        IndexComponents.ForWrite flushComps = newWriteComponents(ctx);
+        SegmentMetadata.ComponentMetadataMap flushMetas;
+        try (V10IndexOutputs outputs = new V10IndexOutputs(flushComps);
+             V10DictionaryWriter writer = new V10DictionaryWriter(outputs, false, true, 0, null, Integer.MAX_VALUE, termCount);
+             DataOutputBuffer enc = new DataOutputBuffer(4096))
+        {
+            int singleRowLen = V10PositionsCodec.encodePositions(rowPositions, 0, freqPerRow, enc);
+            byte[] singleRowBytes = Arrays.copyOf(enc.getData(), singleRowLen);
+            int[] pOffs = new int[rowsPerTerm];
+            int[] pLens = new int[rowsPerTerm];
+            Arrays.fill(pOffs, 0);
+            Arrays.fill(pLens, singleRowLen);
+            for (int t = 0; t < termCount; t++)
+            {
+                keys[t] = String.format("bigpos_%02d", t).getBytes(StandardCharsets.UTF_8);
+                rows[t] = new int[rowsPerTerm];
+                freqs[t] = new int[rowsPerTerm];
+                for (int i = 0; i < rowsPerTerm; i++)
+                {
+                    rows[t][i] = t * 100 + i;
+                    freqs[t][i] = freqPerRow;
+                }
+                writer.addTerm(keys[t], 0, keys[t].length, rows[t], freqs[t], rowsPerTerm, singleRowBytes, pOffs, pLens);
+            }
+            flushMetas = writer.complete();
+            outputs.finish();
+            assertThat(outputs.hasPositionsOutput()).isTrue();
+        }
+
+        try (V10DictionaryReader reader = openReader(ctx, flushComps, flushMetas, false))
+        {
+            assertThat(reader.meta().numBlocks).isGreaterThanOrEqualTo(2);
+            int[] posDst = new int[freqPerRow];
+            try (V10DictionaryReader.TermsCursor tc = reader.terms())
+            {
+                for (int t = 0; t < termCount; t++)
+                {
+                    assertThat(tc.next()).isTrue();
+                    assertThat(tc.term()).isEqualTo(keys[t]);
+                    PostingList pl = tc.postings(true, true);
+                    for (int i = 0; i < rowsPerTerm; i++)
+                    {
+                        assertThat(pl.nextPosting()).isEqualTo(rows[t][i]);
+                        assertThat(pl.frequency()).isEqualTo(freqPerRow);
+                        assertThat(pl.readPositions(posDst)).isEqualTo(freqPerRow);
+                        assertThat(posDst[0]).isEqualTo(0);
+                        assertThat(posDst[freqPerRow - 1]).isEqualTo((freqPerRow - 1) * 2);
+                    }
+                    assertThat(pl.nextPosting()).isEqualTo(PostingList.END_OF_STREAM);
+                }
+                assertThat(tc.next()).isFalse();
+            }
+        }
+
+        // 3. Freq-1 singleton positions() guard after readPositions/nextPosition consumed the row.
+        try (V10PostingList sing = V10PostingList.singletonWithPosition(42, 17, null, "sing_guard"))
+        {
+            assertThat(sing.nextPosting()).isEqualTo(42);
+            int[] dst = new int[1];
+            assertThat(sing.readPositions(dst)).isEqualTo(1);
+            assertThat(dst[0]).isEqualTo(17);
+            assertThatThrownBy(sing::positions).isInstanceOf(IllegalStateException.class);
+            assertThatThrownBy(() -> sing.readPositions(dst)).isInstanceOf(IllegalStateException.class);
+
+            sing.reset();
+            assertThat(sing.nextPosting()).isEqualTo(42);
+            assertThat(sing.positions()).containsExactly(17);
+            assertThat(sing.positions()).containsExactly(17); // idempotent when cached by positions()
+            assertThatThrownBy(() -> sing.readPositions(dst)).isInstanceOf(IllegalStateException.class);
+
+            sing.reset();
+            assertThat(sing.nextPosting()).isEqualTo(42);
+            assertThat(sing.nextPosition()).isEqualTo(17);
+            assertThat(sing.nextPosition()).isEqualTo(-1);
+            assertThatThrownBy(sing::positions).isInstanceOf(IllegalStateException.class);
         }
     }
 

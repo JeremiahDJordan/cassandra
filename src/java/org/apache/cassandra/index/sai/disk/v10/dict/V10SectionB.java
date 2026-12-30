@@ -28,7 +28,7 @@ import org.apache.cassandra.index.sai.metrics.QueryEventListener;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.io.util.FileHandle;
 import org.apache.cassandra.io.util.SizedInts;
-import org.apache.cassandra.utils.FastByteOperations;
+import org.apache.cassandra.utils.vint.VIntCoding;
 import org.apache.lucene.index.CorruptIndexException;
 import org.apache.lucene.util.BitSet;
 
@@ -52,8 +52,11 @@ import static org.apache.cassandra.index.sai.disk.v10.dict.V10BlockCodec.ROW_ID_
  * {@code (blocksStart, footerOffset, totalCountWithFlags, dirLen)}, and an inline postings pool.
  * <p>
  * When any singleton or inline entry in the leaf carries positions, {@code FLAG_HAS_LEAF_POSITIONS}
- * is set and a trailing positions section {@code [posBitset][posOffsets][posPool][posSectionLen]} is
- * appended at the end of Section B without altering base Section B framing or non-phrase reads.
+ * is set and a trailing positions section {@code [posBitset][basePosStart][entryVInts][posSectionLen]}
+ * is appended at the end of Section B without altering base Section B framing or non-phrase reads.
+ * Freq-1 singletons store their position value directly as a VInt in the trailer; multi-occurrence
+ * inline entries store their byte length as a VInt sequentially offset from {@code basePosStart} in
+ * {@code POSTING_POSITIONS}.
  */
 public final class V10SectionB
 {
@@ -76,15 +79,6 @@ public final class V10SectionB
     public static int posBitsetBytes(int entryCount)
     {
         return (entryCount + 7) >>> 3;
-    }
-
-    public static int posOffsetWidth(int posPoolLen)
-    {
-        if (posPoolLen <= 0xFF)
-            return 1;
-        if (posPoolLen <= 0xFFFF)
-            return 2;
-        return 4;
     }
 
     public static int rowIdWidth(int maxVal)
@@ -136,9 +130,10 @@ public final class V10SectionB
 
         // Trailing leaf positions section (allocated/written only when at least one leaf entry has positions)
         private byte[] posBitset = new byte[32];
-        private int[] posEntryOffsets = new int[257];
         private int posEntryCount = 0;
-        private final DataOutputBuffer posPool = new DataOutputBuffer(512);
+        private final DataOutputBuffer posValuesBuf = new DataOutputBuffer(256);
+        private DataOutputBuffer leafExtPosBuf = new DataOutputBuffer(1024);
+        private long leafBasePosStart = 0L;
         private int lastPosSectionLen = 0;
 
         public Builder(boolean hasFrequencies)
@@ -153,7 +148,12 @@ public final class V10SectionB
                 int bytes = posBitsetBytes(count);
                 Arrays.fill(posBitset, 0, Math.min(bytes, posBitset.length), (byte) 0);
                 posEntryCount = 0;
-                posPool.clear();
+                posValuesBuf.clear();
+                if (leafExtPosBuf.getData().length > 65536)
+                    leafExtPosBuf = new DataOutputBuffer(1024);
+                else
+                    leafExtPosBuf.clear();
+                leafBasePosStart = 0L;
             }
             lastPosSectionLen = 0;
             count = 0;
@@ -181,6 +181,23 @@ public final class V10SectionB
         public boolean hasLeafPositions()
         {
             return posEntryCount > 0;
+        }
+
+        public int leafExtPosBytes()
+        {
+            return leafExtPosBuf.getLength();
+        }
+
+        public byte[] leafExtPosData()
+        {
+            return leafExtPosBuf.getData();
+        }
+
+        public void setLeafBasePosStart(long basePosStart)
+        {
+            if (basePosStart < 0L)
+                throw new IllegalArgumentException("Negative leaf basePosStart: " + basePosStart);
+            this.leafBasePosStart = basePosStart;
         }
 
         public int lastPosSectionLen()
@@ -239,24 +256,31 @@ public final class V10SectionB
 
         public int estimatedTrailerBytes()
         {
+            return estimatedTrailerBytes(leafBasePosStart);
+        }
+
+        public int estimatedTrailerBytes(long approxBasePosStart)
+        {
             if (posEntryCount == 0)
                 return 0;
-            int poolLen = posPool.getLength();
-            int offW = posOffsetWidth(poolLen);
-            int body = posBitsetBytes(count) + (posEntryCount + 1) * offW + poolLen;
+            int baseBytes = leafExtPosBuf.getLength() > 0
+                            ? (approxBasePosStart == 0L ? 9 : VIntCoding.computeUnsignedVIntSize(approxBasePosStart))
+                            : 1;
+            int body = posBitsetBytes(count) + baseBytes + posValuesBuf.getLength();
             int lenField = (body > 0xFFFF || estimatedBaseBytes() + body + Short.BYTES > 0xFFFF)
                            ? Integer.BYTES : Short.BYTES;
             return body + lenField;
         }
 
-        public int estimatedTrailerBytesWithNext(int nextPosLen)
+        public int estimatedTrailerBytesWithNext(int nextValBytes, boolean usesExtPos, long approxBasePosStart)
         {
-            int nextPosCount = posEntryCount + (nextPosLen > 0 ? 1 : 0);
+            int nextPosCount = posEntryCount + (nextValBytes > 0 ? 1 : 0);
             if (nextPosCount == 0)
                 return 0;
-            int nextPoolLen = posPool.getLength() + nextPosLen;
-            int offW = posOffsetWidth(nextPoolLen);
-            int body = posBitsetBytes(count + 1) + (nextPosCount + 1) * offW + nextPoolLen;
+            int baseBytes = (leafExtPosBuf.getLength() > 0 || usesExtPos)
+                            ? (approxBasePosStart == 0L ? 9 : VIntCoding.computeUnsignedVIntSize(approxBasePosStart))
+                            : 1;
+            int body = posBitsetBytes(count + 1) + baseBytes + posValuesBuf.getLength() + nextValBytes;
             int lenField = (body > 0xFFFF || estimatedBaseBytes() + body + Short.BYTES > 0xFFFF)
                            ? Integer.BYTES : Short.BYTES;
             return body + lenField;
@@ -267,19 +291,12 @@ public final class V10SectionB
             return estimatedBaseBytes() + estimatedTrailerBytes();
         }
 
+        public int estimatedBytes(long approxBasePosStart)
+        {
+            return estimatedBaseBytes() + estimatedTrailerBytes(approxBasePosStart);
+        }
+
         public void addSingleton(int rowId, int freq) throws IOException
-        {
-            addSingletonInternal(rowId, freq, null, 0, 0);
-        }
-
-        public void addSingletonWithPositions(int rowId, int freq, byte[] posBytes, int posOff, int posLen) throws IOException
-        {
-            if (posLen <= 0)
-                throw new IllegalArgumentException("Position length must be positive, got " + posLen);
-            addSingletonInternal(rowId, freq, posBytes, posOff, posLen);
-        }
-
-        private void addSingletonInternal(int rowId, int freq, @Nullable byte[] posBytes, int posOff, int posLen) throws IOException
         {
             if (hasFrequencies && freq > 1)
             {
@@ -289,12 +306,21 @@ public final class V10SectionB
                                                                     true, V10PostingsWriter.MAX_INLINE_BYTES);
                 if (!fit)
                     throw new IllegalStateException("Failed to encode 1-element inline posting with freq " + freq);
-                if (posBytes != null)
-                    addInlineListWithPositions(singleFreqScratch.getData(), singleFreqScratch.getLength(), posBytes, posOff, posLen);
-                else
-                    addInlineList(singleFreqScratch.getData(), singleFreqScratch.getLength());
+                addInlineList(singleFreqScratch.getData(), singleFreqScratch.getLength());
                 return;
             }
+            addSingletonFreq1(rowId, -1);
+        }
+
+        public void addSingletonWithPosition(int rowId, int position) throws IOException
+        {
+            if (position < 0)
+                throw new IllegalArgumentException("Negative singleton position: " + position);
+            addSingletonFreq1(rowId, position);
+        }
+
+        private void addSingletonFreq1(int rowId, int position) throws IOException
+        {
             ensureCapacity(count + 1);
             tags[count] = TAG_SINGLETON_FREQ1;
             slots[count] = rowId;
@@ -304,8 +330,8 @@ public final class V10SectionB
                 maxSlot = rowId;
             if (rowId > maxSingRow)
                 maxSingRow = rowId;
-            if (posBytes != null)
-                appendEntryPositions(count, posBytes, posOff, posLen);
+            if (position >= 0)
+                appendPosTrailerEntry(count, position, null, 0, 0);
             singCount++;
             count++;
         }
@@ -315,7 +341,7 @@ public final class V10SectionB
             addInlineListInternal(encodedInline, len, null, 0, 0);
         }
 
-        public void addInlineListWithPositions(byte[] encodedInline, int len, byte[] posBytes, int posOff, int posLen) throws IOException
+        public void addInlineListWithExternalPositions(byte[] encodedInline, int len, byte[] posBytes, int posOff, int posLen) throws IOException
         {
             if (posLen <= 0)
                 throw new IllegalArgumentException("Position length must be positive, got " + posLen);
@@ -335,7 +361,7 @@ public final class V10SectionB
             if (poolOff > maxInlineOff)
                 maxInlineOff = poolOff;
             if (posBytes != null)
-                appendEntryPositions(count, posBytes, posOff, posLen);
+                appendPosTrailerEntry(count, posLen, posBytes, posOff, posLen);
             inlineCount++;
             count++;
         }
@@ -368,19 +394,16 @@ public final class V10SectionB
             count++;
         }
 
-        private void appendEntryPositions(int entryIdx, byte[] posBytes, int posOff, int posLen) throws IOException
+        private void appendPosTrailerEntry(int entryIdx, int vintValue, @Nullable byte[] extPosBytes, int posOff, int posLen) throws IOException
         {
             int byteIdx = entryIdx >>> 3;
             if (byteIdx >= posBitset.length)
                 posBitset = Arrays.copyOf(posBitset, Math.max(byteIdx + 1, posBitset.length * 2));
             posBitset[byteIdx] |= (byte) (1 << (entryIdx & 7));
-
-            if (posEntryCount + 2 > posEntryOffsets.length)
-                posEntryOffsets = Arrays.copyOf(posEntryOffsets, Math.max(posEntryCount + 2, posEntryOffsets.length * 2));
-            posEntryOffsets[posEntryCount] = posPool.getLength();
-            posPool.write(posBytes, posOff, posLen);
+            VIntCoding.writeUnsignedVInt32(vintValue, posValuesBuf);
+            if (extPosBytes != null)
+                leafExtPosBuf.write(extPosBytes, posOff, posLen);
             posEntryCount++;
-            posEntryOffsets[posEntryCount] = posPool.getLength();
         }
 
         /**
@@ -502,25 +525,9 @@ public final class V10SectionB
                 if (bitsetBytes > posBitset.length)
                     posBitset = Arrays.copyOf(posBitset, Math.max(bitsetBytes, posBitset.length * 2));
                 out.write(posBitset, 0, bitsetBytes);
-                int poolLen = posPool.getLength();
-                int offW = posOffsetWidth(poolLen);
-                int numOffs = posEntryCount + 1;
-                if (offW == 1)
-                {
-                    for (int i = 0; i < numOffs; i++)
-                        out.writeByte(posEntryOffsets[i]);
-                }
-                else if (offW == 2)
-                {
-                    for (int i = 0; i < numOffs; i++)
-                        out.writeShort(posEntryOffsets[i]);
-                }
-                else
-                {
-                    for (int i = 0; i < numOffs; i++)
-                        out.writeInt(posEntryOffsets[i]);
-                }
-                out.write(posPool.getData(), 0, poolLen);
+                long baseToWrite = leafExtPosBuf.getLength() > 0 ? leafBasePosStart : 0L;
+                VIntCoding.writeUnsignedVInt(baseToWrite, out);
+                out.write(posValuesBuf.getData(), 0, posValuesBuf.getLength());
                 lastPosSectionLen = out.getLength() - posStart;
             }
             else
@@ -546,6 +553,8 @@ public final class V10SectionB
         int secBEnd = secBOff + secBLen;
         if ((flags & FLAG_HAS_LEAF_POSITIONS) == 0)
             return secBEnd;
+        if ((flags & FLAG_HAS_FREQUENCIES) == 0)
+            throw new CorruptIndexException("Leaf token positions require term frequencies", filePath);
         int lenFieldBytes = (flags & FLAG_WIDE_BLOCK) != 0 ? Integer.BYTES : Short.BYTES;
         if (secBLen < lenFieldBytes)
             throw new CorruptIndexException("Truncated leaf positions section length", filePath);
@@ -557,13 +566,24 @@ public final class V10SectionB
         return secBEnd - lenFieldBytes - posSectionLen;
     }
 
-    private static byte[] extractLeafPositions(ByteBuffer secB,
-                                               int baseSecBEnd,
-                                               int secBEnd,
-                                               int entryCount,
-                                               int flags,
-                                               int entryIdx,
-                                               String filePath) throws CorruptIndexException
+    /**
+     * Decodes leaf trailer position metadata for {@code entryIdx}.
+     * <p>
+     * For a freq-1 singleton ({@code targetTag == TAG_SINGLETON_FREQ1}), stores its position value in
+     * {@code outPosOrRange[0]} and {@code -1L} in {@code outPosOrRange[1]}.
+     * For a multi-occurrence inline entry ({@code targetTag == TAG_INLINE_LIST}), stores
+     * {@code [posStart, posLen]} in {@code POSTING_POSITIONS}.
+     */
+    private static void extractLeafPositionEntry(ByteBuffer secB,
+                                                 int secBOff,
+                                                 int baseSecBEnd,
+                                                 int secBEnd,
+                                                 int entryCount,
+                                                 int flags,
+                                                 int entryIdx,
+                                                 int targetTag,
+                                                 long[] outPosOrRange,
+                                                 String filePath) throws CorruptIndexException
     {
         if ((flags & FLAG_HAS_LEAF_POSITIONS) == 0)
             throw new CorruptIndexException("Missing leaf token positions for entry " + entryIdx, filePath);
@@ -579,70 +599,81 @@ public final class V10SectionB
         if ((secB.get(baseSecBEnd + byteIdx) & bitMask) == 0)
             throw new CorruptIndexException("Missing leaf token positions for entry " + entryIdx, filePath);
 
-        int popcount = 0;
-        int rank = 0;
+        int remBits = entryCount & 7;
+        if (remBits != 0)
+        {
+            int lastByte = secB.get(baseSecBEnd + bitsetBytes - 1) & 0xFF;
+            if ((lastByte >>> remBits) != 0)
+                throw new CorruptIndexException("Invalid trailing bits in leaf positions bitset", filePath);
+        }
+
+        int p = baseSecBEnd + bitsetBytes;
+        long basePosStart = V10PageCursor.readVLong(secB, p, posSectionEnd, filePath);
+        if (basePosStart < 0L)
+            throw new CorruptIndexException("Negative leaf basePosStart: " + basePosStart, filePath);
+        p += V10PageCursor.unsignedVIntSize(secB, p);
+
+        boolean allSingletons = (flags & FLAG_ALL_SINGLETONS) != 0;
+        long runningRel = 0L;
+        boolean anyMulti = false;
+        boolean found = false;
+
         for (int b = 0; b < bitsetBytes; b++)
         {
-            int v = secB.get(baseSecBEnd + b) & 0xFF;
-            if (b == bitsetBytes - 1)
+            int bits = secB.get(baseSecBEnd + b) & 0xFF;
+            while (bits != 0)
             {
-                int remBits = entryCount & 7;
-                if (remBits != 0 && (v >>> remBits) != 0)
-                    throw new CorruptIndexException("Invalid trailing bits in leaf positions bitset", filePath);
+                int bit = Integer.numberOfTrailingZeros(bits);
+                bits &= bits - 1;
+                int idx = (b << 3) + bit;
+                int tag = allSingletons ? TAG_SINGLETON_FREQ1 : readTag(secB, secBOff, idx);
+                if (tag == TAG_EXTERNAL_LIST)
+                    throw new CorruptIndexException("External entry " + idx + " has leaf position bit set", filePath);
+                int val = V10PageCursor.readVInt(secB, p, posSectionEnd, filePath);
+                p += V10PageCursor.unsignedVIntSize(secB, p);
+                if (tag == TAG_SINGLETON_FREQ1)
+                {
+                    if (idx == entryIdx)
+                    {
+                        if (targetTag != TAG_SINGLETON_FREQ1)
+                            throw new CorruptIndexException("Leaf position tag mismatch at entry " + idx, filePath);
+                        outPosOrRange[0] = val;
+                        outPosOrRange[1] = -1L;
+                        found = true;
+                    }
+                }
+                else if (tag == TAG_INLINE_LIST)
+                {
+                    if (val <= 0)
+                        throw new CorruptIndexException("Non-positive inline position length " + val + " at entry " + idx, filePath);
+                    anyMulti = true;
+                    if (idx == entryIdx)
+                    {
+                        if (targetTag != TAG_INLINE_LIST)
+                            throw new CorruptIndexException("Leaf position tag mismatch at entry " + idx, filePath);
+                        if (basePosStart > Long.MAX_VALUE - runningRel)
+                            throw new CorruptIndexException("Leaf position offset overflow at entry " + idx, filePath);
+                        outPosOrRange[0] = basePosStart + runningRel;
+                        outPosOrRange[1] = val;
+                        found = true;
+                    }
+                    if (runningRel > Long.MAX_VALUE - val)
+                        throw new CorruptIndexException("Leaf position cumulative length overflow at entry " + idx, filePath);
+                    runningRel += val;
+                }
+                else
+                {
+                    throw new CorruptIndexException("Unknown Section B posting tag " + tag + " at entry " + idx, filePath);
+                }
             }
-            if (b < byteIdx)
-                rank += Integer.bitCount(v);
-            else if (b == byteIdx)
-                rank += Integer.bitCount(v & (bitMask - 1));
-            popcount += Integer.bitCount(v);
         }
-        if (popcount <= 0 || rank >= popcount)
-            throw new CorruptIndexException("Invalid leaf positions bitset popcount " + popcount + " for rank " + rank, filePath);
 
-        int rem = posSectionLen - bitsetBytes;
-        int numOffs = popcount + 1;
-        int offW;
-        if (rem <= numOffs + 0xFF)
-            offW = 1;
-        else if (rem <= 2 * numOffs + 0xFFFF)
-            offW = 2;
-        else
-            offW = 4;
-
-        long offTableBytes = (long) numOffs * offW;
-        if (offTableBytes > rem)
-            throw new CorruptIndexException("Truncated leaf positions offset table", filePath);
-
-        int offBase = baseSecBEnd + bitsetBytes;
-        int poolBase = offBase + (int) offTableBytes;
-        int poolLen = posSectionEnd - poolBase;
-        if (offW == 2 && poolLen <= 0xFF)
-            throw new CorruptIndexException("Invalid leaf positions offset width 2 for poolLen " + poolLen, filePath);
-        if (offW == 4 && poolLen <= 0xFFFF)
-            throw new CorruptIndexException("Invalid leaf positions offset width 4 for poolLen " + poolLen, filePath);
-
-        int firstOff = readPosOffset(secB, offBase, offW);
-        int lastOff = readPosOffset(secB, offBase + popcount * offW, offW);
-        if (firstOff != 0 || lastOff != poolLen)
-            throw new CorruptIndexException("Invalid leaf positions offset table bounds [" + firstOff + ", " + lastOff + "] for poolLen " + poolLen, filePath);
-
-        int start = readPosOffset(secB, offBase + rank * offW, offW);
-        int end = readPosOffset(secB, offBase + (rank + 1) * offW, offW);
-        if (start < 0 || end <= start || end > poolLen)
-            throw new CorruptIndexException("Invalid leaf positions slice [" + start + ", " + end + ") for poolLen " + poolLen, filePath);
-
-        byte[] copy = new byte[end - start];
-        FastByteOperations.copy(secB, poolBase + start, copy, 0, copy.length);
-        return copy;
-    }
-
-    private static int readPosOffset(ByteBuffer secB, int off, int width)
-    {
-        if (width == 1)
-            return secB.get(off) & 0xFF;
-        if (width == 2)
-            return secB.getShort(off) & 0xFFFF;
-        return secB.getInt(off);
+        if (p != posSectionEnd)
+            throw new CorruptIndexException("Leaf positions trailer length mismatch: cursor=" + p + ", end=" + posSectionEnd, filePath);
+        if (!anyMulti && basePosStart != 0L)
+            throw new CorruptIndexException("Non-zero leaf basePosStart " + basePosStart + " with only freq-1 singletons", filePath);
+        if (!found)
+            throw new CorruptIndexException("Missing leaf token positions for entry " + entryIdx, filePath);
     }
 
     private static int readTag(ByteBuffer secB, int tagBase, int entryIdx)
@@ -802,8 +833,10 @@ public final class V10SectionB
             }
             if (readPositions)
             {
-                byte[] posBytes = extractLeafPositions(secB, secBEnd, fullSecBEnd, entryCount, flags, entryIdx, filePath);
-                return V10PostingList.singletonWithPositions(rowId, 1, posBytes, listener, filePath);
+                long[] posInfo = new long[2];
+                extractLeafPositionEntry(secB, secBOff, secBEnd, fullSecBEnd, entryCount, flags, entryIdx,
+                                         TAG_SINGLETON_FREQ1, posInfo, filePath);
+                return V10PostingList.singletonWithPosition(rowId, (int) posInfo[0], listener, filePath);
             }
             return V10PostingList.singleton(rowId, listener);
         }
@@ -836,8 +869,10 @@ public final class V10SectionB
                 int rowId = readSlot(secB, singBase + rank * singW, singW);
                 if (readPositions)
                 {
-                    byte[] posBytes = extractLeafPositions(secB, secBEnd, fullSecBEnd, entryCount, flags, entryIdx, filePath);
-                    return V10PostingList.singletonWithPositions(rowId, 1, posBytes, listener, filePath);
+                    long[] posInfo = new long[2];
+                    extractLeafPositionEntry(secB, secBOff, secBEnd, fullSecBEnd, entryCount, flags, entryIdx,
+                                             TAG_SINGLETON_FREQ1, posInfo, filePath);
+                    return V10PostingList.singletonWithPosition(rowId, (int) posInfo[0], listener, filePath);
                 }
                 return V10PostingList.singleton(rowId, listener);
             }
@@ -849,11 +884,18 @@ public final class V10SectionB
                 int poolBase = (int) poolBaseL;
                 if (slot < 0 || slot >= secBEnd - poolBase)
                     throw new CorruptIndexException("Invalid Section B inline list slot " + slot, filePath);
-                byte[] posBytes = readPositions
-                                  ? extractLeafPositions(secB, secBEnd, fullSecBEnd, entryCount, flags, entryIdx, filePath)
-                                  : null;
+                if (readPositions)
+                {
+                    long[] posInfo = new long[2];
+                    extractLeafPositionEntry(secB, secBOff, secBEnd, fullSecBEnd, entryCount, flags, entryIdx,
+                                             TAG_INLINE_LIST, posInfo, filePath);
+                    return V10PostingList.decodeInlineListWithExternalPositions(secB, poolBase + slot, secBEnd, hasFreqs,
+                                                                                positionsFile, expectedPositionsPath,
+                                                                                posInfo[0], (int) posInfo[1], forScan,
+                                                                                listener, filePath);
+                }
                 return V10PostingList.decodeInlineList(secB, poolBase + slot, secBEnd, hasFreqs,
-                                                       readFrequencies || readPositions, posBytes, listener, filePath);
+                                                       readFrequencies, listener, filePath);
             }
             if (tag == TAG_EXTERNAL_LIST)
             {
@@ -883,8 +925,10 @@ public final class V10SectionB
         {
             if (readPositions)
             {
-                byte[] posBytes = extractLeafPositions(secB, secBEnd, fullSecBEnd, entryCount, flags, entryIdx, filePath);
-                return V10PostingList.singletonWithPositions(slot, 1, posBytes, listener, filePath);
+                long[] posInfo = new long[2];
+                extractLeafPositionEntry(secB, secBOff, secBEnd, fullSecBEnd, entryCount, flags, entryIdx,
+                                         TAG_SINGLETON_FREQ1, posInfo, filePath);
+                return V10PostingList.singletonWithPosition(slot, (int) posInfo[0], listener, filePath);
             }
             return V10PostingList.singleton(slot, listener);
         }
@@ -894,11 +938,18 @@ public final class V10SectionB
             int poolBase = extTableBase + extCount * EXT_ENTRY_BYTES;
             if (slot < 0 || slot >= secBEnd - poolBase)
                 throw new CorruptIndexException("Invalid Section B inline list slot " + slot, filePath);
-            byte[] posBytes = readPositions
-                              ? extractLeafPositions(secB, secBEnd, fullSecBEnd, entryCount, flags, entryIdx, filePath)
-                              : null;
+            if (readPositions)
+            {
+                long[] posInfo = new long[2];
+                extractLeafPositionEntry(secB, secBOff, secBEnd, fullSecBEnd, entryCount, flags, entryIdx,
+                                         TAG_INLINE_LIST, posInfo, filePath);
+                return V10PostingList.decodeInlineListWithExternalPositions(secB, poolBase + slot, secBEnd, hasFreqs,
+                                                                            positionsFile, expectedPositionsPath,
+                                                                            posInfo[0], (int) posInfo[1], forScan,
+                                                                            listener, filePath);
+            }
             return V10PostingList.decodeInlineList(secB, poolBase + slot, secBEnd, hasFreqs,
-                                                   readFrequencies || readPositions, posBytes, listener, filePath);
+                                                   readFrequencies, listener, filePath);
         }
 
         if (tag == TAG_EXTERNAL_LIST)
@@ -1227,6 +1278,8 @@ public final class V10SectionB
         private ByteBuffer secB;
         private int secBOff;
         private int secBEnd;
+        private int fullSecBEnd;
+        private int flags;
         private int entryCount;
         private boolean allSingletons;
         private boolean deltaBitPacked;
@@ -1251,10 +1304,17 @@ public final class V10SectionB
         private int nextExtRank;
         private String filePath;
 
+        private boolean leafPosDecoded;
+        private long[] leafPosStart;
+        private int[] leafPosLen;
+        private final EntryDescriptor scratchEntry = new EntryDescriptor();
+
         public void clear()
         {
             this.secB = null;
             this.filePath = null;
+            this.leafPosDecoded = false;
+            this.scratchEntry.clear();
         }
 
         public void reset(ByteBuffer secB, int secBOff, int secBLen, int entryCount, int flags, String filePath) throws CorruptIndexException
@@ -1263,6 +1323,8 @@ public final class V10SectionB
                 throw new CorruptIndexException("Invalid Section B bounds: entryCount=" + entryCount + ", secBLen=" + secBLen, filePath);
             this.secB = secB;
             this.secBOff = secBOff;
+            this.fullSecBEnd = secBOff + secBLen;
+            this.flags = flags;
             this.secBEnd = baseSectionBEnd(secB, secBOff, secBLen, flags, filePath);
             int baseLen = this.secBEnd - secBOff;
             this.entryCount = entryCount;
@@ -1274,6 +1336,7 @@ public final class V10SectionB
             this.nextSingRank = 0;
             this.nextInlRank = 0;
             this.nextExtRank = 0;
+            this.leafPosDecoded = false;
             this.filePath = filePath;
 
             if (allSingletons)
@@ -1453,6 +1516,163 @@ public final class V10SectionB
                 return;
             }
             throw new CorruptIndexException("Unknown Section B posting tag " + tag + " at entry " + entryIdx, filePath);
+        }
+
+        /**
+         * Opens the {@link PostingList} for {@code entryIdx} using this cursor's parsed leaf header,
+         * one-pass cached leaf-position trailer, and optional shared postings/positions cursors.
+         */
+        public PostingList openPostingAt(int entryIdx,
+                                         boolean readFrequencies,
+                                         boolean readPositions,
+                                         FileHandle postingsFile,
+                                         @Nullable V10PageCursor sharedPostingsCursor,
+                                         @Nullable FileHandle positionsFile,
+                                         @Nullable V10PageCursor sharedInlinePositionsCursor,
+                                         @Nullable V10PageCursor sharedExtPositionsCursor,
+                                         @Nullable String expectedPositionsPath,
+                                         @Nullable QueryEventListener.PostingListEventListener listener,
+                                         boolean forScan) throws IOException
+        {
+            readEntry(entryIdx, scratchEntry);
+            int tag = scratchEntry.tag;
+            if (tag == TAG_SINGLETON_FREQ1)
+            {
+                if (readPositions)
+                {
+                    ensureLeafPositionsDecoded();
+                    if (leafPosLen[entryIdx] != -1)
+                        throw new CorruptIndexException("Missing leaf token positions for entry " + entryIdx, filePath);
+                    return V10PostingList.singletonWithPosition(scratchEntry.singletonRowId, (int) leafPosStart[entryIdx], listener, filePath);
+                }
+                return V10PostingList.singleton(scratchEntry.singletonRowId, listener);
+            }
+            if (tag == TAG_INLINE_LIST)
+            {
+                if (readPositions)
+                {
+                    ensureLeafPositionsDecoded();
+                    int posLen = leafPosLen[entryIdx];
+                    if (posLen <= 0)
+                        throw new CorruptIndexException("Missing leaf token positions for entry " + entryIdx, filePath);
+                    return V10PostingList.decodeInlineListWithExternalPositions(secB, scratchEntry.inlineOffset, scratchEntry.inlineLimit,
+                                                                                hasFrequencies, positionsFile, sharedInlinePositionsCursor,
+                                                                                expectedPositionsPath, leafPosStart[entryIdx], posLen,
+                                                                                forScan, listener, filePath);
+                }
+                return V10PostingList.decodeInlineList(secB, scratchEntry.inlineOffset, scratchEntry.inlineLimit,
+                                                       hasFrequencies, readFrequencies, listener, filePath);
+            }
+            if (tag == TAG_EXTERNAL_LIST)
+            {
+                if (readPositions && !scratchEntry.hasPositions)
+                    throw new CorruptIndexException("Missing token positions on external posting list", filePath);
+                if (sharedPostingsCursor != null && listener == null)
+                {
+                    String posPath = readPositions ? expectedPositionsPath : null;
+                    return V10PostingList.openExternal(sharedPostingsCursor,
+                                                       readPositions ? sharedExtPositionsCursor : null,
+                                                       posPath,
+                                                       scratchEntry.blocksStart,
+                                                       scratchEntry.footerOffset,
+                                                       scratchEntry.totalCount,
+                                                       scratchEntry.dirLen,
+                                                       hasFrequencies,
+                                                       scratchEntry.hasPositions,
+                                                       readFrequencies || readPositions);
+                }
+                return V10PostingList.openExternal(postingsFile, positionsFile, expectedPositionsPath,
+                                                   scratchEntry.blocksStart, scratchEntry.footerOffset,
+                                                   scratchEntry.totalCount, scratchEntry.dirLen,
+                                                   hasFrequencies, scratchEntry.hasPositions,
+                                                   readFrequencies || readPositions, forScan, listener);
+            }
+            throw new CorruptIndexException("Unknown Section B posting tag " + tag + " at entry " + entryIdx, filePath);
+        }
+
+        private void ensureLeafPositionsDecoded() throws CorruptIndexException
+        {
+            if (leafPosDecoded)
+                return;
+            if (leafPosStart == null || leafPosStart.length < entryCount)
+            {
+                int cap = Math.max(entryCount, 128);
+                leafPosStart = new long[cap];
+                leafPosLen = new int[cap];
+            }
+            Arrays.fill(leafPosLen, 0, entryCount, 0);
+
+            if ((flags & FLAG_HAS_LEAF_POSITIONS) == 0)
+            {
+                leafPosDecoded = true;
+                return;
+            }
+
+            int lenFieldBytes = (flags & FLAG_WIDE_BLOCK) != 0 ? Integer.BYTES : Short.BYTES;
+            int posSectionEnd = fullSecBEnd - lenFieldBytes;
+            int posSectionLen = posSectionEnd - secBEnd;
+            int bitsetBytes = posBitsetBytes(entryCount);
+            if (posSectionLen <= bitsetBytes)
+                throw new CorruptIndexException("Truncated leaf positions section", filePath);
+
+            int remBits = entryCount & 7;
+            if (remBits != 0)
+            {
+                int lastByte = secB.get(secBEnd + bitsetBytes - 1) & 0xFF;
+                if ((lastByte >>> remBits) != 0)
+                    throw new CorruptIndexException("Invalid trailing bits in leaf positions bitset", filePath);
+            }
+
+            int p = secBEnd + bitsetBytes;
+            long basePosStart = V10PageCursor.readVLong(secB, p, posSectionEnd, filePath);
+            if (basePosStart < 0L)
+                throw new CorruptIndexException("Negative leaf basePosStart: " + basePosStart, filePath);
+            p += V10PageCursor.unsignedVIntSize(secB, p);
+
+            long runningRel = 0L;
+            boolean anyMulti = false;
+            for (int b = 0; b < bitsetBytes; b++)
+            {
+                int bits = secB.get(secBEnd + b) & 0xFF;
+                while (bits != 0)
+                {
+                    int bit = Integer.numberOfTrailingZeros(bits);
+                    bits &= bits - 1;
+                    int idx = (b << 3) + bit;
+                    int tag = allSingletons ? TAG_SINGLETON_FREQ1 : readTag(secB, secBOff, idx);
+                    if (tag == TAG_EXTERNAL_LIST)
+                        throw new CorruptIndexException("External entry " + idx + " has leaf position bit set", filePath);
+                    int val = V10PageCursor.readVInt(secB, p, posSectionEnd, filePath);
+                    p += V10PageCursor.unsignedVIntSize(secB, p);
+                    if (tag == TAG_SINGLETON_FREQ1)
+                    {
+                        leafPosStart[idx] = val;
+                        leafPosLen[idx] = -1;
+                    }
+                    else if (tag == TAG_INLINE_LIST)
+                    {
+                        if (val <= 0)
+                            throw new CorruptIndexException("Non-positive inline position length " + val + " at entry " + idx, filePath);
+                        if (basePosStart > Long.MAX_VALUE - runningRel)
+                            throw new CorruptIndexException("Leaf position offset overflow at entry " + idx, filePath);
+                        anyMulti = true;
+                        leafPosStart[idx] = basePosStart + runningRel;
+                        leafPosLen[idx] = val;
+                        if (runningRel > Long.MAX_VALUE - val)
+                            throw new CorruptIndexException("Leaf position cumulative length overflow at entry " + idx, filePath);
+                        runningRel += val;
+                    }
+                    else
+                    {
+                        throw new CorruptIndexException("Unknown Section B posting tag " + tag + " at entry " + idx, filePath);
+                    }
+                }
+            }
+            if (p != posSectionEnd)
+                throw new CorruptIndexException("Leaf positions trailer length mismatch: cursor=" + p + ", end=" + posSectionEnd, filePath);
+            if (!anyMulti && basePosStart != 0L)
+                throw new CorruptIndexException("Non-zero leaf basePosStart " + basePosStart + " with only freq-1 singletons", filePath);
+            leafPosDecoded = true;
         }
 
         private static void populateExternalEntry(ByteBuffer secB, int extOff, EntryDescriptor out, String filePath) throws CorruptIndexException

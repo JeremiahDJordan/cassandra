@@ -87,6 +87,32 @@ public final class V10PositionsCodec
     }
 
     /**
+     * Decodes one non-negative 31-bit LEB128 unsigned VInt consuming all {@code len} bytes.
+     */
+    public static int decodeSingleLeb128(byte[] data, int off, int len)
+    {
+        if (data == null || off < 0 || len <= 0 || len > MAX_VINT_BYTES || off > data.length - len)
+            throw new IllegalArgumentException("Invalid single LEB128 position slice [" + off + ", " + len + ")");
+        int val = 0;
+        int shift = 0;
+        for (int i = 0; i < len; i++)
+        {
+            int b = data[off + i] & 0xFF;
+            if (i == MAX_VINT_BYTES - 1 && (b & 0xF8) != 0)
+                throw new IllegalArgumentException("LEB128 position exceeds 31-bit int range");
+            val |= (b & 0x7F) << shift;
+            if ((b & 0x80) == 0)
+            {
+                if (i != len - 1)
+                    throw new IllegalArgumentException("Expected single LEB128 position in " + len + " bytes, ended at " + (i + 1));
+                return val;
+            }
+            shift += 7;
+        }
+        throw new IllegalArgumentException("Unterminated LEB128 position slice");
+    }
+
+    /**
      * Delta-encodes {@code count} non-decreasing non-negative positions from {@code positions[from .. from + count)}
      * as LEB128 unsigned VInts into {@code out} and returns the number of bytes written.
      */
@@ -452,18 +478,23 @@ public final class V10PositionsCodec
             int pageAvail = Math.min(buf.limit() - rel, cursor.currentPageRemaining(pos));
             int avail = (int) Math.min(pageAvail, blockEnd - pos);
             int p = rel;
-            int safeLim = rel + avail - MAX_VINT_BYTES;
+            int lim = rel + avail;
+            int safeMultiLim = lim - MAX_VINT_BYTES;
 
-            while (i < count && p <= safeLim)
+            while (i < count && p < lim)
             {
-                byte b = buf.get(p++);
+                byte b = buf.get(p);
                 int delta;
                 if (b >= 0)
                 {
+                    p++;
                     delta = b;
                 }
                 else
                 {
+                    if (p > safeMultiLim)
+                        break;
+                    p++;
                     delta = b & 0x7F;
                     b = buf.get(p++);
                     delta |= (b & 0x7F) << 7;

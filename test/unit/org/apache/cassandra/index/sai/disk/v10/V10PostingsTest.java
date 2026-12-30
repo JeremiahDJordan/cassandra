@@ -333,22 +333,37 @@ public class V10PostingsTest
         try (DataOutputBuffer buf = new DataOutputBuffer(256);
              DataOutputBuffer posBuf = new DataOutputBuffer(256))
         {
-            for (int count : new int[]{ 1, 3 })
+            // Freq-1 inline singleton with inline position
+            try (V10PostingList sing = V10PostingList.singletonWithPosition(1, 4, null, "inline"))
             {
-                assertThat(V10PostingsWriter.tryEncodeInlineList(buf, new int[]{ 1, 3, 5 }, new int[]{ 1, 3, 1 },
-                                                                 count, true, V10PostingsWriter.MAX_INLINE_BYTES)).isTrue();
-                posBuf.clear();
-                for (int i = 0; i < count; i++)
-                    V10PositionsCodec.encodePositions(inline[i], 0, inline[i].length, posBuf);
-                byte[] posCopy = java.util.Arrays.copyOf(posBuf.getData(), posBuf.getLength());
-                ByteBuffer data = ByteBuffer.wrap(buf.getData(), 0, buf.getLength());
-                try (PostingList list = V10PostingList.decodeInlineList(data, 0, buf.getLength(), true, true, posCopy, null, "inline"))
+                assertThat(sing.positionBlockRange(new long[2])).isFalse();
+                assertThat(sing.nextPosting()).isEqualTo(1);
+                assertThat(sing.positions()).containsExactly(4);
+                assertThat(sing.nextPosting()).isEqualTo(PostingList.END_OF_STREAM);
+            }
+
+            // Multi-row inline list with external position pointer
+            assertThat(V10PostingsWriter.tryEncodeInlineList(buf, new int[]{ 1, 3, 5 }, new int[]{ 1, 3, 1 },
+                                                             3, true, V10PostingsWriter.MAX_INLINE_BYTES)).isTrue();
+            posBuf.clear();
+            for (int i = 0; i < 3; i++)
+                V10PositionsCodec.encodePositions(inline[i], 0, inline[i].length, posBuf);
+            File inlinePosFile = new File(tempFolder.newFile("inline_pos.db"));
+            java.nio.file.Files.write(inlinePosFile.toPath(), java.util.Arrays.copyOf(posBuf.getData(), posBuf.getLength()));
+            ByteBuffer data = ByteBuffer.wrap(buf.getData(), 0, buf.getLength());
+            try (FileHandle posHandle = new FileHandle.Builder(inlinePosFile).complete();
+                 V10PostingList list = V10PostingList.decodeInlineListWithExternalPositions(data, 0, buf.getLength(), true,
+                                                                                            posHandle, inlinePosFile.path(),
+                                                                                            0L, posBuf.getLength(), false, null, "inline"))
+            {
+                long[] range = new long[2];
+                assertThat(list.positionBlockRange(range)).isTrue();
+                assertThat(range[0]).isZero();
+                assertThat(range[1]).isEqualTo(posBuf.getLength());
+                for (int i = 0; i < 3; i++)
                 {
-                    for (int i = 0; i < count; i++)
-                    {
-                        assertThat(list.nextPosting()).isEqualTo(i * 2 + 1);
-                        assertThat(list.positions()).containsExactly(inline[i]);
-                    }
+                    assertThat(list.nextPosting()).isEqualTo(i * 2 + 1);
+                    assertThat(list.positions()).containsExactly(inline[i]);
                 }
             }
 
@@ -357,8 +372,8 @@ public class V10PostingsTest
             {
                 assertThat(V10PostingsWriter.tryEncodeInlineList(buf, new int[]{ 7 }, new int[]{ occurrences.length }, 1, true,
                                                                  V10PostingsWriter.MAX_INLINE_BYTES)).isTrue();
-                ByteBuffer data = ByteBuffer.wrap(buf.getData(), 0, buf.getLength());
-                try (PostingList list = V10PostingList.decodeInlineList(data, 0, buf.getLength(), true, true, (byte[]) null, null, "inline"))
+                ByteBuffer singleData = ByteBuffer.wrap(buf.getData(), 0, buf.getLength());
+                try (PostingList list = V10PostingList.decodeInlineList(singleData, 0, buf.getLength(), true, true, null, "inline"))
                 {
                     assertThat(list.nextPosting()).isEqualTo(7);
                     assertThat(list.frequency()).isEqualTo(occurrences.length);
@@ -371,9 +386,13 @@ public class V10PostingsTest
             posBuf.clear();
             V10PositionsCodec.writeLeb128(Integer.MAX_VALUE, posBuf);
             V10PositionsCodec.writeLeb128(1, posBuf);
-            byte[] overflowPos = java.util.Arrays.copyOf(posBuf.getData(), posBuf.getLength());
+            File overflowPosFile = new File(tempFolder.newFile("overflow_pos.db"));
+            java.nio.file.Files.write(overflowPosFile.toPath(), java.util.Arrays.copyOf(posBuf.getData(), posBuf.getLength()));
             ByteBuffer overflow = ByteBuffer.wrap(buf.getData(), 0, buf.getLength());
-            try (PostingList list = V10PostingList.decodeInlineList(overflow, 0, overflow.limit(), true, true, overflowPos, null, "inline"))
+            try (FileHandle posHandle = new FileHandle.Builder(overflowPosFile).complete();
+                 V10PostingList list = V10PostingList.decodeInlineListWithExternalPositions(overflow, 0, overflow.limit(), true,
+                                                                                            posHandle, overflowPosFile.path(),
+                                                                                            0L, posBuf.getLength(), false, null, "inline"))
             {
                 assertThat(list.nextPosting()).isEqualTo(7);
                 assertThatThrownBy(list::positions).isInstanceOf(CorruptIndexException.class);

@@ -579,11 +579,11 @@ public class FormatJAPhraseTest extends SAITester
     @Test
     public void testOptionalPostingPositionsComponentAndCorruption() throws Throwable
     {
-        // 1. Small table where all terms stay inline in leaf blocks so no POSTING_POSITIONS file is created.
+        // 1. Small table where all terms are freq-1 singletons stored in the leaf trailer so no POSTING_POSITIONS file is created.
         createTable("CREATE TABLE %s (id int PRIMARY KEY, body text)");
         String idxName = createIndex(CREATE_INDEX + OPTIONS);
         execute("INSERT INTO %s (id, body) VALUES (1, 'red shoe')");
-        execute("INSERT INTO %s (id, body) VALUES (2, 'shoe red')");
+        execute("INSERT INTO %s (id, body) VALUES (2, 'green hat')");
         execute("INSERT INTO %s (id, body) VALUES (3, 'blue sand')");
         flush();
 
@@ -598,7 +598,23 @@ public class FormatJAPhraseTest extends SAITester
         assertThat(smallComps.isValid(true)).isTrue();
         assertRows(execute(SELECT, "\"red shoe\""), row(1));
 
-        // 2. Larger table exceeding inline row limit so POSTING_POSITIONS is created and validated.
+        // 2. All-inline multi-occurrence table where rows stay inline in TERMS_DATA while positions
+        //    stream to POSTING_POSITIONS and phrase search prefetches both inline ranges.
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, body text)");
+        String inlineIdx = createIndex(CREATE_INDEX + OPTIONS);
+        for (int i = 0; i < 12; i++)
+            execute("INSERT INTO %s (id, body) VALUES (?, ?)", i, i % 2 == 0 ? "amber fox" : "fox amber");
+        flush();
+
+        ColumnFamilyStore inlCfs = getCurrentColumnFamilyStore();
+        IndexContext inlCtx = ((StorageAttachedIndex) inlCfs.indexManager.getIndexByName(inlineIdx)).getIndexContext();
+        SSTableReader inlSstable = inlCfs.getLiveSSTables().iterator().next();
+        IndexComponents.ForRead inlComps = IndexDescriptor.load(inlSstable, Collections.singleton(inlCtx)).perIndexComponents(inlCtx);
+        assertThat(inlComps.has(IndexComponentType.POSTING_POSITIONS)).isTrue();
+        assertThat(inlComps.isValid(true)).isTrue();
+        assertThat(execute(SELECT, "\"amber fox\"").size()).isEqualTo(6);
+
+        // 3. Larger table exceeding inline row limit so POSTING_POSITIONS is created and validated.
         createTable("CREATE TABLE %s (id int PRIMARY KEY, body text)");
         String bigIdx = createIndex(CREATE_INDEX + OPTIONS);
         for (int i = 0; i < 320; i++)
@@ -614,7 +630,7 @@ public class FormatJAPhraseTest extends SAITester
         assertThat(bigComps.isValid(true)).isTrue();
         assertThat(execute(SELECT, "\"red shoe\"").size()).isEqualTo(160);
 
-        // 3. Truncating POSTING_POSITIONS fails validation and openPerIndexFiles naming the file.
+        // 4. Truncating POSTING_POSITIONS fails validation and openPerIndexFiles naming the file.
         File posFile = bigComps.get(IndexComponentType.POSTING_POSITIONS).file();
         NetworkFileSystem networkFs = StorageProvider.instance instanceof NetworkStorageProvider
                                       ? NetworkStorageProvider.fileSystem()
@@ -636,7 +652,7 @@ public class FormatJAPhraseTest extends SAITester
                 .hasCauseInstanceOf(CorruptIndexException.class)
                 .hasStackTraceContaining(posFile.path());
 
-            // 4. Deleting POSTING_POSITIONS fails validation and openPerIndexFiles naming the missing file.
+            // 5. Deleting POSTING_POSITIONS fails validation and openPerIndexFiles naming the missing file.
             Files.delete(localPosPath);
             if (networkFs != null)
                 networkFs.emptyFasterLayers();

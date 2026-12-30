@@ -49,7 +49,6 @@ public final class V10PostingsWriter implements Closeable
     public static final int BP128_SIZE = Bp128.BLOCK_SIZE;
     public static final int MAX_INLINE_ROWS = 255;
     public static final int MAX_INLINE_BYTES = 256;
-    public static final int MAX_INLINE_POSITIONS_BYTES = 256;
     public static final int MAX_DENSE_NORM_ROWS = 16_000_000;
 
     // External tail-block sentinel (impossible as a PFOR-128 header because bw=31 has 0 exceptions)
@@ -209,7 +208,7 @@ public final class V10PostingsWriter implements Closeable
             SAICodecUtils.writeHeader(SAICodecUtils.toLuceneOutput(out), version);
     }
 
-    private void ensurePositionsOutput() throws IOException
+    private void ensurePositionsOutputOpen() throws IOException
     {
         if (posOut == null)
         {
@@ -221,8 +220,38 @@ public final class V10PostingsWriter implements Closeable
             if (positionsStartOffset == 0L)
                 SAICodecUtils.writeHeader(SAICodecUtils.toLuceneOutput(posOut), version);
         }
+    }
+
+    private void ensurePositionsOutput() throws IOException
+    {
+        ensurePositionsOutputOpen();
         if (posSectionStart < 0L)
             posSectionStart = posOut.position();
+    }
+
+    /**
+     * Appends one leaf block's contiguous multi-occurrence inline position bytes to {@code POSTING_POSITIONS}
+     * and returns their starting file offset.
+     */
+    public long writeLeafPositions(byte[] data, int off, int len) throws IOException
+    {
+        checkNotFailed();
+        if (streamingRowActive || stagedLen != 0)
+            throw new IllegalStateException("Cannot write leaf positions while an external posting list is active");
+        if (data == null || off < 0 || len <= 0 || off > data.length - len)
+            throw new IllegalArgumentException("Invalid leaf positions slice [" + off + ", " + len + ")");
+        ensurePositionsOutputOpen();
+        long start = posOut.position();
+        try
+        {
+            posOut.write(data, off, len);
+        }
+        catch (Throwable t)
+        {
+            failed = true;
+            throw t;
+        }
+        return start;
     }
 
     public long getStartOffset()

@@ -460,26 +460,34 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
                 }
                 if (lists[i] instanceof V10PostingList)
                 {
-                    ((V10PostingList) lists[i]).setQueryContext(context);
-                    hasExternal = true;
+                    V10PostingList pl = (V10PostingList) lists[i];
+                    pl.setQueryContext(context);
+                    if (pl.blocksStart() >= 0L || pl.positionsFile() != null)
+                        hasExternal = true;
                 }
                 smallest = Math.min(smallest, lists[i].size());
             }
             if (hasExternal && context != null && reader.loadsAhead())
             {
                 prefetches = context.prefetches().part();
+                boolean asked = false;
                 for (int i = 0; i < lists.length; i++)
                 {
                     if (lists[i] instanceof V10PostingList)
                     {
                         V10PostingList pl = (V10PostingList) lists[i];
-                        pl.prefetchDirectory(prefetches);
-                        long block0End = Math.min(pl.footerOffset(), pl.blocksStart() + PageAware.PAGE_SIZE);
-                        if (block0End > pl.blocksStart())
-                            prefetches.ask(pl.postingsFile(), pl.blocksStart(), block0End);
+                        if (pl.blocksStart() >= 0L && pl.postingsFile() != null)
+                        {
+                            pl.prefetchDirectory(prefetches);
+                            long block0End = Math.min(pl.footerOffset(), pl.blocksStart() + PageAware.PAGE_SIZE);
+                            if (block0End > pl.blocksStart())
+                                prefetches.ask(pl.postingsFile(), pl.blocksStart(), block0End);
+                            asked = true;
+                        }
                     }
                 }
-                prefetches.start();
+                if (asked)
+                    prefetches.start();
             }
             return new PhrasePostingList(phrase, context, lists, smallest, prefetches);
         }

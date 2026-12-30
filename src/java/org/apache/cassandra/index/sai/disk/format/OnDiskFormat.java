@@ -179,7 +179,7 @@ public interface OnDiskFormat
     /**
      * Returns whether a component listed by {@link #perIndexComponentTypes} may legitimately be absent
      * on disk for the given component group (for example, format JA {@code POSTING_POSITIONS} when no
-     * external posting list in the SSTable carries positions).
+     * external or multi-occurrence inline list in the SSTable writes positions there).
      */
     default boolean isOptionalComponent(IndexComponents.ForRead components, IndexComponentType component)
     {

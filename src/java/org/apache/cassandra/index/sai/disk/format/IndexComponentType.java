@@ -69,7 +69,7 @@ public enum IndexComponentType
      */
     POSTING_LISTS("PostingLists"),
     /**
-     * Stores optional LEB128 delta-encoded token positions for format JA external posting lists.
+     * Stores optional LEB128 delta-encoded token positions for format JA external and multi-occurrence inline lists.
      * <p>
      * V10
      */
