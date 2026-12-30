@@ -25,7 +25,10 @@ import java.util.List;
 import java.util.Random;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.After;
 import org.junit.BeforeClass;
@@ -207,6 +210,37 @@ public class SharedRowsTest extends JsonIndexTester
         }
         assertThat(table.importNewSSTables(directories, false, false, false, false, false, false, true)).isEmpty();
         table.clearSnapshot(name);
+    }
+
+    /**
+     * Streamed sstables are added while no truncation can begin.
+     */
+    @Test
+    public void testTruncationDoesNotWaitForComparison() throws Throwable
+    {
+        createTableOfRows();
+        createRowIndex();
+        write("a", 0, 100, 1);
+        write("b", 0, 50, 1);
+        ColumnFamilyStore table = getCurrentColumnFamilyStore();
+        long pause = TimeUnit.SECONDS.toMillis(10);
+        Injections.inject(Injections.newPause("slow", pause).add(in(SharedRows.class, "compare", SSTableSegment.class, Collection.class, SearchLimit.class)).build());
+        AtomicLong nanosToAdd = new AtomicLong();
+        AtomicReference<CompletableFuture<Void>> truncation = new AtomicReference<>();
+        table.runUnlessTruncated(System.nanoTime(), () -> {
+            truncation.set(CompletableFuture.runAsync(table::truncateBlocking));
+            Util.spinAssertEquals(true, table::isTruncationWaiting, 30);
+            long start = System.nanoTime();
+            importCopies(table);
+            nanosToAdd.set(System.nanoTime() - start);
+        });
+        truncation.get().get(1, TimeUnit.MINUTES);
+        assertThat(TimeUnit.NANOSECONDS.toMillis(nanosToAdd.get())).isLessThan(pause);
+        assertThat(table.getLiveSSTables()).isEmpty();
+        Injections.deleteAll();
+        write("a", 0, 100, 1);
+        write("b", 0, 50, 1);
+        assertThat(find(BOTH)).isEqualTo(50);
     }
 
     /**

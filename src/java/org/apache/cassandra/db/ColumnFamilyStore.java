@@ -45,7 +45,6 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.Condition;
-import java.util.concurrent.locks.ReadWriteLock;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.Consumer;
@@ -392,7 +391,7 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
     private final Tracker data;
 
     // held for writing when a truncation starts and ends, and for reading while streamed data is checked and added
-    private final ReadWriteLock truncationLock = new ReentrantReadWriteLock();
+    private final ReentrantReadWriteLock truncationLock = new ReentrantReadWriteLock();
     private final Condition noRunningTruncations = truncationLock.writeLock().newCondition();
     private int runningTruncations;
     // the end of the last truncation that succeeded
@@ -2200,6 +2199,14 @@ public class ColumnFamilyStore implements ColumnFamilyStoreMBean, Memtable.Owner
         {
             truncationLock.readLock().unlock();
         }
+    }
+
+    /**
+     * @return whether a truncation may be waiting for a step of {@link #runUnlessTruncated}, which should then leave out what can be done later
+     */
+    public boolean isTruncationWaiting()
+    {
+        return truncationLock.hasQueuedThreads();
     }
 
     /**

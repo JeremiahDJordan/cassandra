@@ -1524,6 +1524,7 @@ final class SSTableSegments
         List<SSTableSegment> others = new ArrayList<>();
         try
         {
+            checkStop(originals);
             synchronized (this)
             {
                 for (SSTableSegment other : Iterables.concat(segments.values(), prepared.values()))
@@ -1551,14 +1552,19 @@ final class SSTableSegments
     }
 
     /**
-     * Ends a comparison when nobody needs it any more, or when the compaction that waits for it is to stop.
+     * Ends a comparison when nobody needs it any more, or when the compaction that waits for it is to stop, or a truncation waits.
      */
     private void checkStop(Set<Descriptor> compacted)
     {
         if (isClosed)
             throw new AbortedOperationException();
         if (compacted.isEmpty())
+        {
+            // streamed sstables are compared while a truncation can't begin
+            if (cfs.isTruncationWaiting())
+                throw new AbortedOperationException();
             return;
+        }
         for (TableOperation operation : CompactionManager.instance.active.getTableOperations())
         {
             if (!operation.isStopRequested())
