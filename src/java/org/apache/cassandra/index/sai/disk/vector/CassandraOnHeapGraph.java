@@ -474,11 +474,7 @@ public class CassandraOnHeapGraph<T> implements Accountable
             postings = postingsMap.get(vector);
         }
         if (inserts != null)
-        {
-            GraphInsert pending = pendingInserts.get(postings);
-            if (pending != null && !pending.isReady())
-                inserts.awaited(pending);
-        }
+            awaitPendingInsert(postings, inserts);
         // postings list already exists, just add the new key (if it's not already in the list)
         if (keyIsAbsent)
         {
@@ -491,6 +487,21 @@ public class CassandraOnHeapGraph<T> implements Accountable
         }
 
         return bytesUsed;
+    }
+
+    /** Leaves the insert of a vector of the graph for the write to wait for, if searches don't find the vector yet. */
+    void awaitPendingInsert(VectorFloat<?> vector, PendingInserts inserts)
+    {
+        VectorPostings<T> postings = postingsMap.get(vector);
+        if (postings != null)
+            awaitPendingInsert(postings, inserts);
+    }
+
+    private void awaitPendingInsert(VectorPostings<T> postings, PendingInserts inserts)
+    {
+        GraphInsert pending = pendingInserts.get(postings);
+        if (pending != null && !pending.isReady())
+            inserts.awaited(pending);
     }
 
     private long insertIntoGraph(int ordinal, VectorFloat<?> vector)
