@@ -153,12 +153,16 @@ public class ColumnMask
      */
     public boolean isReadableWith(AbstractType<?> columnType, UserFunctions functions)
     {
-        List<AbstractType<?>> argTypes = new ArrayList<>(function.argTypes());
+        // looked up again, as a mask keeps its types when a user type is altered and the functions don't
+        UserFunction current = functions.find(function.name(), function.argTypes()).orElse(null);
+        if (current == null)
+            return false;
+
+        List<AbstractType<?>> argTypes = new ArrayList<>(current.argTypes());
         argTypes.set(0, columnType);
         try
         {
-            Function found = findFunction(function.name().keyspace, function.name(), argTypes, functions);
-            return found instanceof UserFunction && ((UserFunction) found).typesMatch(function.argTypes());
+            return findFunction(function.name().keyspace, function.name(), argTypes, functions) == current;
         }
         catch (InvalidRequestException e)
         {
