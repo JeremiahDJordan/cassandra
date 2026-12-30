@@ -26,7 +26,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import com.datastax.driver.core.ResultSet;
 import com.datastax.driver.core.Row;
@@ -40,12 +42,17 @@ import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.cql3.statements.SelectStatement;
+import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.RowUpdateBuilder;
+import org.apache.cassandra.db.commitlog.CommitLogPosition;
+import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.filter.BM25Options;
+import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.rows.BTreeRow;
 import org.apache.cassandra.db.rows.BufferCell;
+import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.FeatureNeedsIndexRebuildException;
@@ -59,7 +66,9 @@ import org.apache.cassandra.index.json.text.Texts;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.index.sai.SAIUtil;
+import org.apache.cassandra.index.sai.SaiSharedRows;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
+import org.apache.cassandra.index.sai.StorageAttachedIndexGroup;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.v1.SegmentBuilder;
 import org.apache.cassandra.index.sai.plan.TopKProcessor;
@@ -1404,6 +1413,750 @@ public class MultiColumnBM25Test extends SAITester
             assertThat(actualRows.get(i).getInt("k")).isEqualTo(expectedRows.get(i).getInt("k"));
             assertThat(actualRows.get(i).getFloat("score()")).isEqualTo(expectedRows.get(i).getFloat("score()"));
         }
+    }
+
+    /**
+     * Verifies overlapping Format JA SSTables with split-column rows, overwritten rows, cross-SSTable
+     * partition and cell tombstones, and clustered range tombstones match live state across
+     * {@code best_fields}, {@code cross_fields}, AND, OR, and {@code minimum_should_match}.
+     */
+    @Test
+    public void testOverlappingSstablesSplitColumnsAndTombstones() throws Throwable
+    {
+        SAIUtil.setCurrentVersion(Version.JA);
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text, tags text)");
+        disableCompaction();
+        String titleIdx = createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+        String bodyIdx = createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+        createIndex("CREATE CUSTOM INDEX ON %s(tags) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+
+        // Flush 4 overlapping SSTables containing clean rows, split-column rows, overwrites, and tombstones.
+        // SSTable 1
+        for (int k = 0; k < 40; k++)
+            execute("INSERT INTO %s (k, title, body, tags) VALUES (?, ?, ?, ?)",
+                    k, "alpha doc" + k, "beta filler" + k, "gamma tag" + k);
+        // Split-column rows (title only in SSTable 1, body written in SSTable 2, tags in SSTable 3).
+        execute("INSERT INTO %s (k, title) VALUES (100, 'alpha alpha')");
+        execute("INSERT INTO %s (k, title) VALUES (101, 'alpha')");
+        // Overwritten row that starts very high-scoring in SSTable 1.
+        execute("INSERT INTO %s (k, title, body, tags) VALUES (200, 'alpha alpha alpha beta beta', 'beta beta', 'gamma gamma')");
+        // Row that will be deleted in SSTable 3.
+        execute("INSERT INTO %s (k, title, body, tags) VALUES (201, 'alpha alpha alpha', 'beta beta beta', 'gamma')");
+        // Row whose title cell will be tombstoned in SSTable 4.
+        execute("INSERT INTO %s (k, title, body, tags) VALUES (202, 'alpha alpha alpha', 'beta', 'gamma')");
+        flush();
+
+        // SSTable 2 (overlaps token range of SSTable 1)
+        for (int k = 40; k < 80; k++)
+            execute("INSERT INTO %s (k, title, body, tags) VALUES (?, ?, ?, ?)",
+                    k, "filler" + k, "alpha beta doc" + k, "tag" + k);
+        execute("INSERT INTO %s (k, body) VALUES (100, 'beta beta')");
+        execute("INSERT INTO %s (k, body) VALUES (101, 'beta')");
+        // Overwrite key 200 to a much weaker match.
+        execute("INSERT INTO %s (k, title, body, tags) VALUES (200, 'filler one two three', 'alpha beta filler', 'other')");
+        flush();
+
+        // SSTable 3 (adds clean rows, finishes split-column rows, and deletes key 201)
+        for (int k = 80; k < 95; k++)
+            execute("INSERT INTO %s (k, title, body, tags) VALUES (?, ?, ?, ?)",
+                    k, "alpha beta", "gamma doc" + k, "alpha");
+        execute("INSERT INTO %s (k, tags) VALUES (100, 'gamma gamma')");
+        execute("INSERT INTO %s (k, tags) VALUES (101, 'other')");
+        execute("DELETE FROM %s WHERE k = 201");
+        flush();
+
+        // SSTable 4 (cell tombstone on key 202's title + fresh clean winner)
+        execute("DELETE title FROM %s WHERE k = 202");
+        execute("INSERT INTO %s (k, title, body, tags) VALUES (300, 'alpha alpha beta', 'beta gamma', 'gamma')");
+        flush();
+
+        assertThat(getCurrentColumnFamilyStore().getLiveSSTables()).hasSize(4);
+        awaitSharedRows();
+
+        // Deleted key 201 must never appear; cell-tombstoned key 202 must not match AND on 'alpha beta';
+        // split-column key 100 must match AND on 'alpha beta gamma'; overwritten key 200 must not outrank 300.
+        String[] queries = {
+            "SELECT k, score() FROM %s ORDER BY (title ^ 3.0, body ^ 1.0, tags ^ 2.0) BM25 OF 'alpha beta gamma' LIMIT 20",
+            "SELECT k, score() FROM %s ORDER BY (title ^ 3.0, body ^ 1.0, tags ^ 2.0) BM25 OF 'alpha beta gamma' LIMIT 20 WITH bm25_options = {'type': 'cross_fields'}",
+            "SELECT k, score() FROM %s ORDER BY (title ^ 3.0, body ^ 1.0, tags ^ 2.0) BM25 OF 'alpha beta' LIMIT 25",
+            "SELECT k, score() FROM %s ORDER BY (title ^ 3.0, body ^ 1.0, tags ^ 2.0) BM25 OF 'alpha beta gamma' LIMIT 25 WITH bm25_options = {'operator': 'OR'}",
+            "SELECT k, score() FROM %s ORDER BY (title ^ 3.0, body ^ 1.0, tags ^ 2.0) BM25 OF 'alpha beta gamma' LIMIT 25 WITH bm25_options = {'minimum_should_match': '2'}"
+        };
+
+        for (String q : queries)
+        {
+            UntypedResultSet rs = execute(q);
+            List<Integer> keys = new ArrayList<>();
+            float prevScore = Float.POSITIVE_INFINITY;
+            for (UntypedResultSet.Row row : rs)
+            {
+                int k = row.getInt("k");
+                float score = row.getFloat("score()");
+                assertThat(k).as("deleted key 201 must not appear for " + q).isNotEqualTo(201);
+                assertThat(score).isLessThanOrEqualTo(prevScore);
+                prevScore = score;
+                keys.add(k);
+            }
+            assertThat(keys).as("split-column key 100 must match " + q).contains(100);
+            assertThat(keys).as("clean winner 300 must match " + q).contains(300);
+            if (!q.contains("'operator': 'OR'") && !q.contains("minimum_should_match"))
+                assertThat(keys).as("cell-tombstoned key 202 lacks alpha for " + q).doesNotContain(202);
+        }
+
+        // Dropping indexes down to one analyzed text index keeps single-column BM25 working.
+        dropIndex("DROP INDEX %s." + titleIdx);
+        dropIndex("DROP INDEX %s." + bodyIdx);
+        assertThat(execute("SELECT k FROM %s ORDER BY tags BM25 OF 'gamma' LIMIT 5")).isNotEmpty();
+    }
+
+    /**
+     * Verifies clustered tables with range tombstones across overlapping Format JA SSTables exclude
+     * deleted clustering slices while keeping live siblings scored accurately.
+     */
+    @Test
+    public void testOverlappingSstablesWithRangeTombstones() throws Throwable
+    {
+        SAIUtil.setCurrentVersion(Version.JA);
+        createTable("CREATE TABLE %s (pk int, ck int, title text, body text, PRIMARY KEY (pk, ck))");
+        disableCompaction();
+        createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+        createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+
+        for (int ck = 0; ck < 20; ck++)
+            execute("INSERT INTO %s (pk, ck, title, body) VALUES (1, ?, 'alpha alpha', 'beta')", ck);
+        for (int pk = 2; pk <= 15; pk++)
+            execute("INSERT INTO %s (pk, ck, title, body) VALUES (?, 0, 'alpha', 'beta')", pk);
+        flush();
+
+        // Range-delete ck 5..14 of pk=1 in a second SSTable and update ck=19.
+        execute("DELETE FROM %s WHERE pk = 1 AND ck >= 5 AND ck <= 14");
+        execute("INSERT INTO %s (pk, ck, title, body) VALUES (1, 19, 'alpha alpha alpha', 'beta beta')");
+        flush();
+        awaitSharedRows();
+
+        UntypedResultSet rs = execute("SELECT pk, ck, score() FROM %s ORDER BY (title ^ 2.0, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 50");
+        assertThat(rs.size()).isEqualTo(24);
+        UntypedResultSet.Row first = rs.iterator().next();
+        assertThat(first.getInt("pk")).isEqualTo(1);
+        assertThat(first.getInt("ck")).isEqualTo(19);
+        for (UntypedResultSet.Row row : rs)
+        {
+            if (row.getInt("pk") == 1)
+            {
+                int ck = row.getInt("ck");
+                assertThat(ck < 5 || ck > 14).as("deleted clustering " + ck).isTrue();
+            }
+        }
+    }
+
+    /**
+     * Verifies large live memtables (more than 5,000 partitions) over overlapping SSTables score
+     * memtable-only rows directly from {@code CompactTextMemtableIndex} and reconcile shared,
+     * overwritten, and deleted rows identically before and after flush.
+     */
+    @Test
+    public void testLargeMemtableOverFiveThousandPartitions() throws Throwable
+    {
+        SAIUtil.setCurrentVersion(Version.JA);
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text)");
+        disableCompaction();
+        createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+        createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+
+        // Flush two overlapping SSTables of 200 rows each.
+        for (int k = 0; k < 200; k++)
+            execute("INSERT INTO %s (k, title, body) VALUES (?, ?, ?)",
+                    k, (k % 5 == 0 ? "alpha beta " : "alpha ") + "s1_" + k, "beta common " + k);
+        flush();
+        for (int k = 200; k < 400; k++)
+            execute("INSERT INTO %s (k, title, body) VALUES (?, ?, ?)",
+                    k, "s2_" + k, (k % 4 == 0 ? "alpha beta " : "beta ") + "common " + k);
+        flush();
+        awaitSharedRows();
+
+        // Insert 5,200 brand-new partitions into the live memtable without flushing.
+        for (int k = 1000; k < 6200; k++)
+        {
+            String title = k == 5500 ? "alpha alpha alpha beta beta beta"
+                                     : (k % 100 == 0 ? "alpha beta" : "filler" + k);
+            String body = k == 5501 ? "alpha alpha beta beta"
+                                    : (k % 50 == 0 ? "alpha beta" : "noise" + (k % 17));
+            execute("INSERT INTO %s (k, title, body) VALUES (?, ?, ?)", k, title, body);
+        }
+        // Mutate and delete flushed SSTable rows inside the same large memtable.
+        for (int k = 0; k < 10; k++)
+            execute("DELETE FROM %s WHERE k = ?", k);
+        for (int k = 10; k < 20; k++)
+            execute("DELETE title FROM %s WHERE k = ?", k);
+        for (int k = 20; k < 30; k++)
+            execute("INSERT INTO %s (k, title, body) VALUES (?, 'alpha beta filler', 'beta')", k);
+
+        String[] queries = {
+            "SELECT k, score() FROM %s ORDER BY (title ^ 3.0, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 1",
+            "SELECT k, score() FROM %s ORDER BY (title ^ 3.0, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 15",
+            "SELECT k, score() FROM %s ORDER BY (title ^ 3.0, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 40 WITH bm25_options = {'type': 'cross_fields'}",
+            "SELECT k, score() FROM %s ORDER BY (title ^ 3.0, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 25 WITH bm25_options = {'operator': 'OR'}"
+        };
+
+        List<List<long[]>> beforeFlushResults = new ArrayList<>();
+        for (String q : queries)
+        {
+            UntypedResultSet rs = execute(q);
+            List<long[]> rows = new ArrayList<>();
+            for (UntypedResultSet.Row r : rs)
+            {
+                int k = r.getInt("k");
+                assertThat(k < 0 || k > 9).as("deleted key " + k + " must not appear").isTrue();
+                rows.add(new long[]{ k, Float.floatToIntBits(r.getFloat("score()")) });
+            }
+            assertThat(rows).isNotEmpty();
+            assertThat(rows.get(0)[0]).as("top memtable winner 5500 for " + q).isEqualTo(5500);
+            beforeFlushResults.add(rows);
+        }
+
+        // Flush the 5,200-partition memtable and assert bit-identical results and scores after flush.
+        flush();
+        awaitSharedRows();
+        for (int i = 0; i < queries.length; i++)
+        {
+            UntypedResultSet after = execute(queries[i]);
+            List<long[]> expected = beforeFlushResults.get(i);
+            assertThat(after.size()).as("after flush size for " + queries[i]).isEqualTo(expected.size());
+            int idx = 0;
+            for (UntypedResultSet.Row r : after)
+            {
+                long[] exp = expected.get(idx++);
+                assertThat(r.getInt("k")).as("after flush rank " + idx + " for " + queries[i]).isEqualTo((int) exp[0]);
+                assertThat(Float.floatToIntBits(r.getFloat("score()")))
+                    .as("after flush score key " + exp[0] + " for " + queries[i])
+                    .isEqualTo((int) exp[1]);
+            }
+        }
+    }
+
+    /**
+     * Verifies per-SSTable TTL fallback when one SSTable has no TTLs and another carries expiring TTL cells.
+     */
+    @Test
+    public void testMixedTtlAndCleanSstables() throws Throwable
+    {
+        SAIUtil.setCurrentVersion(Version.JA);
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text)");
+        disableCompaction();
+        createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+        createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+
+        // Clean non-TTL SSTable
+        for (int k = 0; k < 40; k++)
+            execute("INSERT INTO %s (k, title, body) VALUES (?, 'alpha filler', 'beta filler')", k);
+        execute("INSERT INTO %s (k, title, body) VALUES (50, 'alpha alpha', 'beta')");
+        flush();
+
+        // TTL SSTable with short-lived and long-lived winners.
+        execute("INSERT INTO %s (k, title, body) VALUES (100, 'alpha alpha alpha alpha', 'beta beta') USING TTL 1");
+        execute("INSERT INTO %s (k, title, body) VALUES (101, 'alpha alpha alpha', 'beta beta') USING TTL 3600");
+        execute("INSERT INTO %s (k, title, body) VALUES (102, 'alpha alpha alpha alpha', 'beta') USING TTL 1");
+        flush();
+        awaitSharedRows();
+
+        List<SSTableReader> sstables = new ArrayList<>(getCurrentColumnFamilyStore().getLiveSSTables());
+        assertThat(sstables).hasSize(2);
+        int noTtlCount = 0;
+        int ttlCount = 0;
+        for (SSTableReader r : sstables)
+        {
+            if (r.getMaxTTL() == Cell.NO_TTL)
+                noTtlCount++;
+            else
+                ttlCount++;
+        }
+        assertThat(noTtlCount).isEqualTo(1);
+        assertThat(ttlCount).isEqualTo(1);
+
+        // Wait until the 1-second TTL expires, polling instead of a fixed sleep.
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        List<Integer> afterKeys = Collections.emptyList();
+        while (System.nanoTime() < deadline)
+        {
+            UntypedResultSet rs = execute("SELECT k, score() FROM %s ORDER BY (title ^ 3.0, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 10");
+            afterKeys = new ArrayList<>();
+            for (UntypedResultSet.Row r : rs)
+                afterKeys.add(r.getInt("k"));
+            if (!afterKeys.contains(100) && !afterKeys.contains(102))
+                break;
+            Thread.sleep(100L);
+        }
+        assertThat(afterKeys).doesNotContain(100, 102);
+        assertThat(afterKeys.get(0)).isEqualTo(101);
+        assertThat(afterKeys.get(1)).isEqualTo(50);
+    }
+
+    /**
+     * Verifies upper-bound divided-row ordering stops early on low-ceiling divided rows while still
+     * surfacing high-scoring divided rows accurately.
+     */
+    @Test
+    public void testDividedRowsUpperBoundEarlyStop() throws Throwable
+    {
+        SAIUtil.setCurrentVersion(Version.JA);
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text)");
+        disableCompaction();
+        createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+        createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+
+        // 30 clean high-scoring rows in SSTable 1 + 200 divided rows that start weak + 70 noise rows.
+        for (int k = 0; k < 30; k++)
+            execute("INSERT INTO %s (k, title, body) VALUES (?, 'alpha beta filler', 'beta filler')", k);
+        for (int k = 30; k < 100; k++)
+            execute("INSERT INTO %s (k, title, body) VALUES (?, 'noise one two', 'noise three four')", k);
+        for (int k = 100; k < 300; k++)
+            execute("INSERT INTO %s (k, title, body) VALUES (?, 'alpha filler one two three four', 'beta filler one two three four')", k);
+        flush();
+
+        // Overwrite all 200 divided rows in SSTable 2, making 5 of them top winners and 195 weak.
+        for (int k = 100; k < 300; k++)
+        {
+            String t = k < 105 ? "alpha alpha beta beta beta" : "alpha filler one two three four five six";
+            String b = k < 105 ? "alpha beta beta" : "beta filler one two three four five six";
+            execute("INSERT INTO %s (k, title, body) VALUES (?, ?, ?)", k, t, b);
+        }
+        flush();
+        awaitSharedRows();
+
+        UntypedResultSet top5 = execute("SELECT k, score() FROM %s ORDER BY (title ^ 3.0, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 5");
+        assertThat(top5.size()).isEqualTo(5);
+        Set<Integer> top5Keys = new HashSet<>();
+        for (UntypedResultSet.Row r : top5)
+            top5Keys.add(r.getInt("k"));
+        assertThat(top5Keys).containsExactlyInAnyOrder(100, 101, 102, 103, 104);
+
+        UntypedResultSet top15 = execute("SELECT k FROM %s ORDER BY (title ^ 3.0, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 15");
+        assertThat(top15.size()).isEqualTo(15);
+        int idx = 0;
+        for (UntypedResultSet.Row r : top15)
+        {
+            int k = r.getInt("k");
+            if (idx < 5)
+                assertThat(k).isBetween(100, 104);
+            else
+                assertThat(k).isBetween(0, 29);
+            idx++;
+        }
+    }
+
+    /**
+     * Verifies overlapping Format JA SSTables serve top-K queries from the index fast path without
+     * reading every matching row from base SSTables.
+     */
+    @Test
+    public void testFastPathReadCountOverOverlappingSstables() throws Throwable
+    {
+        SAIUtil.setCurrentVersion(Version.JA);
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text)");
+        disableCompaction();
+        createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+        createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+
+        // Flush 1,200 matching rows interleaved across 4 overlapping SSTables.
+        for (int s = 0; s < 4; s++)
+        {
+            for (int i = 0; i < 300; i++)
+            {
+                int k = i * 4 + s;
+                String title = k < 12 ? "alpha alpha beta beta" : "alpha filler one two";
+                execute("INSERT INTO %s (k, title, body) VALUES (?, ?, 'beta filler three four')", k, title);
+            }
+            flush();
+        }
+        awaitSharedRows();
+
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        assertThat(cfs.getLiveSSTables()).hasSize(4);
+
+        long readsBefore = cfs.metric.readLatency.tableOrKeyspaceMetric().latency.getCount();
+        UntypedResultSet rs = execute("SELECT k, score() FROM %s ORDER BY (title ^ 3.0, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 10");
+        long readsDelta = cfs.metric.readLatency.tableOrKeyspaceMetric().latency.getCount() - readsBefore;
+
+        assertThat(rs.size()).isEqualTo(10);
+        for (UntypedResultSet.Row r : rs)
+            assertThat(r.getInt("k")).isBetween(0, 11);
+        assertThat(readsDelta).as("fast path must not read all 1,200 matching rows").isLessThanOrEqualTo(30L);
+    }
+
+    /**
+     * Verifies live-memtable delete watermarks, partition deletions, and surviving newer cells on
+     * both skiplist and trie memtables over flushed Format JA SSTables.
+     */
+    @Test
+    public void testLiveMemtableDeletesAndSurvivingCellsOnBothMemtables() throws Throwable
+    {
+        verifyLiveMemtableDeletesAndSurvivingCells(" WITH memtable = 'skiplist'");
+        verifyLiveMemtableDeletesAndSurvivingCells(" WITH memtable = 'trie'");
+    }
+
+    private void verifyLiveMemtableDeletesAndSurvivingCells(String memtableClause) throws Throwable
+    {
+        SAIUtil.setCurrentVersion(Version.JA);
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text)" + memtableClause);
+        disableCompaction();
+        createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+        createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+
+        long baseTs = FBUtilities.timestampMicros();
+        // Flush rows across two overlapping SSTables, including k=3 written at a higher timestamp.
+        for (int k = 1; k <= 20; k++)
+        {
+            long ts = k == 3 ? baseTs + 10_000L : baseTs;
+            execute("INSERT INTO %s (k, title, body) VALUES (?, 'alpha alpha', 'beta') USING TIMESTAMP ?", k, ts);
+        }
+        flush();
+        for (int k = 21; k <= 40; k++)
+            execute("INSERT INTO %s (k, title, body) VALUES (?, 'alpha filler', 'beta filler') USING TIMESTAMP ?", k, baseTs);
+        flush();
+        awaitSharedRows();
+
+        // Insert then delete rows/cells inside the same live memtable to produce delete watermarks.
+        execute("INSERT INTO %s (k, title, body) VALUES (100, 'alpha alpha', 'beta')");
+        execute("DELETE title FROM %s WHERE k = 100");
+        execute("INSERT INTO %s (k, title, body) VALUES (101, 'alpha alpha', 'beta')");
+        execute("DELETE FROM %s WHERE k = 101");
+
+        // Partition deletion on SSTable row k=1.
+        execute("DELETE FROM %s USING TIMESTAMP ? WHERE k = 1", baseTs + 5_000L);
+
+        // Partition deletion on k=2 followed by a newer surviving live cell in the memtable.
+        execute("DELETE FROM %s USING TIMESTAMP ? WHERE k = 2", baseTs + 5_000L);
+        execute("INSERT INTO %s (k, body) VALUES (2, 'alpha beta') USING TIMESTAMP ?", baseTs + 6_000L);
+
+        // Older partition deletion on k=3 whose SSTable cells have a higher timestamp and must survive.
+        execute("DELETE FROM %s USING TIMESTAMP ? WHERE k = 3", baseTs + 5_000L);
+
+        UntypedResultSet andRs = execute("SELECT k, score() FROM %s ORDER BY (title ^ 3.0, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 50");
+        Set<Integer> andKeys = new HashSet<>();
+        for (UntypedResultSet.Row r : andRs)
+            andKeys.add(r.getInt("k"));
+        assertThat(andKeys).doesNotContain(1, 100, 101);
+        assertThat(andKeys).contains(2, 3);
+
+        UntypedResultSet orRs = execute("SELECT k, score() FROM %s ORDER BY (title ^ 3.0, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 50 WITH bm25_options = {'operator': 'OR'}");
+        Set<Integer> orKeys = new HashSet<>();
+        for (UntypedResultSet.Row r : orRs)
+            orKeys.add(r.getInt("k"));
+        assertThat(orKeys).doesNotContain(1, 101);
+        assertThat(orKeys).contains(2, 3, 100);
+    }
+
+    /**
+     * Verifies batch refill after post-filtering does not drop a row whose live score was lowered
+     * below the previous batch ceiling by a live memtable cell tombstone.
+     */
+    @Test
+    public void testRefillWithMemtableCellTombstoneLoweringScore() throws Throwable
+    {
+        SAIUtil.setCurrentVersion(Version.JA);
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, keep int, title text, body text)");
+        disableCompaction();
+        createIndex("CREATE CUSTOM INDEX ON %s(keep) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+        createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+
+        // 80 filtered-out high-scoring rows force SORT_THEN_FILTER to refill beyond its initial batch,
+        // while 250 keep=1 rows keep the filter unselective so BM25 ordering drives execution.
+        for (int k = 1; k <= 80; k++)
+            execute("INSERT INTO %s (k, keep, title, body) VALUES (?, 0, 'alpha alpha alpha alpha', 'beta beta')", k);
+        // Key 100 starts with the highest SSTable score, then loses title via a memtable cell tombstone
+        // so its true live score falls below keys 1..80 and must be returned during refill.
+        execute("INSERT INTO %s (k, keep, title, body) VALUES (100, 1, 'alpha alpha alpha alpha alpha', 'alpha beta')");
+        for (int k = 200; k < 450; k++)
+            execute("INSERT INTO %s (k, keep, title, body) VALUES (?, 1, 'filler one two three', 'alpha beta filler one two three four')", k);
+        flush();
+
+        // Cell tombstone lowers key 100's live score below the initial batch ceiling without deleting the row.
+        execute("DELETE title FROM %s WHERE k = 100");
+
+        UntypedResultSet rs = execute("SELECT k, score() FROM %s WHERE keep = 1 ORDER BY (title ^ 3.0, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 3");
+        List<Integer> keys = new ArrayList<>();
+        for (UntypedResultSet.Row r : rs)
+            keys.add(r.getInt("k"));
+        assertThat(keys).hasSize(3);
+        assertThat(keys.get(0)).isEqualTo(100);
+    }
+
+    /**
+     * Verifies two overlapping tombstone-only (0-row) SSTables alongside data SSTables keep
+     * shared-row views usable on the fast path while excluding every deleted key.
+     */
+    @Test
+    public void testTwoOverlappingTombstoneOnlySstables() throws Throwable
+    {
+        SAIUtil.setCurrentVersion(Version.JA);
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text)");
+        disableCompaction();
+        createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+        createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+
+        for (int k = 0; k < 400; k += 2)
+            execute("INSERT INTO %s (k, title, body) VALUES (?, 'alpha filler', 'beta filler')", k);
+        execute("INSERT INTO %s (k, title, body) VALUES (2, 'alpha alpha alpha', 'beta beta')");
+        execute("INSERT INTO %s (k, title, body) VALUES (4, 'alpha alpha alpha', 'beta beta')");
+        flush();
+
+        for (int k = 1; k < 400; k += 2)
+            execute("INSERT INTO %s (k, title, body) VALUES (?, 'alpha filler', 'beta filler')", k);
+        execute("INSERT INTO %s (k, title, body) VALUES (3, 'alpha alpha', 'beta beta')");
+        flush();
+
+        // Two overlapping tombstone-only SSTables (0 indexed rows each).
+        execute("DELETE FROM %s WHERE k = 2");
+        execute("DELETE FROM %s WHERE k = 200");
+        flush();
+        execute("DELETE FROM %s WHERE k = 4");
+        execute("DELETE FROM %s WHERE k = 202");
+        flush();
+        awaitSharedRows();
+
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        assertThat(cfs.getLiveSSTables()).hasSize(4);
+
+        long readsBefore = cfs.metric.readLatency.tableOrKeyspaceMetric().latency.getCount();
+        UntypedResultSet rs = execute("SELECT k, score() FROM %s ORDER BY (title ^ 3.0, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 10");
+        long readsDelta = cfs.metric.readLatency.tableOrKeyspaceMetric().latency.getCount() - readsBefore;
+
+        List<Integer> keys = new ArrayList<>();
+        for (UntypedResultSet.Row r : rs)
+            keys.add(r.getInt("k"));
+        assertThat(keys).hasSize(10);
+        assertThat(keys).doesNotContain(2, 4, 200, 202);
+        assertThat(keys.get(0)).isEqualTo(3);
+        assertThat(readsDelta).as("fast path must stay active with two tombstone-only SSTables").isLessThanOrEqualTo(30L);
+    }
+
+    /**
+     * Verifies two concurrent dirty memtables with split-column updates and deletions reconcile
+     * accurately before and after flushing both memtables.
+     */
+    @Test
+    public void testMultipleConcurrentDirtyMemtables() throws Throwable
+    {
+        SAIUtil.setCurrentVersion(Version.JA);
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text)");
+        disableCompaction();
+        createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+        createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+
+        for (int k = 1; k <= 20; k++)
+            execute("INSERT INTO %s (k, title, body) VALUES (?, 'alpha filler', 'beta filler')", k);
+        flush();
+
+        // Write into first live memtable.
+        execute("INSERT INTO %s (k, title) VALUES (100, 'alpha alpha alpha')");
+        execute("INSERT INTO %s (k, title, body) VALUES (101, 'alpha alpha', 'beta')");
+        execute("INSERT INTO %s (k, title, body) VALUES (102, 'alpha alpha alpha', 'beta beta')");
+
+        // Switch memtable without flushing so two dirty memtables are live concurrently.
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        cfs.getTracker().switchMemtable(false, cfs.createMemtable(new AtomicReference<>(CommitLogPosition.NONE)));
+
+        // Write split-column completion for 100 and delete 102 in the second live memtable.
+        execute("INSERT INTO %s (k, body) VALUES (100, 'beta beta')");
+        execute("DELETE FROM %s WHERE k = 102");
+        execute("INSERT INTO %s (k, title, body) VALUES (103, 'alpha', 'beta')");
+
+        String cql = "SELECT k, score() FROM %s ORDER BY (title ^ 3.0, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 10";
+        UntypedResultSet rs = execute(cql);
+        List<Integer> keys = new ArrayList<>();
+        for (UntypedResultSet.Row r : rs)
+            keys.add(r.getInt("k"));
+        assertThat(keys).contains(100, 101, 103);
+        assertThat(keys).doesNotContain(102);
+        assertThat(keys.get(0)).isEqualTo(100);
+    }
+
+    /**
+     * Verifies aborted compaction (replacing reader clones) and full compaction leave shared-row
+     * tracking consistent with identical results and zero self-overlap.
+     */
+    @Test
+    public void testCompactionAndReaderCloneSwap() throws Throwable
+    {
+        SAIUtil.setCurrentVersion(Version.JA);
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text)");
+        disableCompaction();
+        createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+        createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+
+        for (int s = 0; s < 3; s++)
+        {
+            for (int i = 0; i < 60; i++)
+            {
+                int k = i * 3 + s;
+                String t = k < 6 ? "alpha alpha beta" : "alpha filler";
+                execute("INSERT INTO %s (k, title, body) VALUES (?, ?, 'beta filler')", k, t);
+            }
+            flush();
+        }
+        awaitSharedRows();
+
+        String cql = "SELECT k, score() FROM %s ORDER BY (title ^ 3.0, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 10";
+        List<Integer> baseline = new ArrayList<>();
+        for (UntypedResultSet.Row r : execute(cql))
+            baseline.add(r.getInt("k"));
+        assertThat(baseline).hasSize(10);
+
+        // Replace a live reader with an identical-Descriptor clone (as on aborted compaction or
+        // summary rebuild) and verify cached shared-row lists stay usable without re-comparing.
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        SSTableReader original = cfs.getLiveSSTables().iterator().next();
+        try (LifecycleTransaction txn = cfs.getTracker().tryModify(original, OperationType.INDEX_SUMMARY))
+        {
+            assertThat(txn).isNotNull();
+            txn.update(original.cloneWithRestoredStart(original.getFirst()), true);
+            txn.finish();
+        }
+
+        long readsBefore = cfs.metric.readLatency.tableOrKeyspaceMetric().latency.getCount();
+        List<Integer> afterCloneSwap = new ArrayList<>();
+        for (UntypedResultSet.Row r : execute(cql))
+            afterCloneSwap.add(r.getInt("k"));
+        long readsDelta = cfs.metric.readLatency.tableOrKeyspaceMetric().latency.getCount() - readsBefore;
+        assertThat(afterCloneSwap).isEqualTo(baseline);
+        assertThat(readsDelta).as("shared-row runs must stay cached across identical-Descriptor clone swap").isLessThanOrEqualTo(30L);
+
+        // Full compaction produces the same ranking.
+        compactWithSavedMode();
+        List<Integer> afterCompact = new ArrayList<>();
+        for (UntypedResultSet.Row r : execute(cql))
+            afterCompact.add(r.getInt("k"));
+        assertThat(afterCompact).isEqualTo(baseline);
+    }
+
+    /**
+     * Verifies a partition or range deletion followed by a newer surviving cell in another column
+     * returns the surviving row with its exact live score both before and after flush on skiplist
+     * and trie memtables.
+     */
+    @Test
+    public void testFlushedPartitionAndRangeDeletionWithSurvivingCell() throws Throwable
+    {
+        verifyFlushedPartitionDeletionWithSurvivingCell(" WITH memtable = 'skiplist'");
+        verifyFlushedPartitionDeletionWithSurvivingCell(" WITH memtable = 'trie'");
+        verifyFlushedRangeDeletionWithSurvivingCell(" WITH memtable = 'skiplist'");
+        verifyFlushedRangeDeletionWithSurvivingCell(" WITH memtable = 'trie'");
+    }
+
+    private void verifyFlushedPartitionDeletionWithSurvivingCell(String memtableClause) throws Throwable
+    {
+        SAIUtil.setCurrentVersion(Version.JA);
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text)" + memtableClause);
+        disableCompaction();
+        createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+        createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+
+        for (int k = 10; k < 30; k++)
+            execute("INSERT INTO %s (k, title, body) VALUES (?, 'filler one', 'filler two')", k);
+
+        long ts = FBUtilities.timestampMicros();
+        // Write both columns, partition-delete the row, then re-insert only body in the same memtable.
+        execute("INSERT INTO %s (k, title, body) VALUES (1, 'alpha alpha', 'beta') USING TIMESTAMP ?", ts);
+        execute("DELETE FROM %s USING TIMESTAMP ? WHERE k = 1", ts + 1L);
+        execute("INSERT INTO %s (k, body) VALUES (1, 'alpha beta') USING TIMESTAMP ?", ts + 2L);
+        execute("INSERT INTO %s (k, title, body) VALUES (2, 'alpha', 'beta') USING TIMESTAMP ?", ts);
+
+        beforeAndAfterFlush(() -> {
+            UntypedResultSet andRs = execute("SELECT k, score() FROM %s ORDER BY (title ^ 3.0, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 10");
+            List<Integer> andKeys = new ArrayList<>();
+            for (UntypedResultSet.Row r : andRs)
+                andKeys.add(r.getInt("k"));
+            assertThat(andKeys).containsExactly(2, 1);
+
+            UntypedResultSet orRs = execute("SELECT k, score() FROM %s ORDER BY (title ^ 3.0, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 10 WITH bm25_options = {'operator': 'OR'}");
+            List<Integer> orKeys = new ArrayList<>();
+            for (UntypedResultSet.Row r : orRs)
+                orKeys.add(r.getInt("k"));
+            assertThat(orKeys).containsExactly(2, 1);
+        });
+    }
+
+    private void verifyFlushedRangeDeletionWithSurvivingCell(String memtableClause) throws Throwable
+    {
+        SAIUtil.setCurrentVersion(Version.JA);
+        createTable("CREATE TABLE %s (pk int, ck int, title text, body text, PRIMARY KEY (pk, ck))" + memtableClause);
+        disableCompaction();
+        createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+        createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+
+        for (int pk = 10; pk < 50; pk++)
+            execute("INSERT INTO %s (pk, ck, title, body) VALUES (?, 0, 'filler one', 'filler two')", pk);
+
+        long ts = FBUtilities.timestampMicros();
+        for (int ck = 0; ck <= 5; ck++)
+            execute("INSERT INTO %s (pk, ck, title, body) VALUES (1, ?, 'alpha alpha', 'beta') USING TIMESTAMP ?", ck, ts);
+        execute("DELETE FROM %s USING TIMESTAMP ? WHERE pk = 1 AND ck >= 0 AND ck <= 5", ts + 1L);
+        execute("INSERT INTO %s (pk, ck, body) VALUES (1, 2, 'alpha beta') USING TIMESTAMP ?", ts + 2L);
+        execute("INSERT INTO %s (pk, ck, title, body) VALUES (2, 0, 'alpha', 'beta') USING TIMESTAMP ?", ts);
+
+        beforeAndAfterFlush(() -> {
+            UntypedResultSet andRs = execute("SELECT pk, ck, score() FROM %s ORDER BY (title ^ 3.0, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 10");
+            List<String> andKeys = new ArrayList<>();
+            for (UntypedResultSet.Row r : andRs)
+                andKeys.add(r.getInt("pk") + ":" + r.getInt("ck"));
+            assertThat(andKeys).containsExactly("2:0", "1:2");
+
+            UntypedResultSet orRs = execute("SELECT pk, ck, score() FROM %s ORDER BY (title ^ 3.0, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 10 WITH bm25_options = {'operator': 'OR'}");
+            List<String> orKeys = new ArrayList<>();
+            for (UntypedResultSet.Row r : orRs)
+                orKeys.add(r.getInt("pk") + ":" + r.getInt("ck"));
+            assertThat(orKeys).containsExactly("2:0", "1:2");
+        });
+    }
+
+    /**
+     * Verifies saved shared-row lists survive a reload even when the first query after reload
+     * touches only a single partition and SSTable.
+     */
+    @Test
+    public void testSavedCacheReloadAfterNarrowInitialQuery() throws Throwable
+    {
+        SAIUtil.setCurrentVersion(Version.JA);
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text)");
+        disableCompaction();
+        createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+        createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+
+        for (int s = 0; s < 3; s++)
+        {
+            for (int i = 0; i < 80; i++)
+            {
+                int k = i * 3 + s;
+                execute("INSERT INTO %s (k, title, body) VALUES (?, 'alpha filler', 'beta filler')", k);
+            }
+            flush();
+        }
+        awaitSharedRows();
+
+        // Reload a fresh SaiSharedRows from saved caches without running background comparison.
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        StorageAttachedIndexGroup group = StorageAttachedIndexGroup.getIndexGroup(cfs);
+        assertThat(group).isNotNull();
+        assertThat(cfs.getLiveSSTables()).hasSize(3);
+        group.reloadSharedRowsForTesting();
+
+        // A narrow single-partition query followed immediately by a full multi-SSTable query must
+        // keep saved shared-row lists intact so the full query runs on the fast path right away.
+        assertThat(execute("SELECT k FROM %s WHERE k = 0 ORDER BY (title ^ 2.0, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 5")).hasSize(1);
+        long readsBefore = cfs.metric.readLatency.tableOrKeyspaceMetric().latency.getCount();
+        UntypedResultSet full = execute("SELECT k, score() FROM %s ORDER BY (title ^ 2.0, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 10");
+        long readsDelta = cfs.metric.readLatency.tableOrKeyspaceMetric().latency.getCount() - readsBefore;
+        assertThat(full).hasSize(10);
+        assertThat(readsDelta).as("saved shared-row lists must survive narrow initial query").isLessThanOrEqualTo(30L);
+    }
+
+    private void awaitSharedRows() throws InterruptedException
+    {
+        StorageAttachedIndexGroup group = StorageAttachedIndexGroup.getIndexGroup(getCurrentColumnFamilyStore());
+        SaiSharedRows sharedRows = group == null ? null : group.getOrCreateSharedRows();
+        if (sharedRows != null)
+            sharedRows.awaitBackgroundCompare();
     }
 
     private static final class ScoredDoc

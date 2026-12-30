@@ -28,6 +28,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
+import java.util.function.BooleanSupplier;
 
 import javax.annotation.Nullable;
 
@@ -35,10 +36,13 @@ import com.google.common.annotations.VisibleForTesting;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.db.BufferDecoratedKey;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.dht.AbstractBounds;
+import org.apache.cassandra.dht.Murmur3Partitioner;
+import org.apache.cassandra.index.json.text.SearchLimit;
 import org.apache.cassandra.index.json.text.SearchSteps;
 import org.apache.cassandra.index.json.text.TextSegment;
 import org.apache.cassandra.index.json.text.TextSource;
@@ -51,6 +55,7 @@ import org.apache.cassandra.index.sai.disk.json.SegmentFiles;
 import org.apache.cassandra.index.sai.disk.json.SegmentReader;
 import org.apache.cassandra.io.sstable.CorruptSSTableException;
 import org.apache.cassandra.io.sstable.Descriptor;
+import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.lucene.util.BitSetIterator;
 import org.apache.lucene.util.SparseFixedBitSet;
@@ -58,7 +63,7 @@ import org.apache.lucene.util.SparseFixedBitSet;
 /**
  * The open segment of an sstable, with a count of its users, and what is known of the rows whose documents were replaced.
  */
-final class SSTableSegment
+final class SSTableSegment implements SharedRows.Source<SSTableSegment>
 {
     private static final Logger logger = LoggerFactory.getLogger(SSTableSegment.class);
 
@@ -245,12 +250,14 @@ final class SSTableSegment
         return firstToken <= token && token <= lastToken;
     }
 
-    long firstToken()
+    @Override
+    public long firstToken()
     {
         return firstToken;
     }
 
-    long lastToken()
+    @Override
+    public long lastToken()
     {
         return lastToken;
     }
@@ -262,9 +269,64 @@ final class SSTableSegment
                && (range.right.isMinimum() || firstToken <= range.right.getToken().getLongValue()) && (range.left.isMinimum() || lastToken >= range.left.getToken().getLongValue());
     }
 
-    boolean overlaps(SSTableSegment other)
+    @Override
+    public boolean overlaps(SSTableSegment other)
     {
         return keys.overlaps(other.keys);
+    }
+
+    @Override
+    public boolean isRemoved()
+    {
+        return isRemoved;
+    }
+
+    @Override
+    public int rowCount()
+    {
+        return keys.rowCount();
+    }
+
+    @Override
+    public int[] overlapRowRange(SSTableSegment other) throws IOException
+    {
+        try (RowKeysReader.Cursor rows = keys.cursor())
+        {
+            return new int[]{ rows.firstRowWithin(other.keys), rows.endRowWithin(other.keys) };
+        }
+    }
+
+    @Override
+    public void compareRange(SSTableSegment other,
+                             int first,
+                             int last,
+                             @Nullable SSTableReader otherSstable,
+                             SharedRows.MatchSink sink,
+                             SearchLimit work,
+                             BooleanSupplier isOver) throws IOException
+    {
+        try (RowKeysReader scan = keys.copyForMerge();
+             RowKeysReader.Cursor rows = scan.cursor();
+             RowKeysReader.Cursor found = other.keys.cursor())
+        {
+            for (int row = first; row < last; row++)
+            {
+                if ((row - first & SharedRows.ROWS_BETWEEN_CHECKS - 1) == 0)
+                {
+                    work.spend(SharedRows.ROWS_BETWEEN_CHECKS * SearchSteps.ROW_TESTED);
+                    if (isOver.getAsBoolean())
+                        return;
+                }
+                rows.seekRow(row);
+                // most rows aren't in the other one, for which a page of keys would be read each time
+                if (otherSstable != null && !otherSstable.mayContainAssumingKeyIsInRange(new BufferDecoratedKey(new Murmur3Partitioner.LongToken(rows.token()), rows.key())))
+                    continue;
+                int rowInMany = found.find(rows);
+                if (rowInMany < 0)
+                    continue;
+                sink.add(row, rowInMany);
+            }
+        }
     }
 
     /**
@@ -394,13 +456,15 @@ final class SSTableSegment
             replacedBySSTable.remove(other.descriptor, replaced);
     }
 
-    String id()
+    @Override
+    public String id()
     {
         return descriptor.id.toString();
     }
 
     /** An identifier of an sstable can be used again, and a segment can be built again. */
-    String key()
+    @Override
+    public String key()
     {
         String current = key;
         if (current == null)
@@ -589,7 +653,8 @@ final class SSTableSegment
         return count > 0;
     }
 
-    void checkDamage()
+    @Override
+    public void checkDamage()
     {
         CorruptSSTableException damage = segment.damage() != null ? segment.damage() : keys.damage();
         if (damage != null && isDamageKnown.compareAndSet(false, true))

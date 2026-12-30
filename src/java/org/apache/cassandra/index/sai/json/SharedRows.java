@@ -31,6 +31,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import javax.annotation.Nullable;
@@ -43,11 +44,7 @@ import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.concurrent.LocalAwareExecutorPlus;
 import org.apache.cassandra.concurrent.SharedExecutorPool;
-import org.apache.cassandra.db.BufferDecoratedKey;
-import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.index.json.text.SearchLimit;
-import org.apache.cassandra.index.json.text.SearchSteps;
-import org.apache.cassandra.index.sai.disk.json.RowKeysReader;
 import org.apache.cassandra.io.FSError;
 import org.apache.cassandra.io.sstable.CorruptSSTableException;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
@@ -63,20 +60,21 @@ import org.apache.cassandra.utils.concurrent.Ref;
 import org.apache.lucene.search.DocIdSetIterator;
 
 /**
- * For an index whose documents are parts of rows: which rows of a segment another one has a part of as well. Each segment has a few lists of them, with the segments that
+ * For indexes whose documents are parts of rows: which rows of a segment another one has a part of as well. Each segment has a few lists of them, with the segments that
  * they were compared with. A list can have a row too many, as when the other segment is gone, which only costs a read of that row.
  * <p>
  * The lists belong to this node, not to the sstables, which other nodes can have as well, so they are with the saved caches. One that is missing is made again.
  */
-final class SharedRows implements Closeable
+public final class SharedRows<S extends SharedRows.Source<S>> implements Closeable
 {
+    public static final String SAI_GROUP_INDEX = "sai.group";
     private static final Logger logger = LoggerFactory.getLogger(SharedRows.class);
     private static final String NAME = "-SharedRows-";
     private static final String SUFFIX = ".rows";
     private static final Pattern NAME_OF_FILE = Pattern.compile("([0-9a-f]{32})-(.+)" + NAME + ".*");
     /** A new list takes the last one of the segment in as long as that isn't so many times as long, so that there are few, and each row is written a few times. */
     private static final int GROWTH = 4;
-    private static final int ROWS_BETWEEN_CHECKS = 1024;
+    static final int ROWS_BETWEEN_CHECKS = 1024;
     /** What one thread compares at once. */
     @VisibleForTesting
     static volatile int rowsOfAPart = 1 << 18;
@@ -84,28 +82,82 @@ final class SharedRows implements Closeable
     /** That the parts of a comparison have in memory together, before they are written. */
     private static final int MAX_FOUND_IN_MEMORY = 1 << 20;
     /** Few, as each reads the keys of many rows. */
-    static final LocalAwareExecutorPlus comparer = SharedExecutorPool.SHARED.newExecutor(Math.max(1, FBUtilities.getAvailableProcessors() / 4), "internal", "JsonIndexComparison");
+    public static final LocalAwareExecutorPlus comparer = SharedExecutorPool.SHARED.newExecutor(Math.max(1, FBUtilities.getAvailableProcessors() / 4), "internal", "JsonIndexComparison");
+
+    /** Rows found in a comparison, in ascending order. */
+    public interface MatchSink
+    {
+        void add(int rowInFew, int rowInMany) throws IOException;
+
+        void addFewOnly(int rowInFew) throws IOException;
+
+        void addManyOnly(int rowInMany) throws IOException;
+    }
+
+    /** A segment whose rows are compared with others. */
+    public interface Source<S extends Source<S>>
+    {
+        String key();
+
+        String id();
+
+        boolean isRemoved();
+
+        int rowCount();
+
+        long firstToken();
+
+        long lastToken();
+
+        boolean overlaps(S other);
+
+        /** The {@code [startRow, endRow)} range overlapping {@code other}. */
+        int[] overlapRowRange(S other) throws IOException;
+
+        void compareRange(S other,
+                          int first,
+                          int last,
+                          @Nullable SSTableReader otherSstable,
+                          MatchSink sink,
+                          SearchLimit work,
+                          BooleanSupplier isOver) throws IOException;
+
+        default boolean hasExtraComparisons(S other)
+        {
+            return false;
+        }
+
+        default void compareExtras(S other,
+                                   @Nullable SSTableReader otherSstable,
+                                   MatchSink sink,
+                                   SearchLimit work,
+                                   BooleanSupplier isOver) throws IOException
+        {
+        }
+
+        void checkDamage();
+    }
 
     /**
      * What this needs of the segments of the table.
      */
-    interface Segments
+    public interface Segments<S extends Source<S>>
     {
         /** @return the identifiers of the sstables of the table */
         Set<String> identifiers();
 
         /** @return the open segments, also those of sstables that aren't in the table yet */
-        Collection<SSTableSegment> open();
+        Collection<S> open();
 
         /** @return the sstable of the segment for its bloom filter, {@code null} if it isn't in the table yet */
         @Nullable
-        Ref<SSTableReader> sstable(SSTableSegment segment);
+        Ref<SSTableReader> sstable(S segment);
     }
 
     /**
      * Rows in ascending order, for one thread.
      */
-    interface RowList extends Closeable
+    public interface RowList extends Closeable
     {
         /**
          * @param row not less than the last one
@@ -120,7 +172,7 @@ final class SharedRows implements Closeable
     /**
      * One list. Closed, and deleted if it isn't wanted any more, when the last user has released it.
      */
-    private final class Run
+    private static final class Run
     {
         /** The keys of the segments that it was compared with and that are still there. Guarded by the lists. */
         private final Set<String> others;
@@ -163,14 +215,14 @@ final class SharedRows implements Closeable
     /**
      * The lists of some segments.
      */
-    final class View implements Closeable
+    public final class View implements Closeable
     {
-        private final Map<SSTableSegment, Run[]> runs = new IdentityHashMap<>();
+        private final Map<S, Run[]> runs = new IdentityHashMap<>();
 
         /**
          * @return whether no other segment has a part of any row
          */
-        boolean isEmpty(SSTableSegment segment)
+        public boolean isEmpty(S segment)
         {
             return count(segment) == 0;
         }
@@ -178,7 +230,7 @@ final class SharedRows implements Closeable
         /**
          * @return how many rows other segments have a part of at most
          */
-        long count(SSTableSegment segment)
+        public long count(S segment)
         {
             long count = 0;
             for (Run run : runs.getOrDefault(segment, NO_RUNS))
@@ -186,12 +238,12 @@ final class SharedRows implements Closeable
             return count;
         }
 
-        Reader open(SSTableSegment segment)
+        public Reader open(S segment)
         {
             List<RowList> lists = new ArrayList<>();
             try
             {
-                for (Run run : runs.get(segment))
+                for (Run run : runs.getOrDefault(segment, NO_RUNS))
                 {
                     if (run.count > 0)
                         lists.add(run.rows.open());
@@ -219,11 +271,11 @@ final class SharedRows implements Closeable
     /**
      * Several lists as one.
      */
-    static final class Reader implements RowList
+    public static final class Reader implements RowList
     {
         private final List<RowList> lists;
 
-        private Reader(List<RowList> lists)
+        public Reader(List<RowList> lists)
         {
             this.lists = lists;
         }
@@ -348,7 +400,7 @@ final class SharedRows implements Closeable
     /**
      * What the parts of a comparison have found, one after the other.
      */
-    private static final class InSequence implements RowList
+    private final class InSequence implements RowList
     {
         private final Iterator<Found> parts;
         @Nullable
@@ -387,32 +439,35 @@ final class SharedRows implements Closeable
      */
     private final class Comparison implements Closeable
     {
-        private final SSTableSegment segment;
-        private final SSTableSegment other;
-        private final SSTableSegment few;
-        private final SSTableSegment many;
+        private final S segment;
+        private final S other;
+        private final S few;
+        private final S many;
         private final int start;
         private final int end;
         private final int rowsOfPart;
+        private final boolean hasExtra;
         private final AtomicInteger left;
         private final List<Found> inFew = new ArrayList<>();
         private final List<Found> inMany = new ArrayList<>();
+        @Nullable
+        private Found extraInMany;
 
-        private Comparison(SSTableSegment segment, SSTableSegment other) throws IOException
+        private Comparison(S segment, S other) throws IOException
         {
             this.segment = segment;
             this.other = other;
-            boolean isSmaller = segment.keys.rowCount() < other.keys.rowCount();
+            boolean isSmaller = segment.rowCount() < other.rowCount();
             few = isSmaller ? segment : other;
             many = isSmaller ? other : segment;
-            try (RowKeysReader.Cursor rows = few.keys.cursor())
-            {
-                start = rows.firstRowWithin(many.keys);
-                end = rows.endRowWithin(many.keys);
-            }
+            int[] range = few.overlapRowRange(many);
+            start = range[0];
+            end = range[1];
             int size = Math.max(0, end - start);
             rowsOfPart = Math.max(rowsOfAPart, size / MAX_PARTS + 1);
-            left = new AtomicInteger((int) ((size + rowsOfPart - 1L) / rowsOfPart));
+            int rangeParts = (int) ((size + rowsOfPart - 1L) / rowsOfPart);
+            hasExtra = few.hasExtraComparisons(many);
+            left = new AtomicInteger(rangeParts + (hasExtra ? 1 : 0));
         }
 
         private int parts()
@@ -422,11 +477,14 @@ final class SharedRows implements Closeable
 
         private void prepare(int maxInMemory)
         {
-            for (int i = left.get(); i > 0; i--)
+            int rangeParts = left.get() - (hasExtra ? 1 : 0);
+            for (int i = rangeParts; i > 0; i--)
             {
                 inFew.add(new Found(maxInMemory));
                 inMany.add(new Found(maxInMemory));
             }
+            if (hasExtra)
+                extraInMany = new Found(maxInMemory);
         }
 
         private boolean isOver()
@@ -441,33 +499,62 @@ final class SharedRows implements Closeable
 
         private void compare(int part, SearchLimit work) throws IOException
         {
-            int first = start + part * rowsOfPart;
-            int last = Math.min(end - first, rowsOfPart) + first;
-            Found ofFew = inFew.get(part);
-            Found ofMany = inMany.get(part);
             Ref<SSTableReader> sstable = segments.sstable(many);
-            try (RowKeysReader scan = few.keys.copyForMerge();
-                 RowKeysReader.Cursor rows = scan.cursor();
-                 RowKeysReader.Cursor found = many.keys.cursor())
+            try
             {
-                for (int row = first; row < last; row++)
+                if (hasExtra && part == inFew.size())
                 {
-                    if ((row - first & ROWS_BETWEEN_CHECKS - 1) == 0)
+                    Found extra = extraInMany;
+                    MatchSink sink = new MatchSink()
                     {
-                        work.spend(ROWS_BETWEEN_CHECKS * SearchSteps.ROW_TESTED);
-                        if (isOver())
-                            return;
-                    }
-                    rows.seekRow(row);
-                    // most rows aren't in the other one, for which a page of keys would be read each time
-                    if (sstable != null && !sstable.get().mayContainAssumingKeyIsInRange(new BufferDecoratedKey(new Murmur3Partitioner.LongToken(rows.token()), rows.key())))
-                        continue;
-                    int rowInMany = found.find(rows);
-                    if (rowInMany < 0)
-                        continue;
-                    ofFew.add(row);
-                    ofMany.add(rowInMany);
+                        @Override
+                        public void add(int rowInFew, int rowInMany) throws IOException
+                        {
+                            extra.add(rowInMany);
+                        }
+
+                        @Override
+                        public void addFewOnly(int rowInFew)
+                        {
+                        }
+
+                        @Override
+                        public void addManyOnly(int rowInMany) throws IOException
+                        {
+                            extra.add(rowInMany);
+                        }
+                    };
+                    few.compareExtras(many, sstable == null ? null : sstable.get(), sink, work, this::isOver);
+                    extra.finish();
+                    left.decrementAndGet();
+                    return;
                 }
+                int first = start + part * rowsOfPart;
+                int last = Math.min(end - first, rowsOfPart) + first;
+                Found ofFew = inFew.get(part);
+                Found ofMany = inMany.get(part);
+                MatchSink sink = new MatchSink()
+                {
+                    @Override
+                    public void add(int rowInFew, int rowInMany) throws IOException
+                    {
+                        ofFew.add(rowInFew);
+                        ofMany.add(rowInMany);
+                    }
+
+                    @Override
+                    public void addFewOnly(int rowInFew) throws IOException
+                    {
+                        ofFew.add(rowInFew);
+                    }
+
+                    @Override
+                    public void addManyOnly(int rowInMany) throws IOException
+                    {
+                        ofMany.add(rowInMany);
+                    }
+                };
+                few.compareRange(many, first, last, sstable == null ? null : sstable.get(), sink, work, this::isOver);
                 ofFew.finish();
                 ofMany.finish();
                 left.decrementAndGet();
@@ -485,17 +572,32 @@ final class SharedRows implements Closeable
             }
         }
 
-        private long count()
+        private long countOf(S of)
         {
             long count = 0;
-            for (Found found : inFew)
-                count += found.count;
+            if (of == few)
+            {
+                for (Found found : inFew)
+                    count += found.count;
+            }
+            else
+            {
+                for (Found found : inMany)
+                    count += found.count;
+                if (extraInMany != null)
+                    count += extraInMany.count;
+            }
             return count;
         }
 
-        private RowList rowsOf(SSTableSegment of)
+        private RowList rowsOf(S of)
         {
-            return new InSequence(of == few ? inFew : inMany);
+            if (of == few || extraInMany == null || extraInMany.count == 0)
+                return new InSequence(of == few ? inFew : inMany);
+            List<RowList> merged = new ArrayList<>(2);
+            merged.add(new InSequence(inMany));
+            merged.add(new InSequence(Collections.singletonList(extraInMany)));
+            return new Reader(merged);
         }
 
         @Override
@@ -503,13 +605,14 @@ final class SharedRows implements Closeable
         {
             FileUtils.closeQuietly(inFew);
             FileUtils.closeQuietly(inMany);
+            FileUtils.closeQuietly(extraInMany);
         }
     }
 
     @Nullable
     private final File directory;
     private final String prefix;
-    private final Segments segments;
+    private final Segments<S> segments;
     /** The lock of those that write lists. */
     private final Object writing = new Object();
     private volatile boolean isLoaded;
@@ -526,7 +629,7 @@ final class SharedRows implements Closeable
     /**
      * @param directory {@code null} if there is no place for the lists, in a process that doesn't search
      */
-    SharedRows(@Nullable File directory, TableId table, String index, Segments segments)
+    public SharedRows(@Nullable File directory, TableId table, String index, Segments<S> segments)
     {
         this.directory = directory;
         this.prefix = table.toHexString() + '-' + index + NAME;
@@ -546,7 +649,7 @@ final class SharedRows implements Closeable
         }
     }
 
-    boolean isUsable()
+    public boolean isUsable()
     {
         return directory != null;
     }
@@ -556,9 +659,9 @@ final class SharedRows implements Closeable
         return key.substring(0, key.indexOf(' '));
     }
 
-    private synchronized boolean isGone(SSTableSegment segment)
+    private synchronized boolean isGone(S segment)
     {
-        return isClosed || segment.isRemoved || forgotten.contains(segment.key());
+        return isClosed || segment.isRemoved() || forgotten.contains(segment.key());
     }
 
     private File newFile()
@@ -578,6 +681,8 @@ final class SharedRows implements Closeable
      */
     private void load()
     {
+        if (isLoaded)
+            return;
         synchronized (writing)
         {
             if (isLoaded)
@@ -585,7 +690,7 @@ final class SharedRows implements Closeable
             Set<String> live = segments.identifiers();
             Set<String> open = new HashSet<>();
             Set<String> identifiers = new HashSet<>();
-            for (SSTableSegment segment : segments.open())
+            for (S segment : segments.open())
             {
                 open.add(segment.key());
                 identifiers.add(segment.id());
@@ -631,7 +736,11 @@ final class SharedRows implements Closeable
     private static boolean isIndex(String table, String index)
     {
         TableMetadata metadata = Schema.instance.getTableMetadata(TableId.fromHexString(table));
-        return metadata != null && metadata.indexes.has(index);
+        if (metadata == null)
+            return false;
+        if (SAI_GROUP_INDEX.equals(index))
+            return !metadata.indexes.isEmpty();
+        return metadata.indexes.has(index);
     }
 
     /**
@@ -671,7 +780,7 @@ final class SharedRows implements Closeable
     /**
      * @return how many rows of the segments have a part in another one, about
      */
-    synchronized long count()
+    public synchronized long count()
     {
         long count = 0;
         for (List<Run> ofSegment : runs.values())
@@ -694,7 +803,7 @@ final class SharedRows implements Closeable
      * @return {@code null} if two of the segments weren't compared yet, or the saved lists weren't read
      */
     @Nullable
-    synchronized View view(List<SSTableSegment> segments)
+    public synchronized View view(List<S> segments)
     {
         if (isClosed)
             return null;
@@ -703,7 +812,7 @@ final class SharedRows implements Closeable
             return view;
         if (!isLoaded || !missing(segments, true).isEmpty())
             return null;
-        for (SSTableSegment segment : segments)
+        for (S segment : segments)
         {
             Run[] ofSegment = runs.getOrDefault(segment.key(), Collections.emptyList()).toArray(NO_RUNS);
             for (Run run : ofSegment)
@@ -717,14 +826,14 @@ final class SharedRows implements Closeable
      * @param onlyFirst whether one pair is enough
      * @return for each segment those that it has to be compared with, each pair once
      */
-    private synchronized Map<SSTableSegment, List<SSTableSegment>> missing(List<SSTableSegment> segments, boolean onlyFirst)
+    private synchronized Map<S, List<S>> missing(List<S> segments, boolean onlyFirst)
     {
-        Map<SSTableSegment, List<SSTableSegment>> missing = new IdentityHashMap<>();
-        List<SSTableSegment> byToken = new ArrayList<>(segments);
-        byToken.sort(Comparator.comparingLong(SSTableSegment::firstToken));
+        Map<S, List<S>> missing = new IdentityHashMap<>();
+        List<S> byToken = new ArrayList<>(segments);
+        byToken.sort(Comparator.comparingLong(Source::firstToken));
         for (int i = 0; i < byToken.size(); i++)
         {
-            SSTableSegment segment = byToken.get(i);
+            S segment = byToken.get(i);
             for (int j = i + 1; j < byToken.size() && byToken.get(j).firstToken() <= segment.lastToken(); j++)
             {
                 if (!segment.overlaps(byToken.get(j)) || areCompared(segment, byToken.get(j)))
@@ -737,13 +846,15 @@ final class SharedRows implements Closeable
         return missing;
     }
 
-    /** That they share no rows is known from one of them, otherwise each has a list. */
-    private synchronized boolean areCompared(SSTableSegment segment, SSTableSegment other)
+    /** That symmetric segments share no rows is known from one of them, otherwise each has a list. */
+    private synchronized boolean areCompared(S segment, S other)
     {
         Run ofSegment = with(segment.key(), other.key());
+        Run ofOther = with(other.key(), segment.key());
+        if (segment.hasExtraComparisons(other) || other.hasExtraComparisons(segment))
+            return ofSegment != null && ofOther != null;
         if (ofSegment != null && ofSegment.count == 0)
             return true;
-        Run ofOther = with(other.key(), segment.key());
         return ofOther != null && (ofOther.count == 0 || ofSegment != null);
     }
 
@@ -763,7 +874,7 @@ final class SharedRows implements Closeable
      *
      * @return whether all segments are compared with each other
      */
-    boolean areCompared(List<SSTableSegment> segments)
+    public boolean areCompared(List<S> segments)
     {
         load();
         return missing(segments, true).isEmpty();
@@ -772,20 +883,36 @@ final class SharedRows implements Closeable
     /**
      * Compares all segments with each other that weren't yet. What is done stays so if it is stopped.
      */
-    void compareAll(List<SSTableSegment> segments, SearchLimit work) throws IOException
+    @SuppressWarnings("unchecked")
+    public void compareAll(List<S> segments, SearchLimit work) throws IOException
     {
         boolean isFirst = !isLoaded;
         if (isFirst)
             load();
-        Map<SSTableSegment, List<SSTableSegment>> missing = missing(segments, false);
+        Map<S, List<S>> missing = missing(segments, false);
         if (missing.isEmpty())
             return;
         if (!isUsable())
             throw new IOException("There is no directory for saved caches");
         if (isFirst)
             logger.info("Comparing the rows of {} SSTables, for which there are no lists {}* in {}. Searches on this node wait for it", missing.size(), prefix, directory);
-        for (Map.Entry<SSTableSegment, List<SSTableSegment>> ofSegment : missing.entrySet())
-            compare(ofSegment.getKey(), ofSegment.getValue(), work);
+        for (Map.Entry<S, List<S>> ofSegment : missing.entrySet())
+        {
+            S key = ofSegment.getKey();
+            if (key instanceof SSTableSegment)
+                compare((SSTableSegment) key, (Collection<SSTableSegment>) (Collection<?>) ofSegment.getValue(), work);
+            else
+                compareSource(key, ofSegment.getValue(), work);
+        }
+    }
+
+    /**
+     * Compares an {@link SSTableSegment} with others.
+     */
+    @SuppressWarnings("unchecked")
+    void compare(SSTableSegment segment, Collection<SSTableSegment> others, SearchLimit work) throws IOException
+    {
+        compareSource((S) segment, (Collection<S>) (Collection<?>) others, work);
     }
 
     /**
@@ -793,9 +920,9 @@ final class SharedRows implements Closeable
      *
      * @param work can be called by several threads
      */
-    void compare(SSTableSegment segment, Collection<SSTableSegment> others, SearchLimit work) throws IOException
+    public void compareSource(S segment, Collection<S> others, SearchLimit work) throws IOException
     {
-        if (segment.keys.isEmpty())
+        if (segment.rowCount() == 0 && !anyHasExtraComparisons(segment, others))
             return;
         synchronized (this)
         {
@@ -805,7 +932,7 @@ final class SharedRows implements Closeable
         try
         {
             int parts = 0;
-            for (SSTableSegment other : others)
+            for (S other : others)
             {
                 if (!other.overlaps(segment) || areCompared(segment, other))
                     continue;
@@ -834,6 +961,16 @@ final class SharedRows implements Closeable
         }
     }
 
+    private boolean anyHasExtraComparisons(S segment, Collection<S> others)
+    {
+        for (S other : others)
+        {
+            if (segment.hasExtraComparisons(other) || other.hasExtraComparisons(segment))
+                return true;
+        }
+        return false;
+    }
+
     private void clearForgotten()
     {
         if (comparing == 0 && isLoaded)
@@ -844,13 +981,14 @@ final class SharedRows implements Closeable
      * @return the first failure
      */
     @Nullable
-    private static Throwable compareInParallel(List<Comparison> comparisons, SearchLimit work)
+    private Throwable compareInParallel(List<Comparison> comparisons, SearchLimit work)
     {
         List<Comparison> comparisonOfPart = new ArrayList<>();
         IntArrayList numbers = new IntArrayList();
         for (Comparison comparison : comparisons)
         {
-            for (int part = 0; part < comparison.inFew.size(); part++)
+            int partCount = comparison.inFew.size() + (comparison.hasExtra ? 1 : 0);
+            for (int part = 0; part < partCount; part++)
             {
                 comparisonOfPart.add(comparison);
                 numbers.add(part);
@@ -884,29 +1022,49 @@ final class SharedRows implements Closeable
         return failure.get();
     }
 
-    private void addAll(SSTableSegment segment, List<Comparison> comparisons) throws IOException
+    private void addAll(S segment, List<Comparison> comparisons) throws IOException
     {
-        List<SSTableSegment> sharing = new ArrayList<>();
-        List<SSTableSegment> notSharing = new ArrayList<>();
+        List<S> sharing = new ArrayList<>();
+        List<S> notSharing = new ArrayList<>();
+        List<S> zeroOthers = new ArrayList<>();
         List<RowList> lists = new ArrayList<>();
         long count = 0;
         for (Comparison comparison : comparisons)
         {
             if (!comparison.isDone())
                 continue;
-            long shared = comparison.count();
-            if (shared == 0)
+            long sharedInSeg = comparison.countOf(segment);
+            long sharedInOther = comparison.countOf(comparison.other);
+            boolean asymmetric = comparison.hasExtra
+                                 || segment.hasExtraComparisons(comparison.other)
+                                 || comparison.other.hasExtraComparisons(segment);
+            if (sharedInSeg == 0 && sharedInOther == 0)
             {
                 notSharing.add(comparison.other);
+                if (asymmetric)
+                    zeroOthers.add(comparison.other);
                 continue;
             }
-            add(comparison.other, Collections.singletonList(segment), Collections.singletonList(comparison.rowsOf(comparison.other)), shared);
-            sharing.add(comparison.other);
-            lists.add(comparison.rowsOf(segment));
-            count += shared;
+            // Write non-zero sides before zero sides so an interrupted write cannot leave only a 0-count file.
+            if (sharedInOther > 0)
+                add(comparison.other, Collections.singletonList(segment), Collections.singletonList(comparison.rowsOf(comparison.other)), sharedInOther);
+            else
+                zeroOthers.add(comparison.other);
+            if (sharedInSeg > 0)
+            {
+                sharing.add(comparison.other);
+                lists.add(comparison.rowsOf(segment));
+                count += sharedInSeg;
+            }
+            else
+            {
+                notSharing.add(comparison.other);
+            }
         }
         if (!sharing.isEmpty())
             add(segment, sharing, lists, count);
+        for (int i = 0; i < zeroOthers.size(); i++)
+            add(zeroOthers.get(i), Collections.singletonList(segment), Collections.emptyList(), 0);
         if (!notSharing.isEmpty())
             add(segment, notSharing, Collections.emptyList(), 0);
     }
@@ -916,7 +1074,7 @@ final class SharedRows implements Closeable
      *
      * @param count of the rows of all lists, 0 if the segments share none
      */
-    private void add(SSTableSegment segment, List<SSTableSegment> compared, List<RowList> lists, long count) throws IOException
+    private void add(S segment, List<S> compared, List<RowList> lists, long count) throws IOException
     {
         synchronized (writing)
         {
@@ -941,7 +1099,7 @@ final class SharedRows implements Closeable
                     others.addAll(last.others);
                 }
             }
-            for (SSTableSegment other : compared)
+            for (S other : compared)
                 others.add(other.key());
 
             Run added;
@@ -962,7 +1120,7 @@ final class SharedRows implements Closeable
                 }
                 // some can have gone since then
                 added.others.clear();
-                for (SSTableSegment other : compared)
+                for (S other : compared)
                 {
                     if (!isGone(other))
                         added.others.add(other.key());
@@ -1021,7 +1179,7 @@ final class SharedRows implements Closeable
     /**
      * Called when an sstable leaves the table or its segment is built again.
      */
-    synchronized void forget(SSTableSegment segment)
+    public synchronized void forget(S segment)
     {
         String key = segment.key();
         if (!isLoaded || comparing > 0)
@@ -1047,7 +1205,7 @@ final class SharedRows implements Closeable
     /**
      * Called when the index is dropped, after these are closed. Searches that still use the lists have them open.
      */
-    void delete()
+    public void delete()
     {
         for (File file : files(prefix))
             deleteQuietly(file);

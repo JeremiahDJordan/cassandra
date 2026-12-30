@@ -106,10 +106,10 @@ final class JsonIndexView implements Closeable
     @Nullable
     private ComparedRows dividedRows;
     @Nullable
-    private SharedRows.View sharedRows;
+    private SharedRows<SSTableSegment>.View sharedRows;
     /** If it isn't that of the snapshot. */
     @Nullable
-    private SharedRows.View ownSharedRows;
+    private SharedRows<SSTableSegment>.View ownSharedRows;
     private final Set<Closeable> closedWithThis = Collections.newSetFromMap(new IdentityHashMap<>());
 
     /**
@@ -308,7 +308,7 @@ final class JsonIndexView implements Closeable
      * @return as {@link #dividedRows}, for the segments. Open as long as this view
      */
     @Nullable
-    SharedRows.View sharedRows()
+    SharedRows<SSTableSegment>.View sharedRows()
     {
         return sharedRows;
     }

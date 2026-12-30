@@ -16,15 +16,14 @@
 
 package org.apache.cassandra.index.sai.disk.v10;
 
+import java.io.Closeable;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.Arrays;
 import java.util.List;
-import java.util.Set;
 import javax.annotation.Nullable;
 import javax.annotation.concurrent.NotThreadSafe;
 
-import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.index.json.text.RankedText;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.QueryContext;
@@ -35,6 +34,7 @@ import org.apache.cassandra.index.sai.disk.v10.V10Bm25TopK.TopKHeap;
 import org.apache.cassandra.index.sai.disk.v10.postings.V10Bm25Impacts;
 import org.apache.cassandra.index.sai.disk.v10.postings.V10PostingList;
 import org.apache.cassandra.index.sai.utils.MultiColumnBM25Query;
+import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithMultiColumnScore;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithSortKey;
 import org.apache.cassandra.io.sstable.SSTableId;
@@ -72,14 +72,46 @@ public final class V10MultiColumnBm25Scorer
         }
     }
 
+    /**
+     * Checks whether a candidate row in a format JA segment sub-range must be skipped (for example
+     * when shared with another SSTable or memtable, or deleted in a live memtable) before entering
+     * the top-K heap.
+     */
+    public interface RowExclusion extends Closeable
+    {
+        /**
+         * Fast row-ID exclusion check called with non-decreasing {@code sstableRowId} within a pass.
+         */
+        boolean isRowIdExcluded(long sstableRowId) throws IOException;
+
+        /**
+         * Whether {@link #adjustScoreForPrimaryKey(PrimaryKey, float)} should be invoked on rows
+         * that beat the top-K heap threshold.
+         */
+        boolean hasPrimaryKeyCheck();
+
+        /**
+         * Checks live memtable deletions or cell tombstones for a candidate that beat the top-K
+         * threshold. Returns {@code sstableScore} if untouched, {@link Float#NaN} to exclude, or a
+         * lower exact live score if a cell deletion removed a participating column.
+         */
+        float adjustScoreForPrimaryKey(PrimaryKey primaryKey, float sstableScore);
+
+        /** Resets row-ID scan state before a lazy refill pass. */
+        void reset() throws IOException;
+
+        @Override
+        void close();
+    }
+
     private V10MultiColumnBm25Scorer()
     {
     }
 
     /**
      * Scores a format JA SSTable row-ID sub-range with word-level MaxScore and block-max pruning.
-     * Takes ownership of all opened {@code wordPostings}, {@code docLengthsReaders}, and {@code pkm}
-     * once returned.
+     * Takes ownership of all opened {@code wordPostings}, {@code docLengthsReaders}, {@code pkm},
+     * and {@code rowExclusion} once returned.
      */
     public static CloseableIterator<PrimaryKeyWithSortKey> score(SSTableId<?> sstableId,
                                                                  PrimaryKeyMap pkm,
@@ -93,7 +125,7 @@ public final class V10MultiColumnBm25Scorer
                                                                  QueryContext queryContext,
                                                                  int limit,
                                                                  @Nullable SparseFixedBitSet filter,
-                                                                 @Nullable Set<DecoratedKey> excludedPartitions,
+                                                                 @Nullable RowExclusion rowExclusion,
                                                                  @Nullable V10Bm25Scorer.Stats stats) throws IOException
     {
         int boundedLimit = Math.min(Math.max(1, limit), MAX_WAND_BATCH);
@@ -109,7 +141,7 @@ public final class V10MultiColumnBm25Scorer
                                                                queryContext,
                                                                boundedLimit,
                                                                filter,
-                                                               excludedPartitions,
+                                                               rowExclusion,
                                                                stats);
         iterator.fillInitialBatch();
         if (!iterator.hasBufferedRows())
@@ -138,7 +170,7 @@ public final class V10MultiColumnBm25Scorer
         @Nullable
         private final SparseFixedBitSet filter;
         @Nullable
-        private final Set<DecoratedKey> excludedPartitions;
+        private final RowExclusion rowExclusion;
         @Nullable
         private final V10Bm25Scorer.Stats stats;
         private final boolean anyCoarseLevels;
@@ -181,7 +213,7 @@ public final class V10MultiColumnBm25Scorer
                             QueryContext queryContext,
                             int initialLimit,
                             @Nullable SparseFixedBitSet filter,
-                            @Nullable Set<DecoratedKey> excludedPartitions,
+                            @Nullable RowExclusion rowExclusion,
                             @Nullable V10Bm25Scorer.Stats stats) throws IOException
         {
             this.sstableId = sstableId;
@@ -198,7 +230,7 @@ public final class V10MultiColumnBm25Scorer
             this.initialLimit = initialLimit;
             this.currentBatchK = initialLimit;
             this.filter = filter;
-            this.excludedPartitions = (excludedPartitions == null || excludedPartitions.isEmpty()) ? null : excludedPartitions;
+            this.rowExclusion = rowExclusion;
             this.stats = stats;
 
             int fieldCount = contexts.size();
@@ -297,6 +329,8 @@ public final class V10MultiColumnBm25Scorer
         private void refillNextBatch() throws IOException
         {
             resetPostings();
+            if (rowExclusion != null)
+                rowExclusion.reset();
             currentBatchK = nextRefillBatchK(currentBatchK);
             runBatch(currentBatchK);
         }
@@ -803,6 +837,9 @@ public final class V10MultiColumnBm25Scorer
                 if (matchedCount + localFirstEss < minimumShouldMatch)
                     continue;
 
+                if (rowExclusion != null && rowExclusion.isRowIdExcluded(rangeBase + minRow))
+                    continue;
+
                 double nonEssRem = localFirstEss > 0 ? prefixLocalUpper[localFirstEss - 1] : 0.0;
                 if (prune && Math.nextUp((float) (essUpperSum + nonEssRem)) <= thresh)
                 {
@@ -888,12 +925,18 @@ public final class V10MultiColumnBm25Scorer
                 if (prune && exact < thresh)
                     continue;
 
-                if (hasCeiling && isAlreadyEmitted(exact, minRow, ceilingScore, ceilingRowId))
-                    continue;
+                // Skip rows affected by live memtable deletions or cell tombstones before entering the heap.
+                if (rowExclusion != null && rowExclusion.hasPrimaryKeyCheck())
+                {
+                    float adjusted = rowExclusion.adjustScoreForPrimaryKey(pkm.primaryKeyFromRowId(rangeBase + minRow), exact);
+                    if (Float.isNaN(adjusted))
+                        continue;
+                    exact = adjusted;
+                    if (prune && exact < thresh)
+                        continue;
+                }
 
-                // Skip rows belonging to dirty memtable partitions before entering the top-K heap
-                // so a dirty partition with many matching SSTable rows never pollutes the heap or forces extra passes.
-                if (excludedPartitions != null && excludedPartitions.contains(pkm.primaryKeyFromRowId(rangeBase + minRow).partitionKey()))
+                if (hasCeiling && isAlreadyEmitted(exact, minRow, ceilingScore, ceilingRowId))
                     continue;
 
                 boolean wasFull = heap.isFull();
@@ -973,6 +1016,7 @@ public final class V10MultiColumnBm25Scorer
                 allWords[w].closePostings();
             for (int f = 0; f < docLengthsReaders.length; f++)
                 FileUtils.closeQuietly(docLengthsReaders[f]);
+            FileUtils.closeQuietly(rowExclusion);
         }
 
         @Override

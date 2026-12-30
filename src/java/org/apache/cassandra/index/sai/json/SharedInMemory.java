@@ -28,7 +28,7 @@ import org.apache.lucene.search.DocIdSetIterator;
  * Each entry has the row above the row of the shard by which it is here, so a search leaves out what came after its view. Most of them are in a few sorted arrays, each at
  * least twice as long as the next one.
  */
-final class SharedInMemory
+public final class SharedInMemory
 {
     private static final int MAX_LAST = 256;
 
@@ -54,7 +54,7 @@ final class SharedInMemory
     /**
      * @return by how many bytes it has grown
      */
-    long add(int row, int by)
+    public long add(int row, int by)
     {
         State current = state;
         boolean isFirst = current == EMPTY;
@@ -89,7 +89,7 @@ final class SharedInMemory
      *
      * @param end of the rows of the shard that the view has
      */
-    void addTo(List<Rows> all, int end)
+    public void addTo(List<Rows> all, int end)
     {
         State current = state;
         for (long[] sorted : current.sorted)
@@ -105,7 +105,7 @@ final class SharedInMemory
     /**
      * Some of the rows, for all threads of a search.
      */
-    static final class Rows
+    public static final class Rows
     {
         private final long[] entries;
         private final int end;
@@ -116,12 +116,12 @@ final class SharedInMemory
             this.end = end;
         }
 
-        int count()
+        public int count()
         {
             return entries.length;
         }
 
-        boolean isEmpty()
+        public boolean isEmpty()
         {
             for (long entry : entries)
             {
@@ -158,12 +158,12 @@ final class SharedInMemory
     /**
      * Goes through several of them at once. It is asked for ascending rows.
      */
-    static final class Walk
+    public static final class Walk
     {
         private final List<Rows> all;
         private final int[] places;
 
-        Walk(List<Rows> all)
+        public Walk(List<Rows> all)
         {
             this.all = all;
             this.places = new int[all.size()];
@@ -172,7 +172,7 @@ final class SharedInMemory
         /**
          * @return the first row that isn't less, or {@link DocIdSetIterator#NO_MORE_DOCS}
          */
-        int firstFrom(int row)
+        public int firstFrom(int row)
         {
             int first = DocIdSetIterator.NO_MORE_DOCS;
             for (int i = 0; i < places.length; i++)

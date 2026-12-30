@@ -90,7 +90,7 @@ final class SSTableSegments
     private final Consumer<SSTableReader> onDamage;
     private final SavedDeadRows saved;
     /** Only for an index whose documents are merged. */
-    final SharedRows sharedRows;
+    final SharedRows<SSTableSegment> sharedRows;
     /** Those that searches use, by the sstables of the table. Guarded by this object, as all below. */
     private final Map<Descriptor, SSTableSegment> segments = new HashMap<>();
     /** Immutable snapshot of {@link #segments} with precomputed replacement candidates. Replaced as a whole under lock. */
@@ -123,10 +123,10 @@ final class SSTableSegments
         this.onDamage = onDamage;
         this.onRebuild = onRebuild;
         this.saved = new SavedDeadRows(savedDeadRows(), this::liveIdentifiers);
-        this.sharedRows = new SharedRows(DatabaseDescriptor.getSavedCachesLocation(), cfs.metadata().id, name, new ComparedSegments());
+        this.sharedRows = new SharedRows<>(DatabaseDescriptor.getSavedCachesLocation(), cfs.metadata().id, name, new ComparedSegments());
     }
 
-    private final class ComparedSegments implements SharedRows.Segments
+    private final class ComparedSegments implements SharedRows.Segments<SSTableSegment>
     {
         @Override
         public Set<String> identifiers()
@@ -189,7 +189,7 @@ final class SSTableSegments
         volatile ComparedRows.OnDisk compared;
         /** For merged documents, {@code null} until all of them are compared. */
         @Nullable
-        private SharedRows.View shared;
+        private SharedRows<SSTableSegment>.View shared;
         private final AtomicInteger references = new AtomicInteger(1);
 
         private Snapshot()
@@ -279,7 +279,7 @@ final class SSTableSegments
          * @return the rows that the segments share, {@code null} if two of them weren't compared yet
          */
         @Nullable
-        synchronized SharedRows.View shared(SharedRows rows)
+        synchronized SharedRows<SSTableSegment>.View shared(SharedRows<SSTableSegment> rows)
         {
             // there is only one empty snapshot for all indexes
             if (entries.isEmpty())

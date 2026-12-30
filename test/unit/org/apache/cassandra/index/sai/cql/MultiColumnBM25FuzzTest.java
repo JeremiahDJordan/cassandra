@@ -38,6 +38,8 @@ import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.index.json.text.RankedText;
 import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.index.sai.SAIUtil;
+import org.apache.cassandra.index.sai.SaiSharedRows;
+import org.apache.cassandra.index.sai.StorageAttachedIndexGroup;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.v1.SegmentBuilder;
 import org.apache.cassandra.index.sai.disk.v10.postings.V10Bm25Impacts;
@@ -290,6 +292,253 @@ public class MultiColumnBM25FuzzTest extends SAITester
                     .as("query #%d rank %d key %d (%s)", q, rank, exp.key, cql)
                     .isEqualTo(Float.floatToIntBits(exp.score));
             }
+        }
+    }
+
+    /**
+     * Randomized parity across 4 overlapping Format JA SSTables with split-column updates, overwrites,
+     * partition and cell deletions, and a live memtable of more than 1,000 rows against a brute-force
+     * reference scorer over the live reconciled table state.
+     */
+    @Test
+    public void testRandomizedOverlappingSstablesDeletionsAndMemtableParity() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, bucket int, title text, body text, tags text)");
+        disableCompaction();
+        createIndex("CREATE CUSTOM INDEX ON %s(bucket) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+        createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+        createIndex("CREATE CUSTOM INDEX ON %s(tags) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+
+        Random rng = new Random(SEED ^ 0x9E3779B97F4A7C15L);
+        int baseKeys = 2400;
+        int memtableOnlyKeys = 1200;
+        int totalKeys = baseKeys + memtableOnlyKeys;
+
+        Map<Integer, Doc> liveDocs = new HashMap<>(totalKeys);
+        // Track per-SSTable/memtable index statistics matching what SAI indexes hold before compaction.
+        long[] fieldDocCounts = new long[3];
+        long[] fieldTotalTerms = new long[3];
+        @SuppressWarnings("unchecked")
+        Map<String, Long>[] fieldDfs = new Map[3];
+        for (int f = 0; f < 3; f++)
+            fieldDfs[f] = new HashMap<>();
+
+        // Flush 4 overlapping SSTables of 600 base keys each (interleaved keys guarantee token overlap).
+        for (int s = 0; s < 4; s++)
+        {
+            // Track rows written in this SSTable batch so per-SSTable index stats stay exact.
+            Map<Integer, Doc> batchIndexed = new HashMap<>();
+            for (int i = 0; i < 600; i++)
+            {
+                int k = i * 4 + s;
+                Doc doc = new Doc(k, k % 5);
+                boolean tieCluster = (i % 61) < 3;
+                populateField(doc, 0, rng, tieCluster, 0.90, 4, 14);
+                populateField(doc, 1, rng, tieCluster, 0.95, 10, 50);
+                populateField(doc, 2, rng, tieCluster, 0.85, 3, 10);
+                insertWithoutTombstones(doc);
+                liveDocs.put(k, doc);
+                batchIndexed.put(k, doc);
+            }
+
+            if (s > 0)
+            {
+                // Apply overwrites, split-column updates, cell deletes, and partition deletes to earlier SSTables.
+                for (int u = 0; u < 60; u++)
+                {
+                    int targetKey = rng.nextInt(600) * 4 + rng.nextInt(s);
+                    Doc existing = liveDocs.get(targetKey);
+                    if (existing == null || batchIndexed.containsKey(targetKey))
+                        continue;
+
+                    int action = rng.nextInt(4);
+                    if (action == 0)
+                    {
+                        // Full partition delete
+                        execute("DELETE FROM %s WHERE k = ?", targetKey);
+                        liveDocs.remove(targetKey);
+                    }
+                    else if (action == 1)
+                    {
+                        // Single-column cell delete
+                        int col = rng.nextInt(3);
+                        execute("DELETE " + COLUMNS[col] + " FROM %s WHERE k = ?", targetKey);
+                        existing.text[col] = null;
+                        existing.length[col] = 0;
+                        existing.tf[col] = null;
+                    }
+                    else if (action == 2)
+                    {
+                        // Split-column update (only one column written in this SSTable)
+                        int col = rng.nextInt(3);
+                        Doc delta = new Doc(targetKey, existing.bucket);
+                        populateField(delta, col, rng, false, 1.0, 4, 24);
+                        execute("INSERT INTO %s (k, " + COLUMNS[col] + ") VALUES (?, ?)", targetKey, delta.text[col]);
+                        existing.text[col] = delta.text[col];
+                        existing.length[col] = delta.length[col];
+                        existing.tf[col] = delta.tf[col];
+                        batchIndexed.put(targetKey, delta);
+                    }
+                    else
+                    {
+                        // Full row overwrite across all three columns
+                        Doc updated = new Doc(targetKey, existing.bucket);
+                        populateField(updated, 0, rng, false, 1.0, 4, 14);
+                        populateField(updated, 1, rng, false, 1.0, 10, 50);
+                        populateField(updated, 2, rng, false, 1.0, 3, 10);
+                        insertWithoutTombstones(updated);
+                        liveDocs.put(targetKey, updated);
+                        batchIndexed.put(targetKey, updated);
+                    }
+                }
+            }
+
+            flush();
+            for (Doc indexed : batchIndexed.values())
+                addDocStats(indexed, fieldDocCounts, fieldTotalTerms, fieldDfs);
+        }
+
+        assertThat(getCurrentColumnFamilyStore().getLiveSSTables()).hasSize(4);
+        StorageAttachedIndexGroup group = StorageAttachedIndexGroup.getIndexGroup(getCurrentColumnFamilyStore());
+        SaiSharedRows sharedRows = group == null ? null : group.getOrCreateSharedRows();
+        assertThat(sharedRows).isNotNull();
+        sharedRows.awaitBackgroundCompare();
+
+        // Leave a live memtable with 1,200 brand-new keys plus overwrites, split-column updates, and deletes.
+        Map<Integer, Doc> memIndexed = new HashMap<>();
+        for (int k = baseKeys; k < totalKeys; k++)
+        {
+            Doc doc = new Doc(k, k % 5);
+            boolean tieCluster = (k % 71) < 3;
+            populateField(doc, 0, rng, tieCluster, 0.90, 4, 14);
+            populateField(doc, 1, rng, tieCluster, 0.95, 10, 50);
+            populateField(doc, 2, rng, tieCluster, 0.85, 3, 10);
+            insertWithoutTombstones(doc);
+            liveDocs.put(k, doc);
+            memIndexed.put(k, doc);
+        }
+        for (int u = 0; u < 120; u++)
+        {
+            int targetKey = rng.nextInt(baseKeys);
+            Doc existing = liveDocs.get(targetKey);
+            if (existing == null || memIndexed.containsKey(targetKey))
+                continue;
+            int action = rng.nextInt(4);
+            if (action == 0)
+            {
+                execute("DELETE FROM %s WHERE k = ?", targetKey);
+                liveDocs.remove(targetKey);
+            }
+            else if (action == 1)
+            {
+                int col = rng.nextInt(3);
+                execute("DELETE " + COLUMNS[col] + " FROM %s WHERE k = ?", targetKey);
+                existing.text[col] = null;
+                existing.length[col] = 0;
+                existing.tf[col] = null;
+            }
+            else if (action == 2)
+            {
+                int col = rng.nextInt(3);
+                Doc delta = new Doc(targetKey, existing.bucket);
+                populateField(delta, col, rng, false, 1.0, 4, 24);
+                execute("INSERT INTO %s (k, " + COLUMNS[col] + ") VALUES (?, ?)", targetKey, delta.text[col]);
+                existing.text[col] = delta.text[col];
+                existing.length[col] = delta.length[col];
+                existing.tf[col] = delta.tf[col];
+                memIndexed.put(targetKey, delta);
+            }
+            else
+            {
+                Doc updated = new Doc(targetKey, existing.bucket);
+                populateField(updated, 0, rng, false, 1.0, 4, 14);
+                populateField(updated, 1, rng, false, 1.0, 10, 50);
+                populateField(updated, 2, rng, false, 1.0, 3, 10);
+                insertWithoutTombstones(updated);
+                liveDocs.put(targetKey, updated);
+                memIndexed.put(targetKey, updated);
+            }
+        }
+        for (Doc indexed : memIndexed.values())
+            addDocStats(indexed, fieldDocCounts, fieldTotalTerms, fieldDfs);
+
+        List<Doc> liveList = new ArrayList<>(liveDocs.values());
+        for (int q = 0; q < 30; q++)
+        {
+            int colCount = rng.nextBoolean() ? 3 : 2;
+            List<Integer> colOrder = new ArrayList<>(List.of(0, 1, 2));
+            Collections.shuffle(colOrder, rng);
+            int[] cols = new int[colCount];
+            float[] weights = new float[colCount];
+            for (int c = 0; c < colCount; c++)
+            {
+                cols[c] = colOrder.get(c);
+                weights[c] = pickWeight(rng);
+            }
+
+            int wordCount = 3 + rng.nextInt(5);
+            List<String> queryWords = new ArrayList<>(wordCount);
+            for (int w = 0; w < wordCount; w++)
+                queryWords.add(VOCAB[rng.nextInt(VOCAB_SIZE)]);
+            String queryText = String.join(" ", queryWords);
+            LinkedHashMap<String, Integer> distinctWords = new LinkedHashMap<>();
+            for (String w : queryWords)
+                distinctWords.merge(w, 1, Integer::sum);
+            int distinctCount = distinctWords.size();
+
+            boolean crossFields = rng.nextBoolean();
+            int mode = q % 4;
+            boolean useOr = mode == 1;
+            int explicitMsm = mode == 2 ? Math.min(distinctCount, 2) : -1;
+            int effectiveMsm = mode == 0 ? distinctCount : (mode == 1 ? 1 : (mode == 2 ? explicitMsm : Math.max(1, distinctCount / 2)));
+            String percentMsm = mode == 3 ? "50%" : null;
+            int[] limitChoices = { 1, 5, 15, 50, 120 };
+            int limit = limitChoices[rng.nextInt(limitChoices.length)];
+            int filterBucket = (q % 5 == 0) ? rng.nextInt(5) : -1;
+
+            String cql = buildCql(cols, weights, queryText, limit, crossFields, useOr, explicitMsm, percentMsm, filterBucket);
+            List<ScoredDoc> expected = bruteForceTopK(liveList,
+                                                      fieldDocCounts,
+                                                      fieldTotalTerms,
+                                                      fieldDfs,
+                                                      cols,
+                                                      weights,
+                                                      distinctWords,
+                                                      crossFields,
+                                                      effectiveMsm,
+                                                      filterBucket,
+                                                      limit);
+
+            UntypedResultSet actual = execute(cql);
+            assertThat(actual.size()).as("overlap query #" + q + " " + cql).isEqualTo(expected.size());
+            int rank = 0;
+            for (UntypedResultSet.Row row : actual)
+            {
+                ScoredDoc exp = expected.get(rank++);
+                assertThat(row.getInt("k"))
+                    .as("overlap query #%d rank %d (%s)", q, rank, cql)
+                    .isEqualTo(exp.key);
+                assertThat(Float.floatToIntBits(row.getFloat("score()")))
+                    .as("overlap query #%d rank %d key %d (%s)", q, rank, exp.key, cql)
+                    .isEqualTo(Float.floatToIntBits(exp.score));
+            }
+        }
+    }
+
+    private static void addDocStats(Doc doc,
+                                    long[] fieldDocCounts,
+                                    long[] fieldTotalTerms,
+                                    Map<String, Long>[] fieldDfs)
+    {
+        for (int f = 0; f < 3; f++)
+        {
+            if (doc.text[f] == null)
+                continue;
+            fieldDocCounts[f]++;
+            fieldTotalTerms[f] += doc.length[f];
+            for (String term : doc.tf[f].keySet())
+                fieldDfs[f].merge(term, 1L, Long::sum);
         }
     }
 

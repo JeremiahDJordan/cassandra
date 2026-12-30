@@ -108,6 +108,7 @@ import org.apache.cassandra.utils.concurrent.Future;
 import org.apache.cassandra.utils.concurrent.Ref;
 import org.apache.lucene.index.CorruptIndexException;
 
+import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_INDEX_READS_DISABLED;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_TABLE_STATE_METRICS_ENABLED;
 
 /**
@@ -132,6 +133,10 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
     private final ColumnFamilyStore baseCfs;
 
     private final SSTableContextManager contextManager;
+    private final Object sharedRowsLock = new Object();
+    @Nullable
+    private volatile SaiSharedRows sharedRows;
+    private boolean sharedRowsClosed;
     // Held while the views are updated from contexts of the manager, and while removeIndex or unload releases them all.
     // Not the group's monitor: removeIndex runs under the SecondaryIndexManager's, which onSSTableChanged takes under the
     // group's.
@@ -179,6 +184,74 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
     {
         assert index instanceof StorageAttachedIndex;
         indices.add((StorageAttachedIndex) index);
+        maybeInitSharedRows();
+    }
+
+    @Nullable
+    public SaiSharedRows getOrCreateSharedRows()
+    {
+        return maybeInitSharedRows();
+    }
+
+    @VisibleForTesting
+    public void reloadSharedRowsForTesting()
+    {
+        if (SAI_INDEX_READS_DISABLED.getBoolean())
+            return;
+        SaiSharedRows old;
+        synchronized (contextsLock)
+        {
+            synchronized (sharedRowsLock)
+            {
+                if (sharedRowsClosed || SAI_INDEX_READS_DISABLED.getBoolean() || !hasMultipleAnalyzedTextIndexes())
+                    return;
+                old = sharedRows;
+                sharedRows = new SaiSharedRows(baseCfs, contextManager);
+            }
+        }
+        if (old != null)
+            old.close();
+    }
+
+    @Nullable
+    private SaiSharedRows maybeInitSharedRows()
+    {
+        if (SAI_INDEX_READS_DISABLED.getBoolean() || !hasMultipleAnalyzedTextIndexes())
+            return null;
+        SaiSharedRows current = sharedRows;
+        if (current != null)
+            return current;
+        SaiSharedRows created;
+        synchronized (contextsLock)
+        {
+            synchronized (sharedRowsLock)
+            {
+                if (sharedRowsClosed || SAI_INDEX_READS_DISABLED.getBoolean() || !hasMultipleAnalyzedTextIndexes())
+                    return null;
+                current = sharedRows;
+                if (current != null)
+                    return current;
+                created = new SaiSharedRows(baseCfs, contextManager);
+                sharedRows = created;
+            }
+        }
+        created.triggerBackgroundCompareIfNeeded();
+        return created;
+    }
+
+    private boolean hasMultipleAnalyzedTextIndexes()
+    {
+        int analyzed = 0;
+        for (StorageAttachedIndex index : indices)
+        {
+            IndexContext ctx = index.getIndexContext();
+            if (ctx.isIndexed() && ctx.isLiteral() && ctx.isAnalyzed() && !ctx.isCollection())
+            {
+                if (++analyzed >= 2)
+                    return true;
+            }
+        }
+        return false;
     }
 
     @Override
@@ -187,6 +260,17 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
         assert index instanceof StorageAttachedIndex;
         boolean removed = indices.remove(index);
         assert removed : "Cannot remove non-existing index " + index;
+        SaiSharedRows toDelete = null;
+        synchronized (sharedRowsLock)
+        {
+            if (!hasMultipleAnalyzedTextIndexes())
+            {
+                toDelete = sharedRows;
+                sharedRows = null;
+            }
+        }
+        if (toDelete != null)
+            toDelete.deleteFiles();
         /*
          * per index files are dropped via {@link StorageAttachedIndex#getInvalidateTask()}
          */
@@ -253,6 +337,15 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
     {
         // in case of dropping table, sstable contexts should already been removed by SSTableListChangedNotification.
         // in case of removing last index from group,  sstable contexts should already been removed by StorageAttachedIndexGroup#removeIndex
+        SaiSharedRows current;
+        synchronized (sharedRowsLock)
+        {
+            sharedRowsClosed = true;
+            current = sharedRows;
+            sharedRows = null;
+        }
+        if (current != null)
+            current.deleteFiles();
         queryMetrics.release();
         groupMetrics.release();
         stateMetrics.ifPresent(TableStateMetrics::release);
@@ -264,6 +357,15 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
     {
         baseCfs.getTracker().unsubscribe(this);
 
+        SaiSharedRows current;
+        synchronized (sharedRowsLock)
+        {
+            sharedRowsClosed = true;
+            current = sharedRows;
+            sharedRows = null;
+        }
+        if (current != null)
+            current.close();
         synchronized (contextsLock)
         {
             contextManager.clear();
@@ -585,6 +687,9 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
             Memtable discarded = ((MemtableDiscardedNotification) notification).memtable;
             indices.forEach(index -> index.getIndexContext().discardMemtable(discarded));
             memtableVersions.remove(discarded);
+            SaiSharedRows current = sharedRows;
+            if (current != null)
+                current.onMemtableDiscarded(discarded);
         }
     }
 
@@ -849,6 +954,7 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
 
         Map<StorageAttachedIndex, Set<SSTableReader>> unloadable = new HashMap<>();
         Set<StorageAttachedIndex> incomplete = new HashSet<>();
+        boolean invalidPerSstable = false;
         synchronized (contextsLock)
         {
             // The last index was dropped, which released the contexts (see removeIndex): no view is updated
@@ -860,25 +966,34 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
             {
                 // This means at least one sstable had invalid per-sstable components, so mark all indexes non-queryable.
                 indices.forEach(StorageAttachedIndex::makeIndexNonQueryable);
-                return indexes;
+                invalidPerSstable = true;
             }
-
-            for (StorageAttachedIndex index : indexes)
+            else
             {
-                // An SSTable that is loaded again, for example because a compaction of it was stopped, can have lost its
-                // per-SSTable components to the rebuild of another index. An index that still has the SSTable in its view
-                // goes on serving it from the files it has open.
-                Set<SSTableReader> toRemove = new HashSet<>(removed);
-                toRemove.removeAll(unloadable.getOrDefault(index, Collections.emptySet()));
-                Set<SSTableContext> invalid = index.getIndexContext().onSSTableChanged(toRemove, optValid.get(), validate);
-
-                if (!invalid.isEmpty())
+                for (StorageAttachedIndex index : indexes)
                 {
-                    // Mark the index non-queryable, as its view may be compromised, and incomplete, for our callers.
-                    index.makeIndexNonQueryable();
-                    incomplete.add(index);
+                    // An SSTable that is loaded again, for example because a compaction of it was stopped, can have lost its
+                    // per-SSTable components to the rebuild of another index. An index that still has the SSTable in its view
+                    // goes on serving it from the files it has open.
+                    Set<SSTableReader> toRemove = new HashSet<>(removed);
+                    toRemove.removeAll(unloadable.getOrDefault(index, Collections.emptySet()));
+                    Set<SSTableContext> invalid = index.getIndexContext().onSSTableChanged(toRemove, optValid.get(), validate);
+
+                    if (!invalid.isEmpty())
+                    {
+                        // Mark the index non-queryable, as its view may be compromised, and incomplete, for our callers.
+                        index.makeIndexNonQueryable();
+                        incomplete.add(index);
+                    }
                 }
             }
+        }
+        if (invalidPerSstable)
+        {
+            SaiSharedRows current = sharedRows;
+            if (current != null && !removed.isEmpty())
+                current.onSSTableChanged(removed, Collections.emptyList());
+            return indexes;
         }
 
         // An index that doesn't have such an SSTable in its view can't serve it, so it can't stay queryable. Its rebuild
@@ -905,6 +1020,9 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
                         missing.subList(0, Math.min(10, missing.size())));
             index.makeIndexNonQueryable();
         }
+        SaiSharedRows current = sharedRows;
+        if (current != null)
+            current.onSSTableChanged(removed, added);
         return incomplete;
     }
 

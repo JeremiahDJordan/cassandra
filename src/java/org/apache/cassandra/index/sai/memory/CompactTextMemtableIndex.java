@@ -802,6 +802,61 @@ public final class CompactTextMemtableIndex extends AbstractMemtableIndex
                                        version.onOrAfter(Version.JA));
     }
 
+    /**
+     * Consumer for direct multi-column BM25 scoring over compact text memtable postings.
+     */
+    public interface TermMatchConsumer
+    {
+        void accept(PrimaryKey primaryKey, int termFrequency, int docLength);
+    }
+
+    public int partCount()
+    {
+        return parts.length;
+    }
+
+    public int[] partRange(AbstractBounds<PartitionPosition> keyRange)
+    {
+        return new int[]{ partForToken(keyRange.left.getToken()), endPartForBounds(keyRange) };
+    }
+
+    public AbstractBounds<PartitionPosition> partKeyBounds(int part)
+    {
+        return parts[part].keyBounds();
+    }
+
+    public int partVisibleRows(int part)
+    {
+        return parts[part].visibleRows();
+    }
+
+    public boolean partIsLive(int part, int row, int visibleRows)
+    {
+        return parts[part].isLive(row, visibleRows);
+    }
+
+    @Nullable
+    public PrimaryKey partPrimaryKeyOrNull(int part, int row)
+    {
+        return parts[part].primaryKeyOrNull(row);
+    }
+
+    public long estimatePartTermCount(int part, byte[] termBytes)
+    {
+        return parts[part].rawPostingCount(termBytes);
+    }
+
+    public void forEachPartTermMatch(int part,
+                                     int visibleRows,
+                                     QueryContext queryContext,
+                                     byte[] termBytes,
+                                     @Nullable AbstractBounds<PartitionPosition> keyRange,
+                                     @Nullable List<PrimaryKey> sortedAllowedKeys,
+                                     TermMatchConsumer consumer)
+    {
+        parts[part].forEachTermMatch(visibleRows, queryContext, termBytes, keyRange, sortedAllowedKeys, consumer);
+    }
+
     @Override
     public Iterator<Pair<ByteComparable.Preencoded, List<PkWithFrequency>>> iterator(DecoratedKey min, DecoratedKey max)
     {

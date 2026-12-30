@@ -200,7 +200,7 @@ final class CompactTextShard
     }
 
     @Nullable
-    private PrimaryKey primaryKeyOrNull(int memRowId)
+    PrimaryKey primaryKeyOrNull(int memRowId)
     {
         PrimaryKey[][] pages = primaryKeys;
         int page = memRowId >>> PAGE_SHIFT;
@@ -1277,6 +1277,43 @@ final class CompactTextShard
         if (complete)
             return countedRows;
         return Math.min(Math.max(countedRows, liveRowCount / 2L), liveRowCount);
+    }
+
+    int visibleRows()
+    {
+        MemoryText current = text;
+        return current == null ? 0 : current.rows();
+    }
+
+    void forEachTermMatch(int visibleRows,
+                          QueryContext queryContext,
+                          byte[] termBytes,
+                          @Nullable AbstractBounds<PartitionPosition> keyRange,
+                          @Nullable List<PrimaryKey> sortedAllowedKeys,
+                          CompactTextMemtableIndex.TermMatchConsumer consumer)
+    {
+        MemoryText current = text;
+        if (current == null || visibleRows <= 0)
+            return;
+        MemoryText.Rows rows = current.rowsOf(0, termBytes, visibleRows);
+        if (rows == null)
+            return;
+        boolean unbounded = keyRange == null || (keyRange.left.isMinimum() && keyRange.right.isMinimum());
+        int iterCount = 0;
+        for (int row = rows.next(); row != RowIterator.END; row = rows.next())
+        {
+            queryContext.checkpointPeriodically(iterCount++);
+            if (!isLive(row, visibleRows))
+                continue;
+            PrimaryKey pk = primaryKeyOrNull(row);
+            if (pk == null)
+                continue;
+            if (!unbounded && !keyRange.contains(pk.partitionKey()))
+                continue;
+            if (sortedAllowedKeys != null && Collections.binarySearch(sortedAllowedKeys, pk) < 0)
+                continue;
+            consumer.accept(pk, rows.frequency(), docLength(row));
+        }
     }
 
     void collectBm25Matches(QueryContext queryContext,
