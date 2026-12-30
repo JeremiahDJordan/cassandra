@@ -256,6 +256,8 @@ public final class ExpensiveSearch extends InvalidRequestException
         JsonValue operand = condition.literals().get(0);
         // the one of $fuzzy can have options beside the text
         String text = EscapedPaths.quote(((TextValue) (operand.kind() == JsonValue.Kind.OBJECT ? ((ObjectValue) operand).get("value") : operand)).text());
+        if (condition.operator() == Operator.NOT_LIKE || condition.operator() == Operator.NOT_FUZZY || condition.operator() == Operator.NOT_REGEXP)
+            return String.format("To know that a document doesn't match the %s %s at %s, it has to be read", operator, text, path);
         String cause = String.format("The %s %s at %s may have to be compared with too many strings. ", operator, text, path);
         cause += operator.equals("$fuzzy") ? "Allow fewer edits, or give it a longer prefixLength" : "Give it more letters in a row, best at its beginning";
         // a pattern with a fixed beginning is looked up by that, and the option helps only one that has parts of three characters

@@ -106,20 +106,20 @@ public class ExpensiveSearchTest extends JsonCQLTester
     {
         createTableWithIndex();
         String like = "The $like '%s' at '%s' may have to be compared with too many strings. Give it more letters in a row, best at its beginning";
+        String negated = "To know that a document doesn't match the %s '%s' at '%s', it has to be read";
         String option = ". To have '%s' in the pattern_paths of the index helps";
         assertRefused("{\"filter\": {\"sku\": {\"$like\": \"%4410%\"}}}", "$like", String.format(like, "%4410%", "sku") + String.format(option, "sku") + CONDITION);
-        assertRefused("{\"filter\": {\"tenant\": 1, \"$or\": [{\"$not\": {\"sku\": {\"$like\": \"%4410%\"}}}, {\"tenant\": 2}]}}", "$like",
-                      String.format(like, "%4410%", "sku") + String.format(option, "sku") + CONDITION);
+        assertRefused("{\"filter\": {\"tenant\": 1, \"$or\": [{\"$not\": {\"sku\": {\"$like\": \"%4410%\"}}}, {\"tenant\": 2}]}}", "$like", String.format(negated, "$like", "%4410%", "sku") + CONDITION);
         assertRefused("{\"filter\": {\"code\": {\"$like\": \"%4410%\"}}}", "$like", String.format(like, "%4410%", "code") + CONDITION);
         assertRefused("{\"filter\": {\"sku\": {\"$like\": \"4%\"}}}", "$like", String.format(like, "4%", "sku") + CONDITION);
         assertRefused("{\"filter\": {\"sku\": {\"$like\": \"%44%\"}}}", "$like", String.format(like, "%44%", "sku") + CONDITION);
         String fuzzy = "The $fuzzy 'shoos' at '%s' may have to be compared with too many strings. Allow fewer edits, or give it a longer prefixLength";
         assertRefused("{\"filter\": {\"sku\": {\"$fuzzy\": \"shoos\"}}}", "$fuzzy", String.format(fuzzy, "sku") + CONDITION);
         assertRefused("{\"filter\": {\"code\": {\"$fuzzy\": \"shoos\"}}}", "$fuzzy", String.format(fuzzy, "code") + CONDITION);
-        assertRefused("{\"filter\": {\"$not\": {\"code\": {\"$fuzzy\": {\"value\": \"shoos\", \"exactEdits\": true}}}}}", "$fuzzy", String.format(fuzzy, "code") + CONDITION);
+        assertRefused("{\"filter\": {\"$not\": {\"code\": {\"$fuzzy\": {\"value\": \"shoos\", \"exactEdits\": true}}}}}", "$fuzzy", String.format(negated, "$fuzzy", "shoos", "code") + CONDITION);
         String regexp = "The $regexp '%s' at '%s' may have to be compared with too many strings. Give it more letters in a row, best at its beginning";
         assertRefused("{\"filter\": {\"sku\": {\"$regexp\": \".*4410.*\"}}}", "$regexp", String.format(regexp, ".*4410.*", "sku") + String.format(option, "sku") + CONDITION);
-        assertRefused("{\"filter\": {\"$not\": {\"sku\": {\"$regexp\": \"[4-9]*\"}}}}", "$regexp", String.format(regexp, "[4-9]*", "sku") + CONDITION);
+        assertRefused("{\"filter\": {\"$not\": {\"sku\": {\"$regexp\": \".*4410.*\"}}}}", "$regexp", String.format(negated, "$regexp", ".*4410.*", "sku") + CONDITION);
         // the beginning of a long value
         assertRefused("{\"filter\": {\"code\": {\"$like\": \"" + "x".repeat(900) + "%\"}}}", "$like", String.format(like, "x".repeat(200) + "...", "code") + CONDITION);
     }
