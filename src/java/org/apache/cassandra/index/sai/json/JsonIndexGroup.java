@@ -134,8 +134,9 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
 
     private static final int MAX_SLEEP_FOR_COMPARISON_MILLIS = 20;
     private static final long MAX_WAIT_FOR_COMPARISON_NANOS = TimeUnit.SECONDS.toNanos(1);
+    /** Otherwise lists are only made for a kind that has none, so they miss each later sstable. */
     @VisibleForTesting
-    static volatile boolean areListsMadeWithFlushes = true;
+    static volatile boolean areListsKeptUp = true;
     private static final int STEPS_BETWEEN_CHECKS_OF_COMPACTIONS = 1 << 20;
     /** Searches don't wait for these, so they don't take the threads of the comparisons. */
     private static final LocalAwareExecutorPlus lister = SharedExecutorPool.SHARED.newExecutor(1, "internal", "JsonIndexLists");
@@ -1303,7 +1304,10 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
                     return;
                 DividedRows divided = new DividedRows(view, Collections.emptyList(), work);
                 for (PartsWithoutPlace parts : used)
-                    divided.update(parts, segments.open(), Collections.emptyList());
+                {
+                    if (areListsKeptUp || parts.lists() == null)
+                        divided.update(parts, segments.open(), Collections.emptyList());
+                }
             }
             catch (RowsNotComparedException | IndexNotAvailableException e)
             {
@@ -1360,7 +1364,7 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
         boolean isFlush = originals.isEmpty();
         if (!isFlush)
             dropSkippedParts(originals);
-        else if (!areListsMadeWithFlushes)
+        else if (!areListsKeptUp)
             return;
         long start = nanoTime();
         long end = start + nanosLeft.get();
