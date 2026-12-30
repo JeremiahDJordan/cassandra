@@ -23,8 +23,9 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.TreeMap;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.LongPredicate;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
@@ -449,13 +450,56 @@ public class TextScorerTest
     @Test
     public void testLimitReachedByAnotherWord() throws Exception
     {
-        TextPaths paths = paths("standard", "title");
+        TextPaths paths = paths("standard", "title", "body");
         List<TextDocument> documents = new ArrayList<>();
         for (int i = 0; i < 2000; i++)
             documents.add(document(paths, "{\"title\": \"rad co" + (char) ('a' + i / 676) + (char) ('a' + i / 26 % 26) + (char) ('a' + i % 26) + "\"}"));
-        TextQuery query = paths.query("red co", weights("title", 1), new TextQuery.Options(false, 1, 1, true, 1));
+        TextQuery query = paths.query("red co", weights("title", 1, "body", 1), new TextQuery.Options(false, 1, 1, true, 1));
         AtomicLong left = new AtomicLong(20_000);
-        TextStatistics statistics = TextStatistics.of(query, List.of(new Texts.CountedWords(documents)), new SearchLimit()
+        TextStatistics statistics = TextStatistics.of(query, List.of(new Texts.CountedWords(documents)), limitOnWords(steps -> left.addAndGet(-steps) >= 0));
+        assertThat(statistics.isStopped(0)).isFalse();
+        assertThat(statistics.isStopped(1)).isTrue();
+    }
+
+    /**
+     * Each path has less to look up than what is counted at once, and all together have the limit.
+     */
+    @Test
+    public void testLimitOfLookupsAtAllPaths() throws Exception
+    {
+        String[] names = IntStream.range(0, 16).mapToObj(i -> "p" + i).toArray(String[]::new);
+        TextPaths paths = paths("standard", names);
+        StringBuilder many = new StringBuilder();
+        for (int i = 0; i < 65; i++)
+            many.append(" co").append((char) ('a' + i / 26)).append((char) ('a' + i % 26));
+        List<TextDocument> documents = new ArrayList<>();
+        for (int i = 0; i < 3; i++)
+            documents.add(document(paths, Stream.of(names).skip(1).map(name -> '"' + name + "\": \"" + many + '"').collect(Collectors.joining(", ", "{\"p0\": \"coz\", ", "}"))));
+        Map<String, Float> weights = Stream.of(names).collect(Collectors.toMap(name -> name, name -> 1f));
+        TextIndex index = new Texts.CountedWords(documents);
+        long[] spent = new long[2];
+        for (int way = 0; way < 2; way++)
+        {
+            int isPerPath = way;
+            TextQuery query = paths.query("co", weights, new TextQuery.Options(false, 0, 1, false, true, 1, way == 0));
+            TextStatistics.of(query, List.of(index), limitOnWords(steps -> { spent[isPerPath] += steps; return true; }));
+        }
+        AtomicLong left = new AtomicLong(spent[0] + 1);
+        TextQuery query = paths.query("co", weights, new TextQuery.Options(false, 0, 1, false, true, 1, false));
+        AtomicLong after = new AtomicLong();
+        TextStatistics statistics = TextStatistics.of(query, List.of(index), limitOnWords(steps -> {
+            if (left.addAndGet(-steps) < 0)
+                after.addAndGet(steps);
+            return left.get() >= 0;
+        }));
+        assertThat(spent[1] - spent[0]).isGreaterThan(10_000);
+        assertThat(statistics.isStopped(0)).isTrue();
+        assertThat(after.get()).isLessThan(5000);
+    }
+
+    private static SearchLimit limitOnWords(LongPredicate limit)
+    {
+        return new SearchLimit()
         {
             @Override
             public void spend(int steps)
@@ -465,11 +509,9 @@ public class TextScorerTest
             @Override
             public boolean spendOnWords(int steps, int matching)
             {
-                return left.addAndGet(-steps) >= 0;
+                return limit.test(steps);
             }
-        });
-        assertThat(statistics.isStopped(0)).isFalse();
-        assertThat(statistics.isStopped(1)).isTrue();
+        };
     }
 
     /**

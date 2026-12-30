@@ -52,6 +52,7 @@ final class LimitedWords implements Words
         /** Of these, as far as their rows were counted, the ones with a row that counts. */
         private long counted;
         private boolean isStopped;
+        private boolean hasLeftOut;
 
         /**
          * @param isRanked whether the walk ends at the limit that it has in a ranked search, and not at that of the page
@@ -107,6 +108,14 @@ final class LimitedWords implements Words
         boolean isStopped()
         {
             return isStopped;
+        }
+
+        /**
+         * @return whether the limit has ended a walk that could go on. A last word can reach it as well
+         */
+        boolean hasLeftOut()
+        {
+            return hasLeftOut;
         }
 
         long found()
@@ -169,7 +178,7 @@ final class LimitedWords implements Words
     public boolean seek(ByteBuffer from) throws IOException
     {
         steps.add(SearchSteps.JUMP);
-        return !steps.isStopped && words.seek(from);
+        return canGoOn() && words.seek(from);
     }
 
     @Override
@@ -177,7 +186,16 @@ final class LimitedWords implements Words
     {
         boolean hasNext = words.next();
         steps.add(hasNext ? SearchSteps.walked(words.word().remaining()) : SearchSteps.MIN_WALKED);
-        return hasNext && !steps.isStopped;
+        return hasNext && canGoOn();
+    }
+
+    /**
+     * Asked where there are more words or can be.
+     */
+    private boolean canGoOn()
+    {
+        steps.hasLeftOut |= steps.isStopped;
+        return !steps.isStopped;
     }
 
     @Override
@@ -226,27 +244,27 @@ final class LimitedWords implements Words
     public boolean startMatching(StringPattern pattern, IntPredicate spendSteps) throws IOException
     {
         steps.add(SearchSteps.JUMP);
-        if (steps.isStopped)
+        if (!canGoOn())
             return false;
         boolean hasMatch = words.startMatching(pattern, more -> {
             steps.add(more);
-            return !steps.isStopped && spendSteps.test(more);
+            return canGoOn() && spendSteps.test(more);
         });
         if (hasMatch)
             steps.add(SearchSteps.walked(words.word().remaining()));
-        return hasMatch && !steps.isStopped;
+        return hasMatch && canGoOn();
     }
 
     @Override
     public boolean nextMatch(IntPredicate spendSteps) throws IOException
     {
-        if (steps.isStopped)
+        if (!canGoOn())
             return false;
         boolean hasMatch = words.nextMatch(more -> {
             steps.add(more);
-            return !steps.isStopped && spendSteps.test(more);
+            return canGoOn() && spendSteps.test(more);
         });
         steps.add(hasMatch ? SearchSteps.walked(words.word().remaining()) : SearchSteps.MIN_WALKED);
-        return hasMatch && !steps.isStopped;
+        return hasMatch && canGoOn();
     }
 }

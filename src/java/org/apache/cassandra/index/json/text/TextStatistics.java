@@ -395,7 +395,7 @@ public final class TextStatistics
         isCut[word] |= expansions.size() > limit;
         if (expansions.size() > limit)
             rests[word][i] = Math.max(rests[word][i], expansions.get(limit).documents);
-        isStopped[word] |= steps.isStopped();
+        isStopped[word] |= steps.hasLeftOut();
         foundWords += !all.isEmpty() && all.get(0) instanceof PartialText ? steps.counted() : steps.found();
         stepsOfAllWords += stepsOf(steps.found(), steps.rowsOfRare());
         for (Expansion expansion : expansions)
@@ -403,7 +403,7 @@ public final class TextStatistics
             if (!Arrays.equals(expansion.word, itself))
                 addTerm(word, expansion.word, i, expansion.documents);
         }
-        return expansions.size() <= limit && !steps.isStopped();
+        return expansions.size() <= limit && !steps.hasLeftOut();
     }
 
     /**
@@ -416,6 +416,7 @@ public final class TextStatistics
         keepBest(query.words().get(word), word, limit);
         termBytes = -1;
         byte[] itself = query.words().get(word).terms().get(0);
+        LimitedWords.Steps steps = new LimitedWords.Steps(work, true);
         for (int i = 0; i < namedAll.length && !isStopped[word]; i++)
         {
             if (namedAll[i] || !query.words().get(word).isAt(i))
@@ -427,7 +428,7 @@ public final class TextStatistics
                 if (entry.getValue()[i] == 0 && !Arrays.equals(entry.getKey(), itself))
                     missing.add(entry);
             }
-            if (!missing.isEmpty() && !addCounts(missing, query.path(i), i, all, new LimitedWords.Steps(work, true)))
+            if (!missing.isEmpty() && !addCounts(missing, query.path(i), i, all, steps))
                 isStopped[word] = true;
         }
     }

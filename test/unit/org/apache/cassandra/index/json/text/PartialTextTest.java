@@ -89,6 +89,108 @@ public class PartialTextTest
     }
 
     /**
+     * The best words of one path are looked up at the other one, whose own best words are others. The lookups and the rows that are counted for them have the limits of the walk.
+     */
+    @Test
+    public void testLimitsOfLookupsAtOtherPaths() throws Exception
+    {
+        List<TextDocument> documents = new ArrayList<>();
+        for (int row = 0; row < 3000; row++)
+        {
+            String inTitle = " coa" + row % 80;
+            documents.add(Texts.document(PATHS, "{\"title\": \"x" + inTitle + "\", \"body\": \"cob" + row % 81 + (row % 2 == 0 ? inTitle : "") + "\"}"));
+        }
+        List<TextSegment> opened = new ArrayList<>();
+        try
+        {
+            for (RowText text : List.of(onDisk(documents, opened), inMemory(documents)))
+            {
+                List<PartialText> parts = List.of(new PartialText(text, IntStream.range(0, documents.size()).toArray(), UNLIMITED));
+                TextQuery query = query(false);
+                Limits ofWalk = new Limits(Long.MAX_VALUE, Long.MAX_VALUE);
+                assertThat(TextStatistics.of(query(true), parts, ofWalk).isStopped(0)).isFalse();
+                Limits ofAll = new Limits(Long.MAX_VALUE, Long.MAX_VALUE);
+                assertThat(TextStatistics.of(query, parts, ofAll).isStopped(0)).isFalse();
+
+                assertThat(TextStatistics.of(query, parts, new Limits(ofAll.onWords, ofAll.onCounts)).isStopped(0)).isFalse();
+                assertThat(TextStatistics.of(query, parts, new Limits(ofWalk.onWords, ofAll.onCounts)).isStopped(0)).isTrue();
+                assertThat(TextStatistics.of(query, parts, new Limits(ofAll.onWords, ofWalk.onCounts)).isStopped(0)).isTrue();
+            }
+        }
+        finally
+        {
+            for (TextSegment segment : opened)
+                segment.close();
+        }
+    }
+
+    private static TextQuery query(boolean isCrossFields) throws Exception
+    {
+        return PATHS.query("co", Map.of("title", 1f, "body", 1f), new TextQuery.Options(false, 0, 0, false, true, 1, isCrossFields));
+    }
+
+    private static final class Limits implements SearchLimit
+    {
+        private final long maxOnWords;
+        private final long maxOnCounts;
+        private long onWords;
+        private long onCounts;
+
+        private Limits(long maxOnWords, long maxOnCounts)
+        {
+            this.maxOnWords = maxOnWords;
+            this.maxOnCounts = maxOnCounts;
+        }
+
+        @Override
+        public void spend(int steps)
+        {
+        }
+
+        @Override
+        public boolean spendOnWords(int steps, int matching)
+        {
+            onWords += steps;
+            return onWords <= maxOnWords;
+        }
+
+        @Override
+        public boolean spendOnCounts(int steps)
+        {
+            onCounts += steps;
+            return onCounts <= maxOnCounts;
+        }
+    }
+
+    /**
+     * A walk that ends before the last word that can match shows it, on disk and in memory.
+     */
+    @Test
+    public void testLimitOfTheWalkForAFuzzyWord() throws Exception
+    {
+        List<TextDocument> documents = new ArrayList<>();
+        for (int row = 0; row < 26 * 26 * 4; row++)
+            documents.add(Texts.document(PATHS, "{\"title\": \"co" + (char) ('a' + row / 26 % 26) + (char) ('a' + row % 26) + "c" + (char) ('a' + row / 676) + "\"}"));
+        List<TextSegment> opened = new ArrayList<>();
+        try
+        {
+            for (RowText text : List.of(onDisk(documents, opened), inMemory(documents)))
+            {
+                TextQuery query = PATHS.query("coabcd", Map.of("title", 1f), new TextQuery.Options(false, 2, 0, false, false, 50, false));
+                Limits all = new Limits(Long.MAX_VALUE, Long.MAX_VALUE);
+                assertThat(TextStatistics.of(query, List.of(text), all).isStopped(0)).isFalse();
+                for (int share = 2; share < 10; share++)
+                    assertThat(TextStatistics.of(query, List.of(text), new Limits(all.onWords / share, Long.MAX_VALUE)).isStopped(0)).as("1/%d of %d steps", share, all.onWords).isTrue();
+            }
+        }
+        finally
+        {
+            for (TextSegment segment : opened)
+                segment.close();
+        }
+    }
+
+    /**
      * @return all but the number of words, which is by segment
      */
     private static List<String> counts(TextQuery query, TextStatistics statistics)
