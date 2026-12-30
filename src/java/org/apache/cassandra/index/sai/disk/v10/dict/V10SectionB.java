@@ -822,6 +822,25 @@ public final class V10SectionB
     }
 
     /**
+     * Reads one immutable {@link Entry} for a caller that doesn't read positions. The place of the positions of an entry
+     * depends on all entries of the leaf before it, so a walk over many entries shouldn't look for it in each.
+     */
+    public static Entry readEntryWithoutPositions(ByteBuffer secB,
+                                                  int secBOff,
+                                                  int secBLen,
+                                                  int entryCount,
+                                                  int flags,
+                                                  int entryIdx,
+                                                  int maxInlineRows,
+                                                  String filePath) throws CorruptIndexException
+    {
+        if (secBOff < 0 || secBLen < 0 || secBLen > secB.limit() - secBOff)
+            throw new CorruptIndexException("Invalid Section B bounds: secBLen=" + secBLen, filePath);
+        int baseLen = baseSectionBEnd(secB, secBOff, secBLen, flags, filePath) - secBOff;
+        return readEntry(secB, secBOff, baseLen, entryCount, flags & ~FLAG_HAS_LEAF_POSITIONS, entryIdx, maxInlineRows, filePath);
+    }
+
+    /**
      * Reads one immutable {@link Entry} snapshot (including optional leaf or external position pointers)
      * for {@code entryIdx} directly from Section B.
      */

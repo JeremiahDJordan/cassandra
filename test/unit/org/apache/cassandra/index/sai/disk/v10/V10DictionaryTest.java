@@ -3951,14 +3951,19 @@ public class V10DictionaryTest
                     assertThat(entry.mayMatch(matchBit, "mix.words")).isTrue();
 
                     // Non-phrase open WITHOUT positionsSource succeeds even on position-bearing external & inline entries.
-                    try (V10PostingList noPosList = V10PostingList.open(entry, rowsSrc, true))
+                    V10SectionB.Entry withoutPositions = V10SectionB.readEntryWithoutPositions(view.secBBuf, view.secBOff, view.secBLen, view.entryCount, view.flags, idx, 128, "mix.words");
+                    assertThat(withoutPositions.docFreq).isEqualTo(expectedCount);
+                    for (V10SectionB.Entry opened : List.of(entry, withoutPositions))
                     {
-                        for (int j = 0; j < expectedCount; j++)
+                        try (V10PostingList noPosList = V10PostingList.open(opened, rowsSrc, true))
                         {
-                            assertThat(noPosList.nextPosting()).isEqualTo(j * 3 + (i & 1));
-                            assertThat(noPosList.frequencyChecked()).isEqualTo(expectedCount == 1 ? 1 : (1 + (j % 3)));
+                            for (int j = 0; j < expectedCount; j++)
+                            {
+                                assertThat(noPosList.nextPosting()).isEqualTo(j * 3 + (i & 1));
+                                assertThat(noPosList.frequencyChecked()).isEqualTo(expectedCount == 1 ? 1 : (1 + (j % 3)));
+                            }
+                            assertThat(noPosList.nextPosting()).isEqualTo(PostingList.END_OF_STREAM);
                         }
-                        assertThat(noPosList.nextPosting()).isEqualTo(PostingList.END_OF_STREAM);
                     }
 
                     // Phrase open WITH positionsSource reads exact positions and exposes positionBlockRange for multi-occ entries.
