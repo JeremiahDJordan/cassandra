@@ -278,6 +278,10 @@ public final class CreateIndexStatement extends AlterSchemaStatement
         TableMetadata newTable = table.withSwapped(table.indexes.with(index));
         newTable.validate(table);
 
+        // Offline writers set no state. They and internal statements can define an index that already exists elsewhere
+        if (state != null && !state.isInternal)
+            StorageAttachedIndex.validateSelectedVersion(index, newTable);
+
         if (StorageAttachedIndex.isStorageAttachedIndexClass(className))
             StorageAttachedIndex.validateNoBuildOfDroppedIndex(table, index.name);
 
