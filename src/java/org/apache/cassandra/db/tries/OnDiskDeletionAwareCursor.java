@@ -16,6 +16,9 @@
 
 package org.apache.cassandra.db.tries;
 
+import java.util.function.Predicate;
+import javax.annotation.Nullable;
+
 import org.apache.cassandra.io.util.RebuffererFactory;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 
@@ -27,6 +30,17 @@ import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 class OnDiskDeletionAwareCursor<T, D extends RangeState<D>> extends OnDiskCursor<T> implements DeletionAwareCursor<T, D>
 {
     final OnDiskCursor.DataDeserializer<D> deletionDeserializer;
+
+    /// Set on the cursor of a [OnDiskDeletionAwareTrie.RootReader], which releases it itself, so that a walk that uses it
+    /// does not.
+    boolean isReused;
+
+    /// See [#isDeletedBy].
+    @Nullable
+    private Predicate<RangeState<?>> deletedBy;
+
+    /// The deletion branch of the root in the walk of a [OnDiskDeletionAwareTrie.RootReader], or [#NO_CHILD] if it has none.
+    private long rootDeletionBranch = NO_CHILD;
 
     OnDiskDeletionAwareCursor(OnDiskCursor.DataDeserializer<T> contentDeserializer,
                               OnDiskCursor.DataDeserializer<D> deletionDeserializer,
@@ -52,10 +66,21 @@ class OnDiskDeletionAwareCursor<T, D extends RangeState<D>> extends OnDiskCursor
                               ByteComparable.Version byteComparableVersion,
                               Direction direction,
                               long postCodePos,
-                              int nodeCode)
+                              int nodeCode,
+                              boolean crcVerified,
+                              @Nullable T content,
+                              long payloadStart)
     {
-        super(contentDeserializer, rebuffererFactory, byteComparableVersion, direction, ContentStyle.ALTERNATE_BRANCH, postCodePos, nodeCode);
+        super(contentDeserializer, rebuffererFactory, byteComparableVersion, direction, ContentStyle.ALTERNATE_BRANCH, postCodePos, nodeCode, crcVerified,
+              content, payloadStart);
         this.deletionDeserializer = deletionDeserializer;
+    }
+
+    @Override
+    public void close()
+    {
+        if (!isReused)
+            super.close();
     }
 
     @Override
@@ -64,7 +89,7 @@ class OnDiskDeletionAwareCursor<T, D extends RangeState<D>> extends OnDiskCursor
         long root = alternateBranch();
         if (root == NO_CHILD)
             return null;
-        return new OnDiskRangeCursor<>(deletionDeserializer, rebuffererFactory, byteComparableVersion, direction, root);
+        return new OnDiskRangeCursor<>(deletionDeserializer.forBranchOf(content()), rebuffererFactory, byteComparableVersion, direction, root);
     }
 
     @Override
@@ -74,16 +99,55 @@ class OnDiskDeletionAwareCursor<T, D extends RangeState<D>> extends OnDiskCursor
     }
 
     @Override
+    public long rootAlternateBranch()
+    {
+        return rootDeletionBranch;
+    }
+
+    @Override
+    public boolean isDeletedBy(RangeState<?> deletion)
+    {
+        return deletedBy != null && deletedBy.test(deletion);
+    }
+
+    @Override
+    public DeletionAwareCursor<T, D> branchSource()
+    {
+        return this;
+    }
+
+    @Override
+    public long followBranchSource()
+    {
+        return encodedPosition();
+    }
+
+    @Override
     public DeletionAwareTrie<T, D> snapshotTailTrie()
     {
+        return snapshotTailTrie(null, -1);
+    }
+
+    /// Like [#snapshotTailTrie], for a cursor at a node whose content does not change when the cursor moves on. The cursors of the
+    /// returned trie don't read it again.
+    DeletionAwareTrie<T, D> snapshotTailTrieWithContent()
+    {
+        return snapshotTailTrie(content, content != null ? rdr.payloadStart : -1);
+    }
+
+    private DeletionAwareTrie<T, D> snapshotTailTrie(@Nullable T content, long payloadStart)
+    {
         boolean hasDeletionBranch = (encodedPosition() & MAY_HAVE_DELETION_BRANCH_BIT) != 0;
-        return new OnDiskTailTrie<>(rdr.deserializer,
+        return new OnDiskTailTrie<>(rdr.deserializer.forCursor(),
                                     deletionDeserializer,
                                     rebuffererFactory,
                                     byteComparableVersion,
                                     currentFullNodePostCodePos,
                                     currentFullNodeCode,
-                                    hasDeletionBranch);
+                                    crcVerified,
+                                    hasDeletionBranch,
+                                    content,
+                                    payloadStart);
     }
 
     static final class OnDiskTailTrie<T, D extends RangeState<D>> implements DeletionAwareTrie<T, D>
@@ -94,7 +158,12 @@ class OnDiskDeletionAwareCursor<T, D extends RangeState<D>> extends OnDiskCursor
         private final ByteComparable.Version byteComparableVersion;
         private final long postCodePos;
         private final int nodeCode;
+        private final boolean crcVerified;
         private final boolean hasDeletionBranch;
+        /// The content of the root and where its payload starts, if they are known.
+        @Nullable
+        private final T content;
+        private final long payloadStart;
 
         OnDiskTailTrie(OnDiskCursor.DataDeserializer<T> contentDeserializer,
                        OnDiskCursor.DataDeserializer<D> deletionDeserializer,
@@ -102,7 +171,10 @@ class OnDiskDeletionAwareCursor<T, D extends RangeState<D>> extends OnDiskCursor
                        ByteComparable.Version byteComparableVersion,
                        long postCodePos,
                        int nodeCode,
-                       boolean hasDeletionBranch)
+                       boolean crcVerified,
+                       boolean hasDeletionBranch,
+                       @Nullable T content,
+                       long payloadStart)
         {
             this.contentDeserializer = contentDeserializer;
             this.deletionDeserializer = deletionDeserializer;
@@ -110,7 +182,10 @@ class OnDiskDeletionAwareCursor<T, D extends RangeState<D>> extends OnDiskCursor
             this.byteComparableVersion = byteComparableVersion;
             this.postCodePos = postCodePos;
             this.nodeCode = nodeCode;
+            this.crcVerified = crcVerified;
             this.hasDeletionBranch = hasDeletionBranch;
+            this.content = content;
+            this.payloadStart = payloadStart;
         }
 
         long rootNodePosition()
@@ -127,7 +202,10 @@ class OnDiskDeletionAwareCursor<T, D extends RangeState<D>> extends OnDiskCursor
                                                    byteComparableVersion,
                                                    direction,
                                                    postCodePos,
-                                                   nodeCode);
+                                                   nodeCode,
+                                                   crcVerified,
+                                                   content,
+                                                   payloadStart);
         }
 
         @Override

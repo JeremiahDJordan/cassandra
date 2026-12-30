@@ -749,6 +749,12 @@ public class TriePartitionUpdateSerializer
         }
 
         @Override
+        public boolean isCompact()
+        {
+            return true;
+        }
+
+        @Override
         public void serialize(DataOutputPlus out, Object content) throws IOException
         {
             if (content instanceof CellData)                     { out.writeByte(TYPE_CELL); serializeCell((CellData<?, ?>) content, out); return; }
@@ -921,6 +927,12 @@ public class TriePartitionUpdateSerializer
         MarkerSerDe(SerializationHeader header)
         {
             this.header = header;
+        }
+
+        @Override
+        public boolean isCompact()
+        {
+            return true;
         }
 
         @Override

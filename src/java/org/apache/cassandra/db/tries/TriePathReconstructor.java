@@ -18,6 +18,7 @@
 
 package org.apache.cassandra.db.tries;
 
+import java.nio.ByteBuffer;
 import java.util.Arrays;
 
 import org.agrona.DirectBuffer;
@@ -25,8 +26,8 @@ import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 
 public class TriePathReconstructor implements Cursor.ResettingTransitionsReceiver
 {
-    protected byte[] keyBytes = new byte[32];
-    protected int keyPos = 0;
+    public byte[] keyBytes = new byte[32];
+    public int keyPos = 0;
 
     public void addPathByte(int nextByte)
     {
@@ -42,6 +43,28 @@ public class TriePathReconstructor implements Cursor.ResettingTransitionsReceive
             keyBytes = Arrays.copyOf(keyBytes, Math.max(newPos + 16, keyBytes.length * 2));
         buffer.getBytes(pos, keyBytes, keyPos, count);
         keyPos = newPos;
+    }
+
+    @Override
+    public void addPathBytes(ByteBuffer buffer, int pos, int count)
+    {
+        int newPos = keyPos + count;
+        if (newPos > keyBytes.length)
+            keyBytes = Arrays.copyOf(keyBytes, Math.max(newPos + 16, keyBytes.length * 2));
+        byte[] bytes = keyBytes;
+        for (int i = keyPos; i < newPos; ++i)
+            bytes[i] = buffer.get(pos++);
+        keyPos = newPos;
+    }
+
+    /// Makes this the path to the position `next` that a cursor moved to from `previous`, whose path this is with the transitions
+    /// that [Cursor#advanceMultiple] has added to it.
+    public void advanceTo(long previous, long next)
+    {
+        if (Cursor.ascended(next, previous))
+            keyPos = Math.max(0, Cursor.depth(next) - 1);
+        if (Cursor.depth(next) > 0)
+            addPathByte(Cursor.incomingTransition(next));
     }
 
     public void resetPathLength(int newLength)

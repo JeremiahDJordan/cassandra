@@ -47,6 +47,12 @@ public class OnDiskTrie<T> extends OnDiskBaseTrie<T, Cursor<T>, Trie<T>> impleme
             return new Cursor.Empty<>(direction, byteComparableVersion);
     }
 
+    /// Open a trie read through the given factory, with its root at `root`.
+    public static <T> OnDiskTrie<T> open(RebuffererFactory rebuffererFactory, OnDiskCursor.DataDeserializer<T> deserializer, ByteComparable.Version version, boolean isOrdered, long root)
+    {
+        return new OnDiskTrie<>(rebuffererFactory, deserializer, version, isOrdered, root);
+    }
+
     /// Open a trie that is already fully in memory rather than a file. The buffer must outlive every cursor taken from
     /// the result.
     public static <T> OnDiskTrie<T> open(ByteBuffer buffer, OnDiskCursor.DataDeserializer<T> deserializer, ByteComparable.Version version, boolean isOrdered, long root)

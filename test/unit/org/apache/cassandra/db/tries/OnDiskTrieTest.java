@@ -29,6 +29,8 @@ import java.util.Random;
 import java.util.function.Function;
 
 import com.google.common.collect.ImmutableList;
+import org.junit.After;
+import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -66,12 +68,24 @@ public class OnDiskTrieTest
     @Parameterized.Parameter(1)
     public TrieUtil.OnDiskWriterKind kind = TrieUtil.IMMEDIATE;
 
+    @Before
+    public void useNodes()
+    {
+        TrieUtil.useNodesOf(kind);
+    }
+
+    @After
+    public void useDefaultNodes()
+    {
+        TrieUtil.useNodesOf(TrieUtil.IMMEDIATE);
+    }
+
     @Parameterized.Parameters(name = "ordered {0} {1}")
     public static List<Object[]> data()
     {
         List<Object[]> list = new ArrayList<>();
         for (Boolean ordered : List.of(Boolean.FALSE, Boolean.TRUE))
-            for (TrieUtil.OnDiskWriterKind kind : TrieUtil.MAIN_ON_DISK_WRITER_KINDS)
+            for (TrieUtil.OnDiskWriterKind kind : TrieUtil.withCompact(TrieUtil.MAIN_ON_DISK_WRITER_KINDS))
                 list.add(new Object[]{ ordered, kind });
 
         return list;
@@ -427,7 +441,7 @@ public class OnDiskTrieTest
         InMemoryTrie<String> source = isOrdered ? InMemoryTrie.shortLivedOrdered(VERSION) : InMemoryTrie.shortLived(VERSION);
         for (String key : new String[]{ "a", "ab", "abc", "abd", "b", "bb", "bbc", "c" })
             source.putSingleton(TrieUtil.directComparable(key), key, (x, y) -> y);
-        File file = OnDiskTrieWriter.write(source, isOrdered, TrieUtil.STRING_SERDE, new File(java.io.File.createTempFile("release", ".trie")), kind.nodeWriterType);
+        File file = OnDiskTrieWriter.write(source, isOrdered, TrieUtil.STRING_SERDE, TrieUtil.tempFile("release"), kind.nodeWriterType);
 
         ChannelProxy channel = new ChannelProxy(file);
         TrieUtil.CountingRebuffererFactory factory = new TrieUtil.CountingRebuffererFactory(FileTries.openChunkReader(channel));

@@ -467,6 +467,19 @@ abstract class OnDiskWriteNodeType
             return DENSE[denseBytesPerPointer - 1];
     }
 
+    /// Choose between the bitmap and dense types, as above. Used for the nodes of the compact format that
+    /// [OnDiskCompactNodes#writeSparse] is not for.
+    static OnDiskWriteNodeType selectIndexedType(long furthestDelta, long firstDelta, int pointerCount)
+    {
+        int relayBytesPerPointer = firstDelta > 0 ? OnDiskBaseTrieWriter.bytesFor(firstDelta) : 0;
+        int relaySize = relayBytesPerPointer == 0 ? 0 : relayBytesPerPointer + 1;
+        int denseBytesPerPointer = OnDiskBaseTrieWriter.bytesFor(Math.max(firstDelta, furthestDelta) + 1);
+        int bytesPerPointer = OnDiskBaseTrieWriter.bytesFor(furthestDelta + relaySize);
+        if (relaySize + 32 + (pointerCount - 1) * bytesPerPointer < 256 * denseBytesPerPointer)
+            return BITMAP[relayBytesPerPointer * BITMAPS + bytesPerPointer - 1];
+        return DENSE[denseBytesPerPointer - 1];
+    }
+
     /// The size of the node [#writeChildren] writes for the given number of children.
     abstract int sizeChildren(int count);
 
@@ -518,13 +531,21 @@ abstract class OnDiskWriteNodeType
         int pos = end;
         while (pos > start)
         {
-            int written = 0;
-            while (pos > start && written < MAX_CHAIN_LENGTH_INCLUSIVE)
+            int length = Math.min(pos - start, MAX_CHAIN_LENGTH_INCLUSIVE);
+            // The bytes and the node code are written in groups of up to eight.
+            long group = 0;
+            int groupLength = 0;
+            for (int i = 0; i <= length; ++i)
             {
-                out.writeByte(bytes[--pos]);
-                ++written;
+                int next = i < length ? bytes[--pos] & 0xFF : CHAIN_BITS | (length - 1);
+                group = group << 8 | next;
+                if (++groupLength == 8 || i == length)
+                {
+                    out.writeMostSignificantBytes(group << (8 - groupLength) * 8, groupLength);
+                    group = 0;
+                    groupLength = 0;
+                }
             }
-            out.writeByte(CHAIN_BITS | (written - 1));
         }
     }
 

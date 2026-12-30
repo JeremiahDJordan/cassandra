@@ -239,35 +239,35 @@ public class TriePartitionUpdateSerializerTest extends CQLTester
         createRichTable();
 
         assertWireBytes("rich update", viaBTree(richUpdate()),
-                        "046b65793000030380fdfffffadfb5522583e8ffffffffffa9ff6bdc00020173027373020176016d00010001814f070183"
-                        + "e800010100000000000c604007010000000183e8000100000c6040070183e800010100000000000c2040070100000001"
-                        + "83e8000100000c2040070183e700030100000000000c07010000000183e7000300000cf6014007010000000100000000"
-                        + "010b07010000000100000000010bf73840655647381e140905018c00008042070183e700030100000000000c07010000"
-                        + "000183e7000300000cf6014007010000000100000000010b07010000000100000000010bf73640188007010000000000"
-                        + "0008070001000000000008f7090083e800000021080040040083e804f53840090083e83205380041090083e831053800"
-                        + "410962618040400501f5090083e80000000b0809010080040083e804f538403003018000008042090083e80438004109"
-                        + "0083e8043800410879788040400501f5090083e8000000070809010080040083e804f52c4018807b010601f7");
+                        "046b65793000030380fdfffffadfb5522583e8ffffffffffa9ff6bdc00020173027373020176016d0001000181470701"
+                        + "83e800010100000000000c602107010000000183e8000100000c6021070183e800010100000000000c20210701000000"
+                        + "0183e8000100000c2021070183e700030100000000000c07010000000183e7000300000cf60170070100000001000000"
+                        + "00010b07010000000100000000010bf738700f0f0f381e140905018380000072070183e700030100000000000c070100"
+                        + "00000183e7000300000cf6017007010000000100000000010b07010000000100000000010bf736401880070100000000"
+                        + "000008070001000000000008f7090083e800000021080070040083e804f53870090083e832052a090083e831052a0762"
+                        + "618040700501f5090083e80000000b0809010080040083e804f538702c03018080000072090083e8042a090083e8042a"
+                        + "0679788040700501f5090083e8000000070809010080040083e804f52840188073010601f7");
         assertWireBytes("row deletion only", viaBTree(build(builder -> builder.timestamp(1999).nowInSec(1500).row(1).delete())),
-                        "046b65793000000119fffffadfb5522587cfffffffffffa9ff6bdc0000001e070100000200000108070001000002000108"
-                        + "f638010000804045000601f6");
+                        "046b65793000000119fffffadfb5522587cfffffffffffa9ff6bdc0000001e0701000002000001080700010000020001"
+                        + "08f640800000013875000601f6");
         assertWireBytes("expiring row", viaBTree(build(builder -> builder.timestamp(2000).nowInSec(1500).ttl(60).row(1).add("v", 11))),
-                        "046b6579300001003dfffffadfb5522587d0ffffffffffa9ff6c183c00010176001e09020000000000000b090040040100"
-                        + "000005f538010000804440400601f5");
+                        "046b6579300001003dfffffadfb5522587d0ffffffffffa9ff6c183c00010176001e09020000000000000b0900700401"
+                        + "00000005f580000001387440700601f5");
         assertWireBytes("row without primary key liveness",
                         viaBTree(build(builder -> builder.timestamp(2000).nowInSec(1500).row(1).noPrimaryKeyLivenessInfo().add("v", 11))),
-                        "046b65793000010031fffffadfb5522587d000000001017600180900000000000b0700400801f538010000804440400601"
-                        + "f5");
+                        "046b65793000010031fffffadfb5522587d000000001017600180900000000000b0700700801f5800000013874407006"
+                        + "01f5");
         assertWireBytes("deletions only", viaBTree(build(builder -> {
                             builder.timestamp(1000).nowInSec(1500).delete();
                             builder.timestamp(2000).nowInSec(1500);
                             builder.addRangeTombstone().start(5).end(9).inclStart().exclEnd();
                         })),
-                        "046b65793000000200fffffadfb5522583e8ffffffffffa9ff6bdc0000003f070183e800010100000000000c2040070100"
-                        + "00000183e8000100000c20400f090580000080424040070100000000000008070001000000000008f7000601f6");
+                        "046b65793000000200fffffadfb5522583e8ffffffffffa9ff6bdc0000003f070183e800010100000000000c20210701"
+                        + "0000000183e8000100000c20210f090580800000724070070100000000000008070001000000000008f7000601f6");
         // A point deletion is written with its point side, and refused when read (testPointDeletionIsRejected).
         assertEquals("point deletion inside a range tombstone",
-                     "046b65793000000100fffffadfb5522587cfffffffffffa9ff6bdc00020173027373020176016d00010001360701000001"
-                     + "00000008604007010000010100000101010002000e384007000100000100000820401c0b090605840000804043000601"
+                     "046b65793000000100fffffadfb5522587cfffffffffffa9ff6bdc00020173027373020176016d000100013507010000"
+                     + "0100000008602107010000010100000101010002000e240700010000010000082021100b090605814080000073000601"
                      + "f6",
                      Hex.bytesToHex(serialize(pointDeletionInsideRange())));
         // The trie keys a column by its index among the table's columns, which the indexes after the header record for
@@ -279,17 +279,17 @@ public class TriePartitionUpdateSerializerTest extends CQLTester
                             builder.row().add("ss", ImmutableSet.of("x"));
                             builder.row(1).add("m", ImmutableMap.of("a", "1"));
                         })),
-                        "046b65793000020071fffffadfb5522587cfffffffffffa9ff6bdc000102737301016d0101808607010000030000000807"
-                        + "0001000003000008f60140070000000105070000000105f7380100008044070100000300000008070001000003000008"
-                        + "f60140070000000105070000000105f72240188009000131043800614240400501f5014004000103f538010000804409"
-                        + "0001033800784240400501f5014004000103f51440188033010601f7");
+                        "046b65793000020071fffffadfb5522587cfffffffffffa9ff6bdc000102737301016d01018082070100000300000008"
+                        + "070001000003000008f60170070000000105070000000105f78000000138740701000003000000080700010000030000"
+                        + "08f60170070000000105070000000105f7224018800900013104612b40700501f5017004000103f58000000138740900"
+                        + "0103782b40700501f5017004000103f5124018802f010601f7");
         assertWireBytes("cell tombstone", viaBTree(build(builder -> builder.timestamp(2000).nowInSec(1500).row(1).delete("v"))),
-                        "046b6579300001002dfffffadfb5522587d0ffffffffffa9ff6bdc000001017600170901000004004004000003f5380100"
-                        + "00804440400601f5");
+                        "046b6579300001002dfffffadfb5522587d0ffffffffffa9ff6bdc000001017600170901000004007004000003f58000"
+                        + "0001387440700601f5");
         assertWireBytes("map element deletion",
                         viaBTree(build(builder -> builder.timestamp(2000).nowInSec(1500).row(1).appendAll("m", Collections.singletonMap("a", null)))),
-                        "046b6579300001003afffffadfb5522587d0ffffffffffa9ff6bdc000001016d012009010000043800614240400501f501"
-                        + "4004000003f538010000804440400601f5");
+                        "046b6579300001003afffffadfb5522587d0ffffffffffa9ff6bdc000001016d011e0901000004612b40700501f50170"
+                        + "04000003f580000001387440700601f5");
 
         // An update that counts no row and no tombstone is flagged empty if it is (01 after the key), and not if it
         // holds the deletion of a collection, which neither count includes as the trie update builder counts (00).
@@ -300,7 +300,7 @@ public class TriePartitionUpdateSerializerTest extends CQLTester
         assertWireBytes("collection deletion only, built",
                         viaTrieBuilder(BTreePartitionUpdate.asBTreeUpdate(build(builder -> builder.timestamp(2000).nowInSec(1500).row(1).noPrimaryKeyLivenessInfo().delete("m")))),
                         "046b65793000000000fffffadfb5522587d0ffffffffffa9ff6bdc000001016d012d0701000003000000080700010000"
-                        + "03000008f60140070000000105070000000105f738010000804045000601f6");
+                        + "03000008f60170070000000105070000000105f740800000013875000601f6");
 
         // Through the entry point the mutation path uses: the table id, then the format byte of the trie encoding.
         TriePartitionUpdate update = richUpdate();
@@ -321,8 +321,8 @@ public class TriePartitionUpdateSerializerTest extends CQLTester
         createTable("CREATE TABLE %s (k text, c int, cnt counter, PRIMARY KEY(k, c))");
         assertWireBytes("counter update",
                         viaBTree(build(builder -> builder.timestamp(2000).nowInSec(1500).row(1).add("cnt", CounterContext.instance().createUpdate(5L)))),
-                        "046b65793000010051fffffadfb5522587d00000000103636e74003a090000000100000000000000000000c00000000000"
-                        + "00000000000000000001000000000000000527004004000003f538010000804440400601f5");
+                        "046b65793000010051fffffadfb5522587d00000000103636e74003b090000000100000000000000000000c000000000"
+                        + "000000000000000000000100000000000000052720007004000003f580000001387440700601f5");
     }
 
     /**
@@ -1639,24 +1639,6 @@ public class TriePartitionUpdateSerializerTest extends CQLTester
     }
 
     /**
-     * A cell used to be written under tag 3 with its column's index and its cell path, before the cell's key in the
-     * trie was left to give them, and its bytes read as a cell of the current layout are wrong without being invalid.
-     * These are the bytes that layout wrote for the expiring row of {@link #testWireBytesArePinned}. Its cell, 03 00 02
-     * 00 00 00 00 00 00 0b, is the tag, the column's index, then the flags, the deltas of the timestamp, local deletion
-     * time and TTL, and the value; read as the current layout, it is a cell that is not expiring, with a timestamp delta
-     * of 2 and a seven-byte value. Tag 3 is no longer used, so that they are rejected.
-     */
-    @Test
-    public void testCellOfEarlierLayoutIsRejected() throws Throwable
-    {
-        createRichTable();
-        byte[] bytes = Hex.hexToBytes("046b6579300001003dfffffadfb5522587d0ffffffffffa9ff6c183c00010176001f0300020000000000000b0a00400401"
-                                      + "00000005f538010000804440400601f5");
-
-        assertCorruptionRejected(bytes, "Unknown content type tag: 3");
-    }
-
-    /**
      * A cell whose fields reach past the end of its payload, and so leave no value, is corrupt.
      */
     @Test
@@ -1896,15 +1878,14 @@ public class TriePartitionUpdateSerializerTest extends CQLTester
 
         try (DataOutputBuffer trie = new DataOutputBuffer())
         {
-            // A row's liveness (tag 04, not expiring, timestamp delta 0) in a leaf of 3 bytes, under a chain of the
-            // bytes that end a blob clustering, 00 38, written in reverse.
-            trie.write(Hex.hexToBytes("04000003" + "380041"));
-            // Sparse nodes with the children 01 and 02, whose pointers, the explicit one 00 and the implicit one, both
-            // give the node before.
+            // A row's liveness (tag 04, not expiring, timestamp delta 0) in a leaf of 3 bytes, whose code 2A stands for
+            // the bytes that end a blob clustering, 00 38.
+            trie.write(Hex.hexToBytes("040000032a"));
+            // Sparse nodes with the children 01 and 02, which both are the node before, as the distance between them is 00.
             for (int i = 0; i < 60; ++i)
-                trie.write(Hex.hexToBytes("00020180"));
+                trie.write(Hex.hexToBytes("000201a0"));
             // The separator that starts the clustering, 40, in a chain, and the root, with the partition marker.
-            trie.write(Hex.hexToBytes("4040" + "0601f5"));
+            trie.write(Hex.hexToBytes("4070" + "0601f5"));
 
             byte[] shared = withTrie(bytes, trie.toByteArray());
             withTimeLimit("deserialize", () -> assertCorruptionRejected(shared, "takes more than"));
@@ -1958,9 +1939,9 @@ public class TriePartitionUpdateSerializerTest extends CQLTester
 
         // The deletion branch: in a leaf of 8 bytes, the marker that opens a range deletion (tag 07, no left side, a
         // right side with timestamp and local deletion time deltas 0 and the kind RANGE, no point deletion and no level
-        // marker), under a chain of the inclusive start bound of clustering 5, 40 80000005 20, written in reverse. Then
+        // marker), under a chain of the inclusive start bound of clustering 5, 40 80000005 20. Then
         // the root: an empty slot for the branch's position, which is right before it, and the partition marker.
-        byte[] trie = Hex.hexToBytes("070001000001000008" + "20050000804045" + "000601f6");
+        byte[] trie = Hex.hexToBytes("070001000001000008" + "40800000052075" + "000601f6");
 
         assertCorruptionRejected(withTrie(bytes, trie), "not closed");
     }
@@ -2045,8 +2026,8 @@ public class TriePartitionUpdateSerializerTest extends CQLTester
             // The start bound of clustering 1 (40 80000001 20): a leaf opening the RANGE deletion.
             trie.write(Hex.hexToBytes("070001000001000008"));
             // A sparse node of two children, 20 and 38, with the explicit pointer 9 to the second, under a chain of
-            // 40 80000001 written in reverse.
-            trie.write(Hex.hexToBytes("09382080" + "010000804044"));
+            // 40 80000001.
+            trie.write(Hex.hexToBytes("09382080" + "408000000174"));
             // The root: an empty slot for the branch's position, right before it, and the partition marker.
             trie.write(Hex.hexToBytes("000601f6"));
 
@@ -2105,15 +2086,15 @@ public class TriePartitionUpdateSerializerTest extends CQLTester
         try (DataOutputBuffer trie = new DataOutputBuffer())
         {
             // The end bound: a leaf under the chain 60.
-            trie.write(Hex.hexToBytes("0701010001000000" + "08" + "6040"));
+            trie.write(Hex.hexToBytes("0701010001000000" + "08" + "6070"));
             // The row, a leaf of 11 bytes, then the start bound, a leaf of 8 bytes, under a sparse node of the two,
             // 20 and 38, whose explicit pointer 9 skips the start bound's leaf.
             trie.write(Hex.hexToBytes("0701000001010100020001" + "0b"));
             trie.write(Hex.hexToBytes("0700010000010000" + "08"));
             trie.write(Hex.hexToBytes("09382080"));
             // A sparse node of clusterings 1 and 2, whose explicit pointer 0x19 skips the 25 bytes of the node of 1,
-            // under the chain of 40 800000 written in reverse, and the root.
-            trie.write(Hex.hexToBytes("19020180" + "0000804043" + "000601f6"));
+            // under the chain of 40 800000, and the root.
+            trie.write(Hex.hexToBytes("19020180" + "4080000073" + "000601f6"));
 
             assertCorruptionRejected(withTrie(bytes, trie.toByteArray()), "Row level marker without one on the return path of its key");
         }

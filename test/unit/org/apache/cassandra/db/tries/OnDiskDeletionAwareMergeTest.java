@@ -23,6 +23,8 @@ import java.util.List;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
+import org.junit.After;
+import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -59,7 +61,7 @@ public class OnDiskDeletionAwareMergeTest extends DeletionAwareTestBase
         List<Object[]> list = new ArrayList<>();
         for (int bits : IntStream.rangeClosed(1, bitsNeeded).toArray())
             for (boolean deletionsAtRoot : new boolean[]{ false, true })
-                for (TrieUtil.OnDiskWriterKind kind : TrieUtil.MAIN_ON_DISK_WRITER_KINDS)
+                for (TrieUtil.OnDiskWriterKind kind : TrieUtil.withCompact(TrieUtil.MAIN_ON_DISK_WRITER_KINDS))
                     list.add(new Object[]{ bits, deletionsAtRoot, kind });
         return list;
     }
@@ -70,6 +72,18 @@ public class OnDiskDeletionAwareMergeTest extends DeletionAwareTestBase
     /// The node writer the tries are serialized with, and the kind of output it writes to.
     @Parameterized.Parameter(2)
     public TrieUtil.OnDiskWriterKind kind = TrieUtil.IMMEDIATE;
+
+    @Before
+    public void useNodes()
+    {
+        TrieUtil.useNodesOf(kind);
+    }
+
+    @After
+    public void useDefaultNodes()
+    {
+        TrieUtil.useNodesOf(TrieUtil.IMMEDIATE);
+    }
 
     @BeforeClass
     public static void setUpOnDisk()

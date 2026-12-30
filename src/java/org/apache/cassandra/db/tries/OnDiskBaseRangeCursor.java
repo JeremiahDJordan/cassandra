@@ -162,7 +162,7 @@ abstract class OnDiskBaseRangeCursor<S extends RangeState<S>> extends OnDiskCurs
         int code = currentFullNodeCode;
         while (true)
         {
-            OnDiskReadNodeType type = OnDiskReadNodeType.selectNodeImpl(code);
+            OnDiskReadNodeType type = nodeType(code);
             S content = type.getContent(reader, direction, code, postCodePos);
             if (content != null)
                 return content;

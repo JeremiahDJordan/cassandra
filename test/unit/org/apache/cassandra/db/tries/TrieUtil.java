@@ -53,6 +53,7 @@ import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.io.util.File;
+import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.io.util.Rebufferer;
 import org.apache.cassandra.io.util.RebuffererFactory;
 import org.apache.cassandra.io.util.WrappingRebufferer;
@@ -928,8 +929,23 @@ public class TrieUtil
         }
     }
 
+    /// Whether the serializers and deserializers of the tests use the compact nodes. Set by the tests that run with
+    /// [#COMPACT], see [#useNodesOf].
+    static boolean compactNodes;
+
+    static void useNodesOf(OnDiskWriterKind kind)
+    {
+        compactNodes = kind == COMPACT;
+    }
+
     static class IntegerSerDe implements OnDiskTrieWriter.DataSerializer<Integer>, OnDiskCursor.DataDeserializer<Integer>
     {
+        @Override
+        public boolean isCompact()
+        {
+            return TrieUtil.compactNodes;
+        }
+
         @Override
         public void serialize(DataOutputPlus out, Integer value) throws IOException
         {
@@ -946,6 +962,12 @@ public class TrieUtil
 
     static class StringSerDe implements OnDiskTrieWriter.DataSerializer<String>, OnDiskCursor.DataDeserializer<String>
     {
+        @Override
+        public boolean isCompact()
+        {
+            return TrieUtil.compactNodes;
+        }
+
         @Override
         public void serialize(DataOutputPlus out, String value) throws IOException
         {
@@ -964,6 +986,12 @@ public class TrieUtil
 
     static class RangeSerDe implements OnDiskTrieWriter.DataSerializer<TestRangeState>, OnDiskCursor.DataDeserializer<TestRangeState>
     {
+        @Override
+        public boolean isCompact()
+        {
+            return TrieUtil.compactNodes;
+        }
+
         @Override
         public void serialize(DataOutputPlus out, TestRangeState value) throws IOException
         {
@@ -1089,6 +1117,16 @@ public class TrieUtil
                                                                               pageAware(64),
                                                                               pageAware(32));
 
+    /// The immediate writer with compact nodes.
+    public static final OnDiskWriterKind COMPACT = new OnDiskWriterKind("COMPACT", OnDiskNodeWriter.Type.IMMEDIATE, 0);
+
+    public static List<OnDiskWriterKind> withCompact(List<OnDiskWriterKind> kinds)
+    {
+        List<OnDiskWriterKind> all = new ArrayList<>(kinds);
+        all.add(COMPACT);
+        return all;
+    }
+
     /// Serializes the trie in memory with the given kind of writer and returns a trie that reads it back.
     public static <T> OnDiskTrie<T> onDiskRoundtrip(Trie<T> trie, boolean isOrdered, OnDiskTrieWriter.DataSerializer<T> serializer, OnDiskCursor.DataDeserializer<T> deserializer, OnDiskWriterKind kind)
     {
@@ -1129,10 +1167,16 @@ public class TrieUtil
         return kinds.stream().map(kind -> new Object[]{ kind }).collect(Collectors.toList());
     }
 
+    /// A new temporary file for a trie, deleted when the JVM exits.
+    static File tempFile(String prefix)
+    {
+        return FileUtils.createDeletableTempFile(prefix, ".trie");
+    }
+
     /// Puts what was written to the given output in a new temporary file.
     public static File toFile(DataOutputBuffer out) throws IOException
     {
-        File file = new File(java.io.File.createTempFile("ondisk", ".trie"));
+        File file = tempFile("ondisk");
         java.nio.file.Files.write(file.toPath(), out.toByteArray());
         return file;
     }
@@ -1182,7 +1226,7 @@ public class TrieUtil
     {
         try
         {
-            File file = OnDiskTrieWriter.write(trie, isOrdered, serializer, new File(java.io.File.createTempFile("intersection", ".trie")));
+            File file = OnDiskTrieWriter.write(trie, isOrdered, serializer, tempFile("intersection"));
             return FileTries.open(file, deserializer, isOrdered);
         }
         catch (IOException e)
@@ -1200,7 +1244,7 @@ public class TrieUtil
     {
         try
         {
-            File file = OnDiskTrieWriter.write(trie, serializer, new File(java.io.File.createTempFile("intersection", ".trie")));
+            File file = OnDiskTrieWriter.write(trie, serializer, tempFile("intersection"));
             return FileTries.openRange(file, deserializer);
         }
         catch (IOException e)

@@ -21,6 +21,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 import com.google.common.base.Predicates;
+import org.junit.After;
 import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Test;
@@ -61,10 +62,16 @@ public class OnDiskDeletionAwareTailTrieTest extends DeletionAwareTailTrieTest
     @Parameterized.Parameter
     public TrieUtil.OnDiskWriterKind kind = TrieUtil.IMMEDIATE;
 
+    @After
+    public void useDefaultNodes()
+    {
+        TrieUtil.useNodesOf(TrieUtil.IMMEDIATE);
+    }
+
     @Parameterized.Parameters(name = "{0}")
     public static List<Object[]> kinds()
     {
-        return TrieUtil.asParameters(TrieUtil.ON_DISK_WRITER_KINDS);
+        return TrieUtil.asParameters(TrieUtil.withCompact(TrieUtil.ON_DISK_WRITER_KINDS));
     }
 
     OnDiskDeletionAwareTrie<String, TestRangeState> onDisk;
@@ -79,6 +86,7 @@ public class OnDiskDeletionAwareTailTrieTest extends DeletionAwareTailTrieTest
     @Before
     public void writeAndRead() throws IOException
     {
+        TrieUtil.useNodesOf(kind);
         DataOutputBuffer out = kind.newOutput();
         OnDiskDeletionAwareTrieWriter.write(trie, STRING_SERDE, RANGE_SERDE, out, kind.nodeWriterType);
         onDisk = OnDiskDeletionAwareTrie.open(out.asNewBuffer(), STRING_SERDE, RANGE_SERDE, VERSION, -1);

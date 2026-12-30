@@ -37,13 +37,66 @@ import org.apache.cassandra.io.util.SequentialWriter;
 /// so part of the trie may have been written by then.
 public class OnDiskTrieWriter<T> extends OnDiskBaseTrieWriter<T>
 {
-    public interface DataSerializer<T>
+    /// What the serializers and the deserializers of a trie say about its nodes, as nothing in the trie does.
+    public interface NodeFormat
+    {
+        /// Whether the trie has the compact nodes of [OnDiskCompactNodes], which only [OnDiskNodeWriterPageAware] cannot write.
+        default boolean isCompact()
+        {
+            return false;
+        }
+    }
+
+    public interface DataSerializer<T> extends NodeFormat
     {
         /// Writes `value` to `out`. The writer takes the content's length from how far `out` moved.
         ///
         /// Note: Implementations cannot assume that `out` is the file the trie is written to. In particular, its
         /// position will likely be different from the position where the content ends up in the file.
         void serialize(DataOutputPlus out, T value) throws IOException;
+
+        /// Tells the serializer that the writer was given `value` and will next be given what is below it, in whose
+        /// serialization `value` can then be used. A writer in ascending order serializes `value` before that, unless
+        /// this returns true, which it can if `value` stays as it is until then. The others serialize it after that in
+        /// any case.
+        default boolean startBranch(T value)
+        {
+            return false;
+        }
+
+        /// Writes the content of a leaf of a trie with compact nodes. If it starts with [OnDiskCompactNodes#OMITTED_BYTE],
+        /// this can leave that out and return true. The reader then gives the rest to
+        /// [OnDiskCursor.DataDeserializer#deserialize(int, org.apache.cassandra.io.util.DataInputPlus, int)].
+        default boolean serializeLeaf(DataOutputPlus out, T value) throws IOException
+        {
+            serialize(out, value);
+            return false;
+        }
+
+        /// `serializer` for a trie with compact nodes.
+        static <T> DataSerializer<T> compact(DataSerializer<T> serializer)
+        {
+            return new DataSerializer<>()
+            {
+                @Override
+                public void serialize(DataOutputPlus out, T value) throws IOException
+                {
+                    serializer.serialize(out, value);
+                }
+
+                @Override
+                public boolean startBranch(T value)
+                {
+                    return serializer.startBranch(value);
+                }
+
+                @Override
+                public boolean isCompact()
+                {
+                    return true;
+                }
+            };
+        }
     }
 
     /// Create a writer of tries of the given content style that writes each node as soon as it is complete.

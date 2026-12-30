@@ -66,6 +66,15 @@ public interface RebuffererFactory extends ReaderFileProxy
     }
 
     /**
+     * Returns true when rebufferers returned by {@link #instantiateRebufferer(boolean)} for {@code isScan} satisfy
+     * {@link Rebufferer#supportsConcurrentHolders()}.
+     */
+    default boolean supportsConcurrentHolders(boolean isScan)
+    {
+        return false;
+    }
+
+    /**
      * If the {@link Rebufferer} created by this factory rebuffered in "chunks" of a fixed size, the size (> 0) of those
      * chunks. Otherwise, this should return a value <= 0.
      */

@@ -21,6 +21,8 @@ import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
 
+import javax.annotation.Nullable;
+
 import org.apache.cassandra.io.util.ByteBufferRebufferer;
 import org.apache.cassandra.io.util.RebuffererFactory;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
@@ -101,10 +103,17 @@ implements DeletionAwareTrie<T, D>
     /// once.
     public void validate(ContentChecker<T, D> checker) throws IOException
     {
+        validate(checker, sizeInBytes());
+    }
+
+    /// As above, for a trie that takes up `size` bytes of what it is read from.
+    public void validate(ContentChecker<T, D> checker, long size) throws IOException
+    {
         if (root == 0)
             return;
-        // A return-path position can present a payload without a node of its own, hence twice the length.
-        long maxWork = 2 * sizeInBytes();
+        // A return-path position can present a payload without a node of its own, hence twice the length. A compact leaf of one
+        // byte can also have two transitions that take no space.
+        long maxWork = (deserializer.isCompact() ? 4 : 2) * size;
         long work = 0;
         byte[] key = new byte[32];
         // The length of the key the walk has kept since the last content: it goes down as the walk moves to a new byte
@@ -129,7 +138,7 @@ implements DeletionAwareTrie<T, D>
                 if (branchRoot >= 0)
                 {
                     checker.deletionBranch(key, depth);
-                    try (OnDiskRangeCursor<D> branch = new OnDiskRangeCursor<>(deletionDeserializer, rebuffererFactory, byteComparableVersion,
+                    try (OnDiskRangeCursor<D> branch = new OnDiskRangeCursor<>(deletionDeserializer.forBranchOf(content), rebuffererFactory, byteComparableVersion,
                                                                                Direction.FORWARD, branchRoot))
                     {
                         long branchPosition = branch.encodedPosition();
@@ -206,10 +215,10 @@ implements DeletionAwareTrie<T, D>
             throw new IOException("Corrupt serialized trie: key out of order at depth " + depth);
     }
 
-    private void checkWork(long work, long maxWork) throws IOException
+    private static void checkWork(long work, long maxWork) throws IOException
     {
         if (work > maxWork)
-            throw new IOException("Corrupt serialized trie: walk of a trie of " + sizeInBytes() + " bytes takes more than " + maxWork + " steps");
+            throw new IOException("Corrupt serialized trie: walk of a trie takes more than " + maxWork + " steps");
     }
 
     /// `key` with the byte at depth `depth` set to `b`, grown if it is too short.
@@ -219,16 +228,6 @@ implements DeletionAwareTrie<T, D>
             key = Arrays.copyOf(key, Math.max(depth, key.length * 2));
         key[depth - 1] = (byte) b;
         return key;
-    }
-
-    /// Returns the on-disk root node position of a tail trie returned by an on-disk cursor, or `-1` if unavailable.
-    public static long tailRootNodePosition(DeletionAwareTrie<?, ?> trie)
-    {
-        if (trie instanceof OnDiskDeletionAwareCursor.OnDiskTailTrie)
-            return ((OnDiskDeletionAwareCursor.OnDiskTailTrie<?, ?>) trie).rootNodePosition();
-        if (trie instanceof OnDiskDeletionAwareTrie)
-            return ((OnDiskDeletionAwareTrie<?, ?>) trie).root;
-        return -1L;
     }
 
     /// Open a trie that is already fully in memory — a commit-log record or a message payload —
@@ -245,5 +244,117 @@ implements DeletionAwareTrie<T, D>
     {
         return new OnDiskDeletionAwareTrie<>(new ByteBufferRebufferer(buffer), contentDeserializer, deletionDeserializer,
                                              version, root);
+    }
+
+    /// Result of [#openAtRoot()]: carries the trie, the content of its root, and the still-open cursor positioned there so a
+    /// forward walk can reuse its active rebufferer buffer without re-reading the chunk. Callers must close this object if
+    /// [#claimForwardCursor()] is not called.
+    public static final class PositionedTail<T, D extends RangeState<D>> implements AutoCloseable
+    {
+        public final DeletionAwareTrie<T, D> tailTrie;
+        @Nullable
+        public final T rootContent;
+        @Nullable
+        private OnDiskDeletionAwareCursor<T, D> cursor;
+
+        PositionedTail(DeletionAwareTrie<T, D> tailTrie,
+                       @Nullable T rootContent,
+                       @Nullable OnDiskDeletionAwareCursor<T, D> cursor)
+        {
+            this.tailTrie = tailTrie;
+            this.rootContent = rootContent;
+            this.cursor = cursor;
+        }
+
+        /// The open cursor, still positioned at the root of the tail and owned by this object, or `null` if unavailable.
+        @Nullable
+        public OnDiskCursor<T> cursor()
+        {
+            return cursor;
+        }
+
+        /// A forward cursor over the deletion branch of the root, which the caller must close.
+        public RangeCursor<D> deletions()
+        {
+            RangeCursor<D> branch = cursor.deletionBranchCursor(Direction.FORWARD);
+            return branch != null ? branch : RangeCursor.empty(Direction.FORWARD, cursor.byteComparableVersion());
+        }
+
+        @Override
+        public void close()
+        {
+            OnDiskDeletionAwareCursor<T, D> c = this.cursor;
+            if (c != null)
+            {
+                this.cursor = null;
+                c.close();
+            }
+        }
+    }
+
+    /// Goes through tries that are in the same file, by the positions of their roots.
+    public static final class RootReader<T, D extends RangeState<D>> implements AutoCloseable
+    {
+        private final RebuffererFactory rebuffererFactory;
+        private final OnDiskCursor.DataDeserializer<T> contentDeserializer;
+        private final OnDiskCursor.DataDeserializer<D> deletionDeserializer;
+        private final ByteComparable.Version byteComparableVersion;
+        @Nullable
+        private OnDiskDeletionAwareCursor<T, D> cursor;
+
+        public RootReader(RebuffererFactory rebuffererFactory,
+                          OnDiskCursor.DataDeserializer<T> contentDeserializer,
+                          OnDiskCursor.DataDeserializer<D> deletionDeserializer,
+                          ByteComparable.Version byteComparableVersion)
+        {
+            this.rebuffererFactory = rebuffererFactory;
+            this.contentDeserializer = contentDeserializer;
+            this.deletionDeserializer = deletionDeserializer;
+            this.byteComparableVersion = byteComparableVersion;
+        }
+
+        /// Moves to the trie whose root is at `root`.
+        public void moveTo(long root)
+        {
+            if (cursor != null)
+            {
+                cursor.moveToTrie(root);
+                return;
+            }
+            cursor = new OnDiskDeletionAwareCursor<>(contentDeserializer, deletionDeserializer, rebuffererFactory,
+                                                     byteComparableVersion, Direction.FORWARD, root);
+            cursor.isReused = true;
+        }
+
+        /// The content of the root of the current trie.
+        @Nullable
+        public T rootContent()
+        {
+            return cursor.content();
+        }
+
+        /// The live content at `path` in the current trie, or null. This moves away from the root, so only
+        /// [#moveTo] can be called next.
+        @Nullable
+        public T get(ByteComparable path)
+        {
+            return cursor.descendAlong(path.asComparableBytes(byteComparableVersion)) ? cursor.content() : null;
+        }
+
+        /// The current trie, which can be read after this reader has moved on or is closed.
+        public DeletionAwareTrie<T, D> trie()
+        {
+            return cursor.snapshotTailTrieWithContent();
+        }
+
+        @Override
+        public void close()
+        {
+            if (cursor != null)
+            {
+                cursor.releaseBuffers();
+                cursor = null;
+            }
+        }
     }
 }
