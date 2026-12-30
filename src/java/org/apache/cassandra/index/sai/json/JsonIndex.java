@@ -32,6 +32,7 @@ import java.util.function.ToLongFunction;
 import javax.annotation.Nullable;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.cql3.statements.schema.IndexTarget;
 import org.apache.cassandra.db.CassandraWriteContext;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ClusteringComparator;
@@ -131,6 +132,14 @@ public class JsonIndex extends AbstractJsonIndex implements AttachedIndex, KeyFi
         super(baseCfs, metadata);
         this.compression = compression(metadata.options);
         this.group = new JsonIndexGroup(baseCfs, this);
+    }
+
+    /**
+     * @return whether the index has the rows of the table as documents. Its segments keep the values of a column that is dropped
+     */
+    public static boolean isOfRows(IndexMetadata index)
+    {
+        return JsonIndex.class.getName().equals(index.getIndexClassName()) && index.options.get(IndexTarget.TARGET_OPTION_NAME).isEmpty();
     }
 
     public static Map<String, String> validateOptions(Map<String, String> options, TableMetadata table)

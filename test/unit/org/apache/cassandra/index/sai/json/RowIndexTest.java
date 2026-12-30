@@ -1504,6 +1504,37 @@ public class RowIndexTest extends JsonIndexTester
     }
 
     /**
+     * The segments of an index would still have the old values of a column that comes back.
+     */
+    @Test
+    public void testDroppedColumns() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int, v vector<float, 2>)");
+        disableCompaction();
+        execute("INSERT INTO %s (id, a, b, v) VALUES (1, 1, 1, [1, 1])");
+        flush();
+        alterTable("ALTER TABLE %s DROP b");
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        assertInvalidMessage("Cannot drop column a because it has dependent secondary indexes (" + index + ')', "ALTER TABLE %s DROP a");
+        assertInvalidMessage("Cannot drop column a because it has dependent secondary indexes (" + index + ')', "ALTER TABLE %s DROP IF EXISTS a");
+        // the index doesn't have its values
+        alterTable("ALTER TABLE %s DROP v");
+        for (String column : new String[]{ "b int", "v vector<float, 2>" })
+        {
+            String message = "Cannot re-add previously dropped column '" + column.charAt(0) + "' while the index " + index + " exists";
+            assertInvalidMessage(message, "ALTER TABLE %s ADD " + column);
+            assertInvalidMessage(message, "ALTER TABLE %s ADD IF NOT EXISTS " + column);
+        }
+
+        dropIndex("DROP INDEX %s." + index);
+        alterTable("ALTER TABLE %s ADD b int");
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        assertRows(search("{\"filter\": {\"a\": 1, \"b\": {\"$exists\": false}}}"), row(1));
+        execute("UPDATE %s SET b = 2 WHERE id = 1");
+        beforeAndAfterFlush(() -> assertRows(search("{\"filter\": {\"b\": 2}}"), row(1)));
+    }
+
+    /**
      * What a restart does with a damaged list, and what is left of them after a drop.
      */
     @Test
