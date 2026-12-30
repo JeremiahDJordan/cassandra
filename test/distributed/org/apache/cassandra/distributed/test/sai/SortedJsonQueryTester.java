@@ -69,7 +69,10 @@ public abstract class SortedJsonQueryTester extends JsonIndexTestBase
     {
         return Cluster.build(nodes)
                       .withTokenCount(tokens)
-                      .withConfig(config -> config.with(Feature.GOSSIP, Feature.NETWORK).set("hinted_handoff_enabled", false))
+                      .withConfig(config -> config.with(Feature.GOSSIP, Feature.NETWORK)
+                                                  .set("dynamic_snitch", false)
+                                                  .set("dynamic_snitch_badness_threshold", Double.MAX_VALUE)
+                                                  .set("hinted_handoff_enabled", false))
                       .start();
     }
 
