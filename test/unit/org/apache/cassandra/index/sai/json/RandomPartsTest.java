@@ -25,6 +25,7 @@ import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 
@@ -42,6 +43,7 @@ import org.apache.cassandra.inject.InvokePointBuilder;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.concurrent.ImmediateFuture;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -53,6 +55,7 @@ public class RandomPartsTest extends JsonIndexTester
 {
     private static final long SECONDS = 20;
     private static final int IDS = 40;
+    private static final int MAX_TIME = 9;
     private static final int SEARCHES = 250;
 
     private static final int MAX_LIMIT = 5000;
@@ -85,6 +88,9 @@ public class RandomPartsTest extends JsonIndexTester
     private TreeSet<String> columnsUsed;
     /** What the index keeps for a sort or a missing value is used by later searches of the same kind. */
     private final List<String> filters = new ArrayList<>();
+    private boolean purges;
+    /** The times of the writes are after this. An older one could come back to life by a purge, which the other table doesn't have. */
+    private int purgedUpTo;
     private final List<String> sorts = new ArrayList<>();
 
     private CompletableFuture<Void> flushSlowly() throws Throwable
@@ -110,6 +116,7 @@ public class RandomPartsTest extends JsonIndexTester
         DividedRows.minMatches = 4096;
         SharedRows.rowsOfAPart = 1 << 18;
         DividedRows.stepsOfWalkPerLookUp = 8;
+        JsonIndexGroup.areListsMadeWithFlushes = true;
         ConditionChoice.readsWithoutIndex = -1;
         RandomRowIndexTest.setBatches(false);
     }
@@ -151,6 +158,10 @@ public class RandomPartsTest extends JsonIndexTester
         columnsUsed = null;
         filters.clear();
         sorts.clear();
+        purges = random.nextBoolean();
+        purgedUpTo = 0;
+        // the lists can miss an sstable until the background brings them up to it
+        JsonIndexGroup.areListsMadeWithFlushes = random.nextBoolean();
         if (hasFewColumns)
         {
             List<String> all = new ArrayList<>(List.of(COLUMNS));
@@ -173,7 +184,7 @@ public class RandomPartsTest extends JsonIndexTester
         String whole = KEYSPACE + '.' + createTable("CREATE TABLE %s" + columns);
         disableCompaction();
         String wholeIndex = createIndex("CREATE CUSTOM INDEX ON %s" + options);
-        String parts = KEYSPACE + '.' + createTable("CREATE TABLE %s" + columns);
+        String parts = KEYSPACE + '.' + createTable("CREATE TABLE %s" + columns + " WITH gc_grace_seconds = " + (purges ? 0 : 864000));
         disableCompaction();
         index = createIndex("CREATE CUSTOM INDEX ON %s" + options);
 
@@ -205,8 +216,12 @@ public class RandomPartsTest extends JsonIndexTester
                 }
                 if (round < rounds - 1 || random.nextBoolean())
                 {
+                    // the results of both are written at the same time
+                    Future<?> compaction = random.nextInt(4) == 0 ? compactSome() : null;
                     flush();
-                    addStep(steps, "-- flush");
+                    if (compaction != null)
+                        FBUtilities.waitOnFuture(compaction);
+                    addStep(steps, compaction == null ? "-- flush" : "-- flush and compact some");
                 }
                 if (random.nextBoolean())
                 {
@@ -215,9 +230,9 @@ public class RandomPartsTest extends JsonIndexTester
                     waitForSkippedParts();
                     addStep(steps, "-- searches");
                 }
-                if (random.nextInt(6) == 0)
+                if (random.nextInt(purges ? 2 : 6) == 0)
                 {
-                    compactSome();
+                    FBUtilities.waitOnFuture(compactSome());
                     addStep(steps, "-- compact some");
                 }
                 else if (random.nextInt(12) == 0 && getCurrentColumnFamilyStore().getLiveSSTables().size() <= 4)
@@ -275,21 +290,22 @@ public class RandomPartsTest extends JsonIndexTester
         String expression = '{' + (filter == null ? "" : "\"filter\": " + filter) + (filter == null || sort == null ? "" : ", ") + (sort == null ? "" : "\"sort\": {" + sort + '}') + '}';
         int limit = isRanked ? 1000 : random.nextInt(3) == 0 ? 1 + random.nextInt(8) : MAX_LIMIT;
         int pageSize = isRanked ? MAX_LIMIT : PAGE_SIZES[random.nextInt(PAGE_SIZES.length)];
+        String where = random.nextInt(4) == 0 ? keys() : "";
         List<Integer> expected;
         try
         {
-            expected = ids(whole, wholeIndex, expression, limit, MAX_LIMIT);
+            expected = ids(whole, wholeIndex, where, expression, limit, MAX_LIMIT);
         }
         catch (InvalidQueryException e)
         {
             // some combinations aren't supported
             return;
         }
-        String search = "seed " + seed + ": " + expression + " limit " + limit + " in pages of " + pageSize;
+        String search = "seed " + seed + ": " + where + expression + " limit " + limit + " in pages of " + pageSize;
         List<Integer> found;
         try
         {
-            found = ids(parts, index, expression, limit, pageSize);
+            found = ids(parts, index, where, expression, limit, pageSize);
         }
         catch (Throwable t)
         {
@@ -313,14 +329,33 @@ public class RandomPartsTest extends JsonIndexTester
                 message.append('\n').append(String.join("; ", steps.getOrDefault(id, List.of())));
             throw new AssertionError(message);
         }
-        if (filter != null && !isRanked && limit == MAX_LIMIT)
+        if (filter != null && !isRanked && limit == MAX_LIMIT && where.isEmpty())
             assertThat(execute("SELECT count(*) FROM " + parts + " WHERE expr(" + index + ", ?)", expression).one().getLong("count")).as(search).isEqualTo(expected.size());
     }
 
-    private List<Integer> ids(String table, String index, String expression, int limit, int pageSize) throws Throwable
+    /**
+     * Searches of some keys don't see all sstables, and use what others have found out.
+     */
+    private String keys()
+    {
+        long token = random.nextLong();
+        switch (random.nextInt(4))
+        {
+            case 0:
+                return "id = " + random.nextInt(IDS) + " AND ";
+            case 1:
+                return "id IN (" + random.nextInt(IDS) + ", " + random.nextInt(IDS) + ") AND ";
+            case 2:
+                return "token(id) > " + token + " AND ";
+            default:
+                return "token(id) > " + token + " AND token(id) <= " + Math.max(token, token + (1L << 58)) + " AND ";
+        }
+    }
+
+    private List<Integer> ids(String table, String index, String where, String expression, int limit, int pageSize) throws Throwable
     {
         List<Integer> ids = new ArrayList<>();
-        for (com.datastax.driver.core.Row row : executeNetWithPaging("SELECT id FROM " + table + " WHERE expr(" + index + ", ?) LIMIT " + limit, pageSize, expression))
+        for (com.datastax.driver.core.Row row : executeNetWithPaging("SELECT id FROM " + table + " WHERE " + where + "expr(" + index + ", ?) LIMIT " + limit, pageSize, expression))
             ids.add(row.getInt("id"));
         return ids;
     }
@@ -341,7 +376,7 @@ public class RandomPartsTest extends JsonIndexTester
         }
     }
 
-    private void compactSome()
+    private Future<?> compactSome()
     {
         ColumnFamilyStore table = getCurrentColumnFamilyStore();
         List<Descriptor> some = new ArrayList<>();
@@ -350,13 +385,16 @@ public class RandomPartsTest extends JsonIndexTester
             if (random.nextBoolean())
                 some.add(sstable.descriptor);
         }
-        if (!some.isEmpty())
-            FBUtilities.waitOnFuture(CompactionManager.instance.submitUserDefined(table, some, CompactionManager.NO_GC));
+        if (some.isEmpty())
+            return ImmediateFuture.success(null);
+        if (purges)
+            purgedUpTo += MAX_TIME;
+        return CompactionManager.instance.submitUserDefined(table, some, purges ? FBUtilities.nowInSeconds() + 100 : CompactionManager.NO_GC);
     }
 
     private String write()
     {
-        String at = " USING TIMESTAMP " + (1 + random.nextInt(9));
+        String at = " USING TIMESTAMP " + (purgedUpTo + 1 + random.nextInt(MAX_TIME));
         if (random.nextInt(14) == 0)
             return "DELETE FROM #T" + at + " WHERE id = ";
         if (random.nextInt(14) == 0)

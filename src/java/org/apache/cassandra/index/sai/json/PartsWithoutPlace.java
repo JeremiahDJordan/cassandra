@@ -54,6 +54,8 @@ final class PartsWithoutPlace
     static final class Cache
     {
         private static final int MAX_SORTS = 16;
+        /** Beside the lists themselves, for an index. */
+        private static final long MAX_BYTES_FOUND = Runtime.getRuntime().maxMemory() / 64;
         /** The lists of a sort that isn't used for so long aren't kept up any more. */
         private static final long MAX_UNUSED_NANOS = TimeUnit.HOURS.toNanos(1);
 
@@ -68,11 +70,23 @@ final class PartsWithoutPlace
 
         private final List<Set<String>> goneMeanwhile = new ArrayList<>();
 
+        /**
+         * @return without a place among those that are kept up, unless it has one or gets it with {@link PartsWithoutPlace#want}
+         */
         synchronized PartsWithoutPlace get(Sort sort)
         {
-            PartsWithoutPlace parts = bySort.computeIfAbsent(sort, PartsWithoutPlace::new);
+            PartsWithoutPlace parts = bySort.get(sort);
+            if (parts == null)
+                return new PartsWithoutPlace(sort, this);
             parts.usedAt = nanoTime();
             return parts;
+        }
+
+        private synchronized void want(PartsWithoutPlace parts)
+        {
+            PartsWithoutPlace kept = bySort.computeIfAbsent(parts.sort, key -> parts);
+            kept.usedAt = nanoTime();
+            kept.isWanted = !kept.isTooLong;
         }
 
         /**
@@ -149,6 +163,17 @@ final class PartsWithoutPlace
             parts.lists = lists;
         }
 
+        /**
+         * @return whether searches have found so much that they go on without the lists, until these are made again
+         */
+        synchronized boolean isFull()
+        {
+            long bytes = 0;
+            for (PartsWithoutPlace parts : bySort.values())
+                bytes += parts.lists == null ? 0 : Integer.BYTES * parts.lists.found.count();
+            return bytes > MAX_BYTES_FOUND;
+        }
+
         synchronized long bytes()
         {
             long bytes = 0;
@@ -206,7 +231,7 @@ final class PartsWithoutPlace
     static final class InMemory
     {
         /** Ascending. */
-        private int[] rows = NONE;
+        private volatile int[] rows = NONE;
         /** For the ranges of a search, up to where it has looked. */
         private final Map<List<AbstractBounds<PartitionPosition>>, Integer> ends = lastUsed();
         /** For a filter, as a row can have all else that it needs in one segment, whose list doesn't have it then. */
@@ -215,6 +240,18 @@ final class PartsWithoutPlace
         int end(List<AbstractBounds<PartitionPosition>> ranges)
         {
             return ends.getOrDefault(ranges, 0);
+        }
+
+        /**
+         * A search with the lists before can still add rows to this one, by what its older view has.
+         */
+        synchronized InMemory copy()
+        {
+            InMemory copy = new InMemory();
+            copy.rows = rows;
+            copy.ends.putAll(ends);
+            copy.onDisk.addAll(onDisk);
+            return copy;
         }
 
         void add(int[] added, List<AbstractBounds<PartitionPosition>> ranges, int end)
@@ -251,6 +288,8 @@ final class PartsWithoutPlace
     {
         /** By {@link SSTableSegment#key}. */
         private final Map<String, int[]> parts = new HashMap<>();
+        /** Read without the lock of the rows. */
+        private volatile long count;
 
         int[] of(SSTableSegment segment)
         {
@@ -265,20 +304,20 @@ final class PartsWithoutPlace
             return parts.containsKey(segment.key());
         }
 
+        private void addAll(PartsOnDisk other)
+        {
+            parts.putAll(other.parts);
+            count = other.count;
+        }
+
         /**
          * @param added ascending
          */
         void add(SSTableSegment segment, int[] added)
         {
+            int before = of(segment).length;
             parts.merge(segment.key(), added, PartsWithoutPlace::merge);
-        }
-
-        private long count()
-        {
-            long count = 0;
-            for (int[] ofSegment : parts.values())
-                count += ofSegment.length;
-            return count;
+            count += of(segment).length - before;
         }
     }
 
@@ -290,38 +329,6 @@ final class PartsWithoutPlace
         final IntArrayList rows = new IntArrayList();
         int end;
         final PartsOnDisk onDisk = new PartsOnDisk();
-
-        private long count()
-        {
-            return rows.size() + onDisk.count();
-        }
-    }
-
-    /**
-     * A shard or a segment, as a search in some ranges sees it.
-     */
-    private static final class SourceInRanges
-    {
-        private final Object source;
-        private final List<AbstractBounds<PartitionPosition>> ranges;
-
-        private SourceInRanges(Object source, List<AbstractBounds<PartitionPosition>> ranges)
-        {
-            this.source = source;
-            this.ranges = ranges;
-        }
-
-        @Override
-        public boolean equals(Object other)
-        {
-            return other instanceof SourceInRanges && source == ((SourceInRanges) other).source && ranges.equals(((SourceInRanges) other).ranges);
-        }
-
-        @Override
-        public int hashCode()
-        {
-            return System.identityHashCode(source);
-        }
     }
 
     /**
@@ -331,23 +338,25 @@ final class PartsWithoutPlace
     {
         /** For each segment, by its {@link SSTableSegment#key}, the first row of each run of the parts and the one after its last. */
         private final Map<String, int[]> onDisk;
-        private final Map<MemtableDocuments.Shard, InMemory> inMemory;
-        /** For a filter. */
-        private final Map<SourceInRanges, Changes> changes;
+        private final Found found;
         /** A search whose view is older doesn't know all that the lists do. */
         final long madeAt;
+        private final long countOnDisk;
 
         Lists(Map<String, int[]> onDisk)
         {
-            this(onDisk, new WeakHashMap<>(), lastUsed(), nanoTime());
+            this(onDisk, new Found(), nanoTime());
         }
 
-        private Lists(Map<String, int[]> onDisk, Map<MemtableDocuments.Shard, InMemory> inMemory, Map<SourceInRanges, Changes> changes, long madeAt)
+        private Lists(Map<String, int[]> onDisk, Found found, long madeAt)
         {
             this.onDisk = onDisk;
-            this.inMemory = inMemory;
-            this.changes = changes;
+            this.found = found;
             this.madeAt = madeAt;
+            long count = 0;
+            for (int[] runs : onDisk.values())
+                count += runs.length;
+            this.countOnDisk = count;
         }
 
         /**
@@ -386,60 +395,98 @@ final class PartsWithoutPlace
         /**
          * @param onDisk of segments with the same data
          */
-        synchronized Lists withSame(Map<String, int[]> onDisk)
+        Lists withSame(Map<String, int[]> onDisk)
         {
-            return new Lists(onDisk, inMemory, changes, madeAt);
+            return new Lists(onDisk, found, madeAt);
         }
 
         /**
          * @param onDisk with those of other segments, which can have deleted what the memtables had a part of
          * @param kept the shards for which that doesn't matter
          */
-        synchronized Lists with(Map<String, int[]> onDisk, Collection<MemtableDocuments.Shard> kept)
+        Lists with(Map<String, int[]> onDisk, Collection<MemtableDocuments.Shard> kept)
         {
-            Map<MemtableDocuments.Shard, InMemory> ofShards = new WeakHashMap<>(inMemory);
-            ofShards.keySet().retainAll(kept);
-            return new Lists(onDisk, ofShards, lastUsed(), nanoTime());
+            return new Lists(onDisk, found.of(kept), nanoTime());
         }
 
-        synchronized InMemory of(MemtableDocuments.Shard shard)
+        InMemory of(MemtableDocuments.Shard shard)
         {
-            return inMemory.computeIfAbsent(shard, key -> new InMemory());
+            return found.inMemory(shard);
         }
 
         /**
          * @param source a shard, or a segment that is newer than these
          */
-        synchronized Changes changes(Object source, List<AbstractBounds<PartitionPosition>> ranges)
+        Changes changes(Object source, List<AbstractBounds<PartitionPosition>> ranges)
         {
-            return changes.computeIfAbsent(new SourceInRanges(source, ranges), key -> new Changes());
+            return found.changes(source, ranges);
         }
 
-        synchronized long bytes()
+        long bytes()
+        {
+            return Integer.BYTES * (countOnDisk + found.count());
+        }
+    }
+
+    /**
+     * What searches have found out beside the lists. Lists with the same data share it.
+     */
+    private static final class Found
+    {
+        private final Map<MemtableDocuments.Shard, InMemory> inMemory = new WeakHashMap<>();
+        /** For a filter, by a shard, or a segment that is newer than the lists. */
+        private final Map<Object, Map<List<AbstractBounds<PartitionPosition>>, Changes>> changes = new WeakHashMap<>();
+
+        synchronized Found of(Collection<MemtableDocuments.Shard> shards)
+        {
+            Found some = new Found();
+            for (MemtableDocuments.Shard shard : shards)
+            {
+                InMemory ofShard = inMemory.get(shard);
+                if (ofShard != null)
+                    some.inMemory.put(shard, ofShard.copy());
+            }
+            return some;
+        }
+
+        synchronized InMemory inMemory(MemtableDocuments.Shard shard)
+        {
+            return inMemory.computeIfAbsent(shard, key -> new InMemory());
+        }
+
+        synchronized Changes changes(Object source, List<AbstractBounds<PartitionPosition>> ranges)
+        {
+            return changes.computeIfAbsent(source, key -> lastUsed()).computeIfAbsent(ranges, key -> new Changes());
+        }
+
+        synchronized long count()
         {
             long count = 0;
-            for (int[] runs : onDisk.values())
-                count += runs.length;
             for (InMemory ofShard : inMemory.values())
-                count += ofShard.rows.length + ofShard.onDisk.count();
-            for (Changes ofSource : changes.values())
-                count += ofSource.count();
-            return Integer.BYTES * count;
+                count += ofShard.rows.length + ofShard.onDisk.count;
+            for (Map<List<AbstractBounds<PartitionPosition>>, Changes> ofSource : changes.values())
+            {
+                for (Changes ofRanges : ofSource.values())
+                    count += ofRanges.onDisk.count;
+            }
+            return count;
         }
     }
 
     private static final int[] NONE = new int[0];
 
     final Sort sort;
+    private final Cache cache;
     private volatile long usedAt;
     @Nullable
     private volatile Lists lists;
     private volatile boolean isTooLong;
     private volatile boolean isWanted;
 
-    private PartsWithoutPlace(Sort sort)
+    private PartsWithoutPlace(Sort sort, Cache cache)
     {
         this.sort = sort;
+        this.cache = cache;
     }
 
     /**
@@ -456,7 +503,7 @@ final class PartsWithoutPlace
      */
     void want()
     {
-        isWanted = !isTooLong;
+        cache.want(this);
     }
 
     /**
@@ -481,6 +528,8 @@ final class PartsWithoutPlace
      */
     static int[] without(int[] runs, int[] without)
     {
+        if (without.length == 0)
+            return runs;
         IntArrayList left = new IntArrayList();
         int other = 0;
         for (int i = 0; i < runs.length; i += 2)
@@ -498,7 +547,6 @@ final class PartsWithoutPlace
                 }
                 if (without[other] > from)
                     add(left, from, without[other]);
-                from = Math.max(from, without[other]);
                 from = Math.min(end, without[other + 1]);
             }
         }

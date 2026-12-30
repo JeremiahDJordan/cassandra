@@ -38,10 +38,13 @@ import java.util.function.Supplier;
 
 import javax.annotation.Nullable;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.Iterables;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.concurrent.LocalAwareExecutorPlus;
+import org.apache.cassandra.concurrent.SharedExecutorPool;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
@@ -131,7 +134,12 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
 
     private static final int MAX_SLEEP_FOR_COMPARISON_MILLIS = 20;
     private static final long MAX_WAIT_FOR_COMPARISON_NANOS = TimeUnit.SECONDS.toNanos(1);
-    private static final long MAX_NANOS_FOR_LISTS_OF_A_FLUSH = TimeUnit.SECONDS.toNanos(1);
+    @VisibleForTesting
+    static volatile boolean areListsMadeWithFlushes = true;
+    private static final int STEPS_BETWEEN_CHECKS_OF_COMPACTIONS = 1 << 20;
+    /** Searches don't wait for these, so they don't take the threads of the comparisons. */
+    private static final LocalAwareExecutorPlus lister = SharedExecutorPool.SHARED.newExecutor(1, "internal", "JsonIndexLists");
+    private static final long MAX_NANOS_FOR_LISTS = TimeUnit.SECONDS.toNanos(1);
     private static final long NANOS_BETWEEN_FAILED_COMPARISONS = TimeUnit.SECONDS.toNanos(10);
 
     /** Whether the segments are compared in the background, or will be. */
@@ -417,10 +425,14 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
         for (Map.Entry<Memtable, MemtableDocuments> memtable : memtables.entrySet())
         {
             if (transaction.equals(memtable.getKey().getFlushTransaction()))
+            {
+                // for all sstables of the flush
+                AtomicLong nanosLeft = new AtomicLong(MAX_NANOS_FOR_LISTS);
                 return new OperationSegments(List.of(memtable.getValue().shards), memtable.getValue(), index.compression(true), steps -> {}, writer -> {
                     segments.prepare(writer, Collections.emptySet());
-                    listSkippedParts(writer.descriptor(), Collections.emptySet(), List.of(memtable.getValue().shards));
+                    listSkippedParts(writer.descriptor(), Collections.emptySet(), List.of(memtable.getValue().shards), nanosLeft);
                 });
+            }
         }
 
         List<SegmentSource> sources = new ArrayList<>();
@@ -453,8 +465,10 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
         return new OperationSegments(sources, null, index.compression(false), steps -> {}, isForTable ? writer -> {
             segments.prepare(writer, originals);
             // others are streamed and may not get into the table
-            if (!originals.isEmpty() && keepsRows(transaction.opType()))
-                listSkippedParts(writer.descriptor(), originals, Collections.emptyList());
+            if (!originals.isEmpty() && !keepsRows(transaction.opType()))
+                withoutPlace.clear();
+            else if (!originals.isEmpty())
+                listSkippedParts(writer.descriptor(), originals, Collections.emptyList(), new AtomicLong(MAX_NANOS_FOR_LISTS));
         } : writer -> {});
     }
 
@@ -1236,7 +1250,7 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
         boolean isStarted = false;
         try
         {
-            SharedRows.comparer.execute(() -> {
+            lister.execute(() -> {
                 try
                 {
                     while (areSkippedPartsWanted && !segments.isClosed())
@@ -1307,6 +1321,24 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
         return Collections.singletonList(DataRange.allData(cfs.getPartitioner()).keyRange());
     }
 
+    /**
+     * @param snapshot that is released with the view, also if there can't be one
+     * @return a view without sstables and memtables
+     */
+    private JsonIndexView viewOf(SSTableSegments.Snapshot snapshot)
+    {
+        try
+        {
+            ColumnFamilyStore.RefViewFragment nothing = new ColumnFamilyStore.RefViewFragment(Collections.emptyList(), Collections.emptyList(), Refs.ref(Collections.emptyList()));
+            return new JsonIndexView(this, nothing, snapshot, clock.get(), nanoTime(), allRanges(), Collections.emptyMap(), Prefetches::new);
+        }
+        catch (Throwable t)
+        {
+            snapshot.release();
+            throw t;
+        }
+    }
+
     private void dropSkippedParts(Set<Descriptor> compacted)
     {
         int dropped = withoutPlace.drop(segments.keys(compacted));
@@ -1319,27 +1351,39 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
      *
      * @param originals the sstables whose place it takes, none for a flush
      * @param flushed the shards of the memtable
+     * @param nanosLeft how long a flush can take for it, or a compaction can wait for others that change the lists
      */
-    private void listSkippedParts(Descriptor descriptor, Set<Descriptor> originals, Collection<MemtableDocuments.Shard> flushed)
+    private void listSkippedParts(Descriptor descriptor, Set<Descriptor> originals, Collection<MemtableDocuments.Shard> flushed, AtomicLong nanosLeft)
     {
         if (withoutPlace.used().isEmpty())
             return;
         boolean isFlush = originals.isEmpty();
         if (!isFlush)
             dropSkippedParts(originals);
-        long end = nanoTime() + MAX_NANOS_FOR_LISTS_OF_A_FLUSH;
+        else if (!areListsMadeWithFlushes)
+            return;
+        long start = nanoTime();
+        long end = start + nanosLeft.get();
+        long[] unchecked = { 0 };
         SearchLimit work = steps -> {
             // the memtables of all tables wait for a flush
             if (isFlush && nanoTime() - end > 0)
                 throw new AbortedOperationException();
-            segments.checkStop(originals);
+            // looks at all compactions of the node
+            unchecked[0] += steps;
+            if (steps == 0 || unchecked[0] > STEPS_BETWEEN_CHECKS_OF_COMPACTIONS)
+            {
+                unchecked[0] = 0;
+                segments.checkStop(originals);
+            }
         };
         boolean isLocked = false;
         try
         {
             while (!(isLocked = listing.tryLock(isFlush ? 0 : 100, TimeUnit.MILLISECONDS)))
             {
-                if (isFlush)
+                // the background does it later
+                if (isFlush || nanoTime() - end > 0)
                     return;
                 work.spend(0);
             }
@@ -1347,9 +1391,9 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
             SSTableSegments.Snapshot snapshot = segments.takeSnapshotWith(descriptor, originals);
             if (snapshot == null)
                 return;
-            SSTableSegment added = snapshot.get(descriptor).segment;
-            try (JsonIndexView view = new JsonIndexView(this, new ColumnFamilyStore.RefViewFragment(Collections.emptyList(), Collections.emptyList(), Refs.ref(Collections.emptyList())), snapshot, clock.get(), nanoTime(), allRanges(), Collections.emptyMap(), Prefetches::new))
+            try (JsonIndexView view = viewOf(snapshot))
             {
+                SSTableSegment added = snapshot.get(descriptor).segment;
                 for (SSTableSegment segment : snapshot.all())
                     view.add(snapshot.get(segment.descriptor), null, view.ranges());
                 if (added.keys.isEmpty() || !view.findSharedRows(work) || !view.findDividedRows(work))
@@ -1372,12 +1416,13 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
         {
             Thread.currentThread().interrupt();
         }
-        catch (IOException | RuntimeException | FSError e)
+        catch (IOException | RuntimeException | FSError | AssertionError e)
         {
             noSpamLogger.warn("Can't make the lists for the sorts of the JSON index {}", name, e);
         }
         finally
         {
+            nanosLeft.addAndGet(start - nanoTime());
             if (isLocked)
                 listing.unlock();
         }
