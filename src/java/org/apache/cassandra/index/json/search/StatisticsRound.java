@@ -344,7 +344,7 @@ public class StatisticsRound
         {
             if (!requests.canAskOthers())
                 throw e;
-            Tracing.trace("A node has too many searches, asking others for the {}", question);
+            Tracing.trace("A node can't search now, asking others for the {}", question);
             failures.putAll(e.failureReasonByEndpoint);
             requests = requests.again();
             nodes = null;

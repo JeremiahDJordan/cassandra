@@ -202,7 +202,7 @@ final class PageRequests
     }
 
     /**
-     * A node with too many searches says nothing about the others, so a page is asked for once more.
+     * A node that can't search now says nothing about the others, so a page is asked for once more.
      *
      * @return whether to ask {@link #again}, which fails at once if it needs a node that has just refused a search
      */
@@ -214,11 +214,11 @@ final class PageRequests
     /**
      * The page can ask twice even when the statistics had to ask twice.
      */
-    List<ReplicaPlan.ForRangeRead> startPage(List<ReplicaPlan.ForRangeRead> plans, boolean isText)
+    List<ReplicaPlan.ForRangeRead> startPage(List<ReplicaPlan.ForRangeRead> plans, boolean mayAskOthers)
     {
         List<ReplicaPlan.ForRangeRead> nearest = withoutRefusal(plans);
         first = null;
-        if (isText)
+        if (mayAskOthers)
             checkSpare(nearest);
         return nearest;
     }
@@ -257,12 +257,21 @@ final class PageRequests
 
     static boolean isTurnedAway(ReadFailureException failure)
     {
-        return failure.failureReasonByEndpoint.containsValue(RequestFailureReason.INDEX_TOO_MANY_SEARCHES);
+        return failure.failureReasonByEndpoint.containsValue(RequestFailureReason.INDEX_TOO_MANY_SEARCHES)
+               || failure.failureReasonByEndpoint.containsValue(RequestFailureReason.INDEX_COMPARING_SSTABLES);
     }
 
     private static boolean isTurnedAway(@Nullable Throwable cause)
     {
-        return cause != null && reason(cause) == RequestFailureReason.INDEX_TOO_MANY_SEARCHES;
+        return cause != null && isTurnedAway(reason(cause));
+    }
+
+    /**
+     * @return whether the node can't search now, which says nothing about the others
+     */
+    private static boolean isTurnedAway(RequestFailureReason reason)
+    {
+        return reason == RequestFailureReason.INDEX_TOO_MANY_SEARCHES || reason == RequestFailureReason.INDEX_COMPARING_SSTABLES;
     }
 
     long usedSteps(InetAddressAndPort node)
@@ -364,7 +373,7 @@ final class PageRequests
 
     private static boolean isRefusal(RequestFailureReason reason)
     {
-        return reason == RequestFailureReason.INDEX_SEARCH_TOO_EXPENSIVE || reason == RequestFailureReason.INDEX_TOO_MANY_SEARCHES || isOverLimit(reason);
+        return reason == RequestFailureReason.INDEX_SEARCH_TOO_EXPENSIVE || isTurnedAway(reason) || isOverLimit(reason);
     }
 
     /**

@@ -461,7 +461,7 @@ public final class SortedQueryPager implements QueryPager
                            boolean isLocal)
         {
             this.consistency = consistency;
-            this.nearest = requests.startPage(plans, search != null && !isLocal);
+            this.nearest = requests.startPage(plans, !isLocal);
             this.requests = requests;
             setPlans(isLocal ? nearest : RackPlans.of(nearest, consistency));
             this.requestTime = requestTime;
@@ -550,6 +550,7 @@ public final class SortedQueryPager implements QueryPager
         private void read(JsonExpression expression, @Nullable SortedPlace after, Set<RowKey> given, int limit, long deadline)
         {
             SortedPage page = new SortedPage(command, expression, fewRows, foundWords, after, given, limit, consistency, plans, requests, deadline);
+            int before = places.size();
             try
             {
                 page.read(this::add);
@@ -560,10 +561,11 @@ public final class SortedQueryPager implements QueryPager
             {
                 if (!isLocal && requests.canAskOthers())
                 {
-                    Tracing.trace("A node has too many searches, asking others for the page");
+                    Tracing.trace("A node can't search now, asking others for the page");
                     requests = requests.again();
                     setPlans(RackPlans.of(requests.withoutRefusal(nearest), consistency));
-                    read(expression, after, given, limit, deadline);
+                    int added = places.size() - before;
+                    read(expression, added == 0 ? after : places.get(places.size() - 1), given, limit - added, deadline);
                     return;
                 }
                 throw e;
