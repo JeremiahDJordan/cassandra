@@ -460,6 +460,10 @@ New features
       `tombstone_warn_threshold` and `tombstone_failure_threshold`. Pages limited in bytes do not skip anything, and
       neither do reads of several replicas with `read_thresholds_enabled: true`, or of a single one that then has a
       `local_read_size_warn_threshold` or `local_read_size_fail_threshold`, so that all counts towards those.
+      SAI queries on tables using trie memtables or `trie` SSTables also run on the trie read path: vector `ANN`, `BM25`
+      and `ORDER BY column` queries with a `LIMIT`, and filtering queries read from a single replica (for example at
+      `ONE` or `LOCAL_ONE`). `ORDER BY` queries over several partitions selected with `IN`, and filtering queries read
+      from several replicas or in the reverse of the clustering order, keep using the existing path.
 
 Upgrading
 ---------

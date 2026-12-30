@@ -101,7 +101,7 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
 {
     protected static final Logger logger = LoggerFactory.getLogger(StorageAttachedIndexSearcher.class);
 
-    private static final int PARTITION_ROW_BATCH_SIZE = CassandraRelevantProperties.SAI_PARTITION_ROW_BATCH_SIZE.getInt();
+    static final int PARTITION_ROW_BATCH_SIZE = CassandraRelevantProperties.SAI_PARTITION_ROW_BATCH_SIZE.getInt();
 
     private final ReadCommand command;
     private final QueryController controller;
@@ -141,7 +141,7 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
         return replicatedRanges == null || isInRanges(key, replicatedRanges);
     }
 
-    private static boolean isInRanges(DecoratedKey key, List<AbstractBounds<PartitionPosition>> ranges)
+    static boolean isInRanges(DecoratedKey key, List<AbstractBounds<PartitionPosition>> ranges)
     {
         for (AbstractBounds<PartitionPosition> range : ranges)
             if (range.contains(key))
@@ -187,7 +187,7 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
             try
             {
                 FilterTree filterTree = analyzeFilter();
-                maybeTriggerReferencedIndexesGuardrail(filterTree);
+                maybeTriggerReferencedIndexesGuardrail(filterTree, controller, command);
 
                 plan = controller.buildPlan();
 
@@ -243,7 +243,7 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
         }
     }
 
-    private void maybeTriggerReferencedIndexesGuardrail(FilterTree filterTree)
+    static void maybeTriggerReferencedIndexesGuardrail(FilterTree filterTree, QueryController controller, ReadCommand command)
     {
         if (!Guardrails.saiSSTableIndexesPerQuery.enabled())
             return;
@@ -289,12 +289,63 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
         return controller.buildFilter();
     }
 
+    /**
+     * Returns the key to skip to before reading the first key. That's the first key of the first key range, unless
+     * the first key range is a single partition and the query selects only some of its rows. Then it's the first
+     * row the query selects, so that we don't read the keys of all the rows before it. This is what makes later
+     * pages of a paged query within a large partition cheap.
+     */
+    static PrimaryKey firstSkipTarget(QueryController controller, ReadCommand command)
+    {
+        DataRange firstDataRange = controller.dataRanges().get(0);
+        AbstractBounds<PartitionPosition> firstKeyRange = firstDataRange.keyRange();
+        PrimaryKey firstPrimaryKey = controller.firstPrimaryKey();
+        // Only row-aware keys have clusterings. Keys of static rows sort before the keys of regular rows,
+        // so we must not skip past them if the query has static column expressions.
+        ClusteringComparator comparator = command.metadata().comparator;
+        if (!controller.indexFeatureSet().isRowAware()
+            || comparator.size() == 0
+            || firstDataRange.selectsAllPartition()
+            || command.rowFilter().hasStaticExpression())
+            return firstPrimaryKey;
+
+        if (!firstKeyRange.left.equals(firstKeyRange.right) || !(firstKeyRange.left instanceof DecoratedKey))
+            return firstPrimaryKey;
+
+        DecoratedKey partitionKey = (DecoratedKey) firstKeyRange.left;
+        ClusteringIndexFilter filter = firstDataRange.clusteringIndexFilter(partitionKey);
+
+        if (filter instanceof ClusteringIndexSliceFilter)
+        {
+            Slices slices = ((ClusteringIndexSliceFilter) filter).requestedSlices();
+            if (slices.isEmpty())
+                return firstPrimaryKey;
+
+            // Slices are in clustering order whether the query is reversed or not. The start bound of the first
+            // slice can only be used if it has a value for every clustering column.
+            ClusteringBound<?> start = slices.get(0).start();
+            if (start.size() != comparator.size())
+                return firstPrimaryKey;
+
+            return controller.primaryKeyFactory().create(partitionKey, Clustering.make(start.getBufferArray()));
+        }
+
+        if (filter instanceof ClusteringIndexNamesFilter)
+        {
+            NavigableSet<Clustering<?>> clusterings = ((ClusteringIndexNamesFilter) filter).requestedRows();
+            if (clusterings.isEmpty())
+                return firstPrimaryKey;
+
+            return controller.primaryKeyFactory().create(partitionKey, clusterings.first());
+        }
+
+        return firstPrimaryKey;
+    }
+
     @VisibleForTesting
     public class ResultRetriever extends AbstractIterator<UnfilteredRowIterator> implements UnfilteredPartitionIterator
     {
-        private final PrimaryKey firstPrimaryKey;
         private final Iterator<DataRange> keyRanges;
-        private final DataRange firstDataRange;
         private AbstractBounds<PartitionPosition> currentKeyRange;
 
         private final KeyRangeIterator operation;
@@ -311,16 +362,13 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
                                 ReadExecutionController executionController)
         {
             this.keyRanges = controller.dataRanges().iterator();
-            this.firstDataRange = keyRanges.next();
-            this.currentKeyRange = firstDataRange.keyRange();
+            this.currentKeyRange = keyRanges.next().keyRange();
 
             this.operation = operation;
             this.filterTree = filterTree;
             this.executionController = executionController;
             this.keyFactory = controller.primaryKeyFactory();
             this.fetchedRowsCounter = new CountFetchedTransformation(queryContext, command.nowInSec());
-
-            this.firstPrimaryKey = controller.firstPrimaryKey();
 
             // Ensure we don't fetch larger batches than the provided LIMIT to avoid fetching keys we won't use:
             this.partitionRowBatchSize = Math.min(PARTITION_ROW_BATCH_SIZE, command.limits().count());
@@ -341,7 +389,7 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
             // We can't put this code in the constructor because it may throw and the caller
             // may not be prepared for that.
             if (lastKey == null)
-                operation.skipTo(firstSkipTarget());
+                operation.skipTo(firstSkipTarget(controller, command));
 
             // Theoretically we wouldn't need this if the caller of computeNext always ran the
             // returned iterators to the completion. Unfortunately, we have no control over the caller behavior here.
@@ -353,56 +401,6 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
             return iterator != null
                    ? iteratePartition(iterator)
                    : endOfData();
-        }
-
-        /**
-         * Returns the key to skip to before reading the first key. That's the first key of the first key range, unless
-         * the first key range is a single partition and the query selects only some of its rows. Then it's the first
-         * row the query selects, so that we don't read the keys of all the rows before it. This is what makes later
-         * pages of a paged query within a large partition cheap.
-         */
-        private PrimaryKey firstSkipTarget()
-        {
-            // Only row-aware keys have clusterings. Keys of static rows sort before the keys of regular rows,
-            // so we must not skip past them if the query has static column expressions.
-            ClusteringComparator comparator = command.metadata().comparator;
-            if (!controller.indexFeatureSet().isRowAware()
-                || comparator.size() == 0
-                || firstDataRange.selectsAllPartition()
-                || command.rowFilter().hasStaticExpression())
-                return firstPrimaryKey;
-
-            if (!currentKeyRange.left.equals(currentKeyRange.right) || !(currentKeyRange.left instanceof DecoratedKey))
-                return firstPrimaryKey;
-
-            DecoratedKey partitionKey = (DecoratedKey) currentKeyRange.left;
-            ClusteringIndexFilter filter = firstDataRange.clusteringIndexFilter(partitionKey);
-
-            if (filter instanceof ClusteringIndexSliceFilter)
-            {
-                Slices slices = ((ClusteringIndexSliceFilter) filter).requestedSlices();
-                if (slices.isEmpty())
-                    return firstPrimaryKey;
-
-                // Slices are in clustering order whether the query is reversed or not. The start bound of the first
-                // slice can only be used if it has a value for every clustering column.
-                ClusteringBound<?> start = slices.get(0).start();
-                if (start.size() != comparator.size())
-                    return firstPrimaryKey;
-
-                return keyFactory.create(partitionKey, Clustering.make(start.getBufferArray()));
-            }
-
-            if (filter instanceof ClusteringIndexNamesFilter)
-            {
-                NavigableSet<Clustering<?>> clusterings = ((ClusteringIndexNamesFilter) filter).requestedRows();
-                if (clusterings.isEmpty())
-                    return firstPrimaryKey;
-
-                return keyFactory.create(partitionKey, clusterings.first());
-            }
-
-            return firstPrimaryKey;
         }
 
         /**

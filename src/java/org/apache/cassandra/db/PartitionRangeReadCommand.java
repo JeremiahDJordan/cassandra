@@ -518,6 +518,26 @@ public class PartitionRangeReadCommand extends ReadCommand implements PartitionR
     }
 
     /**
+     * Returns a copy of this command for a node that replicates only the given ranges of those it selects.
+     */
+    public PartitionRangeReadCommand withReplicatedRanges(List<AbstractBounds<PartitionPosition>> ranges)
+    {
+        PartitionRangeReadCommand copy = copy();
+        copy.replicatedRanges = ranges;
+        return copy;
+    }
+
+    /**
+     * Adds {@link #replicatedRanges()} to a message with this command, if there are any.
+     */
+    public <T> Message<T> addReplicatedRanges(Message<T> message)
+    {
+        return replicatedRanges == null
+               ? message
+               : withCustomParam(message, Collections.singletonMap(REPLICATED_RANGES_PARAM, serialize(replicatedRanges)));
+    }
+
+    /**
      * The ranges that this node replicates according to the coordinator of a top-K query, or null if it didn't send any.
      * The node gets such a query once, for all ranges, so it must leave out what it still has of the others.
      */
@@ -527,7 +547,7 @@ public class PartitionRangeReadCommand extends ReadCommand implements PartitionR
         return replicatedRanges;
     }
 
-    void setReplicatedRanges(@Nullable Map<String, byte[]> customParams)
+    public void setReplicatedRanges(@Nullable Map<String, byte[]> customParams)
     {
         byte[] ranges = customParams == null ? null : customParams.get(REPLICATED_RANGES_PARAM);
         replicatedRanges = ranges == null ? null : deserialize(ranges);

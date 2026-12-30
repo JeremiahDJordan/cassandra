@@ -16,14 +16,20 @@
 
 package org.apache.cassandra.service.reads.trie;
 
+import java.util.List;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.ReadCommand;
+import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.filter.DataLimits;
+import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.memtable.TrieMemtable;
+import org.apache.cassandra.index.Index;
+import org.apache.cassandra.index.sai.plan.Orderer;
+import org.apache.cassandra.index.sai.plan.StorageAttachedIndexQueryPlan;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.trie.TrieTableReader;
 import org.apache.cassandra.locator.InetAddressAndPort;
@@ -58,6 +64,10 @@ public final class TrieReadEligibility
     {
         if (trackRepairedStatus)
             return false;
+        // Filtered reads from several replicas need replica filtering protection, which the trie path does not have.
+        if (command.indexQueryPlan() != null && !command.isTopK()
+            && (replicaPlan.contacts().size() != 1 || replicaPlan.readQuorum() != 1))
+            return false;
         return allReplicasEligible(replicaPlan.readCandidates());
     }
 
@@ -66,15 +76,24 @@ public final class TrieReadEligibility
         TableMetadata meta = command.metadata();
         if (meta.isCounter() || meta.isVirtual() || meta.enforceStrictLiveness())
             return false;
-        if (command.indexQueryPlan() != null || !command.rowFilter().isEmpty())
+        Index.QueryPlan indexQueryPlan = command.indexQueryPlan();
+        if (indexQueryPlan != null)
+        {
+            if (!isIndexQueryEligible(command, indexQueryPlan))
+                return false;
+        }
+        else if (!command.rowFilter().isEmpty())
+        {
             return false;
+        }
         if (command.limits().isGroupByLimit() || command.limits().isDistinct())
             return false;
         if (command.metadata().isCompactTable())
             return false;
         for (ColumnMetadata col : command.columnFilter().fetchedColumns())
         {
-            if (col.isSynthetic())
+            // The SAI score column is carried as the response's row scores rather than as a cell.
+            if (col.isSynthetic() && !command.isTopK())
                 return false;
             // Selections of elements go through the cells of a trie in the order of their paths for the type.
             if (col.isComplex()
@@ -90,7 +109,9 @@ public final class TrieReadEligibility
     /// know, but only apply them to reads that track warnings.
     static boolean isProjected(ReadCommand command)
     {
-        if (command.limits().bytes() != DataLimits.NO_LIMIT || command.isTrackingWarnings())
+        if (command.indexQueryPlan() != null
+            || command.limits().bytes() != DataLimits.NO_LIMIT
+            || command.isTrackingWarnings())
             return false;
         ColumnFilter filter = command.columnFilter();
         for (ColumnMetadata column : filter.fetchedColumns())
@@ -99,6 +120,40 @@ public final class TrieReadEligibility
                 return true;
         }
         return false;
+    }
+
+    /// Whether `group` can run on the trie read path as a whole; top-k reads of several partitions are reordered
+    /// across partitions, which only the legacy path does.
+    public static boolean isGroupEligible(List<SinglePartitionReadCommand> group)
+    {
+        return group.size() <= 1 || !group.get(0).isTopK();
+    }
+
+    private static boolean isIndexQueryEligible(ReadCommand command, Index.QueryPlan indexQueryPlan)
+    {
+        if (!(indexQueryPlan instanceof StorageAttachedIndexQueryPlan))
+            return false;
+        if (!indexQueryPlan.postIndexQueryFilter().isEmpty())
+            return false;
+        if (command.limits().bytes() != DataLimits.NO_LIMIT)
+            return false;
+        if (command.isReversed())
+            return false;
+        // Replicas return candidate rows for a filter that isn't strict, which only the legacy path filters again.
+        if (!command.isTopK())
+            return command.rowFilter().isStrict();
+        if (command.limits().perPartitionCount() != DataLimits.NO_LIMIT)
+            return false;
+        int orderings = 0;
+        for (RowFilter.Expression expression : command.rowFilter().expressions())
+        {
+            if (Orderer.isFilterExpressionOrderer(expression))
+            {
+                if (!expression.column().isRegular() || ++orderings > 1)
+                    return false;
+            }
+        }
+        return orderings == 1;
     }
 
     public static boolean allReplicasEligible(ReplicaCollection<?> candidates)

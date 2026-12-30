@@ -1,0 +1,727 @@
+/*
+ * Copyright IBM Corp.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.cassandra.service.reads.trie;
+
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Random;
+import java.util.UUID;
+import javax.management.ObjectName;
+
+import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
+import com.datastax.driver.core.SimpleStatement;
+import org.junit.After;
+import org.junit.AfterClass;
+import org.junit.Before;
+import org.junit.BeforeClass;
+import org.junit.Test;
+
+import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.cql3.QueryOptions;
+import org.apache.cassandra.cql3.QueryProcessor;
+import org.apache.cassandra.cql3.UntypedResultSet;
+import org.apache.cassandra.cql3.statements.SelectStatement;
+import org.apache.cassandra.db.ConsistencyLevel;
+import org.apache.cassandra.db.PartitionRangeReadCommand;
+import org.apache.cassandra.db.ReadCommand;
+import org.apache.cassandra.db.ReadQuery;
+import org.apache.cassandra.db.SinglePartitionReadCommand;
+import org.apache.cassandra.db.filter.RowFilter;
+import org.apache.cassandra.distributed.shared.WithProperties;
+import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.index.sai.SAITester;
+import org.apache.cassandra.io.sstable.format.SSTableFormat;
+import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.sstable.format.trie.TrieTableFormat;
+import org.apache.cassandra.io.sstable.format.trie.TrieTableReader;
+import org.apache.cassandra.io.util.DataInputBuffer;
+import org.apache.cassandra.io.util.DataOutputBuffer;
+import org.apache.cassandra.net.MessagingService;
+import org.apache.cassandra.service.ClientState;
+import org.apache.cassandra.transport.Dispatcher;
+import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
+import org.apache.cassandra.utils.memory.BufferPools;
+
+import static org.junit.Assert.assertArrayEquals;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
+
+/// SAI reads on the trie read path, compared with the legacy path; the tables use trie memtables and the default
+/// sstable format.
+public class TrieSaiReadTest extends SAITester
+{
+    private static final WithProperties PROPERTIES = new WithProperties().set(CassandraRelevantProperties.TEST_STORAGE_COMPATIBILITY_MODE,
+                                                                              StorageCompatibilityMode.NONE.name());
+
+    private static final String ANN = "SELECT pk, ck, meta FROM %s ORDER BY v ANN OF [1.0, 0.0] LIMIT 5";
+    private static final String ANN_WITH_VECTOR = "SELECT pk, ck, v FROM %s ORDER BY v ANN OF [1.0, 0.0] LIMIT 5";
+
+    private boolean savedTrieReadPath;
+
+    @BeforeClass
+    public static void setupNetwork() throws Exception
+    {
+        requireNetwork();
+        startJMXServer();
+        createMBeanServerConnection();
+    }
+
+    @AfterClass
+    public static void restoreStorageCompatMode()
+    {
+        PROPERTIES.close();
+    }
+
+    @Before
+    public void saveFlags()
+    {
+        savedTrieReadPath = DatabaseDescriptor.isTrieReadPathEnabled();
+    }
+
+    @After
+    public void restoreFlags()
+    {
+        DatabaseDescriptor.setTrieReadPathEnabled(savedTrieReadPath);
+    }
+
+    @Test
+    public void testVectorTopK() throws Throwable
+    {
+        createVectorTable();
+        for (int i = 0; i < 20; i++)
+        {
+            double angle = Math.toRadians(4 * i);
+            execute("INSERT INTO %s (pk, ck, v, meta) VALUES (?, ?, ?, ?)", i % 4, i, vector((float) Math.cos(angle), (float) Math.sin(angle)), "m" + i);
+            if (i == 9)
+                flush();
+        }
+
+        for (String query : Arrays.asList(ANN, ANN_WITH_VECTOR))
+            assertTopKParity(query, 5);
+    }
+
+    @Test
+    public void testVectorTopKOnTrieTable() throws Throwable
+    {
+        SSTableFormat<?, ?> previousFormat = DatabaseDescriptor.getSelectedSSTableFormat();
+        DatabaseDescriptor.setSelectedSSTableFormat(TrieTableFormat.getInstance());
+        try
+        {
+            int dims = 128;
+            createTable("CREATE TABLE %s (pk int, ck int, v vector<float, 128>, meta text, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+            createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex'");
+            for (int i = 0; i < 16; i++)
+            {
+                float[] vals = new float[dims];
+                double angle = Math.toRadians(5 * i);
+                vals[0] = (float) Math.cos(angle);
+                vals[1] = (float) Math.sin(angle);
+                for (int d = 2; d < dims; d++)
+                    vals[d] = 0.001f * ((i + d) % 7);
+                execute("INSERT INTO %s (pk, ck, v, meta) VALUES (?, ?, ?, ?)", i % 4, i, vector(vals), "m" + i);
+            }
+            flush();
+            assertTrue("Expected flushed TrieTableReader", !getCurrentColumnFamilyStore().getLiveSSTables().isEmpty());
+            for (SSTableReader reader : getCurrentColumnFamilyStore().getLiveSSTables())
+                assertTrue("Expected TrieTableReader, got " + reader.getClass().getSimpleName(), reader instanceof TrieTableReader);
+
+            StringBuilder qVec = new StringBuilder("[1.0, 0.0");
+            for (int d = 2; d < dims; d++)
+                qVec.append(", 0.0");
+            qVec.append(']');
+
+            String noVecQuery = "SELECT pk, ck, meta FROM %s ORDER BY v ANN OF " + qVec + " LIMIT 5";
+            String withVecQuery = "SELECT pk, ck, v FROM %s ORDER BY v ANN OF " + qVec + " LIMIT 5";
+            assertTopKParity(noVecQuery, 5);
+            assertTopKParity(withVecQuery, 5);
+        }
+        finally
+        {
+            DatabaseDescriptor.setSelectedSSTableFormat(previousFormat);
+        }
+    }
+
+    @Test
+    public void testVectorTopKSkipsDeletedVectorsAndRows() throws Throwable
+    {
+        createVectorTable();
+        for (int i = 0; i < 12; i++)
+        {
+            double angle = Math.toRadians(5 * i);
+            execute("INSERT INTO %s (pk, ck, v, meta) VALUES (?, ?, ?, ?)", i % 3, i, vector((float) Math.cos(angle), (float) Math.sin(angle)), "m" + i);
+        }
+        flush();
+        execute("DELETE v FROM %s WHERE pk = 0 AND ck = 0");
+        execute("DELETE FROM %s WHERE pk = 1 AND ck = 1");
+        execute("UPDATE %s SET v = [0.0, 1.0] WHERE pk = 2 AND ck = 2");
+
+        List<List<Integer>> expected = legacyKeys(ANN);
+        assertEquals(Arrays.asList(Arrays.asList(0, 3), Arrays.asList(1, 4), Arrays.asList(2, 5), Arrays.asList(0, 6), Arrays.asList(1, 7)), expected);
+        assertTopKParity(ANN, 5);
+        flush();
+        assertTopKParity(ANN, 5);
+    }
+
+    @Test
+    public void testOrderByColumnTopK() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, n int, meta text, PRIMARY KEY (pk, ck))");
+        createIndex("CREATE CUSTOM INDEX ON %s(n) USING 'StorageAttachedIndex'");
+        for (int i = 0; i < 16; i++)
+            execute("INSERT INTO %s (pk, ck, n, meta) VALUES (?, ?, ?, ?)", i % 5, i, (i * 7) % 16 - 8, "m" + i);
+        flush();
+        execute("DELETE n FROM %s WHERE pk = 0 AND ck = 5");
+
+        assertTopKParity("SELECT pk, ck, meta FROM %s ORDER BY n ASC LIMIT 4", 4);
+        assertTopKParity("SELECT pk, ck, n FROM %s ORDER BY n DESC LIMIT 4", 4);
+        assertTopKParity("SELECT pk, ck, n FROM %s WHERE pk = 2 ORDER BY n DESC LIMIT 2", 2);
+    }
+
+    @Test
+    public void testBm25TopK() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, v text, PRIMARY KEY (pk, ck))");
+        createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex' WITH OPTIONS = { 'index_analyzer': 'standard' }");
+        execute("INSERT INTO %s (pk, ck, v) VALUES (1, 1, 'apple')");
+        execute("INSERT INTO %s (pk, ck, v) VALUES (2, 1, 'apple apple banana')");
+        execute("INSERT INTO %s (pk, ck, v) VALUES (3, 1, 'apple banana cherry date elderberry fig')");
+        execute("INSERT INTO %s (pk, ck, v) VALUES (4, 1, 'banana cherry')");
+        execute("INSERT INTO %s (pk, ck, v) VALUES (5, 1, 'apple cherry date')");
+
+        assertTopKParity("SELECT pk, ck FROM %s ORDER BY v BM25 OF 'apple' LIMIT 3", 3);
+    }
+
+    /// The filter needs the values of the column to order by, also if it is not selected.
+    @Test
+    public void testTopKFilteredByUnselectedSortColumn() throws Throwable
+    {
+        SSTableFormat<?, ?> previousFormat = DatabaseDescriptor.getSelectedSSTableFormat();
+        try
+        {
+            for (SSTableFormat<?, ?> format : Arrays.asList(BtiFormat.getInstance(), TrieTableFormat.getInstance()))
+            {
+                DatabaseDescriptor.setSelectedSSTableFormat(format);
+                createTable("CREATE TABLE %s (pk int, ck int, body text, v vector<float, 2>, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+                createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = { 'index_analyzer': 'standard' }");
+                createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex' WITH OPTIONS = { 'similarity_function': 'euclidean' }");
+                String insert = "INSERT INTO %s (pk, ck, body, v) VALUES (?, ?, ?, ?)";
+                execute(insert, 1, 1, "red shoe", vector(0f, 0f));
+                execute(insert, 1, 2, "red shorts for running", vector(0f, 0.00001f));
+                execute(insert, 2, 1, "red hat", vector(0f, 0.00002f));
+                execute(insert, 2, 2, "blue shoe", vector(0f, 1f));
+                flush();
+
+                for (String columns : Arrays.asList("pk, ck", "pk, ck, body, v"))
+                {
+                    String select = "SELECT " + columns + " FROM %s WHERE ";
+                    assertTopKParity(select + "body : 'shoe' ORDER BY body BM25 OF 'red' LIMIT 1", 1);
+                    assertTopKParity(select + "GEO_DISTANCE(v, [0, 0]) < 100 ORDER BY v ANN OF [0, 0] LIMIT 3", 3);
+                }
+            }
+        }
+        finally
+        {
+            DatabaseDescriptor.setSelectedSSTableFormat(previousFormat);
+        }
+    }
+
+    @Test
+    public void testFilteredReads() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, n int, meta text, PRIMARY KEY (pk, ck))");
+        createIndex("CREATE CUSTOM INDEX ON %s(n) USING 'StorageAttachedIndex'");
+        for (int i = 0; i < 30; i++)
+        {
+            execute("INSERT INTO %s (pk, ck, n, meta) VALUES (?, ?, ?, ?)", i % 6, i, i % 10, "m" + i);
+            if (i == 14)
+                flush();
+        }
+        execute("DELETE FROM %s WHERE pk = 3 AND ck = 9");
+
+        for (String query : Arrays.asList("SELECT pk, ck, n FROM %s WHERE n >= 7",
+                                          "SELECT pk, ck, n FROM %s WHERE n >= 7 AND meta = 'm17' ALLOW FILTERING",
+                                          "SELECT pk, ck, n FROM %s WHERE pk = 1 AND n < 5",
+                                          "SELECT pk, ck, n FROM %s WHERE n >= 2 LIMIT 4"))
+        {
+            List<List<Integer>> expected = legacyKeys(query);
+            assertTrue(query, !expected.isEmpty());
+
+            DatabaseDescriptor.setTrieReadPathEnabled(true);
+            assertEquals(query, expected, netKeys(query));
+            DatabaseDescriptor.setTrieReadPathEnabled(false);
+        }
+
+        // Also verify filtered SAI reads on a table with descending clustering order and LIMIT.
+        createTable("CREATE TABLE %s (pk int, ck int, n int, PRIMARY KEY (pk, ck)) " +
+                    "WITH CLUSTERING ORDER BY (ck DESC) AND memtable = 'trie'");
+        createIndex("CREATE CUSTOM INDEX ON %s(n) USING 'StorageAttachedIndex'");
+        for (int ck : new int[]{ 1, 7, 13, 19, 25 })
+            execute("INSERT INTO %s (pk, ck, n) VALUES (1, ?, ?)", ck, ck);
+        flush();
+
+        String descQuery = "SELECT pk, ck, n FROM %s WHERE pk = 1 AND n >= 0 LIMIT 2";
+        List<List<Integer>> expectedDesc = legacyKeys(descQuery);
+        assertEquals(Arrays.asList(Arrays.asList(1, 25), Arrays.asList(1, 19)), expectedDesc);
+        DatabaseDescriptor.setTrieReadPathEnabled(true);
+        assertEquals(expectedDesc, netKeys(descQuery));
+        DatabaseDescriptor.setTrieReadPathEnabled(false);
+    }
+
+    /// A read that reached its limit does not go through the other keys that the index has for the partition.
+    @Test
+    public void testLimitedFilteredReadOfWidePartition() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, v text, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+        String index = createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex'");
+        for (int ck = 0; ck < 3000; ck++)
+            execute("INSERT INTO %s (pk, ck, v) VALUES (1, ?, 'a')", ck);
+        flush();
+
+        DatabaseDescriptor.setTrieReadPathEnabled(true);
+        ObjectName decodes = objectName("PostingDecodes", KEYSPACE, currentTable(), index, "Postings");
+        for (String query : Arrays.asList("SELECT ck FROM %s WHERE v = 'a' LIMIT 3", "SELECT ck FROM %s WHERE pk = 1 AND v = 'a' LIMIT 3"))
+        {
+            long before = (long) getMetricValue(decodes);
+            assertRowsNet(executeNet(query), row(0), row(1), row(2));
+            // The index has more than 20 blocks of postings.
+            long read = (long) getMetricValue(decodes) - before;
+            assertTrue(query + " decoded " + read + " blocks", read > 0 && read < 5);
+        }
+    }
+
+    @Test
+    public void testNegationWithOnlyStaticRow() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, s set<int> static, t int static, l list<int>, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+        createIndex("CREATE CUSTOM INDEX ON %s(s) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(l) USING 'StorageAttachedIndex'");
+        execute("INSERT INTO %s (pk, s) VALUES (1, {1})");
+        execute("INSERT INTO %s (pk, s) VALUES (2, {2})");
+        execute("INSERT INTO %s (pk, t) VALUES (5, 1)");
+        execute("INSERT INTO %s (pk, s, ck, l) VALUES (3, {1}, 1, [1])");
+        execute("INSERT INTO %s (pk, s, ck, l) VALUES (4, {1}, 1, [2])");
+
+        for (int i = 0; i < 2; i++)
+        {
+            for (String query : Arrays.asList("SELECT pk FROM %s WHERE s NOT CONTAINS 1 OR l NOT CONTAINS 1",
+                                              "SELECT pk FROM %s WHERE pk = 1 AND (s NOT CONTAINS 1 OR l NOT CONTAINS 1)",
+                                              "SELECT pk FROM %s WHERE pk = 2 AND (s NOT CONTAINS 1 OR l NOT CONTAINS 1)"))
+            {
+                DatabaseDescriptor.setTrieReadPathEnabled(false);
+                List<Integer> expected = partitionKeys(query);
+                DatabaseDescriptor.setTrieReadPathEnabled(true);
+                assertEquals(query, expected, partitionKeys(query));
+            }
+            flush();
+        }
+    }
+
+    @Test
+    public void testReadsOfRandomDataMatchLegacyPath() throws Throwable
+    {
+        SSTableFormat<?, ?> savedFormat = DatabaseDescriptor.getSelectedSSTableFormat();
+        try
+        {
+            for (SSTableFormat<?, ?> format : new SSTableFormat<?, ?>[]{ savedFormat, TrieTableFormat.getInstance() })
+            {
+                DatabaseDescriptor.setSelectedSSTableFormat(format);
+                createTable("CREATE TABLE %s (pk int, ck int, s int static, ss set<int> static, a int, b text, m map<int, int>, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+                disableCompaction();
+                for (String target : new String[]{ "s", "ss", "a", "KEYS(m)" })
+                    createIndex("CREATE CUSTOM INDEX ON %s(" + target + ") USING 'StorageAttachedIndex'");
+                Random random = new Random(1);
+                for (int i = 0; i < 300; i++)
+                {
+                    writeAtRandom(random, i);
+                    if (i % 100 == 60)
+                        flush();
+                    if (i % 100 == 99)
+                        assertReadsMatchLegacyPath(random, i);
+                }
+            }
+        }
+        finally
+        {
+            DatabaseDescriptor.setSelectedSSTableFormat(savedFormat);
+        }
+    }
+
+    private void writeAtRandom(Random random, int i) throws Throwable
+    {
+        int pk = random.nextInt(8);
+        int ck = random.nextInt(12);
+        switch (random.nextInt(12))
+        {
+            case 0:
+                execute("UPDATE %s SET s = ?, ss = ss + ? WHERE pk = ?", random.nextInt(3), set(random.nextInt(3)), pk);
+                break;
+            case 1:
+                execute("UPDATE %s SET ss = ss - ? WHERE pk = ?", set(random.nextInt(3)), pk);
+                break;
+            case 2:
+                execute("DELETE FROM %s WHERE pk = ? AND ck = ?", pk, ck);
+                break;
+            case 3:
+                execute("DELETE FROM %s WHERE pk = ? AND ck >= ? AND ck < ?", pk, ck, ck + 2);
+                break;
+            case 4:
+                execute("DELETE a, m[1] FROM %s WHERE pk = ? AND ck = ?", pk, ck);
+                break;
+            case 5:
+                if (random.nextInt(4) == 0)
+                    execute("DELETE FROM %s WHERE pk = ?", pk);
+                break;
+            case 6:
+                execute("UPDATE %s USING TTL 100000 SET m[?] = ? WHERE pk = ? AND ck = ?", random.nextInt(3), i, pk, ck);
+                break;
+            default:
+                // no two rows have the same value of the column to order by
+                execute("INSERT INTO %s (pk, ck, a, b, m) VALUES (?, ?, ?, ?, ?)", pk, ck, i * 7919 % 1000, "b" + i % 3, map(random.nextInt(3), i, 5, i));
+        }
+    }
+
+    private void assertReadsMatchLegacyPath(Random random, int i) throws Throwable
+    {
+        int a = random.nextInt(1000);
+        List<String> queries = new ArrayList<>();
+        for (String selected : new String[]{ "*", "pk, ck", "ck, m[1], s" })
+        {
+            for (String restriction : new String[]{ "a >= " + a,
+                                                    "a >= " + a + " AND b = 'b1'",
+                                                    "s = 1",
+                                                    "ss CONTAINS 1",
+                                                    "ss CONTAINS 1 AND a < " + a,
+                                                    "ss NOT CONTAINS 1 OR a < " + a,
+                                                    "m CONTAINS KEY 1",
+                                                    "pk = " + i % 8 + " AND a >= 0",
+                                                    "pk = " + i % 7 + " AND ck > 3 AND a >= 0",
+                                                    "pk = " + i % 7 + " AND ck IN (1, 5, 7) AND a >= 0",
+                                                    "pk = " + i % 6 + " AND ss NOT CONTAINS 1" })
+            {
+                for (String limit : new String[]{ "", " LIMIT 1", " LIMIT 7", " PER PARTITION LIMIT 2" })
+                    queries.add("SELECT " + selected + " FROM %s WHERE " + restriction + limit + " ALLOW FILTERING");
+            }
+            queries.add("SELECT " + selected + " FROM %s ORDER BY a LIMIT 10");
+            queries.add("SELECT " + selected + " FROM %s WHERE m CONTAINS KEY 1 ORDER BY a DESC LIMIT 5 ALLOW FILTERING");
+            queries.add("SELECT " + selected + " FROM %s WHERE pk = " + i % 8 + " AND s = 1 ORDER BY a LIMIT 3 ALLOW FILTERING");
+        }
+        for (String query : queries)
+        {
+            DatabaseDescriptor.setTrieReadPathEnabled(false);
+            List<String> expected = netRows(query, 1000);
+            DatabaseDescriptor.setTrieReadPathEnabled(true);
+            for (int pageSize : new int[]{ 1000, 1, 3 })
+                assertEquals(query, expected, netRows(query, pageSize));
+        }
+    }
+
+    private List<String> netRows(String query, int pageSize)
+    {
+        List<String> rows = new ArrayList<>();
+        for (com.datastax.driver.core.Row row : sessionNet().execute(new SimpleStatement(formatQuery(query)).setFetchSize(pageSize)))
+            rows.add(row.toString());
+        return rows;
+    }
+
+    private List<Integer> partitionKeys(String query) throws Throwable
+    {
+        List<Integer> keys = new ArrayList<>();
+        for (com.datastax.driver.core.Row row : executeNet(query))
+            keys.add(row.getInt("pk"));
+        return keys;
+    }
+
+    @Test
+    public void testScoreSidecarSerialization() throws IOException
+    {
+        float[] scores = { 0.5f, Float.NaN, -0.0f };
+        TrieReadResponse.TrieDataResponse response = TrieReadResponse.TrieDataResponse.builder()
+            .flags(TrieReadResponse.FLAG_SUMMARY_IS_EXACT | TrieReadResponse.FLAG_HAS_ROW_SCORES)
+            .tableSchemaVersion(UUID.randomUUID())
+            .generations(1L, 2L)
+            .rowCount(scores.length)
+            .logicalLiveDataSize(10L)
+            .lastRow(ByteBufferUtil.bytes(7), new byte[]{ 0x40 })
+            .liveTrie(new byte[]{ 1, 2, 3 }, 0L)
+            .rowScores(scores)
+            .build();
+
+        byte[] bytes;
+        try (DataOutputBuffer out = new DataOutputBuffer())
+        {
+            TrieReadResponse.serializer.serialize(response, out, MessagingService.current_version);
+            bytes = out.toByteArray();
+        }
+        assertEquals(TrieReadResponse.serializer.serializedSize(response, MessagingService.current_version), bytes.length);
+
+        TrieReadResponse.TrieDataResponse decoded;
+        try (DataInputBuffer in = new DataInputBuffer(bytes))
+        {
+            decoded = (TrieReadResponse.TrieDataResponse) TrieReadResponse.serializer.deserialize(in, MessagingService.current_version);
+        }
+        try
+        {
+            assertTrue(decoded.hasRowScores());
+            assertArrayEquals(scores, decoded.rowScores, 0f);
+            assertEquals(Float.floatToRawIntBits(-0.0f), Float.floatToRawIntBits(decoded.rowScores[2]));
+        }
+        finally
+        {
+            decoded.release();
+        }
+
+        byte[] unknownFlag = bytes.clone();
+        unknownFlag[1] |= 1 << 7;
+        try (DataInputBuffer in = new DataInputBuffer(unknownFlag))
+        {
+            TrieReadResponse.serializer.deserialize(in, MessagingService.current_version);
+            fail("Unknown trie read response flags must be rejected");
+        }
+        catch (IOException expected)
+        {
+            // expected
+        }
+
+        // Score sidecar with rowCount > liveTrieBytes.length must be rejected before allocation.
+        TrieReadResponse.TrieDataResponse emptyLiveWithScores = TrieReadResponse.TrieDataResponse.builder()
+            .flags(TrieReadResponse.FLAG_SUMMARY_IS_EXACT | TrieReadResponse.FLAG_HAS_ROW_SCORES)
+            .tableSchemaVersion(UUID.randomUUID())
+            .generations(1L, 2L)
+            .rowCount(2)
+            .logicalLiveDataSize(10L)
+            .lastRow(ByteBufferUtil.bytes(7), new byte[]{ 0x40 })
+            .rowScores(new float[]{ 1.0f, 0.5f })
+            .build();
+        byte[] oversized;
+        try (DataOutputBuffer out = new DataOutputBuffer())
+        {
+            TrieReadResponse.serializer.serialize(emptyLiveWithScores, out, MessagingService.current_version);
+            oversized = out.toByteArray();
+        }
+        try (DataInputBuffer in = new DataInputBuffer(oversized))
+        {
+            TrieReadResponse.serializer.deserialize(in, MessagingService.current_version);
+            fail("Score sidecar with rowCount > liveTrieBytes.length must be rejected");
+        }
+        catch (IOException expected)
+        {
+            // expected
+        }
+    }
+
+    @Test
+    public void testValidateRowFilterRejectsUnsupportedFilters() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, n int, meta text, PRIMARY KEY (pk, ck))");
+        createIndex("CREATE CUSTOM INDEX ON %s(n) USING 'StorageAttachedIndex'");
+
+        // SAI-backed filter passes validation.
+        ReadCommand saiCmd = readCommand("SELECT pk, ck, n FROM %s WHERE n = 5");
+        TrieReadVerbHandlers.validateRowFilter(saiCmd, getCurrentColumnFamilyStore());
+
+        // Non-indexed ALLOW FILTERING filter has no SAI plan and must be rejected.
+        ReadCommand unindexedCmd = readCommand("SELECT pk, ck, meta FROM %s WHERE meta = 'a' ALLOW FILTERING");
+        try
+        {
+            TrieReadVerbHandlers.validateRowFilter(unindexedCmd, getCurrentColumnFamilyStore());
+            fail("Unindexed row filter must be rejected by TrieReadVerbHandlers.validateRowFilter");
+        }
+        catch (IllegalStateException | InvalidRequestException expected)
+        {
+            // expected
+        }
+
+        // Empty row filter always passes.
+        ReadCommand plainCmd = readCommand("SELECT pk, ck, n FROM %s WHERE pk = 1");
+        assertEquals(RowFilter.none(), plainCmd.rowFilter());
+        TrieReadVerbHandlers.validateRowFilter(plainCmd, getCurrentColumnFamilyStore());
+    }
+
+    private void createVectorTable()
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, v vector<float, 2>, meta text, PRIMARY KEY (pk, ck))");
+        createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex'");
+    }
+
+    /// Runs `query` on the legacy path and checks that clients get the same rows in the same order with the trie read
+    /// path enabled.
+    private void assertTopKParity(String query, int limit) throws Throwable
+    {
+        List<List<Integer>> expected = legacyKeys(query);
+        assertEquals(query, limit, expected.size());
+
+        DatabaseDescriptor.setTrieReadPathEnabled(true);
+        try
+        {
+            ReadCommand command = readCommand(query);
+            try (TrieReadResult direct = command instanceof PartitionRangeReadCommand
+                                         ? TrieCoordinatorExecutor.tryExecuteTopKRange((PartitionRangeReadCommand) command, ConsistencyLevel.ONE, Dispatcher.RequestTime.forImmediateExecution())
+                                         : TrieCoordinatorExecutor.tryExecuteSinglePartition((SinglePartitionReadCommand) command, ConsistencyLevel.ONE, Dispatcher.RequestTime.forImmediateExecution()))
+            {
+                assertNotNull("Top-k read must run on the trie read path: " + query, direct);
+                assertNotNull(direct.rowOrder());
+            }
+
+            assertEquals(query, expected, netKeys(query));
+        }
+        finally
+        {
+            DatabaseDescriptor.setTrieReadPathEnabled(false);
+        }
+    }
+
+    private List<List<Integer>> legacyKeys(String query)
+    {
+        DatabaseDescriptor.setTrieReadPathEnabled(false);
+        List<List<Integer>> keys = new ArrayList<>();
+        for (UntypedResultSet.Row row : execute(query))
+            keys.add(Arrays.asList(row.getInt("pk"), row.getInt("ck")));
+        return keys;
+    }
+
+    private List<List<Integer>> netKeys(String query) throws Throwable
+    {
+        List<List<Integer>> keys = new ArrayList<>();
+        for (com.datastax.driver.core.Row row : executeNet(query))
+            keys.add(Arrays.asList(row.getInt("pk"), row.getInt("ck")));
+        return keys;
+    }
+
+    private ReadCommand readCommand(String query)
+    {
+        SelectStatement statement = (SelectStatement) QueryProcessor.parseStatement(formatQuery(query), ClientState.forInternalCalls());
+        ReadQuery readQuery = statement.getQuery(QueryOptions.DEFAULT, FBUtilities.nowInSeconds());
+        if (readQuery instanceof SinglePartitionReadCommand.Group)
+            return ((SinglePartitionReadCommand.Group) readQuery).queries.get(0);
+        return (ReadCommand) readQuery;
+    }
+
+    @Test
+    public void testSinglePassCandidateRowAndFallbackPaths() throws Throwable
+    {
+        // Covers single-pass CandidatePartition row read + emitCollectedOrFallback across:
+        // unprojected vector (skipValueCopyColIdx), projected vector, complex columns, tombstones, and multi-source fallback.
+        createTable("CREATE TABLE %s (pk int, ck int, v vector<float, 2>, score int, meta text, tags map<text, int>, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+        createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(score) USING 'StorageAttachedIndex'");
+
+        execute("INSERT INTO %s (pk, ck, v, score, meta, tags) VALUES (1, 1, [1.0, 0.0], 100, 'm1', {'a': 1, 'b': 2})");
+        execute("INSERT INTO %s (pk, ck, v, score, meta, tags) VALUES (1, 2, [0.9, 0.1], 80, 'm2', {'c': 3})");
+        execute("INSERT INTO %s (pk, ck, v, score, meta, tags) VALUES (2, 1, [0.8, 0.2], 90, 'm3', {'d': 4})");
+        execute("INSERT INTO %s (pk, ck, v, score, meta, tags) VALUES (2, 2, [0.1, 0.9], 70, 'm4', {'e': 5})");
+        flush();
+
+        // Single-source SSTable: unprojected vector, projected vector, complex column projection, and ORDER BY scalar.
+        long usedBefore = BufferPools.forNetworking().usedSizeInBytes();
+        assertTopKParity("SELECT pk, ck, meta FROM %s ORDER BY v ANN OF [1.0, 0.0] LIMIT 3", 3);
+        assertTopKParity("SELECT pk, ck, v, meta FROM %s ORDER BY v ANN OF [1.0, 0.0] LIMIT 3", 3);
+        assertTopKParity("SELECT pk, ck, score, meta FROM %s ORDER BY score DESC LIMIT 3", 3);
+        assertComplexTopKParity("SELECT pk, ck, meta, tags FROM %s ORDER BY v ANN OF [1.0, 0.0] LIMIT 3", 3);
+        assertEquals(usedBefore, BufferPools.forNetworking().usedSizeInBytes());
+
+        // Add memtable overlay (cell tombstone + updated score + map entry) so partitions become multi-source with deletions.
+        execute("DELETE meta FROM %s WHERE pk = 1 AND ck = 1");
+        execute("UPDATE %s SET score = 95, tags['z'] = 9 WHERE pk = 2 AND ck = 2");
+
+        assertTopKParity("SELECT pk, ck, meta FROM %s ORDER BY v ANN OF [1.0, 0.0] LIMIT 3", 3);
+        assertComplexTopKParity("SELECT pk, ck, meta, tags FROM %s ORDER BY score DESC LIMIT 4", 4);
+        assertEquals(usedBefore, BufferPools.forNetworking().usedSizeInBytes());
+    }
+
+    private void assertComplexTopKParity(String query, int limit) throws Throwable
+    {
+        DatabaseDescriptor.setTrieReadPathEnabled(false);
+        List<List<Object>> expected = new ArrayList<>();
+        for (com.datastax.driver.core.Row r : executeNet(query))
+            expected.add(Arrays.asList(r.getInt("pk"), r.getInt("ck"), r.getString("meta"), r.getMap("tags", String.class, Integer.class)));
+        assertEquals(query, limit, expected.size());
+
+        DatabaseDescriptor.setTrieReadPathEnabled(true);
+        try
+        {
+            List<List<Object>> actual = new ArrayList<>();
+            for (com.datastax.driver.core.Row r : executeNet(query))
+                actual.add(Arrays.asList(r.getInt("pk"), r.getInt("ck"), r.getString("meta"), r.getMap("tags", String.class, Integer.class)));
+            assertEquals(query, expected, actual);
+        }
+        finally
+        {
+            DatabaseDescriptor.setTrieReadPathEnabled(false);
+        }
+    }
+
+    /// Elements of collections on both sides of the size up to which trie sstables pack them, whose deletions are in another
+    /// sstable or the memtable.
+    @Test
+    public void testIndexedCollectionsDeletedInOtherSources() throws Throwable
+    {
+        SSTableFormat<?, ?> previousFormat = DatabaseDescriptor.getSelectedSSTableFormat();
+        try
+        {
+            for (SSTableFormat<?, ?> format : Arrays.asList(BtiFormat.getInstance(), TrieTableFormat.getInstance()))
+            {
+                DatabaseDescriptor.setSelectedSSTableFormat(format);
+                createTable("CREATE TABLE %s (pk int, ck int, b int, m map<int, text>, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+                createIndex("CREATE CUSTOM INDEX ON %s(values(m)) USING 'StorageAttachedIndex'");
+                disableCompaction();
+                for (int ck = 0; ck < 8; ck++)
+                {
+                    Map<Integer, String> m = new HashMap<>();
+                    for (int i = 0; i < (ck % 2 == 0 ? 3 : 700); i++)
+                        m.put(i, "v" + i);
+                    execute("INSERT INTO %s (pk, ck, m) VALUES (1, ?, ?)", ck, m);
+                }
+                flush();
+                execute("DELETE m FROM %s WHERE pk = 1 AND ck IN (0, 1)");
+                execute("UPDATE %s SET m = {1 : 'other'} WHERE pk = 1 AND ck IN (2, 3)");
+                flush();
+                execute("DELETE m FROM %s WHERE pk = 1 AND ck IN (4, 5)");
+                for (int stage = 0; stage < 4; stage++)
+                {
+                    if (stage == 1)
+                        execute("ALTER TABLE %s ADD a int");
+                    else if (stage == 2)
+                        flush();
+                    else if (stage == 3)
+                        compact();
+                    for (boolean enabled : new boolean[]{ false, true })
+                    {
+                        DatabaseDescriptor.setTrieReadPathEnabled(enabled);
+                        assertRowsNet(executeNet("SELECT ck FROM %s WHERE m CONTAINS 'v1'"), row(6), row(7));
+                        assertRowsNet(executeNet("SELECT ck, m FROM %s WHERE m CONTAINS 'other'"),
+                                      row(2, Map.of(1, "other")),
+                                      row(3, Map.of(1, "other")));
+                        assertRowsNet(executeNet("SELECT ck FROM %s WHERE m CONTAINS 'v600'"), row(7));
+                    }
+                }
+            }
+        }
+        finally
+        {
+            DatabaseDescriptor.setSelectedSSTableFormat(previousFormat);
+        }
+    }
+}

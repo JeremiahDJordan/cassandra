@@ -73,6 +73,7 @@ import org.apache.cassandra.db.tries.TriePathReconstructor;
 import org.apache.cassandra.db.tries.TrieSet;
 import org.apache.cassandra.db.tries.TrieTailsIterator;
 import org.apache.cassandra.dht.AbstractBounds;
+import org.apache.cassandra.index.sai.plan.StorageAttachedIndexQueryPlan;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.trie.LiveSummary;
 import org.apache.cassandra.io.sstable.format.trie.TrieSchemaNormalizer;
@@ -174,6 +175,20 @@ public final class TrieLocalReadExecutor
                                                       UUID schemaVersion,
                                                       long startNanos)
     {
+        if (command.indexQueryPlan() instanceof StorageAttachedIndexQueryPlan)
+        {
+            TrieReadResponse.TrieDataResponse rsp = TrieSaiReadExecutor.executeData(command, cfs, controller, schemaVersion);
+            if (!digestOnly)
+                return rsp;
+            try
+            {
+                return rsp.toDigestResponse();
+            }
+            finally
+            {
+                rsp.release();
+            }
+        }
         if (command instanceof SinglePartitionReadCommand)
             return executeSinglePartition((SinglePartitionReadCommand) command, cfs, controller, digestOnly, use, schemaVersion, startNanos);
         if (command instanceof PartitionRangeReadCommand)
@@ -554,6 +569,12 @@ public final class TrieLocalReadExecutor
         public void close()
         {
             sink.close();
+        }
+
+        /// Whether the response tells what is deleted.
+        boolean listsDeletions()
+        {
+            return describesDeletions;
         }
 
         void markViewTokenUnstable()

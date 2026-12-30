@@ -30,6 +30,7 @@ import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.locator.ReplicaPlan;
 import org.apache.cassandra.locator.ReplicaPlans;
 import org.apache.cassandra.service.reads.SpeculativeRetryPolicy;
+import org.apache.cassandra.service.reads.range.RangeCommands;
 
 /// Upfront eligibility planner for coordinator trie reads.
 ///
@@ -100,6 +101,26 @@ public final class TrieReadPlan
         }
     }
 
+    public static final class TopKRangePlan
+    {
+        public final PartitionRangeReadCommand command;
+        public final ReplicaPlan.ForRangeRead replicaPlan;
+        /// The command for each contact of the plan, in the same order (see [RangeCommands#scanAllRangesPlan]).
+        public final List<ReadCommand> commands;
+        public final ConsistencyLevel consistencyLevel;
+
+        TopKRangePlan(PartitionRangeReadCommand command,
+                      ReplicaPlan.ForRangeRead replicaPlan,
+                      List<ReadCommand> commands,
+                      ConsistencyLevel consistencyLevel)
+        {
+            this.command = command;
+            this.replicaPlan = replicaPlan;
+            this.commands = commands;
+            this.consistencyLevel = consistencyLevel;
+        }
+    }
+
     @Nullable
     public static SinglePartitionPlan planSinglePartition(SinglePartitionReadCommand command,
                                                           ConsistencyLevel consistencyLevel)
@@ -138,7 +159,7 @@ public final class TrieReadPlan
     {
         int cmdCount = commands.size();
         // The commands of a group only have different keys.
-        if (cmdCount == 0 || !isEligible(commands.get(0)))
+        if (cmdCount == 0 || !TrieReadEligibility.isGroupEligible(commands) || !isEligible(commands.get(0)))
             return null;
 
         List<SinglePartitionPlan> plans = new ArrayList<>(cmdCount);
@@ -162,5 +183,17 @@ public final class TrieReadPlan
         if (!TrieReadEligibility.isEligible(rangeCommand, replicaPlan, trackRepairedStatus))
             return null;
         return new RangeSubQueryPlan(rangeCommand, replicaPlan);
+    }
+
+    @Nullable
+    public static TopKRangePlan planTopKRange(PartitionRangeReadCommand command,
+                                              ConsistencyLevel consistencyLevel)
+    {
+        if (!command.isTopK() || !DatabaseDescriptor.isTrieReadPathEnabled())
+            return null;
+        RangeCommands.ScanAllRangesPlan plan = RangeCommands.scanAllRangesPlan(command, consistencyLevel);
+        if (plan == null || !TrieReadEligibility.isEligible(command, plan.replicaPlan, false))
+            return null;
+        return new TopKRangePlan(command, plan.replicaPlan, plan.commands, consistencyLevel);
     }
 }

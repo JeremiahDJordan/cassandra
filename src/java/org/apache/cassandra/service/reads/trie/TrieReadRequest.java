@@ -33,6 +33,7 @@ import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.MessageParams;
+import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReadExecutionController;
 import org.apache.cassandra.db.RejectException;
@@ -470,6 +471,8 @@ final class TrieReadRequest
         List<MessageFlag> flags = cmd.isTrackingWarnings() ? READ_FLAGS_WITH_WARNINGS : READ_FLAGS_BASE;
         TrieReadCommand request = new TrieReadCommand(cmd, responseUse, TrieReadMergeResolver.tableSchemaVersion(baseCommand.metadata()));
         Message<TrieReadCommand> msg = Message.outWithFlags(verb, request, requestTime, flags);
+        if (cmd instanceof PartitionRangeReadCommand)
+            msg = ((PartitionRangeReadCommand) cmd).addReplicatedRanges(msg);
         MessagingService.instance().sendWithCallback(msg, replica.endpoint(), new ReadRequestCallback<TrieReadResponse>()
         {
             @Override

@@ -127,13 +127,13 @@ public class ScanAllRangesCommandIterator extends RangeCommandIterator
     /**
      * The ranges of the replica plans that a node is a candidate for, with adjacent ones joined.
      */
-    private static class ReplicatedRanges
+    static class ReplicatedRanges
     {
-        private final List<AbstractBounds<PartitionPosition>> ranges = new ArrayList<>();
-        private int planCount = 0;
+        final List<AbstractBounds<PartitionPosition>> ranges = new ArrayList<>();
+        int planCount = 0;
         private int lastPlan = -1;
 
-        private void add(AbstractBounds<PartitionPosition> range, int plan)
+        void add(AbstractBounds<PartitionPosition> range, int plan)
         {
             int last = ranges.size() - 1;
             if (last >= 0 && lastPlan == plan - 1)

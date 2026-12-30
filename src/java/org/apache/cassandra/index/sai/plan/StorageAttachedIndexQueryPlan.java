@@ -40,6 +40,7 @@ import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.FeatureNeedsIndexRebuildException;
 import org.apache.cassandra.index.Index;
+import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.disk.format.IndexFeatureSet;
 import org.apache.cassandra.index.sai.disk.format.Version;
@@ -224,6 +225,20 @@ public class StorageAttachedIndexQueryPlan implements Index.QueryPlan
                                                 command,
                                                 orderer,
                                                 indexFeatureSet);
+    }
+
+    /**
+     * @return the ordering of the query, or null if it has no {@code ORDER BY} clause on an index
+     */
+    @Nullable
+    public Orderer orderer()
+    {
+        return orderer;
+    }
+
+    QueryController newQueryController(ReadCommand command, QueryContext queryContext)
+    {
+        return new QueryController(cfs, command, orderer, indexFeatureSet, queryContext, queryMetrics);
     }
 
     /**

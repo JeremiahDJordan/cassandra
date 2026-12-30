@@ -23,6 +23,7 @@ import java.util.NoSuchElementException;
 import javax.annotation.Nullable;
 
 import org.apache.cassandra.db.ConsistencyLevel;
+import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.db.partitions.PartitionIterator;
@@ -196,6 +197,12 @@ public final class TrieCoordinatorExecutor
     {
         recordSinglePartitionMetrics(plan.command, plan.replicaPlan, readTracker);
         long deadlineNanos = requestTime.computeDeadline(plan.command.getTimeout(NANOSECONDS));
+        if (plan.command.isTopK())
+        {
+            return executeTopK(plan.command, Collections.nCopies(plan.replicaPlan.contacts().size(), plan.command),
+                               Verb.TRIE_READ_REQ, toList(plan.replicaPlan.contacts()),
+                               plan.replicaPlan.readQuorum(), plan.consistencyLevel, requestTime, deadlineNanos);
+        }
         TrieReadRequest req = startSinglePartitionRequest(plan, requestTime, deadlineNanos, true);
         AsyncSinglePartitionRead async = new AsyncSinglePartitionRead(plan, requestTime, deadlineNanos, req);
         TrieDataResolver.ResolvedRead resolved = async.awaitResolved(false);
@@ -331,6 +338,42 @@ public final class TrieCoordinatorExecutor
         return new AsyncRangeRead(plan, requestTime, deadlineNanos, req);
     }
 
+    /// Executes a pre-planned top-k range read over all sub-ranges' replica union.
+    @Nullable
+    public static TrieReadResult executeTopKRange(TrieReadPlan.TopKRangePlan plan,
+                                                  Dispatcher.RequestTime requestTime,
+                                                  QueryInfoTracker.ReadTracker readTracker)
+    {
+        recordReadCoordinationMetrics(plan.replicaPlan);
+        readTracker.onReplicaPlan(plan.replicaPlan);
+        ClientRequestsMetrics metrics = ClientRequestsMetricsProvider.instance.metrics(plan.command.metadata().keyspace);
+        if (plan.replicaPlan.lookup(FBUtilities.getBroadcastAddressAndPort()) != null)
+            metrics.rangeMetrics.localRequests.mark();
+        else
+            metrics.rangeMetrics.remoteRequests.mark();
+        long deadlineNanos = requestTime.computeDeadline(plan.command.getTimeout(NANOSECONDS));
+        return executeTopK(plan.command, plan.commands, Verb.TRIE_RANGE_REQ, toList(plan.replicaPlan.contacts()),
+                           plan.replicaPlan.readQuorum(), plan.consistencyLevel, requestTime, deadlineNanos);
+    }
+
+    @Nullable
+    public static TrieReadResult tryExecuteTopKRange(PartitionRangeReadCommand command,
+                                                     ConsistencyLevel consistencyLevel,
+                                                     Dispatcher.RequestTime requestTime)
+    {
+        return tryExecuteTopKRange(command, consistencyLevel, requestTime, QueryInfoTracker.ReadTracker.NOOP);
+    }
+
+    @Nullable
+    public static TrieReadResult tryExecuteTopKRange(PartitionRangeReadCommand command,
+                                                     ConsistencyLevel consistencyLevel,
+                                                     Dispatcher.RequestTime requestTime,
+                                                     QueryInfoTracker.ReadTracker readTracker)
+    {
+        TrieReadPlan.TopKRangePlan plan = TrieReadPlan.planTopKRange(command, consistencyLevel);
+        return plan == null ? null : executeTopKRange(plan, requestTime, readTracker);
+    }
+
     private static TrieReadRequest startSinglePartitionRequest(TrieReadPlan.SinglePartitionPlan plan,
                                                                Dispatcher.RequestTime requestTime,
                                                                long deadlineNanos,
@@ -342,7 +385,8 @@ public final class TrieCoordinatorExecutor
 
         ResponseUse singleUse = plan.countsRows ? ResponseUse.COUNT : ResponseUse.SINGLE;
 
-        if (blockFor == 1 && specMode == TrieReadRequest.SpeculationMode.NONE)
+        // Filtered reads never merge responses of several replicas (see TrieReadEligibility#isEligible).
+        if (blockFor == 1 && (plan.command.indexQueryPlan() != null || specMode == TrieReadRequest.SpeculationMode.NONE))
         {
             TrieReadRequest req = TrieReadRequest.simple(Collections.singletonList(contacts.get(0)),
                                                          Collections.singletonList(plan.command),
@@ -664,6 +708,29 @@ public final class TrieCoordinatorExecutor
             for (int i = 0; i < dataList.size(); i++)
                 dataList.get(i).response.release();
         }
+    }
+
+    @Nullable
+    private static TrieReadResult executeTopK(ReadCommand command,
+                                              List<ReadCommand> commands,
+                                              Verb verb,
+                                              List<Replica> contacts,
+                                              int blockFor,
+                                              ConsistencyLevel cl,
+                                              Dispatcher.RequestTime requestTime,
+                                              long deadlineNanos)
+    {
+        TrieReadRequest req = TrieReadRequest.simple(contacts, commands, verb, cl, blockFor, ResponseUse.MERGED, command, requestTime, deadlineNanos);
+        req.start(true);
+        TrieReadRequest.ParallelReadResult result = req.await();
+        List<TrieDataResolver.ReplicaResponse> responses = new ArrayList<>(result.responses.length);
+        for (int i = 0; i < result.responses.length; i++)
+        {
+            if (result.responses[i] != null)
+                responses.add(new TrieDataResolver.ReplicaResponse(result.replicas.get(i),
+                                                                   (TrieReadResponse.TrieDataResponse) result.responses[i]));
+        }
+        return TrieTopKResolver.resolve(command, cl, requestTime, responses);
     }
 
     private static TrieDataResolver.FollowUpRead startFollowUp(Replica target,

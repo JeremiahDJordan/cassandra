@@ -111,6 +111,7 @@ import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.memory.BufferPools;
 
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
@@ -1653,6 +1654,151 @@ public class TrieLocalReadExecutorTest extends CQLTester
             assertEquals(1, actual.get(0).size());
             assertTrue(key + ": " + actual, actual.get(0).get(0).endsWith("[] " + expected));
         }
+    }
+
+    /// The first rows of a response are those of a read with that limit.
+    @Test
+    public void testFirstRowsOfResponse() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, s int static, a text, m map<int, int>, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+        disableCompaction();
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        TableMetadata meta = cfs.metadata();
+        for (int pk = 0; pk < 10; pk++)
+        {
+            if (pk % 3 != 1)
+                execute("INSERT INTO %s (pk, s) VALUES (?, ?)", pk, pk);
+            for (int ck = 0; ck < pk % 4; ck++)
+                execute("INSERT INTO %s (pk, ck, a, m) VALUES (?, ?, 'a', {1: 1, 2: 2})", pk, ck);
+        }
+        for (int i = 0; i < 2; i++)
+        {
+            long nowInSec = FBUtilities.nowInSeconds();
+            int count = rowsAndSize(meta, nowInSec, DataLimits.NONE, cfs)[0];
+            for (int limit = 1; limit < count; limit++)
+            {
+                DataLimits limits = DataLimits.cqlLimits(limit);
+                ReadCommand command = PartitionRangeReadCommand.allDataRead(meta, nowInSec).withUpdatedLimit(limits);
+                try (TrieReadResult expectedResult = TrieReadResult.single(command, meta, readRange(meta, nowInSec, limits, cfs));
+                     TrieReadResult actualResult = TrieReadResult.single(command, meta, firstRows(meta, nowInSec, limit, cfs)))
+                {
+                    TrieReadResponse.TrieDataResponse expected = expectedResult.segments().get(0);
+                    TrieReadResponse.TrieDataResponse actual = actualResult.segments().get(0);
+                    assertEquals(limit, actual.rowCount);
+                    assertTrue(actual.hasMoreData());
+                    assertEquals(expected.hasStaticRow(), actual.hasStaticRow());
+                    assertEquals(expected.lastPartitionKey, actual.lastPartitionKey);
+                    assertArrayEquals(expected.lastClusteringPath, actual.lastClusteringPath);
+                    assertEquals(allCells(meta, expectedResult), allCells(meta, actualResult));
+                }
+            }
+            flush();
+        }
+    }
+
+    /// The size of the first rows of a response does not depend on that of the others.
+    @Test
+    public void testDataSizeOfFirstRowsOfResponse() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, s text static, a text, m map<text, int>, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+        disableCompaction();
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        TableMetadata meta = cfs.metadata();
+        for (int pk = 0; pk < 6; pk++)
+        {
+            execute("INSERT INTO %s (pk, s) VALUES (?, 'static')", pk);
+            for (int ck = 0; ck < pk % 3; ck++)
+                execute("INSERT INTO %s (pk, ck, a, m) VALUES (?, ?, 'small', {'k': 1, 'key': 2})", pk, ck);
+        }
+        execute("UPDATE %s USING TTL 100000 SET a = 'expiring' WHERE pk = 1 AND ck = 0");
+        execute("INSERT INTO %s (pk, ck, a) VALUES (1, 1, 'expiring') USING TTL 100000");
+
+        long nowInSec = FBUtilities.nowInSeconds();
+        int count = rowsAndSize(meta, nowInSec, DataLimits.NONE, cfs)[0];
+        int[] sizes = new int[count];
+        for (int limit = 1; limit < count; limit++)
+            sizes[limit] = rowsAndSize(meta, nowInSec, DataLimits.cqlLimits(limit), cfs)[1];
+        List<DecoratedKey> keys = new ArrayList<>();
+        for (int pk = 0; pk < 6; pk++)
+            keys.add(meta.partitioner.decorateKey(Int32Type.instance.decompose(pk)));
+        int last = Int32Type.instance.compose(Collections.max(keys).getKey());
+        for (int ck = 10; ck < 13; ck++)
+            execute("INSERT INTO %s (pk, ck, a) VALUES (?, ?, ?)", last, ck, "x".repeat(100_000));
+
+        for (int i = 0; i < 2; i++)
+        {
+            assertTrue(rowsAndSize(meta, nowInSec, DataLimits.NONE, cfs)[1] > 300_000);
+            for (int limit = 1; limit < count; limit++)
+            {
+                TrieReadResponse.TrieDataResponse first = firstRows(meta, nowInSec, limit, cfs);
+                try
+                {
+                    assertEquals("limit " + limit, sizes[limit], first.logicalLiveDataSize);
+                }
+                finally
+                {
+                    first.release();
+                }
+            }
+            flush();
+        }
+    }
+
+    private static TrieReadResponse.TrieDataResponse firstRows(TableMetadata meta, long nowInSec, int limit, ColumnFamilyStore cfs)
+    {
+        TrieReadResponse.TrieDataResponse all = readRange(meta, nowInSec, DataLimits.NONE, cfs);
+        try
+        {
+            return TrieRowWalk.firstRows(all, limit, true, meta.partitioner);
+        }
+        finally
+        {
+            all.release();
+        }
+    }
+
+    /// The number of rows in the response to a read of all partitions, and their data size.
+    private static int[] rowsAndSize(TableMetadata meta, long nowInSec, DataLimits limits, ColumnFamilyStore cfs)
+    {
+        TrieReadResponse.TrieDataResponse response = readRange(meta, nowInSec, limits, cfs);
+        try
+        {
+            return new int[]{ response.rowCount, (int) response.logicalLiveDataSize };
+        }
+        finally
+        {
+            response.release();
+        }
+    }
+
+    private static TrieReadResponse.TrieDataResponse readRange(TableMetadata meta, long nowInSec, DataLimits limits, ColumnFamilyStore cfs)
+    {
+        ReadCommand command = PartitionRangeReadCommand.allDataRead(meta, nowInSec).withUpdatedLimit(limits);
+        try (ReadExecutionController controller = command.executionController(false))
+        {
+            return TrieLocalReadExecutor.executeData(command, cfs, controller);
+        }
+    }
+
+    private static List<String> allCells(TableMetadata meta, TrieReadResult result)
+    {
+        List<String> rows = new ArrayList<>();
+        try (PartitionIterator partitions = result.toPartitionIterator())
+        {
+            while (partitions.hasNext())
+            {
+                try (RowIterator partition = partitions.next())
+                {
+                    rows.add(partition.partitionKey() + " " + cells(partition.staticRow()));
+                    while (partition.hasNext())
+                    {
+                        Row row = partition.next();
+                        rows.add(row.clustering().toString(meta) + ' ' + cells(row));
+                    }
+                }
+            }
+        }
+        return rows;
     }
 
     @Test

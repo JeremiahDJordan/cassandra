@@ -106,6 +106,20 @@ public final class TrieCellCodec
         return length;
     }
 
+    /// Reads what is between the unsigned byte `header`, which the payload of a cell starts with, and the value.
+    public static void skipTimes(int header, DataInputPlus in) throws IOException
+    {
+        for (int times = timeCount(header); times > 0; --times)
+            in.readUnsignedVInt();
+    }
+
+    /// The size of the liveness in a payload that starts with the unsigned byte `header`, as [LivenessInfo#dataSize] has it.
+    public static int livenessDataSize(int header)
+    {
+        boolean isExpiring = type(header) == TYPE_LIVENESS && (header & IS_EXPIRING) != 0;
+        return isExpiring ? Long.BYTES + Integer.BYTES + Long.BYTES : Long.BYTES;
+    }
+
     static int timeCount(int header)
     {
         if ((header & HAS_TIMES) != 0)

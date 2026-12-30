@@ -44,6 +44,8 @@ import org.apache.cassandra.exceptions.ReadTimeoutException;
 import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.plan.StorageAttachedIndexSearcher;
 import org.apache.cassandra.index.sai.utils.AbortedOperationException;
+import org.apache.cassandra.service.reads.trie.TrieReadResponse.TrieDataResponse;
+import org.apache.cassandra.service.reads.trie.TrieSaiReadExecutor;
 import org.apache.cassandra.utils.Shared;
 import org.assertj.core.api.Assertions;
 import org.awaitility.Awaitility;
@@ -124,10 +126,22 @@ public class TimeoutAbortTest extends TestBaseImpl
     @Test
     public void saiTimeoutTest() throws IOException
     {
+        saiTimeoutTest(false);
+    }
+
+    @Test
+    public void trieReadSaiTimeoutTest() throws IOException
+    {
+        saiTimeoutTest(true);
+    }
+
+    private static void saiTimeoutTest(boolean trieReadPath) throws IOException
+    {
         try (Cluster cluster = init(Cluster.build(1)
-                                           .withInstanceInitializer(SlowSAISearch::install)
+                                           .withInstanceInitializer(trieReadPath ? SlowSAISearch::installInTrieReads : SlowSAISearch::install)
                                            .withConfig(c -> c.with(Feature.GOSSIP, Feature.NETWORK)
-                                                             .set("read_request_timeout", SAI_READ_TIMEOUT_MS + "ms"))
+                                                             .set("read_request_timeout", SAI_READ_TIMEOUT_MS + "ms")
+                                                             .set("trie_read_path_enabled", trieReadPath))
                                            .start()))
         {
             cluster.schemaChange(withKeyspace("create table %s.tbl (id int, ck int, v int, primary key (id, ck))"));
@@ -150,16 +164,24 @@ public class TimeoutAbortTest extends TestBaseImpl
 
     public static class SlowSAISearch
     {
-        @SuppressWarnings("resource")
         public static void install(ClassLoader classLoader, Integer node)
         {
-            new ByteBuddy().rebase(StorageAttachedIndexSearcher.class)
-                           .method(named("search"))
-                           .intercept(MethodDelegation.to(SlowSAISearch.class))
-                           .make()
-                           .load(classLoader, ClassLoadingStrategy.Default.INJECTION);
-            new ByteBuddy().rebase(QueryContext.class)
-                           .method(named("checkpoint"))
+            intercept(classLoader, StorageAttachedIndexSearcher.class, "search");
+            intercept(classLoader, QueryContext.class, "checkpoint");
+        }
+
+        /** Only slows the searches of trie reads, so that a read that takes the other path does not time out. */
+        public static void installInTrieReads(ClassLoader classLoader, Integer node)
+        {
+            intercept(classLoader, TrieSaiReadExecutor.class, "executeData");
+            intercept(classLoader, QueryContext.class, "checkpoint");
+        }
+
+        @SuppressWarnings("resource")
+        private static void intercept(ClassLoader classLoader, Class<?> type, String method)
+        {
+            new ByteBuddy().rebase(type)
+                           .method(named(method))
                            .intercept(MethodDelegation.to(SlowSAISearch.class))
                            .make()
                            .load(classLoader, ClassLoadingStrategy.Default.INJECTION);
@@ -168,6 +190,13 @@ public class TimeoutAbortTest extends TestBaseImpl
         @SuppressWarnings("unused")
         public static UnfilteredPartitionIterator search(ReadExecutionController executionController,
                                                          @SuperCall Callable<UnfilteredPartitionIterator> zuper) throws Exception
+        {
+            Uninterruptibles.sleepUninterruptibly(SAI_READ_TIMEOUT_MS * 2, TimeUnit.MILLISECONDS);
+            return zuper.call();
+        }
+
+        @SuppressWarnings("unused")
+        public static TrieDataResponse executeData(@SuperCall Callable<TrieDataResponse> zuper) throws Exception
         {
             Uninterruptibles.sleepUninterruptibly(SAI_READ_TIMEOUT_MS * 2, TimeUnit.MILLISECONDS);
             return zuper.call();
