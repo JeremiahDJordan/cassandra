@@ -1,0 +1,521 @@
+/*
+ * Copyright IBM Corp.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.cassandra.index.sai.json;
+
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.Map;
+import java.util.Random;
+import java.util.TreeMap;
+import java.util.TreeSet;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+
+import com.datastax.driver.core.exceptions.InvalidQueryException;
+import org.junit.After;
+import org.junit.BeforeClass;
+import org.junit.Test;
+
+import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.compaction.CompactionManager;
+import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.inject.Injections;
+import org.apache.cassandra.inject.InvokePointBuilder;
+import org.apache.cassandra.io.sstable.Descriptor;
+import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.utils.FBUtilities;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/**
+ * The same writes to two tables, of which one has the rows in parts, in several SSTables and memtables, and the other one has all rows in a memtable. All searches have to
+ * find the same. A failure gives the seed, which {@link #check} takes, and the writes to the rows that are missing or too many.
+ */
+public class RandomPartsTest extends JsonIndexTester
+{
+    private static final long SECONDS = 20;
+    private static final int IDS = 40;
+    private static final int SEARCHES = 250;
+
+    private static final int MAX_LIMIT = 5000;
+
+    private static final String[] COLUMNS = { "a", "e", "s", "c", "u", "g", "f", "fl", "mm", "ml", "t", "w", "wf", "lt", "nums", "tags", "attr", "lm", "sm" };
+    private static final String[] INTS = { "a", "e", "u.x", "u.m.x", "g.x", "g.m.x", "f.x", "f.y", "mm.j.x", "mm.k.x", "mm.k.y", "ml.k.0", "ml.k.1", "fl.0", "fl.1", "nums.0", "nums.1", "t.0", "tags.0", "attr.x", "attr.y", "lm.0.x", "lm.1.x", "lm.0.y", "sm.0.x", "sm.1.y", "id" };
+    private static final String[] TEXTS = { "s", "c", "u.y", "g.y", "t.1", "w.j", "w.k", "lt.0", "lt.1", "wf.j" };
+    private static final String[] CONTAINERS = { "u", "g", "f", "fl", "mm", "mm.k", "ml", "ml.k", "nums", "tags", "t", "w", "wf", "lt", "attr", "u.m", "g.m", "lm", "lm.0", "lm.1", "sm", "sm.0" };
+    private static final String[] INT_LISTS = { "fl", "ml.k", "nums", "tags" };
+    private static final String[] OBJECTS = { "u.m", "g.m", "f", "mm.k", "attr" };
+    private static final String[] TEXT_PATHS = { "s", "c", "lt", "w.j", "w.k", "u.y", "wf.j", "wf.k" };
+    private static final String[] WORDS = { "red", "fox", "blue", "dog" };
+
+    private Random random;
+    /** The columns of the writes and the searches, {@code null} for all. */
+    private TreeSet<String> columnsUsed;
+
+    private CompletableFuture<Void> flushSlowly() throws Throwable
+    {
+        ColumnFamilyStore table = getCurrentColumnFamilyStore();
+        Injections.inject(Injections.newPause("slow_flush_" + UUID.randomUUID(), 6000)
+                                    .add(InvokePointBuilder.newInvokePoint().onClass(SSTableSegments.class.getName()).onMethod("prepare").atEntry()).build());
+        CompletableFuture<Void> flushed = CompletableFuture.runAsync(this::flush);
+        while (table.getTracker().getView().flushingMemtables.isEmpty() || table.getTracker().getView().liveMemtables.size() > 1)
+            Thread.sleep(1);
+        return flushed;
+    }
+
+    @BeforeClass
+    public static void allowRows()
+    {
+        CassandraRelevantProperties.JSON_INDEX_ROWS.setBoolean(true);
+    }
+
+    @After
+    public void restore()
+    {
+        DividedRows.minMatches = 4096;
+        SharedRows.rowsOfAPart = 1 << 18;
+        ConditionChoice.readsWithoutIndex = -1;
+        RandomRowIndexTest.setBatches(false);
+    }
+
+    @Test
+    public void testAllColumns() throws Throwable
+    {
+        checkForSomeTime(false, false);
+    }
+
+    /**
+     * More writes to the same columns of a row.
+     */
+    @Test
+    public void testFewColumns() throws Throwable
+    {
+        checkForSomeTime(true, false);
+    }
+
+    /**
+     * The last parts are in two memtables, of which one is being flushed.
+     */
+    @Test
+    public void testDuringFlush() throws Throwable
+    {
+        checkForSomeTime(false, true);
+    }
+
+    private void checkForSomeTime(boolean hasFewColumns, boolean isFlushing) throws Throwable
+    {
+        long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(SECONDS);
+        for (long seed = System.nanoTime(); System.nanoTime() < end; seed++)
+            check(seed, hasFewColumns, isFlushing);
+    }
+
+    private void check(long seed, boolean hasFewColumns, boolean isFlushing) throws Throwable
+    {
+        random = new Random(seed);
+        columnsUsed = null;
+        if (hasFewColumns)
+        {
+            List<String> all = new ArrayList<>(List.of(COLUMNS));
+            Collections.shuffle(all, random);
+            columnsUsed = new TreeSet<>(all.subList(0, 2 + random.nextInt(3)));
+        }
+        DividedRows.minMatches = random.nextBoolean() ? 1 : 4096;
+        SharedRows.rowsOfAPart = random.nextBoolean() ? 2 : 1 << 18;
+        RandomRowIndexTest.setBatches(random.nextBoolean());
+
+        String type = createType("CREATE TYPE %s (x int, y text, m frozen<map<text, int>>)");
+        String columns = " (id int PRIMARY KEY, a int, e int, s text, c text, u " + type + ", g frozen<" + type + ">, f frozen<map<text, int>>, fl frozen<list<int>>, " +
+                         "mm map<text, frozen<map<text, int>>>, ml map<text, frozen<list<int>>>, t tuple<int, text>, w map<text, text>, wf frozen<map<text, text>>, lt list<text>, " +
+                         "nums list<int>, tags set<int>, attr map<text, int>, lm list<frozen<map<text, int>>>, sm set<frozen<map<text, int>>>, p map<text, double>, v vector<float, 2>)";
+        String options = " () USING '" + JsonIndex.class.getName() + "' WITH OPTIONS = {'text_paths': 's, c, lt, w.*, u.y, wf.*', 'pattern_paths': 's, w.j'}";
+        String whole = KEYSPACE + '.' + createTable("CREATE TABLE %s" + columns);
+        disableCompaction();
+        String wholeIndex = createIndex("CREATE CUSTOM INDEX ON %s" + options);
+        String parts = KEYSPACE + '.' + createTable("CREATE TABLE %s" + columns);
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s" + options);
+
+        // of each row
+        Map<Integer, List<String>> steps = new TreeMap<>();
+        CompletableFuture<Void> flushed = null;
+        try
+        {
+            int rounds = 2 + random.nextInt(hasFewColumns ? 5 : 3);
+            for (int round = 0; round < rounds; round++)
+            {
+                for (int id = 0; id < IDS; id++)
+                {
+                    for (int i = random.nextInt(3); i > 0; i--)
+                    {
+                        String write = write() + id;
+                        steps.computeIfAbsent(id, key -> new ArrayList<>()).add(write.replace("#T", "t"));
+                        write(write, parts, whole);
+                    }
+                }
+                if (isFlushing && round >= rounds - 2)
+                {
+                    if (round == rounds - 2 && !getCurrentColumnFamilyStore().getCurrentMemtable().isClean())
+                    {
+                        flushed = flushSlowly();
+                        addStep(steps, "-- a flush begins");
+                    }
+                    continue;
+                }
+                if (round < rounds - 1 || random.nextBoolean())
+                {
+                    flush();
+                    addStep(steps, "-- flush");
+                }
+                if (random.nextInt(6) == 0)
+                {
+                    compactSome();
+                    addStep(steps, "-- compact some");
+                }
+                else if (random.nextInt(12) == 0 && getCurrentColumnFamilyStore().getLiveSSTables().size() <= 4)
+                {
+                    SharedRowsTest.importCopies(getCurrentColumnFamilyStore());
+                    addStep(steps, "-- import copies of all sstables");
+                }
+            }
+            for (int i = 0; i < SEARCHES && !(isFlushing && (flushed == null || flushed.isDone())); i++)
+                compareSearch(seed, whole, wholeIndex, parts, steps);
+        }
+        finally
+        {
+            if (flushed != null)
+                flushed.join();
+            Injections.deleteAll();
+        }
+    }
+
+    private static void addStep(Map<Integer, List<String>> steps, String step)
+    {
+        steps.values().forEach(ofRow -> ofRow.add(step));
+    }
+
+    private void compareSearch(long seed, String whole, String wholeIndex, String parts, Map<Integer, List<String>> steps) throws Throwable
+    {
+        ConditionChoice.readsWithoutIndex = random.nextInt(8) == 0 ? random.nextInt(6) : -1;
+        boolean isRanked = random.nextInt(5) == 0;
+        String filter = random.nextInt(isRanked ? 2 : 6) == 0 ? null : condition(2);
+        String sort = isRanked ? "\"$search\": " + words(anyPaths(), true) : sort();
+        String expression = '{' + (filter == null ? "" : "\"filter\": " + filter) + (filter == null || sort == null ? "" : ", ") + (sort == null ? "" : "\"sort\": {" + sort + '}') + '}';
+        int limit = isRanked ? 1000 : random.nextInt(3) == 0 ? 1 + random.nextInt(8) : MAX_LIMIT;
+        int pageSize = isRanked ? MAX_LIMIT : PAGE_SIZES[random.nextInt(PAGE_SIZES.length)];
+        List<Integer> expected;
+        try
+        {
+            expected = ids(whole, wholeIndex, expression, limit, MAX_LIMIT);
+        }
+        catch (InvalidQueryException e)
+        {
+            // some combinations aren't supported
+            return;
+        }
+        String search = "seed " + seed + ": " + expression + " limit " + limit + " in pages of " + pageSize;
+        List<Integer> found;
+        try
+        {
+            found = ids(parts, index, expression, limit, pageSize);
+        }
+        catch (Throwable t)
+        {
+            throw new AssertionError(search, t);
+        }
+        if (isRanked)
+        {
+            // the statistics of the words, and so the scores, depend on the parts
+            Collections.sort(found);
+            Collections.sort(expected);
+        }
+        if (!found.equals(expected))
+        {
+            TreeSet<Integer> different = new TreeSet<>(expected);
+            different.removeAll(found);
+            TreeSet<Integer> more = new TreeSet<>(found);
+            more.removeAll(expected);
+            different.addAll(more);
+            StringBuilder message = new StringBuilder(search).append("\nfound ").append(found).append("\nnot   ").append(expected);
+            for (int id : different)
+                message.append('\n').append(String.join("; ", steps.getOrDefault(id, List.of())));
+            throw new AssertionError(message);
+        }
+        if (filter != null && !isRanked && limit == MAX_LIMIT)
+            assertThat(execute("SELECT count(*) FROM " + parts + " WHERE expr(" + index + ", ?)", expression).one().getLong("count")).as(search).isEqualTo(expected.size());
+    }
+
+    private List<Integer> ids(String table, String index, String expression, int limit, int pageSize) throws Throwable
+    {
+        List<Integer> ids = new ArrayList<>();
+        for (com.datastax.driver.core.Row row : executeNetWithPaging("SELECT id FROM " + table + " WHERE expr(" + index + ", ?) LIMIT " + limit, pageSize, expression))
+            ids.add(row.getInt("id"));
+        return ids;
+    }
+
+    private void write(String write, String... tables) throws Throwable
+    {
+        for (String table : tables)
+        {
+            try
+            {
+                execute(write.replace("#T", table));
+            }
+            catch (InvalidRequestException e)
+            {
+                if (!write.contains("nums["))
+                    throw e;
+            }
+        }
+    }
+
+    private void compactSome()
+    {
+        ColumnFamilyStore table = getCurrentColumnFamilyStore();
+        List<Descriptor> some = new ArrayList<>();
+        for (SSTableReader sstable : table.getLiveSSTables())
+        {
+            if (random.nextBoolean())
+                some.add(sstable.descriptor);
+        }
+        if (!some.isEmpty())
+            FBUtilities.waitOnFuture(CompactionManager.instance.submitUserDefined(table, some, CompactionManager.NO_GC));
+    }
+
+    private String write()
+    {
+        String at = " USING TIMESTAMP " + (1 + random.nextInt(9));
+        if (random.nextInt(14) == 0)
+            return "DELETE FROM #T" + at + " WHERE id = ";
+        if (random.nextInt(14) == 0)
+            return "UPDATE #T" + at + " SET v = [1, 2] WHERE id = ";
+        List<String> sets = new ArrayList<>();
+        List<String> columns = new ArrayList<>();
+        for (int i = random.nextInt(4); i >= 0; i--)
+        {
+            String set = set();
+            String column = set.split("[ \\[.]")[0];
+            for (int tries = 0; columnsUsed != null && !columnsUsed.contains(column) && tries < 1000; tries++)
+            {
+                set = set();
+                column = set.split("[ \\[.]")[0];
+            }
+            if (!columns.contains(column))
+            {
+                columns.add(column);
+                sets.add(set);
+            }
+        }
+        return "UPDATE #T" + at + " SET " + String.join(", ", sets) + " WHERE id = ";
+    }
+
+    private String set()
+    {
+        switch (random.nextInt(27))
+        {
+            case 0: return "a = " + anyOf(number(), number(), "null");
+            case 1: return "e = " + anyOf(number(), "blobAsInt(0x)", "null");
+            case 2: return "s = " + anyOf(text(), text(), "''", "null");
+            case 3: return "c = " + anyOf(text(), text(), "null");
+            case 4: return "u = " + anyOf(ofType(), ofType(), "null");
+            case 5: return "u.x = " + anyOf(number(), "null");
+            case 6: return "u.y = " + anyOf(text(), "null");
+            case 7: return "u.m = " + anyOf(map(), "null");
+            case 8: return "g = " + anyOf(ofType(), ofType(), "null");
+            case 9: return "f = " + anyOf(map(), map(), "null");
+            case 10: return "fl = " + anyOf(list(), list(), "null");
+            case 11: return "mm = " + anyOf("{'k': " + map() + '}', "{'j': " + map() + ", 'k': " + map() + '}', "null");
+            case 12: return "mm['" + anyOf("j", "k") + "'] = " + anyOf(map(), map(), "null");
+            case 13: return "ml['k'] = " + anyOf(list(), list(), "null");
+            case 14: return "t = " + anyOf("(" + number() + ", " + text() + ')', "(" + number() + ", null)", "(null, " + text() + ')', "null");
+            case 15: return "w['" + anyOf("j", "k") + "'] = " + anyOf(text(), text(), "null");
+            case 16: return "wf = " + anyOf("{'j': " + text() + '}', "{'k': " + text() + '}', "{'j': " + text() + ", 'k': " + text() + '}', "null");
+            case 17: return "lt = " + anyOf("[" + text() + ']', "lt + [" + text() + ']', "[" + text() + "] + lt", "lt - [" + text() + ']', "null");
+            case 18:
+            case 19: return "nums = " + anyOf(list(), "nums + " + list(), list() + " + nums", "nums - " + list(), "null");
+            case 20: return "tags = " + anyOf("{" + number() + '}', "tags + {" + number() + '}', "tags - {" + number() + '}', "null");
+            case 21: return "attr = " + anyOf(map(), "null");
+            case 23: return "lm = " + anyOf("[" + map() + ']', "[" + map() + "] + lm", "lm + [" + map() + ']', "lm - [" + map() + ']', "null");
+            case 24: return "sm = " + anyOf("{" + map() + '}', "sm + {" + map() + '}', "sm - {" + map() + '}', "null");
+            case 22: return "attr['" + anyOf("x", "y") + "'] = " + anyOf(number(), "null");
+            default: return "p['" + anyOf("lat", "lon") + "'] = " + anyOf("1", "5", "null");
+        }
+    }
+
+    private String number()
+    {
+        return Integer.toString(random.nextInt(4));
+    }
+
+    private String word()
+    {
+        return anyOf(WORDS);
+    }
+
+    private String text()
+    {
+        return '\'' + anyOf(word(), word() + ' ' + word(), word() + ' ' + word() + ' ' + word()) + '\'';
+    }
+
+    private String map()
+    {
+        return anyOf("{'x': " + number() + '}', "{'y': " + number() + '}', "{'x': " + number() + ", 'y': " + number() + '}');
+    }
+
+    private String list()
+    {
+        return anyOf("[" + number() + ']', "[" + number() + ", " + number() + ']', "[" + number() + ", " + number() + ", " + number() + ']');
+    }
+
+    private String ofType()
+    {
+        List<String> fields = new ArrayList<>();
+        if (random.nextBoolean())
+            fields.add("x: " + number());
+        if (random.nextBoolean())
+            fields.add("y: " + text());
+        if (random.nextBoolean())
+            fields.add("m: " + map());
+        return fields.isEmpty() ? "{x: " + number() + '}' : '{' + String.join(", ", fields) + '}';
+    }
+
+    private String anyPath()
+    {
+        return anyOf(anyOf(INTS, true), anyOf(TEXTS, true), anyOf(CONTAINERS, true));
+    }
+
+    private String anyPaths()
+    {
+        List<String> paths = new ArrayList<>();
+        for (int i = random.nextInt(3); i >= 0; i--)
+        {
+            String path = anyOf(TEXT_PATHS, true);
+            if (!paths.contains(path))
+                paths.add(path);
+        }
+        return String.join(", ", paths);
+    }
+
+    private String json(String word)
+    {
+        return '"' + word + '"';
+    }
+
+    private String someWords()
+    {
+        List<String> words = new ArrayList<>(List.of(WORDS));
+        Collections.shuffle(words, random);
+        return json(String.join(" ", words.subList(0, 1 + random.nextInt(3))));
+    }
+
+    private String words(String paths, boolean isSort)
+    {
+        String members = "\"query\": " + someWords();
+        if (isSort)
+            members += ", \"path\": [\"" + paths.replace(", ", "\", \"") + "\"]";
+        String criteria = anyOf("", ", \"matchCriteria\": \"any\"", ", \"matchCriteria\": \"all\"", ", \"minimumShouldMatch\": 2");
+        members += criteria;
+        members += anyOf("", "", ", \"prefix\": true", ", \"fuzzy\": {\"maxEdits\": 1}");
+        if (isSort)
+            members += anyOf("", ", \"type\": \"best_fields\"", ", \"type\": \"cross_fields\"", criteria.contains("all") ? "" : ", \"type\": \"most_fields\"");
+        return '{' + members + '}';
+    }
+
+    private String sort()
+    {
+        Map<String, String> fields = new TreeMap<>();
+        for (int i = random.nextInt(4); i > 0; i--)
+            fields.put(anyOf(anyOf(INTS, true), anyOf(INTS, true), anyOf(TEXTS, true)), anyOf("1", "-1", "{\"order\": \"asc\", \"missing\": \"_last\"}", "{\"order\": \"desc\", \"missing\": \"_first\"}"));
+        if (fields.isEmpty())
+            return null;
+        List<String> all = new ArrayList<>();
+        fields.forEach((path, order) -> all.add(json(path) + ": " + order));
+        Collections.shuffle(all, random);
+        return String.join(", ", all);
+    }
+
+    private String condition(int depth)
+    {
+        if (depth > 0 && random.nextInt(3) == 0)
+        {
+            List<String> members = new ArrayList<>();
+            for (int i = 1 + random.nextInt(2); i >= 0; i--)
+                members.add(condition(depth - 1));
+            String operator = anyOf("$and", "$or", "$nor", "$not");
+            return operator.equals("$not") ? "{\"$not\": " + members.get(0) + '}' : "{\"" + operator + "\": [" + String.join(", ", members) + "]}";
+        }
+        String condition = simpleCondition();
+        return random.nextInt(5) == 0 ? "{\"$not\": " + condition + '}' : condition;
+    }
+
+    private String simpleCondition()
+    {
+        String isNot = random.nextBoolean() ? "" : "n";
+        switch (random.nextInt(14))
+        {
+            case 0:
+            case 1:
+                return of(anyPath(), "{\"$exists\": " + anyOf("true", "false", "false") + '}');
+            case 2:
+                return of(anyOf(INTS, true), "{\"" + anyOf("$eq", "$ne", "$lt", "$lte", "$gt", "$gte") + "\": " + number() + '}');
+            case 3:
+                return of(anyOf(INTS, true), "{\"$" + isNot + "in\": [" + number() + ", " + number() + "]}");
+            case 4:
+                return of(anyOf(TEXTS, true), "{\"" + anyOf("$eq", "$ne", "$lt", "$gte") + "\": " + json(anyOf(word(), word() + ' ' + word())) + '}');
+            case 5:
+                return of(anyOf(anyOf(TEXTS, true), "lt", "wf"), anyOf("{\"$like\": \"%" + anyOf("re", "x", "blue") + "%\"}", "{\"$like\": \"" + anyOf("r", "blu") + "%\"}", "{\"$regexp\": \".*" + word() + ".*\"}", "{\"$fuzzy\": \"rad\"}"));
+            case 6:
+                return of(anyOf(INT_LISTS, true), anyOf("{\"$size\": " + (1 + random.nextInt(3)) + '}', "{\"$all\": [" + number() + ", " + number() + "]}", "{\"$elemMatch\": {\"$gt\": " + number() + ", \"$lt\": 3}}", number(),
+                                                  "{\"$ne\": " + number() + '}', "{\"$gt\": " + number() + '}', "{\"$nin\": [" + number() + "]}"));
+            case 7:
+                return of(anyOf(INT_LISTS, true), anyOf(list(), "{\"$ne\": " + list() + '}', "{\"$in\": [" + list() + ", " + list() + "]}"));
+            case 8:
+                return of(anyOf(OBJECTS, true), anyOf(map(), "{\"$ne\": " + map() + '}', "{\"$in\": [" + map() + ", " + map() + "]}").replace('\'', '"'));
+            case 13:
+                return of(anyPath(), anyOf("null", "{\"$ne\": null}", "{\"$in\": [null, 1]}", "{\"$nin\": [null, \"red\"]}"));
+            case 9:
+                return of("p", "{\"$geoWithin\": {\"box\": {\"southwest\": {\"lat\": 0, \"lon\": 0}, \"northeast\": {\"lat\": 2, \"lon\": 2}}}}");
+            case 10:
+                return of(anyOf(TEXT_PATHS, true), "{\"$phrase\": " + json(word() + ' ' + word()) + '}');
+            case 11:
+                return of(anyPaths(), "{\"$match\": " + anyOf("{\"like\": \"%e%\"}", "{\"regex\": \"" + word() + "|green\"}", someWords()) + '}');
+            default:
+                return of(anyPaths(), "{\"$match\": " + words(null, false) + '}');
+        }
+    }
+
+    private static String of(String path, String operand)
+    {
+        return "{\"" + path + "\": " + operand + '}';
+    }
+
+    private String anyOf(String[] paths, boolean isPath)
+    {
+        String path = paths[random.nextInt(paths.length)];
+        for (int tries = 0; columnsUsed != null && !columnsUsed.contains(path.split("\\.")[0]) && tries < 200; tries++)
+            path = paths[random.nextInt(paths.length)];
+        return path;
+    }
+
+    @SafeVarargs
+    private <T> T anyOf(T... values)
+    {
+        return values[random.nextInt(values.length)];
+    }
+}
