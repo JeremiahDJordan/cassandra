@@ -1357,7 +1357,7 @@ final class DividedRows
         {
             Map<String, int[]> left = known.of(open);
             if (left.size() < known.size())
-                parts.set(known.withSame(left));
+                view.withoutPlace().set(parts, known, known.withSame(left));
             return;
         }
         int[][] found = find(parts.sort, known, added);
@@ -1366,11 +1366,11 @@ final class DividedRows
             parts.setTooLong();
             return;
         }
-        // for a filter a new one can have deleted what one has that isn't in this view
-        Map<String, int[]> onDisk = known == null || parts.sort.isFilter ? new HashMap<>() : known.of(open);
+        // a new one can have deleted what one has that isn't in this view
+        Map<String, int[]> onDisk = new HashMap<>();
         for (int source = 0; source < found.length; source++)
             onDisk.put(view.segments().get(source).segment.key(), found[source]);
-        parts.set(known == null ? new PartsWithoutPlace.Lists(onDisk) : known.with(onDisk, parts.sort.isFilter ? added.size() == 1 ? flushed : Collections.emptyList() : null));
+        view.withoutPlace().set(parts, known, known == null ? new PartsWithoutPlace.Lists(onDisk) : known.with(onDisk, added.size() == 1 ? flushed : Collections.emptyList()));
     }
 
     /**
@@ -1384,18 +1384,15 @@ final class DividedRows
         PartsWithoutPlace.Lists known = parts.lists();
         if (known == null || known.of(merged) != null)
             return;
-        if (parts.sort.isFilter)
+        // one that is flushed at the same time can have deleted what this one has
+        Set<SSTableSegment> others = Collections.newSetFromMap(new IdentityHashMap<>());
+        others.addAll(open);
+        for (JsonIndexView.Segment segment : view.segments())
+            others.remove(segment.segment);
+        for (SSTableSegment other : others)
         {
-            // one that is flushed at the same time can have deleted what this one has
-            Set<SSTableSegment> others = Collections.newSetFromMap(new IdentityHashMap<>());
-            others.addAll(open);
-            for (JsonIndexView.Segment segment : view.segments())
-                others.remove(segment.segment);
-            for (SSTableSegment other : others)
-            {
-                if (known.of(other) != null && !originals.contains(other.descriptor) && other.overlaps(merged))
-                    return;
-            }
+            if (known.of(other) != null && !originals.contains(other.descriptor) && other.overlaps(merged))
+                return;
         }
         int source = 0;
         while (view.segments().get(source).segment != merged)
@@ -1405,7 +1402,7 @@ final class DividedRows
             return;
         Map<String, int[]> onDisk = known.of(open);
         onDisk.put(merged.key(), found[source]);
-        parts.set(known.withSame(onDisk));
+        view.withoutPlace().set(parts, known, known.withSame(onDisk));
     }
 
     /**
@@ -1564,7 +1561,7 @@ final class DividedRows
         synchronized (known)
         {
             int from = known.end(view.ranges());
-            if (from < shard.end)
+            if (from < shard.end && view.takenAt - lists.madeAt >= 0)
             {
                 IntArrayList added = new IntArrayList();
                 try (Walk divided = new Walk(source))

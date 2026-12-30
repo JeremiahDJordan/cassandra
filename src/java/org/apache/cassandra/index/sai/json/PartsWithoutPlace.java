@@ -20,9 +20,11 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.concurrent.TimeUnit;
 import javax.annotation.Nullable;
@@ -39,8 +41,8 @@ import static org.apache.cassandra.utils.Clock.Global.nanoTime;
  * for the other parts of each of them, which are all rows after an update of any other column.
  * <p>
  * That a row has a value stays true whatever is compacted, until a write takes it away. The part with that write has no value either, so a sort finds the row by it and can do
- * without the others, whenever the lists were made. A filter for a missing value may need the other parts for its other conditions, so it takes out what the sources take away
- * that the lists don't know yet.
+ * without the others. A filter for a missing value may need the other parts for its other conditions, so it takes out what the sources take away that the lists don't know yet.
+ * A compaction can purge the part with such a write. So the lists have to know it before that, or they are dropped.
  * <p>
  * The lists outlive the sstables that they were made with. They are only made in the background, and with a flush or a compaction. A search never waits for them.
  */
@@ -63,6 +65,8 @@ final class PartsWithoutPlace
                 return size() > MAX_SORTS;
             }
         };
+
+        private final List<Set<String>> goneMeanwhile = new ArrayList<>();
 
         synchronized PartsWithoutPlace get(Sort sort)
         {
@@ -93,6 +97,56 @@ final class PartsWithoutPlace
         synchronized void clear()
         {
             bySort.clear();
+        }
+
+        /**
+         * Lets {@link #set} find out what goes from now on.
+         */
+        synchronized void begin()
+        {
+            goneMeanwhile.clear();
+        }
+
+        /**
+         * Drops the lists that don't know one of these sstables. To be called before the result of a compaction takes their place, as it may have purged what they have deleted, and
+         * when they are gone.
+         *
+         * @param gone the segments of them, by their keys
+         * @return how many kinds have lost their lists
+         */
+        synchronized int drop(Set<String> gone)
+        {
+            goneMeanwhile.add(gone);
+            int dropped = 0;
+            for (PartsWithoutPlace parts : bySort.values())
+            {
+                if (parts.lists == null || parts.lists.knows(gone))
+                    continue;
+                parts.lists = null;
+                parts.isWanted = true;
+                dropped++;
+            }
+            return dropped;
+        }
+
+        /**
+         * Sets lists that were made since {@link #begin}, unless an sstable that they don't know has gone since.
+         *
+         * @param before what they were made from
+         */
+        synchronized void set(PartsWithoutPlace parts, @Nullable Lists before, Lists lists)
+        {
+            for (Set<String> gone : goneMeanwhile)
+            {
+                Set<String> left = new HashSet<>(gone);
+                left.removeAll(lists.onDisk.keySet());
+                if (!left.isEmpty() && (before == null || !before.knows(left)))
+                {
+                    parts.lists = null;
+                    return;
+                }
+            }
+            parts.lists = lists;
         }
 
         synchronized long bytes()
@@ -265,17 +319,20 @@ final class PartsWithoutPlace
         private final Map<MemtableDocuments.Shard, InMemory> inMemory;
         /** For a filter. */
         private final Map<SourceInRanges, Changes> changes;
+        /** A search whose view is older doesn't know all that the lists do. */
+        final long madeAt;
 
         Lists(Map<String, int[]> onDisk)
         {
-            this(onDisk, new WeakHashMap<>(), lastUsed());
+            this(onDisk, new WeakHashMap<>(), lastUsed(), nanoTime());
         }
 
-        private Lists(Map<String, int[]> onDisk, Map<MemtableDocuments.Shard, InMemory> inMemory, Map<SourceInRanges, Changes> changes)
+        private Lists(Map<String, int[]> onDisk, Map<MemtableDocuments.Shard, InMemory> inMemory, Map<SourceInRanges, Changes> changes, long madeAt)
         {
             this.onDisk = onDisk;
             this.inMemory = inMemory;
             this.changes = changes;
+            this.madeAt = madeAt;
         }
 
         /**
@@ -306,24 +363,28 @@ final class PartsWithoutPlace
             return onDisk.size();
         }
 
+        boolean knows(Set<String> segments)
+        {
+            return onDisk.keySet().containsAll(segments);
+        }
+
         /**
          * @param onDisk of segments with the same data
          */
         synchronized Lists withSame(Map<String, int[]> onDisk)
         {
-            return new Lists(onDisk, inMemory, changes);
+            return new Lists(onDisk, inMemory, changes, madeAt);
         }
 
         /**
          * @param onDisk with those of other segments, which can have deleted what the memtables had a part of
-         * @param kept the shards for which that doesn't matter, {@code null} for all
+         * @param kept the shards for which that doesn't matter
          */
-        synchronized Lists with(Map<String, int[]> onDisk, @Nullable Collection<MemtableDocuments.Shard> kept)
+        synchronized Lists with(Map<String, int[]> onDisk, Collection<MemtableDocuments.Shard> kept)
         {
             Map<MemtableDocuments.Shard, InMemory> ofShards = new WeakHashMap<>(inMemory);
-            if (kept != null)
-                ofShards.keySet().retainAll(kept);
-            return new Lists(onDisk, ofShards, lastUsed());
+            ofShards.keySet().retainAll(kept);
+            return new Lists(onDisk, ofShards, lastUsed(), nanoTime());
         }
 
         synchronized InMemory of(MemtableDocuments.Shard shard)
@@ -381,11 +442,6 @@ final class PartsWithoutPlace
     void want()
     {
         isWanted = !isTooLong;
-    }
-
-    void set(Lists lists)
-    {
-        this.lists = lists;
     }
 
     /**

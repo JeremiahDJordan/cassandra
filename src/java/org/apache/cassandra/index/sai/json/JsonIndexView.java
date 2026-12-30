@@ -88,6 +88,7 @@ final class JsonIndexView implements Closeable
     @Nullable
     private SSTableSegments.Snapshot snapshot;
     private final long time;
+    final long takenAt;
     private final List<AbstractBounds<PartitionPosition>> ranges;
     private final List<Segment> segments = new ArrayList<>();
     /** The group forgets those of a memtable that was flushed. */
@@ -113,11 +114,12 @@ final class JsonIndexView implements Closeable
 
     /**
      * @param time the clock from before the fragment was taken
+     * @param takenAt the nanoseconds from before that
      * @param ranges those of the search, which are sorted
      * @param deletedPartitions the times of the deletions of partitions of the ranges that memtables had before the view
      * @param newPrefetches for the reads of the search, called at most once
      */
-    JsonIndexView(JsonIndexGroup group, ColumnFamilyStore.RefViewFragment fragment, SSTableSegments.Snapshot snapshot, long time,
+    JsonIndexView(JsonIndexGroup group, ColumnFamilyStore.RefViewFragment fragment, SSTableSegments.Snapshot snapshot, long time, long takenAt,
                   List<AbstractBounds<PartitionPosition>> ranges, Map<DecoratedKey, Long> deletedPartitions, Supplier<Prefetches> newPrefetches)
     {
         this.newPrefetches = newPrefetches;
@@ -128,6 +130,7 @@ final class JsonIndexView implements Closeable
         this.fragment = fragment;
         this.snapshot = snapshot;
         this.time = time;
+        this.takenAt = takenAt;
     }
 
     /**

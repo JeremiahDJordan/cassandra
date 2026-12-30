@@ -50,6 +50,7 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.Directories;
 import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.compaction.CompactionManager;
@@ -1817,6 +1818,88 @@ public class RowIndexTest extends JsonIndexTester
         {
             DividedRows.minLookUps = minLookUps;
             DividedRows.stepsOfWalkPerLookUp = stepsOfWalk;
+        }
+    }
+
+    /**
+     * A compaction purges a deletion that came late, and then no part of the row says any more that its value is gone.
+     */
+    @Test
+    public void testPurgedDeletionOfListedValue() throws Throwable
+    {
+        int minLookUps = DividedRows.minLookUps;
+        DividedRows.minLookUps = 0;
+        try
+        {
+            for (boolean isInMemory : new boolean[]{ false, true })
+            {
+                for (boolean isSeen : new boolean[]{ false, true })
+                {
+                    String what = "in memory: " + isInMemory + ", seen: " + isSeen;
+                    createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int) WITH gc_grace_seconds = 0");
+                    disableCompaction();
+                    index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+                    ColumnFamilyStore table = getCurrentColumnFamilyStore();
+                    JsonIndexGroup group = (JsonIndexGroup) table.indexManager.listIndexGroups().iterator().next();
+                    execute("DELETE a FROM %s USING TIMESTAMP 5 WHERE id = 1");
+                    flush();
+                    table.snapshotWithoutMemtable("late");
+                    Set<String> late = new HashSet<>();
+                    for (File directory : table.getDirectories().getCFDirectories())
+                        late.add(Directories.getSnapshotDirectory(directory, "late").absolutePath());
+                    execute("TRUNCATE %s");
+
+                    for (int id = 0; id < 3; id++)
+                        execute("UPDATE %s USING TIMESTAMP 1 SET a = ? WHERE id = ?", id, id);
+                    flush();
+                    List<Descriptor> merged = new ArrayList<>();
+                    for (SSTableReader sstable : table.getLiveSSTables())
+                        merged.add(sstable.descriptor);
+                    for (int id = 0; id < 3; id++)
+                        execute("UPDATE %s USING TIMESTAMP 10 SET b = 1 WHERE id = ?", id);
+                    if (!isInMemory)
+                        flush();
+                    String sort = "{\"sort\": {\"a\": 1}}";
+                    String missing = "{\"filter\": {\"a\": {\"$exists\": false}}, \"sort\": {\"b\": 1}}";
+                    PartsWithoutPlace ofSort = group.withoutPlace.get(new PartsWithoutPlace.Sort(List.of("a"), false));
+                    PartsWithoutPlace ofFilter = group.withoutPlace.get(PartsWithoutPlace.Sort.missing("a"));
+                    ofSort.want();
+                    ofFilter.want();
+                    group.findSkippedParts();
+                    Util.spinAssertEquals(true, () -> ofSort.lists() != null && ofFilter.lists() != null, 30);
+                    assertRows(search(sort), row(0), row(1), row(2));
+                    assertRows(search(missing));
+
+                    if (!isSeen)
+                        Injections.inject(Injections.newCustom("no_update_of_lists_" + UUID.randomUUID())
+                                                    .add(InvokePointBuilder.newInvokePoint().onClass(JsonIndexGroup.class.getName()).onMethod("findSkippedPartsNow").atEntry())
+                                                    .add(ActionBuilder.newActionBuilder().actions().doReturn(""))
+                                                    .build());
+                    Set<SSTableReader> before = table.getLiveSSTables();
+                    assertThat(table.importNewSSTables(late, false, false, false, false, false, false, true)).isEmpty();
+                    for (SSTableReader sstable : table.getLiveSSTables())
+                    {
+                        if (!before.contains(sstable))
+                            merged.add(sstable.descriptor);
+                    }
+                    assertThat(merged).hasSize(2);
+                    if (isSeen)
+                        Util.spinAssertEquals(isInMemory ? 2 : 3, () -> ofSort.lists() == null ? 0 : ofSort.lists().size(), 30);
+                    assertRows(search(sort), row(1), row(0), row(2));
+                    assertRows(search(missing), row(1));
+                    // the compaction has nothing of the row left
+                    FBUtilities.waitOnFuture(CompactionManager.instance.submitUserDefined(table, merged, FBUtilities.nowInSeconds() + 10));
+                    assertThat(table.getLiveSSTables()).as(what).hasSize(isInMemory ? 1 : 2);
+                    assertRows(search(sort), row(1), row(0), row(2));
+                    assertRows(search(missing), row(1));
+                    Injections.deleteAll();
+                }
+            }
+        }
+        finally
+        {
+            DividedRows.minLookUps = minLookUps;
+            Injections.deleteAll();
         }
     }
 

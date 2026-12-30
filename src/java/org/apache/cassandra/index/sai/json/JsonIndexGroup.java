@@ -105,6 +105,7 @@ import org.apache.cassandra.notifications.SSTableAddFailedNotification;
 import org.apache.cassandra.notifications.SSTableAddedNotification;
 import org.apache.cassandra.notifications.SSTableAddingNotification;
 import org.apache.cassandra.notifications.SSTableListChangedNotification;
+import org.apache.cassandra.notifications.TruncationNotification;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.NoSpamLogger;
@@ -795,8 +796,13 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
             // a reader can take the place of another one of the same sstable
             for (SSTableReader sstable : change.added)
                 removed.remove(sstable.descriptor);
-            if (!removed.isEmpty() && !keepsRows(change.operationType))
-                withoutPlace.clear();
+            if (!removed.isEmpty())
+            {
+                if (keepsRows(change.operationType))
+                    dropSkippedParts(removed);
+                else
+                    withoutPlace.clear();
+            }
             segments.remove(removed);
             // nothing marks rows by them any more
             for (MemtableDocuments documents : memtables.values())
@@ -805,6 +811,11 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
                     documents.forget(descriptor);
             }
             openAll(change.added, buildsMissingSegments(IndexBuildDecider.instance.onSSTableListChanged(change), change.operationType));
+        }
+        else if (notification instanceof TruncationNotification)
+        {
+            // values that only a memtable had are gone without a change of the sstables
+            withoutPlace.clear();
         }
         else if (notification instanceof MemtableDiscardedNotification)
         {
@@ -1007,10 +1018,11 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
             Map<Memtable, Map<DecoratedKey, Long>> deletedInMemtables = mode == JsonIndexView.Mode.TEXTS_ONLY || mode == JsonIndexView.Mode.SSTABLES_ONLY ? Collections.emptyMap() : deletedInMemtables(ranges);
             // before the rest: the newer document behind a later mark may not be in what follows
             long time = clock.get();
+            long takenAt = nanoTime();
             ColumnFamilyStore.RefViewFragment fragment = cfs.selectAndReference(current -> gone.isEmpty() ? current.select(SSTableSet.CANONICAL) : SSTableSegments.sstables(current, gone));
             SSTableSegments.Snapshot snapshot = segments.takeSnapshot();
             boolean isCompared = true;
-            JsonIndexView view = new JsonIndexView(this, fragment, snapshot, time, ranges, deletedIn(fragment.memtables, deletedInMemtables), newPrefetches);
+            JsonIndexView view = new JsonIndexView(this, fragment, snapshot, time, takenAt, ranges, deletedIn(fragment.memtables, deletedInMemtables), newPrefetches);
             try
             {
                 if (addMemtables(view, fragment.memtables, mode) && addSegments(view, snapshot, ranges, fragment.sstables, gone, work))
@@ -1270,6 +1282,7 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
             List<PartsWithoutPlace> used = withoutPlace.used();
             if (used.isEmpty())
                 return;
+            withoutPlace.begin();
             try (JsonIndexView view = view(allRanges(), JsonIndexView.Mode.SSTABLES_ONLY, work, Prefetches::new))
             {
                 if (view.dividedRows() == null)
@@ -1294,6 +1307,13 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
         return Collections.singletonList(DataRange.allData(cfs.getPartitioner()).keyRange());
     }
 
+    private void dropSkippedParts(Set<Descriptor> compacted)
+    {
+        int dropped = withoutPlace.drop(segments.keys(compacted));
+        if (dropped > 0)
+            logger.debug("Dropped the lists for {} sorts of the JSON index {}, as they don't know one of the compacted SSTables {}", dropped, name, compacted);
+    }
+
     /**
      * Brings the lists of the sorts up to an sstable that is about to be added to the table, so that searches don't look up its rows until that is done in the background.
      *
@@ -1305,6 +1325,8 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
         if (withoutPlace.used().isEmpty())
             return;
         boolean isFlush = originals.isEmpty();
+        if (!isFlush)
+            dropSkippedParts(originals);
         long end = nanoTime() + MAX_NANOS_FOR_LISTS_OF_A_FLUSH;
         SearchLimit work = steps -> {
             // the memtables of all tables wait for a flush
@@ -1321,11 +1343,12 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
                     return;
                 work.spend(0);
             }
+            withoutPlace.begin();
             SSTableSegments.Snapshot snapshot = segments.takeSnapshotWith(descriptor, originals);
             if (snapshot == null)
                 return;
             SSTableSegment added = snapshot.get(descriptor).segment;
-            try (JsonIndexView view = new JsonIndexView(this, new ColumnFamilyStore.RefViewFragment(Collections.emptyList(), Collections.emptyList(), Refs.ref(Collections.emptyList())), snapshot, clock.get(), allRanges(), Collections.emptyMap(), Prefetches::new))
+            try (JsonIndexView view = new JsonIndexView(this, new ColumnFamilyStore.RefViewFragment(Collections.emptyList(), Collections.emptyList(), Refs.ref(Collections.emptyList())), snapshot, clock.get(), nanoTime(), allRanges(), Collections.emptyMap(), Prefetches::new))
             {
                 for (SSTableSegment segment : snapshot.all())
                     view.add(snapshot.get(segment.descriptor), null, view.ranges());
