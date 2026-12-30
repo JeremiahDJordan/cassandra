@@ -838,6 +838,16 @@ public class MultiColumnBM25Test extends SAITester
         for (UntypedResultSet.Row r : refilled)
             assertThat(r.getInt("cat")).isEqualTo(2);
 
+        // Sparse (~2.6% cat=0), clustered (~0.8% cat=1), and dense (~96.6% cat=2) FILTER_THEN_SORT parity on external blocks.
+        for (int cat : new int[]{ 0, 1, 2 })
+        {
+            String qAnd = "SELECT k, score() FROM %s WHERE cat = " + cat + " ORDER BY (title ^ 3.0, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 20";
+            assertSameKeyScoreResults(execute(qAnd + FILTER_THEN_SORT), execute(qAnd + SORT_THEN_FILTER));
+            String qOr = "SELECT k, score() FROM %s WHERE cat = " + cat + " ORDER BY (title ^ 3.0, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 20 WITH bm25_options = {'operator': 'OR'}";
+            assertSameKeyScoreResults(execute(qOr + " AND optimizer_options = {'hybrid_sort_order': 'filter_then_sort'}"),
+                                      execute(qOr + " AND optimizer_options = {'hybrid_sort_order': 'sort_then_filter'}"));
+        }
+
         // In a staggered multi-segment Format JA SSTable, title is sparse while body splits across multiple segments.
         SegmentBuilder.updateLastValidSegmentRowId(400L);
         compactWithSavedMode();
@@ -1375,6 +1385,23 @@ public class MultiColumnBM25Test extends SAITester
             createIndex("CREATE CUSTOM INDEX ON %s(c" + i + ") USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
         assertInvalidMessage("at most 16 columns",
                              "SELECT k FROM %s ORDER BY (" + order17 + ") BM25 OF 'hello' LIMIT 5");
+    }
+
+    private static void assertSameKeyScoreResults(UntypedResultSet actual, UntypedResultSet expected)
+    {
+        List<UntypedResultSet.Row> actualRows = new ArrayList<>();
+        for (UntypedResultSet.Row r : actual)
+            actualRows.add(r);
+        List<UntypedResultSet.Row> expectedRows = new ArrayList<>();
+        for (UntypedResultSet.Row r : expected)
+            expectedRows.add(r);
+        assertThat(actualRows).hasSize(expectedRows.size());
+        assertThat(actualRows).isNotEmpty();
+        for (int i = 0; i < expectedRows.size(); i++)
+        {
+            assertThat(actualRows.get(i).getInt("k")).isEqualTo(expectedRows.get(i).getInt("k"));
+            assertThat(actualRows.get(i).getFloat("score()")).isEqualTo(expectedRows.get(i).getFloat("score()"));
+        }
     }
 
     private static final class ScoredDoc

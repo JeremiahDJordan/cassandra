@@ -1584,40 +1584,9 @@ public class V10PostingsTest
         }
 
         // 7. PFOR-128 overflowed frequency (minFreq + delta wraps <= 0) throws CorruptIndexException on both single-slot and full unpack.
-        ByteBuffersDataOutput ovfBuf = new ByteBuffersDataOutput();
-        ByteBuffersIndexOutput ovfOut = new ByteBuffersIndexOutput(ovfBuf, "ovf.rows", "ovf.rows");
-        long ovfStart;
-        long ovfFooter;
-        try (V10PostingsWriter ow = V10PostingsWriter.forOutputs(ovfOut, null, true))
-        {
-            ow.startList(false);
-            for (int i = 0; i < Bp128.BLOCK_SIZE; i++)
-                ow.addRow(i * 2, i == 0 ? 10 : 12); // minFreq = 10 > 1 -> writes FREQ_MODE_PFOR128
-            ow.finishList();
-            ovfStart = ow.lastBlocksStart();
-            ovfFooter = ow.lastFooterOffset();
-            ow.complete();
-        }
-        byte[] origOvf = ovfBuf.toArrayCopy();
-        // Rebuild the block replacing minFreq=10 (1 byte) with Integer.MAX_VALUE (5 bytes) so delta 2 overflows int.
-        int freqPayloadPos = (int) ovfFooter - 2;
-        while (freqPayloadPos > 0 && (origOvf[freqPayloadPos] != V10PostingsWriter.FREQ_MODE_PFOR128 || origOvf[freqPayloadPos + 1] != 10))
-            freqPayloadPos--;
-        assertThat(freqPayloadPos).isGreaterThan(0);
-        int lenBytePos = freqPayloadPos - 1;
-        int oldFreqLen = origOvf[lenBytePos] & 0xFF;
-        int newFreqLen = oldFreqLen + 4;
-        ByteBuffersDataOutput patchedOvf = new ByteBuffersDataOutput();
-        patchedOvf.writeBytes(origOvf, 0, lenBytePos);
-        patchedOvf.writeByte((byte) newFreqLen);
-        patchedOvf.writeByte((byte) V10PostingsWriter.FREQ_MODE_PFOR128);
-        // Unsigned VInt for Integer.MAX_VALUE (0x7FFFFFFF) in Cassandra VIntCoding format: 5 bytes
-        ByteBuffersIndexOutput vOut = new ByteBuffersIndexOutput(patchedOvf, "v", "v");
-        org.apache.cassandra.utils.vint.VIntCoding.writeUnsignedVInt32(Integer.MAX_VALUE, new V10PageCursor.PageAwareOutput(vOut));
-        patchedOvf.writeBytes(origOvf, freqPayloadPos + 2, (int) ovfFooter - (freqPayloadPos + 2));
-        byte[] patchedOvfBytes = patchedOvf.toArrayCopy();
+        byte[] patchedOvfBytes = buildOverflowedPforBlock("ovf.rows");
         InMemoryPageSource ovfSrc = new InMemoryPageSource(patchedOvfBytes, "ovf.rows", 4096, new AtomicInteger());
-        try (V10PostingList ovfPl = V10PostingList.openExternal(ovfSrc, null, null, ovfStart, patchedOvfBytes.length,
+        try (V10PostingList ovfPl = V10PostingList.openExternal(ovfSrc, null, null, 0L, patchedOvfBytes.length,
                                                                Bp128.BLOCK_SIZE, 0, true, false, true))
         {
             assertThat(ovfPl.nextPosting()).isEqualTo(0);
@@ -1626,12 +1595,12 @@ public class V10PostingsTest
             assertThatThrownBy(() -> ovfPl.currentBlockFreqAtChecked(1))
                 .isInstanceOf(CorruptIndexException.class);
         }
-        // Trigger full-block unpack after 4 valid single-slot reads on slot 0 -> unpackPfor rejects slot 1 <= 0.
-        try (V10PostingList ovfPl2 = V10PostingList.openExternal(ovfSrc, null, null, ovfStart, patchedOvfBytes.length,
+        // Trigger full-block unpack after SINGLE_FREQ_UNPACK_THRESHOLD valid single-slot reads on slot 0 -> rejects slot 1 <= 0.
+        try (V10PostingList ovfPl2 = V10PostingList.openExternal(ovfSrc, null, null, 0L, patchedOvfBytes.length,
                                                                 Bp128.BLOCK_SIZE, 0, true, false, true))
         {
             assertThat(ovfPl2.nextPosting()).isEqualTo(0);
-            for (int k = 0; k < 4; k++)
+            for (int k = 0; k < V10PostingList.SINGLE_FREQ_UNPACK_THRESHOLD; k++)
                 assertThat(ovfPl2.currentBlockFreqAtChecked(0)).isEqualTo(Integer.MAX_VALUE);
             assertThatThrownBy(() -> ovfPl2.currentBlockFreqAtChecked(0))
                 .isInstanceOf(CorruptIndexException.class);
@@ -1754,6 +1723,198 @@ public class V10PostingsTest
                 .isInstanceOf(CorruptIndexException.class)
                 .hasMessageContaining("Invalid coarse skip level count");
         }
+    }
+
+    @Test
+    public void testPrepareCurrentBlockFrequenciesAndFastPath() throws IOException
+    {
+        // 5 blocks exercising ALL_ONE, CONSTANT, PFOR128_MIN1, PFOR128 (minFreq > 1), and VINT tail.
+        int fullBlocks = 4;
+        int tailCount = 17;
+        int total = fullBlocks * Bp128.BLOCK_SIZE + tailCount;
+        int[] freqs = new int[total];
+        for (int i = 0; i < Bp128.BLOCK_SIZE; i++)
+            freqs[i] = 1; // block 0 - ALL_ONE
+        for (int i = 0; i < Bp128.BLOCK_SIZE; i++)
+            freqs[Bp128.BLOCK_SIZE + i] = 7; // block 1 - CONSTANT
+        for (int i = 0; i < Bp128.BLOCK_SIZE; i++)
+            freqs[2 * Bp128.BLOCK_SIZE + i] = 1 + (i % 5); // block 2 - PFOR128_MIN1
+        for (int i = 0; i < Bp128.BLOCK_SIZE; i++)
+            freqs[3 * Bp128.BLOCK_SIZE + i] = 10 + (i % 6); // block 3 - PFOR128 (minFreq = 10)
+        for (int i = 0; i < tailCount; i++)
+            freqs[4 * Bp128.BLOCK_SIZE + i] = 2 + (i % 4); // block 4 - VINT tail
+
+        ByteBuffersDataOutput outBuf = new ByteBuffersDataOutput();
+        ByteBuffersIndexOutput out = new ByteBuffersIndexOutput(outBuf, "prep.rows", "prep.rows");
+        long blocksStart;
+        long footerOffset;
+        int dirLen;
+        try (V10PostingsWriter w = V10PostingsWriter.forOutputs(out, null, true))
+        {
+            w.startList(false);
+            for (int i = 0; i < total; i++)
+                w.addRow(i * 3, freqs[i]);
+            w.finishList();
+            blocksStart = w.lastBlocksStart();
+            footerOffset = w.lastFooterOffset();
+            dirLen = w.lastDirLen();
+            w.complete();
+        }
+        InMemoryPageSource src = new InMemoryPageSource(outBuf.toArrayCopy(), "prep.rows", 4096, new AtomicInteger());
+
+        // 1. Exercise ALL_ONE, CONSTANT, PFOR128_MIN1, PFOR128, and VINT tail with sparse/dense hints and fast paths.
+        try (V10PostingList pl = V10PostingList.openExternal(src, null, null, blocksStart, footerOffset, total, dirLen, true, false, true))
+        {
+            // Block 0 (ALL_ONE).
+            assertThat(pl.loadBlock(0)).isEqualTo(Bp128.BLOCK_SIZE);
+            assertThat(pl.currentBlockFreqAtChecked(0)).isEqualTo(1);
+            assertThat(pl.currentBlockFreqAt(5)).isEqualTo(1);
+            pl.prepareCurrentBlockFrequencies(128);
+            assertThat(pl.currentBlockFreqAtChecked(127)).isEqualTo(1);
+
+            // Block 1 (CONSTANT = 7).
+            assertThat(pl.loadBlock(1)).isEqualTo(Bp128.BLOCK_SIZE);
+            assertThat(pl.currentBlockFreqAt(0)).isEqualTo(7);
+            assertThat(pl.currentBlockFreqAtChecked(100)).isEqualTo(7);
+
+            // Block 2 (PFOR128_MIN1) - sparse hint, single-slot read, then dense hint and idempotent prepare.
+            assertThat(pl.loadBlock(2)).isEqualTo(Bp128.BLOCK_SIZE);
+            pl.prepareCurrentBlockFrequencies(0);
+            pl.prepareCurrentBlockFrequencies(V10PostingList.SINGLE_FREQ_UNPACK_THRESHOLD);
+            assertThat(pl.currentBlockFreqAtChecked(3)).isEqualTo(freqs[2 * Bp128.BLOCK_SIZE + 3]);
+            pl.prepareCurrentBlockFrequencies(V10PostingList.SINGLE_FREQ_UNPACK_THRESHOLD);
+            pl.prepareCurrentBlockFrequencies(Bp128.BLOCK_SIZE);
+            for (int i = 0; i < Bp128.BLOCK_SIZE; i++)
+            {
+                assertThat(pl.currentBlockFreqAt(i)).isEqualTo(freqs[2 * Bp128.BLOCK_SIZE + i]);
+                assertThat(pl.currentBlockFreqAtChecked(i)).isEqualTo(freqs[2 * Bp128.BLOCK_SIZE + i]);
+            }
+            assertThat(pl.currentBlockFreqAt(-1)).isEqualTo(1);
+            assertThat(pl.currentBlockFreqAt(Bp128.BLOCK_SIZE)).isEqualTo(1);
+            assertThatThrownBy(() -> pl.currentBlockFreqAtChecked(-1)).isInstanceOf(CorruptIndexException.class);
+            assertThatThrownBy(() -> pl.currentBlockFreqAtChecked(Bp128.BLOCK_SIZE)).isInstanceOf(CorruptIndexException.class);
+
+            // Block 3 (PFOR128 minFreq=10) - eager unpack directly before any read + frequency()/frequencyChecked().
+            int b3FirstRow = 3 * Bp128.BLOCK_SIZE * 3;
+            assertThat(pl.advance(b3FirstRow)).isEqualTo(b3FirstRow);
+            pl.prepareCurrentBlockFrequencies(Bp128.BLOCK_SIZE);
+            assertThat(pl.frequency()).isEqualTo(freqs[3 * Bp128.BLOCK_SIZE]);
+            assertThat(pl.frequencyChecked()).isEqualTo(freqs[3 * Bp128.BLOCK_SIZE]);
+            for (int i = 1; i < Bp128.BLOCK_SIZE; i++)
+            {
+                assertThat(pl.nextPosting()).isEqualTo((3 * Bp128.BLOCK_SIZE + i) * 3);
+                assertThat(pl.frequency()).isEqualTo(freqs[3 * Bp128.BLOCK_SIZE + i]);
+                assertThat(pl.frequencyChecked()).isEqualTo(freqs[3 * Bp128.BLOCK_SIZE + i]);
+            }
+
+            // Block 4 (VINT tail).
+            assertThat(pl.loadBlock(4)).isEqualTo(tailCount);
+            pl.prepareCurrentBlockFrequencies(tailCount);
+            for (int i = 0; i < tailCount; i++)
+                assertThat(pl.currentBlockFreqAtChecked(i)).isEqualTo(freqs[4 * Bp128.BLOCK_SIZE + i]);
+        }
+
+        // 2. readFrequencies = false leaves prepareCurrentBlockFrequencies as a no-op returning 1.
+        try (V10PostingList noFreq = V10PostingList.openExternal(src, null, null, blocksStart, footerOffset, total, dirLen, true, false, false))
+        {
+            assertThat(noFreq.loadBlock(2)).isEqualTo(Bp128.BLOCK_SIZE);
+            noFreq.prepareCurrentBlockFrequencies(Bp128.BLOCK_SIZE);
+            assertThat(noFreq.currentBlockFreqAt(3)).isEqualTo(1);
+            assertThat(noFreq.currentBlockFreqAtChecked(3)).isEqualTo(1);
+        }
+
+        // 3. Bp128.unpackPforPositive accepts Integer.MAX_VALUE and rejects wrap to 0, -1, and Integer.MIN_VALUE.
+        int[] validOut = new int[Bp128.BLOCK_SIZE];
+        byte[] pforScratch = new byte[Bp128.BLOCK_SIZE * 4];
+        int[] pforWordScratch = new int[Bp128.BLOCK_SIZE];
+        {
+            ByteBuffer okBuf = ByteBuffer.allocate(7).order(ByteOrder.BIG_ENDIAN);
+            okBuf.put((byte) (Bp128.PFOR_FLAG_HAS_EXCEPTIONS | Bp128.PFOR_FLAG_WIDE_EXCEPTIONS));
+            okBuf.put((byte) 1);
+            okBuf.put((byte) 7);
+            okBuf.putInt(Integer.MAX_VALUE - 1);
+            V10PageCursor cur = new V10PageCursor(new InMemoryPageSource(okBuf.array(), "okpfor.rows", 4096, new AtomicInteger()));
+            Bp128.unpackPforPositive(cur, 1, validOut, pforScratch, pforWordScratch);
+            assertThat(validOut[7]).isEqualTo(Integer.MAX_VALUE);
+            assertThat(validOut[0]).isEqualTo(1);
+        }
+        int[] badCases = new int[]{ -1, -2, Integer.MAX_VALUE };
+        for (int badDelta : badCases)
+        {
+            // Wide exception encoding with bw=0, excCount=1, pos=7, and high=badDelta.
+            ByteBuffer pforBuf = ByteBuffer.allocate(7).order(ByteOrder.BIG_ENDIAN);
+            pforBuf.put((byte) (Bp128.PFOR_FLAG_HAS_EXCEPTIONS | Bp128.PFOR_FLAG_WIDE_EXCEPTIONS));
+            pforBuf.put((byte) 1);
+            pforBuf.put((byte) 7);
+            pforBuf.putInt(badDelta);
+            InMemoryPageSource pforSrc = new InMemoryPageSource(pforBuf.array(), "badpfor.rows", 4096, new AtomicInteger());
+            V10PageCursor cur = new V10PageCursor(pforSrc);
+            int[] out128 = new int[Bp128.BLOCK_SIZE];
+            assertThatThrownBy(() -> Bp128.unpackPforPositive(cur, 1, out128, pforScratch, pforWordScratch))
+                .isInstanceOf(CorruptIndexException.class)
+                .hasMessageContaining("Invalid posting frequency");
+        }
+
+        // 4. Observable threshold behavior on an overflowed block (slot 0 valid, slot 1 wraps negative).
+        //    A sparse hint keeps single-slot decode active (reading slot 0 succeeds); exceeding the remaining
+        //    single-slot budget triggers full-block unpack and rejects the damaged block immediately.
+        byte[] patchedBytes = buildOverflowedPforBlock("ovfprep.rows");
+        InMemoryPageSource ovfSrc = new InMemoryPageSource(patchedBytes, "ovfprep.rows", 4096, new AtomicInteger());
+        try (V10PostingList ovfPl = V10PostingList.openExternal(ovfSrc, null, null, 0L, patchedBytes.length,
+                                                               Bp128.BLOCK_SIZE, 0, true, false, true))
+        {
+            assertThat(ovfPl.loadBlock(0)).isEqualTo(Bp128.BLOCK_SIZE);
+            ovfPl.prepareCurrentBlockFrequencies(V10PostingList.SINGLE_FREQ_UNPACK_THRESHOLD);
+            assertThat(ovfPl.currentBlockFreqAtChecked(0)).isEqualTo(Integer.MAX_VALUE);
+            assertThat(ovfPl.currentBlockFreqAtChecked(0)).isEqualTo(Integer.MAX_VALUE);
+            // Prior singleFreqReads=2 leaves budget 2 (expectedReads=2 stays lazy); after a third read leaves
+            // budget 1, expectedReads=1 stays lazy and expectedReads=2 triggers full unpack.
+            ovfPl.prepareCurrentBlockFrequencies(2);
+            assertThat(ovfPl.currentBlockFreqAtChecked(0)).isEqualTo(Integer.MAX_VALUE);
+            ovfPl.prepareCurrentBlockFrequencies(1);
+            assertThatThrownBy(() -> ovfPl.prepareCurrentBlockFrequencies(2))
+                .isInstanceOf(CorruptIndexException.class)
+                .hasMessageContaining("Invalid posting frequency");
+        }
+        try (V10PostingList ovfPl2 = V10PostingList.openExternal(ovfSrc, null, null, 0L, patchedBytes.length,
+                                                                Bp128.BLOCK_SIZE, 0, true, false, true))
+        {
+            assertThat(ovfPl2.loadBlock(0)).isEqualTo(Bp128.BLOCK_SIZE);
+            assertThatThrownBy(() -> ovfPl2.prepareCurrentBlockFrequencies(V10PostingList.SINGLE_FREQ_UNPACK_THRESHOLD + 1))
+                .isInstanceOf(CorruptIndexException.class)
+                .hasMessageContaining("Invalid posting frequency");
+        }
+    }
+
+    private static byte[] buildOverflowedPforBlock(String name) throws IOException
+    {
+        ByteBuffersDataOutput ovfBuf = new ByteBuffersDataOutput();
+        ByteBuffersIndexOutput ovfOut = new ByteBuffersIndexOutput(ovfBuf, name, name);
+        long ovfFooter;
+        try (V10PostingsWriter ow = V10PostingsWriter.forOutputs(ovfOut, null, true))
+        {
+            ow.startList(false);
+            for (int i = 0; i < Bp128.BLOCK_SIZE; i++)
+                ow.addRow(i * 2, i == 0 ? 10 : 12); // minFreq = 10 > 1 writes FREQ_MODE_PFOR128
+            ow.finishList();
+            assertThat(ow.lastBlocksStart()).isZero();
+            ovfFooter = ow.lastFooterOffset();
+            ow.complete();
+        }
+        byte[] origOvf = ovfBuf.toArrayCopy();
+        int freqPayloadPos = (int) ovfFooter - 2;
+        while (freqPayloadPos > 0 && (origOvf[freqPayloadPos] != V10PostingsWriter.FREQ_MODE_PFOR128 || origOvf[freqPayloadPos + 1] != 10))
+            freqPayloadPos--;
+        assertThat(freqPayloadPos).isGreaterThan(0);
+        int lenBytePos = freqPayloadPos - 1;
+        ByteBuffersDataOutput patchedOvf = new ByteBuffersDataOutput();
+        patchedOvf.writeBytes(origOvf, 0, lenBytePos);
+        patchedOvf.writeByte((byte) ((origOvf[lenBytePos] & 0xFF) + 4));
+        patchedOvf.writeByte((byte) V10PostingsWriter.FREQ_MODE_PFOR128);
+        ByteBuffersIndexOutput vOut = new ByteBuffersIndexOutput(patchedOvf, "v", "v");
+        org.apache.cassandra.utils.vint.VIntCoding.writeUnsignedVInt32(Integer.MAX_VALUE, new V10PageCursor.PageAwareOutput(vOut));
+        patchedOvf.writeBytes(origOvf, freqPayloadPos + 2, (int) ovfFooter - (freqPayloadPos + 2));
+        return patchedOvf.toArrayCopy();
     }
 
     private static long alignInPageForTest(long pos, int align)

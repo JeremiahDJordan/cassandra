@@ -187,6 +187,39 @@ public final class Bp128
         }
     }
 
+    /**
+     * Unpacks a PFOR-128 block adding {@code baseVal} and verifying every resulting value is strictly positive.
+     */
+    public static void unpackPforPositive(V10PageCursor cursor,
+                                          int baseVal,
+                                          int[] out128,
+                                          byte[] scratch,
+                                          int[] wordScratch) throws IOException
+    {
+        if (baseVal <= 0)
+            throw new CorruptIndexException("Invalid PFOR-128 base frequency " + baseVal, cursor.filePath());
+        unpackPforCoreWithHeader(cursor.readUnsignedByte(), cursor, out128, scratch, wordScratch);
+        int invalid = 0;
+        for (int i = 0; i < BLOCK_SIZE; i++)
+        {
+            int v = out128[i] + baseVal;
+            out128[i] = v;
+            invalid |= v | (v - 1);
+        }
+        if (invalid < 0)
+            throwInvalidPositiveValue(out128, cursor.filePath());
+    }
+
+    private static void throwInvalidPositiveValue(int[] out128, String filePath) throws CorruptIndexException
+    {
+        for (int i = 0; i < BLOCK_SIZE; i++)
+        {
+            if (out128[i] <= 0)
+                throw new CorruptIndexException("Invalid posting frequency " + out128[i], filePath);
+        }
+        throw new CorruptIndexException("Invalid posting frequency", filePath);
+    }
+
     private static int decodeOne(ByteBuffer buf, int packedOff, int bitWidth, int idx)
     {
         int bitPos = (idx >>> 2) * bitWidth;

@@ -300,6 +300,8 @@ public final class V10PostingList implements PostingList
     private int freqState = FREQ_STATE_CONSTANT;
     private int constantFreq = 1;
     private int[] freqs;
+    // Non-null only when readFrequencies && freqState == FREQ_STATE_ARRAY so hot getters inline under 35 bytes.
+    private int[] activeFreqs;
 
     private byte[] packedScratch;
     private int[] wordScratch;
@@ -460,11 +462,13 @@ public final class V10PostingList implements PostingList
             this.freqs = freqs;
             this.pendingFreqCount = count;
             this.freqState = FREQ_STATE_ARRAY;
+            this.activeFreqs = this.readFrequencies ? freqs : null;
         }
         else
         {
             this.freqState = FREQ_STATE_CONSTANT;
             this.constantFreq = 1;
+            this.activeFreqs = null;
         }
     }
 
@@ -519,11 +523,13 @@ public final class V10PostingList implements PostingList
             this.freqs = freqs;
             this.pendingFreqCount = count;
             this.freqState = FREQ_STATE_ARRAY;
+            this.activeFreqs = this.readFrequencies ? freqs : null;
         }
         else
         {
             this.freqState = FREQ_STATE_CONSTANT;
             this.constantFreq = 1;
+            this.activeFreqs = null;
         }
 
         if (!hasPositionsHandle())
@@ -2095,18 +2101,27 @@ public final class V10PostingList implements PostingList
         return freqs;
     }
 
+    /**
+     * Unpacks the current block's frequencies eagerly when {@code expectedReads} exceeds the remaining
+     * single-slot decode budget; otherwise leaves lazy single-slot decoding active.
+     */
+    public void prepareCurrentBlockFrequencies(int expectedReads) throws IOException
+    {
+        if (freqState == FREQ_STATE_UNLOADED
+            && readFrequencies
+            && expectedReads > 0
+            && expectedReads > SINGLE_FREQ_UNPACK_THRESHOLD - singleFreqReads)
+        {
+            loadPendingFrequenciesChecked();
+        }
+    }
+
     public int currentBlockFreqAt(int idx)
     {
-        if (!readFrequencies || idx < 0 || idx >= rowLimit)
-            return 1;
-        try
-        {
-            return currentBlockFreqAtChecked(idx);
-        }
-        catch (IOException e)
-        {
-            throw new UncheckedIOException("Failed decoding posting frequencies from " + sourcePath, e);
-        }
+        int[] f = activeFreqs;
+        if (f != null && idx >= 0 && idx < pendingFreqCount)
+            return f[idx];
+        return currentBlockFreqAtSlow(idx);
     }
 
     /**
@@ -2115,9 +2130,32 @@ public final class V10PostingList implements PostingList
      */
     public int currentBlockFreqAtChecked(int idx) throws IOException
     {
+        int[] f = activeFreqs;
+        if (f != null && idx >= 0 && idx < pendingFreqCount)
+            return f[idx];
+        return currentBlockFreqAtSlowChecked(idx);
+    }
+
+    private int currentBlockFreqAtSlow(int idx)
+    {
         if (!readFrequencies)
             return 1;
-        return currentBlockFreqAtRawChecked(idx);
+        if (freqState == FREQ_STATE_CONSTANT)
+            return (idx >= 0 && idx < rowLimit) ? constantFreq : 1;
+        if (idx < 0 || idx >= rowLimit)
+            return 1;
+        return readUnloadedFreqUnchecked(idx);
+    }
+
+    private int currentBlockFreqAtSlowChecked(int idx) throws IOException
+    {
+        if (!readFrequencies)
+            return 1;
+        if (idx < 0 || idx >= rowLimit)
+            throw freqOutOfRange(idx, rowLimit);
+        if (freqState == FREQ_STATE_CONSTANT)
+            return constantFreq;
+        return readUnloadedFreqAt(idx);
     }
 
     private int currentBlockFreqAtRawChecked(int idx) throws IOException
@@ -2126,13 +2164,24 @@ public final class V10PostingList implements PostingList
             return 1;
         if (idx < 0 || idx >= rowLimit)
             throw freqOutOfRange(idx, rowLimit);
-        if (freqState == FREQ_STATE_CONSTANT)
+        int state = freqState;
+        if (state == FREQ_STATE_ARRAY)
+            return freqs[idx];
+        if (state == FREQ_STATE_CONSTANT)
             return constantFreq;
-        if (freqState == FREQ_STATE_UNLOADED)
+        return readUnloadedFreqAt(idx);
+    }
+
+    private int readUnloadedFreqUnchecked(int idx)
+    {
+        try
+        {
             return readUnloadedFreqAt(idx);
-        if (freqs == null || idx >= pendingFreqCount)
-            throw freqOutOfRange(idx, pendingFreqCount);
-        return freqs[idx];
+        }
+        catch (IOException e)
+        {
+            throw new UncheckedIOException("Failed decoding posting frequencies from " + sourcePath, e);
+        }
     }
 
     private int readUnloadedFreqAt(int idx) throws IOException
@@ -2146,6 +2195,22 @@ public final class V10PostingList implements PostingList
                 ByteBuffer buf = cursor.currentBuffer();
                 int lim = rel + payloadLen;
                 int fMode = buf.get(rel) & 0xFF;
+                if (fMode == FREQ_MODE_ALL_ONE)
+                {
+                    constantFreq = 1;
+                    freqState = FREQ_STATE_CONSTANT;
+                    return 1;
+                }
+                if (fMode == FREQ_MODE_CONSTANT)
+                {
+                    String path = cursor.filePath();
+                    int cFreq = V10PageCursor.readVInt(buf, rel + 1, lim, path);
+                    if (cFreq <= 0 || rel + 1 + V10PageCursor.unsignedVIntSize(buf, rel + 1) > lim)
+                        throw new CorruptIndexException("Invalid constant posting frequency " + cFreq, path);
+                    constantFreq = cFreq;
+                    freqState = FREQ_STATE_CONSTANT;
+                    return cFreq;
+                }
                 if (fMode == FREQ_MODE_PFOR128_MIN1 || fMode == FREQ_MODE_PFOR128)
                 {
                     String path = cursor.filePath();
@@ -2235,6 +2300,7 @@ public final class V10PostingList implements PostingList
             singleFreqReads = 0;
             freqState = FREQ_STATE_CONSTANT;
             constantFreq = 1;
+            activeFreqs = null;
         }
         shallowBlockIdx = -1;
         shallowBlockMaxRowId = -1;
@@ -2982,6 +3048,7 @@ public final class V10PostingList implements PostingList
     private void startBlock(int blockIdx, int count)
     {
         singleFreqReads = 0;
+        activeFreqs = null;
         rowPos = 0;
         rowLimit = count;
         currentBlockIdx = blockIdx;
@@ -3000,12 +3067,7 @@ public final class V10PostingList implements PostingList
     @Override
     public int frequency()
     {
-        if (!readFrequencies)
-            return 1;
-        int idx = rowPos - 1;
-        if (idx < 0 || idx >= rowLimit)
-            return 1;
-        return currentBlockFreqAt(idx);
+        return currentBlockFreqAt(rowPos - 1);
     }
 
     private void loadPendingFrequencies()
@@ -3048,8 +3110,7 @@ public final class V10PostingList implements PostingList
             if (pendingFreqCount != BP128_SIZE)
                 throw new CorruptIndexException("PFOR-128 frequencies require 128 postings, got " + pendingFreqCount, path);
             ensurePackedScratch();
-            Bp128.unpackPfor(cursor, 1, freqs, packedScratch, wordScratch);
-            validatePositiveFreqs(freqs, path);
+            Bp128.unpackPforPositive(cursor, 1, freqs, packedScratch, wordScratch);
         }
         else if (fMode == FREQ_MODE_PFOR128)
         {
@@ -3059,8 +3120,7 @@ public final class V10PostingList implements PostingList
             if (minFreq <= 0)
                 throw new CorruptIndexException("Invalid PFOR-128 base frequency " + minFreq, path);
             ensurePackedScratch();
-            Bp128.unpackPfor(cursor, minFreq, freqs, packedScratch, wordScratch);
-            validatePositiveFreqs(freqs, path);
+            Bp128.unpackPforPositive(cursor, minFreq, freqs, packedScratch, wordScratch);
         }
         else if (fMode == FREQ_MODE_VINT)
         {
@@ -3079,6 +3139,7 @@ public final class V10PostingList implements PostingList
         if (cursor.position() > nextBlockPos)
             throw new CorruptIndexException("Frequency payload overran block boundary", path);
         freqState = FREQ_STATE_ARRAY;
+        activeFreqs = readFrequencies ? freqs : null;
     }
 
     private void ensurePosCursor() throws IOException
@@ -3136,6 +3197,9 @@ public final class V10PostingList implements PostingList
             valuesToSkip += posStreamRemaining;
             posStreamRemaining = 0;
         }
+        if (freqState == FREQ_STATE_UNLOADED
+            && targetRow - posRowInBlock + 1 > SINGLE_FREQ_UNPACK_THRESHOLD - singleFreqReads)
+            loadPendingFrequenciesChecked();
         for (int r = posRowInBlock; r < targetRow; r++)
         {
             int f = currentBlockFreqAtRawChecked(r);
@@ -3170,15 +3234,6 @@ public final class V10PostingList implements PostingList
             posAccumScratch = new int[1];
         posAccumScratch[0] = 0;
         posRowInBlock = targetRow + 1;
-    }
-
-    private static void validatePositiveFreqs(int[] freqs, String path) throws CorruptIndexException
-    {
-        for (int i = 0; i < BP128_SIZE; i++)
-        {
-            if (freqs[i] <= 0)
-                throw new CorruptIndexException("Invalid posting frequency " + freqs[i], path);
-        }
     }
 
     @Override

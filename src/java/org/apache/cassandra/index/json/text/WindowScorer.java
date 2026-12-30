@@ -759,6 +759,7 @@ final class WindowScorer
                         size += (int) (inFilter[place / Long.SIZE] >>> place) & 1;
                     }
                 }
+                entries.prepareCurrentBlockFrequencies(size);
                 for (int j = 0; j < size; j++)
                     add(rowsOfBlock[kept[j]] - from, term.partOf(entries.currentBlockFreqAtChecked(kept[j]), term.lengthOf(rowsOfBlock[kept[j]])), isOnly);
                 read += size;

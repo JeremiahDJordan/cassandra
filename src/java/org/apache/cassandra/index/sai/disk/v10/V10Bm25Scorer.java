@@ -32,6 +32,7 @@ import org.apache.cassandra.index.sai.disk.PrimaryKeyMap;
 import org.apache.cassandra.index.sai.disk.v1.DocLengthsReader;
 import org.apache.cassandra.index.sai.disk.v10.V10Bm25TopK.FullDrainCollector;
 import org.apache.cassandra.index.sai.disk.v10.V10Bm25TopK.TopKHeap;
+import org.apache.cassandra.index.sai.disk.v10.postings.Bp128;
 import org.apache.cassandra.index.sai.disk.v10.postings.V10Bm25Impacts;
 import org.apache.cassandra.index.sai.disk.v10.postings.V10PostingList;
 import org.apache.cassandra.index.sai.utils.BM25Utils;
@@ -199,6 +200,7 @@ public final class V10Bm25Scorer
         // Reusable scratch arrays
         private final int[] singleImpFreqs = new int[V10Bm25Impacts.MAX_PARETO_PAIRS];
         private final byte[] singleImpNorms = new byte[V10Bm25Impacts.MAX_PARETO_PAIRS];
+        private final int[] singleBlockKept;
         private final double[] termWindowUpper;
         private final double[] suffixUpper;
         private final int[] matchedFreqs;
@@ -256,6 +258,7 @@ public final class V10Bm25Scorer
             int termCount = rawPostings.length;
             this.minimumShouldMatch = minimumShouldMatch;
             this.singleTerm = termCount == 1;
+            this.singleBlockKept = (singleTerm && filter != null) ? new int[Bp128.BLOCK_SIZE] : null;
 
             // Order query terms by ascending posting list size so the rarest term drives intersection.
             Integer[] order = new Integer[termCount];
@@ -528,39 +531,72 @@ public final class V10Bm25Scorer
                 if (stats != null)
                     stats.blocksDecoded++;
                 int[] blockRows = vpl.currentBlockRows();
-                boolean constFreq = vpl.isCurrentBlockFreqConstant();
-                int cFreq = vpl.currentBlockConstantFreq();
-                int[] blockFreqs = constFreq ? null : vpl.currentBlockFreqs();
-                for (int i = 0; i < count; i++)
+                if (filter != null)
                 {
-                    int rowId = blockRows[i];
-                    if (filter != null && (rowId >= filter.length() || !filter.get(rowId)))
-                        continue;
-                    int tf = constFreq ? cFreq : blockFreqs[i];
-                    if (heap != null && heap.isFull())
+                    int kept = 0;
+                    int filterLen = filter.length();
+                    for (int i = 0; i < count; i++)
                     {
-                        int effNorm = V10Bm25Impacts.minUnsignedNormForFreq(singleImpFreqs, singleImpNorms, pairCount, tf);
-                        double docUpper = idf / (1.0 + (K1_ONE_MINUS_B + normLenTerm[effNorm]) / tf);
-                        if (Math.nextUp((float) docUpper) <= heap.threshold())
+                        int rowId = blockRows[i];
+                        if (rowId < filterLen && filter.get(rowId))
+                            singleBlockKept[kept++] = i;
+                    }
+                    if (kept > 0)
+                    {
+                        vpl.prepareCurrentBlockFrequencies(kept);
+                        for (int j = 0; j < kept; j++)
                         {
-                            if (stats != null)
-                                stats.docLenReadsAvoided++;
-                            continue;
+                            int slot = singleBlockKept[j];
+                            scoreSingleTermRow(blockRows[slot], vpl.currentBlockFreqAtChecked(slot),
+                                               idf, pairCount, useCeiling, heap, fullDrain);
                         }
                     }
-                    if (stats != null)
-                        stats.docLenReads++;
-                    int docLen = docLengthsReader.get(rowId);
-                    float score = (float) BM25Utils.termScore(tf, docLen, avgDocLength, idf);
-                    if (useCeiling && isAlreadyEmitted(score, rowId, ceilingScore, ceilingRowId))
-                        continue;
-                    if (heap != null)
-                        heap.offer(score, rowId);
-                    else
-                        fullDrain.add(score, rowId);
+                }
+                else
+                {
+                    vpl.prepareCurrentBlockFrequencies(count);
+                    boolean constFreq = vpl.isCurrentBlockFreqConstant();
+                    int cFreq = vpl.currentBlockConstantFreq();
+                    int[] blockFreqs = constFreq ? null : vpl.currentBlockFreqs();
+                    for (int i = 0; i < count; i++)
+                    {
+                        scoreSingleTermRow(blockRows[i], constFreq ? cFreq : blockFreqs[i],
+                                           idf, pairCount, useCeiling, heap, fullDrain);
+                    }
                 }
                 b++;
             }
+        }
+
+        private void scoreSingleTermRow(int rowId,
+                                        int tf,
+                                        double idf,
+                                        int pairCount,
+                                        boolean useCeiling,
+                                        @Nullable TopKHeap heap,
+                                        @Nullable FullDrainCollector fullDrain) throws IOException
+        {
+            if (heap != null && heap.isFull())
+            {
+                int effNorm = V10Bm25Impacts.minUnsignedNormForFreq(singleImpFreqs, singleImpNorms, pairCount, tf);
+                double docUpper = idf / (1.0 + (K1_ONE_MINUS_B + normLenTerm[effNorm]) / tf);
+                if (Math.nextUp((float) docUpper) <= heap.threshold())
+                {
+                    if (stats != null)
+                        stats.docLenReadsAvoided++;
+                    return;
+                }
+            }
+            if (stats != null)
+                stats.docLenReads++;
+            int docLen = docLengthsReader.get(rowId);
+            float score = (float) BM25Utils.termScore(tf, docLen, avgDocLength, idf);
+            if (useCeiling && isAlreadyEmitted(score, rowId, ceilingScore, ceilingRowId))
+                return;
+            if (heap != null)
+                heap.offer(score, rowId);
+            else
+                fullDrain.add(score, rowId);
         }
 
         /**
@@ -958,11 +994,12 @@ public final class V10Bm25Scorer
             boolean prune = heap != null && heap.isFull();
             float thresh = prune ? heap.threshold() : -1.0f;
 
+            boolean eagerEssentialFreqs = filter == null;
             for (int i = localFirstEss; i < count; i++)
             {
                 TermCursor cur = active[i];
                 if (cur.row < target)
-                    cur.row = cur.advanceRowInBlock(target, stats);
+                    cur.row = cur.advanceRowInBlock(target, stats, eagerEssentialFreqs);
             }
 
             while (true)
@@ -1489,6 +1526,8 @@ public final class V10Bm25Scorer
 
         int decodedBlockIdx;
         int posInBlock;
+        int curBlockFreqReads;
+        int prevBlockFreqReads;
 
         final int ordinal;
         final double idf;
@@ -1694,6 +1733,8 @@ public final class V10Bm25Scorer
             curBlockIdx = 0;
             decodedBlockIdx = -1;
             posInBlock = 0;
+            curBlockFreqReads = 0;
+            prevBlockFreqReads = 0;
             curBlockImpactLoaded = false;
             curBlockUpper = -1.0;
             row = -1;
@@ -1799,6 +1840,11 @@ public final class V10Bm25Scorer
 
         int advanceRowInBlock(int targetRowId, @Nullable Stats stats) throws IOException
         {
+            return advanceRowInBlock(targetRowId, stats, false);
+        }
+
+        int advanceRowInBlock(int targetRowId, @Nullable Stats stats, boolean eagerFreqs) throws IOException
+        {
             if (inMemory != null)
             {
                 int cnt = inMemory.count();
@@ -1825,7 +1871,14 @@ public final class V10Bm25Scorer
 
             if (decodedBlockIdx != curBlockIdx)
             {
-                external.loadBlock(curBlockIdx);
+                if (decodedBlockIdx >= 0)
+                    prevBlockFreqReads = curBlockFreqReads;
+                curBlockFreqReads = 0;
+                int blockCountRows = external.loadBlock(curBlockIdx);
+                if (eagerFreqs)
+                    external.prepareCurrentBlockFrequencies(blockCountRows);
+                else if (prevBlockFreqReads > V10PostingList.SINGLE_FREQ_UNPACK_THRESHOLD)
+                    external.prepareCurrentBlockFrequencies(prevBlockFreqReads);
                 decodedBlockIdx = curBlockIdx;
                 posInBlock = 0;
                 if (stats != null)
@@ -1844,11 +1897,12 @@ public final class V10Bm25Scorer
             return posInBlock < external.currentBlockRowLimit() ? external.currentBlockRows()[posInBlock] : PostingList.END_OF_STREAM;
         }
 
-        int currentFreq()
+        int currentFreq() throws IOException
         {
             if (inMemory != null)
                 return inMemory.freqAt(posInBlock);
-            return external.currentBlockFreqAt(posInBlock);
+            curBlockFreqReads++;
+            return external.currentBlockFreqAtChecked(posInBlock);
         }
     }
 }

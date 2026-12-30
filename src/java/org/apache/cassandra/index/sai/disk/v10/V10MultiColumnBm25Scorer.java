@@ -214,6 +214,7 @@ public final class V10MultiColumnBm25Scorer
             }
 
             this.allWords = new WordGroup[activeWordCount];
+            boolean hasFilter = filter != null;
             boolean hasCoarse = false;
             int wi = 0;
             for (int w = 0; w < wordPostings.length; w++)
@@ -230,7 +231,8 @@ public final class V10MultiColumnBm25Scorer
                                                                  fieldRowShifts[f],
                                                                  rangeMaxRelRow,
                                                                  prepared.wordWeight(w, f),
-                                                                 prepared.lengthFactors(f));
+                                                                 prepared.lengthFactors(f),
+                                                                 hasFilter);
                     cursors[c] = cursor;
                     if (cursor.coarseLevelCount > 0)
                         hasCoarse = true;
@@ -1214,7 +1216,7 @@ public final class V10MultiColumnBm25Scorer
          * next row in block, recomputes {@link #minRow}, and returns the Pareto doc-level upper bound
          * for this word at {@code relRow}.
          */
-        double collectMatchesAt(int relRow)
+        double collectMatchesAt(int relRow) throws IOException
         {
             matchedCursorCount = 0;
             float bestUpper = 0.0f;
@@ -1319,12 +1321,15 @@ public final class V10MultiColumnBm25Scorer
         final int rangeMaxRelRow;
         final float weight;
         final float[] lengthFactors;
+        final boolean lazyFreqs;
 
         // Current block state
         int curBlockIdx;
         int curBlockMinRelRow;
         int curBlockMaxRelRow;
         int decodedBlockIdx;
+        int curBlockFreqReads;
+        int prevBlockFreqReads;
         int[] blockRows;
         int[] blockFreqs;
         int blockLen;
@@ -1359,7 +1364,8 @@ public final class V10MultiColumnBm25Scorer
                         int rowShift,
                         int rangeMaxRelRow,
                         float weight,
-                        float[] lengthFactors) throws IOException
+                        float[] lengthFactors,
+                        boolean hasFilter) throws IOException
         {
             this.fieldIndex = fieldIndex;
             this.postings = postings;
@@ -1373,6 +1379,7 @@ public final class V10MultiColumnBm25Scorer
             {
                 this.external = (V10PostingList) postings;
                 this.hasImpacts = true;
+                this.lazyFreqs = hasFilter;
                 this.blockCount = external.blockCount();
                 this.coarseLevelCount = external.coarseLevelCount();
                 this.coarseNodeIdx = new int[coarseLevelCount];
@@ -1383,6 +1390,7 @@ public final class V10MultiColumnBm25Scorer
             {
                 this.external = null;
                 this.hasImpacts = false;
+                this.lazyFreqs = false;
                 this.blockCount = 0;
                 this.coarseLevelCount = 0;
                 this.coarseNodeIdx = null;
@@ -1398,6 +1406,8 @@ public final class V10MultiColumnBm25Scorer
             curBlockMinRelRow = 0;
             curBlockMaxRelRow = -1;
             decodedBlockIdx = -1;
+            curBlockFreqReads = 0;
+            prevBlockFreqReads = 0;
             blockRows = null;
             blockFreqs = null;
             blockLen = 0;
@@ -1712,13 +1722,24 @@ public final class V10MultiColumnBm25Scorer
             {
                 if (decodedBlockIdx != curBlockIdx)
                 {
+                    if (decodedBlockIdx >= 0)
+                        prevBlockFreqReads = curBlockFreqReads;
+                    curBlockFreqReads = 0;
                     blockLen = external.loadBlock(curBlockIdx);
                     if (stats != null)
                         stats.blocksDecoded++;
                     blockRows = external.currentBlockRows();
-                    constFreq = external.isCurrentBlockFreqConstant();
-                    cFreq = external.currentBlockConstantFreq();
-                    blockFreqs = constFreq ? null : external.currentBlockFreqs();
+                    if (!lazyFreqs)
+                    {
+                        external.prepareCurrentBlockFrequencies(blockLen);
+                        constFreq = external.isCurrentBlockFreqConstant();
+                        cFreq = external.currentBlockConstantFreq();
+                        blockFreqs = constFreq ? null : external.currentBlockFreqs();
+                    }
+                    else if (prevBlockFreqReads > V10PostingList.SINGLE_FREQ_UNPACK_THRESHOLD)
+                    {
+                        external.prepareCurrentBlockFrequencies(prevBlockFreqReads);
+                    }
                     blockPos = 0;
                     decodedBlockIdx = curBlockIdx;
                 }
@@ -1789,8 +1810,13 @@ public final class V10MultiColumnBm25Scorer
             return blockRows[lo];
         }
 
-        int currentFreq()
+        int currentFreq() throws IOException
         {
+            if (lazyFreqs)
+            {
+                curBlockFreqReads++;
+                return external.currentBlockFreqAtChecked(blockPos);
+            }
             return constFreq ? cFreq : blockFreqs[blockPos];
         }
 
