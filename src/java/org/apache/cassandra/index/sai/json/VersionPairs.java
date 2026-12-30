@@ -374,6 +374,7 @@ final class VersionPairs
             SearchLimit work = budget.work;
             if (!budget.enter(advancing))
                 return false;
+            boolean isLocked = true;
             try
             {
                 before = bytes;
@@ -437,15 +438,19 @@ final class VersionPairs
                     if ((next & ROWS_BETWEEN_WAITERS - 1) == 0 && advancing.hasQueuedThreads())
                     {
                         advancing.unlock();
+                        isLocked = false;
                         Thread.yield();
                         VersionPairs.lock(advancing, work);
+                        isLocked = true;
+                        before = bytes;
                     }
                 }
                 return true;
             }
             finally
             {
-                advancing.unlock();
+                if (isLocked)
+                    advancing.unlock();
                 if (memtable != null)
                     work.release(this);
             }

@@ -146,14 +146,16 @@ final class PartsWithoutPlace
     }
 
     /**
-     * @return how much memory those of the sstables take
+     * @return how much memory they take
      */
-    long bytes()
+    synchronized long bytes()
     {
-        long bounds = 0;
+        long count = 0;
         for (int i = 0; onDisk != null && i < onDisk.length; i++)
-            bounds += onDisk[i].length;
-        return Integer.BYTES * bounds;
+            count += onDisk[i].length;
+        for (InMemory ofShard : inMemory.values())
+            count += ofShard.rows.length;
+        return Integer.BYTES * count;
     }
 
     synchronized InMemory inMemory(MemtableDocuments.Shard shard)
