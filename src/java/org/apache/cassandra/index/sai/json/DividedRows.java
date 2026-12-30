@@ -23,10 +23,13 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.BitSet;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.function.Supplier;
 import javax.annotation.Nullable;
@@ -66,6 +69,7 @@ final class DividedRows
     private static final int MAX_LOOKUPS_IN_MEMORY = 1000;
     /** About what each match takes until its rows in all sources are found. */
     private static final int BYTES_OF_A_MATCH = 64;
+    private static final int BYTES_OF_A_KEY = 200;
 
     /**
      * Parts of rows that match a condition, by the tokens of their keys. Two keys with the same token only make each other a candidate.
@@ -127,6 +131,8 @@ final class DividedRows
     private final int[][] candidates;
     /** The memory of what is held only until some rows are found is counted for it. */
     private final Object temporary = new Object();
+    /** The rows that {@link #forEachWithoutPlace} has given, whose parts have no other place. */
+    private final Set<RowKey> given = new HashSet<>();
 
     /**
      * @param view with {@link JsonIndexView#dividedRows}
@@ -288,7 +294,7 @@ final class DividedRows
         private static final int MAX_ROWS_AT_ONCE = 1024;
 
         private final JsonIndexView.Segment segment;
-        private final List<String> path;
+        private final String path;
         private final ListedRows divided;
         /** Those with a value from {@link #start} to {@link #end}. */
         private int[] found = new int[0];
@@ -299,7 +305,7 @@ final class DividedRows
         private WithValue(int source, String path) throws IOException
         {
             this.segment = view.segments().get(source);
-            this.path = List.of(path);
+            this.path = path;
             this.divided = listed(source);
         }
 
@@ -405,7 +411,7 @@ final class DividedRows
             List<RowKey> keys = new ArrayList<>(ofShard.length);
             for (int row : ofShard)
                 keys.add(sources.get(source).rowKey(row));
-            BitSet withValue = haveValue(keys, List.of(path));
+            BitSet withValue = haveValue(keys, path);
             IntArrayList found = new IntArrayList();
             for (int n = withValue.nextSetBit(0); n >= 0; n = withValue.nextSetBit(n + 1))
                 found.add(ofShard[n]);
@@ -688,52 +694,78 @@ final class DividedRows
     }
 
     /**
-     * @param paths in one column, which one write has as a whole
-     * @return which of the rows have one of the values in one of their parts and nothing that deletes it
+     * What the parts of a row say about its values.
      */
-    BitSet haveValue(List<RowKey> keys, List<String> paths) throws IOException
+    private static final class Values
     {
-        BitSet deleted = new BitSet();
-        String column = EscapedPaths.join(EscapedPaths.split(paths.get(0)).subList(0, 1));
-        List<SegmentCondition> any = new ArrayList<>(paths.size());
-        for (String path : paths)
-            any.add(SegmentCondition.exists(path));
-        BitSet[][] parts = matchingParts(keys, List.of(SegmentCondition.union(any), SegmentCondition.hasDeletion(List.of(column))), deleted);
-        BitSet withValue = new BitSet();
-        for (int source = 0; source < sources.size(); source++)
-        {
-            withValue.or(parts[0][source]);
-            deleted.or(parts[1][source]);
-        }
-        withValue.andNot(deleted);
-        return withValue;
+        private static final int NONE = -1;
+        private static final int SEVERAL = -2;
+
+        /** The only source of a part with a value, or {@link #NONE} or {@link #SEVERAL}. */
+        private int source = NONE;
+        /** Whether the row has the value for sure. Two parts that delete something can each take away what the other one has, so only a read tells what is left. */
+        private boolean isSure;
     }
 
     /**
-     * For parts without a value for the place, of rows whose place several columns or parts of a column give.
+     * Decides for parts without a value for the place whether their entries can be left out.
      *
      * @param sourceOfKey the source of each part
-     * @return which of the rows have the place of another part, or were given by {@link #forEachWithoutPlace}
+     * @param paths of the values that give the place
+     * @param isDivisible whether several parts can each have some of these values
+     * @return the parts of rows that {@link #forEachWithoutPlace} has given, and of those whose place another part has
      */
-    BitSet havePlaceElsewhere(List<RowKey> keys, List<JsonIndexView.Source> sourceOfKey, List<String> columns) throws IOException
+    BitSet havePlaceElsewhere(List<RowKey> keys, List<JsonIndexView.Source> sourceOfKey, List<String> paths, boolean isDivisible) throws IOException
     {
-        BitSet deleted = new BitSet();
-        BitSet[][] parts = matchingParts(keys, List.of(hasPart(columns), hasValue(columns)), deleted);
-        BitSet once = new BitSet();
         BitSet elsewhere = new BitSet();
-        for (int source = 0; source < sources.size(); source++)
+        Values[] values = values(keys, paths);
+        for (int i = 0; i < values.length; i++)
         {
-            for (int key = parts[0][source].nextSetBit(0); key >= 0; key = parts[0][source].nextSetBit(key + 1))
-            {
-                // a part that only deletes something isn't found at any place
-                if (once.get(key) || parts[1][source].get(key) && sourceOfKey.get(key) != sources.get(source))
-                    elsewhere.set(key);
-                once.set(key);
-            }
+            boolean isGiven = given.contains(keys.get(i));
+            boolean hasPlace = values[i].isSure;
+            // several parts of a divisible place would have to be read together
+            if (hasPlace && isDivisible)
+                hasPlace = values[i].source != Values.SEVERAL && sources.get(values[i].source) != sourceOfKey.get(i);
+            elsewhere.set(i, isGiven || hasPlace);
         }
-        // the value of the other part can be gone with the row
-        elsewhere.andNot(deleted);
         return elsewhere;
+    }
+
+    /**
+     * @return which of the rows have a value at the path for sure
+     */
+    private BitSet haveValue(List<RowKey> keys, String path) throws IOException
+    {
+        BitSet withValue = new BitSet();
+        Values[] values = values(keys, List.of(path));
+        for (int i = 0; i < values.length; i++)
+            withValue.set(i, values[i].isSure);
+        return withValue;
+    }
+
+    private Values[] values(List<RowKey> keys, List<String> paths) throws IOException
+    {
+        Set<String> columns = new LinkedHashSet<>();
+        for (String path : paths)
+            columns.add(EscapedPaths.join(EscapedPaths.split(path).subList(0, 1)));
+        BitSet deleted = new BitSet();
+        BitSet[][] parts = matchingParts(keys, List.of(hasValue(paths), SegmentCondition.hasDeletion(columns)), deleted);
+        Values[] values = new Values[keys.size()];
+        for (int i = 0; i < values.length; i++)
+        {
+            values[i] = new Values();
+            int deleting = Values.NONE;
+            for (int source = 0; source < sources.size(); source++)
+            {
+                if (parts[0][source].get(i))
+                    values[i].source = values[i].source == Values.NONE ? source : Values.SEVERAL;
+                if (parts[1][source].get(i))
+                    deleting = deleting == Values.NONE ? source : Values.SEVERAL;
+            }
+            boolean isLeft = deleting == Values.NONE || deleting != Values.SEVERAL && parts[0][deleting].get(i);
+            values[i].isSure = values[i].source != Values.NONE && isLeft && !deleted.get(i);
+        }
+        return values;
     }
 
     /**
@@ -810,6 +842,9 @@ final class DividedRows
     {
         if (!isCandidate(source, row) || !isFirst(source, row))
             return;
+        given.add(sources.get(source).rowKey(row));
+        if ((given.size() & ROWS_BETWEEN_CHECKS - 1) == 0)
+            work.hold(this, given, (long) BYTES_OF_A_KEY * given.size());
         consumer.accept(sources.get(source), row);
     }
 
@@ -988,11 +1023,11 @@ final class DividedRows
         return SegmentCondition.union(List.of(hasValue(columns), SegmentCondition.hasDeletion(columns)));
     }
 
-    private static SegmentCondition hasValue(List<String> columns)
+    private static SegmentCondition hasValue(List<String> paths)
     {
-        List<SegmentCondition> any = new ArrayList<>(columns.size());
-        for (String column : columns)
-            any.add(SegmentCondition.exists(column));
+        List<SegmentCondition> any = new ArrayList<>(paths.size());
+        for (String path : paths)
+            any.add(SegmentCondition.exists(path));
         return SegmentCondition.union(any);
     }
 

@@ -28,6 +28,8 @@ import java.util.Set;
 
 import javax.annotation.Nullable;
 
+import com.google.common.annotations.VisibleForTesting;
+
 import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.PartitionPosition;
@@ -55,8 +57,10 @@ import org.apache.cassandra.tracing.Tracing;
  */
 final class JsonSortedEntries extends BatchedEntries
 {
-    private static final int FIRST_BATCH = 32;
-    private static final int MAX_BATCH = 1024;
+    @VisibleForTesting
+    static volatile int firstBatch = 32;
+    @VisibleForTesting
+    static volatile int maxBatch = 1024;
     /** The sort key of a document that lacks the path. */
     private static final byte[] MISSING = Encodings.sortKey(null, SegmentKeys.MAX_STRING_BYTES);
 
@@ -84,7 +88,7 @@ final class JsonSortedEntries extends BatchedEntries
         this.fields = sort.isCompound() ? sort : null;
         this.isDescending = sort.fields().get(0).isDescending;
         this.start = after == null ? null : start(after);
-        this.batch = Math.min(MAX_BATCH, Math.max(FIRST_BATCH, conditions.reads(Math.min(limit, FIRST_BATCH))));
+        this.batch = Math.min(maxBatch, Math.max(firstBatch, conditions.reads(Math.min(limit, firstBatch))));
         try
         {
             view.askForEdges(work);
@@ -178,7 +182,7 @@ final class JsonSortedEntries extends BatchedEntries
     void startAgain()
     {
         start = start(after);
-        batch = FIRST_BATCH;
+        batch = firstBatch;
     }
 
     /**
@@ -254,7 +258,7 @@ final class JsonSortedEntries extends BatchedEntries
         boolean isLast = hits.size() < batch;
         if (fields != null)
         {
-            Set<Hit> withoutPlace = withoutPlace(hits);
+            Set<Hit> withoutPlace = withoutPlace(hits, isLast);
             for (Hit hit : hits)
                 if (JsonIndexView.isIn(ranges, hit.key.partitionKey) && !withoutPlace.contains(hit))
                     found.add(hit.found(expression.compact(hit.value)));
@@ -265,7 +269,7 @@ final class JsonSortedEntries extends BatchedEntries
                 Hit last = hits.get(hits.size() - 1);
                 start = start(new SortedPlace(last.value, last.key));
             }
-            batch = Math.min(2 * batch, MAX_BATCH);
+            batch = Math.min(2 * batch, maxBatch);
             return;
         }
         int size = 0;
@@ -279,7 +283,7 @@ final class JsonSortedEntries extends BatchedEntries
             return;
         }
 
-        Set<Hit> withoutPlace = withoutPlace(hits.subList(0, size));
+        Set<Hit> withoutPlace = withoutPlace(hits.subList(0, size), isLast);
         for (Hit hit : hits.subList(0, size))
         {
             if (JsonIndexView.isIn(ranges, hit.key.partitionKey) && !withoutPlace.contains(hit))
@@ -291,20 +295,23 @@ final class JsonSortedEntries extends BatchedEntries
             isOver = true;
         else
             start = hits.get(size - 1).start();
-        batch = Math.min(2 * batch, MAX_BATCH);
+        batch = Math.min(2 * batch, maxBatch);
     }
 
     /**
+     * @param isLast whether no more hits come after these
      * @return the hits without a value in rows that have one from another part, so that a read would only show that they aren't there
      */
-    private Set<Hit> withoutPlace(List<Hit> hits) throws IOException
+    private Set<Hit> withoutPlace(List<Hit> hits, boolean isLast) throws IOException
     {
         if (filter.divided() == null)
             return Collections.emptySet();
         List<Hit> missing = new ArrayList<>();
+        // the next search begins behind the last row, and another part of it at the same place doesn't come then
+        RowKey lastKey = isLast || hits.isEmpty() ? null : hits.get(hits.size() - 1).key;
         for (Hit hit : hits)
         {
-            if (isMissing(hit))
+            if (isMissing(hit) && !hit.key.equals(lastKey))
                 missing.add(hit);
         }
         if (missing.isEmpty())
@@ -317,7 +324,7 @@ final class JsonSortedEntries extends BatchedEntries
             sources.add(hit.source);
         }
         List<String> columns = columnsOfPlace();
-        BitSet left = columns != null ? filter.divided().havePlaceElsewhere(keys, sources, columns) : filter.divided().haveValue(keys, pathsOfPlace());
+        BitSet left = filter.divided().havePlaceElsewhere(keys, sources, columns != null ? columns : pathsOfPlace(), columns != null);
         Set<Hit> withoutPlace = Collections.newSetFromMap(new IdentityHashMap<>());
         for (int i = left.nextSetBit(0); i >= 0; i = left.nextSetBit(i + 1))
             withoutPlace.add(missing.get(i));

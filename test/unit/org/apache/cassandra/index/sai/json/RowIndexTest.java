@@ -798,6 +798,28 @@ public class RowIndexTest extends JsonIndexTester
         check.apply();
     }
 
+    /**
+     * With "best_fields" all words have to be in one of the columns, whose texts can come from different parts.
+     */
+    @Test
+    public void testAllWordsInOneColumn() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, title text, body text, a int)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "' WITH OPTIONS = {'text_paths': 'title, body'}");
+        execute("INSERT INTO %s (id, title) VALUES (1, 'red')");
+        execute("INSERT INTO %s (id, title) VALUES (2, 'red fox')");
+        execute("INSERT INTO %s (id, title) VALUES (3, 'blue')");
+        flush();
+        execute("UPDATE %s SET body = 'fox' WHERE id = 1");
+        execute("UPDATE %s SET a = 1 WHERE id = 2");
+        execute("UPDATE %s SET body = 'fox red' WHERE id = 3");
+        beforeAndAfterFlushAndCompaction(() -> {
+            String search = "{\"query\": \"red fox\", \"path\": [\"title\", \"body\"], \"type\": \"best_fields\", \"matchCriteria\": \"all\"}";
+            assertRowsIgnoringOrder(search("{\"sort\": {\"$search\": " + search + "}}"), row(2), row(3));
+        });
+    }
+
     @Test
     public void testWordsInEntriesOfMap() throws Throwable
     {
@@ -954,6 +976,33 @@ public class RowIndexTest extends JsonIndexTester
     }
 
     /**
+     * Each of two parts has an entry of the map, and deletes that of the other one.
+     */
+    @Test
+    public void testMissingValueOfPartsThatDeleteEachOther() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, b int, m map<text, int>)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        execute("UPDATE %s USING TIMESTAMP 10 SET m = {'x': 1} WHERE id = 1");
+        execute("UPDATE %s USING TIMESTAMP 10 SET m = {'x': 1} WHERE id = 2");
+        flush();
+        for (int id = 1; id <= 2; id++)
+            execute("UPDATE %s USING TIMESTAMP 20 SET b = 1 WHERE id = ?", id);
+        flush();
+        execute("UPDATE %s USING TIMESTAMP 5 SET m['y'] = 2 WHERE id = 1");
+        execute("DELETE m['x'] FROM %s USING TIMESTAMP 30 WHERE id = 1");
+        beforeAndAfterFlushAndCompaction(() -> {
+            for (String sort : new String[]{ "", ", \"sort\": {\"b\": 1}", ", \"sort\": {\"m.x\": 1}", ", \"sort\": {\"b\": 1, \"m.y\": 1}" })
+            {
+                assertRows(search("{\"filter\": {\"m\": {\"$exists\": false}}" + sort + '}'), row(1));
+                assertRows(search("{\"filter\": {\"m.x\": {\"$exists\": false}, \"m.y\": {\"$exists\": false}}" + sort + '}'), row(1));
+                assertRowsIgnoringOrder(search("{\"filter\": {\"b\": 1}" + sort + '}'), row(1), row(2));
+            }
+        });
+    }
+
+    /**
      * No part has the value, so there is nothing that a look-up could leave out.
      */
     @Test
@@ -1094,6 +1143,60 @@ public class RowIndexTest extends JsonIndexTester
         beforeAndAfterFlushAndCompaction(() -> {
             assertRows(search("{\"filter\": {\"a\": 1}, \"sort\": {\"m.x\": 1, \"id\": 1}}"), row(1), row(2));
             assertRows(search("{\"filter\": {\"a\": 1}, \"sort\": {\"m.x\": 1, \"a\": 1, \"id\": 1}}"), row(1), row(2));
+        });
+    }
+
+    /**
+     * The value that a part deletes gives the place in another part, so the row is read for it. The part can be alone in its SSTable, or beside many documents.
+     */
+    @Test
+    public void testSortWithValueThatAnotherPartDeletes() throws Throwable
+    {
+        for (int others : new int[]{ 0, 3000 })
+        {
+            createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int, m map<text, int>)");
+            disableCompaction();
+            index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+            for (int id = 1; id <= 3; id++)
+                execute("UPDATE %s SET a = 1, m['x'] = ? WHERE id = ?", 10 * id, id);
+            for (int id = 100; id < 100 + others; id++)
+                execute("UPDATE %s SET a = 2, m['x'] = 1 WHERE id = ?", id);
+            flush();
+            execute("UPDATE %s SET b = 1 WHERE id = 2");
+            execute("UPDATE %s SET b = 1 WHERE id = 3");
+            flush();
+            execute("DELETE m['x'] FROM %s WHERE id = 2");
+            // rows of this SSTable alone
+            for (int id = 10_000; id < 10_000 + others; id++)
+                execute("UPDATE %s SET a = 2, m['x'] = 1 WHERE id = ?", id);
+            beforeAndAfterFlushAndCompaction(() -> {
+                assertRows(search("{\"filter\": {\"a\": 1}, \"sort\": {\"m.x\": 1}}"), row(2), row(1), row(3));
+                assertRows(search("{\"filter\": {\"a\": 1}, \"sort\": {\"m.x\": -1}}"), row(3), row(1), row(2));
+                assertRows(search("{\"filter\": {\"a\": 1}, \"sort\": {\"a\": -1, \"m.x\": {\"order\": \"desc\", \"missing\": \"_last\"}}}"), row(3), row(1), row(2));
+            });
+        }
+    }
+
+    /**
+     * All parts of a row are at the place of missing values, and only one of them has a value of a column of the sort. A search fetches the parts in batches, of which many end
+     * between two parts of a row.
+     */
+    @Test
+    public void testSortWithSeveralPartsAtOnePlace() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int, c int, m map<text, int>)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        int rows = 500;
+        for (String update : new String[]{ "b = 1", "c = 1", "m['h'] = 1" })
+        {
+            flush();
+            for (int id = 0; id < rows; id++)
+                execute("UPDATE %s SET " + update + " WHERE id = ?", id);
+        }
+        beforeAndAfterFlush(() -> {
+            for (String sort : new String[]{ "\"m.x\": 1", "\"m.x\": -1", "\"a\": 1, \"m.x\": 1", "\"a\": -1, \"m.x\": {\"order\": \"desc\", \"missing\": \"_last\"}" })
+                assertThat(execute("SELECT id FROM %s WHERE expr(" + index + ", ?)", "{\"sort\": {" + sort + "}}").size()).as(sort).isEqualTo(rows);
         });
     }
 

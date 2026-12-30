@@ -52,6 +52,7 @@ import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.exceptions.ReadFailureException;
 import org.apache.cassandra.index.IndexBuildInProgressException;
+import org.apache.cassandra.index.IndexNotAvailableException;
 import org.apache.cassandra.index.json.search.RowsNotComparedException;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
@@ -135,6 +136,14 @@ public class RandomRowIndexTest extends JsonIndexTester
     {
         DividedRows.minMatches = 4096;
         SharedRows.rowsOfAPart = 1 << 18;
+        setBatches(false);
+    }
+
+    /** Many batches end between two parts of a row if they are small. */
+    static void setBatches(boolean areSmall)
+    {
+        JsonSortedEntries.firstBatch = areSmall ? 1 : 32;
+        JsonSortedEntries.maxBatch = areSmall ? 3 : 1024;
     }
 
     @Ignore("The index needs a table without clustering columns")
@@ -163,6 +172,7 @@ public class RandomRowIndexTest extends JsonIndexTester
         // the ways for many rows
         DividedRows.minMatches = random.nextBoolean() ? 1 : 4096;
         SharedRows.rowsOfAPart = random.nextBoolean() ? 2 : 1 << 18;
+        setBatches(random.nextBoolean());
         create();
         int keys = 1 + random.nextInt(20);
         try
@@ -304,7 +314,7 @@ public class RandomRowIndexTest extends JsonIndexTester
             {
                 return search.run();
             }
-            catch (RowsNotComparedException | IndexBuildInProgressException | ReadFailureException | com.datastax.driver.core.exceptions.ReadFailureException e)
+            catch (RowsNotComparedException | IndexBuildInProgressException | IndexNotAvailableException | ReadFailureException | com.datastax.driver.core.exceptions.ReadFailureException e)
             {
                 if (!isBusy || attempt == 1000)
                     throw e;
