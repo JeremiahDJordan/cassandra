@@ -209,6 +209,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
     public static final String TOPK_CONSISTENCY_LEVEL_WARNING = "Top-K queries can only be run with consistency level ONE " +
                                                                 "/ LOCAL_ONE / NODE_LOCAL. Consistency level %s was requested. " +
                                                                 "Downgrading the consistency level to %s.";
+    public static final String SERIAL_INDEX_SEARCH_ERROR = "Searches with a JSON index of rows can't be run with consistency level %s";
     public static final String TOPK_OFFSET_ERROR = "Top-K queries cannot be run with an offset. Offset was set to %d.";
     public static final String GROUP_BY_FUNCTION_PEER_VERSION_ERROR = "GROUP BY functions aren't supported while the query can contact nodes on a " +
                                                                       "messaging version before 5.0: nodes %s may run DataStax 4.0, which can't read them";
@@ -703,10 +704,9 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                                              boolean forClient,
                                              @Nullable Facets.Counts facetCounts)
     {
-        ConsistencyLevel cl = options.getConsistency();
-        checkNotNull(cl, "Invalid empty consistency level");
+        checkNotNull(options.getConsistency(), "Invalid empty consistency level");
 
-        cl.validateForRead();
+        options.getConsistency().validateForRead();
         validateQueryOptions(state, options);
 
         long nowInSec = options.getNowInSeconds(state);
@@ -733,6 +733,8 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
             checkGroupByFunctionPeers(query, options.getConsistency());
             query.maybeValidateIndexes();
         }
+        // getQuery can lower it
+        ConsistencyLevel cl = options.getConsistency();
 
         if (options.isReadThresholdsEnabled())
             query.trackWarnings();
@@ -916,8 +918,10 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                                                    Dispatcher.RequestTime requestTime)
     {
         Objects.requireNonNull(query, "query");
+        checkNotNull(options.getConsistency(), "Invalid empty consistency level");
         // Top-K needs the specific validation/CL-downgrade handling in getQuery, which this entry point bypasses.
-        checkFalse(query.isTopK(), "Top-K queries are not supported by executeWithReadQuery");
+        checkFalse(query.isTopK() || readsOneReplica(query.rowFilter()), "Top-K queries are not supported by executeWithReadQuery");
+        checkSerialReads(query.rowFilter(), options.getConsistency());
         checkTrue(facetStatement == null, "FACET BY is not supported by executeWithReadQuery");
         checkFalse(SystemKeyspacesFiltering.filters(table, state.getClientState())
                    && !SystemKeyspacesFiltering.isRestricted(query.rowFilter()),
@@ -982,10 +986,10 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
         // that when it binds them. The read of their rows does it here, as it is the first of the two.
         boolean guardFilters = facets == null && facetCounts == null;
         RowFilter restrictionsFilter = restrictions.getRowFilter(indexRegistry, options, state, boundOptions, guardFilters);
-        if (facetStatement != null && restrictionsFilter.customExpression != null)
+        if ((facetStatement != null || facets != null) && restrictionsFilter.customExpression != null)
             restrictionsFilter.customExpression.validateForFacets();
-        if (facets != null && facetCounts != null)
-            restrictionsFilter = restrictionsFilter.forFacets();
+        if (facets != null || aggregationSpec == AggregationSpecification.AGGREGATE_EVERYTHING && selection.ignoresOrder() && isOrderedByValues(restrictionsFilter))
+            restrictionsFilter = restrictionsFilter.withoutOrder();
         if (facets == null && facetCounts != null)
         {
             facetCounts.guardFilters(restrictionsFilter, state);
@@ -1060,8 +1064,10 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
         checkIndexOfOrderedExpression(rowFilter, query);
         checkScoreOfExpression(rowFilter, state);
 
-        // Handle additional validation for topK queries
-        if (hasIndexBasedOrdering)
+        checkSerialReads(rowFilter, options.getConsistency());
+
+        // Top-K queries and sorted searches of an index that can't reconcile the answers of several replicas
+        if (hasIndexBasedOrdering || readsOneReplica(rowFilter))
         {
             // We aren't going to allow SERIAL at all, so we can error out on those.
             checkFalse(options.getConsistency() == ConsistencyLevel.LOCAL_SERIAL ||
@@ -1076,7 +1082,9 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                 ConsistencyLevel supplied = options.getConsistency();
                 ConsistencyLevel downgrade = supplied.isDatacenterLocal() ? ConsistencyLevel.LOCAL_ONE : ConsistencyLevel.ONE;
                 options.updateConsistency(downgrade);
-                ClientWarn.instance.warn(String.format(TOPK_CONSISTENCY_LEVEL_WARNING, supplied, downgrade));
+                // a response with facets has no warnings, see execute
+                if (facetCounts == null)
+                    ClientWarn.instance.warn(String.format(TOPK_CONSISTENCY_LEVEL_WARNING, supplied, downgrade));
 
                 // The row filter was built for the requested consistency level, which needs reconciliation, so it
                 // would ask the replicas to relax their filtering (see RowFilter#isStrict). The query reads with the
@@ -1090,10 +1098,15 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                 else if (rowFilter.needsReconciliation())
                 {
                     rowFilter = rowFilter.withoutReconciliation();
+                    queryFilter = rowFilter;
                     query = getReadQuery(options, state, columnFilter, rowFilter, dataLimits, nowInSec);
                 }
             }
+        }
 
+        // Handle additional validation for topK queries
+        if (hasIndexBasedOrdering)
+        {
             // We don't support offset for top-k queries.
             checkFalse(userOffset != NO_OFFSET, String.format(TOPK_OFFSET_ERROR, userOffset));
 
@@ -1244,6 +1257,22 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
             }
         }
         return false;
+    }
+
+    private static boolean isOrderedByValues(RowFilter filter)
+    {
+        return filter.customExpression != null && filter.customExpression.isOrderedByValues();
+    }
+
+    private static boolean readsOneReplica(RowFilter filter)
+    {
+        return filter.customExpression != null && filter.customExpression.readsOneReplica();
+    }
+
+    private static void checkSerialReads(RowFilter filter, ConsistencyLevel consistency)
+    {
+        checkFalse(consistency.isSerialConsistency() && filter.customExpression != null && !filter.customExpression.supportsSerialReads(),
+                   SERIAL_INDEX_SEARCH_ERROR, consistency);
     }
 
     /**

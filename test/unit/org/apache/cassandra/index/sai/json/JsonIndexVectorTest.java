@@ -908,13 +908,15 @@ public class JsonIndexVectorTest extends JsonCQLTester
                 assertThat(ids(result)).containsExactly("c1");
                 assertThat(UTF8Type.instance.compose(result.getExecutionInfo().getIncomingPayload().get("facets")))
                 .isEqualTo("{\"note\": [{\"value\": \"n\", \"count\": 4}, {\"value\": \"blue\", \"count\": 2}]}");
+                // also those that aren't among the nearest
+                assertRows(execute("SELECT FACET(note) FROM %s WHERE expr(" + index + ", ?)", expression), row("note", "n", 4L), row("note", "blue", 2L));
             }
             ResultSet result = executeNet(query("id", null, binary(vector), 1) + " FACET BY note");
             assertThat(ids(result)).containsExactly("c1");
             assertThat(UTF8Type.instance.compose(result.getExecutionInfo().getIncomingPayload().get("facets")))
             .isEqualTo("{\"note\": [{\"value\": \"n\", \"count\": 8}, {\"value\": \"blue\", \"count\": 3}]}");
 
-            String error = "FACET BY is not supported with a JSON sort by text score";
+            String error = "Facets are not supported with a JSON sort by text score";
             assertInvalidMessageNet(error, select, "{\"sort\": {\"text\": \"leave\"}}");
             assertInvalidMessageNet(error, select, "{\"sort\": {\"$search\": {\"query\": \"leave\", \"path\": \"text\"}}}");
         });

@@ -115,7 +115,7 @@ public class FacetDistributedTest extends TestBaseImpl
                      row("price", "< 50", 48L), row("price", ">= 50", 41L),
                      row("queries", "brand = 'beta'", 5L));
 
-        // the rows of an ANN ordering are read from one replica, with a warning, but their facets from all replicas
+        // the rows of an ANN ordering are read from one replica, but their facets from all replicas
         String facets = "{\"brand\": [{\"value\": \"acme\", \"count\": 83}, {\"value\": \"beta\", \"count\": 5}, {\"value\": null, \"count\": 1}]}";
         for (int node = 1; node <= 3; node++)
         {
@@ -129,7 +129,7 @@ public class FacetDistributedTest extends TestBaseImpl
 
                 response = client.execute(String.format(query, " ORDER BY v ANN OF [1, 0]"), org.apache.cassandra.db.ConsistencyLevel.ALL);
                 assertEquals(7, ((ResultMessage.Rows) response).result.size());
-                assertThat(response.getWarnings()).anyMatch(w -> w.contains("Downgrading the consistency level to ONE"));
+                assertThat(response.getWarnings()).isNullOrEmpty();
                 assertEquals(facets, ByteBufferUtil.string(response.getCustomPayload().get("facets")));
             }
         }

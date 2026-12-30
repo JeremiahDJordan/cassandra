@@ -36,6 +36,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 
+import com.datastax.driver.core.ConsistencyLevel;
+import com.datastax.driver.core.ResultSet;
+import com.datastax.driver.core.SimpleStatement;
+import com.datastax.driver.core.Statement;
 import com.google.common.net.InetAddresses;
 
 import org.apache.cassandra.Util;
@@ -1505,6 +1509,52 @@ public class RowIndexTest extends JsonIndexTester
             assertThat(count("{\"a\": 5, \"b\": 7}")).isOne();
             assertThat(reads.get() - before).isBetween(1L, 5L);
         });
+    }
+
+    /**
+     * The Java driver can't read a response with facets and a warning.
+     */
+    @Test
+    public void testFacetsOfLoweredSearches()
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int, v vector<float, 2>)");
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        createIndex("CREATE CUSTOM INDEX ON %s (v) USING 'StorageAttachedIndex'");
+        for (int id = 0; id < 10; id++)
+            execute("INSERT INTO %s (id, a, b, v) VALUES (?, 1, ?, [1, 1])", id, id);
+        for (String search : new String[]{ "WHERE expr(" + index + ", '{\"filter\": {\"a\": 1}, \"sort\": {\"b\": -1}}') LIMIT 3", "ORDER BY v ANN OF [1, 1] LIMIT 3" })
+        {
+            Statement query = new SimpleStatement(formatQuery("SELECT id FROM %s " + search)).setConsistencyLevel(ConsistencyLevel.QUORUM);
+            assertThat(sessionNet().execute(query).getExecutionInfo().getWarnings()).anyMatch(warning -> warning.contains("QUORUM"));
+            query = new SimpleStatement(formatQuery("SELECT id FROM %s " + search + " FACET BY a")).setConsistencyLevel(ConsistencyLevel.QUORUM);
+            ResultSet result = sessionNet().execute(query);
+            assertThat(result.all()).hasSize(3);
+            assertThat(UTF8Type.instance.compose(result.getExecutionInfo().getIncomingPayload().get("facets"))).isEqualTo("{\"a\": [{\"value\": 1, \"count\": 10}]}");
+        }
+    }
+
+    @Test
+    public void testAggregatesOfSortedSearch() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        for (int id = 0; id < 20; id++)
+            execute("INSERT INTO %s (id, a, b) VALUES (?, ?, ?)", id, id % 2, id < 5 ? null : id);
+        String function = createFunction(KEYSPACE, "int, int", "CREATE FUNCTION %s (first int, next int) CALLED ON NULL INPUT RETURNS int LANGUAGE java AS 'return first == null ? next : first;'");
+        String first = createAggregate(KEYSPACE, "int", "CREATE AGGREGATE %s (int) SFUNC " + shortFunctionName(function) + " STYPE int");
+        for (String sort : new String[]{ "{\"b\": 1}", "{\"b\": -1}" })
+        {
+            String expression = "{\"filter\": {\"a\": 1}, \"sort\": " + sort + '}';
+            long before = countedFromLists();
+            assertRows(execute("SELECT count(*) FROM %s WHERE expr(" + index + ", ?)", expression), row(10L));
+            assertThat(countedFromLists() - before).isOne();
+            assertRows(execute("SELECT max(b), count(b) FROM %s WHERE expr(" + index + ", ?)", expression), row(19, 8L));
+            // the value of the first row
+            assertRows(execute("SELECT b, count(*) FROM %s WHERE expr(" + index + ", ?)", expression), row(sort.contains("-1") ? 19 : null, 10L));
+            // a user's own aggregate sees the order
+            assertRows(execute("SELECT " + first + "(b) FROM %s WHERE expr(" + index + ", ?)", expression), row(sort.contains("-1") ? 19 : 5));
+        }
     }
 
     @Test

@@ -16,8 +16,12 @@
 
 package org.apache.cassandra.distributed.test.sai;
 
+import java.util.List;
 import java.util.concurrent.Callable;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.Collectors;
+
+import com.google.common.collect.ImmutableList;
 
 import net.bytebuddy.ByteBuddy;
 import net.bytebuddy.dynamic.ClassFileLocator;
@@ -26,15 +30,24 @@ import net.bytebuddy.implementation.MethodDelegation;
 import net.bytebuddy.implementation.bind.annotation.RuntimeType;
 import net.bytebuddy.implementation.bind.annotation.SuperCall;
 import net.bytebuddy.pool.TypePool;
+import org.junit.BeforeClass;
 import org.junit.Test;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.cql3.QueryProcessor;
+import org.apache.cassandra.cql3.statements.SelectStatement;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.Feature;
+import org.apache.cassandra.distributed.api.SimpleQueryResult;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.index.json.search.JsonSearchMetrics;
 import org.apache.cassandra.index.sai.json.JsonIndex;
+import org.apache.cassandra.transport.ProtocolVersion;
+import org.apache.cassandra.transport.SimpleClient;
+import org.apache.cassandra.transport.messages.ResultMessage;
+import org.apache.cassandra.utils.ByteBufferUtil;
 
 import static net.bytebuddy.matcher.ElementMatchers.named;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -45,6 +58,12 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  */
 public class RowIndexDistributedTest extends JsonIndexTestBase
 {
+    @BeforeClass
+    public static void setUpClient()
+    {
+        DatabaseDescriptor.clientInitialization();
+    }
+
     /** Installed in each node. */
     public static class Comparisons
     {
@@ -117,5 +136,127 @@ public class RowIndexDistributedTest extends JsonIndexTestBase
     private static String select(String expression)
     {
         return "SELECT id FROM " + KEYSPACE + ".t WHERE expr(t_idx, '" + expression + "') LIMIT 100";
+    }
+
+    private static SimpleQueryResult search(Cluster cluster, String columns, String where, String expression, ConsistencyLevel level)
+    {
+        String limit = columns.startsWith("count") ? "" : " LIMIT 100";
+        return cluster.coordinator(1).executeWithResult("SELECT " + columns + " FROM " + KEYSPACE + ".t WHERE " + where + "expr(t_idx, '" + expression + "')" + limit, level);
+    }
+
+    private static List<String> loweredLevels(SimpleQueryResult result)
+    {
+        return result.warnings().stream().filter(warning -> warning.contains("Consistency level")).collect(Collectors.toList());
+    }
+
+    /**
+     * Sorted searches read one replica, as top-K queries do. Others keep their level.
+     */
+    @Test
+    public void testConsistencyLevels() throws Exception
+    {
+        try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_ROWS, true)
+                                                                .set(CassandraRelevantProperties.ENABLE_NODELOCAL_QUERIES, true);
+             Cluster cluster = init(Cluster.build(2)
+                                           .withConfig(config -> config.with(Feature.GOSSIP, Feature.NETWORK, Feature.NATIVE_PROTOCOL).set("dynamic_snitch", false))
+                                           .start(), 2))
+        {
+            cluster.schemaChange("CREATE TABLE " + KEYSPACE + ".t (id int PRIMARY KEY, a int, b int, title text, doc text, v vector<float, 2>) WITH read_repair = 'NONE'");
+            cluster.schemaChange("CREATE CUSTOM INDEX t_idx ON " + KEYSPACE + ".t () USING '" + JsonIndex.class.getName() + "' WITH OPTIONS = {'text_paths': 'title'}");
+            cluster.schemaChange("CREATE CUSTOM INDEX doc_idx ON " + KEYSPACE + ".t (doc) USING '" + JsonIndex.class.getName() + "'");
+            SAIUtil.waitForIndexQueryableOnAllNodes(cluster, KEYSPACE, "t_idx");
+            SAIUtil.waitForIndexQueryableOnAllNodes(cluster, KEYSPACE, "doc_idx");
+            cluster.schemaChange("CREATE CUSTOM INDEX v_idx ON " + KEYSPACE + ".t (v) USING 'StorageAttachedIndex'");
+            SAIUtil.waitForIndexQueryableOnAllNodes(cluster, KEYSPACE, "v_idx");
+            for (int id = 0; id < 5; id++)
+                cluster.coordinator(1).execute("INSERT INTO " + KEYSPACE + ".t (id, a, b, title, doc, v) VALUES (?, ?, 1, 'red', '{\"x\": 1}', [1, 1])",
+                                               ConsistencyLevel.ALL, id, id);
+            // only the second node has the newer values
+            cluster.get(2).executeInternal("UPDATE " + KEYSPACE + ".t SET b = 2, doc = '{\"x\": 2}' WHERE id = 1");
+
+            String isOne = "{\"filter\": {\"b\": 1}}";
+            String[] sorted = { "{\"filter\": {\"b\": 1}, \"sort\": {\"a\": -1}}",
+                                "{\"filter\": {\"b\": 1}, \"sort\": {\"$search\": {\"query\": \"red\", \"path\": \"title\"}}}",
+                                "{\"filter\": {\"b\": 1}, \"sort\": {\"$vector\": [1, 1]}}" };
+            for (ConsistencyLevel level : new ConsistencyLevel[]{ ConsistencyLevel.QUORUM, ConsistencyLevel.ALL, ConsistencyLevel.LOCAL_QUORUM })
+            {
+                for (String where : new String[]{ "", "id = 1 AND ", "id IN (0, 1) AND " })
+                {
+                    long expected = where.isEmpty() ? 4 : where.contains("IN") ? 1 : 0;
+                    // the other replica tells that the row doesn't match any more
+                    SimpleQueryResult result = search(cluster, "id", where, isOne, level);
+                    assertThat(result.toObjectArrays().length).as(where + level).isEqualTo((int) expected);
+                    assertThat(loweredLevels(result)).isEmpty();
+                    result = search(cluster, "count(*)", where, isOne, level);
+                    assertThat(result.toObjectArrays()[0][0]).as(where + level).isEqualTo(expected);
+                    assertThat(loweredLevels(result)).isEmpty();
+
+                    String lowered = String.format(SelectStatement.TOPK_CONSISTENCY_LEVEL_WARNING, level, level == ConsistencyLevel.LOCAL_QUORUM ? "LOCAL_ONE" : "ONE");
+                    for (String sort : sorted)
+                    {
+                        result = search(cluster, "id", where, sort, level);
+                        // the first node answers alone, which doesn't know the newer value
+                        assertThat(result.toObjectArrays().length).as(where + sort + level).isEqualTo((int) expected + 1);
+                        assertThat(loweredLevels(result)).as(where + sort).containsExactly(lowered);
+                    }
+                }
+                // in pages, whose rows come at the level that the query was lowered to
+                String query = "SELECT id FROM " + KEYSPACE + ".t WHERE expr(t_idx, '%s')";
+                assertThat(ImmutableList.copyOf(cluster.coordinator(1).executeWithPaging(String.format(query, isOne), level, 2))).hasSize(4);
+                assertThat(ImmutableList.copyOf(cluster.coordinator(1).executeWithPaging(String.format(query, sorted[0]), level, 2))).hasSize(5);
+
+                String facets = "SELECT FACET(b) FROM " + KEYSPACE + ".t WHERE expr(t_idx, '" + isOne + "')";
+                SimpleQueryResult counts = cluster.coordinator(1).executeWithResult(facets, level);
+                Object[][] expectedFacets = cluster.get(2).executeInternal(facets);
+                assertThat(counts.toObjectArrays()).isEqualTo(expectedFacets);
+                assertThat(loweredLevels(counts)).isEmpty();
+                // the order of the rows means nothing to them
+                counts = cluster.coordinator(1).executeWithResult(facets.replace(isOne, sorted[0]), level);
+                assertThat(counts.toObjectArrays()).isEqualTo(expectedFacets);
+                assertThat(loweredLevels(counts)).isEmpty();
+                counts = search(cluster, "count(*)", "", sorted[0], level);
+                assertThat(counts.toObjectArrays()[0][0]).isEqualTo(4L);
+                assertThat(loweredLevels(counts)).isEmpty();
+                assertThat(search(cluster, "CAST(count(*) AS text)", "", sorted[0], level).toObjectArrays()[0][0]).isEqualTo("4");
+                for (String columns : new String[]{ "CAST(count(*) AS text)", "count(*) + 1", "max(a), (int) 7" })
+                    assertThat(loweredLevels(search(cluster, columns, "", sorted[0], level))).as(columns).isEmpty();
+                // a column has the value of the first row
+                assertThat(loweredLevels(search(cluster, "a, count(*)", "", sorted[0], level))).hasSize(1);
+                String withFacets = "SELECT id FROM " + KEYSPACE + ".t WHERE expr(t_idx, '" + sorted[0] + "') LIMIT 100 FACET BY b";
+                try (SimpleClient client = SimpleClient.builder("127.0.0.1", 9042).protocolVersion(ProtocolVersion.V5).build())
+                {
+                    client.connect(false);
+                    ResultMessage<?> response = client.execute(withFacets, org.apache.cassandra.db.ConsistencyLevel.valueOf(level.name()));
+                    // the rows are those of one replica, but the facets come at the level that was asked for
+                    assertThat(((ResultMessage.Rows) response).result.size()).isEqualTo(5);
+                    assertThat(response.getWarnings()).isNullOrEmpty();
+                    assertThat(ByteBufferUtil.string(response.getCustomPayload().get("facets"))).isEqualTo("{\"b\": [{\"value\": 1, \"count\": 4}]}");
+                }
+
+                // an index of a column with documents
+                String documents = "SELECT id FROM " + KEYSPACE + ".t WHERE expr(doc_idx, '{\"filter\": {\"x\": 1}, \"sort\": {%s}}') LIMIT 100";
+                SimpleQueryResult ofDocuments = cluster.coordinator(1).executeWithResult(String.format(documents, "\"x\": 1"), level);
+                assertThat(ofDocuments.toObjectArrays().length).isEqualTo(4);
+                assertThat(loweredLevels(ofDocuments)).isEmpty();
+                // the order of a vector index is always that of one replica
+                String byVector = String.format(documents, "\"$vector\": [1, 1]");
+                assertThat(loweredLevels(cluster.coordinator(1).executeWithResult(byVector, level))).hasSize(1);
+                assertThat(ImmutableList.copyOf(cluster.coordinator(1).executeWithPaging(byVector, level, 2))).hasSize(5);
+            }
+            for (ConsistencyLevel level : new ConsistencyLevel[]{ ConsistencyLevel.ONE, ConsistencyLevel.LOCAL_ONE })
+                assertThat(loweredLevels(search(cluster, "id", "", sorted[0], level))).as(level.toString()).isEmpty();
+            // read by the node itself, without a coordinator
+            String local = "SELECT id FROM " + KEYSPACE + ".t WHERE expr(t_idx, '" + sorted[0] + "') LIMIT 100";
+            for (int node = 1; node <= 2; node++)
+                assertThat(cluster.get(node).callOnInstance(() -> QueryProcessor.process(local, org.apache.cassandra.db.ConsistencyLevel.NODE_LOCAL).size())).isEqualTo(6 - node);
+            for (ConsistencyLevel level : new ConsistencyLevel[]{ ConsistencyLevel.SERIAL, ConsistencyLevel.LOCAL_SERIAL })
+            {
+                for (String expression : new String[]{ isOne, sorted[0], sorted[1], sorted[2] })
+                {
+                    for (String where : new String[]{ "", "id = 1 AND " })
+                        assertThatThrownBy(() -> search(cluster, "id", where, expression, level)).hasMessageContaining(String.format(SelectStatement.SERIAL_INDEX_SEARCH_ERROR, level));
+                }
+            }
+        }
     }
 }

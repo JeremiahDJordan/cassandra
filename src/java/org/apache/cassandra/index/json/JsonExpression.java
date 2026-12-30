@@ -308,15 +308,36 @@ public final class JsonExpression extends RowFilter.CustomExpression
     }
 
     @Override
+    public boolean isOrderedByValues()
+    {
+        return isOrdered() && query().sort().isByPath();
+    }
+
+    /**
+     * Replicas can have different parts of a row, so their orders can't be put together.
+     */
+    @Override
+    public boolean readsOneReplica()
+    {
+        return documents.areMerged() && isOrdered();
+    }
+
+    @Override
+    public boolean supportsSerialReads()
+    {
+        return !documents.areMerged();
+    }
+
+    @Override
     public void validateForFacets()
     {
         SortOrder sort = query().sort();
         if (sort != null && sort.search() != null)
-            throw new InvalidRequestException("FACET BY is not supported with a JSON sort by text score");
+            throw new InvalidRequestException("Facets are not supported with a JSON sort by text score");
     }
 
     @Override
-    protected JsonExpression forFacets()
+    protected JsonExpression withoutOrder()
     {
         if (!isOrdered())
             return this;

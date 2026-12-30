@@ -353,6 +353,12 @@ public abstract class Selection
         return null;
     }
 
+    /// Whether the result is the same in whatever order the rows come, as for `count(*)` and other native aggregates.
+    public boolean ignoresOrder()
+    {
+        return false;
+    }
+
     /// Whether this selects nothing but `count(*)`.
     public boolean isRowCount()
     {
@@ -683,6 +689,12 @@ public abstract class Selection
         public boolean isAggregate()
         {
             return factories.doesAggregation();
+        }
+
+        @Override
+        public boolean ignoresOrder()
+        {
+            return factories.ignoresOrder();
         }
 
         @Override

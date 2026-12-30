@@ -240,6 +240,13 @@ abstract class AbstractFunctionSelector<T extends Function> extends Selector
             }
 
             @Override
+            public boolean ignoresOrder()
+            {
+                // an aggregate of a user can see the order
+                return fun.isAggregate() ? fun.isNative() : factories.ignoresOrder();
+            }
+
+            @Override
             public boolean areAllFetchedColumnsKnown()
             {
                 return Iterables.all(factories, f -> f.areAllFetchedColumnsKnown());

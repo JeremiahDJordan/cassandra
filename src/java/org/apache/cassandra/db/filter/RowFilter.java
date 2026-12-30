@@ -260,12 +260,12 @@ public class RowFilter
     /**
      * An index can order the rows by the expression that selects them. The facets only need the selection.
      */
-    public RowFilter forFacets()
+    public RowFilter withoutOrder()
     {
         // the order by a vector that the expression has is in the filter as well
         if (customExpression == null || root.size() != (customExpression.isOrdered() && hasANN() ? 2 : 1))
             return this;
-        CustomExpression selection = customExpression.forFacets();
+        CustomExpression selection = customExpression.withoutOrder();
         return selection == customExpression ? this : with(new FilterElement(false, List.of(selection), List.of()), needsReconciliation, relaxable);
     }
 
@@ -4241,12 +4241,33 @@ public class RowFilter
             return false;
         }
 
+        /**
+         * @return whether it gives an order that doesn't change which rows are found
+         */
+        public boolean isOrderedByValues()
+        {
+            return false;
+        }
+
+        /**
+         * @return whether the query is run at ONE or LOCAL_ONE when a higher consistency level is asked for, as a top-K query is
+         */
+        public boolean readsOneReplica()
+        {
+            return false;
+        }
+
+        public boolean supportsSerialReads()
+        {
+            return true;
+        }
+
         public void validateForFacets()
         {
         }
 
         /** The expression without the order of the rows, when it is the only restriction of the filter. */
-        protected CustomExpression forFacets()
+        protected CustomExpression withoutOrder()
         {
             return this;
         }
