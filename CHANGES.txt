@@ -1,4 +1,5 @@
 7.0
+ * Send a request again if replicas don't know its table or columns yet (CASSANDRA-XXXXX)
  * Let a replica catch up when it gets a request with a column that it doesn't know yet (CASSANDRA-XXXXX)
  * Fix incorrect client warnings on GRANT ALL/ REVOKE ALL; Add stateful test for authorization (CASSANDRA-21837)
  * Improve algorithmic complexity for finding intersecting SSTables for LCS compaction candidates (CASSANDRA-21605)
