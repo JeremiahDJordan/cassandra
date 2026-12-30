@@ -109,6 +109,7 @@ import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.NoSpamLogger;
 import org.apache.cassandra.utils.concurrent.OpOrder;
+import org.apache.cassandra.utils.concurrent.Refs;
 
 import static com.google.common.util.concurrent.Uninterruptibles.sleepUninterruptibly;
 import static com.google.common.util.concurrent.Uninterruptibles.tryLockUninterruptibly;
@@ -129,6 +130,7 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
 
     private static final int MAX_SLEEP_FOR_COMPARISON_MILLIS = 20;
     private static final long MAX_WAIT_FOR_COMPARISON_NANOS = TimeUnit.SECONDS.toNanos(1);
+    private static final long MAX_NANOS_FOR_LISTS_OF_A_FLUSH = TimeUnit.SECONDS.toNanos(1);
     private static final long NANOS_BETWEEN_FAILED_COMPARISONS = TimeUnit.SECONDS.toNanos(10);
 
     /** Whether the segments are compared in the background, or will be. */
@@ -149,12 +151,17 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
     private final Map<Memtable, MemtableDocuments> memtables = new ConcurrentHashMap<>();
     /** Its monitor also guards the rows that are marked as replaced, by sstables and memtables. */
     final SSTableSegments segments;
+    final PartsWithoutPlace.Cache withoutPlace = new PartsWithoutPlace.Cache();
+    /** Held while the lists are changed. */
+    private final ReentrantLock listing = new ReentrantLock();
     /** The sstables whose segments are built in the background, or will be. */
     private final Set<Descriptor> builtInBackground = ConcurrentHashMap.newKeySet();
     /** Whether the documents that were in a memtable before the index have left it. */
     private volatile boolean hasFlushed;
     /** Whether the rows that some search needs are looked for in the background. */
     private final AtomicBoolean isFindingRows = new AtomicBoolean();
+    private final AtomicBoolean isFindingSkippedParts = new AtomicBoolean();
+    private volatile boolean areSkippedPartsWanted;
     /** The running flushes and compactions with the number of their writers. Guarded by itself. */
     private final Map<LifecycleNewTracker, RunningOperation> operations = new IdentityHashMap<>();
     @Nullable
@@ -409,7 +416,10 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
         for (Map.Entry<Memtable, MemtableDocuments> memtable : memtables.entrySet())
         {
             if (transaction.equals(memtable.getKey().getFlushTransaction()))
-                return new OperationSegments(List.of(memtable.getValue().shards), memtable.getValue(), index.compression(true), steps -> {}, writer -> segments.prepare(writer, Collections.emptySet()));
+                return new OperationSegments(List.of(memtable.getValue().shards), memtable.getValue(), index.compression(true), steps -> {}, writer -> {
+                    segments.prepare(writer, Collections.emptySet());
+                    listSkippedParts(writer.descriptor(), Collections.emptySet(), List.of(memtable.getValue().shards));
+                });
         }
 
         List<SegmentSource> sources = new ArrayList<>();
@@ -439,7 +449,12 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
                 segment.release();
             }
         }
-        return new OperationSegments(sources, null, index.compression(false), steps -> {}, isForTable ? writer -> segments.prepare(writer, originals) : writer -> {});
+        return new OperationSegments(sources, null, index.compression(false), steps -> {}, isForTable ? writer -> {
+            segments.prepare(writer, originals);
+            // others are streamed and may not get into the table
+            if (!originals.isEmpty() && keepsRows(transaction.opType()))
+                listSkippedParts(writer.descriptor(), originals, Collections.emptyList());
+        } : writer -> {});
     }
 
     private void end(@Nullable LifecycleNewTracker tracker, OperationSegments segments)
@@ -537,6 +552,7 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
         }
         return true;
     }
+
     /**
      * @return whether the lists of the rows that the segments share are loaded and complete
      */
@@ -552,7 +568,6 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
             snapshot.release();
         }
     }
-
 
     /**
      * @return the sstables that have no segment, after all of those that are just being added
@@ -780,6 +795,8 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
             // a reader can take the place of another one of the same sstable
             for (SSTableReader sstable : change.added)
                 removed.remove(sstable.descriptor);
+            if (!removed.isEmpty() && !keepsRows(change.operationType))
+                withoutPlace.clear();
             segments.remove(removed);
             // nothing marks rows by them any more
             for (MemtableDocuments documents : memtables.values())
@@ -792,6 +809,26 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
         else if (notification instanceof MemtableDiscardedNotification)
         {
             discard(((MemtableDiscardedNotification) notification).memtable);
+        }
+    }
+
+    /**
+     * @return whether the new sstables of the operation have all values of the rows of the old ones that weren't deleted
+     */
+    private static boolean keepsRows(OperationType type)
+    {
+        switch (type)
+        {
+            case COMPACTION:
+            case MAJOR_COMPACTION:
+            case TOMBSTONE_COMPACTION:
+            case ANTICOMPACTION:
+            case GARBAGE_COLLECT:
+            case UPGRADE_SSTABLES:
+            case RELOCATE:
+                return true;
+            default:
+                return false;
         }
     }
 
@@ -967,7 +1004,7 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
         while (true)
         {
             // before the view, which then has what was written after the deletions
-            Map<Memtable, Map<DecoratedKey, Long>> deletedInMemtables = mode == JsonIndexView.Mode.TEXTS_ONLY ? Collections.emptyMap() : deletedInMemtables(ranges);
+            Map<Memtable, Map<DecoratedKey, Long>> deletedInMemtables = mode == JsonIndexView.Mode.TEXTS_ONLY || mode == JsonIndexView.Mode.SSTABLES_ONLY ? Collections.emptyMap() : deletedInMemtables(ranges);
             // before the rest: the newer document behind a later mark may not be in what follows
             long time = clock.get();
             ColumnFamilyStore.RefViewFragment fragment = cfs.selectAndReference(current -> gone.isEmpty() ? current.select(SSTableSet.CANONICAL) : SSTableSegments.sstables(current, gone));
@@ -1125,6 +1162,7 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
             });
             comparisonFailedAt = null;
             compareMemtables();
+            findSkippedParts();
             return true;
         }
         catch (AbortedOperationException e)
@@ -1172,6 +1210,153 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
         {
             // a search does what is left
             logger.debug("The memtables of {} weren't compared for the JSON index {}", cfs.metadata(), name, e);
+        }
+    }
+
+    /**
+     * Brings the lists of the sorts that were used lately up to the segments of now, in the background. Searches don't wait for it.
+     */
+    void findSkippedParts()
+    {
+        areSkippedPartsWanted = true;
+        if (withoutPlace.used().isEmpty() || !isFindingSkippedParts.compareAndSet(false, true))
+            return;
+        boolean isStarted = false;
+        try
+        {
+            SharedRows.comparer.execute(() -> {
+                try
+                {
+                    while (areSkippedPartsWanted && !segments.isClosed())
+                    {
+                        areSkippedPartsWanted = false;
+                        findSkippedPartsNow();
+                    }
+                }
+                catch (AbortedOperationException e)
+                {
+                    logger.debug("The JSON index {} was closed while the lists for its sorts were made", name);
+                }
+                catch (IOException | RuntimeException | FSError e)
+                {
+                    // searches look up the parts that the lists don't know
+                    noSpamLogger.warn("Can't make the lists for the sorts of the JSON index {}", name, e);
+                }
+                finally
+                {
+                    isFindingSkippedParts.set(false);
+                }
+                if (areSkippedPartsWanted && !segments.isClosed())
+                    findSkippedParts();
+            });
+            isStarted = true;
+        }
+        finally
+        {
+            if (!isStarted)
+                isFindingSkippedParts.set(false);
+        }
+    }
+
+    private void findSkippedPartsNow() throws IOException
+    {
+        SearchLimit work = steps -> {
+            if (segments.isClosed())
+                throw new AbortedOperationException();
+        };
+        listing.lock();
+        try
+        {
+            List<PartsWithoutPlace> used = withoutPlace.used();
+            if (used.isEmpty())
+                return;
+            try (JsonIndexView view = view(allRanges(), JsonIndexView.Mode.SSTABLES_ONLY, work, Prefetches::new))
+            {
+                if (view.dividedRows() == null)
+                    return;
+                DividedRows divided = new DividedRows(view, Collections.emptyList(), work);
+                for (PartsWithoutPlace parts : used)
+                    divided.update(parts, segments.open(), Collections.emptyList());
+            }
+            catch (RowsNotComparedException | IndexNotAvailableException e)
+            {
+                logger.debug("The lists for the sorts of the JSON index {} are brought up to date later", name, e);
+            }
+        }
+        finally
+        {
+            listing.unlock();
+        }
+    }
+
+    private List<AbstractBounds<PartitionPosition>> allRanges()
+    {
+        return Collections.singletonList(DataRange.allData(cfs.getPartitioner()).keyRange());
+    }
+
+    /**
+     * Brings the lists of the sorts up to an sstable that is about to be added to the table, so that searches don't look up its rows until that is done in the background.
+     *
+     * @param originals the sstables whose place it takes, none for a flush
+     * @param flushed the shards of the memtable
+     */
+    private void listSkippedParts(Descriptor descriptor, Set<Descriptor> originals, Collection<MemtableDocuments.Shard> flushed)
+    {
+        if (withoutPlace.used().isEmpty())
+            return;
+        boolean isFlush = originals.isEmpty();
+        long end = nanoTime() + MAX_NANOS_FOR_LISTS_OF_A_FLUSH;
+        SearchLimit work = steps -> {
+            // the memtables of all tables wait for a flush
+            if (isFlush && nanoTime() - end > 0)
+                throw new AbortedOperationException();
+            segments.checkStop(originals);
+        };
+        boolean isLocked = false;
+        try
+        {
+            while (!(isLocked = listing.tryLock(isFlush ? 0 : 100, TimeUnit.MILLISECONDS)))
+            {
+                if (isFlush)
+                    return;
+                work.spend(0);
+            }
+            SSTableSegments.Snapshot snapshot = segments.takeSnapshotWith(descriptor, originals);
+            if (snapshot == null)
+                return;
+            SSTableSegment added = snapshot.get(descriptor).segment;
+            try (JsonIndexView view = new JsonIndexView(this, new ColumnFamilyStore.RefViewFragment(Collections.emptyList(), Collections.emptyList(), Refs.ref(Collections.emptyList())), snapshot, clock.get(), allRanges(), Collections.emptyMap(), Prefetches::new))
+            {
+                for (SSTableSegment segment : snapshot.all())
+                    view.add(snapshot.get(segment.descriptor), null, view.ranges());
+                if (added.keys.isEmpty() || !view.findSharedRows(work) || !view.findDividedRows(work))
+                    return;
+                DividedRows divided = new DividedRows(view, Collections.emptyList(), work);
+                for (PartsWithoutPlace parts : withoutPlace.used())
+                {
+                    if (!isFlush)
+                        divided.add(parts, added, segments.open(), originals);
+                    else if (parts.lists() != null)
+                        divided.update(parts, segments.open(), flushed);
+                }
+            }
+        }
+        catch (AbortedOperationException e)
+        {
+            logger.debug("The lists for the sorts of the JSON index {} are made later for {}", name, descriptor);
+        }
+        catch (InterruptedException e)
+        {
+            Thread.currentThread().interrupt();
+        }
+        catch (IOException | RuntimeException | FSError e)
+        {
+            noSpamLogger.warn("Can't make the lists for the sorts of the JSON index {}", name, e);
+        }
+        finally
+        {
+            if (isLocked)
+                listing.unlock();
         }
     }
 
@@ -1444,6 +1629,8 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
      */
     private boolean addMemtables(JsonIndexView view, Iterable<Memtable> all, JsonIndexView.Mode mode)
     {
+        if (mode == JsonIndexView.Mode.SSTABLES_ONLY)
+            return true;
         // A flush exchanges the memtable and its sstables in one tracker view. Retry if its index was discarded.
         for (Memtable memtable : all)
         {

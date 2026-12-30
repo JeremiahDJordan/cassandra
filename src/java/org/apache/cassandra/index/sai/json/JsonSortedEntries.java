@@ -62,9 +62,6 @@ final class JsonSortedEntries extends BatchedEntries
     static volatile int firstBatch = 32;
     @VisibleForTesting
     static volatile int maxBatch = 1024;
-    /** After so many entries without a value it is found out for all of them at once whether other parts of their rows have one. */
-    @VisibleForTesting
-    static volatile int minSkipped = 1000;
     /** The sort key of a document that lacks the path. */
     private static final byte[] MISSING = Encodings.sortKey(null, SegmentKeys.MAX_STRING_BYTES);
 
@@ -78,7 +75,7 @@ final class JsonSortedEntries extends BatchedEntries
     private final List<JsonIndexView.Segment> segments = new ArrayList<>();
     @Nullable
     private DividedRows.SkippedParts skipped;
-    private boolean isSkippingTried;
+    private boolean areListsWanted;
     private long entriesWithoutValue;
 
     @Nullable
@@ -101,7 +98,8 @@ final class JsonSortedEntries extends BatchedEntries
         {
             view.askForEdges(work);
             findInputs();
-            skipParts(false);
+            if (beginsWithMissing())
+                skipParts();
         }
         catch (IOException e)
         {
@@ -113,6 +111,22 @@ final class JsonSortedEntries extends BatchedEntries
             close();
             throw t;
         }
+    }
+
+    /**
+     * @return whether the search begins among the documents that lack the first value. Another one can end before it comes to them, so it doesn't load the lists for that
+     */
+    private boolean beginsWithMissing()
+    {
+        if (start != null)
+            return typedValue(fields == null ? after.sortKey : firstValue(after)) == null;
+        SortOrder.Field first = expression.query().sort().fields().get(0);
+        return first.missing == null ? !isDescending : first.missing == SortOrder.Missing.FIRST;
+    }
+
+    private byte[] firstValue(SortedPlace place)
+    {
+        return (expression.keyColumns() == null ? fields.split(place.sortKey) : expression.keyColumns().values(place))[0];
     }
 
     private void findInputs() throws IOException
@@ -133,9 +147,9 @@ final class JsonSortedEntries extends BatchedEntries
     }
 
     /**
-     * @param isWanted whether to look for the parts that needn't be searched if that wasn't done yet
+     * Leaves out the parts that needn't be searched, if there are lists of them.
      */
-    private void skipParts(boolean isWanted) throws IOException
+    private void skipParts() throws IOException
     {
         if (filter.divided() == null)
             return;
@@ -143,7 +157,12 @@ final class JsonSortedEntries extends BatchedEntries
         List<String> paths = columns != null ? columns : pathsOfPlace();
         if (paths.isEmpty())
             return;
-        skipped = filter.divided().skippedParts(paths, columns != null, isWanted);
+        if (entriesWithoutValue > DividedRows.minLookUps && !areListsWanted)
+        {
+            areListsWanted = true;
+            filter.divided().wantSkippedParts(paths, columns != null);
+        }
+        skipped = filter.divided().skippedParts(paths, columns != null);
         if (skipped != null)
             findInputs();
     }
@@ -290,11 +309,8 @@ final class JsonSortedEntries extends BatchedEntries
     @Override
     void search() throws IOException
     {
-        if (skipped == null && !isSkippingTried && entriesWithoutValue >= minSkipped)
-        {
-            isSkippingTried = true;
-            skipParts(true);
-        }
+        if (skipped == null && entriesWithoutValue > 0)
+            skipParts();
         List<Hit> hits = hits(batch);
         boolean isLast = hits.size() < batch;
         if (fields != null)

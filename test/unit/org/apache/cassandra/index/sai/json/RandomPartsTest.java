@@ -26,6 +26,7 @@ import java.util.TreeSet;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 
 import com.datastax.driver.core.exceptions.InvalidQueryException;
 import org.junit.After;
@@ -82,6 +83,9 @@ public class RandomPartsTest extends JsonIndexTester
     private Random random;
     /** The columns of the writes and the searches, {@code null} for all. */
     private TreeSet<String> columnsUsed;
+    /** What the index keeps for a sort or a missing value is used by later searches of the same kind. */
+    private final List<String> filters = new ArrayList<>();
+    private final List<String> sorts = new ArrayList<>();
 
     private CompletableFuture<Void> flushSlowly() throws Throwable
     {
@@ -105,6 +109,7 @@ public class RandomPartsTest extends JsonIndexTester
     {
         DividedRows.minMatches = 4096;
         SharedRows.rowsOfAPart = 1 << 18;
+        DividedRows.stepsOfWalkPerLookUp = 8;
         ConditionChoice.readsWithoutIndex = -1;
         RandomRowIndexTest.setBatches(false);
     }
@@ -144,6 +149,8 @@ public class RandomPartsTest extends JsonIndexTester
     {
         random = new Random(seed);
         columnsUsed = null;
+        filters.clear();
+        sorts.clear();
         if (hasFewColumns)
         {
             List<String> all = new ArrayList<>(List.of(COLUMNS));
@@ -152,6 +159,8 @@ public class RandomPartsTest extends JsonIndexTester
         }
         DividedRows.minMatches = random.nextBoolean() ? 1 : 4096;
         SharedRows.rowsOfAPart = random.nextBoolean() ? 2 : 1 << 18;
+        // whether what a flush adds is looked up, or found with a walk through all rows
+        DividedRows.stepsOfWalkPerLookUp = random.nextBoolean() ? 0 : 8;
         RandomRowIndexTest.setBatches(random.nextBoolean());
 
         String type = createType("CREATE TYPE %s (x int, y text, m frozen<map<text, int>>)");
@@ -199,6 +208,13 @@ public class RandomPartsTest extends JsonIndexTester
                     flush();
                     addStep(steps, "-- flush");
                 }
+                if (random.nextBoolean())
+                {
+                    for (int i = 0; i < SEARCHES / 4; i++)
+                        compareSearch(seed, whole, wholeIndex, parts, steps);
+                    waitForSkippedParts();
+                    addStep(steps, "-- searches");
+                }
                 if (random.nextInt(6) == 0)
                 {
                     compactSome();
@@ -221,6 +237,30 @@ public class RandomPartsTest extends JsonIndexTester
         }
     }
 
+    private void waitForSkippedParts() throws InterruptedException
+    {
+        JsonIndexGroup group = (JsonIndexGroup) getCurrentColumnFamilyStore().indexManager.listIndexGroups().iterator().next();
+        long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+        for (PartsWithoutPlace parts : group.withoutPlace.used())
+        {
+            while (parts.lists() == null && !parts.isTooLong() && System.nanoTime() < end)
+                Thread.sleep(1);
+        }
+    }
+
+    /**
+     * @return one of the last searches in most cases
+     */
+    private String again(List<String> before, Supplier<String> next)
+    {
+        if (!before.isEmpty() && random.nextInt(3) > 0)
+            return before.get(random.nextInt(before.size()));
+        String chosen = next.get();
+        if (chosen != null && before.size() < 4)
+            before.add(chosen);
+        return chosen;
+    }
+
     private static void addStep(Map<Integer, List<String>> steps, String step)
     {
         steps.values().forEach(ofRow -> ofRow.add(step));
@@ -230,8 +270,8 @@ public class RandomPartsTest extends JsonIndexTester
     {
         ConditionChoice.readsWithoutIndex = random.nextInt(8) == 0 ? random.nextInt(6) : -1;
         boolean isRanked = random.nextInt(5) == 0;
-        String filter = random.nextInt(isRanked ? 2 : 6) == 0 ? null : condition(2);
-        String sort = isRanked ? "\"$search\": " + words(anyPaths(), true) : sort();
+        String filter = random.nextInt(isRanked ? 2 : 6) == 0 ? null : again(filters, () -> condition(2));
+        String sort = isRanked ? "\"$search\": " + words(anyPaths(), true) : again(sorts, this::sort);
         String expression = '{' + (filter == null ? "" : "\"filter\": " + filter) + (filter == null || sort == null ? "" : ", ") + (sort == null ? "" : "\"sort\": {" + sort + '}') + '}';
         int limit = isRanked ? 1000 : random.nextInt(3) == 0 ? 1 + random.nextInt(8) : MAX_LIMIT;
         int pageSize = isRanked ? MAX_LIMIT : PAGE_SIZES[random.nextInt(PAGE_SIZES.length)];

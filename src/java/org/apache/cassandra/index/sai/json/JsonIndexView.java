@@ -76,6 +76,8 @@ final class JsonIndexView implements Closeable
         VALUES,
         /** Row-producing search without initial value-block prefetching. */
         NO_PREFETCH,
+        /** The same without memtables, for work in the background that can take long. Their memory couldn't be freed until it ends. */
+        SSTABLES_ONLY,
         /** Whole-index word reads that never check replaced rows or value indexes. */
         TEXTS_ONLY
     }
@@ -130,9 +132,10 @@ final class JsonIndexView implements Closeable
 
     /**
      * @param entry from the snapshot taken for this view
+     * @param sstable {@code null} if it may not be in the table yet, for a view that only looks at the segments
      * @param ranges those of the view without the single keys that the sstable doesn't have
      */
-    void add(SSTableSegments.Snapshot.Entry entry, SSTableReader sstable, List<AbstractBounds<PartitionPosition>> ranges)
+    void add(SSTableSegments.Snapshot.Entry entry, @Nullable SSTableReader sstable, List<AbstractBounds<PartitionPosition>> ranges)
     {
         if (prefetches == null && entry.segment.segment.isInChunks())
             prefetches = newPrefetches.get();
@@ -616,12 +619,14 @@ final class JsonIndexView implements Closeable
         return ranges;
     }
 
-    /**
-     * @return what is kept as long as the table has the same sstables
-     */
+    void findSkippedParts()
+    {
+        group.findSkippedParts();
+    }
+
     PartsWithoutPlace.Cache withoutPlace()
     {
-        return snapshot.withoutPlace;
+        return group.withoutPlace;
     }
 
     /**
@@ -849,6 +854,7 @@ final class JsonIndexView implements Closeable
         private final SSTableSegment[] replacers;
         /** Of the segment, for this search. */
         final SegmentReader reader;
+        @Nullable
         private final SSTableReader sstable;
         /** Those of the view without the single keys that the sstable doesn't have. */
         final List<AbstractBounds<PartitionPosition>> ranges;
@@ -865,7 +871,7 @@ final class JsonIndexView implements Closeable
         /** How many rows were looked for in the sets of those that sstables replace. */
         private long tested;
 
-        private Segment(SSTableSegment segment, SSTableSegment[] replacers, SSTableReader sstable, List<AbstractBounds<PartitionPosition>> ranges)
+        private Segment(SSTableSegment segment, SSTableSegment[] replacers, @Nullable SSTableReader sstable, List<AbstractBounds<PartitionPosition>> ranges)
         {
             this.segment = segment;
             this.replacers = replacers;
@@ -1036,7 +1042,7 @@ final class JsonIndexView implements Closeable
         private boolean mayContain(DecoratedKey key)
         {
             // the bounds of the sstable can move while it is replaced, unlike those of the segment
-            return segment.isInBounds(key.getToken().getLongValue()) && sstable.mayContainAssumingKeyIsInRange(key);
+            return segment.isInBounds(key.getToken().getLongValue()) && (sstable == null || sstable.mayContainAssumingKeyIsInRange(key));
         }
 
         /**

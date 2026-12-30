@@ -137,12 +137,7 @@ final class SSTableSegments
         @Override
         public Collection<SSTableSegment> open()
         {
-            synchronized (SSTableSegments.this)
-            {
-                List<SSTableSegment> open = new ArrayList<>(segments.values());
-                open.addAll(prepared.values());
-                return open;
-            }
+            return SSTableSegments.this.open();
         }
 
         @Override
@@ -195,7 +190,6 @@ final class SSTableSegments
         /** For merged documents, {@code null} until all of them are compared. */
         @Nullable
         private SharedRows.View shared;
-        final PartsWithoutPlace.Cache withoutPlace = new PartsWithoutPlace.Cache();
         private final AtomicInteger references = new AtomicInteger(1);
 
         private Snapshot()
@@ -203,14 +197,17 @@ final class SSTableSegments
             this.entries = Collections.emptyMap();
         }
 
-        private Snapshot(Collection<SSTableSegment> all)
+        /**
+         * @param areMerged whether each segment has parts of rows, which none of another one replaces
+         */
+        private Snapshot(Collection<SSTableSegment> all, boolean areMerged)
         {
             int size = all.size();
             Map<Descriptor, Entry> map = new HashMap<>(size * 2);
             List<SSTableSegment> nonEmpty = new ArrayList<>(size);
             for (SSTableSegment segment : all)
             {
-                if (segment.keys.isEmpty())
+                if (areMerged || segment.keys.isEmpty())
                     map.put(segment.descriptor, new Entry(segment, NO_REPLACERS));
                 else
                     nonEmpty.add(segment);
@@ -334,6 +331,38 @@ final class SSTableSegments
         }
     }
 
+    /**
+     * @return the segments with a prepared one, and without those of the sstables whose place it takes. {@code null} if it isn't there any more
+     */
+    @Nullable
+    synchronized Snapshot takeSnapshotWith(Descriptor added, Set<Descriptor> originals)
+    {
+        SSTableSegment segment = prepared.get(added);
+        if (segment == null)
+            return null;
+        List<SSTableSegment> all = new ArrayList<>(segments.size() + 1);
+        all.add(segment);
+        for (SSTableSegment other : segments.values())
+        {
+            if (!originals.contains(other.descriptor))
+                all.add(other);
+        }
+        Snapshot taken = new Snapshot(all, areMerged());
+        for (SSTableSegment one : all)
+        {
+            boolean referenced = one.tryReference();
+            assert referenced : one.descriptor;
+        }
+        return taken;
+    }
+
+    synchronized Collection<SSTableSegment> open()
+    {
+        List<SSTableSegment> open = new ArrayList<>(segments.values());
+        open.addAll(prepared.values());
+        return open;
+    }
+
     boolean isCurrent(Snapshot taken)
     {
         return snapshot == taken;
@@ -352,7 +381,7 @@ final class SSTableSegments
             snapshot = Snapshot.EMPTY;
             return old;
         }
-        Snapshot next = new Snapshot(segments.values());
+        Snapshot next = new Snapshot(segments.values(), areMerged());
         for (SSTableSegment segment : segments.values())
         {
             boolean referenced = segment.tryReference();
@@ -1562,7 +1591,7 @@ final class SSTableSegments
     /**
      * Ends a comparison when nobody needs it any more, or when the compaction that waits for it is to stop, or a truncation waits.
      */
-    private void checkStop(Set<Descriptor> compacted)
+    void checkStop(Set<Descriptor> compacted)
     {
         if (isClosed)
             throw new AbortedOperationException();

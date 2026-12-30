@@ -149,7 +149,7 @@ public class RandomRowIndexTest extends JsonIndexTester
     {
         JsonSortedEntries.firstBatch = areSmall ? 1 : 32;
         JsonSortedEntries.maxBatch = areSmall ? 3 : 1024;
-        JsonSortedEntries.minSkipped = areSmall ? 1 : 1000;
+        DividedRows.minLookUps = areSmall ? 0 : 1000;
     }
 
     @Ignore("The index needs a table without clustering columns")
