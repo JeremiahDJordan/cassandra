@@ -23,9 +23,8 @@ import java.util.Set;
 import java.util.TreeMap;
 import javax.annotation.Nullable;
 
-import org.apache.cassandra.index.sai.disk.json.words.V10PostingList;
-import org.apache.cassandra.index.sai.disk.json.words.V10SectionB;
 import org.apache.cassandra.index.sai.disk.v10.dict.V10PageCursor;
+import org.apache.cassandra.index.sai.disk.v10.dict.V10SectionB;
 import org.apache.cassandra.io.util.PageAware;
 import org.apache.cassandra.io.util.Prefetches;
 import org.apache.lucene.store.IndexInput;
@@ -41,7 +40,7 @@ final class TextProbe
     /** As of {@link Prefetches}. */
     static final int MAX_GAP = 32 << 10;
     /** Sentinel entry returned when a word is known not to exist in the segment. */
-    static final V10SectionB.Entry ABSENT = V10SectionB.Entry.external(0, 0L, 0L, 0L);
+    static final V10SectionB.Entry ABSENT = V10SectionB.Entry.external(0, 0L, 0L, 0, true, false);
 
     private final TextFiles files;
     private final TextFiles.Ahead words;
@@ -141,7 +140,7 @@ final class TextProbe
             {
                 if (rowsCursor == null)
                     rowsCursor = reader.newRowsCursor();
-                return V10PostingList.open(list, rowsCursor, false).blockStartForRow(row);
+                return reader.openList(list, rowsCursor, false).blockStartForRow(row);
             }
             catch (MissingPart e)
             {

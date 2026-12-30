@@ -18,7 +18,7 @@ package org.apache.cassandra.index.json.text;
 import java.io.IOException;
 
 import org.apache.cassandra.index.json.pattern.Words;
-import org.apache.cassandra.index.sai.disk.json.words.V10SectionB;
+import org.apache.cassandra.index.sai.disk.v10.dict.V10SectionB;
 import org.apache.cassandra.io.util.Prefetches;
 
 /**

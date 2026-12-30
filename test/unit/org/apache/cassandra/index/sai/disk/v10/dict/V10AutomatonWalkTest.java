@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-package org.apache.cassandra.index.sai.disk.json.words;
+package org.apache.cassandra.index.sai.disk.v10.dict;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -31,7 +31,6 @@ import org.junit.rules.TemporaryFolder;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.index.json.pattern.StringPattern;
 import org.apache.cassandra.index.json.text.TextInput;
-import org.apache.cassandra.index.sai.disk.v10.dict.V10PageSource;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileHandle;
 import org.apache.cassandra.io.util.PageAware;
@@ -82,11 +81,12 @@ public class V10AutomatonWalkTest
         V10StringLeafBlock.Builder builder = new V10StringLeafBlock.Builder();
         for (String word : words)
             builder.addTerm(key(word), 0, key(word).length);
-        builder.finish();
+        builder.finishSectionA();
+        int length = builder.secALength();
         for (boolean isDirect : new boolean[]{ false, true })
         {
-            ByteBuffer block = isDirect ? ByteBuffer.allocateDirect(builder.length()) : ByteBuffer.allocate(builder.length());
-            block.put(builder.data(), 0, builder.length()).flip();
+            ByteBuffer block = isDirect ? ByteBuffer.allocateDirect(length) : ByteBuffer.allocate(length);
+            block.put(builder.secAData(), 0, length).flip();
             assertThat(scan(block, words.size(), pattern)).isEqualTo(expected);
 
             // the length of the common prefix, the prefix, the number of restarts and their offsets

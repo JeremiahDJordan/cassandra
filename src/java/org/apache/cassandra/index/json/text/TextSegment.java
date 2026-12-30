@@ -23,7 +23,7 @@ import java.util.List;
 import java.util.zip.CRC32;
 import javax.annotation.Nullable;
 
-import org.apache.cassandra.index.sai.disk.json.words.V10SectionB;
+import org.apache.cassandra.index.sai.disk.v10.dict.V10SectionB;
 import org.apache.cassandra.io.util.Prefetches;
 import org.apache.lucene.index.CorruptIndexException;
 import org.apache.lucene.store.IndexInput;

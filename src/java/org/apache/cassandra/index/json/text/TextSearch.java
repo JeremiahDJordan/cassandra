@@ -27,9 +27,9 @@ import java.util.Map;
 import java.util.function.IntToDoubleFunction;
 import javax.annotation.Nullable;
 
-import org.apache.cassandra.index.sai.disk.json.words.V10PostingList;
-import org.apache.cassandra.index.sai.disk.json.words.V10SectionB;
+import org.apache.cassandra.index.sai.disk.v10.dict.V10SectionB;
 import org.apache.cassandra.index.sai.disk.v10.postings.Bp128;
+import org.apache.cassandra.index.sai.disk.v10.postings.V10PostingList;
 import org.apache.lucene.util.FixedBitSet;
 import org.apache.lucene.util.SparseFixedBitSet;
 
@@ -284,7 +284,7 @@ final class TextSearch implements RankedSegment
                 V10PostingList entries = reader.entries(term.entry);
                 try
                 {
-                    for (int row = entries.next(); row < candidates.length(); row = entries.next())
+                    for (int row = entries.nextPosting(); row < candidates.length(); row = entries.nextPosting())
                     {
                         if (!candidates.get(row))
                         {
@@ -292,7 +292,7 @@ final class TextSearch implements RankedSegment
                             continue;
                         }
                         reader.step(SearchSteps.RANKED_ENTRY);
-                        float part = ranked.part(term.path, term.weight, entries.frequency(), lengths.length(row));
+                        float part = ranked.part(term.path, term.weight, entries.frequencyChecked(), lengths.length(row));
                         if (part < best.needed())
                             continue;
                         if (size == hits.length)

@@ -18,20 +18,20 @@ package org.apache.cassandra.index.json.text;
 
 import java.io.Closeable;
 import java.io.IOException;
-import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
 import java.util.function.IntPredicate;
 import javax.annotation.Nullable;
 
 import org.apache.cassandra.index.json.pattern.StringPattern;
-import org.apache.cassandra.index.sai.disk.json.words.V10BlockCodec;
-import org.apache.cassandra.index.sai.disk.json.words.V10PostingList;
-import org.apache.cassandra.index.sai.disk.json.words.V10SectionB;
-import org.apache.cassandra.index.sai.disk.json.words.V10StringLeafBlock;
-import org.apache.cassandra.index.sai.disk.json.words.V10UpperTrie;
+import org.apache.cassandra.index.sai.disk.v10.dict.V10BlockCodec;
+import org.apache.cassandra.index.sai.disk.v10.dict.V10DictionaryWriter;
 import org.apache.cassandra.index.sai.disk.v10.dict.V10PageCursor;
 import org.apache.cassandra.index.sai.disk.v10.dict.V10PageSource;
+import org.apache.cassandra.index.sai.disk.v10.dict.V10SectionB;
+import org.apache.cassandra.index.sai.disk.v10.dict.V10StringLeafBlock;
+import org.apache.cassandra.index.sai.disk.v10.dict.V10UpperTrie;
+import org.apache.cassandra.index.sai.disk.v10.postings.V10PostingList;
 import org.apache.cassandra.io.util.Prefetches;
 import org.apache.lucene.index.CorruptIndexException;
 import org.apache.lucene.store.IndexInput;
@@ -46,6 +46,8 @@ import org.apache.lucene.util.IOUtils;
  */
 final class TextWordsReader implements Closeable
 {
+    private static final int MAX_ENTRIES_OF_BLOCK = V10DictionaryWriter.MAX_UNCOMPRESSED_STRING_ENTRIES;
+
     private final IndexInput wordsInput;
     private final IndexInput rowsInput;
     private final IndexInput treeInput;
@@ -87,7 +89,7 @@ final class TextWordsReader implements Closeable
 
     V10PostingList openList(V10SectionB.Entry entry, V10PageCursor reusableCursor, boolean readFrequencies) throws IOException
     {
-        return V10PostingList.open(entry, reusableCursor, readFrequencies);
+        return V10PostingList.open(entry, reusableCursor, null, null, readFrequencies, TextWordsWriter.MAX_INLINE_ROWS);
     }
 
     Lookup newLookup()
@@ -108,6 +110,8 @@ final class TextWordsReader implements Closeable
 
     V10SectionB.Entry validateEntry(V10SectionB.Entry entry) throws CorruptIndexException
     {
+        if (!entry.hasFrequencies)
+            throw new CorruptIndexException("A word without frequencies", wordsSource.filePath());
         if (entry.isExternal() && entry.listEnd > rowsSource.length())
             throw new CorruptIndexException("External posting list end " + entry.listEnd + " exceeds rows length " + rowsSource.length(), rowsSource.filePath());
         return entry;
@@ -120,7 +124,7 @@ final class TextWordsReader implements Closeable
 
     V10PostingList openList(V10SectionB.Entry entry, boolean readFrequencies) throws IOException
     {
-        return V10PostingList.open(entry, rowsSource, readFrequencies);
+        return V10PostingList.open(entry, rowsSource, null, null, readFrequencies, TextWordsWriter.MAX_INLINE_ROWS);
     }
 
     static TextSource.WordRows asWordRows(V10PostingList list)
@@ -140,7 +144,7 @@ final class TextWordsReader implements Closeable
         @Override
         public int next() throws IOException
         {
-            return list.next();
+            return list.nextPosting();
         }
 
         @Override
@@ -152,7 +156,7 @@ final class TextWordsReader implements Closeable
         @Override
         public int frequency() throws IOException
         {
-            return list.frequency();
+            return list.frequencyChecked();
         }
 
         @Override
@@ -163,8 +167,29 @@ final class TextWordsReader implements Closeable
     }
 
     /**
+     * The tree from the starts of words to their blocks, for one thread.
+     */
+    private final class Tree
+    {
+        private final V10PageCursor cursor = new V10PageCursor(treeSource.clone());
+        private final V10UpperTrie.BlockLocation location = new V10UpperTrie.BlockLocation();
+
+        /**
+         * @return the block that has the word if there is one
+         */
+        private long floor(byte[] key, int length) throws IOException
+        {
+            location.relOffset = -1L;
+            V10UpperTrie.floor(cursor, treeRoot, false, key, 0, length, location);
+            if (location.relOffset < 0L || location.relOffset >= blocksEnd)
+                throw new CorruptIndexException("Invalid leaf block offset " + location.relOffset, treeSource.filePath());
+            return location.relOffset;
+        }
+    }
+
+    /**
      * Single-thread reusable exact lookup sharing one cloned {@link V10PageSource} for {@link TextFiles#WORDS}
-     * and one {@link V10UpperTrie.FloorWalker} for {@link TextFiles#TREE}.
+     * and one cursor for {@link TextFiles#TREE}.
      */
     final class Lookup
     {
@@ -178,7 +203,7 @@ final class TextWordsReader implements Closeable
         private long lastBlockStart = -1L;
         private long lastNextBlockStart = -1L;
         @Nullable
-        private V10UpperTrie.FloorWalker walker;
+        private Tree tree;
         private byte[] keyBuf = new byte[128];
 
         private Lookup(boolean cacheBlock)
@@ -202,21 +227,9 @@ final class TextWordsReader implements Closeable
         {
             if (numBlocks <= 1)
                 return TextWordsWriter.DATA_HEADER_BYTES;
-            if (walker == null)
-            {
-                try
-                {
-                    walker = new V10UpperTrie.FloorWalker(new V10PageCursor.InputRebufferer(treeSource.clone()), treeRoot, treeSource.length(), treeSource.filePath());
-                }
-                catch (UncheckedIOException e)
-                {
-                    throw e.getCause();
-                }
-            }
-            long blockStart = walker.floor(keyBuf, 0, keyLen);
-            if (blockStart < 0L || blockStart >= blocksEnd)
-                throw new CorruptIndexException("Invalid leaf block offset " + blockStart, wordsCursor.filePath());
-            return blockStart;
+            if (tree == null)
+                tree = new Tree();
+            return tree.floor(keyBuf, keyLen);
         }
 
         /**
@@ -279,14 +292,14 @@ final class TextWordsReader implements Closeable
                 return null;
             try
             {
-                V10BlockCodec.readSectionAOnly(wordsCursor, blockStart, blocksEnd, view);
+                V10BlockCodec.readSectionAOnly(wordsCursor, blockStart, blocksEnd, null, MAX_ENTRIES_OF_BLOCK, view);
                 recordLoadedBlock(blockStart);
                 int idx = V10StringLeafBlock.search(view.secABuf, view.secAOff, view.secALen, view.entryCount, view.flags,
                                                     keyBuf, 0, keyLen, wordsCursor.filePath());
                 if (idx < 0)
                     return null;
                 V10BlockCodec.ensureSectionBLoaded(wordsCursor, blockStart, view);
-                return validateEntry(V10SectionB.readEntry(view.secBBuf, view.secBOff, view.secBLen, view.entryCount, view.flags, idx, wordsCursor.filePath()));
+                return validateEntry(V10SectionB.readEntry(view.secBBuf, view.secBOff, view.secBLen, view.entryCount, view.flags, idx, TextWordsWriter.MAX_INLINE_ROWS, wordsCursor.filePath()));
             }
             finally
             {
@@ -304,14 +317,14 @@ final class TextWordsReader implements Closeable
                 return 0;
             try
             {
-                V10BlockCodec.readSectionAOnly(wordsCursor, blockStart, blocksEnd, view);
+                V10BlockCodec.readSectionAOnly(wordsCursor, blockStart, blocksEnd, null, MAX_ENTRIES_OF_BLOCK, view);
                 recordLoadedBlock(blockStart);
                 int idx = V10StringLeafBlock.search(view.secABuf, view.secAOff, view.secALen, view.entryCount, view.flags,
                                                     keyBuf, 0, keyLen, wordsCursor.filePath());
                 if (idx < 0)
                     return 0;
                 V10BlockCodec.ensureSectionBLoaded(wordsCursor, blockStart, view);
-                return V10SectionB.readDocFreq(view.secBBuf, view.secBOff, view.secBLen, view.entryCount, view.flags, idx, wordsCursor.filePath());
+                return V10SectionB.readDocFreq(view.secBBuf, view.secBOff, view.secBLen, view.entryCount, view.flags, idx, TextWordsWriter.MAX_INLINE_ROWS, wordsCursor.filePath());
             }
             finally
             {
@@ -327,12 +340,12 @@ final class TextWordsReader implements Closeable
             long blockStart = floorBlock(keyLen);
             try
             {
-                V10BlockCodec.readSectionAOnly(wordsCursor, blockStart, blocksEnd, view);
+                V10BlockCodec.readSectionAOnly(wordsCursor, blockStart, blocksEnd, null, MAX_ENTRIES_OF_BLOCK, view);
                 int res = V10StringLeafBlock.search(view.secABuf, view.secAOff, view.secALen, view.entryCount, view.flags,
                                                     keyBuf, 0, keyLen, wordsCursor.filePath());
                 int idx = res >= 0 ? res : ~res;
                 if (idx >= view.entryCount && view.nextBlockStart < blocksEnd)
-                    V10BlockCodec.readSectionAOnly(wordsCursor, view.nextBlockStart, blocksEnd, view);
+                    V10BlockCodec.readSectionAOnly(wordsCursor, view.nextBlockStart, blocksEnd, null, MAX_ENTRIES_OF_BLOCK, view);
             }
             finally
             {
@@ -373,7 +386,7 @@ final class TextWordsReader implements Closeable
         final V10BlockCodec.BlockView view = new V10BlockCodec.BlockView();
         final V10StringLeafBlock.TermCursor termCursor = new V10StringLeafBlock.TermCursor();
         @Nullable
-        private V10UpperTrie.FloorWalker walker;
+        private Tree tree;
         private byte[] keyBuf = new byte[128];
         long currentBlockStart = -1L;
         boolean valid;
@@ -402,27 +415,16 @@ final class TextWordsReader implements Closeable
             long blockStart;
             if (numBlocks > 1)
             {
-                if (walker == null)
-                {
-                    try
-                    {
-                        walker = new V10UpperTrie.FloorWalker(new V10PageCursor.InputRebufferer(treeSource.clone()), treeRoot, treeSource.length(), treeSource.filePath());
-                    }
-                    catch (UncheckedIOException e)
-                    {
-                        throw e.getCause();
-                    }
-                }
-                blockStart = walker.floor(keyBuf, 0, keyLen);
+                if (tree == null)
+                    tree = new Tree();
+                blockStart = tree.floor(keyBuf, keyLen);
             }
             else
             {
                 blockStart = TextWordsWriter.DATA_HEADER_BYTES;
             }
-            if (blockStart < 0L || blockStart >= blocksEnd)
-                throw new CorruptIndexException("Invalid leaf block offset " + blockStart, wordsCursor.filePath());
 
-            V10BlockCodec.readSectionAOnly(wordsCursor, blockStart, blocksEnd, view);
+            V10BlockCodec.readSectionAOnly(wordsCursor, blockStart, blocksEnd, null, MAX_ENTRIES_OF_BLOCK, view);
             int res = V10StringLeafBlock.search(view.secABuf, view.secAOff, view.secALen, view.entryCount, view.flags,
                                                 keyBuf, 0, keyLen, wordsCursor.filePath());
             int idx = res >= 0 ? res : ~res;
@@ -435,7 +437,7 @@ final class TextWordsReader implements Closeable
                     return false;
                 }
                 blockStart = view.nextBlockStart;
-                V10BlockCodec.readSectionAOnly(wordsCursor, blockStart, blocksEnd, view);
+                V10BlockCodec.readSectionAOnly(wordsCursor, blockStart, blocksEnd, null, MAX_ENTRIES_OF_BLOCK, view);
                 idx = 0;
             }
             currentBlockStart = blockStart;
@@ -457,7 +459,7 @@ final class TextWordsReader implements Closeable
                 return false;
             }
             currentBlockStart = view.nextBlockStart;
-            V10BlockCodec.readSectionAOnly(wordsCursor, currentBlockStart, blocksEnd, view);
+            V10BlockCodec.readSectionAOnly(wordsCursor, currentBlockStart, blocksEnd, null, MAX_ENTRIES_OF_BLOCK, view);
             termCursor.reset(view.secABuf, view.secAOff, view.secALen, view.entryCount, view.flags, 0, wordsCursor.filePath());
             return checkCurrentInPath();
         }
@@ -488,7 +490,7 @@ final class TextWordsReader implements Closeable
         {
             V10BlockCodec.ensureSectionBLoaded(wordsCursor, currentBlockStart, view);
             return validateEntry(V10SectionB.readEntry(view.secBBuf, view.secBOff, view.secBLen, view.entryCount, view.flags,
-                                                       termCursor.currentEntryIdx(), wordsCursor.filePath()));
+                                                       termCursor.currentEntryIdx(), TextWordsWriter.MAX_INLINE_ROWS, wordsCursor.filePath()));
         }
 
         TextSource.WordRows openCurrentRows(boolean readFrequencies) throws IOException
@@ -498,9 +500,9 @@ final class TextWordsReader implements Closeable
             {
                 if (rowsCursor == null)
                     rowsCursor = new V10PageCursor(rowsSource.clone());
-                return asWordRows(V10PostingList.open(entry, rowsCursor, readFrequencies));
+                return asWordRows(V10PostingList.open(entry, rowsCursor, null, null, readFrequencies, TextWordsWriter.MAX_INLINE_ROWS));
             }
-            return asWordRows(V10PostingList.open(entry, rowsSource, readFrequencies));
+            return asWordRows(V10PostingList.open(entry, rowsSource, null, null, readFrequencies, TextWordsWriter.MAX_INLINE_ROWS));
         }
     }
 
@@ -546,7 +548,7 @@ final class TextWordsReader implements Closeable
             int entryIdx = inPatternWalk ? walk.entryIndices[walk.matchPos] : termCursor.currentEntryIdx();
             V10BlockCodec.ensureSectionBLoaded(wordsCursor, currentBlockStart, view);
             return V10SectionB.readDocFreq(view.secBBuf, view.secBOff, view.secBLen, view.entryCount, view.flags,
-                                           entryIdx, wordsCursor.filePath());
+                                           entryIdx, TextWordsWriter.MAX_INLINE_ROWS, wordsCursor.filePath());
         }
 
         @Override
@@ -556,7 +558,7 @@ final class TextWordsReader implements Closeable
                 return super.currentEntry();
             V10BlockCodec.ensureSectionBLoaded(wordsCursor, currentBlockStart, view);
             return validateEntry(V10SectionB.readEntry(view.secBBuf, view.secBOff, view.secBLen, view.entryCount, view.flags,
-                                                       walk.entryIndices[walk.matchPos], wordsCursor.filePath()));
+                                                       walk.entryIndices[walk.matchPos], TextWordsWriter.MAX_INLINE_ROWS, wordsCursor.filePath()));
         }
 
         @Override
@@ -646,7 +648,7 @@ final class TextWordsReader implements Closeable
                 }
                 boolean isSequential = blockStart == walk.sequentialNextBlock;
                 currentBlockStart = blockStart;
-                V10BlockCodec.readSectionAOnly(wordsCursor, blockStart, blocksEnd, view);
+                V10BlockCodec.readSectionAOnly(wordsCursor, blockStart, blocksEnd, null, MAX_ENTRIES_OF_BLOCK, view);
                 walk.sequentialNextBlock = view.nextBlockStart;
                 int scanSteps = (isSequential ? SearchSteps.BLOCK : SearchSteps.JUMP)
                                 + view.entryCount * SearchSteps.MIN_WALKED + view.secALen;
@@ -670,13 +672,13 @@ final class TextWordsReader implements Closeable
     /**
      * The blocks that can have words for a pattern, and those words of the current one.
      */
-    private static final class PatternWalk implements V10StringLeafBlock.EntryIndexVisitor
+    private static final class PatternWalk implements V10StringLeafBlock.PathEntryVisitor
     {
         private final V10UpperTrie.BlockOffsetCollector blocks = new V10UpperTrie.BlockOffsetCollector();
         private final V10StringLeafBlock.ScanState scanState = new V10StringLeafBlock.ScanState();
-        private final int[] entryIndices = new int[V10BlockCodec.MAX_ENTRIES_PER_BLOCK];
-        private final int[] wordStarts = new int[V10BlockCodec.MAX_ENTRIES_PER_BLOCK];
-        private final int[] wordLengths = new int[V10BlockCodec.MAX_ENTRIES_PER_BLOCK];
+        private final int[] entryIndices = new int[MAX_ENTRIES_OF_BLOCK];
+        private final int[] wordStarts = new int[MAX_ENTRIES_OF_BLOCK];
+        private final int[] wordLengths = new int[MAX_ENTRIES_OF_BLOCK];
         private byte[] words = new byte[512];
         private int wordsLength;
         private int matchCount;

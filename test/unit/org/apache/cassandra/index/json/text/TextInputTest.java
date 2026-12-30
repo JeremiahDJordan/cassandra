@@ -58,10 +58,11 @@ import org.apache.cassandra.index.json.pattern.Expansions;
 import org.apache.cassandra.index.json.pattern.StringPattern;
 import org.apache.cassandra.index.json.search.FilterTooLargeException;
 import org.apache.cassandra.index.json.search.PageLimit;
-import org.apache.cassandra.index.sai.disk.json.words.V10Bm25Impacts;
-import org.apache.cassandra.index.sai.disk.json.words.V10PostingList;
-import org.apache.cassandra.index.sai.disk.json.words.V10SectionB;
+import org.apache.cassandra.index.sai.disk.PostingList;
+import org.apache.cassandra.index.sai.disk.v10.dict.V10SectionB;
 import org.apache.cassandra.index.sai.disk.v10.postings.Bp128;
+import org.apache.cassandra.index.sai.disk.v10.postings.V10Bm25Impacts;
+import org.apache.cassandra.index.sai.disk.v10.postings.V10PostingList;
 import org.apache.cassandra.io.compress.BufferType;
 import org.apache.cassandra.io.sstable.CorruptSSTableException;
 import org.apache.cassandra.io.util.File;
@@ -1008,7 +1009,7 @@ public class TextInputTest
                 V10PostingList list = reader.entries(entry);
                 int firstUpTo = list.advanceShallow(0);
                 assertThat(list.impactLevelCount()).as(term).isGreaterThanOrEqualTo(1);
-                assertThat(list.next()).as(term).isEqualTo(postings.get(0)[0]);
+                assertThat(list.nextPosting()).as(term).isEqualTo(postings.get(0)[0]);
                 assertThat(list.frequency()).as(term).isEqualTo(postings.get(0)[1]);
                 assertThat(firstUpTo).as(term).isGreaterThanOrEqualTo(postings.get(0)[0]);
                 if (postings.size() > 1)
@@ -1017,7 +1018,7 @@ public class TextInputTest
                     int[] freqsBefore = new int[V10Bm25Impacts.MAX_PARETO_PAIRS];
                     byte[] lensBefore = new byte[V10Bm25Impacts.MAX_PARETO_PAIRS];
                     int countBefore = list.loadImpacts(0, freqsBefore, lensBefore);
-                    assertThat(list.next()).as(term).isEqualTo(postings.get(1)[0]);
+                    assertThat(list.nextPosting()).as(term).isEqualTo(postings.get(1)[0]);
                     int countAfter = list.loadImpacts(0, impactFreqs, impactLengths);
                     assertThat(countAfter).as(term).isPositive().isEqualTo(countBefore);
                     assertThat(Arrays.copyOf(impactFreqs, countAfter)).as(term).isEqualTo(Arrays.copyOf(freqsBefore, countBefore));
@@ -2364,7 +2365,7 @@ public class TextInputTest
                         assertThat(jumper.frequency()).isEqualTo(1 + (target % 5));
                         ref.release();
                     }
-                    assertThat(jumper.advance(rows)).isEqualTo(V10PostingList.END);
+                    assertThat(jumper.advance(rows)).isEqualTo(PostingList.END_OF_STREAM);
                     jumper.release();
                 }
             }
@@ -2386,7 +2387,7 @@ public class TextInputTest
                 {
                     for (int target = 0; target < rows; target += 257)
                         assertThat(list.advance(target)).isEqualTo(target);
-                    assertThat(list.advance(rows)).isEqualTo(V10PostingList.END);
+                    assertThat(list.advance(rows)).isEqualTo(PostingList.END_OF_STREAM);
                 }
                 finally
                 {

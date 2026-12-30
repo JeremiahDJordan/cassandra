@@ -29,7 +29,7 @@ import com.google.common.base.CharMatcher;
 
 import org.apache.cassandra.cql3.LikePatterns;
 import org.apache.cassandra.db.marshal.UTF8Type;
-import org.apache.cassandra.index.sai.disk.json.words.V10UpperTrie.DfaLiveTable;
+import org.apache.cassandra.index.sai.disk.v10.dict.V10UpperTrie.DfaLiveTable;
 import org.apache.cassandra.index.sai.utils.AutomatonQueries;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.lucene.util.automaton.Automata;

@@ -30,13 +30,14 @@ import org.junit.rules.TemporaryFolder;
 
 import org.apache.cassandra.cache.ChunkCache;
 import org.apache.cassandra.config.DatabaseDescriptor;
-import org.apache.cassandra.index.sai.disk.json.words.V10BlockCodec;
-import org.apache.cassandra.index.sai.disk.json.words.V10Bm25Impacts;
-import org.apache.cassandra.index.sai.disk.json.words.V10PostingList;
-import org.apache.cassandra.index.sai.disk.json.words.V10PostingsWriter;
-import org.apache.cassandra.index.sai.disk.json.words.V10SectionB;
+import org.apache.cassandra.index.sai.disk.PostingList;
+import org.apache.cassandra.index.sai.disk.v10.dict.V10BlockCodec;
 import org.apache.cassandra.index.sai.disk.v10.dict.V10PageCursor;
+import org.apache.cassandra.index.sai.disk.v10.dict.V10SectionB;
 import org.apache.cassandra.index.sai.disk.v10.postings.Bp128;
+import org.apache.cassandra.index.sai.disk.v10.postings.V10Bm25Impacts;
+import org.apache.cassandra.index.sai.disk.v10.postings.V10PostingList;
+import org.apache.cassandra.index.sai.disk.v10.postings.V10PostingsWriter;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileHandle;
@@ -219,14 +220,14 @@ public class Bp128Test
         V10SectionB.Entry entry;
         try (MMapDirectory luceneDir = new MMapDirectory(dir);
              IndexOutput out = luceneDir.createOutput(TextFiles.ROWS, IOContext.DEFAULT);
-             V10PostingsWriter writer = new V10PostingsWriter(out))
+             V10PostingsWriter writer = V10PostingsWriter.forOutputs(out, null, true))
         {
-            writer.setEncodedLengths(encodedLengths);
+            writer.setEncodedDocLengths(encodedLengths);
             writer.startList();
             for (int i = 0; i < count; i++)
                 writer.addRow(expectedRows[i], expectedFreqs[i]);
             writer.finishList();
-            entry = V10SectionB.Entry.external(writer.lastRowCount(), writer.lastBlocksStart(), writer.lastFooterOffset(), writer.lastListEnd());
+            entry = V10SectionB.Entry.external(writer.lastRowCount(), writer.lastBlocksStart(), writer.lastFooterOffset(), writer.lastDirLen(), true, false);
         }
 
         File rowsFile = new File(dir.resolve(TextFiles.ROWS));
@@ -309,21 +310,21 @@ public class Bp128Test
                 assertThat(posInBlock).isEqualTo(50);
                 assertThat(withFreqs.advanceInCurrentBlock(0, targetInBlock)).isEqualTo(50);
                 assertThat(blockRows[posInBlock]).isEqualTo(targetInBlock);
-                assertThat(withFreqs.currentBlockFreqAt(posInBlock)).isEqualTo(expectedFreqs[Bp128.BLOCK_SIZE + 50]);
+                assertThat(withFreqs.currentBlockFreqAtChecked(posInBlock)).isEqualTo(expectedFreqs[Bp128.BLOCK_SIZE + 50]);
                 assertThat(withFreqs.advanceInCurrentBlock(targetInBlock + 1_000_000)).isEqualTo(Bp128.BLOCK_SIZE);
-                assertThatThrownBy(() -> withFreqs.currentBlockFreqAt(-1)).isInstanceOf(CorruptIndexException.class);
-                assertThatThrownBy(() -> withFreqs.currentBlockFreqAt(Bp128.BLOCK_SIZE)).isInstanceOf(CorruptIndexException.class);
+                assertThatThrownBy(() -> withFreqs.currentBlockFreqAtChecked(-1)).isInstanceOf(CorruptIndexException.class);
+                assertThatThrownBy(() -> withFreqs.currentBlockFreqAtChecked(Bp128.BLOCK_SIZE)).isInstanceOf(CorruptIndexException.class);
 
                 // Lists opened without frequencies return 1 from both frequency() and currentBlockFreqAt()
                 V10PostingList noFreqs = V10PostingList.open(entry, input, false);
                 assertThat(noFreqs.advance(expectedRows[Bp128.BLOCK_SIZE])).isEqualTo(expectedRows[Bp128.BLOCK_SIZE]);
                 assertThat(noFreqs.frequency()).isEqualTo(1);
-                assertThat(noFreqs.currentBlockFreqAt(50)).isEqualTo(1);
-                assertThat(noFreqs.currentBlockFreqAt(-1)).isEqualTo(1);
+                assertThat(noFreqs.currentBlockFreqAtChecked(50)).isEqualTo(1);
+                assertThat(noFreqs.currentBlockFreqAtChecked(-1)).isEqualTo(1);
 
-                // Unpositioned frequency-bearing list throws CorruptIndexException from frequency()
+                // Unpositioned frequency-bearing list throws CorruptIndexException from frequencyChecked()
                 V10PostingList unpositioned = V10PostingList.open(entry, input, true);
-                assertThatThrownBy(unpositioned::frequency).isInstanceOf(CorruptIndexException.class);
+                assertThatThrownBy(unpositioned::frequencyChecked).isInstanceOf(CorruptIndexException.class);
             }
         }
         cache.clear();
@@ -361,22 +362,22 @@ public class Bp128Test
     }
 
     /**
-     * The length of a skip directory takes up to 32 bits, in blocks with one width for all slots and with one for each kind of them.
+     * The length of a skip directory takes up to 31 bits, in blocks with one width for all slots and with one for each kind of them.
      */
     @Test
     public void testSectionBExternalDirLenEncoding() throws IOException
     {
-        long largeDirLen = 0x9000_0000L;
+        int largeDirLen = Integer.MAX_VALUE;
         for (boolean splitSlots : new boolean[]{ false, true })
         {
-            V10SectionB.Builder builder = new V10SectionB.Builder();
+            V10SectionB.Builder builder = new V10SectionB.Builder(true);
             // slots of 3 bytes for the rows, which the external lists don't need
             int singletons = splitSlots ? 16 : 0;
             for (int i = 0; i < singletons; i++)
                 builder.addSingleton(100_000 + i * 5, 1);
-            builder.addExternalList(16L, 200L, 200L, 64);
-            builder.addExternalList(256L, 4096L, 4096L + 512L, 300);
-            builder.addExternalList(8192L, 16384L, 16384L + largeDirLen, 500_000);
+            builder.addExternalList(16L, 200L, 64, false, 0);
+            builder.addExternalList(256L, 4096L, 300, false, 512);
+            builder.addExternalList(8192L, 16384L, 500_000, false, largeDirLen);
 
             try (DataOutputBuffer out = new DataOutputBuffer())
             {
@@ -393,16 +394,14 @@ public class Bp128Test
                 int footerOfFirst = written.length - 3 * V10SectionB.EXT_ENTRY_BYTES + Long.BYTES;
                 ByteBuffer corrupt = ByteBuffer.wrap(written);
                 corrupt.putLong(footerOfFirst, Long.MAX_VALUE - 4L);
-                corrupt.putInt(footerOfFirst + Long.BYTES, 16);
+                corrupt.putInt(footerOfFirst + Long.BYTES + Integer.BYTES, 16);
                 assertThatThrownBy(() -> V10SectionB.readEntry(corrupt, 0, written.length, builder.count(), flags, singletons, "secB"))
                     .isInstanceOf(CorruptIndexException.class);
             }
         }
 
-        V10SectionB.Builder invalid = new V10SectionB.Builder();
-        assertThatIllegalArgumentException().isThrownBy(() -> invalid.addExternalList(16L, 200L, 199L, 10));
-        assertThatIllegalArgumentException().isThrownBy(() -> invalid.addExternalList(16L, 200L, Long.MIN_VALUE, 10));
-        assertThatIllegalArgumentException().isThrownBy(() -> invalid.addExternalList(16L, 200L, 200L + 0x1_0000_0000L, 10));
+        V10SectionB.Builder invalid = new V10SectionB.Builder(true);
+        assertThatIllegalArgumentException().isThrownBy(() -> invalid.addExternalList(16L, 200L, 10, false, -1));
     }
 
     private static void assertExternalEntry(byte[] sectionB, int entryCount, int flags, int entryIdx,
@@ -532,14 +531,14 @@ public class Bp128Test
         V10SectionB.Entry crossPageEntry;
         try (MMapDirectory luceneDir = new MMapDirectory(dir);
              IndexOutput out = luceneDir.createOutput(TextFiles.ROWS, IOContext.DEFAULT);
-             V10PostingsWriter writer = new V10PostingsWriter(out))
+             V10PostingsWriter writer = V10PostingsWriter.forOutputs(out, null, true))
         {
-            writer.setEncodedLengths(lengths);
+            writer.setEncodedDocLengths(lengths);
             writer.startList();
             for (int i = 0; i < total; i++)
                 writer.addRow(rows[i], freqs[i]);
             writer.finishList();
-            entry = V10SectionB.Entry.external(writer.lastRowCount(), writer.lastBlocksStart(), writer.lastFooterOffset(), writer.lastListEnd());
+            entry = V10SectionB.Entry.external(writer.lastRowCount(), writer.lastBlocksStart(), writer.lastFooterOffset(), writer.lastDirLen(), true, false);
 
             // Pad so the single-block frequency payload crosses a 4 KiB page boundary
             long cur = out.getFilePointer();
@@ -551,7 +550,7 @@ public class Bp128Test
             for (int i = 0; i < Bp128.BLOCK_SIZE; i++)
                 writer.addRow(rows[i], freqs[i]);
             writer.finishList();
-            crossPageEntry = V10SectionB.Entry.external(writer.lastRowCount(), writer.lastBlocksStart(), writer.lastFooterOffset(), writer.lastListEnd());
+            crossPageEntry = V10SectionB.Entry.external(writer.lastRowCount(), writer.lastBlocksStart(), writer.lastFooterOffset(), writer.lastDirLen(), true, false);
         }
 
         File rowsFile = new File(dir.resolve(TextFiles.ROWS));
@@ -571,39 +570,39 @@ public class Bp128Test
                 assertThat(probes).hasSize(V10PostingList.SINGLE_FREQ_UNPACK_THRESHOLD);
                 for (int slot : probes)
                 {
-                    assertThat(list.currentBlockFreqAt(slot)).isEqualTo(freqs[base + slot]);
+                    assertThat(list.currentBlockFreqAtChecked(slot)).isEqualTo(freqs[base + slot]);
                     assertThat(cursor.position()).as("blk=%d slot=%d", blk, slot).isEqualTo(freqPos);
                 }
-                assertThat(list.currentBlockFreqAt(65)).isEqualTo(freqs[base + 65]);
+                assertThat(list.currentBlockFreqAtChecked(65)).isEqualTo(freqs[base + 65]);
                 assertThat(cursor.position()).isGreaterThan(freqPos);
                 for (int slot = 0; slot < Bp128.BLOCK_SIZE; slot++)
-                    assertThat(list.currentBlockFreqAt(slot)).isEqualTo(freqs[base + slot]);
+                    assertThat(list.currentBlockFreqAtChecked(slot)).isEqualTo(freqs[base + slot]);
             }
 
             // Full scan covers PFOR, constant, and VINT tail blocks via frequency()
             V10PostingList scan = V10PostingList.open(entry, input, true);
             for (int i = 0; i < total; i++)
             {
-                assertThat(scan.next()).isEqualTo(rows[i]);
+                assertThat(scan.nextPosting()).isEqualTo(rows[i]);
                 assertThat(scan.frequency()).as("row=%d", i).isEqualTo(freqs[i]);
             }
-            assertThat(scan.next()).isEqualTo(V10PostingList.END);
+            assertThat(scan.nextPosting()).isEqualTo(PostingList.END_OF_STREAM);
 
             // Cross-page frequency payload falls back to full decode on the first read
             V10PageCursor crossCursor = new V10PageCursor(input.clone());
             V10PostingList cross = V10PostingList.open(crossPageEntry, crossCursor, true);
-            assertThat(cross.next()).isEqualTo(rows[0]);
+            assertThat(cross.nextPosting()).isEqualTo(rows[0]);
             long crossFreqPos = crossCursor.position();
             assertThat(cross.frequency()).isEqualTo(freqs[0]);
             assertThat(crossCursor.position()).isGreaterThan(crossFreqPos);
             assertThat(crossFreqPos / PageAware.PAGE_SIZE).isNotEqualTo((crossCursor.position() - 1) / PageAware.PAGE_SIZE);
-            assertThat(cross.currentBlockFreqAt(Bp128.BLOCK_SIZE - 1)).isEqualTo(freqs[Bp128.BLOCK_SIZE - 1]);
+            assertThat(cross.currentBlockFreqAtChecked(Bp128.BLOCK_SIZE - 1)).isEqualTo(freqs[Bp128.BLOCK_SIZE - 1]);
 
             // Damaged frequency blocks fail on single-slot reads just like on full-block decode
             byte[] fileBytes = Files.readAllBytes(rowsFile.toPath());
             V10PageCursor probeCursor = new V10PageCursor(input.clone());
             V10PostingList probe = V10PostingList.open(entry, probeCursor, true);
-            assertThat(probe.next()).isEqualTo(rows[0]);
+            assertThat(probe.nextPosting()).isEqualTo(rows[0]);
             int blk0FreqStart = (int) probeCursor.position();
             assertThat(probe.advance(rows[256])).isEqualTo(rows[256]);
             int blk2FreqStart = (int) probeCursor.position();
@@ -654,10 +653,10 @@ public class Bp128Test
         marked.set(0);
         marked.set(700);
         marked.set(999);
-        assertThat(V10SectionB.Entry.external(200, 0, 100, 100).mayMatch(marked, "rows")).isTrue();
-        assertThat(V10SectionB.Entry.singleton(999).mayMatch(marked, "rows")).isTrue();
-        assertThat(V10SectionB.Entry.singleton(998).mayMatch(marked, "rows")).isFalse();
-        assertThat(V10SectionB.Entry.singleton(1000).mayMatch(marked, "rows")).isFalse();
+        assertThat(V10SectionB.Entry.external(200, 0, 100, 0, true, false).mayMatch(marked, "rows")).isTrue();
+        assertThat(V10SectionB.Entry.singleton(999, true).mayMatch(marked, "rows")).isTrue();
+        assertThat(V10SectionB.Entry.singleton(998, true).mayMatch(marked, "rows")).isFalse();
+        assertThat(V10SectionB.Entry.singleton(1000, true).mayMatch(marked, "rows")).isFalse();
         // the frequencies aren't read as rows
         assertThat(inline(new int[]{ 0 }, new int[]{ 5 }).mayMatch(marked, "rows")).isTrue();
         assertThat(inline(new int[]{ 1 }, new int[]{ 698 }).mayMatch(marked, "rows")).isFalse();
@@ -665,17 +664,17 @@ public class Bp128Test
         assertThat(inline(new int[]{ 3, 200, 701 }, new int[]{ 1, 1, 1 }).mayMatch(marked, "rows")).isFalse();
         assertThat(inline(new int[]{ 998, 1000, 5000 }, new int[]{ 1, 1, 1 }).mayMatch(marked, "rows")).isFalse();
 
-        assertThatThrownBy(() -> V10SectionB.Entry.singleton(-1).mayMatch(marked, "rows")).isInstanceOf(CorruptIndexException.class).hasMessageContaining("rows");
+        assertThatThrownBy(() -> V10SectionB.Entry.singleton(-1, true).mayMatch(marked, "rows")).isInstanceOf(CorruptIndexException.class).hasMessageContaining("rows");
         byte[] cut = Arrays.copyOf(inline(new int[]{ 3, 200, 900 }, new int[]{ 1, 1, 1 }).inlineBytes, 2);
-        assertThatThrownBy(() -> V10SectionB.Entry.inline(3, cut).mayMatch(marked, "rows")).isInstanceOf(CorruptIndexException.class).hasMessageContaining("rows");
+        assertThatThrownBy(() -> V10SectionB.Entry.inline(3, cut, true).mayMatch(marked, "rows")).isInstanceOf(CorruptIndexException.class).hasMessageContaining("rows");
     }
 
     private static V10SectionB.Entry inline(int[] rows, int[] freqs) throws IOException
     {
         try (DataOutputBuffer out = new DataOutputBuffer())
         {
-            assertThat(V10PostingsWriter.tryEncodeInlineList(out, rows, freqs, rows.length, 1000)).isTrue();
-            return V10SectionB.Entry.inline(rows.length, out.toByteArray());
+            assertThat(V10PostingsWriter.tryEncodeInlineList(out, rows, freqs, rows.length, true, 1000)).isTrue();
+            return V10SectionB.Entry.inline(rows.length, out.toByteArray(), true);
         }
     }
 
@@ -687,8 +686,8 @@ public class Bp128Test
         {
             V10PostingList list = V10PostingList.open(entry, in, true);
             assertThat(list.advance(targetRow)).isEqualTo(targetRow);
-            assertThatThrownBy(list::frequency).isInstanceOf(CorruptIndexException.class);
-            assertThatThrownBy(() -> list.currentBlockFreqAt(10)).isInstanceOf(CorruptIndexException.class);
+            assertThatThrownBy(list::frequencyChecked).isInstanceOf(CorruptIndexException.class);
+            assertThatThrownBy(() -> list.currentBlockFreqAtChecked(10)).isInstanceOf(CorruptIndexException.class);
         }
     }
 }

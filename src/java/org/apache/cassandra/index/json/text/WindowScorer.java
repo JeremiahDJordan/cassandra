@@ -22,9 +22,9 @@ import java.util.List;
 import java.util.Map;
 import javax.annotation.Nullable;
 
-import org.apache.cassandra.index.sai.disk.json.words.V10Bm25Impacts;
-import org.apache.cassandra.index.sai.disk.json.words.V10PostingList;
 import org.apache.cassandra.index.sai.disk.v10.postings.Bp128;
+import org.apache.cassandra.index.sai.disk.v10.postings.V10Bm25Impacts;
+import org.apache.cassandra.index.sai.disk.v10.postings.V10PostingList;
 
 /**
  * Finds the best rows of a segment, in one window of rows after the other. The score is a sum over the words, of each the best term.
@@ -105,7 +105,7 @@ final class WindowScorer
 
         private float part() throws IOException
         {
-            return partOf(entries.frequency(), lengthOf(row));
+            return partOf(entries.frequencyChecked(), lengthOf(row));
         }
 
         private float partOf(int frequency, byte length)
@@ -760,15 +760,17 @@ final class WindowScorer
                     }
                 }
                 for (int j = 0; j < size; j++)
-                    add(rowsOfBlock[kept[j]] - from, term.partOf(entries.currentBlockFreqAt(kept[j]), term.lengthOf(rowsOfBlock[kept[j]])), isOnly);
+                    add(rowsOfBlock[kept[j]] - from, term.partOf(entries.currentBlockFreqAtChecked(kept[j]), term.lengthOf(rowsOfBlock[kept[j]])), isOnly);
                 read += size;
                 dropped += i - first - size;
                 if (i < limit)
                     row = entries.advance(rowsOfBlock[i]);
                 else
                 {
-                    entries.advance(rowsOfBlock[limit - 1]);
-                    row = entries.next();
+                    // it would go past the row that it stands on
+                    if (rowsOfBlock[limit - 1] > row)
+                        entries.advance(rowsOfBlock[limit - 1]);
+                    row = entries.nextPosting();
                 }
             }
             term.row = row;

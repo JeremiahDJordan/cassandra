@@ -45,9 +45,9 @@ import org.junit.Test;
 
 import org.apache.cassandra.index.json.pattern.Words;
 import org.apache.cassandra.index.json.search.SearchTooExpensiveException;
-import org.apache.cassandra.index.sai.disk.json.words.V10Bm25Impacts;
-import org.apache.cassandra.index.sai.disk.json.words.V10PostingList;
-import org.apache.cassandra.index.sai.disk.json.words.V10SectionB;
+import org.apache.cassandra.index.sai.disk.v10.dict.V10SectionB;
+import org.apache.cassandra.index.sai.disk.v10.postings.V10Bm25Impacts;
+import org.apache.cassandra.index.sai.disk.v10.postings.V10PostingList;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.Pair;
 import org.apache.lucene.util.BytesRef;
@@ -657,7 +657,7 @@ public class TextSegmentTest
                 V10PostingList list = reader.entries(entry);
                 int firstUpTo = list.advanceShallow(0);
                 assertThat(list.impactLevelCount()).as(term).isGreaterThanOrEqualTo(1);
-                assertThat(list.next()).as(term).isEqualTo(postings.get(0)[0]);
+                assertThat(list.nextPosting()).as(term).isEqualTo(postings.get(0)[0]);
                 assertThat(list.frequency()).as(term).isEqualTo(postings.get(0)[1]);
                 if (postings.size() > 1)
                 {
@@ -666,7 +666,7 @@ public class TextSegmentTest
                     int[] freqsBefore = new int[V10Bm25Impacts.MAX_PARETO_PAIRS];
                     byte[] lensBefore = new byte[V10Bm25Impacts.MAX_PARETO_PAIRS];
                     int countBefore = list.loadImpacts(0, freqsBefore, lensBefore);
-                    int secondRow = list.next();
+                    int secondRow = list.nextPosting();
                     assertThat(secondRow).as(term).isEqualTo(postings.get(1)[0]);
                     int countAfter = list.loadImpacts(0, impactFreqs, impactLengths);
                     assertThat(countAfter).as(term).isPositive().isEqualTo(countBefore);

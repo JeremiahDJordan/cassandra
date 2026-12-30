@@ -15,8 +15,8 @@
  */
 package org.apache.cassandra.index.json.text;
 
-import org.apache.cassandra.index.sai.disk.json.words.V10PostingList;
-import org.apache.cassandra.index.sai.disk.json.words.V10SectionB;
+import org.apache.cassandra.index.sai.disk.v10.dict.V10SectionB;
+import org.apache.cassandra.index.sai.disk.v10.postings.V10PostingList;
 
 /**
  * What a query holds while it looks for its rows in one segment, on disk or in memory.

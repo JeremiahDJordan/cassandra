@@ -18,10 +18,10 @@ package org.apache.cassandra.index.json.text;
 import java.io.IOException;
 import javax.annotation.Nullable;
 
-import org.apache.cassandra.index.sai.disk.json.words.V10PostingList;
-import org.apache.cassandra.index.sai.disk.json.words.V10SectionB;
 import org.apache.cassandra.index.sai.disk.v10.dict.V10PageCursor;
+import org.apache.cassandra.index.sai.disk.v10.dict.V10SectionB;
 import org.apache.cassandra.index.sai.disk.v10.postings.Bp128;
+import org.apache.cassandra.index.sai.disk.v10.postings.V10PostingList;
 import org.apache.lucene.util.Bits;
 
 /**
@@ -169,7 +169,7 @@ final class TextReader
         @Override
         public int next() throws IOException
         {
-            return moved(in.next(), stepsOfEntry);
+            return moved(in.nextPosting(), stepsOfEntry);
         }
 
         @Override
@@ -182,7 +182,7 @@ final class TextReader
         @Override
         public int frequency() throws IOException
         {
-            return in.frequency();
+            return in.frequencyChecked();
         }
 
         void release()
