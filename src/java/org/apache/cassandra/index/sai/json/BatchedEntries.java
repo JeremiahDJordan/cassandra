@@ -52,6 +52,9 @@ import org.apache.cassandra.utils.concurrent.OpOrder;
  */
 abstract class BatchedEntries implements SortedEntries
 {
+    /** About what an entry of a row takes that was read for its place. */
+    private static final int BYTES_OF_A_READ_ENTRY = 256;
+
     final ColumnFamilyStore cfs;
     final DocumentSource documents;
     final JsonExpression expression;
@@ -219,7 +222,10 @@ abstract class BatchedEntries implements SortedEntries
         // the caller tests whether it is still alive
         SortedPlace place = current == null ? null : expression.place(key, current, 0, work);
         if (place != null && (after == null || order.compare(place, after) > 0))
+        {
             all.add(new Found(place, source, row, source.timestamp(row)));
+            work.hold(this, order, (long) BYTES_OF_A_READ_ENTRY * all.size());
+        }
     }
 
     /**

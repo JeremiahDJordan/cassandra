@@ -57,8 +57,6 @@ final class DividedRows
     private static final int SEVERAL = -1;
     /** About what each match takes until its rows in all sources are found. */
     private static final int BYTES_OF_A_MATCH = 64;
-    /** About what an entry of a row takes that was read for its place, without its value. */
-    private static final int BYTES_OF_AN_ENTRY = 256;
 
     /**
      * Parts of rows that match a condition, by the tokens of their keys. Two keys with the same token only make each other a candidate.
@@ -118,7 +116,8 @@ final class DividedRows
     /** For each source the rows that may match, ascending, or {@code null} for all that are divided. */
     @Nullable
     private final int[][] candidates;
-    private int accepted;
+    /** The memory of what is held only until some rows are found is counted for it. */
+    private final Object temporary = new Object();
 
     /**
      * @param view with {@link JsonIndexView#dividedRows}
@@ -142,6 +141,12 @@ final class DividedRows
         isEmpty = !hasRows;
         Matches matches = isEmpty ? null : matchAll(conditions);
         candidates = matches == null ? null : inAllSources(matches);
+        work.release(temporary);
+        long rows = 0;
+        for (int i = 0; candidates != null && i < candidates.length; i++)
+            rows += candidates[i].length;
+        // with the bounds of their runs
+        work.hold(this, temporary, 3L * Integer.BYTES * rows);
     }
 
     private boolean hasRows(int source)
@@ -314,7 +319,7 @@ final class DividedRows
                 if (!inMemory[source].get(row))
                     continue;
                 matches.add(token(source, row), place(source, row));
-                if ((matches.tokens.size() & ROWS_BETWEEN_CHECKS - 1) == 0 && !work.tryHold(this, condition, (long) BYTES_OF_A_MATCH * (matches.tokens.size() + ROWS_BETWEEN_CHECKS)))
+                if ((matches.tokens.size() & ROWS_BETWEEN_CHECKS - 1) == 0 && !work.tryHold(temporary, condition, (long) BYTES_OF_A_MATCH * (matches.tokens.size() + ROWS_BETWEEN_CHECKS)))
                     return false;
             }
             return true;
@@ -340,7 +345,7 @@ final class DividedRows
                     if (divided.contains(batch[i]))
                         rows.add(batch[i]);
                 }
-                if (!work.tryHold(this, condition, (long) BYTES_OF_A_MATCH * (matches.tokens.size() + rows.size())))
+                if (!work.tryHold(temporary, condition, (long) BYTES_OF_A_MATCH * (matches.tokens.size() + rows.size())))
                     return false;
             }
         }
@@ -388,7 +393,7 @@ final class DividedRows
                     rows[source] = new IntArrayList();
                 rows[source].add(row);
                 if ((++size & ROWS_BETWEEN_CHECKS - 1) == 0)
-                    work.hold(this, matches, (long) Integer.BYTES * (size + ROWS_BETWEEN_CHECKS) * 2);
+                    work.hold(temporary, matches, (long) Integer.BYTES * (size + ROWS_BETWEEN_CHECKS) * 2);
             }
         }
         int[][] sorted = new int[sources.size()][];
@@ -465,6 +470,18 @@ final class DividedRows
      */
     void forEachWithoutPlace(@Nullable List<String> columns, RowConsumer consumer) throws IOException
     {
+        try
+        {
+            findWithoutPlace(columns, consumer);
+        }
+        finally
+        {
+            work.release(temporary);
+        }
+    }
+
+    private void findWithoutPlace(@Nullable List<String> columns, RowConsumer consumer) throws IOException
+    {
         Matches wanted = new Matches();
         if (columns != null && (!addInSeveral(columns, wanted) || !addWithDeletions(columns, wanted)))
         {
@@ -512,7 +529,6 @@ final class DividedRows
     {
         if (!isCandidate(source, row) || !isFirst(source, row))
             return;
-        work.hold(this, consumer, (long) BYTES_OF_AN_ENTRY * ++accepted);
         consumer.accept(sources.get(source), row);
     }
 
@@ -566,7 +582,7 @@ final class DividedRows
                     again.add(matches.tokens.get(i));
             }
             all.addAll(matches);
-            if (!work.tryHold(this, several, (long) BYTES_OF_A_MATCH * all.tokens.size()))
+            if (!work.tryHold(temporary, several, (long) BYTES_OF_A_MATCH * all.tokens.size()))
                 return false;
         }
         // most updates don't touch the columns of a search
@@ -743,6 +759,6 @@ final class DividedRows
         if (!hasNewer)
             return;
         deleted.add(key.partitionKey.getToken().getLongValue(), place(source, row));
-        work.hold(this, deleted, (long) BYTES_OF_A_MATCH * deleted.tokens.size());
+        work.hold(temporary, deleted, (long) BYTES_OF_A_MATCH * deleted.tokens.size());
     }
 }

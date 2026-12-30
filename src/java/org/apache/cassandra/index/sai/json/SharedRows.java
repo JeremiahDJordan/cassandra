@@ -146,7 +146,7 @@ final class SharedRows implements Closeable
                 }
                 return reader;
             }
-            catch (IOException | RuntimeException e)
+            catch (IOException | RuntimeException | FSError e)
             {
                 reader.close();
                 throw e;
@@ -253,6 +253,8 @@ final class SharedRows implements Closeable
     private final Map<String, List<Run>> runs = new HashMap<>();
     /** The keys of the segments whose own list is written at the end of a comparison that is going on. Guarded by this object. */
     private final Multiset<String> comparing = HashMultiset.create();
+    /** The keys of the segments that went before the saved lists were read. Guarded by this object. */
+    private final Set<String> forgotten = new HashSet<>();
 
     /**
      * @param directory {@code null} if there is no place for the lists, in a process that doesn't search
@@ -319,11 +321,16 @@ final class SharedRows implements Closeable
             {
                 for (Run run : loaded)
                 {
+                    String key = run.name.split("\n")[0];
+                    run.others.removeAll(forgotten);
                     if (isClosed)
                         run.release();
+                    else if (forgotten.contains(key) || run.others.isEmpty())
+                        run.drop();
                     else
-                        insert(run.name.split("\n")[0], run);
+                        insert(key, run);
                 }
+                forgotten.clear();
                 isLoaded = true;
             }
         }
@@ -503,6 +510,8 @@ final class SharedRows implements Closeable
                 synchronized (this)
                 {
                     comparing.remove(key);
+                    if (segment.isRemoved)
+                        dropWithout(key);
                 }
             }
         }
@@ -646,9 +655,19 @@ final class SharedRows implements Closeable
     synchronized void forget(SSTableSegment segment)
     {
         String key = key(segment);
+        if (!isLoaded)
+            forgotten.add(key);
         for (Run run : runs.getOrDefault(key, Collections.emptyList()))
             run.drop();
         runs.remove(key);
+        dropWithout(key);
+    }
+
+    /**
+     * Drops the lists that were compared with the segment and with none that is still there.
+     */
+    private void dropWithout(String key)
+    {
         for (Map.Entry<String, List<Run>> ofSegment : runs.entrySet())
         {
             List<Run> kept = new ArrayList<>();
