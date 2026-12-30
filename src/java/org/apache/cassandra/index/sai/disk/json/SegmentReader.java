@@ -802,6 +802,30 @@ public final class SegmentReader implements Closeable
     }
 
     /**
+     * @return the rows without a document, ascending, or {@code null} if there are more than so many
+     */
+    @Nullable
+    public int[] rowsWithoutDocument(int max) throws IOException
+    {
+        if (rowCount - documents > max)
+            return null;
+        int[] rows = new int[rowCount - documents];
+        try (PostingList withDocument = documentRows())
+        {
+            int size = 0;
+            int row = 0;
+            while (size < rows.length)
+            {
+                int next = Math.min(withDocument.nextPosting(), rowCount);
+                while (row < next)
+                    rows[size++] = row++;
+                row++;
+            }
+        }
+        return rows;
+    }
+
+    /**
      * Lets the list read the rows with a valid document, which have to be fewer than all.
      */
     RowList openDocuments(RowList list)

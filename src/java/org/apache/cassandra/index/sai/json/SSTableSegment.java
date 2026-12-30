@@ -80,6 +80,9 @@ final class SSTableSegment
     static final int STEPS_OF_A_ROW = 16;
     static final SparseFixedBitSet NO_ROWS = new SparseFixedBitSet(1);
     private static final int MAX_KNOWN_PARTITIONS = 1024;
+    @VisibleForTesting
+    static volatile int maxKnownDeletions = 1 << 16;
+    private static final int[] TOO_MANY = new int[0];
 
     final Descriptor descriptor;
     final SegmentFiles files;
@@ -120,6 +123,25 @@ final class SSTableSegment
     /** By sstables that may have newer documents, until they are compared. */
     private final Map<Descriptor, Pair> pairs = new ConcurrentHashMap<>();
     private final Map<Descriptor, VersionPairs> versions = new ConcurrentHashMap<>();
+
+    /** The rows without a document or {@link #TOO_MANY}, {@code null} until they are asked for. */
+    @Nullable
+    private volatile int[] deletions;
+
+    /**
+     * @return the rows without a document, ascending, {@code null} if there are too many to keep them
+     */
+    @Nullable
+    int[] deletions() throws IOException
+    {
+        int[] known = deletions;
+        if (known == null)
+        {
+            known = segment.rowsWithoutDocument(maxKnownDeletions);
+            deletions = known = known == null ? TOO_MANY : known;
+        }
+        return known == TOO_MANY ? null : known;
+    }
 
     @Nullable
     int[] rowsOfDeleted(DecoratedKey key)

@@ -37,6 +37,7 @@ import java.util.function.Supplier;
 import com.google.common.net.InetAddresses;
 
 import org.apache.cassandra.Util;
+import org.apache.cassandra.index.sai.disk.json.SegmentReader;
 import org.apache.cassandra.inject.Injections;
 import org.apache.cassandra.inject.InvokePointBuilder;
 import org.junit.BeforeClass;
@@ -1694,6 +1695,48 @@ public class RowIndexTest extends JsonIndexTester
     private File[] savedLists()
     {
         return DatabaseDescriptor.getSavedCachesLocation().tryList((dir, name) -> name.startsWith(getCurrentColumnFamilyStore().metadata().id.toHexString()) && name.contains("SharedRows"));
+    }
+
+    /**
+     * An sstable keeps its deleted rows for the next sorts unless there are too many.
+     */
+    @Test
+    public void testSortBesideManyDeletedRows() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        for (int id = 1; id <= 5; id++)
+            execute("INSERT INTO %s (id, a) VALUES (?, ?) USING TIMESTAMP 10", id, id);
+        flush();
+        for (int id = 1; id <= 4; id++)
+            execute("DELETE FROM %s USING TIMESTAMP 20 WHERE id = ?", id);
+        flush();
+        execute("UPDATE %s USING TIMESTAMP 30 SET b = 1 WHERE id = 2");
+        flush();
+        Injections.Counter lookups = Injections.newCounter("lookups").add(InvokePointBuilder.newInvokePoint().onClass(SegmentReader.class.getName()).onMethod("rowsWithoutDocument").atEntry()).build();
+        Injections.inject(lookups);
+        int before = SSTableSegment.maxKnownDeletions;
+        try
+        {
+            for (int max : new int[]{ 4, 3 })
+            {
+                SSTableSegment.maxKnownDeletions = max;
+                ReplacedJsonDocumentsTest.openAgain(getCurrentColumnFamilyStore(), index);
+                lookups.reset();
+                for (int i = 0; i < 3; i++)
+                {
+                    assertRows(search("{\"sort\": {\"a\": 1}}"), row(2), row(5));
+                    assertRows(search("{\"sort\": {\"a\": -1}}"), row(5), row(2));
+                }
+                assertThat(lookups.get()).isEqualTo(1);
+            }
+        }
+        finally
+        {
+            SSTableSegment.maxKnownDeletions = before;
+            Injections.deleteAll();
+        }
     }
 
     /**

@@ -1507,10 +1507,23 @@ final class DividedRows
             }
             return;
         }
-        forEachInRanges(source, row -> {
-            if (segment.hash(row) == KeyedRows.DELETION)
-                addDeleted(source, row, deleted);
-        });
+        int[] deletions = segment.segment.deletions();
+        if (deletions == null)
+        {
+            forEachInRanges(source, row -> {
+                if (segment.hash(row) == KeyedRows.DELETION)
+                    addDeleted(source, row, deleted);
+            });
+            return;
+        }
+        try (Walk divided = new Walk(source))
+        {
+            for (int row : deletions)
+            {
+                if (divided.contains(row) && view.isInRanges(segment.rowKey(row).partitionKey))
+                    addDeleted(source, row, deleted);
+            }
+        }
     }
 
     /**
