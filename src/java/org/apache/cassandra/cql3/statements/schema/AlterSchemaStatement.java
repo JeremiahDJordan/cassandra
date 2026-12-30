@@ -170,6 +170,16 @@ abstract public class AlterSchemaStatement implements CQLStatement.SingleKeyspac
         return ImmutableSet.of();
     }
 
+    /**
+     * Checks that only apply where a statement is submitted. They can't be in the transformation code, as nodes have to
+     * apply each statement that is in the metadata log.
+     *
+     * Only called if the transformation resulted in a non-empty diff.
+     */
+    void validateSubmitted(KeyspacesDiff diff)
+    {
+    }
+
     public ResultMessage execute(QueryState state)
     {
         if (SchemaConstants.isLocalSystemKeyspace(keyspaceName))
@@ -196,6 +206,8 @@ abstract public class AlterSchemaStatement implements CQLStatement.SingleKeyspac
         KeyspacesDiff localDiff =  Keyspaces.diff(metadata.schema.getKeyspaces(), proposed);
         if (localDiff.isEmpty())
             return new ResultMessage.Void();
+
+        validateSubmitted(localDiff);
 
         ClusterMetadata result = commit(metadata);
 
