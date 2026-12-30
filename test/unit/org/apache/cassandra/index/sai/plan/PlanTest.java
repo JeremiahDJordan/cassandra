@@ -18,6 +18,7 @@
 
 package org.apache.cassandra.index.sai.plan;
 
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -37,6 +38,7 @@ import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.db.filter.IndexHints;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.marshal.Redaction;
+import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.vector.VectorMemtableIndex;
@@ -1168,6 +1170,106 @@ public class PlanTest
         assertEquals(3, plan.referencedIndexCount());
     }
 
+    private static Orderer literalOrderer()
+    {
+        Orderer orderer = Mockito.mock(Orderer.class);
+        Mockito.when(orderer.isLiteral()).thenReturn(true);
+        Mockito.when(orderer.getIndexName()).thenReturn("title_idx");
+        Mockito.when(orderer.toString(Redaction.REDACT)).thenReturn("ORDER BY title ASC");
+        Mockito.when(orderer.toString(Redaction.NONE)).thenReturn("ORDER BY title ASC");
+        return orderer;
+    }
+
+    @Test
+    public void testOrderedLiteralIndexScanPropagatesAccess()
+    {
+        // Ordered LiteralIndexScan applies pushed-down Limit and Filter access.
+        Plan.TableMetrics table1M = new Plan.TableMetrics(1_000_000, 10, 500, 13);
+        Plan.Factory litFactory = new Plan.Factory(KEYSPACE, table1M, new CostEstimator(table1M), IndexHints.NONE);
+        Plan.RowsIteration litPlan = litFactory.limit(
+            litFactory.recheckFilter(rowFilter1,
+                                     litFactory.fetch(litFactory.sort(litFactory.indexScan(saiPred4, 100_000), literalOrderer()))),
+            10).optimize();
+        Plan.LiteralIndexScan orderedLitScan = litPlan.firstNodeOfType(Plan.LiteralIndexScan.class);
+        assertNotNull(orderedLitScan);
+        assertEquals(100.0, orderedLitScan.expectedKeys(), 0.01);
+        assertEquals(100.0 * SAI_KEY_COST, orderedLitScan.iterCost(), 0.01);
+    }
+
+    @Test
+    public void testIncompleteLiteralOrderIndexKeepsKeysSort()
+    {
+        Plan.TableMetrics table1M = new Plan.TableMetrics(1_000_000, 10, 500, 13);
+        Plan.Factory incompleteLitFactory = new Plan.Factory(KEYSPACE, table1M, new CostEstimator(table1M, false), IndexHints.NONE);
+        Plan.RowsIteration incompleteLitPlan = incompleteLitFactory.limit(
+            incompleteLitFactory.recheckFilter(rowFilter1,
+                                               incompleteLitFactory.fetch(incompleteLitFactory.sort(incompleteLitFactory.indexScan(saiPred4, 100_000), literalOrderer()))),
+            10).optimize();
+        assertTrue(incompleteLitPlan.contains(p -> p instanceof Plan.KeysSort));
+        assertEquals(0, incompleteLitPlan.nodesOfType(Plan.LiteralIndexScan.class).stream().filter(s -> s.ordering() != null).count());
+    }
+
+    @Test
+    public void testIntersectedLiteralIndexScanPropagatesSkipCost()
+    {
+        Plan.TableMetrics table1M = new Plan.TableMetrics(1_000_000, 10, 500, 13);
+        Plan.Factory litFactory = new Plan.Factory(KEYSPACE, table1M, new CostEstimator(table1M), IndexHints.NONE);
+        Expression litA = saiPred("tag_a", Expression.Op.EQ, true);
+        Expression litB = saiPred("tag_b", Expression.Op.EQ, true);
+        Plan.KeysIteration inter = litFactory.intersection(Lists.newArrayList(litFactory.indexScan(litA, 100_000),
+                                                                              litFactory.indexScan(litB, 200_000)));
+        List<Plan> children = inter.subplans();
+        Plan.LiteralIndexScan second = (Plan.LiteralIndexScan) children.get(1);
+        assertTrue(second.access.meanDistance() > 1.0);
+        assertTrue(second.costPerKey() > SAI_KEY_COST);
+    }
+
+    @Test
+    public void testMemtableIntersectionAppliesSkipCost()
+    {
+        Plan.TableMetrics memtable1k = new Plan.TableMetrics(1_000, 3, 64, 0);
+        Plan.Factory memFactory = new Plan.Factory(KEYSPACE, memtable1k, new CostEstimator(memtable1k), IndexHints.NONE);
+        Expression litA = saiPred("tag_a", Expression.Op.EQ, true);
+        Expression litB = saiPred("tag_b", Expression.Op.EQ, true);
+        Plan.KeysIteration memInter = memFactory.intersection(Lists.newArrayList(memFactory.indexScan(litA, 2),
+                                                                                 memFactory.indexScan(litB, 998)));
+        Plan.LiteralIndexScan memSecond = (Plan.LiteralIndexScan) memInter.subplans().get(1);
+        assertTrue(memSecond.costPerKey() > SAI_KEY_COST);
+        Plan.RowsIteration memOpt = memFactory.recheckFilter(rowFilter12, memFactory.fetch(memInter)).optimize();
+        assertEquals(1, memOpt.nodesOfType(Plan.IndexScan.class).size());
+    }
+
+    @Test
+    public void testSameColumnBm25SortCollapsing()
+    {
+        Plan.TableMetrics table1M = new Plan.TableMetrics(1_000_000, 10, 500, 13);
+        Plan.Factory litFactory = new Plan.Factory(KEYSPACE, table1M, new CostEstimator(table1M), IndexHints.NONE);
+        ByteBuffer term0 = UTF8Type.instance.decompose("term0");
+        ByteBuffer term1 = UTF8Type.instance.decompose("term1");
+        Orderer singleTermBm25 = Mockito.mock(Orderer.class);
+        Mockito.when(singleTermBm25.isBM25()).thenReturn(true);
+        Mockito.when(singleTermBm25.getIndexName()).thenReturn("body_idx");
+        Mockito.when(singleTermBm25.getQueryTerms()).thenReturn(List.of(term0));
+        Orderer multiTermBm25 = Mockito.mock(Orderer.class);
+        Mockito.when(multiTermBm25.isBM25()).thenReturn(true);
+        Mockito.when(multiTermBm25.getIndexName()).thenReturn("body_idx");
+        Mockito.when(multiTermBm25.getQueryTerms()).thenReturn(List.of(term0, term1));
+
+        Expression bodyOther = saiPred("body_other", Expression.Op.MATCH, true);
+        Mockito.when(bodyOther.getIndexName()).thenReturn("body_idx");
+        bodyOther.lower = new Expression.Bound(UTF8Type.instance.decompose("other_term"), UTF8Type.instance, true);
+        Plan.KeysIteration sameIndexOtherSort = litFactory.sort(litFactory.indexScan(bodyOther, 5_000), singleTermBm25);
+        assertTrue(sameIndexOtherSort instanceof Plan.KeysSort);
+
+        Expression bodyTerm0 = saiPred("body_term0", Expression.Op.MATCH, true);
+        Mockito.when(bodyTerm0.getIndexName()).thenReturn("body_idx");
+        bodyTerm0.lower = new Expression.Bound(term0, UTF8Type.instance, true);
+        Plan.KeysIteration multiTermSort = litFactory.sort(litFactory.indexScan(bodyTerm0, 5_000), multiTermBm25);
+        assertTrue(multiTermSort instanceof Plan.KeysSort);
+        Plan.KeysIteration sameIndexMatchSort = litFactory.sort(litFactory.indexScan(bodyTerm0, 5_000), singleTermBm25);
+        assertTrue(sameIndexMatchSort instanceof Plan.Bm25IndexScan);
+    }
+
     private List<Integer> ids(List<? extends Plan> subplans)
     {
         return subplans.stream().map(p -> p.id).collect(Collectors.toList());
@@ -1176,10 +1278,23 @@ public class PlanTest
     static class CostEstimator implements Plan.CostEstimator
     {
         final Plan.TableMetrics metrics;
+        final boolean completeOrderIndex;
 
         CostEstimator(Plan.TableMetrics metrics)
         {
+            this(metrics, true);
+        }
+
+        CostEstimator(Plan.TableMetrics metrics, boolean completeOrderIndex)
+        {
             this.metrics = metrics;
+            this.completeOrderIndex = completeOrderIndex;
+        }
+
+        @Override
+        public boolean hasCompleteOrderIndex(Orderer ordering)
+        {
+            return completeOrderIndex;
         }
 
         @Override

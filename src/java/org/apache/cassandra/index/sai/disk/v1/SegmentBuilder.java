@@ -633,6 +633,11 @@ public abstract class SegmentBuilder
         rowCount++;
     }
 
+    void addRowCount(int count)
+    {
+        rowCount += count;
+    }
+
     /**
      * @return true if next SSTable row ID exceeds max segment row ID
      */

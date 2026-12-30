@@ -97,6 +97,7 @@ public class TrieMemoryIndex extends MemoryIndex
     private final Map<PrimaryKey, Integer> docLengths = new HashMap<>();
     private volatile int indexedRows = 0;
     private volatile long totalTermCount = 0;
+    private volatile boolean hasSkippedTerms = false;
 
     private final Memtable memtable;
     private AbstractBounds<PartitionPosition> keyBounds;
@@ -171,6 +172,16 @@ public class TrieMemoryIndex extends MemoryIndex
         return totalTermCount;
     }
 
+    public boolean hasSkippedTerms()
+    {
+        return hasSkippedTerms;
+    }
+
+    private boolean indexesValue(@Nullable ByteBuffer value)
+    {
+        return value != null && (value.hasRemaining() || !TypeUtil.skipsEmptyValue(indexContext.getValidator()));
+    }
+
     public synchronized void add(DecoratedKey key,
                                  Clustering clustering,
                                  ByteBuffer value,
@@ -178,7 +189,8 @@ public class TrieMemoryIndex extends MemoryIndex
                                  LongConsumer offHeapAllocationsTracker)
     {
         final PrimaryKey primaryKey = keyFactory.create(key, clustering);
-        applyTransformer(primaryKey, value, onHeapAllocationsTracker, offHeapAllocationsTracker, primaryKeysAccumulator);
+        int tokenCount = applyTransformer(primaryKey, value, onHeapAllocationsTracker, offHeapAllocationsTracker, primaryKeysAccumulator);
+        recordAddedDocLength(primaryKey, tokenCount, onHeapAllocationsTracker);
     }
 
     public synchronized void update(DecoratedKey key,
@@ -196,16 +208,23 @@ public class TrieMemoryIndex extends MemoryIndex
                 // Because an update can add and remove the same term, we collect the set of the seen PrimaryKeys
                 // objects touched by the new values and pass it to the remover to prevent removing the PrimaryKey from
                 // the PrimaryKeys object if it was updated during the add part of this update.
-                var seenPrimaryKeys = new HashSet<PrimaryKeys>();
+                HashSet<PrimaryKeys> seenPrimaryKeys = new HashSet<>();
                 primaryKeysAccumulator.setSeenPrimaryKeys(seenPrimaryKeys);
                 primaryKeysRemover.setSeenPrimaryKeys(seenPrimaryKeys);
             }
 
             // Add before removing to prevent a period where the value is not available in the index
-            if (newValue != null && newValue.hasRemaining())
-                applyTransformer(primaryKey, newValue, onHeapAllocationsTracker, offHeapAllocationsTracker, primaryKeysAccumulator);
-            if (oldValue != null && oldValue.hasRemaining())
+            boolean indexesNew = indexesValue(newValue);
+            int newTokenCount = indexesNew
+                                ? applyTransformer(primaryKey, newValue, onHeapAllocationsTracker, offHeapAllocationsTracker, primaryKeysAccumulator)
+                                : 0;
+            if (indexesValue(oldValue))
                 applyTransformer(primaryKey, oldValue, onHeapAllocationsTracker, offHeapAllocationsTracker, primaryKeysRemover);
+
+            if (indexesNew)
+                recordUpdatedDocLength(primaryKey, newTokenCount, onHeapAllocationsTracker);
+            else
+                forgetDocLength(primaryKey, onHeapAllocationsTracker);
         }
         finally
         {
@@ -228,7 +247,7 @@ public class TrieMemoryIndex extends MemoryIndex
             // Because an update can add and remove the same term, we collect the set of the seen PrimaryKeys
             // objects touched by the new values and pass it to the remover to prevent removing the PrimaryKey from
             // the PrimaryKeys object if it was updated during the add part of this update.
-            var seenPrimaryKeys = new HashSet<PrimaryKeys>();
+            HashSet<PrimaryKeys> seenPrimaryKeys = new HashSet<>();
             primaryKeysAccumulator.setSeenPrimaryKeys(seenPrimaryKeys);
             primaryKeysRemover.setSeenPrimaryKeys(seenPrimaryKeys);
 
@@ -237,14 +256,21 @@ public class TrieMemoryIndex extends MemoryIndex
             {
                 ByteBuffer newValue = newValues.next();
                 if (newValue != null && newValue.hasRemaining())
-                    applyTransformer(primaryKey, newValue, onHeapAllocationsTracker, offHeapAllocationsTracker, primaryKeysAccumulator);
+                {
+                    int tokenCount = applyTransformer(primaryKey, newValue, onHeapAllocationsTracker, offHeapAllocationsTracker, primaryKeysAccumulator);
+                    recordAddedDocLength(primaryKey, tokenCount, onHeapAllocationsTracker);
+                }
             }
 
             while (oldValues != null && oldValues.hasNext())
             {
                 ByteBuffer oldValue = oldValues.next();
                 if (oldValue != null && oldValue.hasRemaining())
-                    applyTransformer(primaryKey, oldValue, onHeapAllocationsTracker, offHeapAllocationsTracker, primaryKeysRemover);
+                {
+                    int tokenCount = applyTransformer(primaryKey, oldValue, onHeapAllocationsTracker, offHeapAllocationsTracker, primaryKeysRemover);
+                    if (docLengths.containsKey(primaryKey))
+                        totalTermCount -= tokenCount;
+                }
             }
         }
         finally
@@ -255,11 +281,11 @@ public class TrieMemoryIndex extends MemoryIndex
         }
     }
 
-    private void applyTransformer(PrimaryKey primaryKey,
-                                  ByteBuffer value,
-                                  LongConsumer onHeapAllocationsTracker,
-                                  LongConsumer offHeapAllocationsTracker,
-                                  InMemoryTrie.UpsertTransformer<PrimaryKeys, PrimaryKey> transformer)
+    private int applyTransformer(PrimaryKey primaryKey,
+                                 ByteBuffer value,
+                                 LongConsumer onHeapAllocationsTracker,
+                                 LongConsumer offHeapAllocationsTracker,
+                                 InMemoryTrie.UpsertTransformer<PrimaryKeys, PrimaryKey> transformer)
     {
         AbstractAnalyzer analyzer = indexContext.getAnalyzerFactory().create();
         try
@@ -275,7 +301,11 @@ public class TrieMemoryIndex extends MemoryIndex
             {
                 final ByteBuffer term = analyzer.next();
                 if (!indexContext.validateMaxTermSize(primaryKey.partitionKey(), term))
+                {
+                    if (transformer == primaryKeysAccumulator)
+                        hasSkippedTerms = true;
                     continue;
+                }
 
                 tokenCount++;
 
@@ -294,36 +324,60 @@ public class TrieMemoryIndex extends MemoryIndex
                 }
             }
 
-            Object prev = docLengths.put(primaryKey, tokenCount);
-            if (prev != null)
-            {
-                // An update first transforms with Accumulator to the new value,
-                // then transforms with Remover from the old value.
-                if (transformer instanceof PrimaryKeysAccumulator)
-                    totalTermCount += tokenCount;
-                if (transformer instanceof PrimaryKeysRemover)
-                    totalTermCount -= tokenCount;
-                // heap used for doc lengths
-                long heapUsed = RamUsageEstimator.HASHTABLE_RAM_BYTES_PER_ENTRY
-                                + primaryKey.ramBytesUsed() // TODO do we count these bytes?
-                                + Integer.BYTES;
-                onHeapAllocationsTracker.accept(heapUsed);
-            }
-            else
-            {
-                indexedRows++;
-                totalTermCount += tokenCount;
-            }
-
             // memory used by the trie
             onHeapAllocationsTracker.accept((data.usedSizeOnHeap() - initialSizeOnHeap) +
                                             (primaryKeysHeapAllocations.longValue() - initialPrimaryKeysHeapAllocations));
             offHeapAllocationsTracker.accept(data.usedSizeOffHeap() - initialSizeOffHeap);
+            return tokenCount;
         }
         finally
         {
             analyzer.end();
         }
+    }
+
+    private void recordAddedDocLength(PrimaryKey primaryKey, int tokenCount, LongConsumer onHeapAllocationsTracker)
+    {
+        Integer previous = docLengths.put(primaryKey, tokenCount);
+        totalTermCount += tokenCount;
+        if (previous == null)
+        {
+            indexedRows++;
+            onHeapAllocationsTracker.accept(docLengthHeapSize(primaryKey));
+        }
+    }
+
+    private void recordUpdatedDocLength(PrimaryKey primaryKey, int tokenCount, LongConsumer onHeapAllocationsTracker)
+    {
+        Integer previous = docLengths.put(primaryKey, tokenCount);
+        if (previous == null)
+        {
+            indexedRows++;
+            totalTermCount += tokenCount;
+            onHeapAllocationsTracker.accept(docLengthHeapSize(primaryKey));
+        }
+        else
+        {
+            totalTermCount += tokenCount - previous;
+        }
+    }
+
+    private void forgetDocLength(PrimaryKey primaryKey, LongConsumer onHeapAllocationsTracker)
+    {
+        Integer previous = docLengths.remove(primaryKey);
+        if (previous != null)
+        {
+            indexedRows--;
+            totalTermCount -= previous;
+            onHeapAllocationsTracker.accept(-docLengthHeapSize(primaryKey));
+        }
+    }
+
+    private static long docLengthHeapSize(PrimaryKey primaryKey)
+    {
+        return RamUsageEstimator.HASHTABLE_RAM_BYTES_PER_ENTRY
+               + primaryKey.ramBytesUsed()
+               + Integer.BYTES;
     }
 
     @Override
@@ -829,14 +883,6 @@ public class TrieMemoryIndex extends MemoryIndex
             case CONTAINS_KEY:
             case CONTAINS_VALUE:
                 return estimateNumRowsMatchingExact(expression);
-            case NOT_EQ:
-            case NOT_CONTAINS_KEY:
-            case NOT_CONTAINS_VALUE:
-                if (TypeUtil.supportsRounding(expression.validator))
-                    return Memtable.estimateRowCount(memtable);
-                else
-                    // need to clamp at 0, because row count is imprecise
-                    return Math.max(0, Memtable.estimateRowCount(memtable) - estimateNumRowsMatchingExact(expression));
             case RANGE:
                 return estimateNumRowsMatchingRange(expression);
             case PREFIX:
@@ -849,7 +895,10 @@ public class TrieMemoryIndex extends MemoryIndex
     }
 
 
-    private int estimateNumRowsMatchingExact(Expression expression)
+    /**
+     * Returns the number of rows holding the term of the given expression, whatever its operator.
+     */
+    int estimateNumRowsMatchingExact(Expression expression)
     {
         final ByteComparable prefix = expression.lower == null ? ByteComparable.EMPTY : asByteComparable(expression.lower.value.encoded);
         final PrimaryKeys primaryKeys = data.get(prefix);

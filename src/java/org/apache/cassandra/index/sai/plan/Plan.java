@@ -18,6 +18,7 @@
 
 package org.apache.cassandra.index.sai.plan;
 
+import java.nio.ByteBuffer;
 import java.util.*;
 import java.util.function.Consumer;
 import java.util.function.DoubleSupplier;
@@ -414,13 +415,25 @@ abstract public class Plan
             if (logger.isTraceEnabled())
                 logger.trace("Candidate query plan:\n{}", candidate.toStringRecursive(Redaction.REDACT));
 
-            if (candidate.fullCost() <= bestPlanSoFar.fullCost())
+            if (!bestPlanSoFar.dropsIncompleteOrderKeysSort(candidate)
+                && candidate.fullCost() <= bestPlanSoFar.fullCost())
                 bestPlanSoFar = candidate;
         }
 
         if (logger.isTraceEnabled())
             logger.trace("Optimized plan:\n{}", bestPlanSoFar.toStringRecursive(Redaction.REDACT));
         return bestPlanSoFar;
+    }
+
+    private boolean dropsIncompleteOrderKeysSort(Plan candidate)
+    {
+        for (KeysSort ks : nodesOfType(KeysSort.class))
+        {
+            if (!factory.costEstimator.hasCompleteOrderIndex(ks.ordering)
+                && !candidate.contains(node -> node instanceof KeysSort))
+                return true;
+        }
+        return false;
     }
 
     /**
@@ -1011,10 +1024,10 @@ abstract public class Plan
             // In the future we probably will need to take more index metrics into account
             // (e.g. number of distinct values).
 
-            // there are no sstables when all the data is in memtables, avoid dividing by zero and getting NaN costs
-            double keysPerSSTable = factory.tableMetrics.sstables == 0
-                                    ? 0.0
-                                    : (double) matchingKeysCount / factory.tableMetrics.sstables;
+            // Even when sstables == 0, data lives in at least one memtable index whose skipTo still
+            // traverses its in-memory structure and is not free.
+            int indexUnits = max(1, factory.tableMetrics.sstables);
+            double keysPerUnit = (double) matchingKeysCount / indexUnits;
 
             double skipCostFactor;
             double postingsCountFactor;
@@ -1045,7 +1058,7 @@ abstract public class Plan
 
             // divide by exponent so the derivative at 1.0 equals postingsCountFactor
             double dKeys = postingsCountFactor / postingsCountExponent;
-            double postingsCountPenalty = dKeys * Math.pow(keysPerSSTable, postingsCountExponent);
+            double postingsCountPenalty = dKeys * Math.pow(keysPerUnit, postingsCountExponent);
 
             // divide by exponent so the derivative at 1.0 equals skipDistanceFactor
             double dPostings = skipDistanceFactor / skipDistanceExponent;
@@ -1054,7 +1067,7 @@ abstract public class Plan
             return skipCostFactor
                    * (1.0 + distancePenalty)
                    * (1.0 + postingsCountPenalty)
-                   * factory.tableMetrics.sstables;
+                   * indexUnits;
         }
 
         @Override
@@ -1114,7 +1127,7 @@ abstract public class Plan
         {
             return Objects.equals(this.access, access)
                    ? this
-                   : new LiteralIndexScan(factory, id, predicate, matchingKeysCount, this.access, ordering);
+                   : new LiteralIndexScan(factory, id, predicate, matchingKeysCount, access, ordering);
         }
     }
 
@@ -2254,13 +2267,31 @@ abstract public class Plan
                 // then we collapse sorting with filtering in a single plan node as the index
                 // is already sorted.
                 IndexScan indexScan = (IndexScan) source;
-                if (indexScan.getIndexName().equals(ordering.getIndexName()))
+                if (indexScan.getIndexName().equals(ordering.getIndexName())
+                    && (!ordering.isBM25() || matchesSingleBm25QueryTerm(indexScan, ordering)))
                     return indexScan(indexScan.predicate, indexScan.matchingKeysCount, ordering, id);
             }
 
             return (source instanceof Everything)
                    ? indexScan(null, tableMetrics.rows, ordering, id)
                    : new KeysSort(this, id, source, defaultAccess, ordering);
+        }
+
+        private static boolean matchesSingleBm25QueryTerm(IndexScan indexScan, Orderer ordering)
+        {
+            if (indexScan.predicate == null)
+                return false;
+            Expression.Op op = indexScan.predicate.getOp();
+            if ((op != Expression.Op.MATCH && op != Expression.Op.EQ)
+                || indexScan.predicate.lower == null
+                || indexScan.predicate.lower.value == null)
+                return false;
+            List<ByteBuffer> queryTerms = ordering.getQueryTerms();
+            if (queryTerms.size() != 1)
+                return false;
+            ByteBuffer term = queryTerms.get(0);
+            return term.equals(indexScan.predicate.lower.value.raw)
+                   || term.equals(indexScan.predicate.lower.value.encoded);
         }
 
         /**
@@ -2368,6 +2399,16 @@ abstract public class Plan
          * @return a value in [0.0, 1.0] representing the estimated fraction of matching rows
          */
         double estimateBM25Selectivity(Orderer ordering);
+
+        /**
+         * Returns whether the ordering index contains every non-null value of its column, so
+         * automatic leaf removal may replace a {@link KeysSort} with an ordered scan without
+         * missing rows whose values were omitted from the index.
+         */
+        default boolean hasCompleteOrderIndex(Orderer ordering)
+        {
+            return true;
+        }
     }
 
     /**
@@ -2678,13 +2719,13 @@ abstract public class Plan
             if (this == o) return true;
             if (o == null || getClass() != o.getClass()) return false;
             Access that = (Access) o;
-            return Arrays.equals(counts, that.counts) && Arrays.equals(distances, that.distances);
+            return forceSkip == that.forceSkip && Arrays.equals(counts, that.counts) && Arrays.equals(distances, that.distances);
         }
 
         @Override
         public int hashCode()
         {
-            return Objects.hash(Arrays.hashCode(counts), Arrays.hashCode(distances));
+            return Objects.hash(forceSkip, Arrays.hashCode(counts), Arrays.hashCode(distances));
         }
     }
 

@@ -1425,6 +1425,10 @@ public class BM25Test extends SAITester
         assertThatPlanFor("SELECT c FROM %s WHERE s : 'apple' ORDER BY s BM25 OF 'apple' LIMIT 1", row(0))
                 .uses(Plan.Bm25IndexScan.class);
 
+        // Single selective filter on the BM25 column for a different term keeps filter-then-sort
+        assertThatPlanFor("SELECT c FROM %s WHERE s : 'apple' ORDER BY s BM25 OF 'orange' LIMIT 1")
+                .uses(Plan.LiteralIndexScan.class);
+
         // BM25 orderer alone chooses sort (it's not added as a filter)
         assertThatPlanFor("SELECT c FROM %s ORDER BY s BM25 OF 'apple' LIMIT 1", row(0))
                 .uses(Plan.Bm25IndexScan.class);

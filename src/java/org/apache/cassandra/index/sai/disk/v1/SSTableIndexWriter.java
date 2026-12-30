@@ -80,6 +80,7 @@ public class SSTableIndexWriter implements PerIndexWriter
 
     // segment writer
     private SegmentBuilder currentBuilder;
+    private int pendingSkippedLiteralRows;
     private final List<SegmentMetadata> segments = new ArrayList<>();
 
     public SSTableIndexWriter(IndexComponents.ForWrite perIndexComponents, NamedMemoryLimiter limiter,
@@ -267,7 +268,16 @@ public class SSTableIndexWriter implements PerIndexWriter
     private boolean addTerm(ByteBuffer term, PrimaryKey key, long sstableRowId, AbstractType<?> type) throws IOException
     {
         if (!indexContext.validateMaxTermSize(key.partitionKey(), term))
+        {
+            if (TypeUtil.isLiteral(type) && !indexContext.isAnalyzed() && !indexContext.isNonFrozenCollection())
+            {
+                if (currentBuilder != null && !currentBuilder.isEmpty())
+                    currentBuilder.incRowCount();
+                else
+                    pendingSkippedLiteralRows++;
+            }
             return false;
+        }
 
         if (currentBuilder == null)
         {
@@ -284,6 +294,11 @@ public class SSTableIndexWriter implements PerIndexWriter
 
         long allocated = currentBuilder.analyzeAndAdd(term, type, key, sstableRowId, indexMetrics);
         limiter.increment(allocated);
+        if (pendingSkippedLiteralRows > 0 && !currentBuilder.isEmpty())
+        {
+            currentBuilder.addRowCount(pendingSkippedLiteralRows);
+            pendingSkippedLiteralRows = 0;
+        }
         return true;
     }
 

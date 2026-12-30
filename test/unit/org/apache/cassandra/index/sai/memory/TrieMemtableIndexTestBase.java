@@ -48,6 +48,7 @@ import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.ListType;
 import org.apache.cassandra.db.memtable.AbstractAllocatorMemtable;
 import org.apache.cassandra.db.memtable.AbstractShardedMemtable;
+import org.apache.cassandra.db.memtable.ShardBoundaries;
 import org.apache.cassandra.db.memtable.TrieMemtable;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.dht.BootStrapper;
@@ -70,6 +71,12 @@ import org.apache.cassandra.io.compress.BufferType;
 import org.apache.cassandra.locator.TokenMetadata;
 import org.apache.cassandra.schema.MockSchema;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.sensors.ActiveRequestSensors;
+import org.apache.cassandra.sensors.Context;
+import org.apache.cassandra.sensors.RequestSensors;
+import org.apache.cassandra.sensors.RequestTracker;
+import org.apache.cassandra.sensors.Sensor;
+import org.apache.cassandra.sensors.Type;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.CloseableIterator;
 import org.apache.cassandra.utils.FBUtilities;
@@ -271,6 +278,77 @@ public abstract class TrieMemtableIndexTestBase extends SAITester
             assertEquals(List.of(), orderBy(orderer, Operator.GTE, 5, Operator.LT, 5));
             assertEquals(List.of(), orderBy(orderer, Operator.GT, 5, Operator.LTE, 5));
             assertEquals(List.of(5, 15, 25, 35, 45, 55, 65, 75, 85, 95), orderBy(orderer, Operator.GTE, 5, Operator.LTE, 5));
+        }
+    }
+
+    @Test
+    public void unevenShardsEstimateTest()
+    {
+        memtableIndex = new TrieMemtableIndex(indexContext, memtable, indexContext.version());
+        ShardBoundaries boundaries = cfs.localRangeSplits(memtableIndex.shardCount());
+
+        // Shard 0 holds 400 rows (with 120 exact matches for value 7, past the 100-row early-stop threshold)
+        // and each other shard holds 50 rows (with 1 match for value 7); half of every shard's rows are < 25.
+        int[] shardRows = new int[memtableIndex.shardCount()];
+        int rows = 0;
+        int exactTermCount = 0;
+        for (int pk = 0; rows < 400 + 50 * (shardRows.length - 1); pk++)
+        {
+            int shard = boundaries.getShardForKey(makeKey(cfs.metadata(), pk));
+            int limit = shard == 0 ? 400 : 50;
+            if (shardRows[shard] < limit)
+            {
+                int idx = shardRows[shard]++;
+                int value;
+                if (shard == 0)
+                    value = idx < 120 ? 7 : (idx < 200 ? 10 : 35);
+                else
+                    value = idx == 0 ? 7 : (idx < 25 ? 10 : 35);
+                addRow(pk, value);
+                if (value == 7)
+                    exactTermCount++;
+                rows++;
+            }
+        }
+        assertEquals(rows, memtableIndex.getRowCount());
+
+        Expression exact = new Expression(indexContext);
+        exact.add(Operator.EQ, Int32Type.instance.decompose(7));
+        assertEquals(exactTermCount, memtableIndex.estimateMatchingRowsCount(exact));
+
+        Expression all = new Expression(indexContext);
+        all.add(Operator.GTE, Int32Type.instance.decompose(0));
+        assertEquals(rows, memtableIndex.estimateMatchingRowsCount(all));
+
+        Expression half = new Expression(indexContext);
+        half.add(Operator.LT, Int32Type.instance.decompose(25));
+        assertEquals(rows / 2.0, memtableIndex.estimateMatchingRowsCount(half), 10);
+    }
+
+    @Test
+    public void deleteDoesNotRecordNegativeWriteSensorBytesTest()
+    {
+        memtableIndex = new TrieMemtableIndex(indexContext, memtable, indexContext.version());
+        DecoratedKey key = makeKey(cfs.metadata(), 0);
+        ByteBuffer value = Int32Type.instance.decompose(1);
+        memtableIndex.index(key, Clustering.EMPTY, value, memtable, new OpOrder().start());
+        long heapBeforeDelete = memtableIndex.estimatedOnHeapMemoryUsed();
+
+        RequestSensors previous = RequestTracker.instance.get();
+        ActiveRequestSensors sensors = new ActiveRequestSensors();
+        Context sensorContext = Context.from(indexContext);
+        sensors.registerSensor(sensorContext, Type.INDEX_WRITE_BYTES);
+        RequestTracker.instance.set(sensors);
+        try
+        {
+            memtableIndex.update(key, Clustering.EMPTY, value, null, memtable, new OpOrder().start());
+            Sensor writeSensor = sensors.getSensor(sensorContext, Type.INDEX_WRITE_BYTES).orElse(null);
+            assertTrue(writeSensor == null || writeSensor.getValue() >= 0.0);
+            assertTrue(memtableIndex.estimatedOnHeapMemoryUsed() < heapBeforeDelete);
+        }
+        finally
+        {
+            RequestTracker.instance.set(previous);
         }
     }
 

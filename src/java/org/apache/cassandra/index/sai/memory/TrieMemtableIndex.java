@@ -151,6 +151,16 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
         return rangeIndexes.length;
     }
 
+    public boolean hasSkippedTerms()
+    {
+        for (MemoryIndex memoryIndex : rangeIndexes)
+        {
+            if (memoryIndex instanceof TrieMemoryIndex && ((TrieMemoryIndex) memoryIndex).hasSkippedTerms())
+                return true;
+        }
+        return false;
+    }
+
     @Override
     public long writeCount()
     {
@@ -209,10 +219,15 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
                      .orElse(null);
     }
 
+    private boolean indexesValue(@Nullable ByteBuffer value)
+    {
+        return value != null && (value.hasRemaining() || !TypeUtil.skipsEmptyValue(validator));
+    }
+
     @Override
     public void index(DecoratedKey key, Clustering clustering, ByteBuffer value, Memtable memtable, OpOrder.Group opGroup)
     {
-        if (value == null || (value.remaining() == 0 && TypeUtil.skipsEmptyValue(validator)))
+        if (!indexesValue(value))
             return;
 
         RequestSensors sensors = requestTracker.get();
@@ -238,12 +253,12 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
     @Override
     public void update(DecoratedKey key, Clustering clustering, ByteBuffer oldValue, ByteBuffer newValue, Memtable memtable, OpOrder.Group opGroup)
     {
-        int oldRemaining = oldValue == null ? 0 : oldValue.remaining();
-        int newRemaining = newValue == null ? 0 : newValue.remaining();
-        if (oldRemaining == 0 && newRemaining == 0)
+        boolean indexesOld = indexesValue(oldValue);
+        boolean indexesNew = indexesValue(newValue);
+        if (!indexesOld && !indexesNew)
             return;
 
-        if (oldRemaining == newRemaining && validator.compare(oldValue, newValue) == 0)
+        if (indexesOld && indexesNew && oldValue.remaining() == newValue.remaining() && validator.compare(oldValue, newValue) == 0)
             return;
 
         RequestSensors sensors = requestTracker.get();
@@ -257,13 +272,13 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
                                                             allocatedBytes -> {
                                                                 memtable.markExtraOnHeapUsed(allocatedBytes, opGroup);
                                                                 estimatedOnHeapMemoryUsed.add(allocatedBytes);
-                                                                if (sensors != null)
+                                                                if (sensors != null && allocatedBytes > 0)
                                                                     sensors.incrementSensor(sensorContext, Type.INDEX_WRITE_BYTES, allocatedBytes);
-                                                                },
+                                                            },
                                                             allocatedBytes -> {
                                                                 memtable.markExtraOffHeapUsed(allocatedBytes, opGroup);
                                                                 estimatedOffHeapMemoryUsed.add(allocatedBytes);
-                                                                if (sensors != null)
+                                                                if (sensors != null && allocatedBytes > 0)
                                                                     sensors.incrementSensor(sensorContext, Type.INDEX_WRITE_BYTES, allocatedBytes);
                                                             });
         writeCount.increment();
@@ -285,13 +300,13 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
                                                             allocatedBytes -> {
                                                                 memtable.markExtraOnHeapUsed(allocatedBytes, opGroup);
                                                                 estimatedOnHeapMemoryUsed.add(allocatedBytes);
-                                                                if (sensors != null)
+                                                                if (sensors != null && allocatedBytes > 0)
                                                                     sensors.incrementSensor(sensorContext, Type.INDEX_WRITE_BYTES, allocatedBytes);
                                                             },
                                                             allocatedBytes -> {
                                                                 memtable.markExtraOffHeapUsed(allocatedBytes, opGroup);
                                                                 estimatedOffHeapMemoryUsed.add(allocatedBytes);
-                                                                if (sensors != null)
+                                                                if (sensors != null && allocatedBytes > 0)
                                                                     sensors.incrementSensor(sensorContext, Type.INDEX_WRITE_BYTES, allocatedBytes);
                                                             });
         writeCount.increment();
@@ -393,20 +408,60 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
     /**
      * Estimates the number of rows matching the given query predicate.
      * <p>
-     * This method provides a fast approximation by calculating the matching row count from a subset of shards.
-     * The number of shards taken for the computation is determined dynamically depending on the number of indexed
-     * and matching rows – the more rows found in the shard, the fewer shards are needed to get a reliable estimate.
+     * An exact predicate counts the rows of its term in every shard, and a negation subtracts them from the row count
+     * of the memtable.
      * <p>
-     * This approach assumes that data is uniformly distributed across shards, which may not
+     * A range, prefix or pattern provides a fast approximation by calculating the matching row count from a subset of
+     * shards. The number of shards taken for the computation is determined dynamically depending on the number of
+     * indexed and matching rows – the more rows found in the shard, the fewer shards are needed to get a reliable
+     * estimate.
+     * <p>
+     * This approach assumes that the shards match the same fraction of their indexed rows, which may not
      * always be accurate but provides a quick estimate with minimal computational overhead.
      * The estimate is particularly useful for query planning and optimization decisions where
      * speed is more important than precision.</p>
      *
      * @param expression the search expression/predicate to match against indexed terms
-     * @return an estimated number of matching rows extrapolated from the first few shards;
+     * @return an estimated number of matching rows
      */
     @Override
     public long estimateMatchingRowsCount(Expression expression)
+    {
+        switch (expression.getOp())
+        {
+            case MATCH:
+            case EQ:
+            case CONTAINS_KEY:
+            case CONTAINS_VALUE:
+                return estimateNumRowsMatchingExact(expression);
+            case NOT_EQ:
+            case NOT_CONTAINS_KEY:
+            case NOT_CONTAINS_VALUE:
+                if (TypeUtil.supportsRounding(expression.validator)
+                    || version == Version.AA
+                    || expression.hasUnindexedEmptyValue())
+                    return Memtable.estimateRowCount(memtable);
+                else
+                    // need to clamp at 0, because row count is imprecise
+                    return Math.max(0, Memtable.estimateRowCount(memtable) - estimateNumRowsMatchingExact(expression));
+            case RANGE:
+            case PREFIX:
+            case AUTOMATON:
+                return estimateNumRowsMatchingRange(expression);
+            default:
+                throw new IllegalArgumentException("Unsupported expression: " + expression);
+        }
+    }
+
+    private long estimateNumRowsMatchingExact(Expression expression)
+    {
+        long matchingRows = 0;
+        for (MemoryIndex memoryIndex : rangeIndexes)
+            matchingRows += ((TrieMemoryIndex) memoryIndex).estimateNumRowsMatchingExact(expression);
+        return matchingRows;
+    }
+
+    private long estimateNumRowsMatchingRange(Expression expression)
     {
         // Control how many shards are taken for estimating the number of keys matching the query expression.
         // Shards are taken until we reach at least MIN_MATCHING_ROWS matching rows
@@ -438,7 +493,11 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
         }
 
         assert processedShards >= 1 : "Must process at least one shard for estimating matching rows count";
-        return Math.round(matchingRows * (double) (shardCount()) / processedShards);
+        if (processedShards == shardCount())
+            return matchingRows;
+        // the shards don't hold the same number of rows; concurrent deletions can leave the processed shards with
+        // fewer indexed rows than matching rows
+        return Math.round(matchingRows * (double) getRowCount() / Math.max(indexedRows, matchingRows));
     }
 
     @Override

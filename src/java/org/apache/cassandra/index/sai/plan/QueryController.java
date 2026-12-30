@@ -86,11 +86,13 @@ import org.apache.cassandra.index.sai.SSTableIndex;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.disk.format.IndexFeatureSet;
 import org.apache.cassandra.index.sai.disk.v1.Segment;
+import org.apache.cassandra.index.sai.disk.v1.SegmentMetadata;
 import org.apache.cassandra.index.sai.disk.vector.VectorCompression;
 import org.apache.cassandra.index.sai.disk.vector.VectorMemtableIndex;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
 import org.apache.cassandra.index.sai.iterators.KeyRangeTermIterator;
 import org.apache.cassandra.index.sai.memory.MemtableIndex;
+import org.apache.cassandra.index.sai.memory.TrieMemtableIndex;
 import org.apache.cassandra.index.sai.utils.AbortedOperationException;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithSortKey;
@@ -186,6 +188,8 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     private final Multimap<Expression, KeyRangeIterator> keyIterators = ArrayListMultimap.create();
 
     private final Map<IndexContext, QueryView> queryViews = new HashMap<>();
+    @Nullable
+    private Boolean cachedCompleteOrderIndex;
 
     static
     {
@@ -1202,6 +1206,42 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     }
 
     /**
+     * Whether a literal index is known to have omitted rows (oversized memtable terms, unindexed empty values,
+     * or post-ED SSTable segments whose term count does not match their row count).
+     * Legacy pre-ED SSTables without term-count metadata and empty indexes are not treated as incomplete
+     * so automatic leaf removal preserves ordered text scans there.
+     */
+    private boolean hasKnownIncompleteLiteralIndex(IndexContext context)
+    {
+        if (!context.isLiteral())
+            return false;
+        if (TypeUtil.skipsEmptyValue(context.getValidator()))
+            return true;
+
+        QueryView view = orderer != null && context.equals(orderer.context)
+                         ? getOrderingQueryView()
+                         : getQueryView(context);
+        for (MemtableIndex index : view.memtableIndexes)
+        {
+            if (index instanceof TrieMemtableIndex && ((TrieMemtableIndex) index).hasSkippedTerms())
+                return true;
+        }
+        for (SSTableIndex index : view.sstableIndexes)
+        {
+            if (!index.getVersion().onOrAfter(Version.ED) || index.isEmpty())
+                continue;
+            List<Segment> segments = index.getSegments();
+            for (int i = 0; i < segments.size(); i++)
+            {
+                SegmentMetadata metadata = segments.get(i).metadata;
+                if (metadata.numRows < 0 || metadata.totalTermCount != metadata.numRows)
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    /**
      * Returns the {@link DataRange} list covered by the specified {@link ReadCommand}.
      *
      * @param command a read command
@@ -1275,9 +1315,11 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
             case RANGE:
             case PREFIX:
             case AUTOMATON:
-                return (indexFeatureSet.hasTermsHistogram() && optimizerOptions.useTermStatistics())
-                       ? estimateMatchingRowCountUsingHistograms(predicate)
-                       : estimateMatchingRowCountUsingIndex(predicate);
+                if (optimizerOptions.useTermStatistics()
+                    && (indexFeatureSet.hasTermsHistogram()
+                        || getQueryView(predicate.context).sstableIndexes.isEmpty()))
+                    return estimateMatchingRowCountUsingHistograms(predicate);
+                return estimateMatchingRowCountUsingIndex(predicate);
             default:
                 return estimateMatchingRowCountUsingIndex(predicate);
         }
@@ -1289,8 +1331,8 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
      */
     private long estimateMatchingRowCountUsingHistograms(Expression predicate)
     {
-        assert indexFeatureSet.hasTermsHistogram();
-        var queryView = getQueryView(predicate.context);
+        QueryView queryView = getQueryView(predicate.context);
+        assert indexFeatureSet.hasTermsHistogram() || queryView.sstableIndexes.isEmpty();
 
         long rowCount = 0;
         for (MemtableIndex index : queryView.memtableIndexes)
@@ -1373,5 +1415,18 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
             selectivity *= (double) termMatchingRows / totalRows;
         }
         return Math.min(1.0, selectivity);
+    }
+
+    @Override
+    public boolean hasCompleteOrderIndex(Orderer ordering)
+    {
+        if (ordering.isANN() || ordering.isBM25() || ordering.context == null)
+            return true;
+        if (ordering == orderer && cachedCompleteOrderIndex != null)
+            return cachedCompleteOrderIndex;
+        boolean complete = !hasKnownIncompleteLiteralIndex(ordering.context);
+        if (ordering == orderer)
+            cachedCompleteOrderIndex = complete;
+        return complete;
     }
 }
