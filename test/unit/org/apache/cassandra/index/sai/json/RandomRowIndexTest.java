@@ -36,7 +36,6 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
-import java.util.stream.Stream;
 import javax.annotation.Nullable;
 
 import org.junit.After;
@@ -462,17 +461,28 @@ public class RandomRowIndexTest extends JsonIndexTester
     private void compareRanked() throws Throwable
     {
         Condition condition = condition(1);
-        String word = anyOf("red", "fox", "blue");
-        String other = anyOf("dog", "blue", "green");
+        boolean isInOneColumn = random.nextInt(3) == 0;
+        WordSearch words = wordSearch();
         String query = "SELECT * FROM %s WHERE expr(" + index + ", " +
-                       literal("{\"filter\": " + condition.filter + ", \"sort\": {\"$search\": {\"query\": \"" + word + ' ' + other + "\", \"path\": [\"title\", \"body\"], \"matchCriteria\": \"any\"}}}") +
+                       literal("{\"filter\": " + condition.filter + ", \"sort\": {\"$search\": {\"path\": [\"title\", \"body\"], " + words.members +
+                               (isInOneColumn ? ", \"type\": \"best_fields\"" : "") + "}}}") +
                        ") LIMIT 1000";
         List<Row> rows = rows();
         Set<String> found = new TreeSet<>();
         for (UntypedResultSet.Row row : find(() -> execute(query)))
             found.add(row.getString("id") + (hasClusterings ? "/" + row.getInt("c") : ""));
-        Predicate<Row> hasWord = row -> Stream.of("title", "body").filter(row::has).flatMap(path -> Stream.of(((String) row.get(path)).split(" "))).anyMatch(text -> text.equals(word) || text.equals(other));
-        assertThat(found).as(inCql(query) + "\nof the rows " + rows + '\n').isEqualTo(rows.stream().filter(condition.test.and(hasWord)).map(row -> row.key).collect(Collectors.toCollection(TreeSet::new)));
+        Predicate<Row> hasWords = row -> isInOneColumn ? words.isIn(row, "title") || words.isIn(row, "body") : words.isIn(row, "title", "body");
+        assertThat(found).as(inCql(query) + "\nof the rows " + rows + '\n').isEqualTo(rows.stream().filter(condition.test.and(hasWords)).map(row -> row.key).collect(Collectors.toCollection(TreeSet::new)));
+    }
+
+    private WordSearch wordSearch()
+    {
+        List<String> words = new ArrayList<>(List.of("red", "fox", "blue", "dog", "green"));
+        Collections.shuffle(words, random);
+        words = words.subList(0, 2 + random.nextInt(3));
+        int least = 1 + random.nextInt(words.size());
+        String minimum = least == words.size() && random.nextBoolean() ? "\"matchCriteria\": \"all\"" : "\"minimumShouldMatch\": " + least;
+        return new WordSearch("\"query\": \"" + String.join(" ", words) + "\", " + minimum, words, least);
     }
 
     /** The rows in the order of the table, read without the index. */
@@ -524,6 +534,11 @@ public class RandomRowIndexTest extends JsonIndexTester
             return ofElements();
         if (kind == 0)
         {
+            if (random.nextBoolean())
+            {
+                WordSearch words = wordSearch();
+                return new Condition("{\"title, body\": {\"$match\": {" + words.members + "}}}", row -> words.isIn(row, "title", "body"), row -> !words.isIn(row, "title", "body"));
+            }
             String word = anyOf(WORDS);
             // the analyzer drops a word of symbols and keeps its letters
             String analyzed = word.replaceAll("[\"\\\\]", "");
@@ -699,6 +714,32 @@ public class RandomRowIndexTest extends JsonIndexTester
         public String toString()
         {
             return key + values;
+        }
+    }
+    /** Words of which a row has to have a number. */
+    private static final class WordSearch
+    {
+        private final String members;
+        private final List<String> words;
+        private final int least;
+
+        private WordSearch(String members, List<String> words, int least)
+        {
+            this.members = members;
+            this.words = words;
+            this.least = least;
+        }
+
+        private boolean isIn(Row row, String... columns)
+        {
+            Set<String> found = new HashSet<>();
+            for (String column : columns)
+            {
+                if (row.has(column))
+                    found.addAll(Arrays.asList(((String) row.get(column)).split(" ")));
+            }
+            found.retainAll(words);
+            return found.size() >= least;
         }
     }
 

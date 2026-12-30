@@ -820,6 +820,53 @@ public class RowIndexTest extends JsonIndexTester
         });
     }
 
+    /**
+     * The words that a row needs can be in columns, or elements of a column, that come from different parts.
+     */
+    @Test
+    public void testNumberOfWordsInParts() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, title text, body text, tags set<text>, a int)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "' WITH OPTIONS = {'text_paths': 'title, body, tags'}");
+        execute("INSERT INTO %s (id, title) VALUES (1, 'red')");
+        execute("INSERT INTO %s (id, title) VALUES (2, 'red fox')");
+        execute("INSERT INTO %s (id, title) VALUES (3, 'blue')");
+        execute("INSERT INTO %s (id, title) VALUES (4, 'red')");
+        execute("INSERT INTO %s (id, title) VALUES (5, 'red fox blue')");
+        execute("INSERT INTO %s (id, tags) VALUES (6, {'red'})");
+        flush();
+        execute("UPDATE %s SET body = 'fox' WHERE id = 1");
+        execute("UPDATE %s SET a = 1 WHERE id = 2");
+        execute("UPDATE %s SET body = 'fox red' WHERE id = 3");
+        execute("UPDATE %s SET a = 1 WHERE id = 4");
+        execute("UPDATE %s SET title = 'red' WHERE id = 5");
+        execute("UPDATE %s SET tags = tags + {'fox'} WHERE id = 6");
+        beforeAndAfterFlushAndCompaction(() -> {
+            assertNumberOfWords("title, body", 1, 1, 2, 3, 4, 5);
+            assertNumberOfWords("title, body", 2, 1, 2, 3);
+            assertNumberOfWords("title, body", 3, 3);
+            assertNumberOfWords("tags", 1, 6);
+            assertNumberOfWords("tags", 2, 6);
+            assertNumberOfWords("tags", 3);
+            assertRowsIgnoringOrder(search("{\"filter\": {\"$not\": {\"title, body\": {\"$match\": {\"query\": \"red fox blue\", \"minimumShouldMatch\": 2}}}}}"), row(4), row(5), row(6));
+            // one of the columns has to have both
+            assertRowsIgnoringOrder(search("{\"sort\": {\"$search\": {\"query\": \"red fox blue\", \"path\": [\"title\", \"body\"], \"type\": \"best_fields\", \"minimumShouldMatch\": 2}}}"), row(2), row(3));
+        });
+    }
+
+    private void assertNumberOfWords(String paths, int least, Integer... ids) throws Throwable
+    {
+        Object[][] rows = new Object[ids.length][];
+        for (int i = 0; i < ids.length; i++)
+            rows[i] = row(ids[i]);
+        String words = "\"query\": \"red fox blue\", \"minimumShouldMatch\": " + least;
+        String filter = "{\"filter\": {\"" + paths + "\": {\"$match\": {" + words + "}}}}";
+        assertRowsIgnoringOrder(search(filter), rows);
+        assertRows(execute("SELECT count(*) FROM %s WHERE expr(" + index + ", ?)", filter), row((long) ids.length));
+        assertRowsIgnoringOrder(search("{\"sort\": {\"$search\": {" + words + ", \"path\": [\"" + paths.replace(", ", "\", \"") + "\"]}}}"), rows);
+    }
+
     @Test
     public void testWordsInEntriesOfMap() throws Throwable
     {
