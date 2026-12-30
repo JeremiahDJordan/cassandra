@@ -48,7 +48,7 @@ import static org.junit.Assert.assertTrue;
  */
 public class VectorFlushNvqTest extends VectorTester
 {
-    private static final int DIMENSION = 16;
+    private static final int DIMENSION = 32;
 
     private final Random random = new Random(42);
     /** The model: each live row's vector, by primary key. */

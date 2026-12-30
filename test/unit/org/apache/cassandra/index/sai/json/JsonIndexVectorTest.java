@@ -78,7 +78,7 @@ import static org.assertj.core.api.Assertions.within;
  */
 public class JsonIndexVectorTest extends JsonCQLTester
 {
-    private static final int DIMENSION = 16;
+    private static final int DIMENSION = 32;
     private static final String TEXT_AND_PATTERNS = " WITH OPTIONS = {'text_paths': 'text', 'index_analyzer': 'standard', 'pattern_paths': 'text'}";
 
     private static final class Chunk

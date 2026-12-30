@@ -32,11 +32,13 @@ import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.marshal.FloatType;
 import org.apache.cassandra.index.sai.SAIUtil;
+import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.vector.CassandraOnHeapGraph;
 import org.apache.cassandra.index.sai.disk.vector.JVectorVersionUtil;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 /**
@@ -45,7 +47,7 @@ import static org.junit.Assert.assertTrue;
 public class VectorNvqTest extends VectorTester
 {
     private static final VectorTypeSupport vts = VectorizationProvider.getInstance().getVectorTypeSupport();
-    private static final int DIMENSION = 16;
+    private static final int DIMENSION = 32;
     private static final int ENOUGH_FOR_PQ = CassandraOnHeapGraph.MIN_PQ_ROWS + 100;
 
     private final Random random = new Random(42);
@@ -166,6 +168,14 @@ public class VectorNvqTest extends VectorTester
         flush();
         for (float[] v : vectors)
             assertArrayEquals(v, nearest(v), 0);
+    }
+
+    @Test
+    public void testNotForVectorsItMakesLarger()
+    {
+        // 4 bytes, 28 for each of the two halves and one for each dimension, instead of 4 for each dimension
+        assertFalse(JVectorVersionUtil.shouldWriteNVQ(20, Version.LATEST));
+        assertTrue(JVectorVersionUtil.shouldWriteNVQ(21, Version.LATEST));
     }
 
     private void createVectorTable(VectorSimilarityFunction similarity)
