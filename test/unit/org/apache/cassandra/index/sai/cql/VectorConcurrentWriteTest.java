@@ -32,12 +32,21 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import com.google.common.collect.ImmutableMap;
+
 import org.junit.After;
+import org.junit.BeforeClass;
 import org.junit.Test;
 
+import accord.utils.Gen;
+
+import org.apache.cassandra.config.Config;
+import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.marshal.FloatType;
 import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.db.partitions.PartitionUpdate;
+import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.disk.v1.vector.OnHeapGraph;
@@ -51,6 +60,7 @@ import org.apache.cassandra.inject.Expression;
 import org.apache.cassandra.inject.Injection;
 import org.apache.cassandra.inject.Injections;
 import org.apache.cassandra.inject.InvokePointBuilder;
+import org.apache.cassandra.utils.ConfigGenBuilder;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.Assert.assertEquals;
@@ -66,24 +76,45 @@ public class VectorConcurrentWriteTest extends SAITester
     private static final String CREATE_TABLE = "CREATE TABLE %s (pk int PRIMARY KEY, v vector<float, 2>) WITH memtable = 'SkipListMemtable'";
     private static final String CREATE_INDEX = "CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function' : 'euclidean'}";
 
-    // the write held before its first attempt to publish its merge, and how many attempts it made
+    // the write held before its first attempt to publish its merge, which is the first one of the table and can run on
+    // another thread than the one that executes it, and how many attempts it made
+    private static volatile String heldTable;
     private static volatile Thread heldWriter;
     private static volatile boolean held;
     private static volatile CountDownLatch holdReached;
     private static volatile CountDownLatch release;
     private static final AtomicInteger heldWriterAttempts = new AtomicInteger();
 
+    // instead of the one of SAITester, whose random configurations don't all have a SkipListMemtable
+    @BeforeClass
+    public static void setUpClass()
+    {
+        Map<String, ?> memtables = ImmutableMap.of("SkipListMemtable", ImmutableMap.of("class_name", "SkipListMemtable"),
+                                                   "default", ImmutableMap.of("inherits", "SkipListMemtable"));
+        Gen<Map<String, Object>> configs = new ConfigGenBuilder().withPartitioner(Murmur3Partitioner.instance)
+                                                                 .withCommitLogSync(Config.CommitLogSync.periodic)
+                                                                 .build();
+        CONFIG_GEN = random -> {
+            Map<String, Object> config = configs.next(random);
+            config.put("memtable", ImmutableMap.of("configurations", memtables));
+            return config;
+        };
+        CQLTester.Fuzzed.setUpClass();
+        CQLTester.enableCoordinatorExecution();
+    }
+
     /**
      * Called by the injected rule before each attempt of a write to publish its merge of a partition.
      */
-    public static void beforePublish()
+    public static void beforePublish(PartitionUpdate update)
     {
-        if (Thread.currentThread() != heldWriter)
+        if (!update.metadata().name.equals(heldTable) || held && Thread.currentThread() != heldWriter)
             return;
 
         heldWriterAttempts.incrementAndGet();
         if (!held)
         {
+            heldWriter = Thread.currentThread();
             held = true;
             holdReached.countDown();
             try
@@ -302,6 +333,7 @@ public class VectorConcurrentWriteTest extends SAITester
         holdReached = new CountDownLatch(1);
         release = new CountDownLatch(1);
         held = false;
+        heldTable = currentTable();
         heldWriterAttempts.set(0);
         Injections.inject(holdBeforePublish());
 
@@ -309,7 +341,6 @@ public class VectorConcurrentWriteTest extends SAITester
         try
         {
             Future<?> heldWrite = executor.submit(() -> {
-                heldWriter = Thread.currentThread();
                 execute(firstMerged);
                 return null;
             });
@@ -320,7 +351,7 @@ public class VectorConcurrentWriteTest extends SAITester
         }
         finally
         {
-            heldWriter = null;
+            heldTable = null;
             release.countDown();
             executor.shutdownNow();
         }
@@ -338,7 +369,7 @@ public class VectorConcurrentWriteTest extends SAITester
                                                 .atInvoke("compareAndSet"))
                          .add(ActionBuilder.newActionBuilder()
                                            .actions()
-                                           .doAction(Expression.expr(VectorConcurrentWriteTest.class.getName() + ".beforePublish").args()))
+                                           .doAction(Expression.expr(VectorConcurrentWriteTest.class.getName() + ".beforePublish").args(Expression.arg(1))))
                          .build();
     }
 
