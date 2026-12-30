@@ -156,6 +156,29 @@ public class JsonIndexTest extends JsonIndexTester
         }
     }
 
+    /**
+     * The segment of the second SSTable has no keys.
+     */
+    @Test
+    public void testSortBesideDeletions() throws Throwable
+    {
+        createTableWithIndex();
+        disableCompaction();
+        // so many that the values of the filter are looked up
+        for (int n = 0; n < 2000; n++)
+            execute("INSERT INTO %s (id, doc) VALUES (?, ?)", "k" + n, "{\"n\": " + n + '}');
+        flush();
+        execute("DELETE FROM %s WHERE id = 'k19'");
+        flush();
+        String values = IntStream.range(0, 20).mapToObj(Integer::toString).collect(Collectors.joining(", "));
+        for (int direction : new int[]{ 1, -1 })
+        {
+            String expression = "{\"filter\": {\"n\": {\"$in\": [" + values + "]}}, \"sort\": {\"n\": " + direction + "}}";
+            assertThat(execute("SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 2", expression).stream().map(row -> row.getString("id")))
+            .containsExactly(direction > 0 ? "k0" : "k18", direction > 0 ? "k1" : "k17");
+        }
+    }
+
     @Test
     public void testChangedAndDeletedDocuments()
     {

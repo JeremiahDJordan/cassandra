@@ -356,6 +356,9 @@ public final class SortedSearch
             askForLookups();
             for (int i = 0; i < inputs.size(); i++)
             {
+                // one of deletions only has no keys
+                if (inputs.get(i).segment.documents() == 0)
+                    continue;
                 Searched segment = new Searched(i, inputs.get(i));
                 searched.add(segment);
                 if (!areLookupsLate && !resolve(segment))
