@@ -424,6 +424,26 @@ public final class ColumnValues
 
     /**
      * @param columnType of the column at the start of the path
+     * @param segments the path, which can end in a wildcard for all members
+     * @return whether a value there or an element of it can be a string
+     */
+    public static boolean canHaveText(AbstractType<?> columnType, List<String> segments)
+    {
+        if (!segments.get(segments.size() - 1).equals("*") || segments.size() == 1)
+            return typeAt(columnType, segments) != null && typeWithoutText(columnType, segments) == null;
+        AbstractType<?> type = typeAt(columnType, segments.subList(0, segments.size() - 1));
+        if (!(type instanceof UserType))
+            return type instanceof MapType && typeWithoutText(((MapType<?, ?>) type).getValuesType(), segments.subList(0, 1)) == null;
+        for (AbstractType<?> field : ((UserType) type).fieldTypes())
+        {
+            if (typeWithoutText(field, segments.subList(0, 1)) == null)
+                return true;
+        }
+        return false;
+    }
+
+    /**
+     * @param columnType of the column at the start of the path
      * @param segments the path
      * @return the type of the values there or of the elements of a list or a set there, {@code null} if one of them can be a string, or if the column has no type there
      */
@@ -459,6 +479,9 @@ public final class ColumnValues
         boolean isUuid = literal.kind() == Kind.UUID && isUuid(type);
         if (type instanceof DoubleType && literal.kind() == Kind.NUMBER && ((NumberValue) literal).canonical() != null)
             return number(Double.parseDouble(((NumberValue) literal).text()));
+        Kind typed = typedKind(type);
+        if (typed != null && literal.kind() != typed && (literal.kind() == Kind.NUMBER || literal.kind() == Kind.BOOLEAN || literal.kind() == Kind.UUID))
+            throw notOf(type, textOf(literal));
         if (literal.kind() != Kind.STRING && !isUuid)
             return literal;
         String text = isUuid ? ((TypedValue) literal).text() : ((TextValue) literal).text();
@@ -503,6 +526,13 @@ public final class ColumnValues
         if (text.equalsIgnoreCase("now"))
             throw notOf(TimestampType.instance, text);
         return TimestampSerializer.dateStringToTimestamp(text);
+    }
+
+    private static String textOf(JsonValue literal)
+    {
+        if (literal.kind() == Kind.BOOLEAN)
+            return Boolean.toString(((BooleanValue) literal).value());
+        return literal.kind() == Kind.NUMBER ? ((NumberValue) literal).text() : ((TypedValue) literal).text();
     }
 
     private static MarshalException notOf(AbstractType<?> type, String text)

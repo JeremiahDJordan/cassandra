@@ -34,6 +34,8 @@ import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.LivenessInfo;
 import org.apache.cassandra.db.RegularAndStaticColumns;
 import org.apache.cassandra.db.marshal.AbstractType;
+import org.apache.cassandra.db.marshal.DoubleType;
+import org.apache.cassandra.db.marshal.FloatType;
 import org.apache.cassandra.db.marshal.CompositeType;
 import org.apache.cassandra.db.marshal.ListType;
 import org.apache.cassandra.db.marshal.MapType;
@@ -89,6 +91,9 @@ final class RowDocuments implements DocumentSource
             // a condition on it is one on the partition key
             if (column.name.toString().equals(SpecialNames.ID) && !(column.isPartitionKey() && table.partitionKeyColumns().size() == 1))
                 throw new InvalidRequestException("A JSON index of whole rows can't have the column " + SpecialNames.ID + ", unless it is the partition key");
+            // conditions on it have the order of numbers in documents, without NaN and the infinities
+            if (column.name.toString().equals(SpecialNames.ID) && (column.type.unwrap() instanceof FloatType || column.type.unwrap() instanceof DoubleType))
+                throw new InvalidRequestException("A JSON index of whole rows can't have the column " + SpecialNames.ID + " of the type " + column.type.asCQL3Type());
         }
     }
 
@@ -101,9 +106,10 @@ final class RowDocuments implements DocumentSource
         {
             List<String> segments = EscapedPaths.split(path);
             ColumnMetadata column = table.getColumn(new ColumnIdentifier(segments.get(0), true));
-            AbstractType<?> type = column == null || !ColumnValues.isSupported(column.type) ? null : ColumnValues.typeWithoutText(column.type, segments);
-            if (type != null)
-                throw new InvalidRequestException("A path in " + option + " needs a text, unlike " + EscapedPaths.quote(path) + " of the type " + type.asCQL3Type());
+            if (column == null)
+                throw new InvalidRequestException("The table has no column for the path " + EscapedPaths.quote(path) + " in " + option);
+            if (!ColumnValues.isSupported(column.type) || !ColumnValues.canHaveText(column.type, segments))
+                throw new InvalidRequestException("A path in " + option + " needs a text, unlike " + EscapedPaths.quote(path) + " in a column of the type " + column.type.asCQL3Type());
         }
     }
 

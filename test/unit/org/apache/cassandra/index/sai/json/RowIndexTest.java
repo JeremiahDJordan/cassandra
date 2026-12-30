@@ -153,7 +153,8 @@ public class RowIndexTest extends JsonIndexTester
             assertRows(search("{\"filter\": {\"g\": {\"$exists\": true}, \"f\": {\"$exists\": true}, \"i\": 5}}"), row("2"));
             assertRows(search("{\"filter\": {\"$not\": {\"j\": {\"$elemMatch\": {\"$gte\": \"2021-01-01\", \"$lt\": 1700000000000}}}, \"i\": {\"$lt\": 0}}}"), row("1"));
         });
-        for (String filter : new String[]{ "'u': 'no uuid'", "'n': '123e4567-e89b-42d3-a456-426614174000'", "'n': {'$uuid': '123e4567-e89b-42d3-a456-426614174000'}", "'e': 'example.com'", "'y': {'$lt': 'no date'}", "'w': 'now'", "'x': 'cafe'", "'x': '0x\u20ac0'", "'u': {'$in': ['123e4567-e89b-12d3-a456-426614174000', 'other']}", "'j': {'$elemMatch': {'$gt': 'no date'}}" })
+        for (String filter : new String[]{ "'u': 'no uuid'", "'n': '123e4567-e89b-42d3-a456-426614174000'", "'n': {'$uuid': '123e4567-e89b-42d3-a456-426614174000'}", "'e': 'example.com'", "'y': {'$lt': 'no date'}", "'w': 'now'", "'x': 'cafe'", "'x': '0x\u20ac0'", "'u': {'$in': ['123e4567-e89b-12d3-a456-426614174000', 'other']}",
+                                           "'y': 5", "'m': {'$gt': 5}", "'e': 1.5", "'u': 1", "'y': true", "'r': 5", "'y': '123e4567-e89b-12d3-a456-426614174000'", "'j': {'$elemMatch': {'$gt': 'no date'}}" })
             assertInvalidMessage("Not a value of the type", "SELECT id FROM %s WHERE expr(" + index + ", ?)", "{\"filter\": {" + filter.replace('\'', '"') + "}}");
     }
 
@@ -286,15 +287,22 @@ public class RowIndexTest extends JsonIndexTester
     @Test
     public void testPatternsNeedText() throws Throwable
     {
-        createTable("CREATE TABLE %s (id int PRIMARY KEY, e inet, y date, m time, u uuid, i int, x blob, t text, l list<date>, k set<text>, " +
+        String withText = createType("CREATE TYPE %s (number int, name text)");
+        String withoutText = createType("CREATE TYPE %s (a int, b int)");
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, e inet, y date, m time, u uuid, i int, x blob, t text, l list<date>, k set<text>, w vector<float, 2>, f " + withText + ", g " + withoutText + ", n map<text, text>, " +
                     "p tuple<date, inet>, o tuple<int, text>, a map<text, date>, b list<frozen<list<text>>>)");
         String create = "CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'";
         for (String option : new String[]{ "text_paths", "pattern_paths" })
         {
-            assertInvalidMessage("A path in " + option + " needs a text, unlike 'e' of the type inet", create + " WITH OPTIONS = {'" + option + "': 't, e'}");
-            assertInvalidMessage("A path in " + option + " needs a text, unlike 'l' of the type date", create + " WITH OPTIONS = {'" + option + "': 'l'}");
+            assertInvalidMessage("A path in " + option + " needs a text, unlike 'e' in a column of the type inet", create + " WITH OPTIONS = {'" + option + "': 't, e'}");
+            assertInvalidMessage("The table has no column for the path 'other' in " + option, create + " WITH OPTIONS = {'" + option + "': 'other'}");
+            assertInvalidMessage("unlike 'w' in a column of the type vector<float, 2>", create + " WITH OPTIONS = {'" + option + "': 'w'}");
+            assertInvalidMessage("unlike 'f.none' in a column of the type", create + " WITH OPTIONS = {'" + option + "': 'f.none'}");
+            assertInvalidMessage("A path in " + option + " needs a text, unlike 'l' in a column of the type list<date>", create + " WITH OPTIONS = {'" + option + "': 'l'}");
         }
-        index = createIndex(create);
+        for (String path : new String[]{ "g.*", "a.*" })
+            assertInvalidMessage("A path in text_paths needs a text, unlike '" + path + "' in a column of the type", create + " WITH OPTIONS = {'text_paths': '" + path + "'}");
+        index = createIndex(create + " WITH OPTIONS = {'text_paths': 'f.*, n.*, k'}");
         for (String[] column : new String[][]{ { "e", "inet" }, { "y", "date" }, { "m", "time" }, { "u", "uuid" }, { "i", "int" }, { "l", "date" }, { "l.0", "date" },
                                                { "p", "tuple<date, inet>" }, { "p.1", "inet" }, { "a", "map<text, date>" }, { "a.x", "date" }, { "b", "frozen<list<text>>" } })
         {
@@ -450,21 +458,19 @@ public class RowIndexTest extends JsonIndexTester
                     assertRows(execute(select, "{\"filter\": {\"" + path + "\": {\"$ne\": \"" + type[1] + "\"}}}"), row(2));
                 });
             }
-            for (String type : new String[]{ "float", "double" })
-            {
-                createTable("CREATE TABLE %s (" + name + ' ' + type + " PRIMARY KEY, a int)");
-                disableCompaction();
-                index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
-                execute("INSERT INTO %s (" + name + ", a) VALUES (Infinity, 1)");
-                execute("INSERT INTO %s (" + name + ", a) VALUES (1.5, 2)");
-                String select = "SELECT a FROM %s WHERE expr(" + index + ", ?) LIMIT 10";
-                beforeAndAfterFlush(() -> assertRows(execute(select, "{\"filter\": {\"" + path + "\": \"Infinity\"}}"), row(1)));
-                String range = "{\"filter\": {\"" + path + "\": {\"$lt\": \"Infinity\"}}}";
-                if (path.equals("_id"))
-                    assertInvalidMessage("A range of partition keys needs a finite number", select, range);
-                else
-                    beforeAndAfterFlush(() -> assertRows(execute(select, range), row(2)));
-            }
+        }
+        for (String type : new String[]{ "float", "double" })
+        {
+            createTable("CREATE TABLE %s (id " + type + " PRIMARY KEY, a int)");
+            disableCompaction();
+            index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+            execute("INSERT INTO %s (id, a) VALUES (Infinity, 1)");
+            execute("INSERT INTO %s (id, a) VALUES (1.5, 2)");
+            String select = "SELECT a FROM %s WHERE expr(" + index + ", ?) LIMIT 10";
+            beforeAndAfterFlush(() -> {
+                assertRows(execute(select, "{\"filter\": {\"id\": \"Infinity\"}}"), row(1));
+                assertRows(execute(select, "{\"filter\": {\"id\": {\"$lt\": \"Infinity\"}}}"), row(2));
+            });
         }
     }
 
@@ -1159,6 +1165,8 @@ public class RowIndexTest extends JsonIndexTester
         execute("INSERT INTO %s (id, l) VALUES (1, " + entry + "d})");
         createTable("CREATE TABLE %s (id int PRIMARY KEY, \"_id\" int)");
         assertInvalidMessage("can't have the column _id", create);
+        createTable("CREATE TABLE %s (\"_id\" double PRIMARY KEY, a int)");
+        assertInvalidMessage("can't have the column _id of the type double", create);
     }
 
     private UntypedResultSet search(String expression) throws Throwable
