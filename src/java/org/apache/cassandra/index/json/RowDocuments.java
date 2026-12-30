@@ -40,6 +40,7 @@ import org.apache.cassandra.db.marshal.CompositeType;
 import org.apache.cassandra.db.marshal.ListType;
 import org.apache.cassandra.db.marshal.MapType;
 import org.apache.cassandra.db.marshal.SetType;
+import org.apache.cassandra.db.marshal.UserType;
 import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.db.rows.Cell;
@@ -223,6 +224,13 @@ final class RowDocuments implements DocumentSource
     }
 
     @Override
+    public boolean isWrittenAlone(List<String> path)
+    {
+        AbstractType<?> type = types.get(path.get(0));
+        return path.size() == 1 || path.size() == 2 && type != null && type.isMultiCell() && (type instanceof MapType || type instanceof UserType);
+    }
+
+    @Override
     public Map<String, AbstractType<?>> types()
     {
         return types;
@@ -349,22 +357,32 @@ final class RowDocuments implements DocumentSource
         private PreparedDocument prepare(Set<String> patternPaths, @Nullable TextPaths textPaths, @Nullable KeyCount count)
         {
             // at the time 0 all values are live that weren't deleted
-            PreparedDocument document = new PreparedDocument(null, patternPaths, textPaths, ParsedDocument.of(values(types.keySet(), 0)), count);
+            ObjectValue values = values(types.keySet(), 0);
+            PreparedDocument document = new PreparedDocument(null, patternPaths, textPaths, ParsedDocument.of(values), count);
             if (hasDeletion)
                 document.addDeletion("");
             for (ColumnData ofColumn : data)
             {
                 String name = ofColumn.column().name.toString();
-                if (types.containsKey(name) && hasDeletion(ofColumn))
+                if (types.containsKey(name) && hasDeletion(ofColumn, values.get(name)))
                     document.addDeletion(EscapedPaths.join(List.of(name)));
             }
             return document;
         }
 
-        private boolean hasDeletion(ColumnData ofColumn)
+        /**
+         * A cell without a value in the document, such as one of a number without bytes, takes away an older one as a deletion does.
+         *
+         * @param value of the column, {@code null} if it has none
+         */
+        private boolean hasDeletion(ColumnData ofColumn, @Nullable JsonValue value)
         {
+            if (value == null)
+                return true;
             if (!(ofColumn instanceof ComplexColumnData))
-                return ((Cell<?>) ofColumn).isTombstone();
+                return false;
+            if (value.kind() == JsonValue.Kind.OBJECT && ((ObjectValue) value).size() < ((ComplexColumnData) ofColumn).cellsCount())
+                return true;
             if (!((ComplexColumnData) ofColumn).complexDeletion().isLive())
                 return true;
             for (Cell<?> cell : (ComplexColumnData) ofColumn)

@@ -827,6 +827,119 @@ public class RowIndexTest extends JsonIndexTester
     }
 
     /**
+     * A new value of a frozen collection takes the place of the old one without a deletion, and can lack what that one has.
+     */
+    @Test
+    public void testPathsInReplacedValues() throws Throwable
+    {
+        createType("CREATE TYPE IF NOT EXISTS " + KEYSPACE + ".pair (x int, y int)");
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, m frozen<map<text, int>>, l frozen<list<int>>, t tuple<int, int>, u frozen<pair>, n map<text, frozen<map<text, int>>>, a int)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        execute("INSERT INTO %s (id, m, l, t, u, n) VALUES (1, {'x': 1, 'y': 1}, [1, 2], (1, 2), {x: 1, y: 2}, {'k': {'x': 1, 'y': 1}})");
+        execute("INSERT INTO %s (id, m, l, t, u, n) VALUES (2, {'x': 1, 'y': 1}, [1, 2], (1, 2), {x: 1, y: 2}, {'k': {'x': 1, 'y': 1}})");
+        flush();
+        execute("UPDATE %s SET m = {'x': 2}, l = [2], t = (2, null), u = {x: 2}, n['k'] = {'x': 2} WHERE id = 1");
+        execute("UPDATE %s SET a = 1 WHERE id = 2");
+        beforeAndAfterFlushAndCompaction(() -> {
+            for (String column : new String[]{ "m", "l", "t", "u", "n.k" })
+            {
+                String first = column + (column.equals("l") || column.equals("t") ? ".0" : ".x");
+                String second = column + (column.equals("l") || column.equals("t") ? ".1" : ".y");
+                String isMissing = "{\"filter\": {\"" + second + "\": " + (column.equals("t") ? "null" : "{\"$exists\": false}") + "}";
+                assertRows(search(isMissing + "}"), row(1));
+                assertRows(execute("SELECT count(*) FROM %s WHERE expr(" + index + ", ?)", isMissing + "}"), row(1L));
+                assertRows(search(isMissing + ", \"sort\": {\"" + second + "\": 1}}"), row(1));
+                assertRows(search("{\"sort\": {\"" + second + "\": 1}}"), row(1), row(2));
+                assertRows(search("{\"sort\": {\"" + second + "\": -1}}"), row(2), row(1));
+                assertRows(search("{\"sort\": {\"" + second + "\": 1, \"" + first + "\": 1}}"), row(1), row(2));
+                assertRows(search("{\"sort\": {\"" + first + "\": 1, \"" + second + "\": 1}}"), row(2), row(1));
+            }
+        });
+    }
+
+    /**
+     * A type can have a value without bytes, which a document has as a missing one.
+     */
+    @Test
+    public void testNewerValuesWithoutBytes() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b double, c timestamp, m map<text, int>, o int)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        for (int id = 1; id <= 2; id++)
+            execute("INSERT INTO %s (id, a, b, c, m) VALUES (?, 1, 1, 1, {'x': 1, 'y': 1})", id);
+        flush();
+        execute("UPDATE %s SET a = blobAsInt(0x), b = blobAsDouble(0x), c = blobAsTimestamp(0x), m['x'] = blobAsInt(0x) WHERE id = 1");
+        execute("UPDATE %s SET o = 1 WHERE id = 2");
+        beforeAndAfterFlushAndCompaction(() -> {
+            for (String path : new String[]{ "a", "b", "c", "m.x" })
+            {
+                assertRows(search("{\"filter\": {\"" + path + "\": {\"$exists\": false}}}"), row(1));
+                assertRows(search("{\"filter\": {\"" + path + "\": {\"$exists\": true}}}"), row(2));
+                assertRows(search("{\"sort\": {\"" + path + "\": 1}}"), row(1), row(2));
+                assertRows(search("{\"sort\": {\"" + path + "\": -1}}"), row(2), row(1));
+                assertRows(search("{\"sort\": {\"" + path + "\": 1, \"o\": 1}}"), row(1), row(2));
+            }
+        });
+    }
+
+    /**
+     * Values that the index has in another form than others of their type still take the place of an older one.
+     */
+    @Test
+    public void testNewerValuesOfOtherForms() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a text, b double, c varint, m map<text, int>, l frozen<list<int>>, f frozen<map<text, int>>, o int)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "' WITH OPTIONS = {'text_paths': 'a'}");
+        execute("INSERT INTO %s (id, a, b, c, l, f) VALUES (1, 'red', 1, 1, [1], {'x': 1})");
+        flush();
+        BigInteger wide = BigInteger.TEN.pow(5000);
+        String longText = "a".repeat(20000);
+        execute("UPDATE %s SET a = '', b = ?, c = ?, l = [], f = {} WHERE id = 1", Double.NaN, wide);
+        beforeAndAfterFlushAndCompaction(() -> {
+            for (String column : new String[]{ "a", "b", "c", "l", "f" })
+            {
+                assertRows(search("{\"filter\": {\"" + column + "\": {\"$exists\": true}}}"), row(1));
+                assertRows(search("{\"filter\": {\"" + column + "\": {\"$exists\": false}}}"));
+                assertRows(search("{\"sort\": {\"" + column + "\": 1}}"), row(1));
+                assertRows(search("{\"sort\": {\"" + column + "\": 1, \"o\": 1}}"), row(1));
+            }
+            assertRows(search("{\"filter\": {\"l.0\": {\"$exists\": false}, \"f.x\": {\"$exists\": false}}}"), row(1));
+            assertRows(search("{\"filter\": {\"a\": {\"$match\": \"red\"}}}"));
+            assertRows(search("{\"filter\": {\"$not\": {\"a\": {\"$match\": \"red\"}}}}"), row(1));
+        });
+        execute("UPDATE %s SET a = ? WHERE id = 1", longText);
+        beforeAndAfterFlushAndCompaction(() -> {
+            assertRows(search("{\"sort\": {\"a\": 1}}"), row(1));
+            assertRows(search("{\"sort\": {\"a\": 1, \"o\": 1}}"), row(1));
+            assertRows(search("{\"filter\": {\"a\": \"" + longText + "\"}}"), row(1));
+        });
+    }
+
+    /**
+     * The values that give a place can be in one column, and yet in different parts.
+     */
+    @Test
+    public void testSortByEntriesOfOneMap() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, m map<text, int>, o int)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        execute("UPDATE %s SET m['x'] = 1 WHERE id = 1");
+        execute("UPDATE %s SET m['x'] = 1 WHERE id = 2");
+        execute("UPDATE %s SET o = 1 WHERE id = 3");
+        flush();
+        execute("UPDATE %s SET m['y'] = 2 WHERE id = 1");
+        execute("UPDATE %s SET o = 2 WHERE id = 3");
+        beforeAndAfterFlushAndCompaction(() -> {
+            assertRows(search("{\"sort\": {\"m.x\": 1, \"m.y\": 1}}"), row(3), row(2), row(1));
+            assertRows(search("{\"sort\": {\"m.x\": -1, \"m.y\": -1}}"), row(1), row(2), row(3));
+        });
+    }
+
+    /**
      * The words that a row needs can be in columns, or elements of a column, that come from different parts.
      */
     @Test
@@ -942,6 +1055,20 @@ public class RowIndexTest extends JsonIndexTester
         execute("DELETE list[0] FROM %s USING TIMESTAMP 50 WHERE id = 1");
         flush();
         assertRows(search("{\"sort\": {\"list.0\": 1}}"), row(2), row(1));
+    }
+
+    @Test
+    public void testMissingPathOfRowThatIsNotWhole() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, f frozen<map<text, int>>)");
+        disableCompaction();
+        execute("INSERT INTO %s (id, f) VALUES (1, {'x': 1})");
+        flush();
+        execute("INSERT INTO %s (id, f) VALUES (1, {'" + "y".repeat(1050) + "': 1})");
+        flush();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        assertRows(search("{\"filter\": {\"f.x\": {\"$exists\": false}}}"), row(1));
+        assertRows(search("{\"filter\": {\"f.x\": {\"$exists\": false}}, \"sort\": {\"f.x\": 1}}"), row(1));
     }
 
     @Test

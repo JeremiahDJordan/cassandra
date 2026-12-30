@@ -606,6 +606,11 @@ final class JsonIndexView implements Closeable
         return segments;
     }
 
+    DocumentSource documents()
+    {
+        return documentSource;
+    }
+
     /**
      * @param others ascending, as the rows
      */

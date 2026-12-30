@@ -22,6 +22,7 @@ import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.BitSet;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
@@ -703,7 +704,10 @@ final class DividedRows
 
         /** The only source of a part with a value, or {@link #NONE} or {@link #SEVERAL}. */
         private int source = NONE;
-        /** Whether the row has the value for sure. Two parts that delete something can each take away what the other one has, so only a read tells what is left. */
+        /**
+         * Whether the row has the value for sure. Two parts that delete something can each take away what the other one has, so only a read tells what is left. The same goes
+         * for a path in a value that is written as a whole, if another part has something of the column.
+         */
         private boolean isSure;
     }
 
@@ -743,13 +747,20 @@ final class DividedRows
         return withValue;
     }
 
+    /**
+     * @param paths columns, or a single path
+     */
     private Values[] values(List<RowKey> keys, List<String> paths) throws IOException
     {
+        boolean areWrittenAlone = true;
+        for (String path : paths)
+            areWrittenAlone &= view.documents().isWrittenAlone(EscapedPaths.split(path));
         Set<String> columns = new LinkedHashSet<>();
         for (String path : paths)
             columns.add(EscapedPaths.join(EscapedPaths.split(path).subList(0, 1)));
+        SegmentCondition canTakeAway = areWrittenAlone ? SegmentCondition.hasDeletion(columns) : hasPart(columns);
         BitSet deleted = new BitSet();
-        BitSet[][] parts = matchingParts(keys, List.of(hasValue(paths), SegmentCondition.hasDeletion(columns)), deleted);
+        BitSet[][] parts = matchingParts(keys, List.of(hasValue(paths), canTakeAway), deleted);
         Values[] values = new Values[keys.size()];
         for (int i = 0; i < values.length; i++)
         {
@@ -1018,12 +1029,12 @@ final class DividedRows
     /**
      * @return the condition that a part has a value of one of the columns or deletes one
      */
-    private static SegmentCondition hasPart(List<String> columns)
+    private static SegmentCondition hasPart(Collection<String> columns)
     {
         return SegmentCondition.union(List.of(hasValue(columns), SegmentCondition.hasDeletion(columns)));
     }
 
-    private static SegmentCondition hasValue(List<String> paths)
+    private static SegmentCondition hasValue(Collection<String> paths)
     {
         List<SegmentCondition> any = new ArrayList<>(paths.size());
         for (String path : paths)

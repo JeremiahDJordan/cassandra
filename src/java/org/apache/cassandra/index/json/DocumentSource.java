@@ -94,6 +94,13 @@ public interface DocumentSource
     boolean isDivisible(List<String> path);
 
     /**
+     * @param path the segments of a path
+     * @return whether a newer write with another value of the column only takes the value there away if it has one there itself, or deletes something. A write of a whole
+     * collection can leave out what an older one has
+     */
+    boolean isWrittenAlone(List<String> path);
+
+    /**
      * @return the types of the members that documents can have, {@code null} if they can have any
      */
     @Nullable

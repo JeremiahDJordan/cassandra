@@ -153,17 +153,20 @@ final class JsonSortedEntries extends BatchedEntries
     {
         List<String> columns = new ArrayList<>();
         boolean isDivisible = false;
+        int values = 0;
         for (SortOrder.Field field : expression.query().sort().fields())
         {
             List<String> segments = EscapedPaths.split(field.path);
             String column = EscapedPaths.join(segments.subList(0, 1));
             // each part has the key
-            if (columns.contains(column) || cfs.metadata().getColumn(ColumnIdentifier.getInterned(segments.get(0), true)).isPrimaryKeyColumn())
+            if (cfs.metadata().getColumn(ColumnIdentifier.getInterned(segments.get(0), true)).isPrimaryKeyColumn())
                 continue;
-            columns.add(column);
+            values++;
+            if (!columns.contains(column))
+                columns.add(column);
             isDivisible |= documents.isDivisible(segments);
         }
-        return isDivisible || columns.size() > 1 ? columns : null;
+        return isDivisible || values > 1 ? columns : null;
     }
 
     @Override

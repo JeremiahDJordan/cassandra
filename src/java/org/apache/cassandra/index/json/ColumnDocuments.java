@@ -118,6 +118,12 @@ final class ColumnDocuments implements DocumentSource
     }
 
     @Override
+    public boolean isWrittenAlone(List<String> path)
+    {
+        return false;
+    }
+
+    @Override
     @Nullable
     public Map<String, AbstractType<?>> types()
     {

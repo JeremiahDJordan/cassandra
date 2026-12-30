@@ -38,6 +38,7 @@ import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import javax.annotation.Nullable;
 
+import com.google.common.collect.Iterables;
 import org.junit.After;
 import org.junit.BeforeClass;
 import org.junit.Ignore;
@@ -48,6 +49,7 @@ import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.compaction.CompactionManager;
 import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.db.marshal.MapType;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.exceptions.ReadFailureException;
 import org.apache.cassandra.index.IndexBuildInProgressException;
@@ -80,11 +82,15 @@ public class RandomRowIndexTest extends JsonIndexTester
                                                                               Map.entry("ok boolean", new Object[]{ true, false }),
                                                                               Map.entry("tags set<text>", new Object[]{ Set.of("x"), Set.of("x", "y"), Set.of("z") }),
                                                                               Map.entry("attr map<text, int>", new Object[]{ Map.of("w", 1), Map.of("w", 2, "h", 1), Map.of("h", 3) }),
+                                                                              // a new value replaces all of the old one
+                                                                              Map.entry("fixed frozen<map<text, int>>", new Object[]{ Map.of("w", 1), Map.of("w", 2, "h", 1), Map.of("h", 3) }),
+                                                                              Map.entry("pair frozen<list<int>>", new Object[]{ List.of(1), List.of(1, 2), List.of(3, 1) }),
+                                                                              Map.entry("deep map<text, frozen<map<text, int>>>", new Object[]{ Map.of("a", Map.of("w", 1)), Map.of("a", Map.of("h", 2)), Map.of("a", Map.of("w", 3), "b", Map.of("w", 1)) }),
                                                                               // not in the index
                                                                               Map.entry("v vector<float, 2>", new Object[]{ List.of(1, 2), List.of(3, 4) }),
                                                                               Map.entry("nums list<int>", new Object[]{ List.of(1), List.of(1, 2), List.of(3, 1), List.of(2) })));
     /** The paths that have one value, for ranges and sorts. */
-    private static final String[] SCALARS = { "dept", "price", "size", "sold", "attr.w", "tags.0", "nums.0" };
+    private static final String[] SCALARS = { "dept", "price", "size", "sold", "attr.w", "attr.h", "tags.0", "nums.0", "fixed.w", "fixed.h", "pair.1", "deep.a.w", "deep.a.h" };
 
     private static final String FLUSH = "-- flush";
     private static final String COMPACT = "-- flush and compact";
@@ -361,7 +367,7 @@ public class RandomRowIndexTest extends JsonIndexTester
             case 4:
                 return "UPDATE %s" + at + " SET " + name + " = " + literal(anyOf(COLUMNS.get(column))) + " WHERE " + key;
             case 5:
-                return "UPDATE %s" + at + " SET attr['" + anyOf("w", "h") + "'] = " + random.nextInt(4) + " WHERE " + key;
+                return "UPDATE %s" + at + " SET " + anyOf("attr['w'] = " + random.nextInt(4), "attr['h'] = " + random.nextInt(4), "attr['w'] = blobAsInt(0x)", "price = blobAsInt(0x)", "deep['a'] = {'" + anyOf("w", "h") + "': 2}") + " WHERE " + key;
             case 6:
                 return "UPDATE %s" + at + " SET tags = tags " + anyOf("+", "-") + " {'" + anyOf("x", "y", "z") + "'} WHERE " + key;
             case 7:
@@ -495,16 +501,28 @@ public class RandomRowIndexTest extends JsonIndexTester
             putIfPresent(values, "dept", row.has("dept") ? row.getString("dept") : null);
             putIfPresent(values, "title", row.has("title") ? row.getString("title") : null);
             putIfPresent(values, "body", row.has("body") ? row.getString("body") : null);
-            putIfPresent(values, "price", row.has("price") ? row.getInt("price") : null);
+            // it can have no bytes, and then no value
+            putIfPresent(values, "price", row.has("price") ? Int32Type.instance.compose(row.getBytes("price")) : null);
             putIfPresent(values, "size", row.has("size") ? row.getLong("size") : null);
             putIfPresent(values, "sold", row.has("sold") ? row.getTimestamp("sold").getTime() : null);
             putIfPresent(values, "ok", row.has("ok") ? row.getBoolean("ok") : null);
             putIfPresent(values, "tags", row.has("tags") ? new TreeSet<>(row.getSet("tags", UTF8Type.instance)) : null);
-            putIfPresent(values, "attr", row.has("attr") ? new TreeMap<>(row.getMap("attr", UTF8Type.instance, Int32Type.instance)) : null);
+            putIfPresent(values, "attr", row.has("attr") ? withValues(row.getMap("attr", UTF8Type.instance, Int32Type.instance)) : null);
+            putIfPresent(values, "fixed", row.has("fixed") ? new TreeMap<>(row.getFrozenMap("fixed", UTF8Type.instance, Int32Type.instance)) : null);
+            putIfPresent(values, "pair", row.has("pair") ? row.getFrozenList("pair", Int32Type.instance) : null);
+            putIfPresent(values, "deep", row.has("deep") ? new TreeMap<>(row.getMap("deep", UTF8Type.instance, MapType.getInstance(UTF8Type.instance, Int32Type.instance, false))) : null);
             putIfPresent(values, "nums", row.has("nums") ? row.getList("nums", Int32Type.instance) : null);
             rows.add(new Row(row.getString("id") + (hasClusterings ? "/" + row.getInt("c") : ""), values));
         }
         return rows;
+    }
+
+    @Nullable
+    private static Map<String, Integer> withValues(Map<String, Integer> map)
+    {
+        Map<String, Integer> all = new TreeMap<>(map);
+        all.values().removeIf(Objects::isNull);
+        return all.isEmpty() ? null : all;
     }
 
     private static void putIfPresent(Map<String, Object> values, String column, @Nullable Object value)
@@ -553,7 +571,7 @@ public class RandomRowIndexTest extends JsonIndexTester
         }
         if (kind == 2)
         {
-            String path = anyOf("dept", "title", "price", "size", "sold", "ok", "tags", "attr", "attr.h", "nums");
+            String path = anyOf("dept", "title", "price", "size", "sold", "ok", "tags", "attr", "attr.h", "nums", "fixed", "fixed.w", "pair.1", "deep.a", "deep.a.w");
             boolean exists = random.nextBoolean();
             return new Condition("{\"" + path + "\": {\"$exists\": " + exists + "}}", row -> row.has(path) == exists, row -> row.has(path) != exists);
         }
@@ -614,10 +632,10 @@ public class RandomRowIndexTest extends JsonIndexTester
 
     private Object anyValue(String path)
     {
-        if (path.startsWith("attr.") || path.equals("nums.0"))
-            return random.nextInt(4);
         if (path.equals("tags.0"))
             return anyOf("x", "y", "z");
+        if (path.contains("."))
+            return random.nextInt(4);
         for (Map.Entry<String, Object[]> column : COLUMNS.entrySet())
         {
             if (name(column.getKey()).equals(path))
@@ -660,7 +678,7 @@ public class RandomRowIndexTest extends JsonIndexTester
         if (value instanceof List)
             return value.toString();
         if (value instanceof Map)
-            return ((Map<?, ?>) value).entrySet().stream().map(entry -> literal(entry.getKey()) + ": " + entry.getValue()).collect(Collectors.joining(", ", "{", "}"));
+            return ((Map<?, ?>) value).entrySet().stream().map(entry -> literal(entry.getKey()) + ": " + literal(entry.getValue())).collect(Collectors.joining(", ", "{", "}"));
         return value.toString();
     }
 
@@ -683,15 +701,15 @@ public class RandomRowIndexTest extends JsonIndexTester
         @Nullable
         private Object get(String path)
         {
-            int dot = path.indexOf('.');
-            if (dot < 0)
-                return values.get(path);
-            if (path.equals("tags.0"))
-                return has("tags") ? ((TreeSet<?>) get("tags")).first() : null;
-            if (path.equals("nums.0"))
-                return has("nums") ? ((List<?>) get("nums")).get(0) : null;
-            Map<?, ?> map = (Map<?, ?>) values.get(path.substring(0, dot));
-            return map == null ? null : map.get(path.substring(dot + 1));
+            Object value = values;
+            for (String name : path.split("\\."))
+            {
+                if (value instanceof Map)
+                    value = ((Map<?, ?>) value).get(name);
+                else if (value != null)
+                    value = Iterables.get((Collection<?>) value, Integer.parseInt(name), null);
+            }
+            return value;
         }
 
         private boolean has(String path)
