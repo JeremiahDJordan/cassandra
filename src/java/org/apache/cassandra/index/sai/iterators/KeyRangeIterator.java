@@ -121,6 +121,31 @@ public abstract class KeyRangeIterator extends AbstractGuavaIterator<PrimaryKey>
     protected abstract void performSkipTo(PrimaryKey nextKey);
 
     /**
+     * Whether this iterator supports point-membership probing via {@link #containsKeys} without materializing
+     * its full key stream.
+     */
+    public boolean supportsContains()
+    {
+        return false;
+    }
+
+    /**
+     * Whether {@code key} can be probed with {@link #containsKeys}.
+     */
+    public boolean canProbeKey(PrimaryKey key)
+    {
+        return false;
+    }
+
+    /**
+     * Tests membership of sorted {@code keys[0..count)} and writes results into {@code matches[0..count)}.
+     */
+    public void containsKeys(PrimaryKey[] keys, int count, boolean[] matches)
+    {
+        throw new UnsupportedOperationException();
+    }
+
+    /**
      * Whether a skip to the given key goes past the target of a previous skip. A key without clustering (e.g. a static
      * key) compares equal to every key of its partition, and a token only key to every key with its token: of two such
      * equal keys, the more specific one is past the other.

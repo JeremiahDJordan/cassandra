@@ -16,6 +16,9 @@
 
 package org.apache.cassandra.index.sai.memory;
 
+import java.io.IOException;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
 import java.util.BitSet;
@@ -31,12 +34,20 @@ import org.slf4j.LoggerFactory;
 
 import io.netty.util.concurrent.FastThreadLocal;
 import org.agrona.collections.Int2IntHashMap;
-import org.agrona.collections.Object2IntHashMap;
 import org.apache.cassandra.cql3.LikePatterns;
 import org.apache.cassandra.db.Clustering;
+import org.apache.cassandra.db.ClusteringComparator;
+import org.apache.cassandra.db.DataRange;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.PartitionPosition;
+import org.apache.cassandra.db.Slices;
+import org.apache.cassandra.db.filter.ClusteringIndexSliceFilter;
+import org.apache.cassandra.db.filter.ColumnFilter;
+import org.apache.cassandra.db.memtable.Memtable;
+import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.db.rows.Row;
+import org.apache.cassandra.db.rows.Unfiltered;
+import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.index.json.text.MemoryText;
 import org.apache.cassandra.index.json.text.RowIterator;
@@ -49,6 +60,9 @@ import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
 import org.apache.cassandra.index.sai.utils.BM25Utils;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
+import org.apache.cassandra.io.sstable.SSTableReadsListener;
+import org.apache.cassandra.io.util.FileUtils;
+import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.ByteArrayUtil;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.NoSpamLogger;
@@ -75,9 +89,21 @@ final class CompactTextShard
     private static final long INT_PAGE_BYTES = ObjectSizes.sizeOfArray(new int[PAGE_SIZE]);
     private static final long INT_ARRAY_HEADER_BYTES = ObjectSizes.sizeOfArray(new int[0]);
 
-    private static final int INITIAL_PK_TABLE_SIZE = 64;
+    private static final int FIRST_PK_TABLE_SIZE = 64;
+    private static final int PK_PAGE_SHIFT = 12;
+    private static final int PK_PAGE_SIZE = 1 << PK_PAGE_SHIFT;
+    private static final int PK_PAGE_MASK = PK_PAGE_SIZE - 1;
+    private static final int PK_ROW_BITS = 28;
+    private static final int PK_ROW_MASK = (1 << PK_ROW_BITS) - 1;
+    private static final int PK_TOMBSTONE = Integer.MIN_VALUE;
     private static final int MAX_COUNTED_TERMS = 256;
     private static final int MAX_COUNTED_ROWS = 4096;
+    private static final int MIN_PROBE_POSTINGS = 256;
+    private static final int DENSE_WORD_DIVISOR = 16;
+    private static final int PROBE_WALK_BATCH_SIZE = 48;
+    private static final int MAX_PROBE_VISITED_ROWS = 512;
+    private static final ClusteringIndexSliceFilter ALL_CLUSTERINGS = new ClusteringIndexSliceFilter(Slices.ALL, false);
+    private static final VarHandle INTS = MethodHandles.arrayElementVarHandle(int[].class);
 
     private static final FastThreadLocal<WordCollector> COLLECTOR = new FastThreadLocal<>();
 
@@ -85,6 +111,8 @@ final class CompactTextShard
     private final Version version;
     private final PrimaryKey.Factory keyFactory;
     private final AbstractBounds<PartitionPosition> keyBounds;
+    private final ColumnFilter memtableColumns;
+    private final ClusteringComparator clusteringComparator;
 
     private volatile MemoryText text;
 
@@ -96,10 +124,15 @@ final class CompactTextShard
     // (nextRow + 1) at which the row was superseded or deleted; a snapshot sees the row iff state == 0 || state > visibleRows.
     private volatile int[][] supersededPages;
 
-    // Guarded by MemoryText monitor (accessed inside beforeVisible callbacks).
-    // PrimaryKey hashing stays consistent per live row because BTreeRow.mergeWith keeps existing clustering bytes
-    // on skip-list memtables and trie memtables decode canonical bytes from the trie path.
-    private final Object2IntHashMap<PrimaryKey> pkToRow = new Object2IntHashMap<>(INITIAL_PK_TABLE_SIZE, 0.5f, -1);
+    // Lock-free readable open-addressing PrimaryKey to memRowId table, mutated only under the MemoryText monitor.
+    // Slot encoding is 0 for empty, PK_TOMBSTONE for deleted, or (top 4 hash bits | (rowId + 1)) for live entries.
+    // Published tables are never mutated after replacement during rehash, and removals write PK_TOMBSTONE so
+    // concurrent probes never terminate early. PrimaryKey hashing stays consistent per live row because
+    // BTreeRow.mergeWith keeps existing clustering bytes on skip-list memtables and trie memtables decode canonical
+    // bytes from the trie path.
+    private volatile int[][] pkTable = { new int[FIRST_PK_TABLE_SIZE] };
+    private int pkTableLive;
+    private int pkTableOccupied;
     private DecoratedKey lastPartitionKey;
     private volatile int liveRowCount;
     private volatile long totalTermCount;
@@ -117,6 +150,11 @@ final class CompactTextShard
         this.version = version;
         this.keyFactory = keyFactory;
         this.keyBounds = keyBounds;
+        TableMetadata metadata = indexContext.columnFamilyStore().metadata();
+        this.memtableColumns = ColumnFilter.selectionBuilder()
+                                           .addAll(metadata.regularColumns())
+                                           .build();
+        this.clusteringComparator = metadata.comparator;
     }
 
     AbstractBounds<PartitionPosition> keyBounds()
@@ -203,16 +241,163 @@ final class CompactTextShard
             if (current == null)
             {
                 current = MemoryText.forSinglePath((int) IndexContext.MAX_ON_DISK_TERM_SIZE);
-                fixedBytes += pkMapBytes(pkToRow.capacity());
+                fixedBytes += pkTableBytes(pkTable);
                 text = current;
             }
             return current;
         }
     }
 
-    private static long pkMapBytes(int capacity)
+    private static int pkTableSize(int[][] places)
     {
-        return ObjectSizes.sizeOfReferenceArray(capacity) + INT_ARRAY_HEADER_BYTES + (long) capacity * Integer.BYTES;
+        return places.length == 1 ? places[0].length : places.length << PK_PAGE_SHIFT;
+    }
+
+    private static long pkTableBytes(int[][] places)
+    {
+        if (places.length == 1)
+            return ObjectSizes.sizeOfReferenceArray(1) + INT_ARRAY_HEADER_BYTES + (long) places[0].length * Integer.BYTES;
+        return ObjectSizes.sizeOfReferenceArray(places.length)
+               + (long) places.length * (INT_ARRAY_HEADER_BYTES + ((long) PK_PAGE_SIZE * Integer.BYTES));
+    }
+
+    private static int mixHash(int hash)
+    {
+        hash ^= hash >>> 16;
+        hash *= 0x85ebca6b;
+        hash ^= hash >>> 13;
+        return hash;
+    }
+
+    /**
+     * Lock-free lookup of the newest row ID recorded for {@code key}, or -1 if absent or deleted.
+     */
+    int findRow(PrimaryKey key)
+    {
+        int[][] places = pkTable;
+        int mask = pkTableSize(places) - 1;
+        int hash = mixHash(key.hashCode());
+        int topBits = hash & ~PK_ROW_MASK;
+        int place = hash & mask;
+        for (int probes = 0; probes <= mask; probes++)
+        {
+            int entry = (int) INTS.getAcquire(places[place >>> PK_PAGE_SHIFT], place & PK_PAGE_MASK);
+            if (entry == 0)
+                return -1;
+            int rowPlusOne = entry & PK_ROW_MASK;
+            if (rowPlusOne != 0 && (entry & ~PK_ROW_MASK) == topBits)
+            {
+                int rowId = rowPlusOne - 1;
+                if (primaryKey(rowId).compareTo(key) == 0)
+                    return rowId;
+            }
+            place = (place + 1) & mask;
+        }
+        return -1;
+    }
+
+    // Must be called under the MemoryText monitor. Returns existing slot index or -1 if absent.
+    private int findPkSlotForWrite(PrimaryKey key, int hash)
+    {
+        int[][] places = pkTable;
+        int mask = pkTableSize(places) - 1;
+        int topBits = hash & ~PK_ROW_MASK;
+        int place = hash & mask;
+        for (int probes = 0; probes <= mask; probes++)
+        {
+            int entry = places[place >>> PK_PAGE_SHIFT][place & PK_PAGE_MASK];
+            if (entry == 0)
+                return -1;
+            int rowPlusOne = entry & PK_ROW_MASK;
+            if (rowPlusOne != 0 && (entry & ~PK_ROW_MASK) == topBits)
+            {
+                if (primaryKey(rowPlusOne - 1).compareTo(key) == 0)
+                    return place;
+            }
+            place = (place + 1) & mask;
+        }
+        return -1;
+    }
+
+    // Must be called under the MemoryText monitor after primaryKeys[newRowId] is stored.
+    private void writePkSlot(int hash, int existingSlot, int newRowId)
+    {
+        if (newRowId >= PK_ROW_MASK)
+            throw new IllegalStateException("Compact text shard row limit exceeded (" + newRowId + ')');
+        int entry = (hash & ~PK_ROW_MASK) | (newRowId + 1);
+        if (existingSlot >= 0)
+        {
+            int[][] places = pkTable;
+            INTS.setRelease(places[existingSlot >>> PK_PAGE_SHIFT], existingSlot & PK_PAGE_MASK, entry);
+            return;
+        }
+        if (2 * (pkTableOccupied + 1) >= pkTableSize(pkTable))
+            rehashPkTable();
+        int[][] places = pkTable;
+        int mask = pkTableSize(places) - 1;
+        int place = hash & mask;
+        while (true)
+        {
+            int existing = places[place >>> PK_PAGE_SHIFT][place & PK_PAGE_MASK];
+            if (existing == 0 || existing == PK_TOMBSTONE)
+            {
+                INTS.setRelease(places[place >>> PK_PAGE_SHIFT], place & PK_PAGE_MASK, entry);
+                pkTableLive++;
+                if (existing == 0)
+                    pkTableOccupied++;
+                return;
+            }
+            place = (place + 1) & mask;
+        }
+    }
+
+    // Allocates a fresh table without mutating the previously published table so concurrent readers stay valid.
+    private void rehashPkTable()
+    {
+        int[][] oldPlaces = pkTable;
+        int oldSize = pkTableSize(oldPlaces);
+        int newSize = 4 * (pkTableLive + 1) >= oldSize ? oldSize * 2 : oldSize;
+        int[][] fresh = newSize <= PK_PAGE_SIZE ? new int[1][newSize] : new int[newSize >>> PK_PAGE_SHIFT][PK_PAGE_SIZE];
+        int newMask = newSize - 1;
+        int copied = 0;
+
+        for (int p = 0; p < oldPlaces.length; p++)
+        {
+            int[] page = oldPlaces[p];
+            for (int i = 0; i < page.length; i++)
+            {
+                int entry = page[i];
+                int rowPlusOne = entry & PK_ROW_MASK;
+                if (rowPlusOne == 0)
+                    continue;
+                int hash = mixHash(primaryKey(rowPlusOne - 1).hashCode());
+                int place = hash & newMask;
+                while (fresh[place >>> PK_PAGE_SHIFT][place & PK_PAGE_MASK] != 0)
+                    place = (place + 1) & newMask;
+                fresh[place >>> PK_PAGE_SHIFT][place & PK_PAGE_MASK] = entry;
+                copied++;
+            }
+        }
+
+        fixedBytes += pkTableBytes(fresh) - pkTableBytes(oldPlaces);
+        pkTableLive = copied;
+        pkTableOccupied = copied;
+        pkTable = fresh;
+    }
+
+    // Must be called under the MemoryText monitor. Writes PK_TOMBSTONE so concurrent probes keep scanning.
+    private int removePkRow(PrimaryKey key)
+    {
+        int hash = mixHash(key.hashCode());
+        int slot = findPkSlotForWrite(key, hash);
+        if (slot < 0)
+            return -1;
+        int[][] places = pkTable;
+        int entry = places[slot >>> PK_PAGE_SHIFT][slot & PK_PAGE_MASK];
+        int oldRowId = (entry & PK_ROW_MASK) - 1;
+        INTS.setRelease(places[slot >>> PK_PAGE_SHIFT], slot & PK_PAGE_MASK, PK_TOMBSTONE);
+        pkTableLive--;
+        return oldRowId;
     }
 
     void addOrUpdate(DecoratedKey key,
@@ -222,6 +407,7 @@ final class CompactTextShard
                      @Nullable Row row)
     {
         PrimaryKey primaryKey = keyFactory.create(key, clustering);
+        int pkHash = mixHash(primaryKey.hashCode());
         ByteBuffer rowValue = value;
         ByteBuffer indexValue = indexContext.asIndexTerm(value, version);
 
@@ -232,14 +418,13 @@ final class CompactTextShard
             int docLength = analyzeIntoCollector(key, indexValue, rowValue, row, collector);
             target = getOrCreateText();
             target.addSinglePath(collector, newRowId -> {
-                int oldCap = pkToRow.capacity();
-                int oldRowId = pkToRow.put(primaryKey, newRowId);
-                int newCap = pkToRow.capacity();
-                if (newCap != oldCap)
-                    fixedBytes += pkMapBytes(newCap) - pkMapBytes(oldCap);
-
+                int existingSlot = findPkSlotForWrite(primaryKey, pkHash);
+                int oldRowId = existingSlot >= 0
+                               ? (pkTable[existingSlot >>> PK_PAGE_SHIFT][existingSlot & PK_PAGE_MASK] & PK_ROW_MASK) - 1
+                               : -1;
                 PrimaryKey storedPk = oldRowId >= 0 ? primaryKey(oldRowId) : primaryKey;
                 storePrimaryKeyAndDocLength(newRowId, storedPk, docLength);
+                writePkSlot(pkHash, existingSlot, newRowId);
                 if (oldRowId >= 0)
                 {
                     setSupersededAt(oldRowId, newRowId + 1);
@@ -281,7 +466,7 @@ final class CompactTextShard
         {
             // Advance a watermark row so readers that began before this deletion keep a consistent snapshot.
             target.addSinglePath(null, deleteRowId -> {
-                int oldRowId = pkToRow.removeKey(primaryKey);
+                int oldRowId = removePkRow(primaryKey);
                 if (oldRowId >= 0)
                 {
                     setSupersededAt(oldRowId, deleteRowId + 1);
@@ -382,22 +567,32 @@ final class CompactTextShard
             pkPages = Arrays.copyOf(pkPages, Math.max(page + 1, 2 * pkPages.length));
         if (pkPages[page] == null)
         {
-            pkPages[page] = new PrimaryKey[PAGE_SIZE];
+            PrimaryKey[] fresh = new PrimaryKey[PAGE_SIZE];
+            fresh[slot] = pk;
+            pkPages[page] = fresh;
             primaryKeys = pkPages;
             fixedBytes += PK_PAGE_BYTES;
         }
-        pkPages[page][slot] = pk;
+        else
+        {
+            pkPages[page][slot] = pk;
+        }
 
         int[][] lenPages = docLengths;
         if (page >= lenPages.length)
             lenPages = Arrays.copyOf(lenPages, Math.max(page + 1, 2 * lenPages.length));
         if (lenPages[page] == null)
         {
-            lenPages[page] = new int[PAGE_SIZE];
+            int[] fresh = new int[PAGE_SIZE];
+            fresh[slot] = docLength;
+            lenPages[page] = fresh;
             docLengths = lenPages;
             fixedBytes += INT_PAGE_BYTES;
         }
-        lenPages[page][slot] = docLength;
+        else
+        {
+            lenPages[page][slot] = docLength;
+        }
     }
 
     private void setSupersededAt(int rowId, int watermark)
@@ -441,7 +636,13 @@ final class CompactTextShard
             onHeapAllocationsTracker.accept(delta);
     }
 
-    KeyRangeIterator searchExact(@Nullable QueryContext queryContext, byte[] termBytes, AbstractBounds<PartitionPosition> keyRange)
+    KeyRangeIterator searchExact(@Nullable QueryContext queryContext,
+                                 @Nullable Memtable memtable,
+                                 byte[] termBytes,
+                                 AbstractBounds<PartitionPosition> keyRange,
+                                 boolean canProbePrimaryKeys,
+                                 int maxVisitedOverride,
+                                 int partCount)
     {
         MemoryText current = text;
         if (current == null)
@@ -451,6 +652,40 @@ final class CompactTextShard
         if (visibleRows == 0)
             return KeyRangeIterator.empty();
 
+        MemoryText.Rows rows = current.rowsOf(0, termBytes, visibleRows);
+        if (rows == null)
+            return KeyRangeIterator.empty();
+
+        int expected = Math.min(rows.expectedRows(), visibleRows);
+        long memtableTotalRows = memtable == null ? 0L : Math.max(memtable.partitionCount(), Memtable.estimateRowCount(memtable));
+        long shardTotalRows = Math.max(liveRowCount, (memtableTotalRows + partCount - 1L) / Math.max(1, partCount));
+        boolean useWalk = canProbePrimaryKeys && memtable != null && memtable.partitionCount() > 0L
+                          && (maxVisitedOverride >= 0
+                              || (expected >= MIN_PROBE_POSTINGS && (long) expected * DENSE_WORD_DIVISOR >= shardTotalRows));
+        if (useWalk)
+        {
+            AbstractBounds<PartitionPosition> effectiveRange = intersectBounds(keyBounds, keyRange);
+            if (effectiveRange == null)
+                return KeyRangeIterator.empty();
+            int budget = maxVisitedOverride >= 0 ? maxVisitedOverride : Math.min(MAX_PROBE_VISITED_ROWS, Math.max(PROBE_WALK_BATCH_SIZE, expected / 4));
+            PrimaryKey minKey = keyFactory.createTokenOnly(effectiveRange.left.getToken());
+            PrimaryKey maxKey = keyFactory.createTokenOnly(effectiveRange.right.isMinimum()
+                                                           ? keyBounds.right.getToken()
+                                                           : effectiveRange.right.getToken());
+            return new MemtableProbeKeyRangeIterator(queryContext, memtable, current, termBytes, visibleRows, effectiveRange, minKey, maxKey, expected, budget);
+        }
+
+        return searchExactBucketed(queryContext, current, visibleRows, termBytes, keyRange, null, null);
+    }
+
+    KeyRangeIterator searchExactBucketed(@Nullable QueryContext queryContext,
+                                         MemoryText current,
+                                         int visibleRows,
+                                         byte[] termBytes,
+                                         AbstractBounds<PartitionPosition> keyRange,
+                                         @Nullable PrimaryKey exclusiveAfter,
+                                         @Nullable PrimaryKey inclusiveFrom)
+    {
         MemoryText.Rows rows = current.rowsOf(0, termBytes, visibleRows);
         if (rows == null)
             return KeyRangeIterator.empty();
@@ -469,12 +704,454 @@ final class CompactTextShard
             PrimaryKey pk = primaryKey(memRow);
             if (!unbounded && !keyRange.contains(pk.partitionKey()))
                 continue;
+            if (exclusiveAfter != null && pk.compareTo(exclusiveAfter) <= 0)
+                continue;
+            if (inclusiveFrom != null && pk.compareTo(inclusiveFrom) < 0)
+                continue;
             if (count == matched.length)
                 matched = Arrays.copyOf(matched, matched.length * 2);
             matched[count++] = pk;
         }
 
         return CompactTextMemtableIndex.BucketedKeyRangeIterator.create(queryContext, matched, count);
+    }
+
+    void containsExactBatch(@Nullable QueryContext queryContext,
+                            byte[] termBytes,
+                            AbstractBounds<PartitionPosition> keyRange,
+                            PrimaryKey[] keys,
+                            int from,
+                            int to,
+                            boolean[] matches)
+    {
+        MemoryText current = text;
+        if (current == null)
+            return;
+        int visibleRows = current.rows();
+        if (visibleRows == 0)
+            return;
+        int len = to - from;
+        if (len <= 0)
+            return;
+
+        boolean unbounded = keyRange.left.isMinimum() && keyRange.right.isMinimum();
+        int[] probeRowIds = new int[len];
+        int[] probeKeyIdx = new int[len];
+        int probeCount = 0;
+
+        for (int i = from; i < to; i++)
+        {
+            PrimaryKey pk = keys[i];
+            if (!unbounded && !keyRange.contains(pk.partitionKey()))
+                continue;
+            int rowId = findRow(pk);
+            if (rowId < 0)
+                continue;
+            if (rowId >= visibleRows)
+            {
+                // Row was updated after this snapshot; include as conservative candidate for live-row verification.
+                matches[i] = true;
+                continue;
+            }
+            if (isLive(rowId, visibleRows))
+            {
+                probeRowIds[probeCount] = rowId;
+                probeKeyIdx[probeCount] = i;
+                probeCount++;
+            }
+        }
+
+        if (probeCount == 0)
+            return;
+
+        sortRowIdPairs(probeRowIds, probeKeyIdx, probeCount);
+        MemoryText.Rows cursor = current.rowsOf(0, termBytes, visibleRows);
+        if (cursor == null)
+            return;
+        for (int i = 0; i < probeCount; i++)
+        {
+            if (queryContext != null)
+                queryContext.checkpointPeriodically(i);
+            int targetRow = probeRowIds[i];
+            if (cursor.advance(targetRow) == targetRow)
+                matches[probeKeyIdx[i]] = true;
+        }
+    }
+
+    private static void sortRowIdPairs(int[] rowIds, int[] keyIdx, int count)
+    {
+        for (int i = 1; i < count; i++)
+        {
+            int r = rowIds[i];
+            int k = keyIdx[i];
+            int j = i - 1;
+            while (j >= 0 && rowIds[j] > r)
+            {
+                rowIds[j + 1] = rowIds[j];
+                keyIdx[j + 1] = keyIdx[j];
+                j--;
+            }
+            rowIds[j + 1] = r;
+            keyIdx[j + 1] = k;
+        }
+    }
+
+    @Nullable
+    static AbstractBounds<PartitionPosition> intersectBounds(AbstractBounds<PartitionPosition> a,
+                                                             AbstractBounds<PartitionPosition> b)
+    {
+        PartitionPosition left;
+        boolean inclLeft;
+        int leftCmp = a.left.compareTo(b.left);
+        if (leftCmp > 0)
+        {
+            left = a.left;
+            inclLeft = a.inclusiveLeft();
+        }
+        else if (leftCmp < 0)
+        {
+            left = b.left;
+            inclLeft = b.inclusiveLeft();
+        }
+        else
+        {
+            left = a.left;
+            inclLeft = a.inclusiveLeft() && b.inclusiveLeft();
+        }
+
+        PartitionPosition right;
+        boolean inclRight;
+        if (a.right.isMinimum())
+        {
+            right = b.right;
+            inclRight = b.inclusiveRight();
+        }
+        else if (b.right.isMinimum())
+        {
+            right = a.right;
+            inclRight = a.inclusiveRight();
+        }
+        else
+        {
+            int rightCmp = a.right.compareTo(b.right);
+            if (rightCmp < 0)
+            {
+                right = a.right;
+                inclRight = a.inclusiveRight();
+            }
+            else if (rightCmp > 0)
+            {
+                right = b.right;
+                inclRight = b.inclusiveRight();
+            }
+            else
+            {
+                right = a.right;
+                inclRight = a.inclusiveRight() && b.inclusiveRight();
+            }
+        }
+
+        if (!right.isMinimum())
+        {
+            int cmp = left.compareTo(right);
+            if (cmp > 0 || (cmp == 0 && !(inclLeft && inclRight)))
+                return null;
+        }
+        return AbstractBounds.bounds(left, inclLeft, right, inclRight);
+    }
+
+    private final class MemtableProbeKeyRangeIterator extends KeyRangeIterator
+    {
+        @Nullable
+        private final QueryContext queryContext;
+        private final Memtable memtable;
+        private final MemoryText current;
+        private final byte[] termBytes;
+        private final int visibleRows;
+        private final AbstractBounds<PartitionPosition> effectiveRange;
+        private final int maxVisitedRows;
+
+        private final PrimaryKey[] batchKeys = new PrimaryKey[PROBE_WALK_BATCH_SIZE];
+        private final boolean[] batchMatched = new boolean[PROBE_WALK_BATCH_SIZE];
+        private final int[] probeRowIds = new int[PROBE_WALK_BATCH_SIZE];
+        private final int[] probeKeyIdx = new int[PROBE_WALK_BATCH_SIZE];
+        private final PrimaryKey[] readyKeys = new PrimaryKey[PROBE_WALK_BATCH_SIZE];
+        private int readyPos;
+        private int readyLen;
+
+        private UnfilteredPartitionIterator partitionIter;
+        private UnfilteredRowIterator currentPartition;
+        private DecoratedKey currentPartitionKey;
+        private boolean partitionOpened;
+        private boolean partitionExhausted;
+        private int visitedRows;
+        private PrimaryKey lastCheckedKey;
+        private PrimaryKey skipTarget;
+        private KeyRangeIterator fallback;
+
+        private MemtableProbeKeyRangeIterator(@Nullable QueryContext queryContext,
+                                              Memtable memtable,
+                                              MemoryText current,
+                                              byte[] termBytes,
+                                              int visibleRows,
+                                              AbstractBounds<PartitionPosition> effectiveRange,
+                                              PrimaryKey minKey,
+                                              PrimaryKey maxKey,
+                                              long expectedCount,
+                                              int maxVisitedRows)
+        {
+            super(minKey, maxKey, expectedCount);
+            this.queryContext = queryContext;
+            this.memtable = memtable;
+            this.current = current;
+            this.termBytes = termBytes;
+            this.visibleRows = visibleRows;
+            this.effectiveRange = effectiveRange;
+            this.maxVisitedRows = maxVisitedRows;
+        }
+
+        @Override
+        protected PrimaryKey computeNext()
+        {
+            if (fallback != null)
+                return fallback.hasNext() ? fallback.next() : endOfData();
+            if (readyPos < readyLen)
+                return readyKeys[readyPos++];
+            fillBatch();
+            if (fallback != null)
+                return fallback.hasNext() ? fallback.next() : endOfData();
+            if (readyPos < readyLen)
+                return readyKeys[readyPos++];
+            return endOfData();
+        }
+
+        @Override
+        protected void performSkipTo(PrimaryKey nextKey)
+        {
+            if (fallback != null)
+            {
+                fallback.skipTo(nextKey);
+                return;
+            }
+            if (lastCheckedKey != null && lastCheckedKey.compareTo(nextKey) >= 0)
+            {
+                while (readyPos < readyLen && readyKeys[readyPos].compareTo(nextKey) < 0)
+                    readyPos++;
+                return;
+            }
+            if (skipTarget != null && !isPastSkipTarget(nextKey, skipTarget))
+                return;
+            while (readyPos < readyLen && readyKeys[readyPos].compareTo(nextKey) < 0)
+                readyPos++;
+            if (readyPos < readyLen)
+            {
+                skipTarget = nextKey;
+                return;
+            }
+            readyPos = 0;
+            readyLen = 0;
+            skipTarget = nextKey;
+            closePartitionIterators();
+            partitionOpened = false;
+            partitionExhausted = false;
+        }
+
+        private void fillBatch()
+        {
+            while (true)
+            {
+                if (visitedRows >= maxVisitedRows)
+                {
+                    switchToFallback();
+                    return;
+                }
+                if (!partitionOpened)
+                    openPartitionIterator();
+                if (partitionExhausted)
+                    return;
+
+                if (queryContext != null)
+                    queryContext.checkpoint();
+                int remainingBudget = maxVisitedRows - visitedRows;
+                int maxBatch = Math.min(PROBE_WALK_BATCH_SIZE, remainingBudget);
+                int batchLen = 0;
+                int probeCount = 0;
+                int visitedInBatch = 0;
+
+                while (visitedInBatch < maxBatch)
+                {
+                    if (queryContext != null && visitedRows > 0 && (visitedRows & 63) == 0)
+                        queryContext.checkpoint();
+                    PrimaryKey pk;
+                    if (clusteringComparator.size() == 0)
+                    {
+                        if (partitionIter == null || !partitionIter.hasNext())
+                        {
+                            partitionExhausted = true;
+                            closePartitionIterators();
+                            break;
+                        }
+                        UnfilteredRowIterator partition = partitionIter.next();
+                        DecoratedKey dk = partition.partitionKey();
+                        FileUtils.closeQuietly(partition);
+                        visitedRows++;
+                        visitedInBatch++;
+                        pk = keyFactory.create(dk, Clustering.EMPTY);
+                    }
+                    else
+                    {
+                        if (currentPartition == null || !currentPartition.hasNext())
+                        {
+                            if (currentPartition != null)
+                            {
+                                FileUtils.closeQuietly(currentPartition);
+                                currentPartition = null;
+                                currentPartitionKey = null;
+                            }
+                            if (partitionIter == null || !partitionIter.hasNext())
+                            {
+                                partitionExhausted = true;
+                                closePartitionIterators();
+                                break;
+                            }
+                            currentPartition = partitionIter.next();
+                            currentPartitionKey = currentPartition.partitionKey();
+                            if (!currentPartition.hasNext())
+                            {
+                                // Count empty, tombstone-only, and static-only partitions against the walk budget.
+                                FileUtils.closeQuietly(currentPartition);
+                                currentPartition = null;
+                                currentPartitionKey = null;
+                                visitedRows++;
+                                visitedInBatch++;
+                                continue;
+                            }
+                        }
+                        Unfiltered unfiltered = currentPartition.next();
+                        visitedRows++;
+                        visitedInBatch++;
+                        if (!unfiltered.isRow())
+                            continue;
+                        pk = keyFactory.create(currentPartitionKey, ((Row) unfiltered).clustering());
+                    }
+
+                    if (skipTarget != null && pk.compareTo(skipTarget) < 0)
+                        continue;
+                    lastCheckedKey = pk;
+
+                    int rowId = findRow(pk);
+                    if (rowId < 0)
+                        continue;
+                    if (rowId >= visibleRows)
+                    {
+                        // Updated after this snapshot; retain as conservative candidate for live-row check.
+                        batchKeys[batchLen] = pk;
+                        batchMatched[batchLen] = true;
+                        batchLen++;
+                    }
+                    else if (isLive(rowId, visibleRows))
+                    {
+                        batchKeys[batchLen] = pk;
+                        batchMatched[batchLen] = false;
+                        probeRowIds[probeCount] = rowId;
+                        probeKeyIdx[probeCount] = batchLen;
+                        probeCount++;
+                        batchLen++;
+                    }
+                }
+
+                if (probeCount > 0)
+                {
+                    sortRowIdPairs(probeRowIds, probeKeyIdx, probeCount);
+                    MemoryText.Rows cursor = current.rowsOf(0, termBytes, visibleRows);
+                    if (cursor != null)
+                    {
+                        for (int i = 0; i < probeCount; i++)
+                        {
+                            int targetRow = probeRowIds[i];
+                            if (cursor.advance(targetRow) == targetRow)
+                                batchMatched[probeKeyIdx[i]] = true;
+                        }
+                    }
+                }
+
+                readyPos = 0;
+                readyLen = 0;
+                for (int i = 0; i < batchLen; i++)
+                {
+                    if (batchMatched[i])
+                        readyKeys[readyLen++] = batchKeys[i];
+                }
+                if (readyLen > 0)
+                    return;
+                if (partitionExhausted)
+                    return;
+            }
+        }
+
+        private void openPartitionIterator()
+        {
+            partitionOpened = true;
+            AbstractBounds<PartitionPosition> scanBounds = effectiveRange;
+            if (skipTarget != null)
+            {
+                PartitionPosition startPos = skipTarget.isTokenOnly()
+                                             ? skipTarget.token().minKeyBound()
+                                             : skipTarget.partitionKey();
+                if (!effectiveRange.right.isMinimum())
+                {
+                    int rightCmp = startPos.compareTo(effectiveRange.right);
+                    if (rightCmp > 0 || (rightCmp == 0 && !effectiveRange.inclusiveRight()))
+                    {
+                        partitionExhausted = true;
+                        return;
+                    }
+                }
+                int leftCmp = startPos.compareTo(effectiveRange.left);
+                if (leftCmp > 0)
+                    scanBounds = AbstractBounds.bounds(startPos, true, effectiveRange.right, effectiveRange.inclusiveRight());
+            }
+
+            DataRange range = new DataRange(scanBounds, ALL_CLUSTERINGS);
+            if (skipTarget != null
+                && skipTarget.hasClustering()
+                && scanBounds.inclusiveLeft()
+                && scanBounds.left instanceof DecoratedKey
+                && scanBounds.left.equals(skipTarget.partitionKey()))
+            {
+                range = range.forPaging(scanBounds, clusteringComparator, skipTarget.clustering(), true);
+            }
+            partitionIter = memtable.partitionIterator(memtableColumns, range, SSTableReadsListener.NOOP_LISTENER);
+        }
+
+        private void switchToFallback()
+        {
+            closePartitionIterators();
+            fallback = searchExactBucketed(queryContext, current, visibleRows, termBytes, effectiveRange, lastCheckedKey, skipTarget);
+        }
+
+        private void closePartitionIterators()
+        {
+            if (currentPartition != null)
+            {
+                FileUtils.closeQuietly(currentPartition);
+                currentPartition = null;
+                currentPartitionKey = null;
+            }
+            if (partitionIter != null)
+            {
+                FileUtils.closeQuietly(partitionIter);
+                partitionIter = null;
+            }
+        }
+
+        @Override
+        public void close() throws IOException
+        {
+            closePartitionIterators();
+            if (fallback != null)
+                FileUtils.closeQuietly(fallback);
+        }
     }
 
     KeyRangeIterator searchWords(@Nullable QueryContext queryContext,

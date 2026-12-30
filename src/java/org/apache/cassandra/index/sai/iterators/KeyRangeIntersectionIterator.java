@@ -54,11 +54,25 @@ public class KeyRangeIntersectionIterator extends KeyRangeIterator
                                   CassandraRelevantProperties.SAI_INTERSECTION_CLAUSE_LIMIT.getInt()));
     }
 
+    private static final int PROBE_BATCH_SIZE = 32;
+    private static final long MIN_PROBE_MAX_KEYS = 256L;
+    private static final int PROBE_BUDGET_DIVISOR = 8;
+    private static final long MAX_PROBE_BUDGET = 4096L;
+
     public final List<KeyRangeIterator> ranges;
     private final int[] rangeStats;
     @Nullable
     private final QueryContext queryContext;
     private int skips;
+    private boolean probeMode;
+    private long probeBudget;
+    private long probedKeys;
+    private PrimaryKey pendingSkipTarget;
+    private PrimaryKey[] probeBatch;
+    private boolean[] probeMatches;
+    private PrimaryKey[] probeHits;
+    private int probeHitPos;
+    private int probeHitLen;
 
     private KeyRangeIntersectionIterator(KeyRangeIterator.Builder.Statistics statistics,
                                          List<KeyRangeIterator> ranges,
@@ -68,10 +82,53 @@ public class KeyRangeIntersectionIterator extends KeyRangeIterator
         this.ranges = ranges;
         this.rangeStats = new int[ranges.size()];
         this.queryContext = queryContext;
+        if (ranges.size() == 2)
+        {
+            KeyRangeIterator a = ranges.get(0);
+            KeyRangeIterator b = ranges.get(1);
+            if (b.supportsContains() && b.getMaxKeys() > MIN_PROBE_MAX_KEYS && b.getMaxKeys() >= a.getMaxKeys())
+            {
+                enableProbeMode(b.getMaxKeys());
+            }
+            else if (a.supportsContains() && a.getMaxKeys() > MIN_PROBE_MAX_KEYS && a.getMaxKeys() >= b.getMaxKeys())
+            {
+                Collections.swap(ranges, 0, 1);
+                enableProbeMode(a.getMaxKeys());
+            }
+        }
+    }
+
+    private void enableProbeMode(long probedMaxKeys)
+    {
+        this.probeMode = true;
+        this.probeBudget = Math.min(MAX_PROBE_BUDGET, Math.max(PROBE_BATCH_SIZE, probedMaxKeys / PROBE_BUDGET_DIVISOR));
+        this.probeBatch = new PrimaryKey[PROBE_BATCH_SIZE];
+        this.probeMatches = new boolean[PROBE_BATCH_SIZE];
+        this.probeHits = new PrimaryKey[PROBE_BATCH_SIZE];
+    }
+
+    private void exitProbeMode()
+    {
+        probeMode = false;
+        if (pendingSkipTarget != null)
+        {
+            KeyRangeIterator driver = ranges.get(0);
+            if (driver.hasNext() && isPastSkipTarget(pendingSkipTarget, driver.peek()))
+                ranges.get(1).skipTo(pendingSkipTarget);
+            pendingSkipTarget = null;
+        }
     }
 
     protected PrimaryKey computeNext()
     {
+        if (probeMode)
+        {
+            PrimaryKey hit = computeNextProbed();
+            if (hit != null)
+                return hit;
+            if (probeMode)
+                return endOfData();
+        }
         // The highest primary key seen on any range iterator so far.
         // It can become null when we reach the end of the iterator.
         PrimaryKey highestKey = ranges.get(0).hasNext() ? ranges.get(0).peek() : null;
@@ -171,8 +228,83 @@ public class KeyRangeIntersectionIterator extends KeyRangeIterator
         return idxOfSmallest;
     }
 
+    @Nullable
+    private PrimaryKey computeNextProbed()
+    {
+        if (probeHitPos < probeHitLen)
+            return probeHits[probeHitPos++];
+
+        KeyRangeIterator driver = ranges.get(0);
+        KeyRangeIterator probed = ranges.get(1);
+
+        while (true)
+        {
+            if (probedKeys >= probeBudget)
+            {
+                exitProbeMode();
+                return null;
+            }
+            if (!driver.hasNext())
+                return null;
+
+            int batchLen = 0;
+            boolean nonProbeable = false;
+            while (batchLen < PROBE_BATCH_SIZE && driver.hasNext())
+            {
+                PrimaryKey next = driver.peek();
+                if (!probed.canProbeKey(next))
+                {
+                    nonProbeable = true;
+                    break;
+                }
+                probeBatch[batchLen++] = driver.next();
+            }
+
+            if (batchLen == 0)
+            {
+                exitProbeMode();
+                return null;
+            }
+
+            if (queryContext != null)
+                queryContext.checkpointPeriodically(++skips);
+            probed.containsKeys(probeBatch, batchLen, probeMatches);
+            probedKeys += batchLen;
+
+            probeHitPos = 0;
+            probeHitLen = 0;
+            for (int i = 0; i < batchLen; i++)
+            {
+                if (probeMatches[i])
+                    probeHits[probeHitLen++] = probeBatch[i];
+            }
+
+            if (probeHitLen > 0)
+                return probeHits[probeHitPos++];
+            if (nonProbeable)
+            {
+                exitProbeMode();
+                return null;
+            }
+        }
+    }
+
     protected void performSkipTo(PrimaryKey nextToken)
     {
+        if (probeMode)
+        {
+            if (pendingSkipTarget == null || isPastSkipTarget(nextToken, pendingSkipTarget))
+                pendingSkipTarget = nextToken;
+            while (probeHitPos < probeHitLen && probeHits[probeHitPos].compareTo(nextToken) < 0)
+                probeHitPos++;
+            if (probeHitPos < probeHitLen)
+                return;
+            probeHitPos = 0;
+            probeHitLen = 0;
+            ranges.get(0).skipTo(nextToken);
+            return;
+        }
+        pendingSkipTarget = null;
         // Resist the temptation to call range.hasNext before skipTo: this is a pessimisation, hasNext will invoke
         // computeNext under the hood, which is an expensive operation to produce a value that we plan to throw away.
         // Instead, it is the responsibility of the child iterators to make skipTo fast when the iterator is exhausted.
@@ -182,6 +314,7 @@ public class KeyRangeIntersectionIterator extends KeyRangeIterator
 
     public void close() throws IOException
     {
+        pendingSkipTarget = null;
         ranges.forEach(FileUtils::closeQuietly);
     }
 

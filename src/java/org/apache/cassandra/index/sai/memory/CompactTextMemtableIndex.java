@@ -41,6 +41,8 @@ import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.memtable.AbstractShardedMemtable;
 import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.db.memtable.ShardBoundaries;
+import org.apache.cassandra.db.memtable.TrieDecodedForm;
+import org.apache.cassandra.db.memtable.TrieMemtable;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.dht.AbstractBounds;
@@ -73,6 +75,8 @@ import org.apache.cassandra.index.sai.utils.PrimaryKeyWithSortKey;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.io.sstable.SSTableId;
 import org.apache.cassandra.io.util.FileUtils;
+import org.apache.cassandra.schema.ColumnMetadata;
+import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.sensors.Context;
 import org.apache.cassandra.sensors.RequestSensors;
 import org.apache.cassandra.sensors.RequestTracker;
@@ -98,6 +102,8 @@ public final class CompactTextMemtableIndex extends AbstractMemtableIndex
     private final ShardBoundaries boundaries;
     private final CompactTextShard[] parts;
     private final AbstractType<?> validator;
+    private final boolean tableHasClustering;
+    private final boolean canProbePrimaryKeys;
     private final LongAdder writeCount = new LongAdder();
     private final LongAdder estimatedOnHeapMemoryUsed = new LongAdder();
     private final AtomicBoolean isFlushRequested = new AtomicBoolean();
@@ -131,6 +137,9 @@ public final class CompactTextMemtableIndex extends AbstractMemtableIndex
     {
         super(indexContext, memtable, version);
         this.validator = indexContext.getValidator();
+        TableMetadata tableMetadata = indexContext.columnFamilyStore().metadata();
+        this.tableHasClustering = !tableMetadata.clusteringColumns().isEmpty();
+        this.canProbePrimaryKeys = canProbePrimaryKeys(memtable, tableMetadata);
         this.sensorContext = Context.from(indexContext);
         this.requestTracker = RequestTracker.instance;
         this.boundaries = indexContext.columnFamilyStore().localRangeSplits(shardCount);
@@ -144,10 +153,26 @@ public final class CompactTextMemtableIndex extends AbstractMemtableIndex
             int lastShard = firstShardOfPart(p + 1, totalShards, partCount) - 1;
             AbstractBounds<PartitionPosition> firstBounds = boundaries.getBounds(firstShard);
             AbstractBounds<PartitionPosition> lastBounds = boundaries.getBounds(lastShard);
-            AbstractBounds<PartitionPosition> bounds = AbstractBounds.bounds(firstBounds.left, firstBounds.inclusiveLeft(),
+            PartitionPosition left = p == 0
+                                     ? indexContext.columnFamilyStore().getPartitioner().getMinimumToken().minKeyBound()
+                                     : firstBounds.left;
+            boolean inclLeft = p == 0 || firstBounds.inclusiveLeft();
+            AbstractBounds<PartitionPosition> bounds = AbstractBounds.bounds(left, inclLeft,
                                                                              lastBounds.right, lastBounds.inclusiveRight());
             this.parts[p] = new CompactTextShard(indexContext, version, keyFactory, bounds);
         }
+    }
+
+    private static boolean canProbePrimaryKeys(@Nullable Memtable memtable, TableMetadata metadata)
+    {
+        if (metadata.clusteringColumns().isEmpty() || memtable instanceof TrieMemtable)
+            return true;
+        for (ColumnMetadata col : metadata.clusteringColumns())
+        {
+            if (!TrieDecodedForm.decodesExactly(col.type))
+                return false;
+        }
+        return true;
     }
 
     private static int partForShard(int shard, int totalShards, int partCount)
@@ -356,41 +381,70 @@ public final class CompactTextMemtableIndex extends AbstractMemtableIndex
     @Override
     public KeyRangeIterator search(QueryContext queryContext, Expression expression, AbstractBounds<PartitionPosition> keyRange)
     {
+        Expression.Op op = expression.getOp();
+        if (op == Expression.Op.MATCH || op == Expression.Op.EQ)
+        {
+            byte[] termBytes = expression.lower == null ? ByteArrayUtil.EMPTY_BYTE_ARRAY
+                                                        : ByteBufferUtil.getArray(expression.lower.value.encoded);
+            return searchExact(queryContext, termBytes, keyRange, -1);
+        }
+
         int startPart = partForToken(keyRange.left.getToken());
         int endPart = endPartForBounds(keyRange);
 
-        if (startPart == endPart)
-            return searchShard(parts[startPart], queryContext, expression, keyRange);
-
         KeyRangeConcatIterator.Builder builder = KeyRangeConcatIterator.builder(endPart - startPart + 1);
-        KeyRangeIterator firstIterator = searchShard(parts[startPart], queryContext, expression, keyRange);
-        long keyCount = Math.max(1L, firstIterator.getMaxKeys());
-        builder.add(firstIterator);
-
-        for (int p = startPart + 1; p <= endPart; p++)
+        for (int p = startPart; p <= endPart; p++)
         {
             CompactTextShard shard = parts[p];
+            long liveRows = shard.liveRowCount();
+            if (liveRows == 0L)
+                continue;
             AbstractBounds<PartitionPosition> shardRange = shard.keyBounds();
             PrimaryKey minKey = keyFactory.createTokenOnly(shardRange.left.getToken());
             PrimaryKey maxKey = keyFactory.createTokenOnly(shardRange.right.getToken());
-            builder.add(new KeyRangeLazyIterator(() -> searchShard(shard, queryContext, expression, keyRange), minKey, maxKey, keyCount));
+            builder.add(new KeyRangeLazyIterator(() -> searchShardWords(shard, queryContext, expression, keyRange), minKey, maxKey, liveRows));
         }
         return builder.build();
     }
 
-    private KeyRangeIterator searchShard(CompactTextShard shard,
-                                         @Nullable QueryContext queryContext,
-                                         Expression expression,
-                                         AbstractBounds<PartitionPosition> keyRange)
+    @VisibleForTesting
+    public KeyRangeIterator searchExact(@Nullable QueryContext queryContext,
+                                        byte[] termBytes,
+                                        AbstractBounds<PartitionPosition> keyRange,
+                                        int maxVisitedOverride)
+    {
+        int startPart = partForToken(keyRange.left.getToken());
+        int endPart = endPartForBounds(keyRange);
+
+        int firstNonEmpty = -1;
+        int lastNonEmpty = -1;
+        long totalExpected = 0L;
+        for (int p = startPart; p <= endPart; p++)
+        {
+            long partCount = parts[p].rawPostingCount(termBytes);
+            if (partCount > 0L)
+            {
+                if (firstNonEmpty < 0)
+                    firstNonEmpty = p;
+                lastNonEmpty = p;
+                totalExpected += partCount;
+            }
+        }
+        if (firstNonEmpty < 0)
+            return KeyRangeIterator.empty();
+
+        PrimaryKey minKey = keyFactory.createTokenOnly(parts[firstNonEmpty].keyBounds().left.getToken());
+        PrimaryKey maxKey = keyFactory.createTokenOnly(parts[lastNonEmpty].keyBounds().right.getToken());
+        return new CompactTextExactIterator(queryContext, termBytes, keyRange, firstNonEmpty, lastNonEmpty, minKey, maxKey, totalExpected, maxVisitedOverride);
+    }
+
+    private KeyRangeIterator searchShardWords(CompactTextShard shard,
+                                              @Nullable QueryContext queryContext,
+                                              Expression expression,
+                                              AbstractBounds<PartitionPosition> keyRange)
     {
         switch (expression.getOp())
         {
-            case MATCH:
-            case EQ:
-                byte[] termBytes = expression.lower == null ? ByteArrayUtil.EMPTY_BYTE_ARRAY
-                                                            : ByteBufferUtil.getArray(expression.lower.value.encoded);
-                return shard.searchExact(queryContext, termBytes, keyRange);
-
             case PREFIX:
                 byte[] prefix = ByteBufferUtil.getArray(expression.lower.value.encoded);
                 return shard.searchWords(queryContext, prefix, AutomatonQueries.prefixUpperBound(prefix), null, keyRange);
@@ -403,6 +457,138 @@ public final class CompactTextMemtableIndex extends AbstractMemtableIndex
 
             default:
                 throw new IllegalArgumentException("Unsupported expression: " + expression);
+        }
+    }
+
+    private final class CompactTextExactIterator extends KeyRangeIterator
+    {
+        @Nullable
+        private final QueryContext queryContext;
+        private final byte[] termBytes;
+        private final AbstractBounds<PartitionPosition> keyRange;
+        private final int startPart;
+        private final int endPart;
+        private final int maxVisitedOverride;
+
+        private int curPart;
+        private KeyRangeIterator curIter;
+
+        private CompactTextExactIterator(@Nullable QueryContext queryContext,
+                                         byte[] termBytes,
+                                         AbstractBounds<PartitionPosition> keyRange,
+                                         int startPart,
+                                         int endPart,
+                                         PrimaryKey minKey,
+                                         PrimaryKey maxKey,
+                                         long expectedCount,
+                                         int maxVisitedOverride)
+        {
+            super(minKey, maxKey, expectedCount);
+            this.queryContext = queryContext;
+            this.termBytes = termBytes;
+            this.keyRange = keyRange;
+            this.startPart = startPart;
+            this.curPart = startPart;
+            this.endPart = endPart;
+            this.maxVisitedOverride = maxVisitedOverride;
+        }
+
+        @Override
+        public boolean supportsContains()
+        {
+            return canProbePrimaryKeys;
+        }
+
+        @Override
+        public boolean canProbeKey(PrimaryKey key)
+        {
+            return canProbePrimaryKeys && !key.isTokenOnly() && (!tableHasClustering || key.hasClustering());
+        }
+
+        @Override
+        public void containsKeys(PrimaryKey[] keys, int count, boolean[] matches)
+        {
+            Arrays.fill(matches, 0, count, false);
+            int i = 0;
+            while (i < count)
+            {
+                int part = partForKey(keys[i].partitionKey());
+                int runEnd = i + 1;
+                while (runEnd < count && partForKey(keys[runEnd].partitionKey()) == part)
+                    runEnd++;
+                if (part >= startPart && part <= endPart)
+                    parts[part].containsExactBatch(queryContext, termBytes, keyRange, keys, i, runEnd, matches);
+                i = runEnd;
+            }
+        }
+
+        @Override
+        protected PrimaryKey computeNext()
+        {
+            while (true)
+            {
+                if (curIter != null && curIter.hasNext())
+                    return curIter.next();
+                if (curIter != null)
+                {
+                    FileUtils.closeQuietly(curIter);
+                    curIter = null;
+                    curPart++;
+                }
+                while (curPart <= endPart && parts[curPart].rawPostingCount(termBytes) == 0L)
+                    curPart++;
+                if (curPart > endPart)
+                    return endOfData();
+                curIter = parts[curPart].searchExact(queryContext, memtable, termBytes, keyRange, canProbePrimaryKeys, maxVisitedOverride, parts.length);
+            }
+        }
+
+        @Override
+        protected void performSkipTo(PrimaryKey nextKey)
+        {
+            if (curPart > endPart)
+                return;
+            int targetPart = partForToken(nextKey.token());
+            if (targetPart < curPart)
+                return;
+            if (targetPart > endPart)
+            {
+                if (curIter != null)
+                {
+                    FileUtils.closeQuietly(curIter);
+                    curIter = null;
+                }
+                curPart = endPart + 1;
+                return;
+            }
+            if (targetPart > curPart)
+            {
+                if (curIter != null)
+                {
+                    FileUtils.closeQuietly(curIter);
+                    curIter = null;
+                }
+                curPart = targetPart;
+            }
+            if (curIter == null)
+            {
+                while (curPart <= endPart && parts[curPart].rawPostingCount(termBytes) == 0L)
+                    curPart++;
+                if (curPart > endPart)
+                    return;
+                curIter = parts[curPart].searchExact(queryContext, memtable, termBytes, keyRange, canProbePrimaryKeys, maxVisitedOverride, parts.length);
+            }
+            curIter.skipTo(nextKey);
+        }
+
+        @Override
+        public void close() throws IOException
+        {
+            if (curIter != null)
+            {
+                FileUtils.closeQuietly(curIter);
+                curIter = null;
+            }
         }
     }
 

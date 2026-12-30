@@ -184,6 +184,31 @@ public class KeyRangeTermIterator extends KeyRangeIterator
         }
     }
 
+    @Override
+    public boolean supportsContains()
+    {
+        return union.supportsContains();
+    }
+
+    @Override
+    public boolean canProbeKey(PrimaryKey key)
+    {
+        return union.canProbeKey(key);
+    }
+
+    @Override
+    public void containsKeys(PrimaryKey[] keys, int count, boolean[] matches)
+    {
+        try
+        {
+            union.containsKeys(keys, count, matches);
+        }
+        finally
+        {
+            context.checkpoint();
+        }
+    }
+
     public void close()
     {
         FileUtils.closeQuietly(union);

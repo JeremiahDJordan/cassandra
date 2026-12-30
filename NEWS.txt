@@ -362,9 +362,9 @@ New features
       maps live rows once per row on flush. Under concurrent writes this increases write throughput by
       roughly 5x with no write timeouts at 512 writes in flight and shortens flushes and GC pauses.
       Non-JA formats, collections, non-text types, non-index_analyzer indexes, and indexes with positions
-      continue to use the existing memtable index. Queries for a very common word with a small LIMIT in a
-      large memtable are slower by up to a few milliseconds than with the previous memtable index, and a
-      follow-up optimization is planned.
+      continue to use the existing memtable index. Dense terms with a small LIMIT walk memtable keys in
+      order without decoding the full posting list, and two-clause intersections probe keys from the more
+      selective branch directly when all matching sources of the text predicate are in-memory.
     - By default, a coordinator runs its own part of a grouped SAI range read on the read stage.
       Set -Dcassandra.range_read_local_grouping_enabled=false to send the request through messaging
       instead. This setting has no effect on requests to other replicas or on top-K searches.

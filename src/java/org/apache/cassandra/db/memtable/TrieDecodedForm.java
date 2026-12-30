@@ -138,7 +138,7 @@ public class TrieDecodedForm
         return new TrieDecodedForm(version, comparator, decodesClusterings, decodesClusterings && decodesBounds, decodesCellPaths);
     }
 
-    private static boolean decodesExactly(AbstractType<?> type)
+    public static boolean decodesExactly(AbstractType<?> type)
     {
         AbstractType<?> unwrapped = type instanceof ReversedType ? ((ReversedType<?>) type).baseType : type;
         return unwrapped.isByteOrderComparable || DECODED_EXACTLY.contains(unwrapped);

@@ -17,6 +17,7 @@
 package org.apache.cassandra.index.sai.cql;
 
 import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -48,22 +49,33 @@ import org.apache.cassandra.db.ClusteringComparator;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.Keyspace;
+import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.guardrails.Guardrails;
 import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.db.memtable.AbstractShardedMemtable;
 import org.apache.cassandra.db.memtable.Memtable;
+import org.apache.cassandra.dht.AbstractBounds;
+import org.apache.cassandra.dht.Bounds;
+import org.apache.cassandra.dht.IncludingExcludingBounds;
 import org.apache.cassandra.dht.Murmur3Partitioner.LongToken;
+import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.index.Index;
+import org.apache.cassandra.index.json.text.MemoryText;
 import org.apache.cassandra.index.sai.IndexContext;
+import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.index.sai.SAIUtil;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.v2.V2RowAwarePrimaryKeyFactory;
 import org.apache.cassandra.index.sai.disk.vector.VectorMemtableIndex;
+import org.apache.cassandra.index.sai.iterators.KeyRangeIntersectionIterator;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
+import org.apache.cassandra.index.sai.iterators.KeyRangeUnionIterator;
 import org.apache.cassandra.index.sai.memory.CompactTextMemtableIndex;
 import org.apache.cassandra.index.sai.memory.MemtableIndex;
 import org.apache.cassandra.index.sai.memory.TrieMemtableIndex;
+import org.apache.cassandra.index.sai.utils.AbortedOperationException;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
@@ -791,6 +803,695 @@ public class CompactTextMemtableIndexTest extends SAITester
         assertMemtableIndexType(mixedTable, "vec", VectorMemtableIndex.class);
         assertMemtableIndexType(mixedTable, "eligible_text", CompactTextMemtableIndex.class);
         assertMemtableIndexType(mixedTable, "eligible_ascii", CompactTextMemtableIndex.class);
+    }
+
+    @Test
+    public void testMemtableWalkChangeoverAtEveryBudget() throws Throwable
+    {
+        SAIUtil.setCurrentVersion(Version.JA);
+        String table = createTable("CREATE TABLE %s (pk int, ck int, body text, PRIMARY KEY (pk, ck))");
+        createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+
+        // Multi-row partitions with matching, non-matching, stopword-only, updated, and deleted rows.
+        for (int pk = 0; pk < 10; pk++)
+        {
+            for (int ck = 0; ck < 3; ck++)
+            {
+                String val;
+                if ((pk + ck) % 3 == 0)
+                    val = "common alpha row" + pk;
+                else if ((pk + ck) % 3 == 1)
+                    val = "other beta row" + pk;
+                else
+                    val = "";
+                execute("INSERT INTO %s (pk, ck, body) VALUES (?, ?, ?)", pk, ck, val);
+            }
+        }
+        execute("UPDATE %s SET body = 'common updated' WHERE pk = 1 AND ck = 1");
+        execute("UPDATE %s SET body = 'other updated' WHERE pk = 0 AND ck = 0");
+        execute("DELETE FROM %s WHERE pk = 3 AND ck = 0");
+        execute("DELETE FROM %s WHERE pk = 6");
+
+        CompactTextMemtableIndex idx = (CompactTextMemtableIndex) singleMemtableIndex(table, "body");
+        ColumnFamilyStore cfs = Keyspace.open(KEYSPACE).getColumnFamilyStore(table);
+        AbstractBounds<PartitionPosition> allRange = Range.makeRowRange(cfs.getPartitioner().getMinimumToken(),
+                                                                        cfs.getPartitioner().getMinimumToken());
+        byte[] term = "common".getBytes(StandardCharsets.UTF_8);
+
+        List<PrimaryKey> expected = new ArrayList<>();
+        try (KeyRangeIterator base = idx.searchExact(null, term, allRange, 0))
+        {
+            while (base.hasNext())
+                expected.add(base.next());
+        }
+        assertTrue(expected.size() >= 8);
+
+        // Verify exhaustive changeover at every visited-row budget 0..32 (full drain and skipTo).
+        for (int budget = 0; budget <= 32; budget++)
+        {
+            List<PrimaryKey> actual = new ArrayList<>();
+            try (KeyRangeIterator iter = idx.searchExact(null, term, allRange, budget))
+            {
+                while (iter.hasNext())
+                    actual.add(iter.next());
+            }
+            assertEquals("full drain mismatch at budget=" + budget, expected, actual);
+
+            for (int targetIdx : new int[]{ 0, expected.size() / 3, expected.size() / 2, expected.size() - 1 })
+            {
+                List<PrimaryKey> skipped = new ArrayList<>();
+                try (KeyRangeIterator iter = idx.searchExact(null, term, allRange, budget))
+                {
+                    if (targetIdx > 1)
+                    {
+                        assertEquals(expected.get(0), iter.next());
+                        skipped.add(expected.get(0));
+                    }
+                    iter.skipTo(expected.get(targetIdx));
+                    while (iter.hasNext())
+                        skipped.add(iter.next());
+                }
+                List<PrimaryKey> expectedSkipped = new ArrayList<>();
+                if (targetIdx > 1)
+                    expectedSkipped.add(expected.get(0));
+                expectedSkipped.addAll(expected.subList(targetIdx, expected.size()));
+                assertEquals("skipTo mismatch at budget=" + budget + " targetIdx=" + targetIdx, expectedSkipped, skipped);
+            }
+        }
+    }
+
+    @Test
+    public void testConcurrentUpdateBeyondVisibleRowsNeverDropsMatch() throws Throwable
+    {
+        SAIUtil.setCurrentVersion(Version.JA);
+        String table = createTable("CREATE TABLE %s (pk int, ck int, body text, PRIMARY KEY (pk, ck))");
+        createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+        String fq = KEYSPACE + '.' + table;
+
+        // Place all 150 rows in one partition so a single shard holds well over one 48-row walk batch.
+        int rowCount = 150;
+        for (int ck = 0; ck < rowCount; ck++)
+            execute("INSERT INTO " + fq + " (pk, ck, body) VALUES (1, ?, 'common initial')", ck);
+
+        CompactTextMemtableIndex idx = (CompactTextMemtableIndex) singleMemtableIndex(table, "body");
+        ColumnFamilyStore cfs = Keyspace.open(KEYSPACE).getColumnFamilyStore(table);
+        AbstractBounds<PartitionPosition> allRange = Range.makeRowRange(cfs.getPartitioner().getMinimumToken(),
+                                                                        cfs.getPartitioner().getMinimumToken());
+        byte[] term = "common".getBytes(StandardCharsets.UTF_8);
+
+        // Pop only one row so later batches are still unread when every row moves to rowId >= visibleRows.
+        // Hold cfs.readOrdering like ReadExecutionController so TrieMemtable defers recycling updated trie nodes.
+        try (OpOrder.Group readGroup = cfs.readOrdering.start();
+             KeyRangeIterator iter = idx.searchExact(null, term, allRange, 200))
+        {
+            assertTrue(iter.hasNext());
+            PrimaryKey first = iter.next();
+
+            for (int ck = 0; ck < rowCount; ck++)
+                execute("UPDATE " + fq + " SET body = 'common refreshed' WHERE pk = 1 AND ck = ?", ck);
+
+            Set<PrimaryKey> seen = new HashSet<>();
+            seen.add(first);
+            while (iter.hasNext())
+                seen.add(iter.next());
+            assertEquals(rowCount, seen.size());
+        }
+
+        // Verify containsKeys never drops a matching key while concurrent updates advance rowId past visibleRows.
+        PrimaryKey[] allKeys = new PrimaryKey[rowCount];
+        try (KeyRangeIterator base = idx.searchExact(null, term, allRange, 0))
+        {
+            int i = 0;
+            while (base.hasNext())
+                allKeys[i++] = base.next();
+            assertEquals(rowCount, i);
+        }
+
+        AtomicBoolean done = new AtomicBoolean(false);
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try
+        {
+            Future<?> writer = pool.submit(() -> {
+                for (int round = 0; round < 5; round++)
+                {
+                    for (int ck = 0; ck < rowCount; ck++)
+                        execute("UPDATE " + fq + " SET body = ? WHERE pk = 1 AND ck = ?", "common round" + round, ck);
+                }
+            });
+            Future<?> reader = pool.submit(() -> {
+                boolean[] matches = new boolean[rowCount];
+                while (!done.get())
+                {
+                    try (KeyRangeIterator probe = idx.searchExact(null, term, allRange, -1))
+                    {
+                        assertTrue(probe.supportsContains());
+                        probe.containsKeys(allKeys, rowCount, matches);
+                        for (int i = 0; i < rowCount; i++)
+                            assertTrue("containsKeys dropped updated row at idx=" + i, matches[i]);
+                    }
+                    catch (Exception e)
+                    {
+                        throw new RuntimeException(e);
+                    }
+                }
+            });
+            writer.get(60, TimeUnit.SECONDS);
+            done.set(true);
+            reader.get(60, TimeUnit.SECONDS);
+        }
+        finally
+        {
+            done.set(true);
+            pool.shutdownNow();
+            pool.awaitTermination(10, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    public void testMemtableWalkCountsNonMatchingRowsAndHonorsTimeout() throws Throwable
+    {
+        SAIUtil.setCurrentVersion(Version.JA);
+        String table = createTable("CREATE TABLE %s (pk int, ck int, other int, body text, PRIMARY KEY (pk, ck))");
+        createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+
+        // Write deleted partitions, UPDATE-only rows without the indexed column, row tombstones, and range tombstones
+        // in front of a matching row so all of them must count against the walk budget and periodic checkpoints.
+        for (int pk = 0; pk < 30; pk++)
+            execute("DELETE FROM %s WHERE pk = ?", pk);
+        for (int ck = 0; ck < 120; ck++)
+            execute("UPDATE %s SET other = ? WHERE pk = 100 AND ck = ?", ck, ck);
+        for (int ck = 120; ck < 160; ck++)
+            execute("DELETE FROM %s WHERE pk = 100 AND ck = ?", ck);
+        for (int ck = 160; ck < 200; ck += 2)
+            execute("DELETE FROM %s WHERE pk = 100 AND ck >= ? AND ck <= ?", ck, ck + 1);
+        execute("INSERT INTO %s (pk, ck, other, body) VALUES (100, 999, 1, 'common target')");
+
+        CompactTextMemtableIndex idx = (CompactTextMemtableIndex) singleMemtableIndex(table, "body");
+        ColumnFamilyStore cfs = Keyspace.open(KEYSPACE).getColumnFamilyStore(table);
+        AbstractBounds<PartitionPosition> allRange = Range.makeRowRange(cfs.getPartitioner().getMinimumToken(),
+                                                                        cfs.getPartitioner().getMinimumToken());
+        byte[] term = "common".getBytes(StandardCharsets.UTF_8);
+
+        // Exhausting the visited-row budget switches to fallback and still finds the trailing matching row.
+        List<PrimaryKey> found = new ArrayList<>();
+        try (KeyRangeIterator iter = idx.searchExact(null, term, allRange, 32))
+        {
+            while (iter.hasNext())
+                found.add(iter.next());
+        }
+        assertEquals(1, found.size());
+
+        // Reaching checkpoint 6 before returning the trailing match requires counting UPDATE-only rows, tombstones,
+        // and firing mid-batch periodic checkpoints across the 200 non-matching entries in partition 100.
+        int[] checks = new int[1];
+        QueryContext abortingContext = new QueryContext()
+        {
+            @Override
+            public void checkpoint()
+            {
+                if (++checks[0] >= 6)
+                    throw new AbortedOperationException();
+            }
+        };
+
+        boolean aborted = false;
+        int returned = 0;
+        try (KeyRangeIterator iter = idx.searchExact(abortingContext, term, allRange, 500))
+        {
+            while (iter.hasNext())
+            {
+                iter.next();
+                returned++;
+            }
+        }
+        catch (AbortedOperationException expected)
+        {
+            aborted = true;
+        }
+        assertTrue("Expected timeout abort while walking non-matching rows", aborted);
+        assertEquals("Expected abort before returning the trailing match", 0, returned);
+    }
+
+    @Test
+    public void testLockFreePkTableDeletesReinsertsAndGrowthUnderConcurrentReaders() throws Throwable
+    {
+        SAIUtil.setCurrentVersion(Version.JA);
+        String table = createTable("CREATE TABLE %s (pk int PRIMARY KEY, body text)");
+        createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+        String fq = KEYSPACE + '.' + table;
+
+        int anchorCount = 40;
+        for (int pk = 0; pk < anchorCount; pk++)
+            execute("INSERT INTO " + fq + " (pk, body) VALUES (?, 'anchor common')", pk);
+
+        CompactTextMemtableIndex idx = (CompactTextMemtableIndex) singleMemtableIndex(table, "body");
+        ColumnFamilyStore cfs = Keyspace.open(KEYSPACE).getColumnFamilyStore(table);
+        AbstractBounds<PartitionPosition> allRange = Range.makeRowRange(cfs.getPartitioner().getMinimumToken(),
+                                                                        cfs.getPartitioner().getMinimumToken());
+        byte[] anchorTerm = "anchor".getBytes(StandardCharsets.UTF_8);
+        PrimaryKey[] anchorKeys = new PrimaryKey[anchorCount];
+        try (KeyRangeIterator base = idx.searchExact(null, anchorTerm, allRange, 0))
+        {
+            int i = 0;
+            while (base.hasNext())
+                anchorKeys[i++] = base.next();
+            assertEquals(anchorCount, i);
+        }
+
+        int writers = 3;
+        int readers = 3;
+        CyclicBarrier barrier = new CyclicBarrier(writers + readers);
+        AtomicBoolean done = new AtomicBoolean(false);
+        ExecutorService pool = Executors.newFixedThreadPool(writers + readers);
+        List<Future<?>> futures = new ArrayList<>();
+
+        try
+        {
+            for (int w = 0; w < writers; w++)
+            {
+                final int wid = w;
+                futures.add(pool.submit(() -> {
+                    try
+                    {
+                        barrier.await(10, TimeUnit.SECONDS);
+                        // Trigger repeated pkTable growths, tombstone deletions, and tombstone-reuse re-inserts.
+                        for (int i = 0; i < 600; i++)
+                        {
+                            int dynPk = 1000 + wid * 2000 + i;
+                            execute("INSERT INTO " + fq + " (pk, body) VALUES (?, 'common dynamic')", dynPk);
+                            if (i % 2 == 0)
+                                execute("DELETE FROM " + fq + " WHERE pk = ?", dynPk);
+                            if (i % 4 == 0)
+                                execute("INSERT INTO " + fq + " (pk, body) VALUES (?, 'common reinserted')", dynPk);
+                        }
+                    }
+                    catch (Throwable t)
+                    {
+                        throw new RuntimeException(t);
+                    }
+                }));
+            }
+
+            for (int r = 0; r < readers; r++)
+            {
+                futures.add(pool.submit(() -> {
+                    try
+                    {
+                        barrier.await(10, TimeUnit.SECONDS);
+                        boolean[] matches = new boolean[anchorCount];
+                        while (!done.get())
+                        {
+                            try (KeyRangeIterator probe = idx.searchExact(null, anchorTerm, allRange, -1))
+                            {
+                                assertTrue(probe.supportsContains());
+                                probe.containsKeys(anchorKeys, anchorCount, matches);
+                                for (int i = 0; i < anchorCount; i++)
+                                    assertTrue("Lost anchor key during concurrent delete/rehash at idx=" + i, matches[i]);
+                            }
+                            assertEquals(anchorCount, execute("SELECT pk FROM " + fq + " WHERE body : 'anchor'").size());
+                        }
+                    }
+                    catch (Throwable t)
+                    {
+                        throw new RuntimeException(t);
+                    }
+                }));
+            }
+
+            for (int i = 0; i < writers; i++)
+                futures.get(i).get(60, TimeUnit.SECONDS);
+            done.set(true);
+            for (int i = writers; i < futures.size(); i++)
+                futures.get(i).get(60, TimeUnit.SECONDS);
+        }
+        finally
+        {
+            done.set(true);
+            pool.shutdownNow();
+            pool.awaitTermination(10, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    public void testCommonWordWalkAndSelectiveIntersectionProbeParity() throws Throwable
+    {
+        int expectedParts = MemoryText.partCount(AbstractShardedMemtable.getDefaultShardCount());
+        int skinnyRows = Math.max(800, 480 * expectedParts);
+
+        // Skinny table dense walk, selective AND probe, and mid-stream probe-budget exhaustion.
+        String trieSkinny = null;
+        String compactSkinny = null;
+        for (Version v : new Version[]{ Version.GA, Version.JA })
+        {
+            SAIUtil.setCurrentVersion(v);
+            String tbl = createTable("CREATE TABLE %s (pk int PRIMARY KEY, cat int, bucket int, body text)");
+            createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+            createIndex("CREATE CUSTOM INDEX ON %s(cat) USING 'StorageAttachedIndex'");
+            createIndex("CREATE CUSTOM INDEX ON %s(bucket) USING 'StorageAttachedIndex'");
+            if (v == Version.GA)
+                trieSkinny = tbl;
+            else
+                compactSkinny = tbl;
+            String fq = KEYSPACE + '.' + tbl;
+            for (int pk = 0; pk < skinnyRows; pk++)
+            {
+                String body = (pk % 4 != 3) ? "common dense word" + pk : "other word" + pk;
+                execute("INSERT INTO " + fq + " (pk, cat, bucket, body) VALUES (?, ?, ?, ?)", pk, pk % 40, pk % 4, body);
+            }
+            for (int pk = 0; pk < 40; pk += 4)
+                execute("UPDATE " + fq + " SET body = 'updated other' WHERE pk = ?", pk);
+            for (int pk = 40; pk < 80; pk += 4)
+                execute("DELETE FROM " + fq + " WHERE pk = ?", pk);
+        }
+
+        assertMemtableIndexType(trieSkinny, "body", TrieMemtableIndex.class);
+        assertMemtableIndexType(compactSkinny, "body", CompactTextMemtableIndex.class);
+
+        String[] skinnyQueries = {
+            "SELECT pk FROM %s WHERE body : 'common' LIMIT 10",
+            "SELECT pk FROM %s WHERE body : 'common' LIMIT 100",
+            "SELECT pk FROM %s WHERE body : 'common'",
+            "SELECT pk FROM %s WHERE body : 'common' AND cat = 2 LIMIT 10",
+            "SELECT pk FROM %s WHERE body : 'common' AND cat = 2",
+            "SELECT pk FROM %s WHERE body : 'common' AND bucket = 0",
+            "SELECT pk FROM %s WHERE body : 'common' AND cat = 1",
+            "SELECT pk FROM %s WHERE token(pk) >= token(100) AND token(pk) <= token(500) AND body : 'common' LIMIT 15"
+        };
+        for (String q : skinnyQueries)
+        {
+            assertRows(execute(q.replace("%s", KEYSPACE + '.' + compactSkinny)),
+                       getRows(execute(q.replace("%s", KEYSPACE + '.' + trieSkinny))));
+        }
+
+        // Clustering table with static column filter and disjunction forcing skipTo handoff across probe exit.
+        int widePks = Math.max(100, 60 * expectedParts);
+        String trieWide = null;
+        String compactWide = null;
+        for (Version v : new Version[]{ Version.GA, Version.JA })
+        {
+            SAIUtil.setCurrentVersion(v);
+            String tbl = createTable("CREATE TABLE %s (pk int, ck int, st int static, cat int, z int, w int, body text, PRIMARY KEY (pk, ck))");
+            createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+            createIndex("CREATE CUSTOM INDEX ON %s(cat) USING 'StorageAttachedIndex'");
+            createIndex("CREATE CUSTOM INDEX ON %s(st) USING 'StorageAttachedIndex'");
+            createIndex("CREATE CUSTOM INDEX ON %s(z) USING 'StorageAttachedIndex'");
+            createIndex("CREATE CUSTOM INDEX ON %s(w) USING 'StorageAttachedIndex'");
+            if (v == Version.GA)
+                trieWide = tbl;
+            else
+                compactWide = tbl;
+            String fq = KEYSPACE + '.' + tbl;
+            for (int pk = 0; pk < widePks; pk++)
+            {
+                for (int ck = 0; ck < 8; ck++)
+                {
+                    String body = ((pk + ck) % 4 != 3) ? "common wide" : "other wide";
+                    int zVal = (ck >= 4) ? 1 : 0;
+                    int wVal = (pk % 5 == 0 && ck == 2) ? 2 : 0;
+                    execute("INSERT INTO " + fq + " (pk, ck, st, cat, z, w, body) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                            pk, ck, pk % 10, (pk + ck) % 20, zVal, wVal, body);
+                }
+            }
+        }
+
+        assertMemtableIndexType(trieWide, "body", TrieMemtableIndex.class);
+        assertMemtableIndexType(compactWide, "body", CompactTextMemtableIndex.class);
+
+        String[] wideQueries = {
+            "SELECT pk, ck FROM %s WHERE body : 'common' LIMIT 10",
+            "SELECT pk, ck FROM %s WHERE body : 'common' AND cat = 2 LIMIT 10",
+            "SELECT pk, ck FROM %s WHERE body : 'common' AND st = 3 LIMIT 10",
+            "SELECT pk, ck FROM %s WHERE body : 'common' AND st = 3",
+            "SELECT pk, ck FROM %s WHERE z = 1 AND ((body : 'common' AND st = 3) OR w = 2)"
+        };
+        for (String q : wideQueries)
+        {
+            assertRows(execute(q.replace("%s", KEYSPACE + '.' + compactWide)),
+                       getRows(execute(q.replace("%s", KEYSPACE + '.' + trieWide))));
+        }
+
+        // Decimal clustering with > 300 postings in one memtable part and no SSTable disables probing on skiplist
+        // (non-canonical clustering bytes) while keeping walk and containsKeys enabled on trie memtables.
+        for (String memtableType : new String[]{ "skiplist", "trie" })
+        {
+            String trieDec = null;
+            String compactDec = null;
+            for (Version v : new Version[]{ Version.GA, Version.JA })
+            {
+                SAIUtil.setCurrentVersion(v);
+                String tbl = createTable("CREATE TABLE %s (pk int, ck decimal, cat int, body text, PRIMARY KEY (pk, ck)) WITH memtable = '" + memtableType + "'");
+                createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+                createIndex("CREATE CUSTOM INDEX ON %s(cat) USING 'StorageAttachedIndex'");
+                if (v == Version.GA)
+                    trieDec = tbl;
+                else
+                    compactDec = tbl;
+                String fq = KEYSPACE + '.' + tbl;
+                for (int i = 0; i < 350; i++)
+                    execute("INSERT INTO " + fq + " (pk, ck, cat, body) VALUES (1, ?, ?, 'common decimal')",
+                            BigDecimal.valueOf(100 + i, 2), i % 10);
+                execute("UPDATE " + fq + " SET body = 'common decimal updated' WHERE pk = 1 AND ck = ?", new BigDecimal("1.1"));
+            }
+
+            assertMemtableIndexType(trieDec, "body", TrieMemtableIndex.class);
+            assertMemtableIndexType(compactDec, "body", CompactTextMemtableIndex.class);
+
+            CompactTextMemtableIndex decIdx = (CompactTextMemtableIndex) singleMemtableIndex(compactDec, "body");
+            ColumnFamilyStore decCfs = Keyspace.open(KEYSPACE).getColumnFamilyStore(compactDec);
+            AbstractBounds<PartitionPosition> decAll = Range.makeRowRange(decCfs.getPartitioner().getMinimumToken(),
+                                                                          decCfs.getPartitioner().getMinimumToken());
+            try (KeyRangeIterator decIter = decIdx.searchExact(null, "common".getBytes(StandardCharsets.UTF_8), decAll, -1))
+            {
+                assertEquals("trie".equals(memtableType), decIter.supportsContains());
+            }
+
+            String[] decQueries = {
+                "SELECT pk, ck FROM %s WHERE body : 'common' LIMIT 10",
+                "SELECT pk, ck FROM %s WHERE body : 'common' AND cat = 2 LIMIT 10",
+                "SELECT pk, ck FROM %s WHERE body : 'common' AND cat = 2"
+            };
+            for (String q : decQueries)
+            {
+                assertRows(execute(q.replace("%s", KEYSPACE + '.' + compactDec)),
+                           getRows(execute(q.replace("%s", KEYSPACE + '.' + trieDec))));
+            }
+        }
+    }
+
+    @Test
+    public void testMultiPagePkTableGrowthDeletesAndReinserts() throws Throwable
+    {
+        SAIUtil.setCurrentVersion(Version.JA);
+        String table = createTable("CREATE TABLE %s (pk int, ck int, body text, PRIMARY KEY (pk, ck))");
+        createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+
+        // Place 2,500 rows in one partition so a single shard's pkTable grows past one 4,096-slot page into 8,192 slots.
+        int initialCount = 2500;
+        for (int ck = 0; ck < initialCount; ck++)
+            execute("INSERT INTO %s (pk, ck, body) VALUES (1, ?, 'common paged')", ck);
+
+        CompactTextMemtableIndex idx = (CompactTextMemtableIndex) singleMemtableIndex(table, "body");
+        ColumnFamilyStore cfs = Keyspace.open(KEYSPACE).getColumnFamilyStore(table);
+        AbstractBounds<PartitionPosition> allRange = Range.makeRowRange(cfs.getPartitioner().getMinimumToken(),
+                                                                        cfs.getPartitioner().getMinimumToken());
+        byte[] term = "common".getBytes(StandardCharsets.UTF_8);
+
+        PrimaryKey[] keys = new PrimaryKey[initialCount];
+        try (KeyRangeIterator base = idx.searchExact(null, term, allRange, 0))
+        {
+            int i = 0;
+            while (base.hasNext())
+                keys[i++] = base.next();
+            assertEquals(initialCount, i);
+        }
+
+        boolean[] matches = new boolean[initialCount];
+        try (KeyRangeIterator probe = idx.searchExact(null, term, allRange, -1))
+        {
+            assertTrue(probe.supportsContains());
+            probe.containsKeys(keys, initialCount, matches);
+        }
+        for (int i = 0; i < initialCount; i++)
+            assertTrue("Expected multi-page match at idx=" + i, matches[i]);
+
+        // Delete half, verify probe reflects tombstones, then re-insert a quarter and add 500 new keys.
+        for (int ck = 0; ck < initialCount; ck += 2)
+            execute("DELETE FROM %s WHERE pk = 1 AND ck = ?", ck);
+
+        try (KeyRangeIterator probe = idx.searchExact(null, term, allRange, -1))
+        {
+            probe.containsKeys(keys, initialCount, matches);
+        }
+        for (int i = 0; i < initialCount; i++)
+        {
+            int ck = ByteBufferUtil.toInt(keys[i].clustering().bufferAt(0));
+            assertEquals("Mismatch after delete for ck=" + ck, ck % 2 != 0, matches[i]);
+        }
+
+        for (int ck = 0; ck < initialCount; ck += 4)
+            execute("INSERT INTO %s (pk, ck, body) VALUES (1, ?, 'common reinserted')", ck);
+        for (int ck = initialCount; ck < initialCount + 500; ck++)
+            execute("INSERT INTO %s (pk, ck, body) VALUES (1, ?, 'common extra')", ck);
+
+        int expectedLive = (initialCount / 2) + (initialCount / 4) + 500;
+        assertEquals(expectedLive, execute("SELECT ck FROM %s WHERE body : 'common'").size());
+        try (KeyRangeIterator probe = idx.searchExact(null, term, allRange, -1))
+        {
+            probe.containsKeys(keys, initialCount, matches);
+        }
+        for (int i = 0; i < initialCount; i++)
+        {
+            int ck = ByteBufferUtil.toInt(keys[i].clustering().bufferAt(0));
+            assertEquals("Mismatch after reinsert for ck=" + ck, ck % 2 != 0 || ck % 4 == 0, matches[i]);
+        }
+    }
+
+    @Test
+    public void testProbeBoundsNonMonotonicSkipToAndUnionContains() throws Throwable
+    {
+        SAIUtil.setCurrentVersion(Version.JA);
+        String table = createTable("CREATE TABLE %s (pk int, ck int, body text, PRIMARY KEY (pk, ck))");
+        createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+
+        // 50 partitions * 6 rows = 300 postings (> MIN_PROBE_MAX_KEYS = 256) so intersection probe mode activates.
+        for (int pk = 0; pk < 50; pk++)
+        {
+            for (int ck = 0; ck < 6; ck++)
+            {
+                String body = (pk % 2 == 0) ? "common terma" : "common termb";
+                execute("INSERT INTO %s (pk, ck, body) VALUES (?, ?, ?)", pk, ck, body);
+            }
+        }
+
+        CompactTextMemtableIndex idx = (CompactTextMemtableIndex) singleMemtableIndex(table, "body");
+        ColumnFamilyStore cfs = Keyspace.open(KEYSPACE).getColumnFamilyStore(table);
+        AbstractBounds<PartitionPosition> allRange = Range.makeRowRange(cfs.getPartitioner().getMinimumToken(),
+                                                                        cfs.getPartitioner().getMinimumToken());
+        byte[] commonTerm = "common".getBytes(StandardCharsets.UTF_8);
+        byte[] termA = "terma".getBytes(StandardCharsets.UTF_8);
+        byte[] termB = "termb".getBytes(StandardCharsets.UTF_8);
+
+        List<PrimaryKey> allKeys = new ArrayList<>();
+        try (KeyRangeIterator base = idx.searchExact(null, commonTerm, allRange, 0))
+        {
+            while (base.hasNext())
+                allKeys.add(base.next());
+        }
+        assertEquals(300, allKeys.size());
+
+        // Partition keys in token order (6 clustering rows per partition).
+        DecoratedKey p5 = allKeys.get(5 * 6).partitionKey();
+        DecoratedKey p15 = allKeys.get(15 * 6).partitionKey();
+        DecoratedKey p20 = allKeys.get(20 * 6).partitionKey();
+
+        // skipTo strictly past inclusive right bound and equal to exclusive right bound must exhaust cleanly.
+        AbstractBounds<PartitionPosition> inclBounds = new Bounds<>(p5, p15);
+        try (KeyRangeIterator iter = idx.searchExact(null, commonTerm, inclBounds, 200))
+        {
+            iter.skipTo(allKeys.get(20 * 6));
+            assertFalse(iter.hasNext());
+        }
+        AbstractBounds<PartitionPosition> exclRightBounds = new IncludingExcludingBounds<>(p5, p15);
+        try (KeyRangeIterator iter = idx.searchExact(null, commonTerm, exclRightBounds, 200))
+        {
+            iter.skipTo(allKeys.get(15 * 6));
+            assertFalse(iter.hasNext());
+        }
+        // Exclusive left bound must not return rows from the left boundary partition even when skipTo targets it.
+        AbstractBounds<PartitionPosition> exclLeftBounds = new Range<>(p5, p15);
+        try (KeyRangeIterator iter = idx.searchExact(null, commonTerm, exclLeftBounds, 200))
+        {
+            iter.skipTo(allKeys.get(5 * 6 + 3));
+            assertTrue(iter.hasNext());
+            assertEquals(allKeys.get(6 * 6), iter.next());
+        }
+
+        // containsKeys on a bounded iterator must reject keys outside the iterator's bounds.
+        PrimaryKey[] probeKeys = new PrimaryKey[]{ allKeys.get(0), allKeys.get(10 * 6), allKeys.get(25 * 6) };
+        boolean[] boundMatches = new boolean[probeKeys.length];
+        try (KeyRangeIterator bounded = idx.searchExact(null, commonTerm, inclBounds, -1))
+        {
+            assertTrue(bounded.supportsContains());
+            bounded.containsKeys(probeKeys, probeKeys.length, boundMatches);
+            assertFalse(boundMatches[0]);
+            assertTrue(boundMatches[1]);
+            assertFalse(boundMatches[2]);
+        }
+
+        // Non-monotonic skipTo from a clustered row back to the static key of the same partition or an earlier part
+        // must never move backwards in either MemtableProbeKeyRangeIterator or CompactTextExactIterator.
+        PrimaryKey p15Ck4 = allKeys.get(15 * 6 + 4);
+        PrimaryKey p15Static = indexContextFor(table, "body").keyFactory().createPartitionKeyOnly(p15);
+        try (KeyRangeIterator iter = idx.searchExact(null, commonTerm, allRange, 500))
+        {
+            iter.skipTo(p15Ck4);
+            iter.skipTo(p15Static);
+            iter.skipTo(allKeys.get(0));
+            assertTrue(iter.hasNext());
+            assertEquals(p15Ck4, iter.next());
+            iter.skipTo(p15Static);
+            assertEquals(allKeys.get(15 * 6 + 5), iter.next());
+        }
+
+        // Probe-mode skipTo handoff when exiting probe mode on a non-probeable static key must keep the skip target.
+        PrimaryKey[] driverKeys = new PrimaryKey[]{ allKeys.get(0), p15Static, allKeys.get(20 * 6) };
+        KeyRangeIterator driver = new KeyRangeIterator(driverKeys[0], driverKeys[driverKeys.length - 1], driverKeys.length)
+        {
+            private int pos;
+
+            @Override
+            protected PrimaryKey computeNext()
+            {
+                return pos < driverKeys.length ? driverKeys[pos++] : endOfData();
+            }
+
+            @Override
+            protected void performSkipTo(PrimaryKey nextKey)
+            {
+                while (pos < driverKeys.length && driverKeys[pos].compareTo(nextKey) < 0)
+                    pos++;
+            }
+
+            @Override
+            public void close()
+            {
+            }
+        };
+        try (KeyRangeIterator probed = idx.searchExact(null, commonTerm, allRange, 500);
+             KeyRangeIterator inter = KeyRangeIntersectionIterator.builder(2).add(driver).add(probed).build())
+        {
+            inter.skipTo(p15Ck4);
+            assertTrue(inter.hasNext());
+            assertEquals(p15Ck4, inter.next());
+            assertEquals(allKeys.get(15 * 6 + 5), inter.next());
+            assertEquals(allKeys.get(20 * 6), inter.next());
+            assertFalse(inter.hasNext());
+        }
+
+        // KeyRangeUnionIterator.containsKeys across two probeable iterators ORs their membership cleanly.
+        try (KeyRangeIterator iterA = idx.searchExact(null, termA, allRange, -1);
+             KeyRangeIterator iterB = idx.searchExact(null, termB, allRange, -1);
+             KeyRangeIterator union = KeyRangeUnionIterator.build(Arrays.asList(iterA, iterB)))
+        {
+            assertTrue(union.supportsContains());
+            PrimaryKey missing = indexContextFor(table, "body").keyFactory().create(p20, Clustering.make(ByteBufferUtil.bytes(99)));
+            PrimaryKey[] sample = new PrimaryKey[]{ allKeys.get(0), allKeys.get(6), allKeys.get(12), missing };
+            boolean[] unionMatches = new boolean[sample.length];
+            union.containsKeys(sample, sample.length, unionMatches);
+            assertTrue(unionMatches[0]);
+            assertTrue(unionMatches[1]);
+            assertTrue(unionMatches[2]);
+            assertFalse(unionMatches[3]);
+        }
+
+        // A union containing a non-probeable iterator must report supportsContains() == false.
+        PrimaryKey[] nonProbeableKeys = new PrimaryKey[]{ allKeys.get(0), allKeys.get(6) };
+        try (KeyRangeIterator iterA = idx.searchExact(null, termA, allRange, -1);
+             KeyRangeIterator nonProbeable = CompactTextMemtableIndex.BucketedKeyRangeIterator.create(null, nonProbeableKeys, nonProbeableKeys.length);
+             KeyRangeIterator mixedUnion = KeyRangeUnionIterator.build(Arrays.asList(iterA, nonProbeable)))
+        {
+            assertFalse(mixedUnion.supportsContains());
+        }
     }
 
     private String createAndPopulateParityTable(Version version, String analyzer, List<Object[]> rows)
