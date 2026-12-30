@@ -426,6 +426,12 @@ final class TrieTablePartitionWriter implements AutoCloseable
         live.addLeaf(path, length, cell);
     }
 
+    /// Whether the elements of the current column are written below it, so that a branch with some of them can be added.
+    boolean canAddElements()
+    {
+        return column != null && column.isUnpacked;
+    }
+
     /// Adds the elements that `cells` copies, which are all those below `path[0, length)` in the trie.
     void addElements(byte[] path, int length, LiveRowCopy cells) throws IOException
     {
@@ -502,6 +508,17 @@ final class TrieTablePartitionWriter implements AutoCloseable
             columnDeletionCount++;
         stats.addPackedCells(cells);
         live.addLeaf(path, length, cells);
+    }
+
+    /// Adds a row at `path[0, length)`, which must come after the paths given so far, with the cells that `cells` copies.
+    void addLiveRow(byte[] path, int length, LivenessInfo liveness, LiveRowCopy cells) throws IOException
+    {
+        completeRow();
+        columnDeletionCount += cells.columnDeletions().size();
+        rowCount++;
+        setRowPath(path, length);
+        stats.addRow(path, length, liveness, cells);
+        live.addBranch(path, length, liveness, cells);
     }
 
     private static ByteComparable pathInPartition(byte[] path, int length)

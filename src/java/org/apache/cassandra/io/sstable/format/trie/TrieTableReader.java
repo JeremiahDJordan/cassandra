@@ -471,6 +471,13 @@ public class TrieTableReader extends SSTableReaderWithFilter
             return TrieTableReader.this.partitions(indexTrie, data, bounds, contentSerDe);
         }
 
+        /// Like [#partitions], for a merge that is done with a cell when the cursor it is from moves on, see
+        /// [org.apache.cassandra.db.rows.CurrentCellData].
+        public TrieTablePartitions partitionsForMerge(@Nullable AbstractBounds<PartitionPosition> bounds)
+        {
+            return TrieTableReader.this.partitions(indexTrie, data, bounds, rowContentSerDe);
+        }
+
         /// All the partitions in the files, including the ones before the start of this sstable.
         private TrieTablePartitions allPartitions()
         {

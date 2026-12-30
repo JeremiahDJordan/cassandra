@@ -163,6 +163,13 @@ public class SSTableRewriter extends Transactional.AbstractTransactional impleme
         return writer.append(partition);
     }
 
+    /// The writer of the trie compaction partition `key`, after opening the sstable early if it is time to.
+    public SSTableWriter trieWriterFor(DecoratedKey key)
+    {
+        maybeReopenEarly(key);
+        return writer;
+    }
+
     // attempts to append the row, if fails resets the writer position
     public AbstractRowIndexEntry tryAppend(UnfilteredRowIterator partition)
     {

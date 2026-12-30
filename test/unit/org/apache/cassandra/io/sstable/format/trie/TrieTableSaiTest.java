@@ -16,6 +16,8 @@
 
 package org.apache.cassandra.io.sstable.format.trie;
 
+import java.io.IOException;
+import java.io.RandomAccessFile;
 import java.lang.ref.WeakReference;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
@@ -30,6 +32,7 @@ import org.junit.AfterClass;
 import org.junit.Before;
 import org.junit.Test;
 
+import org.apache.cassandra.cache.ChunkCache;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.UntypedResultSet;
@@ -376,6 +379,67 @@ public class TrieTableSaiTest extends SAITester
             for (int key = 0; key < 3; key++)
                 assertRowsIgnoringOrder(execute("SELECT pk, ck FROM %s WHERE m[" + key + "] = ?", value), byM.getOrDefault(List.of(key, value), List.of()).toArray(new Object[0][]));
         }
+    }
+
+    @Test
+    public void testIndexesDecideHowToCompact() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, a int, b int, PRIMARY KEY (pk, ck)) " +
+                    "WITH memtable = 'trie' AND compression = {'class': 'LZ4Compressor'} AND crc_check_chance = 0.0");
+        disableCompaction();
+        for (int i = 0; i < 100; i++)
+        {
+            execute("INSERT INTO %s (pk, ck, a, b) VALUES (?, 0, ?, ?)", i, i, i);
+            if (i == 50)
+                flush();
+        }
+        flush();
+        assertTrue(compactionChecksEveryChunk());
+        createIndex("CREATE INDEX ON %s(a) USING 'sai'");
+        assertTrue(compactionChecksEveryChunk());
+        String other = createIndex("CREATE INDEX ON %s(b) USING 'legacy_local_table'");
+        assertFalse(compactionChecksEveryChunk());
+
+        flush();
+        compact();
+        assertRows(execute("SELECT pk FROM %s WHERE a = 40"), row(40));
+        assertRows(execute("SELECT pk FROM %s WHERE b = 60"), row(60));
+        dropIndex("DROP INDEX %s." + other);
+        assertTrue(compactionChecksEveryChunk());
+    }
+
+    /// Whether compacting the table fails when a chunk has a wrong checksum but valid data. Only merging the tries does, as
+    /// the table's crc_check_chance is 0.
+    private boolean compactionChecksEveryChunk() throws IOException
+    {
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        SSTableReader sstable = cfs.getLiveSSTables().iterator().next();
+        invertLastByte(sstable);
+        try
+        {
+            cfs.forceMajorCompaction();
+            return false;
+        }
+        catch (Throwable t)
+        {
+            assertTrue(sstable.isMarkedSuspect());
+            sstable.unmarkSuspect();
+            invertLastByte(sstable);
+            return true;
+        }
+    }
+
+    private static void invertLastByte(SSTableReader sstable) throws IOException
+    {
+        try (RandomAccessFile file = new RandomAccessFile(sstable.getFilename(), "rw"))
+        {
+            file.seek(file.length() - 1);
+            int last = file.read();
+            file.seek(file.length() - 1);
+            file.write(~last);
+        }
+        if (ChunkCache.instance != null)
+            ChunkCache.instance.invalidateFileNow(sstable.getDataFile());
     }
 
     /// The rows of small partitions are given to the index writers some at a time, and the rest when an sstable is complete.

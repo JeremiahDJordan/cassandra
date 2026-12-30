@@ -23,12 +23,14 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.io.sstable.AbstractRowIndexEntry;
 import org.apache.cassandra.io.sstable.ISSTableScanner;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.sstable.format.trie.TrieTableReader;
 
 /**
  * Structural guards a corpus shape must pass before its differential comparison is trusted. They inspect
@@ -110,12 +112,19 @@ public final class DifferentialShapeGuards
     /**
      * Asserts at least one partition of some live sstable carries a row index of more than one block,
      * proving the shape actually exercises the row index lookup rather than silently shrinking to a
-     * single-block partition.
+     * single-block partition.  Trie sstables have no row index, so there a partition larger than the row index
+     * granularity will do.
      */
     public static void assertSomePartitionSpansMultipleBlocks(ColumnFamilyStore cfs, DifferentialSchema schema)
     {
         for (SSTableReader sstable : cfs.getLiveSSTables())
         {
+            if (sstable instanceof TrieTableReader)
+            {
+                if (sstable.getEstimatedPartitionSize().max() > DatabaseDescriptor.getColumnIndexSize(4096))
+                    return;
+                continue;
+            }
             try (ISSTableScanner scanner = sstable.getScanner())
             {
                 while (scanner.hasNext())

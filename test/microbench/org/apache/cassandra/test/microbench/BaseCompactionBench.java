@@ -87,6 +87,10 @@ public abstract class BaseCompactionBench extends CQLTester
     @Param("1.0")
     double overlapRatio;
 
+    /** The sstable format, or empty for the configured one. */
+    @Param("")
+    String sstableFormat;
+
     ColumnFamilyStore cfs;
 
     protected long rowsPerSSTable;
@@ -103,6 +107,8 @@ public abstract class BaseCompactionBench extends CQLTester
             throw new IllegalArgumentException();
 
         setUpClass();
+        if (!sstableFormat.isEmpty())
+            DatabaseDescriptor.setSelectedSSTableFormat(DatabaseDescriptor.getSSTableFormats().get(sstableFormat));
 
         String keyspaceName = createKeyspace("CREATE KEYSPACE %s with replication = " +
                 "{ 'class' : 'SimpleStrategy', 'replication_factor' : 1 }" +

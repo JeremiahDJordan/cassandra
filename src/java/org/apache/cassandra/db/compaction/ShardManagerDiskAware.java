@@ -261,6 +261,7 @@ public class ShardManagerDiskAware extends ShardManagerNoDisks
 
         public int shardIndex()
         {
+            ensureInitialized();
             return diskIndex * countPerDisk + nextShardIndex - 1;
         }
     }

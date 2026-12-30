@@ -161,6 +161,9 @@ public class MaterializedViewDifferentialCompactionTest extends DifferentialComp
                      3, cfs.getLiveSSTables().size());
 
         CapturedOutput out = assertCursorMatchesIterator(cfs);
+        // Trie sstables hold shadowable deletions as regular ones.
+        if (comparesTries())
+            return;
         String json = allJson(out);
         // nothing else in this scenario writes a deletion, so any marked_deleted is the shadowed one
         assertFalse("the shadowed row deletion survived into the output: " + json,

@@ -77,6 +77,11 @@ public final class LiveSummary
         return minLocalExpirationTime != CellData.NO_DELETION_TIME;
     }
 
+    public boolean isAllLiveAt(long nowInSec)
+    {
+        return nowInSec < minLocalExpirationTime;
+    }
+
     @Override
     public boolean equals(Object o)
     {

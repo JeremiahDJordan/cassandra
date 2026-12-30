@@ -54,8 +54,13 @@ public class ParameterizedCompactionDifferentialTest extends DifferentialCompact
     @Parameterized.Parameters(name = "{0}-{1}")
     public static List<Object[]> parameters()
     {
+        return parameters("big", "bti");
+    }
+
+    static List<Object[]> parameters(String... formats)
+    {
         List<Object[]> params = new ArrayList<>();
-        for (String format : new String[]{ "big", "bti" })
+        for (String format : formats)
             for (DifferentialSchema schema : DifferentialSchemas.matrixCorpus())
                 params.add(new Object[]{ format, schema });
         return params;

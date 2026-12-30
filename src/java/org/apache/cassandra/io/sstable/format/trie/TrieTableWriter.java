@@ -17,6 +17,7 @@
 package org.apache.cassandra.io.sstable.format.trie;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -67,6 +68,7 @@ import org.apache.cassandra.db.tries.DeletionAwareCursor;
 import org.apache.cassandra.db.tries.DeletionAwareTrie;
 import org.apache.cassandra.db.tries.Direction;
 import org.apache.cassandra.db.tries.ForwardOnDiskTrieWriter;
+import org.apache.cassandra.db.tries.InMemoryRangeTrie;
 import org.apache.cassandra.db.tries.OnDiskCursor;
 import org.apache.cassandra.db.tries.OnDiskTrieWriter;
 import org.apache.cassandra.db.tries.RangeCursor;
@@ -83,6 +85,7 @@ import org.apache.cassandra.io.compress.EncryptedSequentialWriter;
 import org.apache.cassandra.io.compress.ICompressor;
 import org.apache.cassandra.io.sstable.AbstractRowIndexEntry;
 import org.apache.cassandra.io.sstable.Component;
+import org.apache.cassandra.io.sstable.CorruptSSTableException;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.SSTable;
 import org.apache.cassandra.io.sstable.SSTableFlushObserver;
@@ -122,6 +125,7 @@ import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.bytecomparable.ByteSourceInverse;
 import org.apache.cassandra.utils.concurrent.Transactional;
 
+import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkNotNull;
 import static com.google.common.base.Preconditions.checkState;
 import static org.apache.cassandra.io.util.FileHandle.Builder.NO_LENGTH_OVERRIDE;
@@ -977,6 +981,74 @@ public class TrieTableWriter extends SSTableWriter
         }
     }
 
+    /// Whether elements can be added to the last column with [#addCompactedElements].
+    public boolean canAddCompactedElements()
+    {
+        return partitionWriter.canAddElements();
+    }
+
+    /// Adds the elements that `cells` copies from an sstable that passes [#canCopyPartitionsOf], which are all those below
+    /// `path[0, length)`.
+    public void addCompactedElements(byte[] path, int length, LiveRowCopy cells)
+    {
+        try
+        {
+            partitionWriter.addElements(path, length, cells);
+        }
+        catch (IOException e)
+        {
+            throw new FSWriteError(e, getFilename());
+        }
+    }
+
+    /// Adds a row to the partition started with [#startCompactedPartition], with the cells that `cells` copies from an sstable
+    /// that passes [#canCopyPartitionsOf].
+    public void addCompactedRow(byte[] path, int length, LivenessInfo liveness, LiveRowCopy cells)
+    {
+        try
+        {
+            partitionWriter.addLiveRow(path, length, liveness, cells);
+        }
+        catch (IOException e)
+        {
+            throw new FSWriteError(e, getFilename());
+        }
+    }
+
+    /// Completes the last row of the partition started with [#startCompactedPartition], after which [#compactedDeletions] has all of
+    /// it. Returns the number of rows written.
+    public int completeCompactedRows()
+    {
+        try
+        {
+            partitionWriter.completeRow();
+            return partitionWriter.rowCount();
+        }
+        catch (IOException e)
+        {
+            throw new FSWriteError(e, getFilename());
+        }
+    }
+
+    /// What was added to the deletion branch of the partition started with [#startCompactedPartition], or null if nothing was.
+    @Nullable
+    public RangeTrie<TrieTombstoneMarker> compactedDeletions()
+    {
+        return partitionWriter.deletions();
+    }
+
+    /// Whether more deletions of cells can be added to the deletion branch. If not, they must be added as cells.
+    public boolean hasSpaceForCompactedDeletions()
+    {
+        return partitionWriter.hasSpaceForDeletions();
+    }
+
+    /// What adds deletions to the partition started with [#startCompactedPartition].
+    public InMemoryRangeTrie<TrieTombstoneMarker>.Mutator<TrieTombstoneMarker> compactedDeletionMutator()
+    {
+        return partitionWriter.deletionMutator();
+    }
+
     /// Completes the partition started with [#startCompactedPartition] with the given deletion branch, or the one that was added if
     /// that is null.
     public void finishCompactedPartition(@Nullable RangeTrie<TrieTombstoneMarker> deletionBranch)
@@ -1024,6 +1096,12 @@ public class TrieTableWriter extends SSTableWriter
         long root = partitionWriter.finish(partitionData, branch);
         endFrame(activeKey, activeFrameStart, root, partitionData);
         return root;
+    }
+
+    /// Whether a partition is started and not yet finished or aborted.
+    public boolean isWritingPartition()
+    {
+        return activeKey != null;
     }
 
     /// Drops the partition started with [#startCompactedPartition].
@@ -1076,6 +1154,13 @@ public class TrieTableWriter extends SSTableWriter
         keepsFrame = false;
     }
 
+    /// Whether [#copyPartition] can copy the partitions of `source`. Their columns must be numbered as in [#writeMetadata], and this
+    /// sstable must have them all, with the same types.
+    public boolean canCopyPartitionsOf(TrieTableReader source)
+    {
+        return !source.needsSchemaNormalization(writeMetadata) && hasColumnsOf(source.header);
+    }
+
     /// The partitions of a stream all have the same header.
     private boolean hasColumnsOf(SerializationHeader sourceHeader)
     {
@@ -1085,6 +1170,52 @@ public class TrieTableWriter extends SSTableWriter
             comparedHeader = sourceHeader;
         }
         return hasComparedColumns;
+    }
+
+    /// Copies what is below the root of the partition `key` of the sstable `scan` reads, whose root is at `sourceRoot` and has
+    /// its children at `sourceChildrenEnd`, and writes a new root, whose stats are encoded against those of this sstable. The
+    /// sstable must pass [#canCopyPartitionsOf], and the partition must have a [LiveSummary] and nothing to purge. What
+    /// is copied is checked, for which the scan must be a [verifying][TrieTableReader#openVerifyingScan] one.
+    public void copyPartition(DecoratedKey key, TrieTableReader.Scan scan, long sourceRoot, long sourceChildrenEnd,
+                              DeletionAwareTrie<Object, TrieTombstoneMarker> sourcePartition, TrieTablePartitionData partitionData)
+    {
+        checkState(activeKey == null, "A partition is being written");
+        checkArgument(scan.isVerifying(), "The scan does not check all that it reads");
+        checkKeyOrder(key);
+        TrieTableReader source = scan.reader();
+        if (sourceRoot <= 0)
+            throw source.corrupt(new CorruptSSTableException(new IOException("Invalid TrieTable partition root position " + sourceRoot),
+                                                             source.dataFileHandle().path()));
+        long sourceStart;
+        try
+        {
+            sourceStart = scan.frameStart(sourceRoot);
+            if (sourceChildrenEnd <= sourceStart || sourceChildrenEnd >= sourceRoot)
+                throw new IOException("Invalid TrieTable partition frame trailer at " + sourceRoot);
+        }
+        catch (IOException | CorruptSSTableException e)
+        {
+            throw source.corrupt(e);
+        }
+        long frameStart = beginFrame(key);
+        try
+        {
+            collectCopiedPartitionStats(sourcePartition, partitionData.liveSummary);
+        }
+        catch (CorruptSSTableException | UncheckedIOException e)
+        {
+            throw source.corrupt(e);
+        }
+        writeCopy(key, frameStart, partitionData, out -> {
+            try
+            {
+                scan.copyTo(sourceStart, sourceChildrenEnd, out);
+            }
+            catch (CorruptSSTableException | UncheckedIOException e)
+            {
+                throw source.corrupt(e);
+            }
+        });
     }
 
     /// Writes a partition of an sstable of another node, copying what is below its root if possible.

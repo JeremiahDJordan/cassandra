@@ -55,12 +55,16 @@ import org.apache.cassandra.db.lifecycle.ILifecycleTransaction;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.index.Index;
+import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.io.FSWriteError;
 import org.apache.cassandra.io.sstable.ScannerList;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.sstable.format.trie.TrieTableReader;
 import org.apache.cassandra.io.sstable.metadata.MetadataCollector;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.schema.CompactionParams;
+import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.ActiveRepairService;
 import org.apache.cassandra.utils.Clock;
@@ -71,6 +75,7 @@ import org.apache.cassandra.utils.concurrent.Refs;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.COMPACTION_HISTORY_ENABLED;
 import static org.apache.cassandra.config.CassandraRelevantProperties.ALLOW_CURSOR_COMPACTION;
+import static org.apache.cassandra.config.CassandraRelevantProperties.ALLOW_TRIE_COMPACTION;
 import static org.apache.cassandra.db.compaction.CompactionHistoryTabularData.COMPACTION_TYPE_PROPERTY;
 import static org.apache.cassandra.utils.FBUtilities.now;
 import static org.apache.cassandra.utils.FBUtilities.prettyPrintMemory;
@@ -308,8 +313,35 @@ public class CompactionTask extends AbstractCompactionTask
         assert !Iterables.any(transaction.originals(), sstable -> !sstable.descriptor.cfname.equals(realm.getTableName()));
 
 
+        boolean anyTrieInput = false;
+        boolean allTrieInputs = !actuallyCompact.isEmpty();
+        for (SSTableReader rdr : actuallyCompact)
+        {
+            if (rdr.supportsTrieAccess())
+                anyTrieInput = true;
+            else
+                allTrieInputs = false;
+        }
+
+        if (allTrieInputs
+            && ALLOW_TRIE_COMPACTION.getBoolean()
+            && DatabaseDescriptor.getSelectedSSTableFormat().supportsTrieAccess()
+            && !controller.shouldProvideTombstoneSources()
+            && hasOnlyStorageAttachedIndexes(realm)
+            && !realm.metadata().enforceStrictLiveness()
+            // Counter tombstones always supersede live counter cells regardless of timestamp (CASSANDRA-7346),
+            // so counter tables must use the iterator compaction path rather than timestamp-ordered Kind.CELL markers.
+            && !realm.metadata().isCounter()
+            // system.paxos uses CompactionIterator.PaxosPurger rather than standard gc_grace_seconds purging.
+            && !(realm.getTableName().equals(SystemKeyspace.PAXOS)
+                 && realm.getKeyspaceName().equals(SchemaConstants.SYSTEM_KEYSPACE_NAME)))
+        {
+            logger.debug("Compacting in {} by trie merger", realm);
+            return new CompactionOperationTrie(controller, actuallyCompact, fullyExpiredSSTables.size());
+        }
+
         // Cursors currently don't support:
-        boolean compactByIterators = Iterables.any(actuallyCompact, SSTableReader::supportsTrieAccess)  // trie sstables
+        boolean compactByIterators = anyTrieInput
                                      || !ALLOW_CURSOR_COMPACTION.getBoolean()
                                      || strategy != null && !strategy.supportsCursorCompaction()  // strategy does not support it
                                      || controller.shouldProvideTombstoneSources()  // garbagecollect
@@ -944,6 +976,125 @@ public class CompactionTask extends AbstractCompactionTask
         public long[] rowsHistogram()
         {
             return compactionCursor.mergedRowsHistogram();
+        }
+    }
+
+    /**
+     * The trie compaction gives the rows it writes to the index writers of the new sstables, but doesn't tell the indexes
+     * which data it drops, which storage-attached ones have no use for.
+     */
+    private static boolean hasOnlyStorageAttachedIndexes(CompactionRealm realm)
+    {
+        for (Index index : realm.getIndexManager().listIndexes())
+        {
+            if (!(index instanceof StorageAttachedIndex))
+                return false;
+        }
+        return true;
+    }
+
+    /**
+     * Direct trie compaction operation for {@link TrieTableReader} inputs.
+     */
+    public final class CompactionOperationTrie extends CompactionOperation
+    {
+        private TrieCompactionMerger merger;
+
+        CompactionOperationTrie(CompactionController controller, Set<SSTableReader> actuallyCompact, int fullyExpiredSSTablesCount)
+        {
+            super(controller, actuallyCompact, fullyExpiredSSTablesCount);
+        }
+
+        @Override
+        TableOperation initializeSource(Range<Token> tokenRange)
+        {
+            this.merger = new TrieCompactionMerger(compactionType, actuallyCompact, tokenRange, controller, nowInSecondsSupplier.getAsLong());
+            return new AbstractTableOperation()
+            {
+                @Override
+                public Progress getProgress()
+                {
+                    return CompactionOperationTrie.this;
+                }
+
+                @Override
+                public boolean isGlobal()
+                {
+                    return false;
+                }
+            };
+        }
+
+        @Override
+        void execute0()
+        {
+            long lastBytesRead = 0L;
+            while (merger.hasNext())
+            {
+                op.throwIfStopRequested();
+                if (merger.compactNextPartition(writer))
+                    ++totalKeysWritten;
+
+                long bytesRead = merger.bytesRead();
+                if (CompactionManager.instance.compactionRateLimiterAcquire(limiter, bytesRead, lastBytesRead, merger.compressionRatio()))
+                    lastBytesRead = bytesRead;
+
+                maybeStopOrUpdateState();
+            }
+        }
+
+        @Override
+        public void close(Throwable errorsSoFar)
+        {
+            super.close(Throwables.close(errorsSoFar, merger));
+        }
+
+        @Override
+        public long completed()
+        {
+            return merger != null ? merger.bytesRead() : 0L;
+        }
+
+        @Override
+        public long adjustedInputDiskSize()
+        {
+            return inputDiskSize();
+        }
+
+        @Override
+        public long uncompressedBytesRead()
+        {
+            return merger != null ? merger.bytesRead() : 0L;
+        }
+
+        @Override
+        public long uncompressedBytesRead(int level)
+        {
+            return 0L;
+        }
+
+        @Override
+        public long partitionsRead()
+        {
+            return merger != null ? merger.partitionsRead() : 0L;
+        }
+
+        @Override
+        public long rowsRead()
+        {
+            return 0L;
+        }
+
+        @Override
+        public long[] partitionsHistogram()
+        {
+            return merger != null ? merger.mergedPartitionsHistogram() : new long[0];
+        }
+
+        @Override
+        public long[] rowsHistogram()
+        {
+            return new long[0];
         }
     }
 

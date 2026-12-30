@@ -375,7 +375,7 @@ public final class CursorReadRecords
     }
 
     /** @param value a buffer for the cell value, cleared before use */
-    private static String cellRecord(Cell<?> cell, DataOutputBuffer value) throws IOException
+    public static String cellRecord(Cell<?> cell, DataOutputBuffer value) throws IOException
     {
         String path = cell.path() == null ? "-" : Hex.bytesToHex(ByteBufferUtil.getArray(cell.path().get(0)));
         String hex = "";
@@ -432,12 +432,12 @@ public final class CursorReadRecords
         return "CELL " + column.name + " path=" + path + " live=" + timestamp + ',' + ttl + ',' + localDeletionTime + " v=" + value;
     }
 
-    private static String deletion(DeletionTime deletion)
+    public static String deletion(DeletionTime deletion)
     {
         return deletion.markedForDeleteAt() + "," + deletion.localDeletionTime();
     }
 
-    private static String clustering(ClusteringPrefix<?> clustering)
+    public static String clustering(ClusteringPrefix<?> clustering)
     {
         StringBuilder sb = new StringBuilder();
         for (int i = 0; i < clustering.size(); i++)

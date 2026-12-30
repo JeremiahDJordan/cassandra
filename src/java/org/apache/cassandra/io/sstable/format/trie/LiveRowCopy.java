@@ -23,6 +23,7 @@ import java.util.List;
 import java.util.function.Predicate;
 import javax.annotation.Nullable;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.LivenessInfo;
 import org.apache.cassandra.db.TypeSizes;
@@ -30,6 +31,7 @@ import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.db.rows.PackedCells;
 import org.apache.cassandra.db.rows.TrieBackedRow;
 import org.apache.cassandra.db.rows.TrieCellCodec;
+import org.apache.cassandra.db.tries.DeletionAwareCursor;
 import org.apache.cassandra.db.tries.ForwardOnDiskTrieWriter;
 import org.apache.cassandra.db.tries.OnDiskCursor;
 import org.apache.cassandra.io.util.DataInputPlus;
@@ -73,6 +75,88 @@ public final class LiveRowCopy implements OnDiskCursor.DataDeserializer<Object>,
     private int cellCount;
     private int columnCount;
     private long cellDataSize;
+
+    /// Moves `cursor`, which must be at a row with the given liveness, after it if the cells of the row can be copied, and
+    /// otherwise leaves it where it is and returns false. That includes cells that are not valid, for the caller to read them,
+    /// and deletions that `isPurgeable` accepts.
+    @SuppressWarnings("unchecked")
+    public boolean moveOverRow(DeletionAwareCursor<Object, ?> cursor, LivenessInfo liveness, Predicate<DeletionTime> isPurgeable)
+    {
+        this.isPurgeable = isPurgeable;
+        columnDeletions.clear();
+        if (!LiveSummary.isLiveOrExpiring(liveness))
+            return false;
+        DeletionAwareCursor<Object, ?> branchSource = cursor.branchSource();
+        if (!(branchSource instanceof OnDiskCursor))
+            return false;
+
+        source = (OnDiskCursor<Object>) branchSource;
+        end = source.currentNodeChildrenEnd();
+        if (end == OnDiskCursor.NO_CHILD)
+            return false;
+        // The deletions of the partition can be between the cells of a row, which would be copied with them.
+        long deletions = source.rootAlternateBranch();
+        if (deletions != OnDiskCursor.NO_CHILD && deletions < end && deletions > source.currentBranchStart())
+            return false;
+
+        rowSerDe = (TrieTableSerDe.ContentSerDe) source.contentDeserializer();
+        start = end;
+        this.liveness = liveness;
+        maxValueLength = DatabaseDescriptor.getMaxValueSize();
+        complexColumnDepth = 0;
+        cellCount = 0;
+        columnCount = 0;
+        cellDataSize = 0;
+        if (!leaveBranch())
+            return false;
+        if (source.contentDeserializer() == this)
+            source.setContentDeserializer(rowSerDe);
+        return true;
+    }
+
+    /// Whether `cursor`, which must be below the node of a complex column in a row that is written with the given liveness, is at a
+    /// branch with several cells that can have the times of that. If so, [#moveOverElements] can be called, for which this sets
+    /// `source`, `rowSerDe`, `end` and `liveness`.
+    @SuppressWarnings("unchecked")
+    public boolean isAtElements(DeletionAwareCursor<Object, ?> cursor, LivenessInfo liveness)
+    {
+        DeletionAwareCursor<Object, ?> branchSource = cursor.branchSource();
+        if (!(branchSource instanceof OnDiskCursor))
+            return false;
+
+        source = (OnDiskCursor<Object>) branchSource;
+        rowSerDe = (TrieTableSerDe.ContentSerDe) source.contentDeserializer();
+        if (!source.isAtFork() || !liveness.equals(rowSerDe.rowTimes()))
+            return false;
+        end = source.currentNodePosition();
+        // Only the nodes that lead to the last cell of a partition are written after its deletions, which are below them then.
+        long deletions = source.rootAlternateBranch();
+        if (deletions != OnDiskCursor.NO_CHILD && deletions < end)
+            return false;
+        // A branch with content that could not be copied is not walked again. The branches of collections are in the file in
+        // the order of their paths, so content that is before the end of this one and still to be read is in it.
+        if (rowSerDe.uncopiedPosition >= 0 && rowSerDe.uncopiedPosition < end)
+            return false;
+        this.liveness = liveness;
+        return true;
+    }
+
+    /// Moves the cursor that was given to [#isAtElements], which is `depthInColumn` below the node of the column, after the branch it
+    /// is at if the cells there can be copied. Otherwise it leaves it where it is and returns false.
+    public boolean moveOverElements(int depthInColumn)
+    {
+        start = end;
+        maxValueLength = DatabaseDescriptor.getMaxValueSize();
+        complexColumnDepth = -depthInColumn;
+        cellCount = 0;
+        columnCount = 0;
+        cellDataSize = 0;
+        if (!leaveBranch())
+            return false;
+        source.setContentDeserializer(rowSerDe);
+        source.reloadContent();
+        return true;
+    }
 
     private boolean leaveBranch()
     {

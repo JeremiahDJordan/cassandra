@@ -31,9 +31,11 @@ import java.util.Random;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.IntConsumer;
+import java.util.function.Predicate;
 
 import com.google.common.base.Throwables;
 import com.google.common.collect.Iterables;
@@ -55,6 +57,7 @@ import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.LivenessInfo;
+import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.SerializationHeader;
 import org.apache.cassandra.db.Slice;
@@ -68,11 +71,14 @@ import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.db.partitions.TrieBackedPartition;
+import org.apache.cassandra.db.rows.BTreeRow;
+import org.apache.cassandra.db.rows.BufferCell;
 import org.apache.cassandra.db.rows.BufferCellData;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.CellData;
 import org.apache.cassandra.db.rows.ComplexColumnData;
 import org.apache.cassandra.db.rows.EncodingStats;
+import org.apache.cassandra.db.rows.PackedCells;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.TrieBackedRow;
 import org.apache.cassandra.db.rows.TrieCellCodec;
@@ -81,6 +87,7 @@ import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.db.streaming.DseStreamTestUtil;
 import org.apache.cassandra.db.tries.Cursor;
+import org.apache.cassandra.db.tries.DeletionAwareTrie;
 import org.apache.cassandra.db.tries.Direction;
 import org.apache.cassandra.db.tries.OnDiskDeletionAwareTrie;
 import org.apache.cassandra.db.tries.RangeCursor;
@@ -542,6 +549,170 @@ public class TrieTableLayoutTest extends CQLTester
         flush();
         SSTableReader flushed = Iterables.getOnlyElement(Sets.difference(cfs.getLiveSSTables(), before));
         assertEquals(merged, flushed.uncompressedLength());
+    }
+
+    /// Rows of which only collections are deleted are not in the live trie, so that a read for a few live rows doesn't come across
+    /// them. Neither are those with deleted elements once they are compacted.
+    @Test
+    public void testRowsOfDeletedCollectionsAreNotInTheLiveTrie() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, m map<int, int>, s set<int>, v int, PRIMARY KEY (pk, ck)) WITH memtable = 'trie' AND gc_grace_seconds = 864000");
+        disableCompaction();
+        int deletedRows = 3000;
+        for (int ck = 0; ck < deletedRows; ck++)
+        {
+            if (ck % 3 > 0)
+                execute("DELETE m FROM %s USING TIMESTAMP 2000 WHERE pk = 1 AND ck = ?", ck);
+            if (ck % 3 < 2)
+                execute("DELETE s[1] FROM %s USING TIMESTAMP 2000 WHERE pk = 1 AND ck = ?", ck);
+        }
+        execute("INSERT INTO %s (pk, ck, m, v) VALUES (1, ?, {1: 1}, 1) USING TIMESTAMP 2000", deletedRows);
+        execute("UPDATE %s USING TIMESTAMP 2000 SET m = {2: 2} WHERE pk = 1 AND ck = ?", deletedRows + 1);
+        flush();
+        assertEquals(2 + deletedRows / 3 * 2, countInLiveTries(content -> content instanceof LivenessInfo));
+
+        // older data that is deleted in one of three rows, and an update of a row
+        for (int ck = 0; ck < deletedRows; ck += 100)
+            execute("UPDATE %s USING TIMESTAMP 1000 SET m = m + {1: 1}, s = s + {1} WHERE pk = 1 AND ck = ?", ck);
+        flush();
+        execute("UPDATE %s USING TIMESTAMP 3000 SET v = 7 WHERE pk = 1 AND ck = 1");
+        flush();
+        List<String> rows = rowsWithDeletions(1);
+        assertEquals(deletedRows + 2, rows.size());
+        // the second one has a single sstable as its input
+        for (int compaction = 0; compaction < 2; compaction++)
+        {
+            compact();
+            assertEquals(2 + 20 + 1, countInLiveTries(content -> content instanceof LivenessInfo));
+            assertEquals(rows, rowsWithDeletions(1));
+            assertRows(execute("SELECT ck, m, s, v FROM %s WHERE pk = 1 AND ck > 0 LIMIT 1"), row(1, null, null, 7));
+            assertRows(execute("SELECT ck, m, s, v FROM %s WHERE pk = 1 AND ck > 2900 LIMIT 1"), row(deletedRows, map(1, 1), null, 1));
+        }
+    }
+
+    /// The deleted elements of a large collection are not next to its live ones.
+    @Test
+    public void testDeletedElementsOfLargeCollectionsAreNotInTheLiveTrie() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, m map<int, text>) WITH memtable = 'trie' AND gc_grace_seconds = 864000");
+        disableCompaction();
+        int elements = 5000;
+        int live = 10;
+        Map<Integer, String> written = new TreeMap<>();
+        Set<Integer> deleted = new TreeSet<>();
+        for (int i = 0; i < elements; i++)
+        {
+            written.put(i, "value " + i);
+            if (i >= live)
+                deleted.add(i);
+        }
+        execute("UPDATE %s USING TIMESTAMP 1000 SET m = ? WHERE pk = 1", written);
+        execute("UPDATE %s USING TIMESTAMP 1000 SET m = {1: 'a', 2: 'b'} WHERE pk = 2");
+        flush();
+        execute("UPDATE %s USING TIMESTAMP 2000 SET m = m - ? WHERE pk = 1", deleted);
+        execute("DELETE m[2] FROM %s USING TIMESTAMP 2000 WHERE pk = 2");
+        flush();
+        List<String> rows = rowsWithDeletions(1);
+        compact();
+        checkDeletedElements(rows, live, elements - live);
+
+        // older elements and one that is written again
+        execute("UPDATE %s USING TIMESTAMP 1500 SET m = m + ? WHERE pk = 1", written);
+        flush();
+        execute("UPDATE %s USING TIMESTAMP 3000 SET m = m + {4000: 'again'} WHERE pk = 1");
+        flush();
+        rows = rowsWithDeletions(1);
+        compact();
+        checkDeletedElements(rows, live + 1, elements - live - 1);
+        compact();
+        checkDeletedElements(rows, live + 1, elements - live - 1);
+        assertRows(execute("SELECT m[4000], m[4001], m[1] FROM %s WHERE pk = 1"), row("again", null, "value 1"));
+    }
+
+    /// The null and the empty component of a tuple are read as the same, but are different elements in a trie.
+    @Test
+    public void testElementsWithNullAndEmptyComponents() throws Throwable
+    {
+        for (int others : new int[]{ 0, 3000 })
+        {
+            createTable("CREATE TABLE %s (pk int PRIMARY KEY, m map<frozen<tuple<int, int>>, text>) WITH memtable = 'trie' AND gc_grace_seconds = 864000");
+            disableCompaction();
+            for (int i = 0; i < others; i++)
+                execute("UPDATE %s USING TIMESTAMP 1000 SET m[(2, ?)] = 'other' WHERE pk = 1", i);
+            execute("UPDATE %s USING TIMESTAMP 1000 SET m[(1, null)] = 'null', m[(1, blobAsInt(0x))] = 'empty' WHERE pk = 1");
+            flush();
+            assertEquals(others + 2, countInLiveTries(content -> content instanceof CellData));
+
+            // of one of the two, whose older versions are in another sstable
+            execute("UPDATE %s USING TIMESTAMP 2000 SET m[(1, null)] = 'new', m[(3, null)] = 'new' WHERE pk = 1");
+            flush();
+            execute("DELETE m[(1, blobAsInt(0x))] FROM %s USING TIMESTAMP 2000 WHERE pk = 1");
+            flush();
+            for (int compaction = 0; compaction < 2; compaction++)
+            {
+                compact();
+                assertEquals(others + 2, countInLiveTries(content -> content instanceof CellData));
+                assertEquals(2, countInLiveTries(content -> content instanceof CellData && ((CellData<?, ?>) content).timestamp() == 2000));
+                assertEquals(1, countInDeletionBranches(marker -> marker.pointDeletion() != null));
+            }
+        }
+    }
+
+    private void checkDeletedElements(List<String> rows, int live, int deleted) throws Throwable
+    {
+        assertEquals(rows, rowsWithDeletions(1));
+        assertEquals(live, countInLiveTries(content -> content instanceof CellData));
+        assertEquals(deleted, countInDeletionBranches(marker -> marker.pointDeletion() != null));
+        assertEquals(live, execute("SELECT m FROM %s WHERE pk = 1").one().getMap("m", Int32Type.instance, UTF8Type.instance).size());
+        // a small collection has them in its payload
+        assertEquals(1, countInLiveTries(content -> content instanceof PackedCells && ((PackedCells) content).count() == 2));
+    }
+
+    private int countInLiveTries(Predicate<Object> predicate)
+    {
+        AtomicInteger count = new AtomicInteger();
+        forEachPartition(trie -> trie.contentOnlyTrie().forEachValue(content -> {
+            if (predicate.test(content))
+                count.incrementAndGet();
+        }));
+        return count.get();
+    }
+
+    private int countInDeletionBranches(Predicate<TrieTombstoneMarker> predicate)
+    {
+        AtomicInteger count = new AtomicInteger();
+        forEachPartition(trie -> {
+            if (!trie.hasDeletionBranchAtRoot())
+                return;
+            trie.deletionBranchAtRoot().forEachValue(marker -> {
+                if (predicate.test(marker))
+                    count.incrementAndGet();
+            });
+        });
+        return count.get();
+    }
+
+    private void forEachPartition(Consumer<DeletionAwareTrie<Object, TrieTombstoneMarker>> consumer)
+    {
+        TrieTableReader sstable = (TrieTableReader) Iterables.getOnlyElement(getCurrentColumnFamilyStore().getLiveSSTables());
+        try (TrieTableReader.Scan scan = sstable.openVerifyingScan();
+             TrieTablePartitions partitions = scan.partitions(null))
+        {
+            while (partitions.advance())
+                consumer.accept(partitions.trie());
+        }
+    }
+
+    private List<String> rowsWithDeletions(int pk)
+    {
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        List<String> rows = new ArrayList<>();
+        try (UnfilteredRowIterator partition = Util.getOnlyPartitionUnfiltered(Util.cmd(cfs, pk).build()).unfilteredIterator())
+        {
+            while (partition.hasNext())
+                rows.add(partition.next().toString(cfs.metadata(), true));
+        }
+        return rows;
     }
 
     private void checkDeletionBranches()
@@ -1411,6 +1582,42 @@ public class TrieTableLayoutTest extends CQLTester
     }
 
     @Test
+    public void testCompactionRefusesToCopyDamagedFrame() throws Throwable
+    {
+        // With 50 rows, a partition takes several chunks.
+        for (int rows : new int[]{ 1, 50 })
+        {
+            testCompactionRefusesToCopyDamagedFrame("compression = {'enabled': false}", rows, "CorruptBlockException");
+            testCompactionRefusesToCopyDamagedFrame("compression = {'class': 'NoopCompressor', 'chunk_length_in_kb': 4}", rows, "CorruptBlockException");
+            testCompactionRefusesToCopyDamagedFrame("compression = {'class': 'NoopCompressor', 'chunk_length_in_kb': 4} AND crc_check_chance = 0", rows, "CorruptBlockException");
+        }
+    }
+
+    private void testCompactionRefusesToCopyDamagedFrame(String options, int rows, String expected) throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, v text, PRIMARY KEY (pk, ck)) WITH memtable = 'trie' AND " + options);
+        disableCompaction();
+        for (int pk = 0; pk < 20; pk++)
+        {
+            for (int ck = 0; ck < rows; ck++)
+                execute("INSERT INTO %s (pk, ck, v) VALUES (?, ?, ?) USING TIMESTAMP 1000", pk, ck, "value-" + pk + '-' + ck + '-' + "x".repeat(200));
+        }
+        flush();
+
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        TrieTableReader reader = (TrieTableReader) cfs.getLiveSSTables().iterator().next();
+        damageValue(reader, "value-7-" + rows / 2 + "-xxxxxxxxxx");
+
+        Throwable failure = assertThrows(Throwable.class, cfs::forceMajorCompaction);
+        String trace = Throwables.getStackTraceAsString(failure);
+        assertTrue(trace, Iterables.any(Throwables.getCausalChain(failure), t -> t instanceof CorruptSSTableException));
+        assertTrue(trace, trace.contains(expected));
+        assertTrue(reader.isMarkedSuspect());
+        reader.unmarkSuspect();
+        assertEquals(Collections.singleton(reader), cfs.getLiveSSTables());
+    }
+
+    @Test
     public void testInvalidCellHeader() throws Throwable
     {
         testInvalidCellHeader("{'enabled': false}", 0x10, "Invalid trie cell flags");
@@ -1723,6 +1930,20 @@ public class TrieTableLayoutTest extends CQLTester
     }
 
     @Test
+    public void testCompactionMarksOnlyDamagedSourceOfPartition() throws Throwable
+    {
+        for (int damaged = 0; damaged < 2; damaged++)
+        {
+            createTable("CREATE TABLE %s (pk int, ck int, v text, PRIMARY KEY (pk, ck)) WITH memtable = 'trie' " +
+                        "AND compression = {'class': 'NoopCompressor', 'chunk_length_in_kb': 4} AND crc_check_chance = 0");
+            disableCompaction();
+            List<SSTableReader> sstables = flushTwoSourcesOfPartition();
+            damageValue(sstables.get(damaged), "value-" + (100 + damaged) + "-xxxxxxxxxx");
+            assertCompactionMarksOnly(sstables, damaged, "CorruptBlockException");
+        }
+    }
+
+    @Test
     public void testReadsAndIteratorCompactionMarkOnlyDamagedSSTable() throws Throwable
     {
         for (int damaged = 0; damaged < 2; damaged++)
@@ -1811,6 +2032,39 @@ public class TrieTableLayoutTest extends CQLTester
                 rows.accept(row);
             }
         });
+    }
+
+    @Test
+    public void testCompactionMarksOnlySourceWithInvalidExpirationTime() throws Throwable
+    {
+        Config.CorruptedTombstoneStrategy strategy = DatabaseDescriptor.getCorruptedTombstoneStrategy();
+        DatabaseDescriptor.setCorruptedTombstoneStrategy(Config.CorruptedTombstoneStrategy.exception);
+        try
+        {
+            // The order in which compaction reads the sstables depends on their identifiers, which are random.
+            for (int run = 0; run < 12; run++)
+            {
+                int invalid = run % 2;
+                createTable("CREATE TABLE %s (pk int, ck int, v text, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+                disableCompaction();
+                List<SSTableReader> sstables = flushTwoSourcesOfPartition(half -> {
+                    if (half != invalid)
+                        return;
+                    TableMetadata metadata = currentTableMetadata();
+                    Row.Builder row = BTreeRow.unsortedBuilder();
+                    row.newRow(Clustering.make(Int32Type.instance.decompose(1000)));
+                    // It cannot expire before its TTL.
+                    row.addPrimaryKeyLivenessInfo(LivenessInfo.withExpirationTime(1000, 100, 50));
+                    row.addCell(BufferCell.live(metadata.getColumn(UTF8Type.instance.decompose("v")), 1000, UTF8Type.instance.decompose("invalid")));
+                    new Mutation(PartitionUpdate.singleRowUpdate(metadata, metadata.partitioner.decorateKey(Int32Type.instance.decompose(1)), row.build())).apply();
+                });
+                assertCompactionMarksOnly(sstables, invalid, "MarshalException");
+            }
+        }
+        finally
+        {
+            DatabaseDescriptor.setCorruptedTombstoneStrategy(strategy);
+        }
     }
 
     @Test

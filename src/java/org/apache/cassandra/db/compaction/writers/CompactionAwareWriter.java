@@ -163,6 +163,13 @@ public abstract class CompactionAwareWriter extends Transactional.AbstractTransa
         return appendWithoutSwitchingWriters(partition);
     }
 
+    /// The writer of the trie compaction partition `key`, moving to the next sstable if the key belongs in it.
+    public SSTableWriter trieWriterFor(DecoratedKey key)
+    {
+        maybeSwitchWriter(key);
+        return sstableWriter.trieWriterFor(key);
+    }
+
     @Override
     public boolean startPartition(DecoratedKey partitionKey, DeletionTime deletionTime) throws IOException
     {

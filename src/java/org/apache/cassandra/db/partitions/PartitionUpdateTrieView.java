@@ -21,6 +21,7 @@ import org.apache.cassandra.db.rows.CellData;
 import org.apache.cassandra.db.rows.TrieTombstoneMarker;
 import org.apache.cassandra.db.tries.BasicDeletionAwareTrie;
 import org.apache.cassandra.db.tries.EntryStreamTrie;
+import org.apache.cassandra.schema.TableMetadata;
 
 import static org.apache.cassandra.db.partitions.TrieBackedPartition.BYTE_COMPARABLE_VERSION;
 
@@ -50,7 +51,20 @@ public abstract class PartitionUpdateTrieView
     /// @param nowInSeconds The time to use to check if the data contains deletions.
     public static BasicDeletionAwareTrie<Object, TrieTombstoneMarker> of(PartitionUpdate update, long nowInSeconds)
     {
+        return of(update, update.metadata(), nowInSeconds);
+    }
+
+    /// Returns a view of the given update in trie form, prefixed by the partition key, whose cells are keyed with the
+    /// column ids of the given version of the table's metadata. It must have all columns of the update.
+    public static BasicDeletionAwareTrie<Object, TrieTombstoneMarker> of(PartitionUpdate update, TableMetadata columnIdsSource)
+    {
+        return of(update, columnIdsSource, CellData.MAX_DELETION_TIME - 1);
+    }
+
+    private static BasicDeletionAwareTrie<Object, TrieTombstoneMarker> of(PartitionUpdate update, TableMetadata columnIdsSource, long nowInSeconds)
+    {
         return EntryStreamTrie.from(dir -> new PartitionIteratorTrieStream(new SingletonUnfilteredPartitionIterator(update.unfilteredIterator()),
+                                                                           columnIdsSource,
                                                                            nowInSeconds,
                                                                            dir),
                                     BYTE_COMPARABLE_VERSION);

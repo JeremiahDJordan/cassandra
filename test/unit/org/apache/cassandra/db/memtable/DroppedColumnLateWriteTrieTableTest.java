@@ -21,8 +21,11 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 
+import com.google.common.collect.Iterables;
 import org.junit.AfterClass;
+import org.junit.Assume;
 import org.junit.BeforeClass;
+import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
 
@@ -33,8 +36,11 @@ import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.trie.TrieTableFormat;
+import org.apache.cassandra.io.sstable.format.trie.TrieTableReader;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
+import static org.junit.Assert.assertArrayEquals;
+import static org.junit.Assert.assertEquals;
 
 /** {@link DroppedColumnLateWriteTest} with trie sstables. */
 @RunWith(Parameterized.class)
@@ -68,5 +74,24 @@ public class DroppedColumnLateWriteTrieTableTest extends DroppedColumnLateWriteT
     {
         DatabaseDescriptor.setSelectedSSTableFormat(savedFormat);
         PROPERTIES.close();
+    }
+
+    /**
+     * A trie memtable is flushed as it is also if the table has a dropped column: the sstable then has the memtable's
+     * column numbers, where the dropped c comes before v. Written row by row, it would have those of the table, as no
+     * row has data of c.
+     */
+    @Test
+    public void testDroppedColumnKeepsDirectFlush() throws Throwable
+    {
+        Assume.assumeTrue(memtable.equals("trie") && kind == Kind.SIMPLE);
+        createTableAndDropColumn();
+        execute("INSERT INTO %s (pk, ck, v) VALUES (0, 1, 2)");
+        flush();
+
+        TrieTableReader sstable = (TrieTableReader) Iterables.getOnlyElement(getCurrentColumnFamilyStore().getLiveSSTables());
+        assertEquals(1, sstable.header.columns().regulars.size());
+        assertArrayEquals(new int[]{ 1 }, sstable.footer().regularIndexes);
+        assertRows(execute(SELECT_WITHOUT_DROPPED), row(0, 1, 2, null));
     }
 }

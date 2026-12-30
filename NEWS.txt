@@ -430,8 +430,12 @@ New features
       this way. nodetool verify with -e checks all the checksums of the data, whatever the table's `crc_check_chance`
       is, also if it is memory-mapped. So does scrub. The checksums of a `trie` SSTable without compression are in its
       `CRC.db`. If that is missing or has too few checksums, nodetool verify with -e fails, and SSTables from outside of
-      the cluster are refused. Scrub and such streams of only some ranges log a warning then, and can keep damaged values.
-      Compactions follow `crc_check_chance`.
+      the cluster are refused. Scrub, such streams of only some ranges and the compactions below log a warning then, and
+      can keep damaged values. Compactions that merge `trie` SSTables directly, which includes those of tables whose
+      indexes are all storage-attached, also check the checksums of all the chunks they read. They hold the deletions of
+      a partition in memory, and fail with an IllegalStateException if those of its rows and ranges take more than about
+      2 GiB there. Others, such as those of tables with other indexes or counters or with inputs in another format, use
+      the iterators and follow `crc_check_chance`.
 
 Upgrading
 ---------
