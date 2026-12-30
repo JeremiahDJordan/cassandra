@@ -47,6 +47,7 @@ import org.apache.cassandra.index.sai.disk.json.RowSearch;
 import org.apache.cassandra.index.sai.disk.json.SegmentCondition;
 import org.apache.cassandra.index.sai.disk.json.SegmentReader;
 import org.apache.cassandra.io.util.FileUtils;
+import org.apache.cassandra.tracing.Tracing;
 import org.apache.lucene.search.DocIdSetIterator;
 
 /**
@@ -152,6 +153,8 @@ final class DividedRows
             rows += candidates[i].length;
         // with the bounds of their runs
         work.hold(this, temporary, 3L * Integer.BYTES * rows);
+        if (!isEmpty)
+            Tracing.trace("{} rows with columns in several SSTables or memtables can match", candidates == null ? "All" : rows);
     }
 
     /**

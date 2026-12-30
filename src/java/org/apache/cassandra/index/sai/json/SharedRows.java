@@ -667,6 +667,20 @@ final class SharedRows implements Closeable
         deleteQuietly(file);
     }
 
+    /**
+     * @return how many rows of the segments have a part in another one, about
+     */
+    synchronized long count()
+    {
+        long count = 0;
+        for (List<Run> ofSegment : runs.values())
+        {
+            for (Run run : ofSegment)
+                count += run.count;
+        }
+        return count;
+    }
+
     private void insert(String key, Run run)
     {
         List<Run> ofSegment = new ArrayList<>(runs.getOrDefault(key, Collections.emptyList()));

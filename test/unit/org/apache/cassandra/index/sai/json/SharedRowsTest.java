@@ -47,6 +47,7 @@ import org.apache.cassandra.inject.InvokePointBuilder;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.File;
+import org.apache.cassandra.metrics.CassandraMetricsRegistry;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.concurrent.Future;
 
@@ -134,6 +135,9 @@ public class SharedRowsTest extends JsonIndexTester
             flush();
         }
         withA.retainAll(withB);
+        // each part of a row counts
+        long parts = (Long) CassandraMetricsRegistry.Metrics.getGauges((name, metric) -> name.contains("SSTableRowsInParts") && name.contains(currentTable())).values().iterator().next().getValue();
+        assertThat(parts).isGreaterThanOrEqualTo(2L * withA.size());
         assertThat(find(BOTH)).isEqualTo(withA.size());
         ReplacedJsonDocumentsTest.openAgain(getCurrentColumnFamilyStore(), index);
         assertThat(find(BOTH)).isEqualTo(withA.size());
