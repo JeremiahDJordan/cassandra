@@ -1,0 +1,343 @@
+/*
+ * Copyright IBM Corp.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.cassandra.index.sai.json;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Random;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.TimeUnit;
+
+import org.junit.After;
+import org.junit.BeforeClass;
+import org.junit.Test;
+
+import org.apache.cassandra.Util;
+import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.Directories;
+import org.apache.cassandra.db.compaction.CompactionManager;
+import org.apache.cassandra.index.json.search.RowsNotComparedException;
+import org.apache.cassandra.index.json.text.SearchLimit;
+import org.apache.cassandra.index.sai.disk.json.RowKeysReader;
+import org.apache.cassandra.inject.ActionBuilder;
+import org.apache.cassandra.inject.Injection;
+import org.apache.cassandra.inject.Injections;
+import org.apache.cassandra.inject.InvokePointBuilder;
+import org.apache.cassandra.io.sstable.Descriptor;
+import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.util.File;
+import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.concurrent.Future;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+/**
+ * Which rows the SSTables of a JSON index of rows share, and what searches do while that isn't known.
+ */
+public class SharedRowsTest extends JsonIndexTester
+{
+    private static final String BOTH = "{\"filter\": {\"a\": 1, \"b\": 1}}";
+
+    @BeforeClass
+    public static void allowRows()
+    {
+        CassandraRelevantProperties.JSON_INDEX_ROWS.setBoolean(true);
+    }
+
+    @After
+    public void restore()
+    {
+        Injections.deleteAll();
+        SharedRows.rowsOfAPart = 1 << 18;
+    }
+
+    private void createTableOfRows()
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int)");
+        disableCompaction();
+    }
+
+    private void createRowIndex()
+    {
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+    }
+
+    /** Each SSTable has one of the columns. */
+    private void write(String column, int start, int end, int step) throws Throwable
+    {
+        for (int id = start; id < end; id += step)
+            execute("UPDATE %s SET " + column + " = 1 WHERE id = ?", id);
+        flush();
+    }
+
+    private int find(String expression) throws Throwable
+    {
+        return execute("SELECT id FROM %s WHERE expr(" + index + ", '" + expression + "')").size();
+    }
+
+    private static InvokePointBuilder in(Class<?> type, String method, Class<?>... arguments)
+    {
+        InvokePointBuilder point = InvokePointBuilder.newInvokePoint().onClass(type.getName());
+        String[] names = new String[arguments.length];
+        for (int i = 0; i < names.length; i++)
+            names[i] = arguments[i].getName();
+        return (names.length == 0 ? point.onMethod(method) : point.onMethod(method, names)).atEntry();
+    }
+
+    /** As with SSTables that take so long. */
+    private static void slowDownBackground(long millis) throws Throwable
+    {
+        Injection pause = Injections.newPause("slow_comparison_" + UUID.randomUUID(), millis).add(in(SharedRows.class, "compareAll", List.class, SearchLimit.class)).build();
+        Injections.inject(pause);
+    }
+
+    @Test
+    public void testInParts() throws Throwable
+    {
+        SharedRows.rowsOfAPart = 50;
+        Random random = new Random(11);
+        createTableOfRows();
+        createRowIndex();
+        Set<Integer> withA = new HashSet<>();
+        Set<Integer> withB = new HashSet<>();
+        for (int i = 0; i < 4; i++)
+        {
+            Set<Integer> written = i % 2 == 0 ? withA : withB;
+            for (int row = 0; row < 300 * (i + 1); row++)
+            {
+                int id = random.nextInt(3000);
+                written.add(id);
+                execute("UPDATE %s SET " + (i % 2 == 0 ? "a" : "b") + " = 1 WHERE id = ?", id);
+            }
+            flush();
+        }
+        withA.retainAll(withB);
+        assertThat(find(BOTH)).isEqualTo(withA.size());
+        ReplacedJsonDocumentsTest.openAgain(getCurrentColumnFamilyStore(), index);
+        assertThat(find(BOTH)).isEqualTo(withA.size());
+        deleteLists();
+        ReplacedJsonDocumentsTest.openAgain(getCurrentColumnFamilyStore(), index);
+        assertThat(find(BOTH)).isEqualTo(withA.size());
+    }
+
+    /**
+     * The bloom filter of the larger SSTable tells that it doesn't have the rows.
+     */
+    @Test
+    public void testLookupsWithoutSharedRows() throws Throwable
+    {
+        createTableOfRows();
+        createRowIndex();
+        write("a", 0, 5000, 1);
+        Injections.Counter lookups = Injections.newCounter("lookups").add(in(RowKeysReader.Cursor.class, "find", RowKeysReader.Cursor.class)).build();
+        Injections.inject(lookups);
+        write("b", 5000, 7000, 1);
+        assertThat(find(BOTH)).isZero();
+        assertThat(lookups.get()).isLessThan(200);
+        write("b", 0, 10, 1);
+        assertThat(find(BOTH)).isEqualTo(10);
+        // one for the first SSTable, which was alone
+        assertThat(lists().length).isLessThanOrEqualTo(4);
+    }
+
+    @Test
+    public void testSearchAfterCreateIndex() throws Throwable
+    {
+        createTableOfRows();
+        write("a", 0, 100, 1);
+        write("b", 0, 50, 1);
+        slowDownBackground(3000);
+        createRowIndex();
+        assertThat(find(BOTH)).isEqualTo(50);
+    }
+
+    @Test
+    public void testSearchAfterImport() throws Throwable
+    {
+        createTableOfRows();
+        createRowIndex();
+        write("a", 0, 100, 1);
+        write("b", 0, 50, 1);
+        assertThat(find(BOTH)).isEqualTo(50);
+        slowDownBackground(3000);
+        importCopies();
+        assertThat(getCurrentColumnFamilyStore().getLiveSSTables()).hasSize(4);
+        assertThat(find(BOTH)).isEqualTo(50);
+    }
+
+    private void importCopies()
+    {
+        ColumnFamilyStore table = getCurrentColumnFamilyStore();
+        table.snapshotWithoutMemtable("copies");
+        Set<String> directories = new HashSet<>();
+        for (File directory : table.getDirectories().getCFDirectories())
+        {
+            File snapshot = Directories.getSnapshotDirectory(directory, "copies");
+            if (snapshot.exists())
+                directories.add(snapshot.absolutePath());
+        }
+        assertThat(table.importNewSSTables(directories, false, false, false, false, false, false, true)).isEmpty();
+    }
+
+    /**
+     * Neither of the results is in the table when the other one is compared.
+     */
+    @Test
+    public void testSearchAfterCompactionsThatEndTogether() throws Throwable
+    {
+        CompactionManager.instance.setConcurrentCompactors(4);
+        createTableOfRows();
+        createRowIndex();
+        ColumnFamilyStore table = getCurrentColumnFamilyStore();
+        List<List<Descriptor>> compactions = new ArrayList<>();
+        Set<Descriptor> before = new HashSet<>();
+        for (String column : new String[]{ "a", "b" })
+        {
+            write(column, 0, 1000, 2);
+            write(column, 1, 1000, 2);
+            List<Descriptor> inputs = new ArrayList<>();
+            for (SSTableReader sstable : table.getLiveSSTables())
+            {
+                if (before.add(sstable.descriptor))
+                    inputs.add(sstable.descriptor);
+            }
+            compactions.add(inputs);
+        }
+        assertThat(find(BOTH)).isEqualTo(1000);
+        slowDownBackground(3000);
+        Injections.inject(Injections.newBarrier("together", 2, false).add(in(SharedRows.class, "compare", SSTableSegment.class, Collection.class, SearchLimit.class)).build());
+        List<Future<?>> ends = new ArrayList<>();
+        for (List<Descriptor> inputs : compactions)
+            ends.add(CompactionManager.instance.submitUserDefined(table, inputs, CompactionManager.NO_GC));
+        FBUtilities.waitOnFutures(ends);
+        assertThat(table.getLiveSSTables()).hasSize(2);
+        assertThat(find(BOTH)).isEqualTo(1000);
+    }
+
+    /**
+     * As when SSTables come in a way that the index hears of too late.
+     */
+    @Test
+    public void testSearchesDuringLongComparison() throws Throwable
+    {
+        createTableOfRows();
+        createRowIndex();
+        write("a", 0, 100, 1);
+        write("a", 1000, 1001, 1);
+        slowDownBackground(5000);
+        Injections.inject(Injections.newCustom("not_prepared").add(in(SSTableSegments.class, "compareShared")).add(ActionBuilder.newActionBuilder().actions().doReturn("")).build());
+        write("b", 0, 100, 2);
+        assertThat(millisUntilRefused()).isGreaterThan(300);
+        // the others don't keep their threads for as long again
+        assertThat(millisUntilRefused()).isLessThan(500);
+        // its SSTable shares no rows with others that have the partition
+        assertRows(execute("SELECT id FROM %s WHERE id = 1000 AND expr(" + index + ", '{\"filter\": {\"a\": 1}}')"), row(1000));
+        Util.spinAssertEquals(50, () -> {
+            try
+            {
+                return find(BOTH);
+            }
+            catch (Throwable t)
+            {
+                return -1;
+            }
+        }, 30);
+    }
+
+    private long millisUntilRefused()
+    {
+        long start = System.nanoTime();
+        assertThatThrownBy(() -> find(BOTH)).isInstanceOf(RowsNotComparedException.class);
+        return TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+    }
+
+    /**
+     * Only the comparison reads all row keys of an SSTable.
+     */
+    @Test
+    public void testDamageFoundByComparison() throws Throwable
+    {
+        createTableOfRows();
+        createRowIndex();
+        write("a", 0, 5000, 1);
+        write("b", 0, 5000, 10);
+        assertThat(find(BOTH)).isEqualTo(500);
+        deleteLists();
+        for (SSTableReader sstable : getCurrentColumnFamilyStore().getLiveSSTables())
+        {
+            for (File file : sstable.descriptor.directory.tryList((dir, name) -> name.endsWith("RowKeys.db")))
+            {
+                byte[] content = Files.readAllBytes(file.toPath());
+                content[content.length / 2] ^= 0x55;
+                // the old one can be mapped into memory
+                Files.delete(file.toPath());
+                Files.write(file.toPath(), content);
+            }
+        }
+        ReplacedJsonDocumentsTest.openAgain(getCurrentColumnFamilyStore(), index);
+        Util.spinAssertEquals(500, () -> {
+            try
+            {
+                return find(BOTH);
+            }
+            catch (Throwable t)
+            {
+                return -1;
+            }
+        }, 60);
+    }
+
+    @Test
+    public void testListsOfOtherIndexes() throws Throwable
+    {
+        createTableOfRows();
+        createRowIndex();
+        write("a", 0, 10, 1);
+        write("b", 0, 10, 1);
+        File directory = DatabaseDescriptor.getSavedCachesLocation();
+        String table = getCurrentColumnFamilyStore().metadata().id.toHexString();
+        File ofDroppedTable = new File(directory, UUID.randomUUID().toString().replace("-", "") + "-idx-SharedRows-1.rows");
+        File ofDroppedIndex = new File(directory, table + "-idx-SharedRows-1.rows");
+        assertThat(ofDroppedTable.createFileIfNotExists()).isTrue();
+        assertThat(ofDroppedIndex.createFileIfNotExists()).isTrue();
+        int before = lists().length;
+        ReplacedJsonDocumentsTest.openAgain(getCurrentColumnFamilyStore(), index);
+        assertThat(find(BOTH)).isEqualTo(10);
+        assertThat(ofDroppedTable.exists()).isFalse();
+        assertThat(ofDroppedIndex.exists()).isFalse();
+        assertThat(lists()).hasSize(before - 1);
+    }
+
+    private File[] lists()
+    {
+        return DatabaseDescriptor.getSavedCachesLocation().tryList((dir, name) -> name.startsWith(getCurrentColumnFamilyStore().metadata().id.toHexString()) && name.contains("SharedRows"));
+    }
+
+    private void deleteLists() throws IOException
+    {
+        for (File file : lists())
+            Files.delete(file.toPath());
+    }
+}

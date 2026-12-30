@@ -261,7 +261,7 @@ final class DividedRows
             walk.close();
             walk = null;
             last = next = -1;
-            view.isClosed(this);
+            view.closeNoMore(this);
         }
     }
 

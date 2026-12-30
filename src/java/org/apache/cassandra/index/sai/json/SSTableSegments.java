@@ -42,7 +42,9 @@ import org.apache.cassandra.concurrent.ScheduledExecutors;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.ConsistencyLevel;
+import org.apache.cassandra.db.compaction.CompactionManager;
 import org.apache.cassandra.db.compaction.OperationType;
+import org.apache.cassandra.db.compaction.TableOperation;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.db.lifecycle.SSTableSet;
 import org.apache.cassandra.db.lifecycle.Tracker;
@@ -55,11 +57,13 @@ import org.apache.cassandra.index.sai.AttachedIndex;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.disk.format.IndexComponents;
 import org.apache.cassandra.index.sai.disk.json.SegmentFiles;
+import org.apache.cassandra.index.sai.utils.AbortedOperationException;
 import org.apache.cassandra.io.FSError;
 import org.apache.cassandra.io.sstable.Component;
 import org.apache.cassandra.io.sstable.CorruptSSTableException;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.SSTableWatcher;
+import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.utils.FBUtilities;
@@ -118,7 +122,35 @@ final class SSTableSegments
         this.onDamage = onDamage;
         this.onRebuild = onRebuild;
         this.saved = new SavedDeadRows(savedDeadRows(), this::liveIdentifiers);
-        this.sharedRows = new SharedRows(DatabaseDescriptor.getSavedCachesLocation(), cfs.metadata().id.toHexString() + '-' + name + "-SharedRows-", this::liveIdentifiers);
+        this.sharedRows = new SharedRows(DatabaseDescriptor.getSavedCachesLocation(), cfs.metadata().id, name, new ComparedSegments());
+    }
+
+    private final class ComparedSegments implements SharedRows.Segments
+    {
+        @Override
+        public Set<String> identifiers()
+        {
+            return liveIdentifiers();
+        }
+
+        @Override
+        public Collection<SSTableSegment> open()
+        {
+            synchronized (SSTableSegments.this)
+            {
+                List<SSTableSegment> open = new ArrayList<>(segments.values());
+                open.addAll(prepared.values());
+                return open;
+            }
+        }
+
+        @Override
+        @Nullable
+        public Ref<SSTableReader> sstable(SSTableSegment segment)
+        {
+            SSTableReader sstable = cfs.getTracker().getLiveSSTable(segment.descriptor.fileFor(SSTableFormat.Components.DATA).name());
+            return sstable == null ? null : sstable.tryRef();
+        }
     }
 
     private Set<String> liveIdentifiers()
@@ -300,6 +332,11 @@ final class SSTableSegments
         }
     }
 
+    boolean isCurrent(Snapshot taken)
+    {
+        return snapshot == taken;
+    }
+
     /**
      * Publishes a new snapshot for the current {@link #segments}. Called with the lock of this object.
      *
@@ -370,7 +407,7 @@ final class SSTableSegments
         for (SSTableSegment segment : closed.values())
             segment.whenClosed(segment.files::delete);
         saved.delete();
-        if (index.documents().areMerged())
+        if (areMerged())
             sharedRows.delete();
     }
 
@@ -1390,15 +1427,51 @@ final class SSTableSegments
     void prepare(SSTableSegmentWriter writer, Set<Descriptor> originals)
     {
         Descriptor descriptor = writer.descriptor();
-        boolean hasReplacedRows = false;
-        List<SSTableSegment> sources = new ArrayList<>();
-        List<SSTableSegment> others = new ArrayList<>();
         SSTableSegment segment = null;
         try
         {
             // the files can still be somewhere else than those that searches open
             segment = new SSTableSegment(descriptor, writer.files(), saved, (damaged, damage) -> {});
             segment.setCompactedAtArrival(compactedAtArrival(originals));
+            if (!areMerged())
+                compareReplaced(segment, originals);
+        }
+        catch (IOException | RuntimeException | FSError e)
+        {
+            // searches go on without that
+            logger.warn("Can't prepare the segment of {} for the JSON index {}", descriptor, name, e);
+        }
+        synchronized (this)
+        {
+            if (isClosed)
+            {
+                if (segment != null)
+                    segment.release();
+                if (isDropped)
+                    writer.files().delete();
+                else if (segment != null)
+                    atClose.put(descriptor, segment);
+                return;
+            }
+            if (segment != null)
+                prepared.put(descriptor, segment);
+        }
+        if (segment != null && areMerged())
+            compareShared(segment, originals);
+    }
+
+    private boolean areMerged()
+    {
+        return index.documents().areMerged();
+    }
+
+    private void compareReplaced(SSTableSegment segment, Set<Descriptor> originals) throws IOException
+    {
+        boolean hasReplacedRows = false;
+        List<SSTableSegment> sources = new ArrayList<>();
+        List<SSTableSegment> others = new ArrayList<>();
+        try
+        {
             synchronized (this)
             {
                 for (SSTableSegment other : segments.values())
@@ -1411,13 +1484,8 @@ final class SSTableSegments
             }
             for (SSTableSegment source : sources)
                 hasReplacedRows |= source.hasReplacedRows();
-            // the next search needs them
-            if (index.documents().areMerged() && sharedRows.isUsable())
-                sharedRows.compare(segment, others, steps -> {});
             for (SSTableSegment other : others)
             {
-                if (index.documents().areMerged())
-                    continue;
                 if (cfs.metadata().comparator.size() == 0)
                 {
                     if (hasReplacedRows || other.hasReplacedRows())
@@ -1436,30 +1504,120 @@ final class SSTableSegments
                 }
             }
         }
-        catch (IOException | RuntimeException | FSError e)
-        {
-            // searches go on without that
-            logger.warn("Can't prepare the segment of {} for the JSON index {}", descriptor, name, e);
-        }
         finally
         {
             for (SSTableSegment other : others)
                 other.release();
         }
+    }
+
+    /**
+     * Compares the segment of an sstable that isn't in the table yet with all others, as the next search needs that. Two that come at the same time are both prepared before,
+     * so that one of them meets the other one.
+     *
+     * @param segment prepared
+     */
+    private void compareShared(SSTableSegment segment, Set<Descriptor> originals)
+    {
+        if (!sharedRows.isUsable() || !segment.tryReference())
+            return;
+        List<SSTableSegment> others = new ArrayList<>();
+        try
+        {
+            synchronized (this)
+            {
+                for (SSTableSegment other : Iterables.concat(segments.values(), prepared.values()))
+                {
+                    if (other != segment && !other.descriptor.equals(segment.descriptor) && !originals.contains(other.descriptor) && other.overlaps(segment) && other.tryReference())
+                        others.add(other);
+                }
+            }
+            sharedRows.compare(segment, others, steps -> checkStop(originals));
+        }
+        catch (AbortedOperationException e)
+        {
+            logger.debug("The rows of {} are compared later for the JSON index {}", segment.descriptor, name);
+        }
+        catch (IOException | RuntimeException | FSError e)
+        {
+            logger.warn("Can't compare the rows of {} for the JSON index {}, the next search tries it again", segment.descriptor, name, e);
+        }
+        finally
+        {
+            segment.release();
+            for (SSTableSegment other : others)
+                other.release();
+        }
+    }
+
+    /**
+     * Ends a comparison when nobody needs it any more, or when the compaction that waits for it is to stop.
+     */
+    private void checkStop(Set<Descriptor> compacted)
+    {
+        if (isClosed)
+            throw new AbortedOperationException();
+        if (compacted.isEmpty())
+            return;
+        for (TableOperation operation : CompactionManager.instance.active.getTableOperations())
+        {
+            if (!operation.isStopRequested())
+                continue;
+            for (SSTableReader sstable : operation.getProgress().sstables())
+            {
+                if (compacted.contains(sstable.descriptor))
+                    throw new AbortedOperationException();
+            }
+        }
+    }
+
+    /**
+     * Compares merged documents of sstables that are about to be added to the table with a segment of others, as one that this node has written is compared then.
+     */
+    void prepareAdded(Iterable<SSTableReader> sstables)
+    {
+        for (SSTableReader sstable : sstables)
+        {
+            if (sstable.openReason == SSTableReader.OpenReason.EARLY)
+                continue;
+            SSTableSegment segment = openAdded(sstable);
+            if (segment != null)
+                compareShared(segment, Collections.emptySet());
+        }
+    }
+
+    /**
+     * @return {@code null} if there is nothing to compare now
+     */
+    @Nullable
+    private SSTableSegment openAdded(SSTableReader sstable)
+    {
         synchronized (this)
         {
-            if (isClosed)
-            {
-                if (segment != null)
-                    segment.release();
-                if (isDropped)
-                    writer.files().delete();
-                else if (segment != null)
-                    atClose.put(descriptor, segment);
-            }
-            else if (segment != null)
-                prepared.put(descriptor, segment);
+            if (isClosed || prepared.containsKey(sstable.descriptor) || segments.containsKey(sstable.descriptor))
+                return null;
         }
+        SSTableSegment segment;
+        try
+        {
+            IndexComponents.ForWrite build = components.complete(sstable);
+            if (build == null)
+                return null;
+            segment = new SSTableSegment(sstable.descriptor, components.files(build), saved, (damaged, damage) -> {});
+        }
+        catch (IOException | RuntimeException | FSError e)
+        {
+            // the one that is opened when the sstable is there decides what happens then
+            logger.debug("Can't open the segment of {} for the JSON index {} yet", sstable.descriptor, name, e);
+            return null;
+        }
+        synchronized (this)
+        {
+            if (!isClosed && prepared.putIfAbsent(sstable.descriptor, segment) == null)
+                return segment;
+        }
+        segment.release();
+        return null;
     }
 
     void discardPrepared(Descriptor descriptor)
@@ -1515,7 +1673,7 @@ final class SSTableSegments
 
     private void forgetShared(SSTableSegment segment)
     {
-        if (index.documents().areMerged())
+        if (areMerged())
             sharedRows.forget(segment);
     }
 

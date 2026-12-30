@@ -36,6 +36,8 @@ public final class JsonSearchMetrics
     public static final Counter endedLate = Metrics.counter(factory.createMetricName("EndedLate"));
     /** Requests of ranked searches that found no place on this node, as it had too many others. */
     public static final Counter turnedAway = Metrics.counter(factory.createMetricName("TurnedAway"));
+    /** Requests of searches that this node has refused, as it was still comparing the SSTables of an index of rows. */
+    public static final Counter notCompared = Metrics.counter(factory.createMetricName("NotCompared"));
     /** Rows that were read ahead for a search which ended before it needed them. */
     public static final Counter unusedRows = Metrics.counter(factory.createMetricName("UnusedRows"));
 

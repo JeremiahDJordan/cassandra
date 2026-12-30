@@ -100,6 +100,10 @@ final class SSTableSegment
     @Nullable
     private volatile Set<Descriptor> compactedAtArrival;
 
+    /** Made when it is asked for. */
+    @Nullable
+    private String key;
+
     volatile boolean isRemoved;
     /** Called when the last user has released it. */
     private final AtomicReference<Runnable> onClosed = new AtomicReference<>();
@@ -371,6 +375,15 @@ final class SSTableSegment
     String id()
     {
         return descriptor.id.toString();
+    }
+
+    /** An identifier of an sstable can be used again, and a segment can be built again. */
+    String key()
+    {
+        String current = key;
+        if (current == null)
+            key = current = id() + ' ' + Long.toHexString(checksum()) + ' ' + files.indexComponents().buildId();
+        return current;
     }
 
     long checksum()

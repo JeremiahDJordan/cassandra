@@ -25,6 +25,7 @@ import org.apache.cassandra.db.filter.TombstoneOverwhelmingException;
 import org.apache.cassandra.index.IndexBuildInProgressException;
 import org.apache.cassandra.index.IndexNotAvailableException;
 import org.apache.cassandra.index.FeatureNeedsIndexRebuildException;
+import org.apache.cassandra.index.json.search.RowsNotComparedException;
 import org.apache.cassandra.index.json.search.SearchTooExpensiveException;
 import org.apache.cassandra.index.json.search.TooManySearchesException;
 import org.apache.cassandra.index.sai.plan.QueryReferencingTooManyIndexesException;
@@ -62,7 +63,8 @@ public enum RequestFailureReason
      */
     FEATURE_NEEDS_INDEX_REBUILD(504),
     INDEX_SEARCH_TOO_EXPENSIVE(505),
-    INDEX_TOO_MANY_SEARCHES(506);
+    INDEX_TOO_MANY_SEARCHES(506),
+    INDEX_COMPARING_SSTABLES(507);
 
     public static final Serializer serializer = new Serializer();
 
@@ -105,6 +107,7 @@ public enum RequestFailureReason
         exceptionToReasonMap.put(TruncateException.class, TRUNCATE_FAILED);
         exceptionToReasonMap.put(SearchTooExpensiveException.class, INDEX_SEARCH_TOO_EXPENSIVE);
         exceptionToReasonMap.put(TooManySearchesException.class, INDEX_TOO_MANY_SEARCHES);
+        exceptionToReasonMap.put(RowsNotComparedException.class, INDEX_COMPARING_SSTABLES);
 
         if (exceptionToReasonMap.size() != reasons.length-4)
             throw new RuntimeException("A new RequestFailureReasons was probably added and you may need to update the exceptionToReasonMap");

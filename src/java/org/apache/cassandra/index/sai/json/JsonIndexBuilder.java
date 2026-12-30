@@ -111,6 +111,9 @@ class JsonIndexBuilder extends SecondaryIndexBuilder
             before += sstable.uncompressedLength();
             bytesDone = before;
         }
+        // the index is asked as soon as this ends
+        if ((isFirstBuild || isFullRebuild) && group.areMerged())
+            group.compareNow(steps -> checkStop());
     }
 
     private void build(SSTableReader sstable, long before)

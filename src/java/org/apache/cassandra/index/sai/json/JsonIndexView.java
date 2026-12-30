@@ -104,6 +104,9 @@ final class JsonIndexView implements Closeable
     private ComparedRows dividedRows;
     @Nullable
     private SharedRows.View sharedRows;
+    /** If it isn't that of the snapshot. */
+    @Nullable
+    private SharedRows.View ownSharedRows;
     private final Set<Closeable> closedWithThis = Collections.newSetFromMap(new IdentityHashMap<>());
 
     /**
@@ -242,20 +245,33 @@ final class JsonIndexView implements Closeable
     }
 
     /**
-     * To be called for merged documents, of which each source can have a part, before the search begins.
+     * To be called for merged documents, of which each source can have a part, when the view has its segments.
      *
-     * @return false if the view can't be searched, as not all of its rows could be compared
+     * @return false if the view can't be searched, as two of its segments weren't compared yet
+     */
+    boolean findSharedRows(SearchLimit work)
+    {
+        work.spend(0);
+        sharedRows = snapshot.shared(group.segments.sharedRows);
+        if (sharedRows != null)
+            return true;
+        // it would take too much of a search, and be lost with it
+        group.compareInBackground();
+        // those that this search needs can be compared already
+        List<SSTableSegment> searched = new ArrayList<>(segments.size());
+        for (Segment segment : segments)
+            searched.add(segment.segment);
+        sharedRows = ownSharedRows = group.segments.sharedRows.view(searched);
+        return sharedRows != null;
+    }
+
+    /**
+     * To be called after {@link #findSharedRows}, before the search begins.
+     *
+     * @return false if the view can't be searched, as not all rows of its memtables could be compared
      */
     boolean findDividedRows(SearchLimit work)
     {
-        work.spend(0);
-        // that of all segments would take too much of a search, and be lost with it
-        sharedRows = snapshot.shared(group.segments.sharedRows);
-        if (sharedRows == null)
-        {
-            group.compareInBackground();
-            return false;
-        }
         for (Shard shard : shards)
         {
             // a flush reads the rows that couldn't be added
@@ -654,7 +670,7 @@ final class JsonIndexView implements Closeable
     /**
      * To be called when it was closed before.
      */
-    void isClosed(Closeable closeable)
+    void closeNoMore(Closeable closeable)
     {
         closedWithThis.remove(closeable);
     }
@@ -668,6 +684,9 @@ final class JsonIndexView implements Closeable
         for (Segment segment : segments)
             segment.close();
         segments.clear();
+        if (ownSharedRows != null)
+            ownSharedRows.close();
+        ownSharedRows = null;
         if (snapshot != null)
         {
             snapshot.release();

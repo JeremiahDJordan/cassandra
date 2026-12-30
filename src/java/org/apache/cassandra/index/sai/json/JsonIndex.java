@@ -325,7 +325,11 @@ public class JsonIndex extends AbstractJsonIndex implements AttachedIndex, KeyFi
         // before gossip starts, so that no other node asks this one for an index that it hasn't opened yet
         if (StorageService.instance.isStarting() && !isAddedToExistingTable && group.openAtStart())
             return task(() -> {});
-        return task(group::buildInitially);
+        return task(() -> {
+            group.buildInitially();
+            if (group.areMerged())
+                group.compareNow(steps -> {});
+        });
     }
 
     @Override

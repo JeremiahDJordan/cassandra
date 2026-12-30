@@ -19,6 +19,7 @@ package org.apache.cassandra.index.sai.json;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Arrays;
 import java.util.Random;
 
 import org.junit.BeforeClass;
@@ -35,7 +36,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public class SharedRowsFileTest
 {
-    private static final int ROWS = 300_000;
+    private static final int ROWS = 2_500_000;
 
     @BeforeClass
     public static void readConfiguration()
@@ -48,36 +49,32 @@ public class SharedRowsFileTest
     {
         Random random = new Random(7);
         FixedBitSet[] lists = { some(random, 0), some(random, 1e-5), some(random, 0.01), some(random, 0.5), some(random, 1) };
-        // full blocks between empty ones
+        // full blocks between empty ones, over the end of a section
         FixedBitSet runs = new FixedBitSet(ROWS);
-        runs.set(70_000, 200_000);
+        runs.set(1_000_000, 1_200_000);
 
-        File file = new File(newDataFile());
-        try (SharedRowsFile.Writer writer = new SharedRowsFile.Writer(file))
+        FixedBitSet[] all = Arrays.copyOf(lists, lists.length + 1);
+        all[lists.length] = runs;
+        long bytes = 0;
+        for (int i = 0; i < all.length; i++)
         {
-            for (int i = 0; i < lists.length; i++)
-                assertThat(writer.add("list " + i, new BitSetIterator(lists[i], 0))).isEqualTo(lists[i].cardinality());
-            writer.add("runs", new BitSetIterator(runs, 0));
-            writer.finish();
-        }
-        try (SharedRowsFile saved = new SharedRowsFile(file))
-        {
-            for (int i = 0; i < lists.length; i++)
-                assertSame(lists[i], saved, "list " + i, random);
-            assertSame(runs, saved, "runs", random);
-            assertThat(saved.open("other")).isNull();
-            // two at the same time
-            try (SharedRowsFile.Rows left = saved.open("list 2"); SharedRowsFile.Rows right = saved.open("list 3"))
+            File file = write(all[i], "segment " + i, "other");
+            try (SharedRowsFile saved = new SharedRowsFile(file, true))
             {
-                for (int row = 0; row < ROWS; row += 7)
+                assertThat(saved.names()).containsExactly("segment " + i, "other");
+                assertThat(saved.count()).isEqualTo(all[i].cardinality());
+                assertSame(all[i], saved, random);
+                // two at the same time
+                try (SharedRowsFile.Rows left = saved.open(); SharedRowsFile.Rows right = saved.open())
                 {
-                    assertThat(left.contains(row)).isEqualTo(lists[2].get(row));
-                    assertThat(right.contains(row)).isEqualTo(lists[3].get(row));
+                    for (int row = 0; row < ROWS; row += ROWS / 1000)
+                        assertThat(left.firstFrom(row)).isEqualTo(right.firstFrom(row));
                 }
             }
+            bytes += file.length();
         }
         // a full list takes next to nothing
-        assertThat(file.length()).isLessThan(150_000);
+        assertThat(bytes).isLessThan(ROWS / 2);
     }
 
     @Test
@@ -86,25 +83,20 @@ public class SharedRowsFileTest
         File file = new File(newDataFile());
         try (SharedRowsFile.Writer writer = new SharedRowsFile.Writer(file))
         {
-            writer.add("rows", new BitSetIterator(some(new Random(1), 0.1), 0));
+            writer.add(1);
         }
-        assertThatThrownBy(() -> new SharedRowsFile(file)).isInstanceOf(IOException.class).hasMessageContaining(file.toString());
+        assertThatThrownBy(() -> new SharedRowsFile(file, true)).isInstanceOf(IOException.class).hasMessageContaining(file.toString());
     }
 
     @Test
     public void testDamage() throws IOException
     {
-        File file = new File(newDataFile());
-        try (SharedRowsFile.Writer writer = new SharedRowsFile.Writer(file))
-        {
-            writer.add("rows", new BitSetIterator(some(new Random(1), 0.1), 0));
-            writer.finish();
-        }
+        File file = write(some(new Random(1), 0.1), "segment", "other");
         byte[] content = Files.readAllBytes(file.toPath());
         content[content.length / 2] ^= 1;
         File damaged = new File(newDataFile());
         Files.write(damaged.toPath(), content);
-        assertThatThrownBy(() -> new SharedRowsFile(damaged)).isInstanceOf(IOException.class).hasMessageContaining(damaged.toString());
+        assertThatThrownBy(() -> new SharedRowsFile(damaged, true)).isInstanceOf(IOException.class).hasMessageContaining(damaged.toString());
     }
 
     private static Path newDataFile() throws IOException
@@ -123,22 +115,36 @@ public class SharedRowsFileTest
         return rows;
     }
 
-    private static void assertSame(FixedBitSet expected, SharedRowsFile saved, String name, Random random) throws IOException
+    private static File write(FixedBitSet rows, String... names) throws IOException
     {
-        try (SharedRowsFile.Rows rows = saved.open(name))
+        File file = new File(newDataFile());
+        try (SharedRowsFile.Writer writer = new SharedRowsFile.Writer(file))
         {
-            assertThat(rows.count()).isEqualTo(expected.cardinality());
+            DocIdSetIterator all = new BitSetIterator(rows, 0);
+            for (int row = all.nextDoc(); row != DocIdSetIterator.NO_MORE_DOCS; row = all.nextDoc())
+                writer.add(row);
+            writer.finish(Arrays.asList(names));
+        }
+        return file;
+    }
+
+    private static void assertSame(FixedBitSet expected, SharedRowsFile saved, Random random) throws IOException
+    {
+        try (SharedRowsFile.Rows rows = saved.open())
+        {
             int next = -1;
             for (int row = rows.firstFrom(0); row != DocIdSetIterator.NO_MORE_DOCS; row = rows.firstFrom(row + 1))
             {
-                next = next + 1 < ROWS ? expected.nextSetBit(next + 1) : DocIdSetIterator.NO_MORE_DOCS;
-                assertThat(row).isEqualTo(next);
+                next = expected.nextSetBit(next + 1);
+                if (row != next)
+                    assertThat(row).isEqualTo(next);
             }
+            assertThat(next + 1 < ROWS ? expected.nextSetBit(next + 1) : DocIdSetIterator.NO_MORE_DOCS).isEqualTo(DocIdSetIterator.NO_MORE_DOCS);
         }
-        try (SharedRowsFile.Rows rows = saved.open(name))
+        try (SharedRowsFile.Rows rows = saved.open())
         {
-            for (int row = random.nextInt(100); row < ROWS; row += 1 + random.nextInt(2000))
-                assertThat(rows.contains(row)).as(name + ", " + row).isEqualTo(expected.get(row));
+            for (int row = random.nextInt(100); row < ROWS; row += 1 + random.nextInt(20_000))
+                assertThat(rows.firstFrom(row)).isEqualTo(expected.nextSetBit(row));
         }
     }
 }
