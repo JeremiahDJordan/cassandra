@@ -33,6 +33,7 @@ import org.apache.cassandra.index.sai.disk.v1.SegmentMetadata;
 import org.apache.cassandra.index.sai.disk.v1.SegmentMetadataBuilder;
 import org.apache.cassandra.index.sai.disk.v1.trie.DocLengthsWriter;
 import org.apache.cassandra.index.sai.disk.v10.dict.V10DictionaryWriter;
+import org.apache.cassandra.index.sai.disk.v10.postings.V10PostingsWriter;
 import org.apache.cassandra.schema.CompressionParams;
 import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
@@ -53,6 +54,11 @@ public final class V10LiteralIndexWriter implements Closeable
     private long postingsAdded;
     @Nullable
     private byte[] lastMergedTerm;
+    @Nullable
+    private byte[] encodedDocLengths;
+    private int encodedDocLengthCount;
+    @Nullable
+    private Int2IntHashMap docLengthsMap;
 
     public V10LiteralIndexWriter(V10IndexOutputs outputs,
                                  boolean writeBM25Data,
@@ -91,16 +97,48 @@ public final class V10LiteralIndexWriter implements Closeable
 
     public void setDocLengths(@Nullable Int2IntHashMap docLengths)
     {
-        dictionaryWriter.setDocLengths(docLengths);
+        this.encodedDocLengths = null;
+        this.encodedDocLengthCount = 0;
+        if (docLengthsWriter == null || docLengths == null)
+        {
+            this.docLengthsMap = null;
+            dictionaryWriter.setDocLengths(null);
+            return;
+        }
+        byte[] encoded = V10PostingsWriter.tryEncodeDenseDocLengths(docLengths);
+        if (encoded != null)
+        {
+            this.encodedDocLengths = encoded;
+            this.encodedDocLengthCount = encoded.length;
+            this.docLengthsMap = null;
+            dictionaryWriter.setEncodedDocLengths(encoded, encoded.length);
+        }
+        else
+        {
+            this.docLengthsMap = docLengths;
+            dictionaryWriter.setDocLengths(docLengths);
+        }
     }
 
     public void setEncodedDocLengths(@Nullable byte[] denseNorms)
     {
-        dictionaryWriter.setEncodedDocLengths(denseNorms);
+        setEncodedDocLengths(denseNorms, denseNorms == null ? 0 : denseNorms.length);
     }
 
     public void setEncodedDocLengths(@Nullable byte[] denseNorms, int length)
     {
+        this.docLengthsMap = null;
+        if (docLengthsWriter == null || denseNorms == null)
+        {
+            this.encodedDocLengths = null;
+            this.encodedDocLengthCount = 0;
+            dictionaryWriter.setEncodedDocLengths(null, 0);
+            return;
+        }
+        if (length < 0 || length > denseNorms.length)
+            throw new IllegalArgumentException("Invalid encoded doc lengths length " + length + " for array length " + denseNorms.length);
+        this.encodedDocLengths = denseNorms;
+        this.encodedDocLengthCount = length;
         dictionaryWriter.setEncodedDocLengths(denseNorms, length);
     }
 
@@ -140,7 +178,22 @@ public final class V10LiteralIndexWriter implements Closeable
 
     public SegmentMetadata.ComponentMetadataMap writeAll(TermsIterator terms, @Nullable Int2IntHashMap docLengths) throws IOException
     {
-        dictionaryWriter.setDocLengths(docLengths);
+        setDocLengths(docLengths);
+        writeTerms(terms);
+        return finish();
+    }
+
+    public SegmentMetadata.ComponentMetadataMap writeAll(TermsIterator terms,
+                                                         @Nullable byte[] encodedDocLengths,
+                                                         int docLengthCount) throws IOException
+    {
+        setEncodedDocLengths(encodedDocLengths, docLengthCount);
+        writeTerms(terms);
+        return finish();
+    }
+
+    private void writeTerms(TermsIterator terms) throws IOException
+    {
         while (terms.hasNext())
         {
             ByteComparable term = terms.next();
@@ -150,7 +203,6 @@ public final class V10LiteralIndexWriter implements Closeable
                 dictionaryWriter.add(termScratch, 0, len, postings);
             }
         }
-        return finish(docLengths);
     }
 
     /**
@@ -160,7 +212,7 @@ public final class V10LiteralIndexWriter implements Closeable
                                                          SegmentMetadataBuilder metadataBuilder,
                                                          @Nullable Int2IntHashMap docLengths) throws IOException
     {
-        dictionaryWriter.setDocLengths(docLengths);
+        setDocLengths(docLengths);
         indexer.forEachSortedTerm((bytes, off, len, postings) -> {
             metadataBuilder.add(ByteComparable.preencoded(encodingVersion, bytes, off, len), postings.size());
             try (PostingList p = postings)
@@ -168,7 +220,7 @@ public final class V10LiteralIndexWriter implements Closeable
                 dictionaryWriter.add(bytes, off, len, p);
             }
         });
-        return finish(docLengths);
+        return finish();
     }
 
     /**
@@ -178,7 +230,7 @@ public final class V10LiteralIndexWriter implements Closeable
                                                          SegmentMetadataBuilder metadataBuilder,
                                                          @Nullable Int2IntHashMap docLengths) throws IOException
     {
-        dictionaryWriter.setDocLengths(docLengths);
+        setDocLengths(docLengths);
         do
         {
             byte[] term = terms.term();
@@ -189,17 +241,26 @@ public final class V10LiteralIndexWriter implements Closeable
                                 Math.toIntExact(dictionaryWriter.getPostingCount() - postingsBefore));
         }
         while (terms.next());
-        return finish(docLengths);
+        return finish();
     }
 
-    public SegmentMetadata.ComponentMetadataMap finish(@Nullable Int2IntHashMap docLengths) throws IOException
+    /**
+     * Completes the dictionary and, for BM25-enabled writers, writes the document lengths supplied
+     * via {@link #setDocLengths(Int2IntHashMap)} or {@link #setEncodedDocLengths(byte[], int)}.
+     */
+    public SegmentMetadata.ComponentMetadataMap finish() throws IOException
     {
+        if (docLengthsWriter != null && encodedDocLengths == null && docLengthsMap == null)
+            throw new IllegalStateException("BM25 literal index writer requires document lengths before finish()");
         postingsAdded = dictionaryWriter.getPostingCount();
         SegmentMetadata.ComponentMetadataMap metadataMap = dictionaryWriter.complete();
-        if (docLengthsWriter != null && docLengths != null)
+        if (docLengthsWriter != null)
         {
             long docLengthsOffset = docLengthsWriter.getStartOffset();
-            docLengthsWriter.writeDocLengths(docLengths);
+            if (encodedDocLengths != null)
+                docLengthsWriter.writeEncodedDocLengths(encodedDocLengths, encodedDocLengthCount);
+            else
+                docLengthsWriter.writeDocLengths(docLengthsMap);
             long docLengthsLength = docLengthsWriter.getFilePointer() - docLengthsOffset;
             metadataMap.put(IndexComponentType.DOC_LENGTHS, -1L, docLengthsOffset, docLengthsLength);
         }

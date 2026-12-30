@@ -25,6 +25,7 @@ import javax.annotation.concurrent.NotThreadSafe;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.io.IndexFileUtils;
 import org.apache.cassandra.index.sai.disk.io.IndexInputReader;
+import org.apache.cassandra.index.sai.disk.v10.postings.V10Bm25Impacts;
 import org.apache.cassandra.index.sai.utils.SAICodecUtils;
 import org.apache.cassandra.io.util.FileHandle;
 import org.apache.cassandra.io.util.FileUtils;
@@ -40,6 +41,7 @@ public class DocLengthsReader implements Closeable
     private final IndexInputReader input;
     private final long offset;
     private final long upperBound;
+    private final boolean smallFloatLengths;
 
     public DocLengthsReader(FileHandle fileHandle, SegmentMetadata.ComponentMetadata componentMetadata, Version version)
     {
@@ -55,10 +57,19 @@ public class DocLengthsReader implements Closeable
         this.offset = componentMetadata.offset + headerAdjustment;
         // The offset + length get you the end of the footer for all relevant versions.
         this.upperBound = componentMetadata.offset + componentMetadata.length - CodecUtil.footerLength();
+        this.smallFloatLengths = version.onOrAfter(Version.JA);
     }
 
     public int get(int rowID) throws IOException
     {
+        if (smallFloatLengths)
+        {
+            long position = offset + (long) rowID;
+            if (position >= upperBound)
+                return 0;
+            input.seek(position);
+            return V10Bm25Impacts.decodeNorm(input.readByte());
+        }
         // Account for header size in offset calculation
         long position = offset + (long) rowID * Integer.BYTES;
         if (position >= upperBound)

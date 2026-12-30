@@ -62,12 +62,14 @@ import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
 import org.apache.cassandra.index.sai.disk.format.IndexComponents;
 import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
 import org.apache.cassandra.index.sai.disk.format.Version;
+import org.apache.cassandra.index.sai.disk.v1.DocLengthsReader;
 import org.apache.cassandra.index.sai.disk.v1.MetadataWriter;
 import org.apache.cassandra.index.sai.disk.v1.PerIndexFiles;
 import org.apache.cassandra.index.sai.disk.v1.SegmentMetadata;
 import org.apache.cassandra.index.sai.disk.v1.SegmentMetadataBuilder;
 import org.apache.cassandra.index.sai.disk.v1.kdtree.KDTreeIndexBuilder;
 import org.apache.cassandra.index.sai.disk.v1.postings.LazyMergePostingList;
+import org.apache.cassandra.index.sai.disk.v1.trie.DocLengthsWriter;
 import org.apache.cassandra.index.sai.disk.v10.dict.V10DictionaryReader;
 import org.apache.cassandra.index.sai.disk.v10.dict.V10DictionaryWriter;
 import org.apache.cassandra.index.sai.disk.v10.postings.V10Bm25Impacts;
@@ -75,9 +77,11 @@ import org.apache.cassandra.index.sai.disk.v10.postings.V10PostingList;
 import org.apache.cassandra.index.sai.disk.v10.postings.V10PostingsWriter;
 import org.apache.cassandra.index.sai.plan.Orderer;
 import org.apache.cassandra.index.sai.utils.AbortedOperationException;
+import org.apache.cassandra.index.sai.utils.BM25Utils;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithScore;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithSortKey;
+import org.apache.cassandra.index.sai.utils.SAICodecUtils;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.SequenceBasedSSTableId;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
@@ -94,7 +98,9 @@ import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.CloseableIterator;
 import org.apache.cassandra.utils.Pair;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
+import org.apache.lucene.codecs.CodecUtil;
 import org.apache.lucene.index.CorruptIndexException;
+import org.apache.lucene.util.SmallFloat;
 import org.apache.lucene.util.automaton.CompiledAutomaton;
 import org.apache.lucene.util.automaton.LevenshteinAutomata;
 
@@ -131,7 +137,11 @@ public class V10Bm25WandTest
     @Test
     public void testParetoImpactsSoundnessAndCapping() throws IOException
     {
-        // Verify SmallFloat norm encoding is strictly monotonic floor across 0..600_000 and extremes
+        // Verify SmallFloat norm encoding is exact on 0..8, idempotent on all 256 codes, and strictly monotonic floor
+        for (int v = 0; v <= 8; v++)
+            assertThat(V10Bm25Impacts.decodeNorm(V10Bm25Impacts.encodeNorm(v))).isEqualTo(v);
+        for (int b = 0; b < 256; b++)
+            assertThat(V10Bm25Impacts.encodeNorm(V10Bm25Impacts.decodeNorm((byte) b)) & 0xFF).isEqualTo(b);
         int prevNorm = -1;
         for (int v = 0; v <= 600_000; v++)
         {
@@ -195,8 +205,99 @@ public class V10Bm25WandTest
                 assertThat(dominated).as("Sample (%d, %d) must be dominated by Pareto skyline", f, uNorm).isTrue();
                 int minNormBound = V10Bm25Impacts.minUnsignedNormForFreq(decFreqs, decNorms, count, f);
                 assertThat(minNormBound).isLessThanOrEqualTo(uNorm);
+                double actualScore = BM25Utils.termScore(f, V10Bm25Impacts.decodeNormUnsigned(uNorm), 150.0, 2.5);
+                double boundScore = BM25Utils.termScore(f, V10Bm25Impacts.decodeNormUnsigned(minNormBound), 150.0, 2.5);
+                assertThat(actualScore).isLessThanOrEqualTo(boundScore);
             }
         }
+    }
+
+    @Test
+    public void testDocLengthsOneByteOnJAAndFourBytesOnGA() throws IOException
+    {
+        IndexContext ctx = createAnalyzedContext("dl_size_idx");
+        Int2IntHashMap lengths = new Int2IntHashMap(Integer.MIN_VALUE);
+        int[] samples = new int[]{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 25, 73, 199, 1_234, 12_345, 50_000 };
+        int maxRow = 500;
+        for (int i = 0; i < samples.length; i++)
+            lengths.put(i * 3, samples[i]);
+        lengths.put(maxRow, 33_333);
+
+        long gaLength;
+        long jaLength;
+        byte[] jaFromMapBytes;
+
+        // Pre-JA (Version.GA) writes exact 4-byte ints
+        SAIUtil.setCurrentVersion(Version.GA);
+        Descriptor gaDesc = new Descriptor(new File(tempFolder.newFolder()), "ks", "tbl", new SequenceBasedSSTableId(10));
+        IndexComponents.ForWrite gaComps = IndexDescriptor.empty(gaDesc, SAITester.EMPTY_COMPARATOR).newPerIndexComponentsForWrite(ctx);
+        SegmentMetadata.ComponentMetadata gaMeta;
+        try (DocLengthsWriter writer = new DocLengthsWriter(gaComps))
+        {
+            long start = writer.getStartOffset();
+            assertThatThrownBy(() -> writer.writeEncodedDocLengths(new byte[1], 1)).isInstanceOf(IllegalStateException.class);
+            writer.writeDocLengths(lengths);
+            gaLength = writer.getFilePointer() - start;
+            SegmentMetadata.ComponentMetadataMap map = new SegmentMetadata.ComponentMetadataMap();
+            map.put(IndexComponentType.DOC_LENGTHS, -1L, start, gaLength);
+            gaMeta = map.get(IndexComponentType.DOC_LENGTHS);
+        }
+        try (FileHandle fh = gaComps.get(IndexComponentType.DOC_LENGTHS).createFileHandle();
+             DocLengthsReader reader = new DocLengthsReader(fh, gaMeta, Version.GA))
+        {
+            for (int i = 0; i < samples.length; i++)
+                assertThat(reader.get(i * 3)).isEqualTo(samples[i]);
+            assertThat(reader.get(1)).isEqualTo(0);
+            assertThat(reader.get(maxRow)).isEqualTo(33_333);
+            assertThat(reader.get(maxRow + 1)).isEqualTo(0);
+            assertThat(reader.get(maxRow + 50)).isEqualTo(0);
+        }
+
+        // Format JA writes 1-byte SmallFloat norms (4x smaller payload than GA)
+        SAIUtil.setCurrentVersion(Version.JA);
+        Descriptor jaDesc = new Descriptor(new File(tempFolder.newFolder()), "ks", "tbl", new SequenceBasedSSTableId(11));
+        IndexComponents.ForWrite jaComps = IndexDescriptor.empty(jaDesc, SAITester.EMPTY_COMPARATOR).newPerIndexComponentsForWrite(ctx);
+        SegmentMetadata.ComponentMetadata jaMeta;
+        try (DocLengthsWriter writer = new DocLengthsWriter(jaComps))
+        {
+            long start = writer.getStartOffset();
+            writer.writeDocLengths(lengths);
+            jaLength = writer.getFilePointer() - start;
+            SegmentMetadata.ComponentMetadataMap map = new SegmentMetadata.ComponentMetadataMap();
+            map.put(IndexComponentType.DOC_LENGTHS, -1L, start, jaLength);
+            jaMeta = map.get(IndexComponentType.DOC_LENGTHS);
+        }
+        jaFromMapBytes = Files.readAllBytes(jaComps.get(IndexComponentType.DOC_LENGTHS).file().toPath());
+
+        int framingBytes = SAICodecUtils.headerSize() + CodecUtil.footerLength();
+        assertThat(gaLength - framingBytes).isEqualTo((long) (maxRow + 1) * Integer.BYTES);
+        assertThat(jaLength - framingBytes).isEqualTo(maxRow + 1L);
+        assertThat((jaLength - framingBytes) * 4L).isEqualTo(gaLength - framingBytes);
+
+        try (FileHandle fh = jaComps.get(IndexComponentType.DOC_LENGTHS).createFileHandle();
+             DocLengthsReader reader = new DocLengthsReader(fh, jaMeta, Version.JA))
+        {
+            for (int i = 0; i < samples.length; i++)
+            {
+                int expected = samples[i] == 0 ? 0 : SmallFloat.byte4ToInt(SmallFloat.intToByte4(samples[i]));
+                assertThat(reader.get(i * 3)).isEqualTo(expected);
+            }
+            assertThat(reader.get(1)).isEqualTo(0);
+            assertThat(reader.get(maxRow)).isEqualTo(SmallFloat.byte4ToInt(SmallFloat.intToByte4(33_333)));
+            assertThat(reader.get(maxRow + 1)).isEqualTo(0);
+            assertThat(reader.get(maxRow + 50)).isEqualTo(0);
+        }
+
+        // Pre-encoded byte[] writeEncodedDocLengths produces byte-for-byte identical output
+        byte[] encoded = V10PostingsWriter.tryEncodeDenseDocLengths(lengths);
+        assertThat(encoded).isNotNull();
+        Descriptor jaEncDesc = new Descriptor(new File(tempFolder.newFolder()), "ks", "tbl", new SequenceBasedSSTableId(12));
+        IndexComponents.ForWrite jaEncComps = IndexDescriptor.empty(jaEncDesc, SAITester.EMPTY_COMPARATOR).newPerIndexComponentsForWrite(ctx);
+        try (DocLengthsWriter writer = new DocLengthsWriter(jaEncComps))
+        {
+            writer.writeEncodedDocLengths(encoded, encoded.length);
+        }
+        assertThat(Files.readAllBytes(jaEncComps.get(IndexComponentType.DOC_LENGTHS).file().toPath())).isEqualTo(jaFromMapBytes);
     }
 
     @Test
@@ -1375,7 +1476,8 @@ public class V10Bm25WandTest
                     continue;
                 matches++;
                 double tf = maps[i].get(row);
-                score += tf / (tf + 1.2f * (0.25 + 0.75 * docLens[row] / avgDocLen)) * idfs[i];
+                int docLen = docLens[row] <= 0 ? 0 : SmallFloat.byte4ToInt(SmallFloat.intToByte4(docLens[row]));
+                score += tf / (tf + 1.2f * (0.25 + 0.75 * docLen / avgDocLen)) * idfs[i];
             }
             if (matches >= minimum)
                 result.add(new ScoredRow(row, (float) score));

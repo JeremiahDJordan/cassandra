@@ -68,12 +68,14 @@ public final class V10TermsMerge implements Closeable
     }
 
     private final Runnable checkpoint;
+    private final boolean readFrequencies;
     private final List<Input> inputs = new ArrayList<>();
     private final PriorityQueue<Input> byTerm;
     /** The inputs that have the current term. */
     private final List<Input> current = new ArrayList<>();
     private final MergedPostings postings;
     private long expectedTermCount;
+    private long totalTermCount;
     private int uncheckedRows;
 
     /**
@@ -84,6 +86,7 @@ public final class V10TermsMerge implements Closeable
                          ByteComparable.Version encodingVersion, boolean readFrequencies, Runnable checkpoint) throws IOException
     {
         this.checkpoint = checkpoint;
+        this.readFrequencies = readFrequencies;
         this.byTerm = new PriorityQueue<Input>(segments.size() + 1)
         {
             @Override
@@ -181,6 +184,14 @@ public final class V10TermsMerge implements Closeable
     }
 
     /**
+     * @return the sum of term frequencies read across all merged postings, exact when frequencies are read
+     */
+    public long totalTermCount()
+    {
+        return totalTermCount;
+    }
+
+    /**
      * @return the rows of the current term, to be read once
      */
     public PostingList postings()
@@ -249,7 +260,12 @@ public final class V10TermsMerge implements Closeable
             }
             isStarted = true;
             countRow();
-            return byRow.size() == 0 ? END_OF_STREAM : byRow.top().row;
+            if (byRow.size() == 0)
+                return END_OF_STREAM;
+            Input top = byRow.top();
+            if (readFrequencies)
+                totalTermCount += top.frequency();
+            return top.row;
         }
 
         @Override

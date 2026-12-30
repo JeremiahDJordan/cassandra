@@ -319,6 +319,8 @@ public abstract class SegmentBuilder
         private final V10SegmentSources sources;
         private final Runnable checkpoint;
         private final boolean writeBM25;
+        @Nullable
+        private IndexMetrics copyIndexMetrics;
 
         /**
          * @param checkpoint throws to end the merge
@@ -353,7 +355,7 @@ public abstract class SegmentBuilder
             if (source == null || source.isAfterGap())
                 return -1;
             // a value that gave no terms may have had one over a size limit that has been raised since
-            int terms = writeBM25 ? source.docLength() : source.hasAllValues() ? 1 : 0;
+            int terms = writeBM25 ? source.docLength(checkpoint) : source.hasAllValues() ? 1 : 0;
             if (terms == 0)
                 return -1;
 
@@ -370,7 +372,10 @@ public abstract class SegmentBuilder
             totalTermCount += terms;
             totalBytesAllocated += allocated;
             if (indexMetrics != null)
+            {
+                copyIndexMetrics = indexMetrics;
                 indexMetrics.compactionTermsProcessedCount.inc(terms);
+            }
             return allocated;
         }
 
@@ -396,6 +401,15 @@ public abstract class SegmentBuilder
                 writer.setPresentRows(presentRows);
                 metadataBuilder.setComponentsMetadata(writer.writeAll(terms, metadataBuilder, writeBM25 ? ramIndexer.getDocLengths() : null));
                 metadataBuilder.setTermRange(first, decode(writer.lastTerm()));
+                if (writeBM25)
+                {
+                    long exactTerms = terms.totalTermCount();
+                    long delta = exactTerms - totalTermCount;
+                    totalTermCount = exactTerms;
+                    metadataBuilder.setTotalTermCount(exactTerms);
+                    if (copyIndexMetrics != null && delta != 0)
+                        copyIndexMetrics.compactionTermsProcessedCount.inc(delta);
+                }
             }
         }
 

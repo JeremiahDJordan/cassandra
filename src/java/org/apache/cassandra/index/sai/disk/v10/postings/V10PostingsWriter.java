@@ -47,6 +47,7 @@ public final class V10PostingsWriter implements Closeable
     public static final int BP128_SIZE = Bp128.BLOCK_SIZE;
     public static final int MAX_INLINE_ROWS = 255;
     public static final int MAX_INLINE_BYTES = 256;
+    public static final int MAX_DENSE_NORM_ROWS = 16_000_000;
 
     // External tail-block sentinel (impossible as a PFOR-128 header because bw=31 has 0 exceptions)
     public static final int BLOCK_TAIL_VINT = 0xFF;
@@ -230,16 +231,13 @@ public final class V10PostingsWriter implements Closeable
     }
 
     /**
-     * Supplies segment-local document lengths so external multi-block BM25 posting lists emit
-     * compact per-block Pareto impacts and a factor-8 multi-level skip tree.
+     * Encodes a segment-local document length map into a dense {@code byte[maxRowId + 1]} array of
+     * 1-byte {@link org.apache.lucene.util.SmallFloat} norms when the row ID space is dense enough,
+     * or returns {@code null} for sparse huge row IDs.
      */
-    public void setDocLengths(@Nullable Int2IntHashMap docLengths)
+    @Nullable
+    public static byte[] tryEncodeDenseDocLengths(Int2IntHashMap docLengths)
     {
-        if (!writeFrequencies || docLengths == null)
-        {
-            clearNorms();
-            return;
-        }
         int maxRowId = -1;
         Int2IntHashMap.KeyIterator keyIt = docLengths.keySet().iterator();
         while (keyIt.hasNext())
@@ -248,7 +246,9 @@ public final class V10PostingsWriter implements Closeable
             if (key > maxRowId)
                 maxRowId = key;
         }
-        if (maxRowId >= 0 && maxRowId <= Math.max(65_536, docLengths.size() * 4) && maxRowId < 16_000_000)
+        if (maxRowId < 0)
+            return new byte[0];
+        if (maxRowId <= Math.max(65_536, docLengths.size() * 4) && maxRowId < MAX_DENSE_NORM_ROWS)
         {
             byte[] norms = new byte[maxRowId + 1];
             Int2IntHashMap.EntryIterator entryIt = docLengths.entrySet().iterator();
@@ -259,6 +259,25 @@ public final class V10PostingsWriter implements Closeable
                 if (rowId >= 0 && rowId < norms.length)
                     norms[rowId] = V10Bm25Impacts.encodeNorm(entryIt.getIntValue());
             }
+            return norms;
+        }
+        return null;
+    }
+
+    /**
+     * Supplies segment-local document lengths so external multi-block BM25 posting lists emit
+     * compact per-block Pareto impacts and a factor-8 multi-level skip tree.
+     */
+    public void setDocLengths(@Nullable Int2IntHashMap docLengths)
+    {
+        if (!writeFrequencies || docLengths == null)
+        {
+            clearNorms();
+            return;
+        }
+        byte[] norms = tryEncodeDenseDocLengths(docLengths);
+        if (norms != null)
+        {
             this.denseEncodedNorms = norms;
             this.denseEncodedNormsLen = norms.length;
             this.sparseDocLengths = null;

@@ -29,6 +29,8 @@ import org.apache.cassandra.index.sai.disk.CompactedRows;
 import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
 import org.apache.cassandra.index.sai.disk.format.IndexComponents;
 import org.apache.cassandra.index.sai.disk.format.Version;
+import org.apache.cassandra.index.sai.disk.io.IndexFileUtils;
+import org.apache.cassandra.index.sai.disk.io.IndexInputReader;
 import org.apache.cassandra.index.sai.disk.json.RowNumbers;
 import org.apache.cassandra.index.sai.disk.v1.DocLengthsReader;
 import org.apache.cassandra.index.sai.disk.v1.Segment;
@@ -36,10 +38,15 @@ import org.apache.cassandra.index.sai.disk.v1.SegmentMetadata;
 import org.apache.cassandra.index.sai.disk.v10.dict.V10DictionaryReader;
 import org.apache.cassandra.index.sai.disk.v10.dict.V10SegmentMeta;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
+import org.apache.cassandra.index.sai.utils.SAICodecUtils;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.util.FileHandle;
 import org.apache.cassandra.io.util.FileUtils;
+import org.apache.cassandra.io.util.ReadPattern;
+import org.apache.lucene.codecs.CodecUtil;
 import org.apache.lucene.index.CorruptIndexException;
+import org.apache.lucene.store.ChecksumIndexInput;
 
 /**
  * The format JA segments of a literal index that a compaction reads. The terms of a row are copied from them if exactly
@@ -234,6 +241,8 @@ public final class V10SegmentSources implements Closeable
 
     private static final class Source
     {
+        private static final long CHECKSUM_STOP_CHECK_BYTES = 1L << 20;
+
         private final V10SegmentSources owner;
         private final SSTableIndex index;
         private final List<SourceSegment> segments = new ArrayList<>();
@@ -242,6 +251,7 @@ public final class V10SegmentSources implements Closeable
         @Nullable
         private V10PresentRows presentRows;
         private long nextPresent = -1;
+        private boolean docLengthsValidated;
 
         private Source(V10SegmentSources owner, SSTableIndex index)
         {
@@ -256,7 +266,31 @@ public final class V10SegmentSources implements Closeable
                 return;
             Descriptor sstable = index.getSSTable().descriptor;
             for (Segment segment : index.getSegments())
-                segments.add(new SourceSegment(owner, sstable, segment));
+                segments.add(new SourceSegment(owner, this, sstable, segment));
+        }
+
+        private void validateDocLengths(FileHandle docLengthsFile, Runnable checkpoint) throws IOException
+        {
+            if (docLengthsValidated)
+                return;
+            try (IndexInputReader input = IndexInputReader.create(docLengthsFile.createReader(null, true, 0L, ReadPattern.RANDOM)))
+            {
+                ChecksumIndexInput in = IndexFileUtils.getBufferedChecksumIndexInput(input, Version.JA);
+                int footerLength = CodecUtil.footerLength();
+                long footerPos = in.length() - footerLength;
+                if (footerPos < 0)
+                    throw new CorruptIndexException("misplaced codec footer (file truncated?): length=" + in.length()
+                                                    + " but footerLength==" + footerLength, input);
+                for (long pos = CHECKSUM_STOP_CHECK_BYTES; pos < footerPos; pos += CHECKSUM_STOP_CHECK_BYTES)
+                {
+                    checkpoint.run();
+                    in.seek(pos);
+                }
+                checkpoint.run();
+                in.seek(footerPos);
+                SAICodecUtils.checkFooter(in);
+            }
+            docLengthsValidated = true;
         }
 
         private boolean mayHaveValue(long row)
@@ -294,6 +328,7 @@ public final class V10SegmentSources implements Closeable
         private static final int MAX_GAP = 1 << 24;
 
         private final V10SegmentSources owner;
+        private final Source source;
         private final Descriptor sstable;
         private final Segment segment;
         private int row;
@@ -302,9 +337,10 @@ public final class V10SegmentSources implements Closeable
         @Nullable
         private DocLengthsReader docLengths;
 
-        private SourceSegment(V10SegmentSources owner, Descriptor sstable, Segment segment)
+        private SourceSegment(V10SegmentSources owner, Source source, Descriptor sstable, Segment segment)
         {
             this.owner = owner;
+            this.source = source;
             this.sstable = sstable;
             this.segment = segment;
         }
@@ -322,18 +358,18 @@ public final class V10SegmentSources implements Closeable
         /**
          * @return the number of terms of the current row, of an index that supports BM25
          */
-        public int docLength() throws IOException
+        public int docLength(Runnable checkpoint) throws IOException
         {
             markReading();
             if (docLengths == null)
-                docLengths = new DocLengthsReader(segment.indexFiles.getFile(IndexComponentType.DOC_LENGTHS),
+            {
+                FileHandle docLengthsFile = segment.indexFiles.getFile(IndexComponentType.DOC_LENGTHS);
+                source.validateDocLengths(docLengthsFile, checkpoint);
+                docLengths = new DocLengthsReader(docLengthsFile,
                                                   segment.metadata.componentMetadatas.get(IndexComponentType.DOC_LENGTHS),
                                                   Version.JA, true);
-            int length = docLengths.get(row);
-            if (length < 0)
-                throw new CorruptIndexException("Invalid document length " + length + " of row " + row,
-                                                segment.indexFiles.getFile(IndexComponentType.DOC_LENGTHS).path());
-            return length;
+            }
+            return docLengths.get(row);
         }
 
         /**

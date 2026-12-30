@@ -50,6 +50,8 @@ import org.apache.cassandra.index.sai.disk.v10.V10LiteralIndexWriter;
 import org.apache.cassandra.index.sai.disk.v10.V10NumericIndexWriter;
 import org.apache.cassandra.index.sai.disk.v10.V10OnDiskFormat;
 import org.apache.cassandra.index.sai.disk.v10.V10PresentRows;
+import org.apache.cassandra.index.sai.disk.v10.postings.V10Bm25Impacts;
+import org.apache.cassandra.index.sai.disk.v10.postings.V10PostingsWriter;
 import org.apache.cassandra.index.sai.disk.vector.VectorMemtableIndex;
 import org.apache.cassandra.index.sai.memory.CompactTextMemtableIndex;
 import org.apache.cassandra.index.sai.memory.MemoryIndex;
@@ -231,6 +233,9 @@ public class MemtableIndexWriter implements PerIndexWriter
         {
             if (TypeUtil.isLiteral(termComparator))
             {
+                boolean writeBM25 = isJA && V10OnDiskFormat.supportsBM25(indexContext());
+                byte[] encodedDocLengths = null;
+                int maxDocRowId = -1;
                 Int2IntHashMap docLengths;
                 long termSum = 0L;
                 long rowCount = 0L;
@@ -241,8 +246,10 @@ public class MemtableIndexWriter implements PerIndexWriter
                 else
                 {
                     MemoryIndex[] rangeIndexes = ((TrieMemtableIndex) memtableIndex).getRangeIndexes();
-                    boolean needDocLengths = !isJA || V10OnDiskFormat.supportsBM25(indexContext());
-                    docLengths = needDocLengths ? new Int2IntHashMap(Integer.MIN_VALUE) : null;
+                    boolean useDenseEncoded = writeBM25 && maxSegmentRowId >= 0 && maxSegmentRowId < V10PostingsWriter.MAX_DENSE_NORM_ROWS;
+                    boolean needDocLengthsMap = !useDenseEncoded && (!isJA || writeBM25);
+                    encodedDocLengths = useDenseEncoded ? new byte[maxSegmentRowId + 1] : null;
+                    docLengths = needDocLengthsMap ? new Int2IntHashMap(Integer.MIN_VALUE) : null;
                     // Convert PrimaryKey->length map to rowId->length using RowMapping
                     for (int i = 0; i < rangeIndexes.length; i++)
                     {
@@ -256,8 +263,18 @@ public class MemtableIndexWriter implements PerIndexWriter
                                 if (presentRows != null)
                                     presentRows.set(rowId);
                                 int len = entry.getValue().intValue();
-                                if (docLengths != null)
+                                if (encodedDocLengths != null)
+                                {
+                                    encodedDocLengths[rowId] = V10Bm25Impacts.encodeNorm(len);
+                                    if (rowId > maxDocRowId)
+                                        maxDocRowId = rowId;
+                                    termSum += len;
+                                    rowCount++;
+                                }
+                                else if (docLengths != null)
+                                {
                                     docLengths.put(rowId, len);
+                                }
                                 else
                                 {
                                     termSum += len;
@@ -271,12 +288,14 @@ public class MemtableIndexWriter implements PerIndexWriter
                 if (isJA)
                 {
                     CompressionParams compression = indexContext().getIndexWriterConfig().compressionFor(indexContext().getKeyspace(), true);
-                    boolean writeBM25 = V10OnDiskFormat.supportsBM25(indexContext());
                     long expectedTerms = memtableIndex.getApproximateTermCount();
                     try (V10LiteralIndexWriter writer = new V10LiteralIndexWriter(v10Outputs, writeBM25, compression, expectedTerms))
                     {
                         writer.setPresentRows(presentRows);
-                        indexMetas = writer.writeAll(metadataBuilder.intercept(terms), docLengths);
+                        if (encodedDocLengths != null)
+                            indexMetas = writer.writeAll(metadataBuilder.intercept(terms), encodedDocLengths, maxDocRowId + 1);
+                        else
+                            indexMetas = writer.writeAll(metadataBuilder.intercept(terms), docLengths);
                         numPostings = writer.getPostingsCount();
                     }
                 }

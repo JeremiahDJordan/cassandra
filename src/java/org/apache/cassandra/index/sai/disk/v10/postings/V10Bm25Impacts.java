@@ -80,11 +80,27 @@ public final class V10Bm25Impacts
     }
 
     /**
+     * Decodes a 1-byte {@link SmallFloat} norm code to its quantized document length.
+     */
+    public static int decodeNorm(byte norm)
+    {
+        return NORM_TO_DOC_LEN[norm & 0xFF];
+    }
+
+    /**
      * Decodes an unsigned {@code 0..255} {@link SmallFloat} norm code to its lower-bound document length.
      */
     public static int decodeNormUnsigned(int unsignedNorm)
     {
         return NORM_TO_DOC_LEN[unsignedNorm & 0xFF];
+    }
+
+    /**
+     * Quantizes a document length through the 1-byte {@link SmallFloat} norm codec.
+     */
+    public static int quantizeDocLength(int docLen)
+    {
+        return NORM_TO_DOC_LEN[encodeNorm(docLen) & 0xFF];
     }
 
     /**

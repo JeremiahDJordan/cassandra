@@ -54,10 +54,13 @@ import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.SAITester;
+import org.apache.cassandra.index.sai.SAIUtil;
 import org.apache.cassandra.index.sai.disk.PostingList;
 import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
 import org.apache.cassandra.index.sai.disk.format.IndexComponents;
 import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
+import org.apache.cassandra.index.sai.disk.format.Version;
+import org.apache.cassandra.index.sai.disk.v1.DocLengthsReader;
 import org.apache.cassandra.index.sai.disk.v1.SegmentMetadata;
 import org.apache.cassandra.index.sai.disk.v1.TermsReader;
 import org.apache.cassandra.index.sai.disk.v1.postings.LazyMergePostingList;
@@ -125,6 +128,7 @@ public class V10DictionaryTest
     @After
     public void tearDown()
     {
+        SAIUtil.resetCurrentVersion();
         DatabaseDescriptor.setDiskAccessMode(origAccessMode);
         if (ChunkCache.instance != null)
             ChunkCache.instance.clear();
@@ -2019,6 +2023,7 @@ public class V10DictionaryTest
     @Test
     public void testChunkedAndBulkTermWritersMatchRawAndPostingListByteForByte() throws IOException
     {
+        SAIUtil.setCurrentVersion(Version.JA);
         IndexContext ctx = SAITester.createIndexContext("chunked_idx", UTF8Type.instance);
 
         // Cover empty, singleton (freq 1 and >1), inline (<=255 rows fitting in 256 B),
@@ -2160,13 +2165,17 @@ public class V10DictionaryTest
                 assertComponentsEqual(rawComps, chunkComps, expectedTerms, expectedPostings, expectedCrc);
             }
 
-            // 4. V10LiteralIndexWriter one-shot addTerm and chunked startTerm/addTermRows/finishTerm
+            // 4. V10LiteralIndexWriter one-shot addTerm and chunked startTerm/addTermRows/finishTerm + finish()
             IndexComponents.ForWrite litComps = newWriteComponents(ctx);
+            SegmentMetadata.ComponentMetadataMap litMetas;
             try (V10IndexOutputs outputs = new V10IndexOutputs(litComps);
                  V10LiteralIndexWriter writer = new V10LiteralIndexWriter(outputs, withFreqs, null, terms.length))
             {
                 if (withFreqs)
+                {
+                    assertThatThrownBy(writer::finish).isInstanceOf(IllegalStateException.class);
                     writer.setEncodedDocLengths(encodedNorms);
+                }
                 for (int t = 0; t < terms.length; t++)
                 {
                     if ((t & 1) == 0)
@@ -2187,13 +2196,13 @@ public class V10DictionaryTest
                         writer.finishTerm();
                     }
                 }
-                writer.finish(null);
+                litMetas = writer.finish();
                 outputs.finish();
             }
             assertComponentsEqual(rawComps, litComps, expectedTerms, expectedPostings, expectedCrc);
 
-            // Verify reader round-trip on the resulting files
-            try (V10DictionaryReader reader = openReader(ctx, rawComps, rawMetas, false))
+            // Round-trip the actual chunked V10LiteralIndexWriter segment (dictionary and 1-byte DOC_LENGTHS)
+            try (V10DictionaryReader reader = openReader(ctx, litComps, litMetas, false))
             {
                 assertThat(reader.exactMatch(terms[0], 0, terms[0].length, withFreqs, null)).isNull();
                 for (int t = 1; t < terms.length; t++)
@@ -2209,6 +2218,22 @@ public class V10DictionaryTest
                         }
                         assertThat(pl.nextPosting()).isEqualTo(PostingList.END_OF_STREAM);
                     }
+                }
+            }
+            if (withFreqs)
+            {
+                SegmentMetadata.ComponentMetadata dlMeta = litMetas.get(IndexComponentType.DOC_LENGTHS);
+                assertThat(dlMeta).isNotNull();
+                try (FileHandle dlHandle = litComps.get(IndexComponentType.DOC_LENGTHS).createFileHandle();
+                     DocLengthsReader dlReader = new DocLengthsReader(dlHandle, dlMeta, Version.JA))
+                {
+                    for (Int2IntHashMap.EntryIterator it = docLengths.entrySet().iterator(); it.hasNext(); )
+                    {
+                        it.next();
+                        assertThat(dlReader.get(it.getIntKey()))
+                            .isEqualTo(V10Bm25Impacts.decodeNorm(encodedNorms[it.getIntKey()]));
+                    }
+                    assertThat(dlReader.get(maxRowId + 1)).isEqualTo(0);
                 }
             }
         }

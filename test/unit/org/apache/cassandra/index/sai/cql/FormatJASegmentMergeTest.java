@@ -828,6 +828,44 @@ public class FormatJASegmentMergeTest extends SAITester
     }
 
     @Test
+    public void testSmallFloatQuantizedDocLengthsParityAfterMerge() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, body text) WITH " + NO_COMPACTION);
+        String bodyIdx = createIndex("CREATE INDEX ON %s (body)" + ANALYZED);
+
+        int[] lengths = { 3, 41, 59, 130, 200, 500 };
+        long expectedExactTerms = 0;
+        for (int i = 0; i < 60; i++)
+        {
+            int targetLen = lengths[i % lengths.length];
+            expectedExactTerms += targetLen;
+            StringBuilder body = new StringBuilder(targetLen * 4);
+            body.append(i % 2 == 0 ? "red shoe" : "red blue");
+            for (int t = 2; t < targetLen; t++)
+                body.append(" x");
+            execute("INSERT INTO %s (pk, body) VALUES (?, ?)", i, body.toString());
+            if (i == 29 || i == 59)
+                flush();
+        }
+
+        long processedBefore = getIndexContext(bodyIdx).getIndexMetrics().orElseThrow().compactionTermsProcessedCount.getCount();
+        assertThat(compactTable()).isZero();
+        long processedAfter = getIndexContext(bodyIdx).getIndexMetrics().orElseThrow().compactionTermsProcessedCount.getCount();
+        assertThat(processedAfter - processedBefore).isEqualTo(expectedExactTerms);
+
+        Object[][] bm25AfterMerge = getRows(execute("SELECT pk, score() FROM %s ORDER BY body BM25 OF 'red shoe' LIMIT 30"));
+        Map<String, byte[]> filesAfterMerge = indexFileContents();
+
+        rebuildTableIndexes();
+
+        assertThat(bm25AfterMerge).isDeepEqualTo(getRows(execute("SELECT pk, score() FROM %s ORDER BY body BM25 OF 'red shoe' LIMIT 30")));
+        Map<String, byte[]> rebuilt = indexFileContents();
+        assertThat(filesAfterMerge.keySet()).isEqualTo(rebuilt.keySet());
+        for (Map.Entry<String, byte[]> file : filesAfterMerge.entrySet())
+            assertThat(Arrays.equals(file.getValue(), rebuilt.get(file.getKey()))).as(file.getKey()).isTrue();
+    }
+
+    @Test
     public void testDropIndexDuringMerge() throws Throwable
     {
         String index = writeTwoSSTables(NO_COMPACTION);

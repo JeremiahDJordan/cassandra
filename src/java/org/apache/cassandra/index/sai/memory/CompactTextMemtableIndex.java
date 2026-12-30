@@ -590,7 +590,8 @@ public final class CompactTextMemtableIndex extends AbstractMemtableIndex
                                        orderer.bm25stats,
                                        indexContext,
                                        memtable,
-                                       orderer.bm25stats.hasOldFormatIndex());
+                                       orderer.bm25stats.hasOldFormatIndex(),
+                                       version.onOrAfter(Version.JA));
     }
 
     private CloseableIterator<PrimaryKeyWithSortKey> scoreBm25(QueryContext queryContext,
@@ -619,7 +620,8 @@ public final class CompactTextMemtableIndex extends AbstractMemtableIndex
                                        orderer.bm25stats,
                                        indexContext,
                                        memtable,
-                                       orderer.bm25stats.hasOldFormatIndex());
+                                       orderer.bm25stats.hasOldFormatIndex(),
+                                       version.onOrAfter(Version.JA));
     }
 
     @Override
