@@ -24,6 +24,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.stream.Collectors;
 
 import com.datastax.driver.core.Row;
@@ -49,6 +50,7 @@ import org.apache.cassandra.index.json.text.SearchLimit;
 import org.apache.cassandra.index.sai.disk.json.RowTests;
 import org.apache.cassandra.index.sai.disk.json.SegmentCondition;
 import org.apache.cassandra.index.sai.disk.json.SegmentFilter;
+import org.apache.cassandra.index.sai.disk.json.SortedSearch;
 import org.apache.cassandra.io.storage.StorageProvider;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
@@ -190,6 +192,109 @@ public class JsonIndexFilterMemoryTest extends JsonCQLTester
         {
             assertThat(rows(ranked)).isEqualTo(rows);
             assertThatThrownBy(() -> rows(unordered)).isInstanceOf(ExpensiveSearch.class);
+        }
+    }
+
+    /**
+     * The rows without the path of the sort are read in all SSTables together, unless they don't fit. Then each row is tested, which needs the lists of one SSTable after the other.
+     */
+    @Test
+    public void testSortWhoseRowsDontFit() throws Exception
+    {
+        createTable("CREATE TABLE %s " + JsonTableModel.COLUMNS);
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + indexClass() + "' WITH OPTIONS = {'text_paths': 'title'}");
+        int sstables = 4;
+        int rowsOfSSTable = 10_000;
+        for (int i = 0; i < sstables * rowsOfSSTable; i++)
+        {
+            int place = i % rowsOfSSTable;
+            // words with a list of their own, and many in one row each
+            String title = place % 30 == 0 ? "shoe0 shoe1 shoe2 shoe3 shoe4 shoe5 shoe6 shoe7 shoe8 shoe9" : place % 20 == 1 ? "shoes" + i : "hat";
+            execute("INSERT INTO %s (id, doc) VALUES (?, ?)", "k" + i, "{\"title\": \"" + title + "\"}");
+            if (place == rowsOfSSTable - 1)
+                flush();
+        }
+
+        ColumnFamilyStore table = getCurrentColumnFamilyStore();
+        JsonIndex ofTable = (JsonIndex) table.indexManager.getIndexByName(index);
+        JsonExpression expression = ofTable.customExpressionFor(currentTableMetadata(), ByteBufferUtil.bytes("{\"filter\": {" + match("sho", true) + "}}"));
+        JsonIndexGroup group = (JsonIndexGroup) table.indexManager.listIndexGroups().iterator().next();
+        try (JsonIndexView view = group.view(DataRange.allData(table.getPartitioner()).keyRange()))
+        {
+            // the first one is read first, which can then give up its lists
+            TreeMap<Long, SortedSearch.Input> byFirstToken = new TreeMap<>();
+            for (JsonIndexView.Segment segment : view.segments())
+                byFirstToken.put(segment.token(0), new SortedSearch.Input(segment.reader, segment, segment.token(0)));
+            List<SortedSearch.Input> inputs = new ArrayList<>(byFirstToken.values());
+            assertThat(inputs).hasSize(sstables);
+
+            long[] most = new long[1];
+            HeldBytes ofOne = new HeldBytes()
+            {
+                @Override
+                public void hold(Object segment, Object part, long bytes)
+                {
+                    super.hold(segment, part, bytes);
+                    most[0] = Math.max(most[0], super.sum());
+                }
+
+                @Override
+                public long maxBytesOfOpenLists()
+                {
+                    return 0;
+                }
+            };
+            rowsInOrder(inputs.subList(0, 1), expression, ofOne);
+            List<String> expected = rowsInOrder(inputs, expression, PageLimit.ofFilter());
+            assertThat(expected).hasSize(50);
+            long queries = DatabaseDescriptor.getConcurrentReaders() + FBUtilities.getAvailableProcessors();
+            try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_MAX_MEMORY_OF_FILTERS, (most[0] + 1000) * queries + "B"))
+            {
+                assertThat(rowsInOrder(inputs, expression, PageLimit.ofFilter())).isEqualTo(expected);
+            }
+        }
+    }
+
+    private static List<String> rowsInOrder(List<SortedSearch.Input> inputs, JsonExpression expression, SearchLimit work) throws IOException
+    {
+        // few enough for a walk that tests each row
+        SortedSearch search = new SortedSearch(inputs, "price", false, FilterConditions.of(expression.query().filter(), Set.of(), work), null, 50, work);
+        return search.search().stream().map(hit -> hit.input + ":" + hit.row).collect(Collectors.toList());
+    }
+
+    /**
+     * What is known of the first word is given up for the other part of the filter, also after the search for the second word has ended early.
+     */
+    @Test
+    public void testPartsWithSeveralWords()
+    {
+        createTable("CREATE TABLE %s " + JsonTableModel.COLUMNS);
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + indexClass() + "' WITH OPTIONS = {'text_paths': 'title'}");
+        String characters = "0123456789defghijklmnopqrstuvwxyz";
+        for (int i = 0; i < 20_000; i++)
+        {
+            String title = i < 20 ? "red" : "hat";
+            // each word in one row, with two other characters than the word of the search
+            if (i < 1000)
+            {
+                String others = "" + characters.charAt(i % 33) + characters.charAt(i / 33);
+                title += " a" + others + "aaa b" + others + "bbb";
+                if (i < 900)
+                    title += " c" + others + "ccc d" + others + "ddd";
+            }
+            execute("INSERT INTO %s (id, doc) VALUES (?, ?)", "k" + i, "{\"title\": \"" + title + "\"}");
+        }
+        flush();
+
+        String search = "{\"filter\": {\"$and\": [{\"title\": {\"$match\": {\"query\": \"%s\", \"matchCriteria\": \"all\", \"fuzzy\": {}}}}, " +
+                        "{\"title\": {\"$match\": {\"query\": \"%s\", \"matchCriteria\": \"all\", \"fuzzy\": {}}}}]}, \"sort\": {\"title\": \"red\"}}";
+        // the rows of two words fit
+        try (WithProperties properties = withMemory(5400))
+        {
+            assertThat(rows(String.format(search, "aaaaaa", "cccccc"))).isEqualTo(20);
+            assertThat(rows(String.format(search, "aaaaaa bbbbbb", "cccccc dddddd"))).isEqualTo(20);
         }
     }
 

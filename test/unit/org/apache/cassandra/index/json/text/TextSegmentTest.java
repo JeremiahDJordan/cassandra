@@ -34,6 +34,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.function.IntFunction;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
@@ -44,6 +45,7 @@ import org.assertj.core.api.ThrowableAssert;
 import org.junit.Test;
 
 import org.apache.cassandra.index.json.pattern.Words;
+import org.apache.cassandra.index.json.search.FilterTooLargeException;
 import org.apache.cassandra.index.json.search.SearchTooExpensiveException;
 import org.apache.cassandra.index.sai.disk.v10.dict.V10SectionB;
 import org.apache.cassandra.index.sai.disk.v10.postings.V10Bm25Impacts;
@@ -1901,6 +1903,86 @@ public class TextSegmentTest
     }
 
     /**
+     * Some of the words are in most rows, some in a few hundred, whose lists are read one after the other, and very many in a few rows only.
+     */
+    @Test
+    public void testRowsOfRandomPatterns() throws Exception
+    {
+        long seed = System.nanoTime();
+        Random random = new Random(seed);
+        int rows = 5000 + random.nextInt(10_000);
+        String[][] texts = new String[rows][];
+        TextBatch batch = new TextBatch(paths);
+        MemoryText memory = new MemoryText(paths);
+        for (int row = 0; row < rows; row++)
+        {
+            texts[row] = new String[random.nextInt(8)];
+            for (int i = 0; i < texts[row].length; i++)
+                texts[row][i] = (random.nextInt(6) == 0 ? "s" : "t") + (random.nextInt(3) == 0 ? random.nextInt(rows) : (int) (Math.pow(random.nextDouble(), 6) * 200));
+            TextDocument document = Texts.document(paths, texts[row].length == 0 ? "{}" : "{\"a\": \"" + String.join(" ", texts[row]) + "\"}");
+            batch.add(row, document);
+            memory.add(document);
+        }
+        try (TextSegment segment = write(rows, List.of(batch), List.of(row -> row)))
+        {
+            for (String pattern : List.of("t%", "s%", "t1%", "t12%", "%1", "%2%", "_1_", "t1_2%", "%", "u%", "%x"))
+            {
+                Pattern expression = Pattern.compile(pattern.replace("%", ".*").replace('_', '.'));
+                List<Integer> expected = new ArrayList<>();
+                for (int row = 0; row < rows; row++)
+                {
+                    if (Arrays.stream(texts[row]).anyMatch(word -> expression.matcher(word).matches()))
+                        expected.add(row);
+                }
+                TextQuery query = paths.wordLike(pattern, null, List.of("a"));
+                for (TextIndex index : List.of(segment, memory))
+                {
+                    String description = pattern + " in " + index.getClass().getSimpleName() + ", seed " + seed;
+                    assertThat(allRows(rowsOf(index, query))).as(description).isEqualTo(expected);
+                    Random jumps = new Random(seed);
+                    List<Integer> passed = rows(expectedRows(expected.stream().mapToInt(row -> row).toArray()), jumps);
+                    assertThat(rows(rowsOf(index, query), new Random(seed))).as(description).isEqualTo(passed);
+                }
+
+                // what is known of the words after the estimate is used for the rows, more than once
+                for (long rowsLeft : new long[]{ 0, 3, rows })
+                {
+                    TextMatches matches = segment.matches(query, UNLIMITED);
+                    assertThat(matches.expectedRows(rowsLeft)).as(pattern + ", seed " + seed).isBetween((long) expected.size(), (long) rows);
+                    assertThat(allRows(matches.rows())).as(pattern + ", seed " + seed).isEqualTo(expected);
+                    assertThat(allRows(matches.rows())).as(pattern + ", seed " + seed).isEqualTo(expected);
+                    matches.forget();
+                    assertThat(allRows(matches.rows())).as(pattern + ", seed " + seed).isEqualTo(expected);
+                }
+            }
+        }
+    }
+
+    private static RowIterator rowsOf(TextIndex index, TextQuery query) throws IOException
+    {
+        return index instanceof TextSegment ? ((TextSegment) index).rows(query, UNLIMITED) : ((MemoryText) index).rows(query, UNLIMITED);
+    }
+
+    /**
+     * Other conditions leave few rows, which are read then, or tell that there are more here.
+     */
+    @Test
+    public void testEstimateEndsBeforeTheLastWord() throws Exception
+    {
+        int rows = 20_000;
+        try (TextSegment segment = segment(IntStream.range(0, rows).mapToObj(row -> "t" + row + " u" + row)))
+        {
+            TextQuery query = paths.wordLike("t%", null, List.of("a"));
+            long[] spent = new long[1];
+            assertThat(segment.matches(query, steps -> spent[0] += steps).expectedRows(rows)).isEqualTo(rows);
+            long all = spent[0];
+            spent[0] = 0;
+            assertThat(segment.matches(query, steps -> spent[0] += steps).expectedRows(100)).isEqualTo(rows);
+            assertThat(spent[0]).isLessThan(all / 10);
+        }
+    }
+
+    /**
      * A search waits for one read to know that the pages aren't in memory, then once for all that it asks for.
      */
     @Test
@@ -2238,6 +2320,150 @@ public class TextSegmentTest
             assertThatExceptionOfType(CorruptTextException.class).isThrownBy(() -> TextSegment.open(files, other)).withMessageContaining("other paths");
         files.delete(TextFiles.META);
         assertThatExceptionOfType(IOException.class).isThrownBy(() -> TextSegment.open(files, paths));
+    }
+
+    /**
+     * Two filters can pass over all of them without a row that both have.
+     */
+    @Test
+    public void testRowsOfRareWordsTakeSteps() throws Exception
+    {
+        int rows = 50_000;
+        TextBatch batch = new TextBatch(paths);
+        MemoryText memory = new MemoryText(paths);
+        for (int row = 0; row < rows; row++)
+        {
+            // with the lists of four words the rows in memory are read in blocks
+            TextDocument document = Texts.document(paths, "{\"a\": \"t" + row + (row < 100 ? " t_1 t_2 t_3 t_4" : "") + "\"}");
+            batch.add(row, document);
+            memory.add(document);
+        }
+        TextQuery query = paths.wordLike("t%", null, List.of("a"));
+        try (TextSegment segment = write(rows, List.of(batch), List.of(row -> row)))
+        {
+            for (TextIndex index : List.of(segment, memory))
+            {
+                long[] spent = new long[1];
+                SearchLimit limit = steps -> spent[0] += steps;
+                RowIterator found = index == segment ? segment.rows(query, limit) : memory.rows(query, limit);
+                long before = spent[0];
+                assertThat(allRows(found)).hasSize(rows);
+                assertThat(spent[0] - before).as(index.getClass().getSimpleName()).isGreaterThan(rows * 9L / 10 * SearchSteps.ENTRY_OF_SEVERAL);
+            }
+            assertThat(segment.blocksOfPatterns(query)).isGreaterThan(10);
+            assertThat(segment.blocksOfPatterns(paths.wordLike("%", null, List.of("a")))).isZero();
+        }
+    }
+
+    /**
+     * The estimate reads the words before the rows are asked for.
+     */
+    @Test
+    public void testEstimateOfDamagedWords() throws Exception
+    {
+        Random random = new Random(3);
+        TextBatch batch = batch(IntStream.range(0, 5000).mapToObj(row -> "t" + row + " t" + row % 7));
+        MemoryFiles files = new MemoryFiles();
+        TextSegmentWriter.write(files, paths, batch.rows(), CheckedSources.of(List.of(batch), UNLIMITED), List.of(row -> row), UNLIMITED);
+        for (String name : List.of(TextFiles.WORDS, TextFiles.TREE))
+        {
+            byte[] bytes = files.bytes(name);
+            int from = name.equals(TextFiles.TREE) ? 0 : TextWordsWriter.DATA_HEADER_BYTES;
+            int length = name.equals(TextFiles.TREE) ? bytes.length : bytes.length - from - TextWordsWriter.DATA_FOOTER_BYTES;
+            int failures = 0;
+            for (int i = 0; i < 300; i++)
+            {
+                byte[] damaged = bytes.clone();
+                for (int j = 0; j < 20; j++)
+                    damaged[from + random.nextInt(length)] = (byte) random.nextInt(256);
+                files.replace(name, damaged);
+                try (TextSegment segment = TextSegment.open(files, paths))
+                {
+                    try
+                    {
+                        for (String pattern : List.of("t%", "%1%", "t%2"))
+                            segment.matches(paths.wordLike(pattern, null, List.of("a")), UNLIMITED).expectedRows(5000);
+                    }
+                    catch (CorruptTextException e)
+                    {
+                        failures++;
+                    }
+                }
+            }
+            assertThat(failures).as(name).isPositive();
+            files.replace(name, bytes);
+        }
+    }
+
+    /**
+     * Another part of the filter can give back memory after the rows didn't fit.
+     */
+    @Test
+    public void testRowsFitAfterARefusal() throws Exception
+    {
+        int rows = 100_000;
+        try (TextSegment segment = segment(IntStream.range(0, rows).mapToObj(row -> "t" + row)))
+        {
+            long[] most = new long[]{ rows / Byte.SIZE - 1 };
+            long[] held = new long[1];
+            TextMatches matches = segment.matches(paths.wordLike("t%", null, List.of("a")), limitOf(most, held));
+            assertThatThrownBy(matches::rows).isInstanceOf(FilterTooLargeException.class);
+            assertThat(held[0]).isZero();
+            most[0] = 2 * most[0];
+            assertThat(allRows(matches.rows())).hasSize(rows);
+        }
+
+        // some of the lists fit
+        try (TextSegment segment = segment(IntStream.range(0, 10_000).mapToObj(row -> "t" + row % 10)))
+        {
+            long[] most = new long[]{ 3 * SearchLimit.BYTES_OF_AN_OPEN_LIST };
+            long[] held = new long[1];
+            TextMatches matches = segment.matches(paths.wordLike("t%", null, List.of("a")), limitOf(most, held));
+            assertThat(matches.expectedRows(10_000)).isEqualTo(10_000);
+            long before = held[0];
+            assertThatThrownBy(matches::rows).isInstanceOf(FilterTooLargeException.class);
+            assertThat(held[0]).isEqualTo(before);
+            most[0] = 1 << 20;
+            assertThat(allRows(matches.rows())).hasSize(10_000);
+        }
+
+        // the rows of the first word fit
+        try (TextSegment segment = segment(IntStream.range(0, 10_000).mapToObj(row -> row < 26 ? "alph" + (char) ('a' + row) + " bet" + (char) ('a' + row) : "none")))
+        {
+            TextQuery query = paths.query("alphz betz", Map.of("a", 1f), Texts.options(true, 1, false));
+            long[] most = new long[]{ 1 << 20 };
+            long[] held = new long[1];
+            assertThat(segment.matches(query, limitOf(most, held)).expectedRows(10_000)).isPositive();
+            assertThat(held[0]).isPositive();
+            most[0] = held[0];
+            assertThatThrownBy(() -> segment.matches(query, limitOf(most, held)).expectedRows(10_000)).isInstanceOf(FilterTooLargeException.class);
+            assertThat(held[0]).isZero();
+        }
+    }
+
+    private static SearchLimit limitOf(long[] most, long[] held)
+    {
+        return new SearchLimit()
+        {
+            @Override
+            public void spend(int steps)
+            {
+            }
+
+            @Override
+            public void hold(Object of, Object part, long bytes)
+            {
+                if (bytes > most[0])
+                    throw new FilterTooLargeException(bytes + " bytes");
+                held[0] = Math.max(held[0], bytes);
+            }
+
+            @Override
+            public void releaseTo(Object of, Object part, long bytes)
+            {
+                held[0] = Math.min(held[0], bytes);
+            }
+        };
     }
 
     /**

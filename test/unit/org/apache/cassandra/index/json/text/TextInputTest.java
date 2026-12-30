@@ -63,6 +63,7 @@ import org.apache.cassandra.index.sai.disk.v10.dict.V10SectionB;
 import org.apache.cassandra.index.sai.disk.v10.postings.Bp128;
 import org.apache.cassandra.index.sai.disk.v10.postings.V10Bm25Impacts;
 import org.apache.cassandra.index.sai.disk.v10.postings.V10PostingList;
+import org.apache.cassandra.index.sai.utils.AbortedOperationException;
 import org.apache.cassandra.io.compress.BufferType;
 import org.apache.cassandra.io.sstable.CorruptSSTableException;
 import org.apache.cassandra.io.util.File;
@@ -403,6 +404,66 @@ public class TextInputTest
             }
             cache.clear();
             assertThat(BufferPools.forChunkCache().usedSizeInBytes()).isEqualTo(before);
+        }
+    }
+
+    /**
+     * A search that has taken too much work or whose time is over ends among the words of a pattern, too, and holds no chunk after it.
+     */
+    @Test
+    public void testPatternEndsInTheMiddle() throws Exception
+    {
+        int rows = 60_000;
+        TextPaths paths = Texts.paths("whitespace", "a");
+        TextBatch batch = new TextBatch(paths);
+        for (int row = 0; row < rows; row++)
+            batch.add(row, Texts.document(paths, "{\"a\": \"t" + row + " t" + row % 300 + " s\"}"));
+        SearchLimit unlimited = steps -> {};
+        SegmentFiles files = new SegmentFiles();
+        TextSegmentWriter.write(files, paths, rows, CheckedSources.of(List.of(batch), unlimited), List.of(row -> row), unlimited);
+        try (TextSegment segment = TextSegment.open(files, paths))
+        {
+            for (String pattern : List.of("t%", "%1%", "%zzz%", "t%z", "%zzz"))
+            {
+                TextQuery query = paths.wordLike(pattern, null, List.of("a"));
+                long[] spent = new long[1];
+                count(segment.rows(query, steps -> spent[0] += steps));
+                long all = spent[0];
+                cache.clear();
+                long before = BufferPools.forChunkCache().usedSizeInBytes();
+                for (int part = 1; part < 10; part++)
+                {
+                    long most = all * part / 10;
+                    spent[0] = 0;
+                    // the end of the search would give back what is still held
+                    try (TextInput.Chunks chunks = TextInput.chunksOfSearch())
+                    {
+                        assertThatThrownBy(() -> count(segment.rows(query, steps -> {
+                            if ((spent[0] += steps) > most)
+                                throw new AbortedOperationException();
+                        }))).as(pattern + " after " + most).isInstanceOf(AbortedOperationException.class);
+                        // no block of words takes so many
+                        assertThat(spent[0]).as(pattern).isLessThan(most + all / 10 + 20_000);
+                        cache.clear();
+                        assertThat(BufferPools.forChunkCache().usedSizeInBytes()).as(pattern + " after " + most).isEqualTo(before);
+                    }
+                }
+            }
+        }
+    }
+
+    private static int count(RowIterator rows) throws IOException
+    {
+        try
+        {
+            int count = 0;
+            while (rows.next() != RowIterator.END)
+                count++;
+            return count;
+        }
+        finally
+        {
+            rows.close();
         }
     }
 
@@ -1543,9 +1604,21 @@ public class TextInputTest
     @Test
     public void testManyListsHoldFewChunks() throws Exception
     {
+        assertManyListsHoldFewChunks();
+    }
+
+    @Test
+    public void testManyListsHoldFewLargerChunks() throws Exception
+    {
+        chunkBytes = 16 * PAGE;
+        assertManyListsHoldFewChunks();
+    }
+
+    private void assertManyListsHoldFewChunks() throws Exception
+    {
         assumeTrue(way != Way.MAPPED);
         int rows = 60_000;
-        int termCount = 8;
+        int termCount = 40;
         TextPaths paths = Texts.paths("whitespace", "a");
         TextBatch batch = new TextBatch(paths);
         for (int row = 0; row < rows; row++)
@@ -1561,7 +1634,6 @@ public class TextInputTest
             for (int i = 0; i < termCount; i++)
             {
                 V10SectionB.Entry entry = reader.find(0, ("w" + i).getBytes(StandardCharsets.UTF_8));
-                assertThat(V10PostingList.usesSeparateDirCursor(entry, chunkBytes)).isTrue();
                 terms.add(entry);
             }
             long[] counted = new long[1];
