@@ -450,7 +450,7 @@ final class DividedRows
             {
                 int[][] changed = changedSince(lists);
                 if (changed != null)
-                    withValue = withValue(lists, changed);
+                    withValue = withValue(parts.sort, lists, changed);
             }
             return withValue == null ? null : withValue[source];
         }
@@ -469,13 +469,29 @@ final class DividedRows
     /**
      * @return for each segment the runs of the rows with a value, {@code null} for one that is newer than the lists
      */
-    private int[][] withValue(PartsWithoutPlace.Lists lists, int[][] changed)
+    private int[][] withValue(PartsWithoutPlace.Sort sort, PartsWithoutPlace.Lists lists, int[][] changed) throws IOException
     {
-        int[][] withValue = new int[view.segments().size()][];
-        for (int source = 0; source < withValue.length; source++)
+        int segments = view.segments().size();
+        // a row can have a value for sure by a part in memory, or share its part with it only
+        int[][] withPartInMemory = new int[segments][];
+        Arrays.fill(withPartInMemory, new int[0]);
+        for (int shard = segments; shard < sources.size(); shard++)
+        {
+            if (!hasRows(shard))
+                continue;
+            withoutPlaceInMemory(shard, sort, lists);
+            PartsWithoutPlace.InMemory known = lists.of(view.shards().get(shard - segments).documents);
+            synchronized (known)
+            {
+                for (int source = 0; source < segments; source++)
+                    withPartInMemory[source] = PartsWithoutPlace.merge(withPartInMemory[source], known.onDisk.of(view.segments().get(source).segment));
+            }
+        }
+        int[][] withValue = new int[segments][];
+        for (int source = 0; source < segments; source++)
         {
             int[] runs = lists.of(view.segments().get(source).segment);
-            withValue[source] = runs == null ? null : PartsWithoutPlace.without(runs, PartsWithoutPlace.runsOf(changed[source]));
+            withValue[source] = runs == null ? null : PartsWithoutPlace.without(PartsWithoutPlace.with(runs, withPartInMemory[source]), PartsWithoutPlace.runsOf(changed[source]));
         }
         return withValue;
     }
@@ -531,7 +547,7 @@ final class DividedRows
 
     private SegmentCondition withoutValue(PartsWithoutPlace parts, PartsWithoutPlace.Lists lists, int[][] changed) throws IOException
     {
-        int[][] withValue = withValue(lists, changed);
+        int[][] withValue = withValue(parts.sort, lists, changed);
         Map<SegmentReader, Supplier<ListedRows>> onDisk = new IdentityHashMap<>();
         Map<MemorySearch.Shard, int[]> inMemory = new IdentityHashMap<>();
         for (int i = 0; i < sources.size(); i++)
@@ -1227,7 +1243,7 @@ final class DividedRows
                 for (int source = 0; source < segments; source++)
                 {
                     if (source != changing)
-                        changed[source] = PartsWithoutPlace.merge(changed[source], changes.of(view.segments().get(source).segment));
+                        changed[source] = PartsWithoutPlace.merge(changed[source], changes.onDisk.of(view.segments().get(source).segment));
                 }
                 // only while a memtable is flushed there are parts of a row in two of them
                 IntArrayList[] inShards = new IntArrayList[sources.size() - segments];
@@ -1268,19 +1284,34 @@ final class DividedRows
         IntArrayList added = changes.end >= end ? new IntArrayList() : takingAway(changing, paths, changes.end, MAX_KEPT_CHANGES - changes.rows.size());
         if (added == null)
             return false;
+        addPartsOnDisk(changes.onDisk, changing, changes.rows.toArray(), added, lists);
+        changes.rows.addAll(added);
+        changes.end = end;
+        return true;
+    }
+
+    /**
+     * Looks up the parts of rows in the segments that the lists know.
+     *
+     * @param before the rows of the source whose parts were looked up in the segments that there were then
+     * @param added others
+     */
+    private void addPartsOnDisk(PartsWithoutPlace.PartsOnDisk onDisk, int ofRows, int[] before, IntArrayList added, PartsWithoutPlace.Lists lists) throws IOException
+    {
         IntArrayList all = null;
-        for (int source = 0; source < segments; source++)
+        for (int source = 0; source < view.segments().size(); source++)
         {
             SSTableSegment segment = view.segments().get(source).segment;
-            if (source == changing || !hasRows(source) || lists.of(segment) == null)
+            if (source == ofRows || !hasRows(source) || lists.of(segment) == null)
                 continue;
             // that of a compaction comes to lists that are there
             IntArrayList rows = added;
-            if (!changes.knows(segment))
+            if (!onDisk.knows(segment))
             {
                 if (all == null)
                 {
-                    all = new IntArrayList(changes.rows);
+                    all = new IntArrayList();
+                    all.add(before, 0, before.length);
                     all.addAll(added);
                 }
                 rows = all;
@@ -1289,15 +1320,12 @@ final class DividedRows
             for (int i = 0; i < rows.size(); i++)
             {
                 work.spend(SearchSteps.LOOKUP_IN_ORDER);
-                int part = sources.get(source).find(sources.get(changing).rowKey(rows.get(i)));
+                int part = sources.get(source).find(sources.get(ofRows).rowKey(rows.get(i)));
                 if (part >= 0)
                     parts.add(part);
             }
-            changes.add(segment, ascending(parts));
+            onDisk.add(segment, ascending(parts));
         }
-        changes.rows.addAll(added);
-        changes.end = end;
-        return true;
     }
 
     /**
@@ -1587,8 +1615,13 @@ final class DividedRows
                             without.add(added.get(first + i));
                     }
                 }
+                // first, so that a search which ends here leaves nothing out
+                if (sort.isFilter)
+                    addPartsOnDisk(known.onDisk, source, known.rows(), without, lists);
                 known.add(without.toArray(), view.ranges(), shard.end);
             }
+            else if (sort.isFilter)
+                addPartsOnDisk(known.onDisk, source, known.rows(), new IntArrayList(), lists);
             return known.rows();
         }
     }

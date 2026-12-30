@@ -1903,6 +1903,63 @@ public class RowIndexTest extends JsonIndexTester
         }
     }
 
+    /**
+     * A row that is whole in an SSTable has another part in memory only.
+     */
+    @Test
+    public void testNoReadsOfRowsWithValueAndPartInMemory() throws Throwable
+    {
+        int minLookUps = DividedRows.minLookUps;
+        DividedRows.minLookUps = 0;
+        try
+        {
+            createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int)");
+            disableCompaction();
+            index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+            for (int id = 0; id < 100; id++)
+                execute("INSERT INTO %s (id, a, b) VALUES (?, 1, ?)", id, id);
+            flush();
+            for (int id = 0; id < 50; id++)
+                execute("UPDATE %s SET b = 1 WHERE id = ?", id);
+            JsonIndexGroup group = (JsonIndexGroup) getCurrentColumnFamilyStore().indexManager.listIndexGroups().iterator().next();
+            String filter = "{\"filter\": {\"a\": {\"$exists\": false}}}";
+            String sorted = "{\"filter\": {\"a\": {\"$exists\": false}}, \"sort\": {\"b\": 1}}";
+            group.withoutPlace.get(PartsWithoutPlace.Sort.missing("a")).want();
+            group.findSkippedParts();
+            Util.spinAssertEquals(true, () -> group.withoutPlace.get(PartsWithoutPlace.Sort.missing("a")).lists() != null, 30);
+            for (String search : new String[]{ filter, sorted })
+            {
+                long before = reads();
+                assertRows(search(search));
+                assertThat(reads() - before).as(search).isZero();
+            }
+            // later rows in the same memtable, and one whose value is gone
+            for (int id = 50; id < 60; id++)
+                execute("UPDATE %s SET b = 1 WHERE id = ?", id);
+            execute("DELETE a FROM %s WHERE id = 3");
+            for (String search : new String[]{ filter, sorted })
+            {
+                long before = reads();
+                assertRows(search(search), row(3));
+                assertThat(reads() - before).as(search).isLessThanOrEqualTo(3);
+            }
+            flush();
+            compact();
+            execute("UPDATE %s SET b = 2 WHERE id = 3");
+            for (String search : new String[]{ filter, sorted })
+                assertRows(search(search), row(3));
+        }
+        finally
+        {
+            DividedRows.minLookUps = minLookUps;
+        }
+    }
+
+    private long reads()
+    {
+        return getCurrentColumnFamilyStore().metric.sstablesPerReadHistogram.tableOrKeyspaceHistogram().getCount();
+    }
+
     private UntypedResultSet searchFew(String search) throws Throwable
     {
         return execute("SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 3", search);

@@ -209,6 +209,8 @@ final class PartsWithoutPlace
         private int[] rows = NONE;
         /** For the ranges of a search, up to where it has looked. */
         private final Map<List<AbstractBounds<PartitionPosition>>, Integer> ends = lastUsed();
+        /** For a filter, as a row can have all else that it needs in one segment, whose list doesn't have it then. */
+        final PartsOnDisk onDisk = new PartsOnDisk();
 
         int end(List<AbstractBounds<PartitionPosition>> ranges)
         {
@@ -243,12 +245,10 @@ final class PartsWithoutPlace
     }
 
     /**
-     * The rows of a source that can take a value away from others, up to a row, and their parts in the segments of the lists.
+     * The parts that some rows of a source have in the segments.
      */
-    static final class Changes
+    static final class PartsOnDisk
     {
-        final IntArrayList rows = new IntArrayList();
-        int end;
         /** By {@link SSTableSegment#key}. */
         private final Map<String, int[]> parts = new HashMap<>();
 
@@ -275,10 +275,25 @@ final class PartsWithoutPlace
 
         private long count()
         {
-            long count = rows.size();
+            long count = 0;
             for (int[] ofSegment : parts.values())
                 count += ofSegment.length;
             return count;
+        }
+    }
+
+    /**
+     * The rows of a source that can take a value away from others, up to a row, and their parts in the segments of the lists.
+     */
+    static final class Changes
+    {
+        final IntArrayList rows = new IntArrayList();
+        int end;
+        final PartsOnDisk onDisk = new PartsOnDisk();
+
+        private long count()
+        {
+            return rows.size() + onDisk.count();
         }
     }
 
@@ -406,7 +421,7 @@ final class PartsWithoutPlace
             for (int[] runs : onDisk.values())
                 count += runs.length;
             for (InMemory ofShard : inMemory.values())
-                count += ofShard.rows.length;
+                count += ofShard.rows.length + ofShard.onDisk.count();
             for (Changes ofSource : changes.values())
                 count += ofSource.count();
             return Integer.BYTES * count;
