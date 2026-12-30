@@ -17,6 +17,7 @@
  */
 package org.apache.cassandra.service.accord.execution;
 
+import java.lang.invoke.VarHandle;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
@@ -406,6 +407,7 @@ public class AccordCacheEntry<K, V, S extends SafeState<V> & SaferState<K, V, S>
             else addToQueue(q, head);
         }
 
+        VarHandle.releaseFence(); // isLockedBy may read the queue without the executor's lock
         this.queue = q;
         return q;
     }
@@ -630,16 +632,21 @@ public class AccordCacheEntry<K, V, S extends SafeState<V> & SaferState<K, V, S>
         return (status & LOCKED_MASK) != 0;
     }
 
+    /**
+     * The task that holds the lock may call this without the executor's lock, while other tasks join or leave the queue
+     * and replace its representation, so the queue is read only once.
+     */
     final boolean isLockedBy(SafeTask<?> task)
     {
         if (!isLocked())
             return false;
 
+        Object queue = this.queue;
         if (queue instanceof SafeTask<?>)
             return queue == task;
 
         if (queue instanceof AccordCacheEntryMiniQueue)
-            return miniQueue().lockedBy == task;
+            return ((AccordCacheEntryMiniQueue) queue).lockedBy == task;
         return ((AccordCacheEntryQueue) queue).isLocked(task);
     }
 
