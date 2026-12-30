@@ -1080,20 +1080,7 @@ final class TextSearch implements RankedSegment
             // one reader for the rows and one for the lengths, or two for the word and two for its list
             new HeldTerms(segment, query, work).add(4L * segment.bytesOfReader() * query.pathCount());
             RowIterator rows = new RowsWithText(query, segment, segment.rows(), work);
-            return new RowIterator()
-            {
-                @Override
-                public int next() throws IOException
-                {
-                    return segment.checked(rows::next);
-                }
-
-                @Override
-                public int advance(int row) throws IOException
-                {
-                    return segment.checked(() -> rows.advance(row));
-                }
-            };
+            return segment.checked(rows);
         }
         boolean isOneList = query.words().size() == 1 && query.words().get(0).pattern() == null && query.words().get(0).terms().size() == 1
                             && query.pathCount() == 1;
@@ -1126,20 +1113,7 @@ final class TextSearch implements RankedSegment
             return NO_ROWS;
 
         RowIterator matches = words.size() == 1 ? words.get(0).iterator : query.isAll() || words.size() == query.minWords() ? new AllRows(words) : new RowsOfSeveral(words, query.minWords());
-        return new RowIterator()
-        {
-            @Override
-            public int next() throws IOException
-            {
-                return segment.checked(matches::next);
-            }
-
-            @Override
-            public int advance(int row) throws IOException
-            {
-                return segment.checked(() -> matches.advance(row));
-            }
-        };
+        return segment.checked(matches);
     }
 
     private static void addTerms(TextSegment segment, TextQuery query, TextQuery.Word word, TextReader reader,

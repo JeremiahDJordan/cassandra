@@ -228,26 +228,81 @@ public final class TextSegment implements TextSource, RowText, Closeable
         int read() throws IOException;
     }
 
-    /**
-     * When the underlying files don't compare per-page checksums on read, validates the whole files on unexpected
-     * read failures so damage is reported as {@link CorruptTextException}.
-     */
     int checked(Read read) throws IOException
     {
         try
         {
             return read.read();
         }
-        catch (CorruptIndexException | EOFException e)
-        {
-            throw damaged(e);
-        }
         catch (IOException | RuntimeException e)
         {
-            boolean canBeDamage = e instanceof IOException || e instanceof IndexOutOfBoundsException || e instanceof IllegalArgumentException || e.getClass() == RuntimeException.class;
-            if (canBeDamage && !files.areCompared())
-                validate(steps -> {});
-            throw e;
+            throw failure(e);
+        }
+    }
+
+    /**
+     * When the underlying files don't compare per-page checksums on read, validates the whole files on unexpected
+     * read failures so damage is reported as {@link CorruptTextException}.
+     *
+     * @param e of a read
+     * @return what to throw for it, unless that is a {@link RuntimeException}, which is thrown here
+     */
+    private IOException failure(Exception e) throws IOException
+    {
+        if (e instanceof CorruptIndexException || e instanceof EOFException)
+            return damaged(e);
+        boolean canBeDamage = e instanceof IOException || e instanceof IndexOutOfBoundsException || e instanceof IllegalArgumentException || e.getClass() == RuntimeException.class;
+        if (canBeDamage && !files.areCompared())
+            validate(steps -> {});
+        if (e instanceof RuntimeException)
+            throw (RuntimeException) e;
+        return (IOException) e;
+    }
+
+    /**
+     * @return the same rows, with the failures of {@link #checked}
+     */
+    RowIterator checked(RowIterator rows)
+    {
+        return new CheckedRows(rows);
+    }
+
+    /**
+     * Has no lambda, as the compiler can't always take one out of a loop over many rows.
+     */
+    private final class CheckedRows implements RowIterator
+    {
+        private final RowIterator rows;
+
+        private CheckedRows(RowIterator rows)
+        {
+            this.rows = rows;
+        }
+
+        @Override
+        public int next() throws IOException
+        {
+            try
+            {
+                return rows.next();
+            }
+            catch (IOException | RuntimeException e)
+            {
+                throw failure(e);
+            }
+        }
+
+        @Override
+        public int advance(int row) throws IOException
+        {
+            try
+            {
+                return rows.advance(row);
+            }
+            catch (IOException | RuntimeException e)
+            {
+                throw failure(e);
+            }
         }
     }
 
