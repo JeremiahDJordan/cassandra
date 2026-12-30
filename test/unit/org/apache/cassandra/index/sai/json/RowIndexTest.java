@@ -809,6 +809,23 @@ public class RowIndexTest extends JsonIndexTester
     }
 
     /**
+     * The number of words in all entries of the map counts for the score in one of them.
+     */
+    @Test
+    public void testRankedSearchInEntryOfMap() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, m map<text, text>)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "' WITH OPTIONS = {'text_paths': 'm.*'}");
+        execute("INSERT INTO %s (id, m) VALUES (1, {'color': 'red'})");
+        execute("INSERT INTO %s (id, m) VALUES (2, {'color': 'red', 'size': 'a few more words'})");
+        execute("INSERT INTO %s (id, m) VALUES (3, {'color': 'blue'})");
+        flush();
+        execute("UPDATE %s SET m['size'] = 'many more words that make the text of the whole map a lot longer than before' WHERE id = 1");
+        beforeAndAfterFlushAndCompaction(() -> assertRows(search("{\"sort\": {\"$search\": {\"query\": \"red\", \"path\": \"m.color\"}}}"), row(2), row(1)));
+    }
+
+    /**
      * What a restart does with a damaged list, and what is left of them after a drop.
      */
     @Test

@@ -76,6 +76,7 @@ import org.apache.cassandra.index.json.text.ChosenWords;
 import org.apache.cassandra.index.json.text.RankedText;
 import org.apache.cassandra.index.json.text.RepeatableWork;
 import org.apache.cassandra.index.json.text.SearchLimit;
+import org.apache.cassandra.index.json.text.TextPaths;
 import org.apache.cassandra.index.json.text.TextQuery;
 import org.apache.cassandra.index.json.text.TextStatistics;
 import org.apache.cassandra.index.sai.AttachedIndex;
@@ -241,7 +242,14 @@ public class JsonIndex extends AbstractJsonIndex implements AttachedIndex, KeyFi
     @Nullable
     List<String> columnsOfTexts(TextQuery search)
     {
-        if (!isDivisible(search))
+        boolean isDivisible = isDivisible(search);
+        for (int i = 0; i < search.pathCount() && !isDivisible; i++)
+        {
+            List<String> path = EscapedPaths.split(textPaths().path(search.path(i)));
+            // the length of the text is that of all members
+            isDivisible = TextPaths.isOfMembers(path) && documents.isDivisible(path.subList(0, 1));
+        }
+        if (!isDivisible)
             return null;
         List<String> columns = new ArrayList<>();
         for (int i = 0; i < search.pathCount(); i++)
