@@ -42,6 +42,7 @@ import org.apache.cassandra.db.marshal.BooleanType;
 import org.apache.cassandra.db.marshal.ByteBufferAccessor;
 import org.apache.cassandra.db.marshal.ByteType;
 import org.apache.cassandra.db.marshal.BytesType;
+import org.apache.cassandra.db.marshal.CollectionType;
 import org.apache.cassandra.db.marshal.DecimalType;
 import org.apache.cassandra.db.marshal.DoubleType;
 import org.apache.cassandra.db.marshal.FloatType;
@@ -284,7 +285,7 @@ public final class ColumnValues
             throw new IllegalArgumentException("No JSON value for the type " + type);
 
         TupleType tuple = (TupleType) type;
-        ByteBuffer[] fields = tuple.split(ByteBufferAccessor.instance, value);
+        ByteBuffer[] fields = tuple.split(ByteBufferAccessor.instance, type instanceof UserType ? withoutUnknownFields((UserType) type, value) : value);
         if (type instanceof UserType)
         {
             Map<String, JsonValue> members = new LinkedHashMap<>();
@@ -299,6 +300,94 @@ public final class ColumnValues
             add(elements, element);
         }
         return ArrayValue.of(elements);
+    }
+
+    /**
+     * @return the value without the fields that were added to the type on another node and that this one doesn't know yet
+     */
+    private static ByteBuffer withoutUnknownFields(UserType type, ByteBuffer value)
+    {
+        int end = value.position();
+        for (int i = 0; i < type.size(); i++)
+        {
+            if (value.limit() - end < Integer.BYTES)
+                return value;
+            end += Integer.BYTES + Math.max(0, value.getInt(end));
+            if (end < 0 || end >= value.limit())
+                return value;
+        }
+        ByteBuffer known = value.duplicate();
+        known.limit(end);
+        return known;
+    }
+
+    /**
+     * @param columnType as this node knows it
+     * @return whether the value has fields that aren't in its document as this node doesn't know them yet
+     */
+    public static boolean hasUnknownFields(AbstractType<?> columnType, ByteBuffer value)
+    {
+        AbstractType<?> type = columnType.unwrap();
+        if (!value.hasRemaining())
+            return false;
+        if (type instanceof TupleType)
+        {
+            ByteBuffer known = type instanceof UserType ? withoutUnknownFields((UserType) type, value) : value;
+            if (known.remaining() < value.remaining())
+                return true;
+            ByteBuffer[] fields = ((TupleType) type).split(ByteBufferAccessor.instance, known);
+            for (int i = 0; i < fields.length; i++)
+            {
+                if (fields[i] != null && hasUnknownFields(((TupleType) type).type(i), fields[i]))
+                    return true;
+            }
+            return false;
+        }
+        if (!(type instanceof CollectionType))
+            return false;
+        List<AbstractType<?>> types = type instanceof MapType ? List.of(((MapType<?, ?>) type).getKeysType(), ((MapType<?, ?>) type).getValuesType())
+                                                              : List.of(type instanceof SetType ? ((SetType<?>) type).getElementsType() : ((ListType<?>) type).getElementsType());
+        int position = CollectionSerializer.sizeOfCollectionSize();
+        for (int i = CollectionSerializer.readCollectionSize(value, ByteBufferAccessor.instance); i > 0; i--)
+        {
+            for (AbstractType<?> ofElement : types)
+            {
+                ByteBuffer element = CollectionSerializer.readNonNullValue(value, ByteBufferAccessor.instance, position);
+                position += CollectionSerializer.sizeOfValue(element, ByteBufferAccessor.instance);
+                if (hasUnknownFields(ofElement, element))
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * @param type of the column as this node knows it
+     * @return as for a frozen value
+     */
+    public static boolean hasUnknownFields(AbstractType<?> type, ComplexColumnData cells)
+    {
+        for (Cell<?> cell : cells)
+        {
+            if (cell.isTombstone())
+                continue;
+            ByteBuffer path = cell.path().get(0);
+            if (type instanceof UserType)
+            {
+                int field = ByteBufferUtil.toShort(path);
+                if (field >= ((UserType) type).size() || hasUnknownFields(((UserType) type).type(field), cell.buffer()))
+                    return true;
+            }
+            else if (type instanceof SetType)
+            {
+                if (hasUnknownFields(((SetType<?>) type).getElementsType(), path))
+                    return true;
+            }
+            else if (type instanceof MapType && hasUnknownFields(((MapType<?, ?>) type).getKeysType(), path)
+                     || hasUnknownFields(type instanceof MapType ? ((MapType<?, ?>) type).getValuesType() : ((ListType<?>) type).getElementsType(), cell.buffer()))
+                return true;
+        }
+        return false;
     }
 
     private static JsonValue array(AbstractType<?> type, ByteBuffer collection)
@@ -370,13 +459,13 @@ public final class ColumnValues
     }
 
     /**
+     * @param type of the column
      * @param nowInSec the cells that aren't live then are left out
      * @return the collection or the type that has the cells, {@code null} if it is empty
      */
     @Nullable
-    public static JsonValue of(ComplexColumnData cells, long nowInSec)
+    public static JsonValue of(AbstractType<?> type, ComplexColumnData cells, long nowInSec)
     {
-        AbstractType<?> type = cells.column().type;
         if (type instanceof MapType || type instanceof UserType)
         {
             Map<String, JsonValue> members = new LinkedHashMap<>();
@@ -391,6 +480,8 @@ public final class ColumnValues
                     continue;
                 }
                 int field = ByteBufferUtil.toShort(path);
+                if (field >= ((UserType) type).size())
+                    continue;
                 add(members, ((UserType) type).fieldNameAsString(field), of(((UserType) type).type(field), cell.buffer()));
             }
             return members.isEmpty() ? null : ObjectValue.of(members);

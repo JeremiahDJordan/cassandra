@@ -46,7 +46,9 @@ import org.junit.Test;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.UntypedResultSet;
+import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.compaction.CompactionManager;
 import org.apache.cassandra.db.marshal.AbstractType;
@@ -70,7 +72,12 @@ import org.apache.cassandra.db.marshal.TimeUUIDType;
 import org.apache.cassandra.db.marshal.TimestampType;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.marshal.UUIDType;
+import org.apache.cassandra.db.marshal.UserType;
 import org.apache.cassandra.db.memtable.AbstractShardedMemtable;
+import org.apache.cassandra.db.partitions.PartitionUpdate;
+import org.apache.cassandra.db.rows.BTreeRow;
+import org.apache.cassandra.db.rows.BufferCell;
+import org.apache.cassandra.db.rows.CellPath;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.distributed.shared.WithProperties;
@@ -80,8 +87,11 @@ import org.apache.cassandra.inject.Injection;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.File;
+import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.serializers.CollectionSerializer;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.TimeUUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -1658,6 +1668,103 @@ public class RowIndexTest extends JsonIndexTester
         assertRows(search("{\"filter\": {\"a\": 1, \"b\": {\"$exists\": false}}}"), row(1));
         execute("UPDATE %s SET b = 2 WHERE id = 1");
         beforeAndAfterFlush(() -> assertRows(search("{\"filter\": {\"b\": 2}}"), row(1)));
+    }
+
+    /**
+     * A new column and a new field of a type are in the index without a build, as no row has a value of them yet.
+     */
+    @Test
+    public void testAddedColumns() throws Throwable
+    {
+        String type = createType("CREATE TYPE %s (x int)");
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, u frozen<" + type + ">)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        execute("INSERT INTO %s (id, a, u) VALUES (1, 1, {x: 1})");
+        flush();
+        execute("INSERT INTO %s (id, a, u) VALUES (2, 1, {x: 1})");
+        assertInvalidMessage("The index has no column c", "SELECT id FROM %s WHERE expr(" + index + ", ?)", "{\"filter\": {\"c\": 5}}");
+        alterTable("ALTER TABLE %s ADD c int");
+        execute("ALTER TYPE " + KEYSPACE + '.' + type + " ADD y int");
+        assertRows(search("{\"filter\": {\"c\": 5}}"));
+        execute("UPDATE %s SET c = 5, u = {x: 1, y: 2} WHERE id = 2");
+        execute("INSERT INTO %s (id, a, c) VALUES (3, 1, 6)");
+        CheckedFunction check = () -> {
+            assertRows(search("{\"filter\": {\"c\": 5}}"), row(2));
+            assertRows(search("{\"filter\": {\"u.y\": 2}}"), row(2));
+            assertRows(search("{\"filter\": {\"c\": {\"$exists\": false}}}"), row(1));
+            assertRows(search("{\"filter\": {\"a\": 1}, \"sort\": {\"c\": -1}}"), row(3), row(2), row(1));
+            assertRows(search("{\"filter\": {\"a\": 1}, \"sort\": {\"c\": 1}}"), row(1), row(2), row(3));
+        };
+        beforeAndAfterFlush(check);
+        ReplacedJsonDocumentsTest.openAgain(getCurrentColumnFamilyStore(), index);
+        check.apply();
+        compact();
+        check.apply();
+
+        // also with a type that the index doesn't have
+        for (String columnType : new String[]{ "int", "vector<float, 2>" })
+            assertInvalidMessage("can't have the column _id, unless it is the partition key", "ALTER TABLE %s ADD \"_id\" " + columnType);
+        assertInvalidMessage("Can't rename column id because it has dependent secondary indexes", "ALTER TABLE %s RENAME id TO \"_id\"");
+        assertInvalidMessage(" as the index " + index + " on ", "ALTER TYPE " + KEYSPACE + '.' + type + " RENAME x TO z");
+        // the index would lose the column
+        for (String fieldType : new String[]{ "duration", "frozen<list<duration>>", "vector<float, 2>" })
+            assertInvalidMessage(" as the index " + index + " on ", "ALTER TYPE " + KEYSPACE + '.' + type + " ADD d " + fieldType);
+        dropIndex("DROP INDEX %s." + index);
+        execute("ALTER TYPE " + KEYSPACE + '.' + type + " RENAME x TO z");
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        assertRowsIgnoringOrder(search("{\"filter\": {\"u.z\": 1}}"), row(1), row(2));
+    }
+
+    /**
+     * A node can get the write of another one that knows a new field of a type already.
+     */
+    @Test
+    public void testFieldThatIsWrittenBeforeItIsKnown() throws Throwable
+    {
+        String type = createType("CREATE TYPE %s (x int)");
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, u " + type + ", f frozen<" + type + ">, l list<frozen<" + type + ">>, m frozen<map<text, frozen<" + type + ">>>)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        ByteBuffer one = ByteBufferUtil.bytes(1);
+        ByteBuffer two = ByteBufferUtil.bytes(2);
+        ByteBuffer value = UserType.buildValue(one, two);
+        execute("INSERT INTO %s (id, u, f) VALUES (0, {x: 1}, {x: 1})");
+        write(1, "f", null, value);
+        write(2, "u", ByteBufferUtil.bytes((short) 1), two);
+        write(3, "l", ByteBufferUtil.bytes(TimeUUID.Generator.nextTimeUUID().asUUID()), value);
+        write(4, "m", null, CollectionSerializer.pack(List.of(ByteBufferUtil.bytes("k"), value), 1));
+        beforeAndAfterFlush(() -> {
+            assertRowsIgnoringOrder(search("{\"filter\": {\"f.x\": 1}}"), row(0), row(1));
+            assertRowsIgnoringOrder(search("{\"filter\": {\"u.x\": 1}}"), row(0));
+        });
+
+        execute("ALTER TYPE " + KEYSPACE + '.' + type + " ADD y int");
+        CheckedFunction check = () -> {
+            assertRowsIgnoringOrder(search("{\"filter\": {\"f.x\": 1}}"), row(0), row(1));
+            assertRows(search("{\"filter\": {\"f.y\": 2}}"), row(1));
+            assertRows(search("{\"filter\": {\"u.y\": 2}}"), row(2));
+            assertRows(search("{\"filter\": {\"l.0.y\": 2}}"), row(3));
+            assertRows(search("{\"filter\": {\"m.k.y\": 2}}"), row(4));
+            assertRows(search("{\"filter\": {\"f.y\": {\"$exists\": true}}, \"sort\": {\"f.y\": 1}}"), row(1));
+        };
+        check.apply();
+        execute("INSERT INTO %s (id, u) VALUES (5, {x: 3})");
+        flush();
+        compact();
+        check.apply();
+    }
+
+    /**
+     * @param path of the cell, {@code null} for a frozen value
+     */
+    private void write(int id, String column, ByteBuffer path, ByteBuffer value)
+    {
+        TableMetadata table = getCurrentColumnFamilyStore().metadata();
+        Row.Builder builder = BTreeRow.unsortedBuilder();
+        builder.newRow(Clustering.EMPTY);
+        builder.addCell(BufferCell.live(table.getColumn(ByteBufferUtil.bytes(column)), FBUtilities.timestampMicros(), value, path == null ? null : CellPath.create(path)));
+        new Mutation(PartitionUpdate.singleRowUpdate(table, table.partitioner.decorateKey(ByteBufferUtil.bytes(id)), builder.build())).apply();
     }
 
     /**

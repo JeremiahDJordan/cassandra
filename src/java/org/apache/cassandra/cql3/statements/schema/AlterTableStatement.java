@@ -344,6 +344,12 @@ public abstract class AlterTableStatement extends AlterSchemaStatement
                 }
             }
 
+            for (IndexMetadata index : table.indexes)
+            {
+                if (JsonIndex.isOfRows(index))
+                    JsonIndex.validateAddedColumn(name);
+            }
+
             ColumnMetadata droppedColumn = table.getDroppedColumn(name.bytes);
             if (null != droppedColumn)
             {

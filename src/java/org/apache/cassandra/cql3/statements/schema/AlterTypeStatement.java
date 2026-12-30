@@ -22,7 +22,9 @@ import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Predicate;
 import java.util.function.UnaryOperator;
+import javax.annotation.Nullable;
 
 import com.google.common.collect.ImmutableList;
 
@@ -39,8 +41,10 @@ import org.apache.cassandra.db.guardrails.Guardrails;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.UserType;
 import org.apache.cassandra.index.internal.CassandraIndex;
+import org.apache.cassandra.index.json.model.ColumnValues;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.json.JsonIndex;
+import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.Keyspaces;
@@ -106,6 +110,25 @@ public abstract class AlterTypeStatement extends AlterSchemaStatement
     }
 
     abstract UserType apply(KeyspaceMetadata keyspace, UserType type);
+
+    /**
+     * @return a JSON index of the rows of a table with such a column, and its table, {@code null} if there is none
+     */
+    @Nullable
+    private static String findIndexOfRows(KeyspaceMetadata keyspace, Predicate<ColumnMetadata> hasType)
+    {
+        for (TableMetadata table : keyspace.tables)
+        {
+            if (!any(table.columns(), hasType::test))
+                continue;
+            for (IndexMetadata index : table.indexes)
+            {
+                if (JsonIndex.isOfRows(index))
+                    return ColumnIdentifier.maybeQuote(index.name) + " on " + table;
+            }
+        }
+        return null;
+    }
 
     @Override
     public AuditLogContext getAuditLogContext()
@@ -186,6 +209,16 @@ public abstract class AlterTypeStatement extends AlterSchemaStatement
                           fieldName, type, userType.getCqlTypeName(), String.join(", ", indexesWithTypeInKey));
             }
 
+            if (!ColumnValues.isSupported(fieldType))
+            {
+                // the index would lose the column that it has keys of
+                String index = findIndexOfRows(keyspace, column -> !column.isStatic() && column.type.referencesUserType(userType.name) && ColumnValues.isSupported(column.type));
+                if (index != null)
+                    throw ire("Cannot add new field %s of type %s to user type %s as the index %s can't have values of that type. " +
+                              "Drop the index first. A new one won't have the columns of this type",
+                              fieldName, type, userType.getCqlTypeName(), index);
+            }
+
             Guardrails.fieldsPerUDT.guard(userType.size() + 1, userType.getNameAsString(), false, state);
             type.validate(state, "Field " + fieldName);
 
@@ -262,6 +295,12 @@ public abstract class AlterTypeStatement extends AlterSchemaStatement
                           userType.getCqlTypeName(),
                           join(", ", dependentAggregates));
             }
+
+            String index = findIndexOfRows(keyspace, column -> column.type.referencesUserType(userType.name));
+            if (index != null)
+                throw ire("Cannot rename fields of user type %s as the index %s has their names in its keys. " +
+                          "Drop the index, rename the fields and create the index again",
+                          userType.getCqlTypeName(), index);
 
             List<FieldIdentifier> fieldNames = new ArrayList<>(userType.fieldNames());
 

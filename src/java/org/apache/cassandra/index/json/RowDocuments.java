@@ -20,11 +20,13 @@ import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.IntConsumer;
+import java.util.function.Supplier;
 import javax.annotation.Nullable;
 
 import org.apache.cassandra.cql3.ColumnIdentifier;
@@ -70,19 +72,77 @@ import org.apache.cassandra.utils.MurmurHash;
  */
 final class RowDocuments implements DocumentSource
 {
-    private final TableMetadata table;
-    private final Map<String, AbstractType<?>> types;
+    /**
+     * The columns that the table has at a time.
+     */
+    private static final class Columns
+    {
+        private final TableMetadata table;
+        private final Map<String, AbstractType<?>> types;
+        private final Set<String> withUserTypes = new HashSet<>();
 
-    RowDocuments(TableMetadata table)
+        private Columns(TableMetadata table)
+        {
+            this.table = table;
+            Map<String, AbstractType<?>> supported = new HashMap<>();
+            for (ColumnMetadata column : table.columns())
+            {
+                if (!isSupported(column))
+                    continue;
+                supported.put(column.name.toString(), column.type);
+                if (column.type.referencesUserTypes())
+                    withUserTypes.add(column.name.toString());
+            }
+            this.types = Collections.unmodifiableMap(supported);
+        }
+    }
+
+    private final Supplier<TableMetadata> table;
+    private volatile Columns columns;
+
+    RowDocuments(Supplier<TableMetadata> table)
     {
         this.table = table;
-        Map<String, AbstractType<?>> supported = new HashMap<>();
-        for (ColumnMetadata column : table.columns())
-        {
-            if (!column.isStatic() && ColumnValues.isSupported(column.type))
-                supported.put(column.name.toString(), column.type);
-        }
-        this.types = Collections.unmodifiableMap(supported);
+        this.columns = new Columns(table.get());
+    }
+
+    private Columns columns()
+    {
+        Columns known = columns;
+        TableMetadata current = table.get();
+        if (known.table != current)
+            columns = known = new Columns(current);
+        return known;
+    }
+
+    private static boolean isSupported(ColumnMetadata column)
+    {
+        return !column.isStatic() && ColumnValues.isSupported(column.type);
+    }
+
+    /**
+     * A document has all columns that its row has, also one that was added to the table a moment ago. So nothing has to be built when a column is added, as no older document
+     * can have a value of it.
+     */
+    private boolean isIndexed(ColumnMetadata column)
+    {
+        return columns().types.containsKey(column.name.toString()) || isSupported(column);
+    }
+
+    /**
+     * @return the type that the table has now, as an older sstable can give another one, with other names of fields. An sstable of another node can have a field that this node
+     * doesn't know yet
+     */
+    private AbstractType<?> typeOf(ColumnMetadata column)
+    {
+        AbstractType<?> type = columns().types.get(column.name.toString());
+        return type == null || type != column.type && !type.isValueCompatibleWith(column.type) ? column.type : type;
+    }
+
+    static void validateName(ColumnIdentifier name)
+    {
+        if (name.toString().equals(SpecialNames.ID))
+            throw new InvalidRequestException("A JSON index of whole rows can't have the column " + SpecialNames.ID + ", unless it is the partition key");
     }
 
     static void validate(TableMetadata table)
@@ -90,8 +150,8 @@ final class RowDocuments implements DocumentSource
         for (ColumnMetadata column : table.columns())
         {
             // a condition on it is one on the partition key
-            if (column.name.toString().equals(SpecialNames.ID) && !(column.isPartitionKey() && table.partitionKeyColumns().size() == 1))
-                throw new InvalidRequestException("A JSON index of whole rows can't have the column " + SpecialNames.ID + ", unless it is the partition key");
+            if (!(column.isPartitionKey() && table.partitionKeyColumns().size() == 1))
+                validateName(column.name);
             // conditions on it have the order of numbers in documents, without NaN and the infinities
             if (column.name.toString().equals(SpecialNames.ID) && (column.type.unwrap() instanceof FloatType || column.type.unwrap() instanceof DoubleType))
                 throw new InvalidRequestException("A JSON index of whole rows can't have the column " + SpecialNames.ID + " of the type " + column.type.asCQL3Type());
@@ -142,7 +202,7 @@ final class RowDocuments implements DocumentSource
     @Override
     public boolean reads(ColumnMetadata column)
     {
-        return types.containsKey(column.name.toString());
+        return isIndexed(column);
     }
 
     @Override
@@ -170,11 +230,11 @@ final class RowDocuments implements DocumentSource
         Document ofRow = (Document) document;
         for (ColumnData ofColumn : ofRow.data)
         {
-            if (ofColumn.column().type instanceof MapType && types.containsKey(ofColumn.column().name.toString()))
+            if (ofColumn.column().type instanceof MapType && isIndexed(ofColumn.column()))
                 validateKeys(ofColumn);
         }
         if (ofRow.row.dataSize() + ofRow.key.getKey().remaining() >= minBytesToCount)
-            ofRow.prepare(patternPaths, textPaths, new KeyCount("table " + table.name)).release();
+            ofRow.prepare(patternPaths, textPaths, new KeyCount("table " + name())).release();
     }
 
     /**
@@ -218,7 +278,7 @@ final class RowDocuments implements DocumentSource
     @Override
     public boolean isDivisible(List<String> path)
     {
-        AbstractType<?> type = types.get(path.get(0));
+        AbstractType<?> type = columns().types.get(path.get(0));
         // an entry of a map and a field of a type have a cell of their own
         return type != null && type.isMultiCell() && (path.size() == 1 || type instanceof ListType || type instanceof SetType);
     }
@@ -226,20 +286,20 @@ final class RowDocuments implements DocumentSource
     @Override
     public boolean isWrittenAlone(List<String> path)
     {
-        AbstractType<?> type = types.get(path.get(0));
+        AbstractType<?> type = columns().types.get(path.get(0));
         return path.size() == 1 || path.size() == 2 && type != null && type.isMultiCell() && (type instanceof MapType || type instanceof UserType);
     }
 
     @Override
     public Map<String, AbstractType<?>> types()
     {
-        return types;
+        return columns().types;
     }
 
     @Override
     public String name()
     {
-        return table.name;
+        return table.get().name;
     }
 
     private final class Document implements RowDocument
@@ -304,7 +364,7 @@ final class RowDocuments implements DocumentSource
             for (ColumnData ofColumn : data)
             {
                 // a read can leave out the value
-                if (!types.containsKey(ofColumn.column().name.toString()))
+                if (!isIndexed(ofColumn.column()))
                     continue;
                 if (ofColumn instanceof ComplexColumnData)
                 {
@@ -357,17 +417,29 @@ final class RowDocuments implements DocumentSource
         private PreparedDocument prepare(Set<String> patternPaths, @Nullable TextPaths textPaths, @Nullable KeyCount count)
         {
             // at the time 0 all values are live that weren't deleted
-            ObjectValue values = values(types.keySet(), 0);
+            ObjectValue values = values(null, 0);
             PreparedDocument document = new PreparedDocument(null, patternPaths, textPaths, ParsedDocument.of(values), count);
             if (hasDeletion)
                 document.addDeletion("");
             for (ColumnData ofColumn : data)
             {
                 String name = ofColumn.column().name.toString();
-                if (types.containsKey(name) && hasDeletion(ofColumn, values.get(name)))
+                if (isIndexed(ofColumn.column()) && hasDeletion(ofColumn, values.get(name)))
                     document.addDeletion(EscapedPaths.join(List.of(name)));
+                if (columns().withUserTypes.contains(name) && hasUnknownFields(ofColumn))
+                    document.setNotWhole();
             }
             return document;
+        }
+
+        /**
+         * A write can come from a node where the type has one field more. Searches for that field read the row once this node knows it, too.
+         */
+        private boolean hasUnknownFields(ColumnData ofColumn)
+        {
+            AbstractType<?> type = typeOf(ofColumn.column());
+            return ofColumn instanceof ComplexColumnData ? ColumnValues.hasUnknownFields(type, (ComplexColumnData) ofColumn)
+                                                         : !((Cell<?>) ofColumn).isTombstone() && ColumnValues.hasUnknownFields(type, ((Cell<?>) ofColumn).buffer());
         }
 
         /**
@@ -411,7 +483,10 @@ final class RowDocuments implements DocumentSource
             return matcher.document(values(matcher.members(), nowInSec));
         }
 
-        private ObjectValue values(Set<String> names, long nowInSec)
+        /**
+         * @param names of the wanted columns, {@code null} for all
+         */
+        private ObjectValue values(@Nullable Set<String> names, long nowInSec)
         {
             Map<String, JsonValue> members = new LinkedHashMap<>();
             addKey(names, members);
@@ -419,21 +494,22 @@ final class RowDocuments implements DocumentSource
             {
                 ColumnMetadata column = ofColumn.column();
                 String name = column.name.toString();
-                if (!names.contains(name) || !types.containsKey(name))
+                if (names != null && !names.contains(name) || !isIndexed(column))
                     continue;
                 JsonValue value;
                 if (ofColumn instanceof ComplexColumnData)
-                    value = ColumnValues.of((ComplexColumnData) ofColumn, nowInSec);
+                    value = ColumnValues.of(typeOf(column), (ComplexColumnData) ofColumn, nowInSec);
                 else
-                    value = ((Cell<?>) ofColumn).isLive(nowInSec) ? ColumnValues.of(column.type, ((Cell<?>) ofColumn).buffer()) : null;
+                    value = ((Cell<?>) ofColumn).isLive(nowInSec) ? ColumnValues.of(typeOf(column), ((Cell<?>) ofColumn).buffer()) : null;
                 if (value != null)
                     members.put(name, value);
             }
             return ObjectValue.of(members);
         }
 
-        private void addKey(Set<String> names, Map<String, JsonValue> members)
+        private void addKey(@Nullable Set<String> names, Map<String, JsonValue> members)
         {
+            TableMetadata table = columns().table;
             List<ColumnMetadata> partitionKey = table.partitionKeyColumns();
             ByteBuffer[] components = partitionKey.size() == 1 ? new ByteBuffer[]{ key.getKey() } : ((CompositeType) table.partitionKeyType).split(key.getKey());
             for (int i = 0; i < components.length; i++)
@@ -446,10 +522,10 @@ final class RowDocuments implements DocumentSource
             }
         }
 
-        private void addKey(ColumnMetadata column, ByteBuffer component, Set<String> names, Map<String, JsonValue> members)
+        private void addKey(ColumnMetadata column, ByteBuffer component, @Nullable Set<String> names, Map<String, JsonValue> members)
         {
             String name = column.name.toString();
-            JsonValue value = names.contains(name) && types.containsKey(name) ? ColumnValues.of(column.type, component) : null;
+            JsonValue value = (names == null || names.contains(name)) && isIndexed(column) ? ColumnValues.of(column.type, component) : null;
             if (value != null)
                 members.put(name, value);
         }

@@ -49,7 +49,7 @@ public final class PreparedDocument
     private TextDocument texts;
     private boolean hasLongWord;
     private final boolean isDocument;
-    private final boolean isWhole;
+    private boolean isWhole;
     /** Each key starts with its length in two bytes. */
     byte[] keys;
     int size;
@@ -92,6 +92,18 @@ public final class PreparedDocument
             ONCE.set(once);
         }
         once = null;
+    }
+
+    /**
+     * For a document that lacks something of its row.
+     */
+    public void setNotWhole()
+    {
+        if (!isWhole)
+            return;
+        isWhole = false;
+        byte[] key = SegmentKeys.prefix("", SegmentKeys.NOT_WHOLE);
+        add(key, key.length);
     }
 
     void addTexts(JsonValue root)

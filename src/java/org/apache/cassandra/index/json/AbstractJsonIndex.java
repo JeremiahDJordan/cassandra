@@ -34,6 +34,7 @@ import com.google.common.collect.Iterables;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.cql3.Ordering;
 import org.apache.cassandra.cql3.statements.schema.IndexTarget;
@@ -148,7 +149,7 @@ public abstract class AbstractJsonIndex implements Index
         this.metadata = metadata;
         TableMetadata table = baseCfs.metadata();
         this.column = target(metadata.options, table);
-        this.documents = column == null ? new RowDocuments(table) : new ColumnDocuments(column);
+        this.documents = column == null ? new RowDocuments(baseCfs::metadata) : new ColumnDocuments(column);
         this.patternPaths = paths(metadata.options, PATTERN_PATHS_OPTION);
         this.setOfPatternPaths = Set.copyOf(patternPaths);
         this.textPaths = textPaths(metadata.options);
@@ -206,6 +207,16 @@ public abstract class AbstractJsonIndex implements Index
     public static Runnable prepareIndexCreation(TableMetadata table)
     {
         return () -> validateSupportedByAllNodes(table);
+    }
+
+    /**
+     * To be called for a column that is added to a table with an index of whole rows.
+     *
+     * @throws InvalidRequestException if the index can't have it
+     */
+    public static void validateAddedColumn(ColumnIdentifier name)
+    {
+        RowDocuments.validateName(name);
     }
 
     /**
