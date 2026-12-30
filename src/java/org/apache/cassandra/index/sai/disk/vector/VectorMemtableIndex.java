@@ -172,7 +172,12 @@ public class VectorMemtableIndex extends AbstractMemtableIndex
         if (value != null)
         {
             if (oldVector != null && oldVector.equals(vts.createFloatVector(serializer.deserializeFloatArray(value))))
+            {
+                // the write that gave the row this vector can still wait for another write to add the vector
+                if (graphInserts != null)
+                    graph.awaitPendingInsert(oldVector, graphInserts);
                 return;
+            }
 
             // add the new vector before removing the old one, so we don't have a window where the row is not in the
             // index at all

@@ -1126,7 +1126,7 @@ public enum CassandraRelevantProperties
      * Whether a write leaves the graph inserts of the vectors it adds to an SAI vector memtable index until the memtable
      * releases the partition's lock, instead of doing them under it.
      */
-    SAI_VECTOR_DEFERRED_GRAPH_INSERT_ENABLED("cassandra.sai.vector.deferred_graph_insert.enabled", "false"),
+    SAI_VECTOR_DEFERRED_GRAPH_INSERT_ENABLED("cassandra.sai.vector.deferred_graph_insert.enabled", "true"),
 
     /**
      * Whether compaction should build vector indexes using a fused graph, i.e. a graph where the quantized vectors

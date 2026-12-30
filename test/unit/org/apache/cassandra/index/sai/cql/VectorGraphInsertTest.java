@@ -187,6 +187,7 @@ public class VectorGraphInsertTest extends SAITester
     /**
      * A write of another partition adds a row to a new vector while the write adding the vector is held before it
      * gives it its ordinal: the second write returns once the vector has its ordinal, and searches then find both rows.
+     * The same goes for a repetition of the second write.
      * On a skip-list memtable, as the partitions of a trie memtable can share a shard lock.
      */
     @Test
@@ -210,13 +211,17 @@ public class VectorGraphInsertTest extends SAITester
         Injections.inject(holdOrdinal, waits);
         CompletableFuture<Void> adding = CompletableFuture.runAsync(() -> execute("INSERT INTO %s (pk, ck, v) VALUES (0, 1, [1, 1])"));
         CompletableFuture<Void> joining;
+        CompletableFuture<Void> repeated;
         try
         {
             waitForAssert(() -> assertThat(holdOrdinal.getCount()).isEqualTo(1), 60, TimeUnit.SECONDS);
             holdOrdinal.disable();
             joining = CompletableFuture.runAsync(() -> execute("INSERT INTO %s (pk, ck, v) VALUES (1, 2, [1, 1])"));
             waitForAssert(() -> assertThat(waits.get()).isEqualTo(1), 60, TimeUnit.SECONDS);
+            repeated = CompletableFuture.runAsync(() -> execute("INSERT INTO %s (pk, ck, v) VALUES (1, 2, [1, 1])"));
+            waitForAssert(() -> assertThat(waits.get()).isEqualTo(2), 60, TimeUnit.SECONDS);
             assertFalse("the write adding a row to the vector returned", joining.isDone());
+            assertFalse("the repeated write returned", repeated.isDone());
             assertFalse("the write adding the vector returned", adding.isDone());
         }
         finally
@@ -225,7 +230,43 @@ public class VectorGraphInsertTest extends SAITester
         }
         adding.get(60, TimeUnit.SECONDS);
         joining.get(60, TimeUnit.SECONDS);
+        repeated.get(60, TimeUnit.SECONDS);
         assertEquals(Set.of("0:1", "1:2"), rowsNear("[1, 1]", 2));
+    }
+
+    /** A flush that starts during a graph insert waits for the write, and the SSTable's index has its row. */
+    @Test
+    public void testFlushDuringHeldInsert() throws Throwable
+    {
+        for (String memtable : new String[]{ "skiplist", "trie" })
+        {
+            createTable("CREATE TABLE %s (pk int, ck int, v vector<float, 2>, PRIMARY KEY (pk, ck)) WITH memtable = '" + memtable + "'");
+            createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function': 'euclidean'}");
+            disableCompaction();
+            execute("INSERT INTO %s (pk, ck, v) VALUES (0, 0, [5, 5])");
+
+            Injections.Barrier holdInsert = holdInsert("hold_insert_before_flush_" + memtable, false);
+            CompletableFuture<Void> held = CompletableFuture.runAsync(() -> execute("INSERT INTO %s (pk, ck, v) VALUES (0, 1, [1, 1])"));
+            CompletableFuture<Void> flush;
+            try
+            {
+                waitForAssert(() -> assertThat(holdInsert.getCount()).isEqualTo(1), 60, TimeUnit.SECONDS);
+                holdInsert.disable();
+                flush = CompletableFuture.runAsync(this::flush);
+                TimeUnit.SECONDS.sleep(1);
+                assertFalse(memtable + ": the flush ended", flush.isDone());
+                assertFalse(memtable + ": the held write returned", held.isDone());
+            }
+            finally
+            {
+                holdInsert.countDown();
+            }
+            held.get(60, TimeUnit.SECONDS);
+            flush.get(60, TimeUnit.SECONDS);
+            assertEquals(memtable, 0, getCurrentColumnFamilyStore().getCurrentMemtable().operationCount());
+            assertEquals(memtable, Set.of("0:0", "0:1"), rowsNear("[1, 1]", 2));
+            assertEquals(memtable, Set.of("0:1"), rowsNear("[1, 1]", 1));
+        }
     }
 
     // holds the first graph insert at its entry, or at its exit once the node is in the graph
