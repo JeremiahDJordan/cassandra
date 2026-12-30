@@ -35,6 +35,7 @@ import net.bytebuddy.implementation.bind.annotation.SuperCall;
 import org.junit.Test;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.SystemKeyspace;
@@ -340,6 +341,8 @@ public class GossipModeClusterTest extends TestBaseImpl
             }).drop();
             cluster.filters().verbs(FAILURE_RSP.id).to(1).messagesMatching((from, to, message) -> {
                 refused.countDown();
+                // the refusal arrives once that node has applied the change, however long that takes
+                await().atMost(1, MINUTES).until(() -> cluster.get(from).callOnInstance(() -> Schema.instance.getTableMetadata(KEYSPACE, "tbl").getColumn(ColumnIdentifier.getInterned("a", false)) != null));
                 return false;
             }).drop();
             cluster.filters().verbs(SCHEMA_PULL_REQ.id).drop();
