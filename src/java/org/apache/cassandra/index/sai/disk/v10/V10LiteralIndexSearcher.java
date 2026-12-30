@@ -70,6 +70,8 @@ import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.FileHandle;
 import org.apache.cassandra.io.util.FileUtils;
+import org.apache.cassandra.io.util.PageAware;
+import org.apache.cassandra.io.util.Prefetches;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.Clock;
 import org.apache.cassandra.utils.CloseableIterator;
@@ -441,9 +443,11 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
                                     QueryEventListener.PostingListEventListener listener) throws IOException
     {
         PostingList[] lists = new PostingList[phrase.terms().size()];
+        Prefetches prefetches = null;
         try
         {
             int smallest = Integer.MAX_VALUE;
+            boolean hasExternal = false;
             for (int i = 0; i < lists.length; i++)
             {
                 context.checkpoint();
@@ -454,12 +458,34 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
                     FileUtils.closeQuietly(lists);
                     return null;
                 }
+                if (lists[i] instanceof V10PostingList)
+                {
+                    ((V10PostingList) lists[i]).setQueryContext(context);
+                    hasExternal = true;
+                }
                 smallest = Math.min(smallest, lists[i].size());
             }
-            return new PhrasePostingList(phrase, context, lists, smallest);
+            if (hasExternal && context != null && reader.loadsAhead())
+            {
+                prefetches = context.prefetches().part();
+                for (int i = 0; i < lists.length; i++)
+                {
+                    if (lists[i] instanceof V10PostingList)
+                    {
+                        V10PostingList pl = (V10PostingList) lists[i];
+                        pl.prefetchDirectory(prefetches);
+                        long block0End = Math.min(pl.footerOffset(), pl.blocksStart() + PageAware.PAGE_SIZE);
+                        if (block0End > pl.blocksStart())
+                            prefetches.ask(pl.postingsFile(), pl.blocksStart(), block0End);
+                    }
+                }
+                prefetches.start();
+            }
+            return new PhrasePostingList(phrase, context, lists, smallest, prefetches);
         }
         catch (Throwable t)
         {
+            Throwables.closeNonNullAndAddSuppressed(t, prefetches);
             Throwables.closeNonNullAndAddSuppressed(t, lists);
             throw t;
         }
@@ -472,18 +498,31 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
         private final QueryContext context;
         private final PostingList[] lists;
         private final int size;
+        @Nullable
+        private final Prefetches prefetches;
         private final int[] rows;
         private final int[][] positions;
+        private final int[] posCounts;
+        private final long[] posRange = new long[2];
+        private final long[] lastPrefetchedPosStart;
 
-        PhrasePostingList(PhraseQuery phrase, QueryContext context, PostingList[] lists, int size)
+        PhrasePostingList(PhraseQuery phrase,
+                          QueryContext context,
+                          PostingList[] lists,
+                          int size,
+                          @Nullable Prefetches prefetches)
         {
             this.phrase = phrase;
             this.context = context;
             this.lists = lists;
             this.size = size;
+            this.prefetches = prefetches;
             this.rows = new int[lists.length];
             Arrays.fill(rows, -1);
             this.positions = new int[lists.length][];
+            this.posCounts = new int[lists.length];
+            this.lastPrefetchedPosStart = new long[lists.length];
+            Arrays.fill(lastPrefetchedPosStart, -1L);
         }
 
         @Override
@@ -517,9 +556,38 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
                     }
                 }
 
+                if (prefetches != null)
+                {
+                    boolean asked = false;
+                    for (int i = 0; i < lists.length; i++)
+                    {
+                        if (lists[i] instanceof V10PostingList)
+                        {
+                            V10PostingList pl = (V10PostingList) lists[i];
+                            if (pl.positionBlockRange(posRange) && pl.positionsFile() != null && posRange[0] != lastPrefetchedPosStart[i])
+                            {
+                                lastPrefetchedPosStart[i] = posRange[0];
+                                prefetches.ask(pl.positionsFile(), posRange[0], posRange[1]);
+                                asked = true;
+                            }
+                        }
+                    }
+                    if (asked)
+                        prefetches.start();
+                }
+
                 for (int i = 0; i < lists.length; i++)
-                    positions[i] = lists[i].positions();
-                if (phrase.matches(positions))
+                {
+                    int freq = lists[i].frequency();
+                    int[] buf = positions[i];
+                    if (buf == null || buf.length < freq)
+                    {
+                        buf = new int[Math.max(freq, 16)];
+                        positions[i] = buf;
+                    }
+                    posCounts[i] = lists[i].readPositions(buf);
+                }
+                if (phrase.matches(positions, posCounts))
                     return row;
                 row = lists[0].nextPosting();
             }
@@ -535,7 +603,9 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
         @Override
         public void close() throws IOException
         {
-            Throwables.maybeFail(Throwables.close(null, lists), IOException.class);
+            Throwable fail = Throwables.close(null, prefetches);
+            fail = Throwables.close(fail, lists);
+            Throwables.maybeFail(fail, IOException.class);
         }
     }
 

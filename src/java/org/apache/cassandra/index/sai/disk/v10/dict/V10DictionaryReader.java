@@ -99,7 +99,10 @@ public final class V10DictionaryReader implements Closeable
     // whether searches of several ranges load the pages they need next, which only the chunk cache can keep
     private final boolean loadsAhead;
     private final FileHandle postingsFile;
+    @Nullable
+    private final FileHandle positionsFile;
     private final String termsPath;
+    private final String expectedPositionsPath;
     private final V10SegmentMeta meta;
     private final ByteComparable.Version encodingVersion;
     private final AtomicBoolean closed = new AtomicBoolean(false);
@@ -115,6 +118,8 @@ public final class V10DictionaryReader implements Closeable
     private final long[][] auxLevelFooters;
     @Nullable
     private final int[][] auxLevelCounts;
+    @Nullable
+    private final int[][] auxLevelDirLens;
 
     public V10DictionaryReader(IndexContext indexContext,
                                FileHandle termsFile,
@@ -122,16 +127,31 @@ public final class V10DictionaryReader implements Closeable
                                SegmentMetadata.ComponentMetadata termsMeta,
                                ByteComparable.Version encodingVersion) throws IOException
     {
+        this(indexContext, termsFile, postingsFile, null, termsMeta, termsFile.path(), encodingVersion);
+    }
+
+    public V10DictionaryReader(IndexContext indexContext,
+                               FileHandle termsFile,
+                               FileHandle postingsFile,
+                               @Nullable FileHandle positionsFile,
+                               SegmentMetadata.ComponentMetadata termsMeta,
+                               String expectedPositionsPath,
+                               ByteComparable.Version encodingVersion) throws IOException
+    {
         this.termsFile = termsFile;
         this.loadsAhead = termsFile.rebuffererFactory().usesChunkCache();
         this.postingsFile = postingsFile;
+        this.positionsFile = positionsFile;
         this.termsPath = termsFile.path();
+        this.expectedPositionsPath = expectedPositionsPath;
         this.encodingVersion = encodingVersion;
 
         try
         {
             long fileLen = termsFile.dataLength();
             this.meta = V10SegmentMeta.fromComponentMetadata(termsMeta, indexContext.getKeyspace(), indexContext.getTable(), fileLen, termsPath);
+            if (meta.hasExternalPositions && positionsFile == null)
+                throw new CorruptIndexException("Segment metadata requires POSTING_POSITIONS component but file is missing", expectedPositionsPath);
 
             if (meta.hasAuxPyramid())
             {
@@ -163,6 +183,7 @@ public final class V10DictionaryReader implements Closeable
                     this.auxLevelStarts = new long[levelCount][];
                     this.auxLevelFooters = new long[levelCount][];
                     this.auxLevelCounts = new int[levelCount][];
+                    this.auxLevelDirLens = new int[levelCount][];
                     for (int l = 0; l < levelCount; l++)
                     {
                         cursor.seek((cursor.position() + 3L) & ~3L);
@@ -172,15 +193,20 @@ public final class V10DictionaryReader implements Closeable
                         long[] starts = new long[nodeCount];
                         long[] footers = new long[nodeCount];
                         int[] counts = new int[nodeCount];
+                        int[] dirLens = new int[nodeCount];
                         for (int i = 0; i < nodeCount; i++)
                         {
                             starts[i] = cursor.readLong();
                             footers[i] = cursor.readLong();
                             counts[i] = cursor.readInt();
+                            dirLens[i] = cursor.readInt();
+                            if (dirLens[i] < 0)
+                                throw new CorruptIndexException("Negative aux pyramid directory length " + dirLens[i], termsPath);
                         }
                         this.auxLevelStarts[l] = starts;
                         this.auxLevelFooters[l] = footers;
                         this.auxLevelCounts[l] = counts;
+                        this.auxLevelDirLens[l] = dirLens;
                     }
                 }
             }
@@ -192,13 +218,19 @@ public final class V10DictionaryReader implements Closeable
                 this.auxLevelStarts = null;
                 this.auxLevelFooters = null;
                 this.auxLevelCounts = null;
+                this.auxLevelDirLens = null;
             }
         }
         catch (Throwable t)
         {
-            FileUtils.closeQuietly(termsFile, postingsFile);
+            FileUtils.closeQuietly(termsFile, postingsFile, positionsFile);
             throw t;
         }
+    }
+
+    public boolean loadsAhead()
+    {
+        return loadsAhead;
     }
 
     public V10SegmentMeta meta()
@@ -594,7 +626,8 @@ public final class V10DictionaryReader implements Closeable
             return null;
 
         PostingList postings = V10SectionB.readPostingAt(view.secBBuf, view.secBOff, view.secBLen, view.entryCount, view.flags,
-                                                         entryIdx, readFrequencies, readPositions, postingsFile, listener, termsPath);
+                                                         entryIdx, readFrequencies, readPositions, postingsFile, positionsFile,
+                                                         expectedPositionsPath, listener, termsPath);
         // an external posting list reports what it has decoded when it is closed
         if (listener != null && !(postings instanceof V10PostingList))
             listener.postingDecoded(postings.size());
@@ -910,7 +943,7 @@ public final class V10DictionaryReader implements Closeable
             else
                 FileUtils.closeQuietly(state.view, state.source);
         }
-        return rowCollector.buildPostingList(postingsFile, context, trieListener, postingListener);
+        return rowCollector.buildPostingList(postingsFile, positionsFile, expectedPositionsPath, context, trieListener, postingListener);
     }
 
     /**
@@ -1094,13 +1127,13 @@ public final class V10DictionaryReader implements Closeable
             {
                 RangeCollector collector = new RangeCollector(rows);
                 collectAutomaton(lower, lowerInclusive, upper, upperInclusive, automaton, context, collector);
-                return collector.buildPostingList(postingsFile, context, trieListener, postingListener);
+                return collector.buildPostingList(postingsFile, positionsFile, expectedPositionsPath, context, trieListener, postingListener);
             }
         }
 
         RangeCollector collector = new RangeCollector(rows);
         collectRange(lower, lowerInclusive, upper, upperInclusive, context, collector);
-        return collector.buildPostingList(postingsFile, context, trieListener, postingListener);
+        return collector.buildPostingList(postingsFile, positionsFile, expectedPositionsPath, context, trieListener, postingListener);
     }
 
     /**
@@ -1118,7 +1151,7 @@ public final class V10DictionaryReader implements Closeable
         if (!isEmptyRange(lower, lowerInclusive, upper, upperInclusive))
             collectRange(lower, lowerInclusive, upper, upperInclusive, context, collector);
         listener.postingListsHit(collector.postingListCount());
-        return collector.buildPostingList(postingsFile, context, null, listener.postingListEventListener());
+        return collector.buildPostingList(postingsFile, positionsFile, expectedPositionsPath, context, null, listener.postingListEventListener());
     }
 
     /**
@@ -1134,7 +1167,7 @@ public final class V10DictionaryReader implements Closeable
         RangeCollector collector = new RangeCollector(rows);
         collectRanges(ranges, edge, context, collector);
         listener.postingListsHit(collector.postingListCount());
-        return collector.buildPostingList(postingsFile, context, null, listener.postingListEventListener());
+        return collector.buildPostingList(postingsFile, positionsFile, expectedPositionsPath, context, null, listener.postingListEventListener());
     }
 
     /** Counts the rows of {@link #numericRangesMatch}, when each row contributes at most one key. */
@@ -1551,12 +1584,12 @@ public final class V10DictionaryReader implements Closeable
         private PostingList open(List<EntryRows> places) throws IOException
         {
             if (places.size() == 1)
-                return places.get(0).open(postingsFile);
+                return places.get(0).open(postingsFile, positionsFile, expectedPositionsPath);
 
             RangeCollector collector = new RangeCollector(segmentRows);
             for (EntryRows place : places)
                 place.collectInto(collector);
-            return collector.buildPostingList(postingsFile, context, null, null);
+            return collector.buildPostingList(postingsFile, positionsFile, expectedPositionsPath, context, null, null);
         }
 
         @Override
@@ -1645,10 +1678,12 @@ public final class V10DictionaryReader implements Closeable
         private final IntPredicate isSelected;
         private int[] rowIds = EMPTY;
         private int count;
+        private int dirLen;
         private long blocksStart;
         private long footerOffset;
         private boolean isExternal;
         private boolean hasFrequencies;
+        private boolean hasPositions;
 
         private static final int[] EMPTY = new int[0];
 
@@ -1668,28 +1703,32 @@ public final class V10DictionaryReader implements Closeable
         }
 
         @Override
-        public void addExternalList(long blocksStart, long footerOffset, int totalCount, boolean hasFrequencies)
+        public void addExternalList(long blocksStart, long footerOffset, int totalCount, int dirLen,
+                                    boolean hasFrequencies, boolean hasPositions)
         {
             this.isExternal = true;
             this.blocksStart = blocksStart;
             this.footerOffset = footerOffset;
             this.count = totalCount;
+            this.dirLen = dirLen;
             this.hasFrequencies = hasFrequencies;
+            this.hasPositions = hasPositions;
         }
 
         private void collectInto(RangeCollector collector)
         {
             if (isExternal)
-                collector.addExternalList(blocksStart, footerOffset, count, hasFrequencies);
+                collector.addExternalList(blocksStart, footerOffset, count, dirLen, hasFrequencies, hasPositions);
             else
                 for (int i = 0; i < count; i++)
                     collector.addRowId(rowIds[i]);
         }
 
-        private PostingList open(FileHandle postingsFile) throws IOException
+        private PostingList open(FileHandle postingsFile, @Nullable FileHandle positionsFile, String expectedPositionsPath) throws IOException
         {
             return isExternal
-                   ? V10PostingList.openExternal(postingsFile, blocksStart, footerOffset, count, hasFrequencies, false, null)
+                   ? V10PostingList.openExternal(postingsFile, positionsFile, expectedPositionsPath, blocksStart, footerOffset, count, dirLen,
+                                                 hasFrequencies, hasPositions, false, null)
                    : V10PostingList.ofArray(rowIds, count);
         }
     }
@@ -1781,7 +1820,8 @@ public final class V10DictionaryReader implements Closeable
         {
             closePostings();
             postings = V10SectionB.readPostingAt(view.secBBuf, view.secBOff, view.secBLen, view.entryCount, view.flags,
-                                                 terms.currentEntryIdx(), readFrequencies, false, postingsFile, null, termsPath, true);
+                                                 terms.currentEntryIdx(), readFrequencies, false, postingsFile,
+                                                 positionsFile, expectedPositionsPath, null, termsPath, true);
             return postings;
         }
 
@@ -1931,7 +1971,8 @@ public final class V10DictionaryReader implements Closeable
                     {
                         long start = auxLevelStarts[l][nodeIdx];
                         if (start >= 0L)
-                            collector.addExternalList(start, auxLevelFooters[l][nodeIdx], auxLevelCounts[l][nodeIdx], false);
+                            collector.addExternalList(start, auxLevelFooters[l][nodeIdx], auxLevelCounts[l][nodeIdx],
+                                                      auxLevelDirLens[l][nodeIdx], false, false);
                         cur += (int) span;
                         if (cur < end)
                         {
@@ -2103,7 +2144,15 @@ public final class V10DictionaryReader implements Closeable
         }
         finally
         {
-            postingsFile.close();
+            try
+            {
+                postingsFile.close();
+            }
+            finally
+            {
+                if (positionsFile != null)
+                    positionsFile.close();
+            }
         }
     }
 
@@ -2145,7 +2194,8 @@ public final class V10DictionaryReader implements Closeable
         }
 
         @Override
-        public void addExternalList(long blocksStart, long footerOffset, int totalCount, boolean hasFrequencies)
+        public void addExternalList(long blocksStart, long footerOffset, int totalCount, int dirLen,
+                                    boolean hasFrequencies, boolean hasPositions)
         {
             count += totalCount;
         }
@@ -2164,11 +2214,16 @@ public final class V10DictionaryReader implements Closeable
         private long[] extStarts;
         private long[] extFooters;
         private int[] extCounts;
+        private int[] extDirLens;
+        private boolean[] extHasPositions;
         private int extCount = 0;
         private long inlineRowCount;
 
         // Bound only when passed to LazyMergePostingList.merge
         private FileHandle postingsFile;
+        @Nullable
+        private FileHandle positionsFile;
+        private String expectedPositionsPath;
         private QueryContext context;
         @Nullable
         private QueryEventListener.TrieIndexEventListener trieListener;
@@ -2191,7 +2246,8 @@ public final class V10DictionaryReader implements Closeable
         }
 
         @Override
-        public void addExternalList(long blocksStart, long footerOffset, int totalCount, boolean hasFrequencies)
+        public void addExternalList(long blocksStart, long footerOffset, int totalCount, int dirLen,
+                                    boolean hasFrequencies, boolean hasPositions)
         {
             if (hasFrequencies)
                 hasFrequenciesOnDisk = true;
@@ -2200,6 +2256,8 @@ public final class V10DictionaryReader implements Closeable
                 extStarts = new long[16];
                 extFooters = new long[16];
                 extCounts = new int[16];
+                extDirLens = new int[16];
+                extHasPositions = new boolean[16];
             }
             else if (extCount == extStarts.length)
             {
@@ -2207,10 +2265,14 @@ public final class V10DictionaryReader implements Closeable
                 extStarts = Arrays.copyOf(extStarts, next);
                 extFooters = Arrays.copyOf(extFooters, next);
                 extCounts = Arrays.copyOf(extCounts, next);
+                extDirLens = Arrays.copyOf(extDirLens, next);
+                extHasPositions = Arrays.copyOf(extHasPositions, next);
             }
             extStarts[extCount] = blocksStart;
             extFooters[extCount] = footerOffset;
             extCounts[extCount] = totalCount;
+            extDirLens[extCount] = dirLen;
+            extHasPositions[extCount] = hasPositions;
             extCount++;
         }
 
@@ -2223,6 +2285,8 @@ public final class V10DictionaryReader implements Closeable
         }
 
         PostingList buildPostingList(FileHandle postingsFile,
+                                     @Nullable FileHandle positionsFile,
+                                     String expectedPositionsPath,
                                      QueryContext context,
                                      @Nullable QueryEventListener.TrieIndexEventListener trieListener,
                                      @Nullable QueryEventListener.PostingListEventListener postingListener) throws IOException
@@ -2244,6 +2308,8 @@ public final class V10DictionaryReader implements Closeable
             if (totalLists > maxLazy)
             {
                 this.postingsFile = postingsFile;
+                this.positionsFile = positionsFile;
+                this.expectedPositionsPath = expectedPositionsPath;
                 this.context = context;
                 this.trieListener = trieListener;
                 this.postingListener = postingListener;
@@ -2261,8 +2327,9 @@ public final class V10DictionaryReader implements Closeable
                 for (int i = 0; i < extCount; i++)
                 {
                     context.checkpointPeriodically(i);
-                    lists.add(V10PostingList.openExternal(postingsFile, extStarts[i], extFooters[i], extCounts[i],
-                                                          hasFrequenciesOnDisk, false, postingListener));
+                    lists.add(V10PostingList.openExternal(postingsFile, positionsFile, expectedPositionsPath, extStarts[i], extFooters[i],
+                                                          extCounts[i], extDirLens[i], hasFrequenciesOnDisk,
+                                                          extHasPositions[i], false, postingListener));
                 }
                 if (trieListener != null)
                     trieListener.onPostingListsMerged(lists.size());
@@ -2297,8 +2364,9 @@ public final class V10DictionaryReader implements Closeable
             if (id == 0L)
                 return inlineSet.openPostingList();
             int idx = (int) (id - 1L);
-            return V10PostingList.openExternal(postingsFile, extStarts[idx], extFooters[idx], extCounts[idx],
-                                               hasFrequenciesOnDisk, false, postingListener);
+            return V10PostingList.openExternal(postingsFile, positionsFile, expectedPositionsPath, extStarts[idx], extFooters[idx],
+                                               extCounts[idx], extDirLens[idx], hasFrequenciesOnDisk,
+                                               extHasPositions[idx], false, postingListener);
         }
 
         @Override
@@ -2783,8 +2851,9 @@ public final class V10DictionaryReader implements Closeable
                 }
                 if (context != null)
                     context.checkpoint();
-                V10PostingList ext = V10PostingList.openExternal(postingsFile, secBEntry.blocksStart, secBEntry.footerOffset,
-                                                                 secBEntry.totalCount, secBEntry.hasFrequencies, false, null);
+                V10PostingList ext = V10PostingList.openExternal(postingsFile, positionsFile, expectedPositionsPath, secBEntry.blocksStart,
+                                                                 secBEntry.footerOffset, secBEntry.totalCount, secBEntry.dirLen,
+                                                                 secBEntry.hasFrequencies, secBEntry.hasPositions, false, null);
                 try
                 {
                     int firstRow = nextMatchingExternalRow(ext, startTarget);
@@ -2922,7 +2991,8 @@ public final class V10DictionaryReader implements Closeable
                 skipTo = resumeRow;
             currentPostings = V10SectionB.readPostingAt(view.secBBuf, view.secBOff, view.secBLen,
                                                         view.entryCount, view.flags, entryIdx,
-                                                        false, false, postingsFile, null, termsPath);
+                                                        false, false, postingsFile, positionsFile,
+                                                        expectedPositionsPath, null, termsPath);
         }
 
         private boolean loadNextBlock() throws IOException

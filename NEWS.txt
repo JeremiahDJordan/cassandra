@@ -835,6 +835,9 @@ New features
       If reading an input segment fails, the compaction logs a warning and rebuilds that index from the compacted SSTable's
       rows. If a term size limit is changed, copied values keep the terms they have until the index is rebuilt, and only a
       value without any is analyzed.
+    - BM25 scores in SAI format `ja` store document lengths in 256 quantized steps (1 byte per row), so scores can differ
+      slightly from older formats. When a table holds both older and format `ja` SSTables, the same row can score slightly
+      differently across formats until those SSTables are compacted.
     - `SELECT FACET(...)` counts the rows that match the `WHERE` clause in buckets, for example
       `SELECT FACET(brand TOP 10, price RANGES (< 10, >= 10 AND < 50, >= 50), QUERIES (stock > 0 AS available)) FROM products WHERE category = 'shoes'`.
       A request can have several facets, which are counted in one read of the rows:

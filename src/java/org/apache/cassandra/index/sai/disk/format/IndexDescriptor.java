@@ -648,6 +648,8 @@ public class IndexDescriptor
                 var component = components.get(expected);
                 if (component == null)
                 {
+                    if (onDiskFormat().isOptionalComponent(this, expected))
+                        continue;
                     logger.warn(logMessage("Missing index component {} from SSTable {}"), expected, descriptor);
                     isValid = false;
                 }

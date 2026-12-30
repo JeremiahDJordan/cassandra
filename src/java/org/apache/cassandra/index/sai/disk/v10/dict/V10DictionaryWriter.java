@@ -35,6 +35,7 @@ import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.v1.IndexCompressionOptions;
 import org.apache.cassandra.index.sai.disk.v1.SegmentMetadata;
 import org.apache.cassandra.index.sai.disk.v10.V10IndexOutputs;
+import org.apache.cassandra.index.sai.disk.v10.postings.V10PositionsCodec;
 import org.apache.cassandra.index.sai.disk.v10.postings.V10PostingsWriter;
 import org.apache.cassandra.index.sai.utils.SAICodecUtils;
 import org.apache.cassandra.io.util.DataOutputBuffer;
@@ -67,6 +68,7 @@ public final class V10DictionaryWriter implements Closeable
 
     private final boolean isNumeric;
     private final boolean writeFrequencies;
+    private final boolean defaultWritePositions;
     private final int fixedValueLength;
     @Nullable
     private final CompressionParams compression;
@@ -100,15 +102,21 @@ public final class V10DictionaryWriter implements Closeable
     private final int[] inlineRowBuf = new int[V10PostingsWriter.MAX_INLINE_ROWS + 1];
     @Nullable
     private final int[] inlineFreqBuf;
-    private final int[][] inlinePositions;
+    private final DataOutputBuffer inlinePosBuf = new DataOutputBuffer(512);
+    private final int[] inlinePosOffsets = new int[V10PostingsWriter.MAX_INLINE_ROWS + 1];
+    private final int[] inlinePosLens = new int[V10PostingsWriter.MAX_INLINE_ROWS + 1];
+    private final DataOutputBuffer posEncodeScratch = new DataOutputBuffer(256);
 
     // Active chunked streaming term state
     private boolean termActive;
+    private boolean activeTermHasPositions;
+    private boolean activeStreamingRow;
     private byte[] activeTermBytes = new byte[256];
     private int activeTermLen;
     private int activeBufferedRows;
     private int activePrevRowId;
     private boolean activeStreamingExternal;
+    private boolean failed;
 
     // Block starts & shortest-prefix separators for the upper page-aligned trie
     private long[] blockStartRelOffsets = new long[64];
@@ -186,8 +194,7 @@ public final class V10DictionaryWriter implements Closeable
             this.maxEntriesPerBlock = V10BlockCodec.MAX_ENTRIES_PER_BLOCK;
         }
         this.inlineFreqBuf = this.writeFrequencies ? new int[V10PostingsWriter.MAX_INLINE_ROWS + 1] : null;
-        this.inlinePositions = this.writeFrequencies && components.context() != null && components.context().hasPositions()
-                               ? new int[V10PostingsWriter.MAX_INLINE_ROWS + 1][] : null;
+        this.defaultWritePositions = this.writeFrequencies && components.context() != null && components.context().hasPositions();
         this.maxAuxMemoryBytes = Math.max(0L, maxAuxMemoryBytes);
         this.auxEnabled = isNumeric && auxMinBlocks != Integer.MAX_VALUE && this.maxAuxMemoryBytes > 0L;
         this.auxBaseGroup = this.auxEnabled ? Math.min(DEFAULT_AUX_BASE_GROUP, Math.max(8, auxMinBlocks)) : 0;
@@ -204,7 +211,7 @@ public final class V10DictionaryWriter implements Closeable
         IndexCompressionOptions.BlockCompressor bc = null;
         try
         {
-            pw = new V10PostingsWriter(outputs.postingsOutput(), version, this.writeFrequencies, inlinePositions != null);
+            pw = new V10PostingsWriter(outputs.postingsOutput(), outputs::positionsOutput, version, this.writeFrequencies);
             this.postingsStartOffset = pw.getStartOffset();
 
             this.stringBlock = isNumeric ? null : new V10StringLeafBlock.Builder();
@@ -294,35 +301,73 @@ public final class V10DictionaryWriter implements Closeable
      */
     public void addTerm(byte[] termBytes, int termOff, int termLen, int[] rowIds, @Nullable int[] freqs, int count) throws IOException
     {
+        checkNotFailed();
         validateRowSlice(rowIds, freqs, 0, count, -1);
-        startTerm(termBytes, termOff, termLen);
+        startTerm(termBytes, termOff, termLen, false);
         addTermRows(rowIds, freqs, 0, count);
         finishTerm();
     }
 
     /**
-     * Begins a strictly ascending term whose sorted row IDs will be supplied in one or more chunks via
-     * {@link #addTermRows(int[], int[], int, int)} and finalized with {@link #finishTerm()}.
+     * Adds one strictly ascending term slice with strictly ascending row IDs, term frequencies, and
+     * pre-encoded LEB128 position slices in {@code posBytes[posOffsets[i] .. posOffsets[i] + posLengths[i])}.
      * If an {@link IOException} is thrown mid-term, the writer must be closed and discarded.
+     */
+    public void addTerm(byte[] termBytes,
+                        int termOff,
+                        int termLen,
+                        int[] rowIds,
+                        int[] freqs,
+                        int count,
+                        byte[] posBytes,
+                        int[] posOffsets,
+                        int[] posLengths) throws IOException
+    {
+        checkNotFailed();
+        validateRowWithPositionsSlice(rowIds, freqs, 0, count, -1, posBytes, posOffsets, posLengths);
+        startTerm(termBytes, termOff, termLen, true);
+        addTermRowsWithPositions(rowIds, freqs, 0, count, posBytes, posOffsets, posLengths);
+        finishTerm();
+    }
+
+    private void checkNotFailed()
+    {
+        if (failed)
+            throw new IllegalStateException("V10DictionaryWriter is in a failed state after an earlier error");
+    }
+
+    /**
+     * Begins a strictly ascending term whose sorted row IDs will be supplied in one or more chunks via
+     * {@link #addTermRows(int[], int[], int, int)} or {@link #addTermRowsWithPositions} and finalized with
+     * {@link #finishTerm()}. If an {@link IOException} is thrown mid-term, the writer must be closed and discarded.
      */
     public void startTerm(byte[] termBytes, int termOff, int termLen)
     {
+        startTerm(termBytes, termOff, termLen, false);
+    }
+
+    public void startTerm(byte[] termBytes, int termOff, int termLen, boolean hasPositions)
+    {
+        checkNotFailed();
         if (termActive)
             throw new IllegalStateException("A term is already active; call finishTerm() before starting another");
         if (termOff < 0 || termLen < 0 || termOff > termBytes.length - termLen)
             throw new IllegalArgumentException("Invalid term slice [" + termOff + ", " + termLen + ") for length " + termBytes.length);
         if (isNumeric && termLen != fixedValueLength)
             throw new IllegalArgumentException("Expected fixed numeric length " + fixedValueLength + ", got " + termLen);
-        if (inlinePositions != null)
-            throw new IllegalStateException("Row-only chunked writes cannot be used on a position-enabled writer");
+        if (hasPositions && !writeFrequencies)
+            throw new IllegalArgumentException("Token positions require term frequencies");
 
         if (termLen > activeTermBytes.length)
             activeTermBytes = new byte[Math.max(termLen, activeTermBytes.length * 2)];
         System.arraycopy(termBytes, termOff, activeTermBytes, 0, termLen);
         activeTermLen = termLen;
+        activeTermHasPositions = hasPositions;
+        activeStreamingRow = false;
         activeBufferedRows = 0;
         activePrevRowId = -1;
         activeStreamingExternal = false;
+        inlinePosBuf.clear();
         termActive = true;
     }
 
@@ -333,8 +378,11 @@ public final class V10DictionaryWriter implements Closeable
      */
     public void addTermRows(int[] rowIds, @Nullable int[] freqs, int from, int count) throws IOException
     {
+        checkNotFailed();
         if (!termActive)
             throw new IllegalStateException("No active term; call startTerm() first");
+        if (activeTermHasPositions)
+            throw new IllegalStateException("Term was started with positions; use addTermRowsWithPositions()");
         int prev = validateRowSlice(rowIds, freqs, from, count, activePrevRowId);
         if (count == 0)
             return;
@@ -365,23 +413,7 @@ public final class V10DictionaryWriter implements Closeable
             return;
         }
 
-        if (shouldFlushCurrentBlock(activeTermBytes, 0, activeTermLen, estimateNextPostingBytes(maxInlineRows + 1, -1, false)))
-            flushCurrentBlock(false);
-
-        recordTermKey(activeTermBytes, 0, activeTermLen);
-        postingsWriter.startList();
-        activeStreamingExternal = true;
-        int buffered = activeBufferedRows;
-        activeBufferedRows = 0;
-        if (buffered > 0)
-        {
-            postingsWriter.addRows(inlineRowBuf, inlineFreqBuf, 0, buffered);
-            if (auxEnabled)
-            {
-                for (int i = 0; i < buffered; i++)
-                    setAuxRow(inlineRowBuf[i]);
-            }
-        }
+        transitionActiveTermToExternal();
         postingsWriter.addRows(rowIds, freqs, from, count);
         if (auxEnabled)
         {
@@ -389,6 +421,180 @@ public final class V10DictionaryWriter implements Closeable
                 setAuxRow(rowIds[i]);
         }
         activePrevRowId = prev;
+    }
+
+    /**
+     * Appends a strictly ascending chunk of row IDs, frequencies, and pre-encoded LEB128 position slices
+     * to the active position-enabled term. Accepts any {@code count >= 0}.
+     */
+    public void addTermRowsWithPositions(int[] rowIds,
+                                         int[] freqs,
+                                         int from,
+                                         int count,
+                                         byte[] posBytes,
+                                         int[] posOffsets,
+                                         int[] posLengths) throws IOException
+    {
+        checkNotFailed();
+        if (!termActive)
+            throw new IllegalStateException("No active term; call startTerm() first");
+        if (!activeTermHasPositions)
+            throw new IllegalStateException("Term was started without positions; use addTermRows()");
+        if (activeStreamingRow)
+            throw new IllegalStateException("finishTermRow() must be called before addTermRowsWithPositions()");
+        long chunkPosBytes = validateRowWithPositionsSlice(rowIds, freqs, from, count, activePrevRowId,
+                                                           posBytes, posOffsets, posLengths);
+        if (count == 0)
+            return;
+
+        int end = from + count;
+        int prev = rowIds[end - 1];
+        if (activeStreamingExternal)
+        {
+            try
+            {
+                postingsWriter.addRowsWithPositions(rowIds, freqs, from, count, posBytes, posOffsets, posLengths);
+            }
+            catch (Throwable t)
+            {
+                failed = true;
+                throw t;
+            }
+            if (auxEnabled)
+            {
+                for (int i = from; i < end; i++)
+                    setAuxRow(rowIds[i]);
+            }
+            activePrevRowId = prev;
+            return;
+        }
+
+        if (count <= maxInlineRows - activeBufferedRows
+            && inlinePosBuf.getLength() + chunkPosBytes <= V10PostingsWriter.MAX_INLINE_POSITIONS_BYTES)
+        {
+            for (int i = from; i < end; i++)
+            {
+                int idx = activeBufferedRows++;
+                inlineRowBuf[idx] = rowIds[i];
+                inlineFreqBuf[idx] = freqs[i];
+                inlinePosOffsets[idx] = inlinePosBuf.getLength();
+                inlinePosLens[idx] = posLengths[i];
+                inlinePosBuf.write(posBytes, posOffsets[i], posLengths[i]);
+            }
+            activePrevRowId = prev;
+            return;
+        }
+
+        transitionActiveTermToExternal();
+        try
+        {
+            postingsWriter.addRowsWithPositions(rowIds, freqs, from, count, posBytes, posOffsets, posLengths);
+        }
+        catch (Throwable t)
+        {
+            failed = true;
+            throw t;
+        }
+        if (auxEnabled)
+        {
+            for (int i = from; i < end; i++)
+                setAuxRow(rowIds[i]);
+        }
+        activePrevRowId = prev;
+    }
+
+    /**
+     * Begins streaming one huge row whose LEB128 position bytes arrive in multiple chunks via
+     * {@link #addTermRowPositions(byte[], int, int)} and finalize with {@link #finishTermRow()}.
+     */
+    public void startTermRow(int rowId, int freq) throws IOException
+    {
+        checkNotFailed();
+        if (!termActive)
+            throw new IllegalStateException("No active term; call startTerm() first");
+        if (!activeTermHasPositions)
+            throw new IllegalStateException("Term was started without positions");
+        if (activeStreamingRow)
+            throw new IllegalStateException("A streaming row is already active; call finishTermRow() first");
+        if (rowId < 0)
+            throw new IllegalArgumentException("Negative rowId: " + rowId);
+        if (rowId == Integer.MAX_VALUE)
+            throw new IllegalArgumentException("Reserved rowId: " + rowId);
+        if (rowId <= activePrevRowId)
+            throw new IllegalArgumentException("Row IDs must be strictly ascending: prev=" + activePrevRowId + ", cur=" + rowId);
+        if (freq <= 0)
+            throw new IllegalArgumentException("Frequency must be positive: " + freq);
+
+        if (!activeStreamingExternal)
+            transitionActiveTermToExternal();
+        postingsWriter.startRow(rowId, freq);
+        activeStreamingRow = true;
+        activePrevRowId = rowId;
+    }
+
+    public void addTermRowPositions(byte[] posBytes, int off, int len) throws IOException
+    {
+        checkNotFailed();
+        if (!activeStreamingRow)
+            throw new IllegalStateException("No active streaming row; call startTermRow() first");
+        try
+        {
+            postingsWriter.writeRowPositions(posBytes, off, len);
+        }
+        catch (Throwable t)
+        {
+            failed = true;
+            activeStreamingRow = false;
+            throw t;
+        }
+    }
+
+    public void finishTermRow() throws IOException
+    {
+        checkNotFailed();
+        if (!activeStreamingRow)
+            throw new IllegalStateException("No active streaming row; call startTermRow() first");
+        activeStreamingRow = false;
+        try
+        {
+            postingsWriter.finishRow();
+        }
+        catch (Throwable t)
+        {
+            failed = true;
+            throw t;
+        }
+        if (auxEnabled)
+            setAuxRow(activePrevRowId);
+    }
+
+    private void transitionActiveTermToExternal() throws IOException
+    {
+        if (shouldFlushCurrentBlock(activeTermBytes, 0, activeTermLen, estimateNextExternalBytes()))
+            flushCurrentBlock(false);
+        recordTermKey(activeTermBytes, 0, activeTermLen);
+        postingsWriter.startList(activeTermHasPositions);
+        activeStreamingExternal = true;
+        int buffered = activeBufferedRows;
+        activeBufferedRows = 0;
+        if (buffered > 0)
+        {
+            if (activeTermHasPositions)
+            {
+                postingsWriter.addRowsWithPositions(inlineRowBuf, inlineFreqBuf, 0, buffered,
+                                                    inlinePosBuf.getData(), inlinePosOffsets, inlinePosLens);
+            }
+            else
+            {
+                postingsWriter.addRows(inlineRowBuf, inlineFreqBuf, 0, buffered);
+            }
+            if (auxEnabled)
+            {
+                for (int i = 0; i < buffered; i++)
+                    setAuxRow(inlineRowBuf[i]);
+            }
+        }
+        inlinePosBuf.clear();
     }
 
     private int validateRowSlice(int[] rowIds, @Nullable int[] freqs, int from, int count, int prev)
@@ -414,13 +620,50 @@ public final class V10DictionaryWriter implements Closeable
         return prev;
     }
 
+    private long validateRowWithPositionsSlice(int[] rowIds,
+                                               int[] freqs,
+                                               int from,
+                                               int count,
+                                               int prev,
+                                               byte[] posBytes,
+                                               int[] posOffsets,
+                                               int[] posLengths)
+    {
+        if (freqs == null || posBytes == null || posOffsets == null || posLengths == null)
+            throw new IllegalArgumentException("Frequencies and position slices are required");
+        if (from < 0 || count < 0 || from > rowIds.length - count || from > freqs.length - count
+            || from > posOffsets.length - count || from > posLengths.length - count)
+        {
+            throw new IllegalArgumentException("Invalid slice [" + from + ", " + count + ") for row/position arrays");
+        }
+        int end = from + count;
+        long totalPosBytes = 0L;
+        for (int i = from; i < end; i++)
+        {
+            int r = rowIds[i];
+            if (r < 0)
+                throw new IllegalArgumentException("Negative rowId: " + r);
+            if (r == Integer.MAX_VALUE)
+                throw new IllegalArgumentException("Reserved rowId: " + r);
+            if (r <= prev)
+                throw new IllegalArgumentException("Row IDs must be strictly ascending: prev=" + prev + ", cur=" + r);
+            V10PositionsCodec.validateSlice(posBytes, posOffsets[i], posLengths[i], freqs[i]);
+            totalPosBytes += posLengths[i];
+            prev = r;
+        }
+        return totalPosBytes;
+    }
+
     /**
-     * Finalizes the active term started with {@link #startTerm(byte[], int, int)}.
+     * Finalizes the active term started with {@link #startTerm(byte[], int, int, boolean)}.
      */
     public void finishTerm() throws IOException
     {
+        checkNotFailed();
         if (!termActive)
             throw new IllegalStateException("No active term; call startTerm() first");
+        if (activeStreamingRow)
+            throw new IllegalStateException("finishTermRow() must be called before finishTerm()");
         termActive = false;
 
         if (activeStreamingExternal)
@@ -429,7 +672,11 @@ public final class V10DictionaryWriter implements Closeable
             if (postingsWriter.finishList())
             {
                 int rowsWritten = postingsWriter.lastRowCount();
-                sectionB.addExternalList(postingsWriter.lastBlocksStart(), postingsWriter.lastFooterOffset(), rowsWritten);
+                sectionB.addExternalList(postingsWriter.lastBlocksStart(),
+                                         postingsWriter.lastFooterOffset(),
+                                         rowsWritten,
+                                         postingsWriter.lastListHasPositions(),
+                                         postingsWriter.lastDirLen());
                 postingCount += rowsWritten;
             }
             termCount++;
@@ -439,8 +686,83 @@ public final class V10DictionaryWriter implements Closeable
         int count = activeBufferedRows;
         activeBufferedRows = 0;
         if (count == 0)
+        {
+            inlinePosBuf.clear();
             return;
-        addRaw(activeTermBytes, 0, activeTermLen, inlineRowBuf, inlineFreqBuf, count);
+        }
+        if (activeTermHasPositions)
+            addBufferedWithPositions(activeTermBytes, 0, activeTermLen, count);
+        else
+            addRaw(activeTermBytes, 0, activeTermLen, inlineRowBuf, inlineFreqBuf, count);
+    }
+
+    private void addBufferedWithPositions(byte[] termBytes, int termOff, int termLen, int count) throws IOException
+    {
+        int posLen = inlinePosBuf.getLength();
+        boolean isSingletonFreq1 = count == 1 && maxInlineRows >= 1 && inlineFreqBuf[0] == 1;
+        boolean inlineEncodedFits = isSingletonFreq1
+                                    || (count <= maxInlineRows
+                                        && V10PostingsWriter.tryEncodeInlineList(inlineScratch, inlineRowBuf, inlineFreqBuf, count,
+                                                                                 writeFrequencies, V10PostingsWriter.MAX_INLINE_BYTES));
+
+        boolean keepInLeaf = false;
+        int inlineBytes = isSingletonFreq1 ? 0 : inlineScratch.getLength();
+        if (inlineEncodedFits && posLen <= V10PostingsWriter.MAX_INLINE_POSITIONS_BYTES)
+        {
+            int basePostingDelta = estimateNextBasePostingBytes(count, isSingletonFreq1 ? inlineRowBuf[0] : -1,
+                                                                !isSingletonFreq1, inlineBytes);
+            int trailerDelta = sectionB.estimatedTrailerBytesWithNext(posLen) - sectionB.estimatedTrailerBytes();
+            if (shouldFlushCurrentBlock(termBytes, termOff, termLen, basePostingDelta + trailerDelta))
+                flushCurrentBlock(false);
+
+            // Recompute on the (possibly fresh) leaf and enforce the per-leaf trailer cap.
+            int overhead = leafHeaderOverhead();
+            int budget = leafByteBudget();
+            int nextSecA = estimatedSectionABytesWithNext(termBytes, termOff, termLen);
+            int nextBaseDelta = estimateNextBasePostingBytes(count, isSingletonFreq1 ? inlineRowBuf[0] : -1,
+                                                             !isSingletonFreq1, inlineBytes);
+            int restOfLeaf = overhead + nextSecA + sectionB.estimatedBaseBytes() + nextBaseDelta;
+            int nextTrailer = sectionB.estimatedTrailerBytesWithNext(posLen);
+            keepInLeaf = nextTrailer <= restOfLeaf && restOfLeaf + nextTrailer <= budget;
+        }
+
+        if (keepInLeaf)
+        {
+            recordTermKey(termBytes, termOff, termLen);
+            if (auxEnabled)
+            {
+                for (int i = 0; i < count; i++)
+                    setAuxRow(inlineRowBuf[i]);
+            }
+            if (isSingletonFreq1)
+                sectionB.addSingletonWithPositions(inlineRowBuf[0], 1, inlinePosBuf.getData(), 0, posLen);
+            else
+                sectionB.addInlineListWithPositions(inlineScratch.getData(), inlineScratch.getLength(),
+                                                    inlinePosBuf.getData(), 0, posLen);
+        }
+        else
+        {
+            if (shouldFlushCurrentBlock(termBytes, termOff, termLen, estimateNextExternalBytes()))
+                flushCurrentBlock(false);
+            recordTermKey(termBytes, termOff, termLen);
+            if (auxEnabled)
+            {
+                for (int i = 0; i < count; i++)
+                    setAuxRow(inlineRowBuf[i]);
+            }
+            if (postingsWriter.writeWithPositions(inlineRowBuf, inlineFreqBuf, count,
+                                                  inlinePosBuf.getData(), inlinePosOffsets, inlinePosLens))
+            {
+                sectionB.addExternalList(postingsWriter.lastBlocksStart(),
+                                         postingsWriter.lastFooterOffset(),
+                                         postingsWriter.lastRowCount(),
+                                         true,
+                                         postingsWriter.lastDirLen());
+            }
+        }
+        inlinePosBuf.clear();
+        termCount++;
+        postingCount += count;
     }
 
     /**
@@ -449,60 +771,170 @@ public final class V10DictionaryWriter implements Closeable
      */
     public void add(byte[] termBytes, int termOff, int termLen, PostingList postings) throws IOException
     {
+        checkNotFailed();
         if (termActive)
             throw new IllegalStateException("Active term must be finished with finishTerm() first");
-        int buffered = 0;
-        int positionCount = 0;
-        int rowId;
-        while (buffered <= maxInlineRows
-               && (rowId = postings.nextPosting()) != PostingList.END_OF_STREAM)
+        if (!defaultWritePositions)
         {
-            inlineRowBuf[buffered] = rowId;
-            if (writeFrequencies)
-                inlineFreqBuf[buffered] = postings.frequency();
-            if (inlinePositions != null)
+            int buffered = 0;
+            int rowId;
+            while (buffered <= maxInlineRows
+                   && (rowId = postings.nextPosting()) != PostingList.END_OF_STREAM)
             {
-                inlinePositions[buffered] = postings.positions();
-                positionCount += inlinePositions[buffered].length;
+                inlineRowBuf[buffered] = rowId;
+                if (writeFrequencies)
+                    inlineFreqBuf[buffered] = postings.frequency();
+                buffered++;
             }
-            buffered++;
-            if (positionCount > V10PostingsWriter.MAX_INLINE_BYTES)
-                break;
-        }
-        if (buffered == 0)
+            if (buffered == 0)
+                return;
+
+            if (buffered <= maxInlineRows)
+            {
+                addRaw(termBytes, termOff, termLen, inlineRowBuf, inlineFreqBuf, buffered);
+                return;
+            }
+
+            if (shouldFlushCurrentBlock(termBytes, termOff, termLen, estimateNextExternalBytes()))
+                flushCurrentBlock(false);
+
+            recordTermKey(termBytes, termOff, termLen);
+
+            postingsWriter.startList(false);
+            int totalRows = 0;
+            for (int i = 0; i < buffered; i++)
+            {
+                int r = inlineRowBuf[i];
+                postingsWriter.addRow(r, writeFrequencies ? inlineFreqBuf[i] : 1);
+                if (auxEnabled)
+                    setAuxRow(r);
+                totalRows++;
+            }
+            while ((rowId = postings.nextPosting()) != PostingList.END_OF_STREAM)
+            {
+                postingsWriter.addRow(rowId, writeFrequencies ? postings.frequency() : 1);
+                if (auxEnabled)
+                    setAuxRow(rowId);
+                totalRows++;
+            }
+            if (postingsWriter.finishList())
+            {
+                sectionB.addExternalList(postingsWriter.lastBlocksStart(),
+                                         postingsWriter.lastFooterOffset(),
+                                         postingsWriter.lastRowCount(),
+                                         false,
+                                         postingsWriter.lastDirLen());
+            }
+
+            termCount++;
+            postingCount += totalRows;
             return;
-
-        if (buffered <= maxInlineRows && positionCount <= V10PostingsWriter.MAX_INLINE_BYTES)
-        {
-            addRaw(termBytes, termOff, termLen, inlineRowBuf, inlineFreqBuf, buffered);
-            return;
         }
 
-        if (shouldFlushCurrentBlock(termBytes, termOff, termLen, estimateNextPostingBytes(buffered, -1, false)))
-            flushCurrentBlock(false);
-
-        recordTermKey(termBytes, termOff, termLen);
-
-        postingsWriter.startList();
-        int totalRows = 0;
-        for (int i = 0; i < buffered; i++)
-        {
-            int r = inlineRowBuf[i];
-            postingsWriter.addRow(r, writeFrequencies ? inlineFreqBuf[i] : 1, inlinePositions == null ? null : inlinePositions[i]);
-            if (auxEnabled)
-                setAuxRow(r);
-            totalRows++;
-        }
+        // Position-enabled PostingList streaming path
+        inlinePosBuf.clear();
+        int buffered = 0;
+        boolean overflowed = false;
+        int overflowRowId = -1;
+        int overflowFreq = 0;
+        int[] overflowPositions = null;
+        int rowId;
         while ((rowId = postings.nextPosting()) != PostingList.END_OF_STREAM)
         {
-            postingsWriter.addRow(rowId, writeFrequencies ? postings.frequency() : 1, inlinePositions == null ? null : postings.positions());
+            int freq = postings.frequency();
+            int[] pos = postings.positions();
+            if (pos == null || freq <= 0 || pos.length != freq)
+            {
+                throw new IllegalArgumentException("Position count mismatch for row " + rowId
+                                                   + ": freq=" + freq
+                                                   + ", positions=" + (pos == null ? "null" : pos.length));
+            }
+            if (buffered >= maxInlineRows || freq > V10PostingsWriter.MAX_INLINE_POSITIONS_BYTES - inlinePosBuf.getLength())
+            {
+                overflowed = true;
+                overflowRowId = rowId;
+                overflowFreq = freq;
+                overflowPositions = pos;
+                break;
+            }
+            posEncodeScratch.clear();
+            int encodedLen = V10PositionsCodec.encodePositions(pos, 0, freq, posEncodeScratch);
+            if (inlinePosBuf.getLength() + encodedLen <= V10PostingsWriter.MAX_INLINE_POSITIONS_BYTES)
+            {
+                inlineRowBuf[buffered] = rowId;
+                inlineFreqBuf[buffered] = freq;
+                inlinePosOffsets[buffered] = inlinePosBuf.getLength();
+                inlinePosLens[buffered] = encodedLen;
+                inlinePosBuf.write(posEncodeScratch.getData(), 0, encodedLen);
+                buffered++;
+            }
+            else
+            {
+                overflowed = true;
+                overflowRowId = rowId;
+                overflowFreq = freq;
+                overflowPositions = pos;
+                break;
+            }
+        }
+        if (buffered == 0 && !overflowed)
+            return;
+
+        if (!overflowed)
+        {
+            addBufferedWithPositions(termBytes, termOff, termLen, buffered);
+            return;
+        }
+
+        if (shouldFlushCurrentBlock(termBytes, termOff, termLen, estimateNextExternalBytes()))
+            flushCurrentBlock(false);
+        recordTermKey(termBytes, termOff, termLen);
+
+        postingsWriter.startList(true);
+        int totalRows = 0;
+        try
+        {
+            if (buffered > 0)
+            {
+                postingsWriter.addRowsWithPositions(inlineRowBuf, inlineFreqBuf, 0, buffered,
+                                                    inlinePosBuf.getData(), inlinePosOffsets, inlinePosLens);
+                if (auxEnabled)
+                {
+                    for (int i = 0; i < buffered; i++)
+                        setAuxRow(inlineRowBuf[i]);
+                }
+                totalRows += buffered;
+            }
+            inlinePosBuf.clear();
+
+            postingsWriter.addRow(overflowRowId, overflowFreq, overflowPositions);
             if (auxEnabled)
-                setAuxRow(rowId);
+                setAuxRow(overflowRowId);
             totalRows++;
+
+            while ((rowId = postings.nextPosting()) != PostingList.END_OF_STREAM)
+            {
+                int freq = postings.frequency();
+                int[] pos = postings.positions();
+                postingsWriter.addRow(rowId, freq, pos);
+                if (auxEnabled)
+                    setAuxRow(rowId);
+                totalRows++;
+            }
+        }
+        catch (Throwable t)
+        {
+            failed = true;
+            throw t;
         }
         if (postingsWriter.finishList())
-            sectionB.addExternalList(postingsWriter.lastBlocksStart(), postingsWriter.lastFooterOffset(), postingsWriter.lastRowCount());
-
+        {
+            sectionB.addExternalList(postingsWriter.lastBlocksStart(),
+                                     postingsWriter.lastFooterOffset(),
+                                     postingsWriter.lastRowCount(),
+                                     true,
+                                     postingsWriter.lastDirLen());
+        }
         termCount++;
         postingCount += totalRows;
     }
@@ -512,6 +944,7 @@ public final class V10DictionaryWriter implements Closeable
      */
     public void addRaw(byte[] termBytes, int termOff, int termLen, int[] rowIds, @Nullable int[] freqs, int count) throws IOException
     {
+        checkNotFailed();
         if (termActive)
             throw new IllegalStateException("Active term must be finished with finishTerm() first");
         if (count == 0)
@@ -566,19 +999,23 @@ public final class V10DictionaryWriter implements Closeable
                 setAuxRow(rowIds[i]);
         }
 
-        if (count == 1 && maxInlineRows >= 1 && inlinePositions == null)
+        if (count == 1 && maxInlineRows >= 1)
         {
             int f = (writeFrequencies && freqs != null) ? freqs[0] : 1;
             sectionB.addSingleton(rowIds[0], f);
         }
         else if (count <= maxInlineRows
-                 && V10PostingsWriter.tryEncodeInlineList(inlineScratch, rowIds, freqs, count, writeFrequencies, V10PostingsWriter.MAX_INLINE_BYTES, inlinePositions))
+                 && V10PostingsWriter.tryEncodeInlineList(inlineScratch, rowIds, freqs, count, writeFrequencies, V10PostingsWriter.MAX_INLINE_BYTES))
         {
             sectionB.addInlineList(inlineScratch.getData(), inlineScratch.getLength());
         }
-        else if (postingsWriter.write(rowIds, freqs, count, inlinePositions))
+        else if (postingsWriter.write(rowIds, freqs, count))
         {
-            sectionB.addExternalList(postingsWriter.lastBlocksStart(), postingsWriter.lastFooterOffset(), postingsWriter.lastRowCount());
+            sectionB.addExternalList(postingsWriter.lastBlocksStart(),
+                                     postingsWriter.lastFooterOffset(),
+                                     postingsWriter.lastRowCount(),
+                                     false,
+                                     postingsWriter.lastDirLen());
         }
 
         termCount++;
@@ -598,12 +1035,22 @@ public final class V10DictionaryWriter implements Closeable
             filterBuilder.add(V10SegmentFilter.hash64(termBytes, termOff, termLen));
     }
 
+    private int estimateNextExternalBytes()
+    {
+        return estimateNextBasePostingBytes(maxInlineRows + 1, -1, false, -1);
+    }
+
     private int estimateNextPostingBytes(int count, int singletonRowId, boolean singletonFreqGt1)
     {
+        return estimateNextBasePostingBytes(count, singletonRowId, singletonFreqGt1, -1);
+    }
+
+    private int estimateNextBasePostingBytes(int count, int singletonRowId, boolean singletonFreqGt1, int exactInlineBytes)
+    {
         int entries = sectionB.count();
-        int curEst = sectionB.estimatedBytes();
+        int curEst = sectionB.estimatedBaseBytes();
         int curWidth = sectionB.currentSlotWidth();
-        if (count == 1 && maxInlineRows >= 1 && !singletonFreqGt1 && inlinePositions == null)
+        if (count == 1 && maxInlineRows >= 1 && !singletonFreqGt1)
         {
             if (sectionB.isAllSingletons())
             {
@@ -622,16 +1069,47 @@ public final class V10DictionaryWriter implements Closeable
             return Math.max(0, nextEst - curEst);
         }
 
-        boolean maybeInline = count <= maxInlineRows;
+        boolean maybeInline = exactInlineBytes >= 0 || count <= maxInlineRows;
         int nextSlotVal = maybeInline ? sectionB.inlinePoolLength() : sectionB.extCount();
         int nextWidth = Math.max(curWidth, V10SectionB.rowIdWidth(nextSlotVal));
         int nextExtCount = sectionB.extCount() + (maybeInline ? 0 : 1);
-        int inlineBytes = inlinePositions == null ? count * (writeFrequencies ? 10 : 5) + 4 : V10PostingsWriter.MAX_INLINE_BYTES;
-        int payloadCost = maybeInline ? Math.min(V10PostingsWriter.MAX_INLINE_BYTES, inlineBytes) : 0;
+        int payloadCost;
+        if (exactInlineBytes >= 0)
+            payloadCost = exactInlineBytes;
+        else if (maybeInline)
+            payloadCost = Math.min(V10PostingsWriter.MAX_INLINE_BYTES, count * (writeFrequencies ? 10 : 5) + 4);
+        else
+            payloadCost = 0;
         int nextEst = V10SectionB.packedTagBytes(entries + 1) + (entries + 1) * nextWidth
                       + Integer.BYTES + nextExtCount * V10SectionB.EXT_ENTRY_BYTES
                       + sectionB.inlinePoolLength() + payloadCost;
         return Math.max(0, nextEst - curEst);
+    }
+
+    private int leafHeaderOverhead()
+    {
+        return compression != null
+               ? V10BlockCodec.COMPACT_COMPRESSED_HEADER_BYTES
+               : V10BlockCodec.COMPACT_UNCOMPRESSED_HEADER_BYTES;
+    }
+
+    private int leafByteBudget()
+    {
+        int budget = targetBlockBytes;
+        if (compression == null)
+        {
+            int pageRem = termsWriter.bytesLeftInPage();
+            if (pageRem <= targetBlockBytes)
+                budget = pageRem;
+        }
+        return budget;
+    }
+
+    private int estimatedSectionABytesWithNext(byte[] nextTerm, int nextTermOff, int nextTermLen)
+    {
+        if (isNumeric)
+            return numericBlock.estimatedSectionABytes() + fixedValueLength;
+        return stringBlock.estimatedSectionABytesWithNext(nextTerm, nextTermOff, nextTermLen);
     }
 
     private boolean shouldFlushNumericBlock(int nextPostingDelta)
@@ -642,16 +1120,8 @@ public final class V10DictionaryWriter implements Closeable
         if (entries >= maxEntriesPerBlock)
             return true;
 
-        int overhead = compression != null
-                       ? V10BlockCodec.COMPACT_COMPRESSED_HEADER_BYTES
-                       : V10BlockCodec.COMPACT_UNCOMPRESSED_HEADER_BYTES;
-        int budget = targetBlockBytes;
-        if (compression == null)
-        {
-            int pageRem = termsWriter.bytesLeftInPage();
-            if (pageRem <= targetBlockBytes)
-                budget = pageRem;
-        }
+        int overhead = leafHeaderOverhead();
+        int budget = leafByteBudget();
         int curEst = overhead + numericBlock.estimatedSectionABytes() + sectionB.estimatedBytes();
         if (curEst + fixedValueLength + nextPostingDelta > budget)
             return true;
@@ -672,16 +1142,8 @@ public final class V10DictionaryWriter implements Closeable
         if (entries >= maxEntriesPerBlock)
             return true;
 
-        int overhead = compression != null
-                       ? V10BlockCodec.COMPACT_COMPRESSED_HEADER_BYTES
-                       : V10BlockCodec.COMPACT_UNCOMPRESSED_HEADER_BYTES;
-        int budget = targetBlockBytes;
-        if (compression == null)
-        {
-            int pageRem = termsWriter.bytesLeftInPage();
-            if (pageRem <= targetBlockBytes)
-                budget = pageRem;
-        }
+        int overhead = leafHeaderOverhead();
+        int budget = leafByteBudget();
         int est = overhead + stringBlock.estimatedSectionABytesWithNext(nextTerm, nextTermOff, nextTermLen)
                   + sectionB.estimatedBytes() + nextPostingDelta;
         return est > budget;
@@ -736,10 +1198,19 @@ public final class V10DictionaryWriter implements Closeable
 
         sectionBBuf.clear();
         blockFlags |= sectionB.writeTo(sectionBBuf);
-        int secBLen = sectionBBuf.getLength();
+        int posSectionLen = sectionB.lastPosSectionLen();
 
         long blockStartPos = termsWriter.position();
         int prevDelta = prevBlockStartPos < 0L ? 0 : (int) (blockStartPos - prevBlockStartPos);
+        if (posSectionLen > 0)
+        {
+            boolean widePos = V10BlockCodec.needsWideHeader(secALen, secALen, sectionBBuf.getLength() + Short.BYTES, prevDelta);
+            if (widePos)
+                sectionBBuf.writeInt(posSectionLen);
+            else
+                sectionBBuf.writeShort(posSectionLen);
+        }
+        int secBLen = sectionBBuf.getLength();
 
         boolean padToPage = false;
         if (compression == null && !isFinal)
@@ -935,15 +1406,17 @@ public final class V10DictionaryWriter implements Closeable
         long start = -1L;
         long footer = -1L;
         int count = 0;
+        int dirLen = 0;
         if (groupSet.writeTo(postingsWriter))
         {
             start = postingsWriter.lastBlocksStart();
             footer = postingsWriter.lastFooterOffset();
             count = postingsWriter.lastRowCount();
+            dirLen = postingsWriter.lastDirLen();
         }
         // Emitted groups at every level start at group ordinal 1 (group 0 is unreachable and omitted).
         int groupOrdinal = auxLevels.get(level).size() + 1;
-        auxLevels.get(level).add(start, footer, count);
+        auxLevels.get(level).add(start, footer, count, dirLen);
 
         // Parent group 0 ([0..span_{L+1})) is unreachable, so only cascade groups whose parent ordinal >= 1.
         int parentLevel = level + 1;
@@ -997,6 +1470,7 @@ public final class V10DictionaryWriter implements Closeable
         long[] starts = new long[16];
         long[] footers = new long[16];
         int[] counts = new int[16];
+        int[] dirLens = new int[16];
         int size = 0;
 
         int size()
@@ -1004,7 +1478,7 @@ public final class V10DictionaryWriter implements Closeable
             return size;
         }
 
-        void add(long start, long footer, int count)
+        void add(long start, long footer, int count, int dirLen)
         {
             if (size == starts.length)
             {
@@ -1012,10 +1486,12 @@ public final class V10DictionaryWriter implements Closeable
                 starts = Arrays.copyOf(starts, next);
                 footers = Arrays.copyOf(footers, next);
                 counts = Arrays.copyOf(counts, next);
+                dirLens = Arrays.copyOf(dirLens, next);
             }
             starts[size] = start;
             footers[size] = footer;
             counts[size] = count;
+            dirLens[size] = dirLen;
             size++;
         }
     }
@@ -1026,6 +1502,7 @@ public final class V10DictionaryWriter implements Closeable
      */
     public SegmentMetadata.ComponentMetadataMap complete() throws IOException
     {
+        checkNotFailed();
         if (termActive)
             throw new IllegalStateException("Active term must be finished with finishTerm() before complete()");
         flushCurrentBlock(true);
@@ -1075,6 +1552,7 @@ public final class V10DictionaryWriter implements Closeable
                         termsWriter.writeLong(nodes.starts[i]);
                         termsWriter.writeLong(nodes.footers[i]);
                         termsWriter.writeInt(nodes.counts[i]);
+                        termsWriter.writeInt(nodes.dirLens[i]);
                     }
                 }
             }
@@ -1117,14 +1595,21 @@ public final class V10DictionaryWriter implements Closeable
 
         long termsLength = termsWriter.position() - termsStartOffset;
         long postingsLength = postingsWriter.getFilePointer() - postingsStartOffset;
+        boolean hasExternalPositions = postingsWriter.hasWrittenPositions();
 
         V10SegmentMeta meta = new V10SegmentMeta(isNumeric, fixedValueLength, blocksStart, blocksEnd, lastBlockStart,
                                                  trieRoot, filterStart, filterBlockCount, auxDirStart, dataEnd,
-                                                 numBlocks, termCount, postingCount, compression);
+                                                 numBlocks, termCount, postingCount, hasExternalPositions, compression);
         Map<String, String> attrs = meta.toAttributes();
 
         SegmentMetadata.ComponentMetadataMap metadataMap = new SegmentMetadata.ComponentMetadataMap();
         metadataMap.put(IndexComponentType.POSTING_LISTS, presentRoot, postingsStartOffset, postingsLength, Collections.emptyMap());
+        if (hasExternalPositions)
+        {
+            long posStart = postingsWriter.positionsStartOffset();
+            long posLength = postingsWriter.positionsFilePointer() - posStart;
+            metadataMap.put(IndexComponentType.POSTING_POSITIONS, -1L, posStart, posLength, Collections.emptyMap());
+        }
         metadataMap.put(IndexComponentType.TERMS_DATA, blocksStart, termsStartOffset, termsLength, attrs);
         return metadataMap;
     }
@@ -1132,10 +1617,7 @@ public final class V10DictionaryWriter implements Closeable
     @Override
     public void close() throws IOException
     {
-        sectionBBuf.close();
-        inlineScratch.close();
-        if (blockCompressor != null)
-            blockCompressor.close();
-        postingsWriter.close();
+        Throwable fail = Throwables.close(null, sectionBBuf, inlineScratch, inlinePosBuf, posEncodeScratch, blockCompressor, postingsWriter);
+        Throwables.maybeFail(fail, IOException.class);
     }
 }

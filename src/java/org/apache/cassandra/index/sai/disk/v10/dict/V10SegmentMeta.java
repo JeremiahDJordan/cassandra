@@ -44,6 +44,7 @@ public final class V10SegmentMeta
     private static final String ATTR_NUM_BLOCKS = "num_blocks";
     private static final String ATTR_TERM_COUNT = "term_count";
     private static final String ATTR_POSTING_COUNT = "posting_count";
+    public static final String ATTR_HAS_EXT_POSITIONS = "has_ext_positions";
     private static final String ATTR_COMP_PREFIX = "comp.";
 
     public final boolean isNumeric;
@@ -59,6 +60,7 @@ public final class V10SegmentMeta
     public final int numBlocks;
     public final long termCount;
     public final long postingCount;
+    public final boolean hasExternalPositions;
     @Nullable
     public final CompressionParams compression;
 
@@ -77,6 +79,27 @@ public final class V10SegmentMeta
                           long postingCount,
                           @Nullable CompressionParams compression)
     {
+        this(isNumeric, fixedValueLength, blocksStart, blocksEnd, lastBlockStart, trieRoot,
+             filterStart, filterBlockCount, auxDirStart, dataEnd, numBlocks, termCount,
+             postingCount, false, compression);
+    }
+
+    public V10SegmentMeta(boolean isNumeric,
+                          int fixedValueLength,
+                          long blocksStart,
+                          long blocksEnd,
+                          long lastBlockStart,
+                          long trieRoot,
+                          long filterStart,
+                          int filterBlockCount,
+                          long auxDirStart,
+                          long dataEnd,
+                          int numBlocks,
+                          long termCount,
+                          long postingCount,
+                          boolean hasExternalPositions,
+                          @Nullable CompressionParams compression)
+    {
         this.isNumeric = isNumeric;
         this.fixedValueLength = fixedValueLength;
         this.blocksStart = blocksStart;
@@ -90,6 +113,7 @@ public final class V10SegmentMeta
         this.numBlocks = numBlocks;
         this.termCount = termCount;
         this.postingCount = postingCount;
+        this.hasExternalPositions = hasExternalPositions;
         this.compression = compression;
     }
 
@@ -109,6 +133,11 @@ public final class V10SegmentMeta
     public boolean hasFilter()
     {
         return filterStart > 0L && filterBlockCount > 0;
+    }
+
+    public boolean hasExternalPositions()
+    {
+        return hasExternalPositions;
     }
 
     public Map<String, String> toAttributes()
@@ -134,6 +163,8 @@ public final class V10SegmentMeta
         attrs.put(ATTR_NUM_BLOCKS, Integer.toString(numBlocks));
         attrs.put(ATTR_TERM_COUNT, Long.toString(termCount));
         attrs.put(ATTR_POSTING_COUNT, Long.toString(postingCount));
+        if (hasExternalPositions)
+            attrs.put(ATTR_HAS_EXT_POSITIONS, "1");
         if (compression != null && compression.isEnabled())
         {
             for (Map.Entry<String, String> e : compression.asMap().entrySet())
@@ -167,6 +198,7 @@ public final class V10SegmentMeta
             int numBlocks = parseIntAttr(attrs, ATTR_NUM_BLOCKS, -1);
             long termCount = parseLongAttr(attrs, ATTR_TERM_COUNT, -1L);
             long postingCount = parseLongAttr(attrs, ATTR_POSTING_COUNT, -1L);
+            boolean hasExternalPositions = "1".equals(attrs.get(ATTR_HAS_EXT_POSITIONS));
 
             if (numBlocks <= 0 || termCount < 0L || postingCount < 0L
                 || dataEnd <= 0L || dataEnd > fileLength
@@ -211,7 +243,7 @@ public final class V10SegmentMeta
 
             return new V10SegmentMeta(isNumeric, fixedLen, blocksStart, blocksEnd, lastBlockStart, trieRoot,
                                       filterStart, filterBlocks, auxDirStart, dataEnd, numBlocks, termCount,
-                                      postingCount, compression);
+                                      postingCount, hasExternalPositions, compression);
         }
         catch (CorruptIndexException e)
         {

@@ -177,6 +177,16 @@ public interface OnDiskFormat
     public Set<IndexComponentType> perIndexComponentTypes(AbstractType<?> validator);
 
     /**
+     * Returns whether a component listed by {@link #perIndexComponentTypes} may legitimately be absent
+     * on disk for the given component group (for example, format JA {@code POSTING_POSITIONS} when no
+     * external posting list in the SSTable carries positions).
+     */
+    default boolean isOptionalComponent(IndexComponents.ForRead components, IndexComponentType component)
+    {
+        return false;
+    }
+
+    /**
      * Return the number of open per-SSTable files that can be open during a query.
      * This is a static indication of the files that can be held open by an index
      * for queries. It is not a dynamic calculation.

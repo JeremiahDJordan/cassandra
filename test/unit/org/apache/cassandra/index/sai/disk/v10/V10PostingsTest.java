@@ -27,6 +27,7 @@ import java.util.BitSet;
 import java.util.List;
 import java.util.Random;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.After;
 import org.junit.BeforeClass;
@@ -54,9 +55,11 @@ import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.v1.SegmentMetadata;
 import org.apache.cassandra.index.sai.disk.v10.dict.V10PageCursor;
 import org.apache.cassandra.index.sai.disk.v10.postings.Bp128;
+import org.apache.cassandra.index.sai.disk.v10.postings.V10PositionsCodec;
 import org.apache.cassandra.index.sai.disk.v10.postings.V10PostingList;
 import org.apache.cassandra.index.sai.disk.v10.postings.V10PostingsWriter;
 import org.apache.cassandra.index.sai.metrics.QueryEventListener;
+import org.apache.cassandra.index.sai.utils.AbortedOperationException;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.io.FSReadError;
 import org.apache.cassandra.io.sstable.CorruptSSTableException;
@@ -327,14 +330,19 @@ public class V10PostingsTest
     public void testPositionDeltasAndBlockJumps() throws IOException
     {
         int[][] inline = { { 4 }, { 5, 200, 4000 }, { 10 } };
-        try (DataOutputBuffer buf = new DataOutputBuffer(256))
+        try (DataOutputBuffer buf = new DataOutputBuffer(256);
+             DataOutputBuffer posBuf = new DataOutputBuffer(256))
         {
             for (int count : new int[]{ 1, 3 })
             {
                 assertThat(V10PostingsWriter.tryEncodeInlineList(buf, new int[]{ 1, 3, 5 }, new int[]{ 1, 3, 1 },
-                                                                 count, true, V10PostingsWriter.MAX_INLINE_BYTES, inline)).isTrue();
+                                                                 count, true, V10PostingsWriter.MAX_INLINE_BYTES)).isTrue();
+                posBuf.clear();
+                for (int i = 0; i < count; i++)
+                    V10PositionsCodec.encodePositions(inline[i], 0, inline[i].length, posBuf);
+                byte[] posCopy = java.util.Arrays.copyOf(posBuf.getData(), posBuf.getLength());
                 ByteBuffer data = ByteBuffer.wrap(buf.getData(), 0, buf.getLength());
-                try (PostingList list = V10PostingList.decodeInlineList(data, 0, buf.getLength(), true, true, true, null, "inline"))
+                try (PostingList list = V10PostingList.decodeInlineList(data, 0, buf.getLength(), true, true, posCopy, null, "inline"))
                 {
                     for (int i = 0; i < count; i++)
                     {
@@ -348,9 +356,9 @@ public class V10PostingsTest
             for (int[] occurrences : inline)
             {
                 assertThat(V10PostingsWriter.tryEncodeInlineList(buf, new int[]{ 7 }, new int[]{ occurrences.length }, 1, true,
-                                                                 V10PostingsWriter.MAX_INLINE_BYTES, new int[][]{ occurrences })).isTrue();
+                                                                 V10PostingsWriter.MAX_INLINE_BYTES)).isTrue();
                 ByteBuffer data = ByteBuffer.wrap(buf.getData(), 0, buf.getLength());
-                try (PostingList list = V10PostingList.decodeInlineList(data, 0, buf.getLength(), true, true, false, null, "inline"))
+                try (PostingList list = V10PostingList.decodeInlineList(data, 0, buf.getLength(), true, true, (byte[]) null, null, "inline"))
                 {
                     assertThat(list.nextPosting()).isEqualTo(7);
                     assertThat(list.frequency()).isEqualTo(occurrences.length);
@@ -358,23 +366,30 @@ public class V10PostingsTest
                 }
             }
 
-            // two deltas whose sum isn't a valid position
-            assertThat(V10PostingsWriter.tryEncodeInlineList(buf, new int[]{ 7 }, new int[]{ 2 }, 1, true, V10PostingsWriter.MAX_INLINE_BYTES,
-                                                             new int[][]{ { Integer.MAX_VALUE, -2 } })).isTrue();
+            // two deltas whose sum overflows signed 32-bit int
+            assertThat(V10PostingsWriter.tryEncodeInlineList(buf, new int[]{ 7 }, new int[]{ 2 }, 1, true, V10PostingsWriter.MAX_INLINE_BYTES)).isTrue();
+            posBuf.clear();
+            V10PositionsCodec.writeLeb128(Integer.MAX_VALUE, posBuf);
+            V10PositionsCodec.writeLeb128(1, posBuf);
+            byte[] overflowPos = java.util.Arrays.copyOf(posBuf.getData(), posBuf.getLength());
             ByteBuffer overflow = ByteBuffer.wrap(buf.getData(), 0, buf.getLength());
-            assertThatThrownBy(() -> V10PostingList.decodeInlineList(overflow, 0, overflow.limit(), true, true, true, null, "inline"))
-                .isInstanceOf(CorruptIndexException.class);
+            try (PostingList list = V10PostingList.decodeInlineList(overflow, 0, overflow.limit(), true, true, overflowPos, null, "inline"))
+            {
+                assertThat(list.nextPosting()).isEqualTo(7);
+                assertThatThrownBy(list::positions).isInstanceOf(CorruptIndexException.class);
+            }
         }
 
         IndexContext ctx = SAITester.createIndexContext("pos_idx", UTF8Type.instance);
         Descriptor sstable = new Descriptor(new File(tempFolder.newFolder()), "ks", "tbl", new SequenceBasedSSTableId(1));
         IndexComponents.ForWrite components = IndexDescriptor.empty(sstable, SAITester.EMPTY_COMPARATOR).newPerIndexComponentsForWrite(ctx);
         int[][] positions = new int[2401][];
-        long start, footer;
+        long start, footer, postingsPages;
+        int dirLen;
         try (V10IndexOutputs outputs = new V10IndexOutputs(components);
-             V10PostingsWriter writer = new V10PostingsWriter(outputs.postingsOutput(), outputs.version(), true, true))
+             V10PostingsWriter writer = new V10PostingsWriter(outputs.postingsOutput(), outputs::positionsOutput, outputs.version(), true))
         {
-            writer.startList();
+            writer.startList(true);
             for (int i = 0; i < positions.length; i++)
             {
                 if (i < 128)
@@ -392,15 +407,19 @@ public class V10PostingsTest
             writer.finishList();
             start = writer.lastBlocksStart();
             footer = writer.lastFooterOffset();
+            dirLen = writer.lastDirLen();
             writer.complete();
             outputs.finish();
+            postingsPages = outputs.postingsLength() >>> PageChecksums.PAGE_SHIFT;
         }
         File file = components.get(IndexComponentType.POSTING_LISTS).file();
+        File posFile = components.get(IndexComponentType.POSTING_POSITIONS).file();
         File crcFile = components.get(IndexComponentType.PAGE_CHECKSUMS).file();
         for (boolean mmap : new boolean[]{ false, true })
         {
             try (FileHandle handle = openChecked(file, crcFile, 0L, mmap, 4096, null);
-                 PostingList list = V10PostingList.openExternal(handle, start, footer, positions.length, true, true, null))
+                 FileHandle posHandle = openChecked(posFile, crcFile, postingsPages, mmap, 4096, null);
+                 PostingList list = V10PostingList.openExternal(handle, posHandle, start, footer, positions.length, dirLen, true, true, true, null))
             {
                 for (int i : new int[]{ 0, 120, 127, 128, 134, 255, 256, 300, 384, 410, 512, 1271, 2300, 2400 })
                 {
@@ -422,32 +441,429 @@ public class V10PostingsTest
         int[] positions = new int[3 * PageChecksums.PAGE_BYTES];
         for (int i = 0; i < positions.length; i++)
             positions[i] = i + 1;
-        long start, footer;
+        long start, footer, postingsPages;
+        int dirLen;
         try (V10IndexOutputs outputs = new V10IndexOutputs(components);
-             V10PostingsWriter writer = new V10PostingsWriter(outputs.postingsOutput(), outputs.version(), true, true))
+             V10PostingsWriter writer = new V10PostingsWriter(outputs.postingsOutput(), outputs::positionsOutput, outputs.version(), true))
         {
-            writer.startList();
+            writer.startList(true);
             writer.addRow(7, positions.length, positions);
             writer.finishList();
             start = writer.lastBlocksStart();
             footer = writer.lastFooterOffset();
+            dirLen = writer.lastDirLen();
             writer.complete();
             outputs.finish();
+            postingsPages = outputs.postingsLength() >>> PageChecksums.PAGE_SHIFT;
         }
 
-        // Only position deltas occupy the second page of this single-row list.
+        // Corrupt a page in POSTING_POSITIONS; reading rows/freqs from POSTING_LISTS never touches it.
         File file = components.get(IndexComponentType.POSTING_LISTS).file();
+        File posFile = components.get(IndexComponentType.POSTING_POSITIONS).file();
         File crcFile = components.get(IndexComponentType.PAGE_CHECKSUMS).file();
-        byte[] bytes = java.nio.file.Files.readAllBytes(file.toPath());
+        byte[] bytes = java.nio.file.Files.readAllBytes(posFile.toPath());
         bytes[PageChecksums.PAGE_BYTES + 1] ^= 1;
         Path damaged = tempFolder.newFile("positions.db").toPath();
         java.nio.file.Files.write(damaged, bytes);
-        try (FileHandle handle = openChecked(new File(damaged), crcFile, 0L, false, 4096, null);
-             PostingList list = V10PostingList.openExternal(handle, start, footer, 1, true, true, null))
+        try (FileHandle handle = openChecked(file, crcFile, 0L, false, 4096, null);
+             FileHandle posHandle = openChecked(new File(damaged), crcFile, postingsPages, false, 4096, null);
+             PostingList list = V10PostingList.openExternal(handle, posHandle, start, footer, 1, dirLen, true, true, true, null))
         {
             assertThat(list.nextPosting()).isEqualTo(7);
             assertThat(list.frequency()).isEqualTo(positions.length);
             assertThatThrownBy(list::positions).isInstanceOf(CorruptSSTableException.class);
+        }
+    }
+
+    @Test
+    public void testPositionCountMismatchThrowsIllegalArgumentException() throws IOException
+    {
+        IndexContext ctx = SAITester.createIndexContext("pos_inv_idx", UTF8Type.instance);
+        Descriptor sstable = new Descriptor(new File(tempFolder.newFolder()), "ks", "tbl", new SequenceBasedSSTableId(1));
+        IndexComponents.ForWrite components = IndexDescriptor.empty(sstable, SAITester.EMPTY_COMPARATOR).newPerIndexComponentsForWrite(ctx);
+        try (V10IndexOutputs outputs = new V10IndexOutputs(components);
+             V10PostingsWriter writer = new V10PostingsWriter(outputs.postingsOutput(), outputs::positionsOutput, outputs.version(), true);
+             DataOutputBuffer posBuf = new DataOutputBuffer(32))
+        {
+            writer.startList(true);
+            assertThatThrownBy(() -> writer.addRow(1, 2, new int[]{ 5 })).isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> writer.addRow(1, 1, new int[]{ 5, 6 })).isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> writer.addRow(1, 1, null)).isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> writer.addRow(1, 0, new int[0])).isInstanceOf(IllegalArgumentException.class);
+
+            V10PositionsCodec.encodePositions(new int[]{ 1, 5, 9 }, 0, 3, posBuf);
+            byte[] threePos = java.util.Arrays.copyOf(posBuf.getData(), posBuf.getLength());
+            assertThatThrownBy(() -> writer.addRowsWithPositions(new int[]{ 1 }, new int[]{ 2 }, 0, 1,
+                                                                 threePos, new int[]{ 0 }, new int[]{ threePos.length }))
+                .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> writer.addRowsWithPositions(new int[]{ 1 }, new int[]{ 4 }, 0, 1,
+                                                                 threePos, new int[]{ 0 }, new int[]{ threePos.length }))
+                .isInstanceOf(IllegalArgumentException.class);
+
+            byte[] truncatedLeb = new byte[]{ (byte) 0x80 };
+            assertThatThrownBy(() -> writer.addRowsWithPositions(new int[]{ 1 }, new int[]{ 1 }, 0, 1,
+                                                                 truncatedLeb, new int[]{ 0 }, new int[]{ 1 }))
+                .isInstanceOf(IllegalArgumentException.class);
+
+            // Reject >5-byte and 31-bit-overflowing LEB128 varints while accepting Integer.MAX_VALUE.
+            byte[] sixByteVarint = new byte[]{ (byte) 0x80, (byte) 0x80, (byte) 0x80, (byte) 0x80, (byte) 0x80, 0x01 };
+            assertThatThrownBy(() -> V10PositionsCodec.validateSlice(sixByteVarint, 0, sixByteVarint.length, 1))
+                .isInstanceOf(IllegalArgumentException.class);
+            byte[] overflow31Bit = new byte[]{ (byte) 0x80, (byte) 0x80, (byte) 0x80, (byte) 0x80, 0x08 };
+            assertThatThrownBy(() -> V10PositionsCodec.validateSlice(overflow31Bit, 0, overflow31Bit.length, 1))
+                .isInstanceOf(IllegalArgumentException.class);
+            byte[] maxInt31Bit = new byte[]{ (byte) 0xFF, (byte) 0xFF, (byte) 0xFF, (byte) 0xFF, 0x07 };
+            V10PositionsCodec.validateSlice(maxInt31Bit, 0, maxInt31Bit.length, 1);
+
+            // Streaming row finish mismatch latches failed state and refuses subsequent calls.
+            writer.startRow(1, 2);
+            writer.writeRowPositions(threePos, 0, 1);
+            assertThatThrownBy(writer::finishRow).isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> writer.startRow(2, 1)).isInstanceOf(IllegalStateException.class);
+            assertThatThrownBy(writer::finishList).isInstanceOf(IllegalStateException.class);
+            assertThatThrownBy(writer::complete).isInstanceOf(IllegalStateException.class);
+        }
+
+        // Streaming writeRowPositions overflow latches failed state on a fresh writer.
+        Descriptor sstable2 = new Descriptor(new File(tempFolder.newFolder()), "ks", "tbl", new SequenceBasedSSTableId(2));
+        IndexComponents.ForWrite components2 = IndexDescriptor.empty(sstable2, SAITester.EMPTY_COMPARATOR).newPerIndexComponentsForWrite(ctx);
+        try (V10IndexOutputs outputs = new V10IndexOutputs(components2);
+             V10PostingsWriter writer = new V10PostingsWriter(outputs.postingsOutput(), outputs::positionsOutput, outputs.version(), true);
+             DataOutputBuffer posBuf = new DataOutputBuffer(32))
+        {
+            V10PositionsCodec.encodePositions(new int[]{ 1, 5, 9 }, 0, 3, posBuf);
+            byte[] threePos = java.util.Arrays.copyOf(posBuf.getData(), posBuf.getLength());
+            writer.startList(true);
+            writer.startRow(2, 1);
+            assertThatThrownBy(() -> writer.writeRowPositions(threePos, 0, threePos.length))
+                .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(writer::finishRow).isInstanceOf(IllegalStateException.class);
+            assertThatThrownBy(() -> writer.startList(true)).isInstanceOf(IllegalStateException.class);
+        }
+
+        // Out-of-order position after scratch flush (>4 KiB) latches failed state on addRow().
+        Descriptor sstable3 = new Descriptor(new File(tempFolder.newFolder()), "ks", "tbl", new SequenceBasedSSTableId(3));
+        IndexComponents.ForWrite components3 = IndexDescriptor.empty(sstable3, SAITester.EMPTY_COMPARATOR).newPerIndexComponentsForWrite(ctx);
+        try (V10IndexOutputs outputs = new V10IndexOutputs(components3);
+             V10PostingsWriter writer = new V10PostingsWriter(outputs.postingsOutput(), outputs::positionsOutput, outputs.version(), true))
+        {
+            int[] badHuge = new int[5000];
+            for (int i = 0; i < badHuge.length - 1; i++)
+                badHuge[i] = i * 2;
+            badHuge[badHuge.length - 1] = 1; // out of order after >4 KiB scratch flush
+            writer.startList(true);
+            assertThatThrownBy(() -> writer.addRow(1, badHuge.length, badHuge))
+                .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> writer.addRow(2, 1, new int[]{ 0 }))
+                .isInstanceOf(IllegalStateException.class);
+            assertThatThrownBy(writer::finishList).isInstanceOf(IllegalStateException.class);
+        }
+
+        // Negative position also rejects with IllegalArgumentException and latches failed state.
+        Descriptor sstable4 = new Descriptor(new File(tempFolder.newFolder()), "ks", "tbl", new SequenceBasedSSTableId(4));
+        IndexComponents.ForWrite components4 = IndexDescriptor.empty(sstable4, SAITester.EMPTY_COMPARATOR).newPerIndexComponentsForWrite(ctx);
+        try (V10IndexOutputs outputs = new V10IndexOutputs(components4);
+             V10PostingsWriter writer = new V10PostingsWriter(outputs.postingsOutput(), outputs::positionsOutput, outputs.version(), true))
+        {
+            writer.startList(true);
+            assertThatThrownBy(() -> writer.addRow(1, 1, new int[]{ -1 }))
+                .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> writer.addRow(2, 1, new int[]{ 0 }))
+                .isInstanceOf(IllegalStateException.class);
+        }
+
+        // Streaming writeRowPositions rejects >5-byte and >31-bit varints split across chunks and latches failed state.
+        Descriptor sstable5 = new Descriptor(new File(tempFolder.newFolder()), "ks", "tbl", new SequenceBasedSSTableId(5));
+        IndexComponents.ForWrite components5 = IndexDescriptor.empty(sstable5, SAITester.EMPTY_COMPARATOR).newPerIndexComponentsForWrite(ctx);
+        try (V10IndexOutputs outputs = new V10IndexOutputs(components5);
+             V10PostingsWriter writer = new V10PostingsWriter(outputs.postingsOutput(), outputs::positionsOutput, outputs.version(), true))
+        {
+            writer.startList(true);
+            writer.startRow(1, 1);
+            writer.writeRowPositions(new byte[]{ (byte) 0x80, (byte) 0x80, (byte) 0x80 }, 0, 3);
+            assertThatThrownBy(() -> writer.writeRowPositions(new byte[]{ (byte) 0x80, 0x08 }, 0, 2))
+                .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(writer::finishRow).isInstanceOf(IllegalStateException.class);
+        }
+
+        Descriptor sstable6 = new Descriptor(new File(tempFolder.newFolder()), "ks", "tbl", new SequenceBasedSSTableId(6));
+        IndexComponents.ForWrite components6 = IndexDescriptor.empty(sstable6, SAITester.EMPTY_COMPARATOR).newPerIndexComponentsForWrite(ctx);
+        try (V10IndexOutputs outputs = new V10IndexOutputs(components6);
+             V10PostingsWriter writer = new V10PostingsWriter(outputs.postingsOutput(), outputs::positionsOutput, outputs.version(), true))
+        {
+            writer.startList(true);
+            writer.startRow(1, 1);
+            writer.writeRowPositions(new byte[]{ (byte) 0x80, (byte) 0x80, (byte) 0x80 }, 0, 3);
+            assertThatThrownBy(() -> writer.writeRowPositions(new byte[]{ (byte) 0x80, (byte) 0x80, 0x01 }, 0, 3))
+                .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(writer::finishList).isInstanceOf(IllegalStateException.class);
+        }
+    }
+
+    @Test
+    public void testSynonymsAndLargePositionsAcrossChunkedAndStreamingReads() throws IOException
+    {
+        IndexContext ctx = SAITester.createIndexContext("pos_syn_idx", UTF8Type.instance);
+        Descriptor sstable = new Descriptor(new File(tempFolder.newFolder()), "ks", "tbl", new SequenceBasedSSTableId(1));
+        IndexComponents.ForWrite components = IndexDescriptor.empty(sstable, SAITester.EMPTY_COMPARATOR).newPerIndexComponentsForWrite(ctx);
+
+        int count = 300;
+        int[][] expected = new int[count][];
+        for (int i = 0; i < count; i++)
+        {
+            if (i % 5 == 0)
+                expected[i] = new int[]{ 0, 0, 0, 12, 12, 30_000_000, 30_000_000, Integer.MAX_VALUE - 5, Integer.MAX_VALUE };
+            else if (i % 3 == 0)
+                expected[i] = new int[]{ 35_000_000 + i };
+            else
+                expected[i] = new int[]{ i, i, i + 128, i + 16384 };
+        }
+
+        long start, footer, postingsPages;
+        int dirLen;
+        try (V10IndexOutputs outputs = new V10IndexOutputs(components);
+             V10PostingsWriter writer = new V10PostingsWriter(outputs.postingsOutput(), outputs::positionsOutput, outputs.version(), true))
+        {
+            writer.startList(true);
+            for (int i = 0; i < count; i++)
+                writer.addRow(i * 3, expected[i].length, expected[i]);
+            writer.finishList();
+            start = writer.lastBlocksStart();
+            footer = writer.lastFooterOffset();
+            dirLen = writer.lastDirLen();
+            writer.complete();
+            outputs.finish();
+            postingsPages = outputs.postingsLength() >>> PageChecksums.PAGE_SHIFT;
+        }
+
+        File file = components.get(IndexComponentType.POSTING_LISTS).file();
+        File posFile = components.get(IndexComponentType.POSTING_POSITIONS).file();
+        File crcFile = components.get(IndexComponentType.PAGE_CHECKSUMS).file();
+
+        try (FileHandle handle = openChecked(file, crcFile, 0L, false, 4096, null);
+             FileHandle posHandle = openChecked(posFile, crcFile, postingsPages, false, 4096, null);
+             V10PostingList list = V10PostingList.openExternal(handle, posHandle, start, footer, count, dirLen, true, true, true, null))
+        {
+            int[] reusable = new int[16];
+            for (int i = 0; i < count; i++)
+            {
+                assertThat(list.nextPosting()).isEqualTo(i * 3);
+                if (i % 3 == 0)
+                {
+                    int n = list.readPositions(reusable);
+                    assertThat(n).isEqualTo(expected[i].length);
+                    assertThat(java.util.Arrays.copyOf(reusable, n)).containsExactly(expected[i]);
+                }
+                else if (i % 3 == 1)
+                {
+                    // Chunked streaming reads
+                    int[] got = new int[expected[i].length];
+                    int[] chunk = new int[2];
+                    int off = 0;
+                    int r;
+                    while ((r = list.readPositions(chunk, 0, chunk.length)) > 0)
+                    {
+                        System.arraycopy(chunk, 0, got, off, r);
+                        off += r;
+                    }
+                    assertThat(off).isEqualTo(expected[i].length);
+                    assertThat(got).containsExactly(expected[i]);
+                }
+                else
+                {
+                    // Single-position nextPosition() streaming
+                    int[] got = new int[expected[i].length];
+                    int idx = 0;
+                    int p;
+                    while ((p = list.nextPosition()) >= 0)
+                        got[idx++] = p;
+                    assertThat(idx).isEqualTo(expected[i].length);
+                    assertThat(got).containsExactly(expected[i]);
+                }
+            }
+            assertThat(list.nextPosting()).isEqualTo(PostingList.END_OF_STREAM);
+        }
+    }
+
+    @Test
+    public void testTwoMillionOccurrenceRowStreamingAndMidSkipAbort() throws IOException
+    {
+        IndexContext ctx = SAITester.createIndexContext("pos_2m_idx", UTF8Type.instance);
+        Descriptor sstable = new Descriptor(new File(tempFolder.newFolder()), "ks", "tbl", new SequenceBasedSSTableId(1));
+        IndexComponents.ForWrite components = IndexDescriptor.empty(sstable, SAITester.EMPTY_COMPARATOR).newPerIndexComponentsForWrite(ctx);
+
+        int hugeFreq = 2_000_000;
+        int[] row1Expected = new int[]{ 10, 200, 5000 };
+        long start, footer, postingsPages;
+        int dirLen;
+        long expectedRow0Bytes = 0L;
+
+        try (V10IndexOutputs outputs = new V10IndexOutputs(components);
+             V10PostingsWriter writer = new V10PostingsWriter(outputs.postingsOutput(), outputs::positionsOutput, outputs.version(), true))
+        {
+            writer.startList(true);
+            writer.startRow(0, hugeFreq);
+            // Stream 2M occurrences in 8 KiB LEB128 chunks (positions 0, 1, 2, ... -> delta 0 then delta 1)
+            byte[] chunk = new byte[8192];
+            int remaining = hugeFreq;
+            boolean first = true;
+            while (remaining > 0)
+            {
+                int take = Math.min(remaining, chunk.length);
+                java.util.Arrays.fill(chunk, 0, take, (byte) 1);
+                if (first)
+                {
+                    chunk[0] = 0;
+                    first = false;
+                }
+                writer.writeRowPositions(chunk, 0, take);
+                expectedRow0Bytes += take;
+                remaining -= take;
+            }
+            writer.finishRow();
+            writer.addRow(1, row1Expected.length, row1Expected);
+            writer.finishList();
+            start = writer.lastBlocksStart();
+            footer = writer.lastFooterOffset();
+            dirLen = writer.lastDirLen();
+            writer.complete();
+            outputs.finish();
+            postingsPages = outputs.postingsLength() >>> PageChecksums.PAGE_SHIFT;
+        }
+
+        File file = components.get(IndexComponentType.POSTING_LISTS).file();
+        File posFile = components.get(IndexComponentType.POSTING_POSITIONS).file();
+        File crcFile = components.get(IndexComponentType.PAGE_CHECKSUMS).file();
+
+        try (FileHandle handle = openChecked(file, crcFile, 0L, false, 4096, null);
+             FileHandle posHandle = openChecked(posFile, crcFile, postingsPages, false, 4096, null))
+        {
+            // 1. Stream all 2M positions of row 0 in bounded 4096-int chunks, then read row 1.
+            try (V10PostingList list = V10PostingList.openExternal(handle, posHandle, start, footer, 2, dirLen, true, true, true, null))
+            {
+                assertThat(list.nextPosting()).isEqualTo(0);
+                assertThat(list.frequency()).isEqualTo(hugeFreq);
+                int[] buf = new int[4096];
+                int seen = 0;
+                int n;
+                while ((n = list.readPositions(buf, 0, buf.length)) > 0)
+                {
+                    assertThat(buf[0]).isEqualTo(seen);
+                    assertThat(buf[n - 1]).isEqualTo(seen + n - 1);
+                    seen += n;
+                }
+                assertThat(seen).isEqualTo(hugeFreq);
+                assertThat(list.nextPosting()).isEqualTo(1);
+                assertThat(list.positions()).containsExactly(row1Expected);
+            }
+
+            // 2. Abort mid-skip via byte budget while skipping row 0 to reach row 1.
+            try (V10PostingList list = V10PostingList.openExternal(handle, posHandle, start, footer, 2, dirLen, true, true, true, null))
+            {
+                list.setPositionCheck(null, 32_768L);
+                assertThat(list.advance(1)).isEqualTo(1);
+                assertThatThrownBy(list::positions).isInstanceOf(AbortedOperationException.class);
+                assertThat(list.positionBytesSkipped()).isEqualTo(32_768L);
+            }
+
+            // 3. Abort mid-skip via callback (simulating QueryContext cancellation) inside the SWAR loop.
+            try (V10PostingList list = V10PostingList.openExternal(handle, posHandle, start, footer, 2, dirLen, true, true, true, null))
+            {
+                AtomicInteger checks = new AtomicInteger();
+                list.setPositionCheck(() -> {
+                    if (checks.incrementAndGet() >= 5)
+                        throw new AbortedOperationException();
+                }, Long.MAX_VALUE);
+                assertThat(list.advance(1)).isEqualTo(1);
+                assertThatThrownBy(list::positions).isInstanceOf(AbortedOperationException.class);
+                assertThat(list.positionBytesSkipped()).isGreaterThan(0L).isLessThan(expectedRow0Bytes / 10L);
+            }
+
+            // 4. Full SWAR skip over 2M occurrences succeeds and lands cleanly on row 1.
+            try (V10PostingList list = V10PostingList.openExternal(handle, posHandle, start, footer, 2, dirLen, true, true, true, null))
+            {
+                assertThat(list.advance(1)).isEqualTo(1);
+                assertThat(list.positions()).containsExactly(row1Expected);
+                assertThat(list.positionBytesSkipped()).isEqualTo(expectedRow0Bytes);
+            }
+        }
+    }
+
+    @Test
+    public void testPositionBlockRangeDoesNotTouchPositionsFileAndBoundsCorruptionNamesFile() throws IOException
+    {
+        IndexContext ctx = SAITester.createIndexContext("pos_range_idx", UTF8Type.instance);
+        Descriptor sstable = new Descriptor(new File(tempFolder.newFolder()), "ks", "tbl", new SequenceBasedSSTableId(1));
+        IndexComponents.ForWrite components = IndexDescriptor.empty(sstable, SAITester.EMPTY_COMPARATOR).newPerIndexComponentsForWrite(ctx);
+
+        int count = 400;
+        long start, footer, postingsPages;
+        int dirLen;
+        try (V10IndexOutputs outputs = new V10IndexOutputs(components);
+             V10PostingsWriter writer = new V10PostingsWriter(outputs.postingsOutput(), outputs::positionsOutput, outputs.version(), true))
+        {
+            writer.startList(true);
+            for (int i = 0; i < count; i++)
+                writer.addRow(i, 2, new int[]{ i, i + 10 });
+            writer.finishList();
+            start = writer.lastBlocksStart();
+            footer = writer.lastFooterOffset();
+            dirLen = writer.lastDirLen();
+            writer.complete();
+            outputs.finish();
+            postingsPages = outputs.postingsLength() >>> PageChecksums.PAGE_SHIFT;
+        }
+
+        File file = components.get(IndexComponentType.POSTING_LISTS).file();
+        File posFile = components.get(IndexComponentType.POSTING_POSITIONS).file();
+        File crcFile = components.get(IndexComponentType.PAGE_CHECKSUMS).file();
+
+        // Corrupt the first page of POSTING_POSITIONS; positionBlockRange() must still succeed without reading it.
+        byte[] corruptedPos = java.nio.file.Files.readAllBytes(posFile.toPath());
+        corruptedPos[100] ^= 0xFF;
+        Path badPosPath = tempFolder.newFile("corrupt_positions.db").toPath();
+        java.nio.file.Files.write(badPosPath, corruptedPos);
+
+        try (FileHandle handle = openChecked(file, crcFile, 0L, false, 4096, null);
+             FileHandle badPosHandle = openChecked(new File(badPosPath), crcFile, postingsPages, false, 4096, null);
+             V10PostingList list = V10PostingList.openExternal(handle, badPosHandle, start, footer, count, dirLen, true, true, true, null))
+        {
+            long[] range0 = new long[2];
+            assertThat(list.advance(0)).isEqualTo(0);
+            assertThat(list.positionBlockRange(range0)).isTrue();
+            assertThat(range0[1]).isGreaterThan(range0[0]);
+
+            long[] range2 = new long[2];
+            assertThat(list.advance(300)).isEqualTo(300);
+            assertThat(list.positionBlockRange(range2)).isTrue();
+            assertThat(range2[0]).isGreaterThan(range0[1]);
+            assertThat(range2[1]).isGreaterThan(range2[0]);
+        }
+
+        // Truncate POSTING_POSITIONS so block ranges extend past EOF -> CorruptIndexException naming the file.
+        Path truncPosPath = tempFolder.newFile("truncated_positions.db").toPath();
+        java.nio.file.Files.write(truncPosPath, new byte[64]);
+        try (FileHandle handle = openChecked(file, crcFile, 0L, false, 4096, null);
+             FileHandle truncPosHandle = new FileHandle.Builder(new File(truncPosPath)).order(ByteOrder.BIG_ENDIAN).complete();
+             V10PostingList list = V10PostingList.openExternal(handle, truncPosHandle, start, footer, count, dirLen, true, true, true, null))
+        {
+            assertThat(list.advance(0)).isEqualTo(0);
+            assertThatThrownBy(list::positions)
+                .isInstanceOf(CorruptIndexException.class)
+                .hasMessageContaining(truncPosPath.toString());
+        }
+
+        // Missing positions handle when external descriptor claims positions must name POSTING_POSITIONS.
+        try (FileHandle handle = openChecked(file, crcFile, 0L, false, 4096, null))
+        {
+            assertThatThrownBy(() -> V10PostingList.openExternal(handle, null, posFile.path(), start, footer, count, dirLen,
+                                                                 true, true, true, null))
+                .isInstanceOf(CorruptIndexException.class)
+                .hasMessageContaining(posFile.path());
+            // Negative on-disk dirLen must be rejected.
+            assertThatThrownBy(() -> V10PostingList.openExternal(handle, null, posFile.path(), start, footer, count, -1,
+                                                                 true, false, false, null))
+                .isInstanceOf(CorruptIndexException.class);
         }
     }
 

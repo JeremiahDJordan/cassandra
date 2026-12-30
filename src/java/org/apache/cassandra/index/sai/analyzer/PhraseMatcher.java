@@ -24,6 +24,9 @@ import org.agrona.collections.IntArrayList;
  */
 public final class PhraseMatcher
 {
+    /** Position gap separating adjacent values in multi-value fields. */
+    public static final int MULTI_VALUE_POSITION_GAP = 256;
+
     private final int slop;
     private final IntArrayList termIds = new IntArrayList();
     private final IntArrayList offsets = new IntArrayList();
@@ -35,6 +38,25 @@ public final class PhraseMatcher
     public PhraseMatcher(int slop)
     {
         this.slop = slop;
+    }
+
+    public int slop()
+    {
+        return slop;
+    }
+
+    public int phraseSpan()
+    {
+        return offsets.isEmpty() ? 0 : offsets.getInt(offsets.size() - 1);
+    }
+
+    /**
+     * Returns whether {@code phraseSpan + slop >= MULTI_VALUE_POSITION_GAP}, in which case positions
+     * alone cannot rule out cross-element matches and the caller must verify against the source text.
+     */
+    public boolean exceedsMultiValueGap()
+    {
+        return (long) phraseSpan() + slop >= MULTI_VALUE_POSITION_GAP;
     }
 
     /**
@@ -64,6 +86,19 @@ public final class PhraseMatcher
      */
     public boolean matches(int[][] positions)
     {
+        int[] counts = new int[positions.length];
+        for (int i = 0; i < positions.length; i++)
+            counts[i] = positions[i].length;
+        return matches(positions, counts);
+    }
+
+    /**
+     * Reusable-buffer overload of {@link #matches(int[][])} reading only {@code positions[t][0..counts[t])}.
+     */
+    public boolean matches(int[][] positions, int[] counts)
+    {
+        if (termIds.isEmpty())
+            return false;
         // Each token takes its earliest occurrence from the start on. If that is too far from the start, all starts
         // fail until it's within the slop, so the start and the cursors only move forward. Earlier tokens only need
         // rechecking when one of them falls behind the new start. Without slop this looks for a start that all tokens
@@ -75,7 +110,11 @@ public final class PhraseMatcher
         int i = 0;
         while (i < cursors.length)
         {
-            int[] occurrences = positions[termIds.getInt(i)];
+            int termId = termIds.getInt(i);
+            int count = counts[termId];
+            if (cursors[i] >= count)
+                return false;
+            int[] occurrences = positions[termId];
             int offset = offsets.getInt(i);
             long minimum = start + offset;
             int previous = repeated.getInt(i);
@@ -84,7 +123,7 @@ public final class PhraseMatcher
             while (occurrences[cursors[i]] < minimum)
             {
                 cursors[i]++;
-                if (cursors[i] == occurrences.length)
+                if (cursors[i] == count)
                     return false;
             }
             long shift = (long) occurrences[cursors[i]] - offset;

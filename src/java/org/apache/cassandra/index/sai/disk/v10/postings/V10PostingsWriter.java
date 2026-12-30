@@ -37,9 +37,11 @@ import org.apache.cassandra.utils.vint.VIntCoding;
  * <p>
  * Full 128-row blocks fuse the block type and PFOR-128 header into 1 byte (with implicit
  * {@code minDelta == 1} flag), delta-VInt encode {@code firstRowId} from the previous block's max
- * row ID, and encode optional term frequencies with 1-byte {@code ALL_ONE} or PFOR-128. Lists
- * exceeding 128 rows emit a compact factor-8 grouped delta-VInt skip directory at {@code footerOffset}
- * with optional Pareto-skyline BM25 impacts and multi-level coarse skip nodes.
+ * row ID, and encode optional term frequencies with 1-byte {@code ALL_ONE} or PFOR-128 without
+ * interleaved position bytes. Optional LEB128 delta-encoded positions stream in a single O(1)-memory
+ * pass to the separate {@code POSTING_POSITIONS} component, with per-block byte lengths appended at
+ * the end of the skip directory (or a compact {@code [posSectionStart, posBlockLen]} footer for
+ * 1-block external lists).
  */
 @NotThreadSafe
 public final class V10PostingsWriter implements Closeable
@@ -47,6 +49,7 @@ public final class V10PostingsWriter implements Closeable
     public static final int BP128_SIZE = Bp128.BLOCK_SIZE;
     public static final int MAX_INLINE_ROWS = 255;
     public static final int MAX_INLINE_BYTES = 256;
+    public static final int MAX_INLINE_POSITIONS_BYTES = 256;
     public static final int MAX_DENSE_NORM_ROWS = 16_000_000;
 
     // External tail-block sentinel (impossible as a PFOR-128 header because bw=31 has 0 exceptions)
@@ -57,9 +60,6 @@ public final class V10PostingsWriter implements Closeable
     public static final int DIR_FLAG_HAS_IMPACTS = 1 << 1;
     public static final int DIR_FLAG_HAS_MULTI_LEVEL = 1 << 2;
     public static final int DIR_FLAG_HAS_POSITIONS = 1 << 3;
-
-    // Also marks inline and single-block lists, which have no directory.
-    static final int FREQ_HAS_POSITIONS = 0x80;
 
     // External frequency modes (immediately after row payload when payloadLen > 0)
     public static final int FREQ_MODE_ALL_ONE = 0;
@@ -74,17 +74,29 @@ public final class V10PostingsWriter implements Closeable
     public static final int INLINE_FREQ_VINT = 2;
     public static final int INLINE_FREQ_SPARSE = 3;
 
+    /** Lazily provides the optional {@code POSTING_POSITIONS} output on first external position write. */
+    @FunctionalInterface
+    public interface PositionsOutputProvider
+    {
+        PageChecksums.Output get() throws IOException;
+    }
+
     private final PageChecksums.Output out;
+    @Nullable
+    private final PositionsOutputProvider positionsOutputProvider;
     private final Version version;
     private final long startOffset;
     private final boolean writeFrequencies;
+
+    @Nullable
+    private PageChecksums.Output posOut;
+    private long positionsStartOffset = -1L;
 
     // Constant-space 128-row staging buffers; frequency buffers allocated only on scoring writers
     private final int[] blockRows = new int[BP128_SIZE];
     @Nullable
     private final int[] blockFreqs;
     private int stagedLen = 0;
-    private final int[][] blockPositions;
 
     private final int[] deltaScratch = new int[BP128_SIZE];
     private final int[] lowScratch = new int[BP128_SIZE];
@@ -96,16 +108,39 @@ public final class V10PostingsWriter implements Closeable
     @Nullable
     private final DataOutputBuffer freqBuf;
     private final DataOutputBuffer blockBuf = new DataOutputBuffer(1024);
+    @Nullable
+    private byte[] posEncodeScratch;
 
     // Active streaming list state
+    private boolean listHasPositions;
     private long blocksStartPos;
     private long lastFooterPos;
     private long lastListEndPos = -1L;
+    private int lastDirLen = 0;
     private int listRowCount;
     private int prevRowId;
     private int prevBlockMaxRowId = -1;
     private long prevBlockStartRel = 0L;
     private int blockCount = 0;
+
+    // Active streaming single-row position write state (for rows exceeding one chunk)
+    private boolean streamingRowActive;
+    private int streamingRowId;
+    private int streamingRowExpectedFreq;
+    private int streamingRowSeenPositions;
+    private int streamingRowVarintBytes;
+    private boolean streamingRowLastTerminated;
+    private boolean failed;
+
+    // Per-list external positions tracking
+    private long posSectionStart = -1L;
+    private long curBlockPosBytes = 0L;
+    private long firstBlockPosLen = 0L;
+    private long prevPosBlockEndRel = 0L;
+    private long[] groupFirstPosRels = new long[16];
+    private int[] groupPosDataOffsets = new int[16];
+    private int posGroupCount = 0;
+    private final DataOutputBuffer posGroupDataBuf = new DataOutputBuffer(256);
 
     // Factor-8 grouped Level-0 skip + impact directory buffers
     private int[] groupMaxRowIds = new int[16];
@@ -140,13 +175,16 @@ public final class V10PostingsWriter implements Closeable
 
     public V10PostingsWriter(PageChecksums.Output out, Version version, boolean writeFrequencies) throws IOException
     {
-        this(out, version, writeFrequencies, false);
+        this(out, null, version, writeFrequencies);
     }
 
-    public V10PostingsWriter(PageChecksums.Output out, Version version, boolean writeFrequencies, boolean writePositions) throws IOException
+    public V10PostingsWriter(PageChecksums.Output out,
+                             @Nullable PositionsOutputProvider positionsOutputProvider,
+                             Version version,
+                             boolean writeFrequencies) throws IOException
     {
-        this.blockPositions = writePositions ? new int[BP128_SIZE][] : null;
         this.out = out;
+        this.positionsOutputProvider = positionsOutputProvider;
         this.version = version;
         this.startOffset = out.position();
         assert (startOffset & PageChecksums.PAGE_MASK) == 0L : "Unaligned postings segment start: " + startOffset;
@@ -171,6 +209,22 @@ public final class V10PostingsWriter implements Closeable
             SAICodecUtils.writeHeader(SAICodecUtils.toLuceneOutput(out), version);
     }
 
+    private void ensurePositionsOutput() throws IOException
+    {
+        if (posOut == null)
+        {
+            if (positionsOutputProvider == null)
+                throw new IllegalStateException("No positions output configured on V10PostingsWriter");
+            posOut = positionsOutputProvider.get();
+            positionsStartOffset = posOut.position();
+            assert (positionsStartOffset & PageChecksums.PAGE_MASK) == 0L : "Unaligned positions segment start: " + positionsStartOffset;
+            if (positionsStartOffset == 0L)
+                SAICodecUtils.writeHeader(SAICodecUtils.toLuceneOutput(posOut), version);
+        }
+        if (posSectionStart < 0L)
+            posSectionStart = posOut.position();
+    }
+
     public long getStartOffset()
     {
         return startOffset;
@@ -179,6 +233,21 @@ public final class V10PostingsWriter implements Closeable
     public long getFilePointer()
     {
         return out.position();
+    }
+
+    public boolean hasWrittenPositions()
+    {
+        return posOut != null;
+    }
+
+    public long positionsStartOffset()
+    {
+        return positionsStartOffset;
+    }
+
+    public long positionsFilePointer()
+    {
+        return posOut == null ? 0L : posOut.position();
     }
 
     public long lastBlocksStart()
@@ -198,6 +267,16 @@ public final class V10PostingsWriter implements Closeable
     public long lastListEndOffset()
     {
         return lastListEndPos;
+    }
+
+    public int lastDirLen()
+    {
+        return lastDirLen;
+    }
+
+    public boolean lastListHasPositions()
+    {
+        return listHasPositions;
     }
 
     public int lastRowCount()
@@ -330,8 +409,30 @@ public final class V10PostingsWriter implements Closeable
         return len == sparseDocLengths.missingValue() ? 0 : V10Bm25Impacts.encodeNorm(len);
     }
 
+    private void checkNotFailed()
+    {
+        if (failed)
+            throw new IllegalStateException("V10PostingsWriter is in a failed state after an earlier error");
+    }
+
     public void startList()
     {
+        startList(false);
+    }
+
+    public void startList(boolean hasPositions)
+    {
+        checkNotFailed();
+        if (streamingRowActive)
+            throw new IllegalStateException("finishRow() must be called before startList()");
+        if (hasPositions)
+        {
+            if (!writeFrequencies)
+                throw new IllegalArgumentException("Token positions require term frequencies");
+            if (positionsOutputProvider == null)
+                throw new IllegalStateException("No positions output configured on V10PostingsWriter");
+        }
+        listHasPositions = hasPositions;
         stagedLen = 0;
         listRowCount = 0;
         prevRowId = -1;
@@ -342,6 +443,13 @@ public final class V10PostingsWriter implements Closeable
         level0GroupDataBuf.clear();
         blocksStartPos = -1L;
         lastFooterPos = -1L;
+        lastDirLen = 0;
+        posSectionStart = -1L;
+        curBlockPosBytes = 0L;
+        firstBlockPosLen = 0L;
+        prevPosBlockEndRel = 0L;
+        posGroupCount = 0;
+        posGroupDataBuf.clear();
         if (blockPareto != null)
         {
             blockPareto.reset();
@@ -358,14 +466,17 @@ public final class V10PostingsWriter implements Closeable
 
     public void addRows(int[] rowIds, @Nullable int[] freqs, int from, int count) throws IOException
     {
+        checkNotFailed();
+        if (streamingRowActive)
+            throw new IllegalStateException("finishRow() must be called before addRows()");
+        if (listHasPositions)
+            throw new IllegalStateException("List was started with positions; use addRowsWithPositions()");
         if (from < 0 || count < 0 || from > rowIds.length - count)
             throw new IllegalArgumentException("Invalid slice [" + from + ", " + count + ") for rowIds length " + rowIds.length);
         if (writeFrequencies && freqs != null && from > freqs.length - count)
             throw new IllegalArgumentException("Invalid slice [" + from + ", " + count + ") for freqs length " + freqs.length);
         if (count == 0)
             return;
-        if (blockPositions != null)
-            throw new IllegalArgumentException("Expected one position per occurrence");
 
         int end = from + count;
         int checkPrev = prevRowId;
@@ -393,6 +504,8 @@ public final class V10PostingsWriter implements Closeable
             if (writeFrequencies)
             {
                 int freq = freqs != null ? freqs[i] : 1;
+                if (freq <= 0)
+                    throw new IllegalArgumentException("Frequency must be positive: " + freq);
                 blockFreqs[stagedLen] = freq;
                 if (hasNorms)
                     blockPareto.add(freq, encodedNormFor(rowId));
@@ -406,6 +519,168 @@ public final class V10PostingsWriter implements Closeable
         }
     }
 
+    /**
+     * Appends strictly ascending rows with pre-encoded LEB128 position slices in
+     * {@code posBytes[posOffsets[i] .. posOffsets[i] + posLengths[i])}, streaming position bytes
+     * directly to {@code POSTING_POSITIONS} in O(1) memory.
+     */
+    public void addRowsWithPositions(int[] rowIds,
+                                     int[] freqs,
+                                     int from,
+                                     int count,
+                                     byte[] posBytes,
+                                     int[] posOffsets,
+                                     int[] posLengths) throws IOException
+    {
+        checkNotFailed();
+        if (streamingRowActive)
+            throw new IllegalStateException("finishRow() must be called before addRowsWithPositions()");
+        if (!listHasPositions)
+            throw new IllegalStateException("List was started without positions; call startList(true)");
+        if (freqs == null || posBytes == null || posOffsets == null || posLengths == null)
+            throw new IllegalArgumentException("Frequencies and position slices are required");
+        if (from < 0 || count < 0 || from > rowIds.length - count || from > freqs.length - count
+            || from > posOffsets.length - count || from > posLengths.length - count)
+        {
+            throw new IllegalArgumentException("Invalid slice [" + from + ", " + count + ") for row/position arrays");
+        }
+        if (count == 0)
+            return;
+
+        int end = from + count;
+        int prev = prevRowId;
+        for (int i = from; i < end; i++)
+        {
+            int rowId = rowIds[i];
+            if (rowId < 0)
+                throw new IllegalArgumentException("Negative rowId: " + rowId);
+            if (rowId == Integer.MAX_VALUE)
+                throw new IllegalArgumentException("Reserved rowId: " + rowId);
+            if (rowId <= prev)
+                throw new IllegalArgumentException("Row IDs must be strictly ascending: prev=" + prev + ", cur=" + rowId);
+            V10PositionsCodec.validateSlice(posBytes, posOffsets[i], posLengths[i], freqs[i]);
+            prev = rowId;
+        }
+
+        ensurePositionsOutput();
+        try
+        {
+            for (int i = from; i < end; i++)
+            {
+                int rowId = rowIds[i];
+                int freq = freqs[i];
+                int pOff = posOffsets[i];
+                int pLen = posLengths[i];
+                posOut.write(posBytes, pOff, pLen);
+                curBlockPosBytes += pLen;
+                stageRow(rowId, freq);
+            }
+        }
+        catch (Throwable t)
+        {
+            failed = true;
+            throw t;
+        }
+    }
+
+    /**
+     * Begins streaming one row whose LEB128 position bytes arrive in multiple chunks via
+     * {@link #writeRowPositions(byte[], int, int)} and finalize with {@link #finishRow()}.
+     */
+    public void startRow(int rowId, int freq) throws IOException
+    {
+        checkNotFailed();
+        if (streamingRowActive)
+            throw new IllegalStateException("A streaming row is already active; call finishRow() first");
+        if (!listHasPositions)
+            throw new IllegalStateException("Streaming row positions require startList(true)");
+        if (rowId < 0)
+            throw new IllegalArgumentException("Negative rowId: " + rowId);
+        if (rowId == Integer.MAX_VALUE)
+            throw new IllegalArgumentException("Reserved rowId: " + rowId);
+        if (rowId <= prevRowId)
+            throw new IllegalArgumentException("Row IDs must be strictly ascending: prev=" + prevRowId + ", cur=" + rowId);
+        if (freq <= 0)
+            throw new IllegalArgumentException("Frequency must be positive: " + freq);
+
+        ensurePositionsOutput();
+        streamingRowActive = true;
+        streamingRowId = rowId;
+        streamingRowExpectedFreq = freq;
+        streamingRowSeenPositions = 0;
+        streamingRowVarintBytes = 0;
+        streamingRowLastTerminated = false;
+    }
+
+    /**
+     * Streams a chunk of LEB128 position bytes for the active row started with {@link #startRow(int, int)}.
+     */
+    public void writeRowPositions(byte[] posBytes, int off, int len) throws IOException
+    {
+        checkNotFailed();
+        if (!streamingRowActive)
+            throw new IllegalStateException("No active streaming row; call startRow() first");
+        if (posBytes == null || off < 0 || len < 0 || off > posBytes.length - len)
+        {
+            failed = true;
+            throw new IllegalArgumentException("Invalid position chunk [" + off + ", " + len + ")");
+        }
+        if (len == 0)
+            return;
+
+        long validated;
+        try
+        {
+            validated = V10PositionsCodec.validateChunk(posBytes, off, len, streamingRowVarintBytes);
+        }
+        catch (IllegalArgumentException e)
+        {
+            failed = true;
+            throw e;
+        }
+        int terms = (int) (validated >>> 32);
+        int trailingVarintBytes = (int) validated;
+        if (streamingRowSeenPositions + terms > streamingRowExpectedFreq)
+        {
+            failed = true;
+            throw new IllegalArgumentException("Position count exceeds frequency for row " + streamingRowId
+                                               + ": expected " + streamingRowExpectedFreq
+                                               + ", saw " + (streamingRowSeenPositions + terms));
+        }
+        try
+        {
+            posOut.write(posBytes, off, len);
+        }
+        catch (Throwable t)
+        {
+            failed = true;
+            throw t;
+        }
+        curBlockPosBytes += len;
+        streamingRowSeenPositions += terms;
+        streamingRowVarintBytes = trailingVarintBytes;
+        streamingRowLastTerminated = trailingVarintBytes == 0;
+    }
+
+    /**
+     * Finalizes the active streaming row, verifying {@code positionCount == freq}.
+     */
+    public void finishRow() throws IOException
+    {
+        checkNotFailed();
+        if (!streamingRowActive)
+            throw new IllegalStateException("No active streaming row; call startRow() first");
+        streamingRowActive = false;
+        if (!streamingRowLastTerminated || streamingRowSeenPositions != streamingRowExpectedFreq)
+        {
+            failed = true;
+            throw new IllegalArgumentException("Position count mismatch for row " + streamingRowId
+                                               + ": expected " + streamingRowExpectedFreq
+                                               + ", got " + streamingRowSeenPositions);
+        }
+        stageRow(streamingRowId, streamingRowExpectedFreq);
+    }
+
     public void addRow(int rowId, int freq) throws IOException
     {
         addRow(rowId, freq, null);
@@ -413,20 +688,51 @@ public final class V10PostingsWriter implements Closeable
 
     public void addRow(int rowId, int freq, @Nullable int[] positions) throws IOException
     {
+        checkNotFailed();
+        if (streamingRowActive)
+            throw new IllegalStateException("finishRow() must be called before addRow()");
         if (rowId < 0)
             throw new IllegalArgumentException("Negative rowId: " + rowId);
         if (rowId == Integer.MAX_VALUE)
             throw new IllegalArgumentException("Reserved rowId: " + rowId);
         if (rowId <= prevRowId)
             throw new IllegalArgumentException("Row IDs must be strictly ascending: prev=" + prevRowId + ", cur=" + rowId);
-        if (writeFrequencies && freq <= 0)
-            throw new IllegalArgumentException("Non-positive frequency: " + freq);
-        if (blockPositions != null)
+
+        if (listHasPositions)
         {
-            if (!writeFrequencies || positions == null || freq != positions.length)
-                throw new IllegalArgumentException("Expected one position per occurrence");
-            blockPositions[stagedLen] = positions;
+            if (positions == null || freq <= 0 || freq != positions.length)
+            {
+                throw new IllegalArgumentException("Position count mismatch for row " + rowId
+                                                   + ": freq=" + freq
+                                                   + ", positions=" + (positions == null ? "null" : positions.length));
+            }
+            ensurePositionsOutput();
+            if (posEncodeScratch == null)
+                posEncodeScratch = new byte[4096];
+            try
+            {
+                curBlockPosBytes += V10PositionsCodec.encodePositions(positions, 0, freq, posEncodeScratch, posOut);
+            }
+            catch (Throwable t)
+            {
+                failed = true;
+                throw t;
+            }
         }
+        else if (positions != null)
+        {
+            throw new IllegalArgumentException("Positions passed to list started without positions");
+        }
+        else if (writeFrequencies && freq <= 0)
+        {
+            throw new IllegalArgumentException("Non-positive frequency: " + freq);
+        }
+
+        stageRow(rowId, freq);
+    }
+
+    private void stageRow(int rowId, int freq) throws IOException
+    {
         prevRowId = rowId;
         listRowCount++;
 
@@ -447,11 +753,14 @@ public final class V10PostingsWriter implements Closeable
 
     /**
      * Finalizes the active external posting list. Updates {@link #lastBlocksStart()},
-     * {@link #lastFooterOffset()}, {@link #lastListEndOffset()}, and {@link #lastRowCount()}.
-     * Returns {@code true} if at least one row was written.
+     * {@link #lastFooterOffset()}, {@link #lastListEndOffset()}, {@link #lastDirLen()},
+     * and {@link #lastRowCount()}. Returns {@code true} if at least one row was written.
      */
     public boolean finishList() throws IOException
     {
+        checkNotFailed();
+        if (streamingRowActive)
+            throw new IllegalStateException("finishRow() must be called before finishList()");
         if (stagedLen > 0)
         {
             emitTailBlock(blockRows, blockFreqs, stagedLen);
@@ -466,8 +775,15 @@ public final class V10PostingsWriter implements Closeable
         long footerOffset = out.position();
         this.lastFooterPos = footerOffset;
 
-        // Single-block external lists (<= 128 rows) need no skip directory.
-        if (blockCount > 1)
+        if (blockCount == 1)
+        {
+            if (listHasPositions)
+            {
+                VIntCoding.writeUnsignedVInt(posSectionStart, out);
+                VIntCoding.writeUnsignedVInt(firstBlockPosLen, out);
+            }
+        }
+        else
         {
             int expectedGroups = (blockCount + V10Bm25Impacts.SKIP_FANOUT - 1) >>> V10Bm25Impacts.SKIP_FANOUT_SHIFT;
             assert groupCount == expectedGroups
@@ -482,7 +798,7 @@ public final class V10PostingsWriter implements Closeable
             int dirFlags = (wideOffsets ? DIR_FLAG_WIDE_OFFSETS : 0)
                            | (writeImpacts ? DIR_FLAG_HAS_IMPACTS : 0)
                            | (coarseLevels > 0 ? DIR_FLAG_HAS_MULTI_LEVEL : 0)
-                           | (blockPositions != null ? DIR_FLAG_HAS_POSITIONS : 0);
+                           | (listHasPositions ? DIR_FLAG_HAS_POSITIONS : 0);
             out.writeByte(dirFlags);
             out.alignInPage(Integer.BYTES);
 
@@ -540,8 +856,46 @@ public final class V10PostingsWriter implements Closeable
                         out.write(coarseImpactBufs[c].getData(), 0, cLen);
                 }
             }
+
+            // Trailing positions offset table sits at the very end so non-phrase readers stop before it.
+            if (listHasPositions)
+            {
+                assert posGroupCount == groupCount
+                    : "Position group count mismatch: " + posGroupCount + " vs " + groupCount;
+                VIntCoding.writeUnsignedVInt(posSectionStart, out);
+                boolean widePos = posGroupCount > 1 && groupFirstPosRels[posGroupCount - 1] > 0xFFFFFFFFL;
+                out.writeByte(widePos ? DIR_FLAG_WIDE_OFFSETS : 0);
+                if (posGroupCount > 1)
+                {
+                    if (widePos)
+                    {
+                        out.alignInPage(Long.BYTES);
+                        for (int g = 1; g < posGroupCount; g++)
+                            out.writeLong(groupFirstPosRels[g]);
+                    }
+                    else
+                    {
+                        out.alignInPage(Integer.BYTES);
+                        for (int g = 1; g < posGroupCount; g++)
+                            out.writeInt((int) groupFirstPosRels[g]);
+                    }
+                }
+                out.alignInPage(Integer.BYTES);
+                int pDataLen = posGroupDataBuf.getLength();
+                out.writeInt(pDataLen);
+                for (int g = 0; g < posGroupCount; g++)
+                    out.writeInt(groupPosDataOffsets[g]);
+                if (pDataLen > 0)
+                    out.write(posGroupDataBuf.getData(), 0, pDataLen);
+            }
         }
-        this.lastListEndPos = out.position();
+
+        long endPos = out.position();
+        long dirLenL = endPos - footerOffset;
+        if (dirLenL < 0L || dirLenL > Integer.MAX_VALUE)
+            throw new IllegalStateException("External posting skip directory length out of range: " + dirLenL);
+        this.lastListEndPos = endPos;
+        this.lastDirLen = (int) dirLenL;
         return true;
     }
 
@@ -557,7 +911,7 @@ public final class V10PostingsWriter implements Closeable
     {
         if (count == 0)
             return false;
-        startList();
+        startList(positions != null);
         if (positions == null)
         {
             addRows(rowIds, freqs, 0, count);
@@ -567,6 +921,20 @@ public final class V10PostingsWriter implements Closeable
             for (int i = 0; i < count; i++)
                 addRow(rowIds[i], (writeFrequencies && freqs != null) ? freqs[i] : 1, positions[i]);
         }
+        return finishList();
+    }
+
+    public boolean writeWithPositions(int[] rowIds,
+                                      int[] freqs,
+                                      int count,
+                                      byte[] posBytes,
+                                      int[] posOffsets,
+                                      int[] posLengths) throws IOException
+    {
+        if (count == 0)
+            return false;
+        startList(true);
+        addRowsWithPositions(rowIds, freqs, 0, count, posBytes, posOffsets, posLengths);
         return finishList();
     }
 
@@ -669,6 +1037,27 @@ public final class V10PostingsWriter implements Closeable
             blockPareto.reset();
         }
 
+        if (listHasPositions)
+        {
+            if (blockCount == 0)
+                firstBlockPosLen = curBlockPosBytes;
+            if (slot == 0)
+            {
+                if (gIdx == groupFirstPosRels.length)
+                {
+                    int nextCap = gIdx * 2;
+                    groupFirstPosRels = Arrays.copyOf(groupFirstPosRels, nextCap);
+                    groupPosDataOffsets = Arrays.copyOf(groupPosDataOffsets, nextCap);
+                }
+                groupFirstPosRels[gIdx] = prevPosBlockEndRel;
+                groupPosDataOffsets[gIdx] = posGroupDataBuf.getLength();
+                posGroupCount = gIdx + 1;
+            }
+            VIntCoding.writeUnsignedVInt(curBlockPosBytes, posGroupDataBuf);
+            prevPosBlockEndRel += curBlockPosBytes;
+            curBlockPosBytes = 0L;
+        }
+
         prevBlockMaxRowId = maxRowId;
         prevBlockStartRel = blockStartRel;
         blockCount++;
@@ -741,18 +1130,13 @@ public final class V10PostingsWriter implements Closeable
 
         if (minFreq == maxFreq)
         {
-            if (minFreq == 1 && blockPositions == null)
+            if (minFreq == 1)
             {
                 blockBuf.writeByte(0);
                 return;
             }
-            if (minFreq == 1)
-                freqBuf.writeByte(FREQ_MODE_ALL_ONE);
-            else
-            {
-                freqBuf.writeByte(FREQ_MODE_CONSTANT);
-                VIntCoding.writeUnsignedVInt32(minFreq, freqBuf);
-            }
+            freqBuf.writeByte(FREQ_MODE_CONSTANT);
+            VIntCoding.writeUnsignedVInt32(minFreq, freqBuf);
         }
         else if (fullBlock)
         {
@@ -777,32 +1161,9 @@ public final class V10PostingsWriter implements Closeable
                 VIntCoding.writeUnsignedVInt32(freqs[i], freqBuf);
         }
 
-        // The frequency payload length covers both parts so row-only readers skip both in one seek.
-        if (blockPositions != null)
-        {
-            freqBuf.getData()[0] |= FREQ_HAS_POSITIONS;
-            writePositions(freqBuf, blockPositions, count, Integer.MAX_VALUE);
-            Arrays.fill(blockPositions, 0, count, null);
-        }
         int payloadLen = freqBuf.getLength();
         VIntCoding.writeUnsignedVInt32(payloadLen, blockBuf);
         blockBuf.write(freqBuf.getData(), 0, payloadLen);
-    }
-
-    private static boolean writePositions(DataOutputBuffer out, int[][] positions, int count, int maxBytes) throws IOException
-    {
-        for (int i = 0; i < count; i++)
-        {
-            int previous = 0;
-            for (int position : positions[i])
-            {
-                VIntCoding.writeUnsignedVInt32(position - previous, out);
-                if (out.getLength() > maxBytes)
-                    return false;
-                previous = position;
-            }
-        }
-        return true;
     }
 
     public long writePresentRows(BitSet rows) throws IOException
@@ -814,14 +1175,17 @@ public final class V10PostingsWriter implements Closeable
 
     public void complete() throws IOException
     {
+        checkNotFailed();
         out.padToPageBoundary();
+        if (posOut != null)
+            posOut.padToPageBoundary();
     }
 
     @Override
     public void close() throws IOException
     {
         clearNorms();
-        Throwable fail = Throwables.close(null, blockBuf, freqBuf, level0GroupDataBuf);
+        Throwable fail = Throwables.close(null, blockBuf, freqBuf, level0GroupDataBuf, posGroupDataBuf);
         if (coarseImpactBufs != null)
         {
             for (int c = 0; c < coarseImpactBufs.length; c++)
@@ -831,8 +1195,10 @@ public final class V10PostingsWriter implements Closeable
     }
 
     /**
-     * Attempts to encode an inline posting list ({@code 1 <= count <= MAX_INLINE_ROWS}) into {@code out}
-     * for storage in leaf Section B, aborting early and returning {@code false} if it exceeds {@code maxBytes}.
+     * Attempts to encode an inline posting list ({@code 1 <= count <= MAX_INLINE_ROWS}) of row IDs and
+     * optional frequencies into {@code out} for storage in leaf Section B, aborting early and returning
+     * {@code false} if it exceeds {@code maxBytes}. Positions live in the leaf positions trailer rather
+     * than inside the inline posting list.
      */
     public static boolean tryEncodeInlineList(DataOutputBuffer out,
                                               int[] rows,
@@ -841,14 +1207,6 @@ public final class V10PostingsWriter implements Closeable
                                               boolean writeFrequencies,
                                               int maxBytes) throws IOException
     {
-        return tryEncodeInlineList(out, rows, freqs, count, writeFrequencies, maxBytes, null);
-    }
-
-    public static boolean tryEncodeInlineList(DataOutputBuffer out, int[] rows, @Nullable int[] freqs, int count,
-                                              boolean writeFrequencies, int maxBytes, @Nullable int[][] positions) throws IOException
-    {
-        if (positions != null && !writeFrequencies)
-            throw new IllegalArgumentException("Token positions require term frequencies");
         if (count < 1 || count > MAX_INLINE_ROWS)
             return false;
 
@@ -871,7 +1229,7 @@ public final class V10PostingsWriter implements Closeable
             }
         }
 
-        int headerCount = writeFrequencies ? ((count << 1) | (allOne && positions == null ? 0 : 1)) : count;
+        int headerCount = writeFrequencies ? ((count << 1) | (allOne ? 0 : 1)) : count;
         VIntCoding.writeUnsignedVInt32(headerCount, out);
         VIntCoding.writeUnsignedVInt32(rows[0], out);
         if (out.getLength() > maxBytes)
@@ -884,9 +1242,6 @@ public final class V10PostingsWriter implements Closeable
                 return false;
         }
 
-        int modeOffset = out.getLength();
-        if (positions != null && allOne)
-            out.writeByte(INLINE_FREQ_ALL_ONE);
         if (writeFrequencies && !allOne)
         {
             if (count > 1 && gt1Count > 0 && 1 + gt1Count * 2 < count)
@@ -923,11 +1278,6 @@ public final class V10PostingsWriter implements Closeable
                         return false;
                 }
             }
-        }
-        if (positions != null)
-        {
-            out.getData()[modeOffset] |= FREQ_HAS_POSITIONS;
-            return writePositions(out, positions, count, maxBytes);
         }
         return out.getLength() <= maxBytes;
     }

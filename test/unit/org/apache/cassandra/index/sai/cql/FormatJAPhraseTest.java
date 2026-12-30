@@ -16,6 +16,10 @@
 
 package org.apache.cassandra.index.sai.cql;
 
+import java.io.UncheckedIOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -30,19 +34,38 @@ import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 
+import org.apache.cassandra.cache.ChunkCache;
 import org.apache.cassandra.cache.ChunksInUse;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.statements.SelectStatement;
+import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.gms.FakePeer;
+import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.index.sai.SAIUtil;
+import org.apache.cassandra.index.sai.SSTableIndex;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.analyzer.PhraseModel;
+import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
+import org.apache.cassandra.index.sai.disk.format.IndexComponents;
+import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
 import org.apache.cassandra.index.sai.disk.format.Version;
+import org.apache.cassandra.index.sai.disk.v1.Segment;
+import org.apache.cassandra.index.sai.disk.v1.SegmentBuilder;
+import org.apache.cassandra.index.sai.disk.v1.SegmentMetadata;
+import org.apache.cassandra.index.sai.disk.v10.V10OnDiskFormat;
 import org.apache.cassandra.index.sai.disk.v10.postings.V10PostingsWriter;
+import org.apache.cassandra.io.filesystem.NetworkFileSystem;
+import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.storage.NetworkStorageProvider;
+import org.apache.cassandra.io.storage.StorageProvider;
+import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
+import org.apache.lucene.index.CorruptIndexException;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertTrue;
 
 public class FormatJAPhraseTest extends SAITester
@@ -503,5 +526,138 @@ public class FormatJAPhraseTest extends SAITester
     {
         createIndex(createIndex);
         dropIndex("DROP INDEX %s.body_idx");
+    }
+
+    @Test
+    public void testMultiSegmentSSTableWithPositions() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, body text)");
+        int rows = 600;
+        for (int i = 0; i < rows; i++)
+        {
+            String body = (i % 3 == 0) ? "red shoe fast"
+                                       : (i % 3 == 1) ? "red blue shoe" : "shoe red slow";
+            execute("INSERT INTO %s (id, body) VALUES (?, ?)", i, body);
+        }
+        flush();
+
+        String idxName;
+        long original = SegmentBuilder.updateLastValidSegmentRowId(299);
+        try
+        {
+            idxName = createIndex(CREATE_INDEX + OPTIONS);
+        }
+        finally
+        {
+            SegmentBuilder.updateLastValidSegmentRowId(original);
+        }
+
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        IndexContext ctx = ((StorageAttachedIndex) cfs.indexManager.getIndexByName(idxName)).getIndexContext();
+        SSTableIndex sstableIndex = ctx.getView().getIndexes().iterator().next();
+        List<Segment> segments = sstableIndex.getSegments();
+        assertThat(segments.size()).isGreaterThanOrEqualTo(2);
+
+        // Second segment must sit at a non-zero page-aligned offset in POSTING_POSITIONS.
+        SegmentMetadata.ComponentMetadata seg0Pos = segments.get(0).metadata.componentMetadatas.getOptional(IndexComponentType.POSTING_POSITIONS);
+        SegmentMetadata.ComponentMetadata seg1Pos = segments.get(1).metadata.componentMetadatas.getOptional(IndexComponentType.POSTING_POSITIONS);
+        assertThat(seg0Pos).isNotNull();
+        assertThat(seg1Pos).isNotNull();
+        assertThat(seg1Pos.offset).isGreaterThan(0L);
+
+        // Verify exact phrase, slop phrase, and non-phrase queries across all segments.
+        assertThat(execute(SELECT, "\"red shoe\"").size()).isEqualTo(200);
+        assertThat(execute(SELECT, "\"red shoe\"~1").size()).isEqualTo(400);
+        assertThat(execute(SELECT, "red shoe").size()).isEqualTo(600);
+
+        // Full checksum validation across all components including POSTING_POSITIONS.
+        SSTableReader sstable = cfs.getLiveSSTables().iterator().next();
+        IndexComponents.ForRead comps = IndexDescriptor.load(sstable, Collections.singleton(ctx)).perIndexComponents(ctx);
+        assertThat(comps.isValid(true)).isTrue();
+    }
+
+    @Test
+    public void testOptionalPostingPositionsComponentAndCorruption() throws Throwable
+    {
+        // 1. Small table where all terms stay inline in leaf blocks so no POSTING_POSITIONS file is created.
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, body text)");
+        String idxName = createIndex(CREATE_INDEX + OPTIONS);
+        execute("INSERT INTO %s (id, body) VALUES (1, 'red shoe')");
+        execute("INSERT INTO %s (id, body) VALUES (2, 'shoe red')");
+        execute("INSERT INTO %s (id, body) VALUES (3, 'blue sand')");
+        flush();
+
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        IndexContext ctx = ((StorageAttachedIndex) cfs.indexManager.getIndexByName(idxName)).getIndexContext();
+        assertThat(V10OnDiskFormat.instance.openFilesPerIndex(ctx)).isEqualTo(5);
+
+        SSTableReader smallSstable = cfs.getLiveSSTables().iterator().next();
+        IndexDescriptor smallDesc = IndexDescriptor.load(smallSstable, Collections.singleton(ctx));
+        IndexComponents.ForRead smallComps = smallDesc.perIndexComponents(ctx);
+        assertThat(smallComps.has(IndexComponentType.POSTING_POSITIONS)).isFalse();
+        assertThat(smallComps.isValid(true)).isTrue();
+        assertRows(execute(SELECT, "\"red shoe\""), row(1));
+
+        // 2. Larger table exceeding inline row limit so POSTING_POSITIONS is created and validated.
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, body text)");
+        String bigIdx = createIndex(CREATE_INDEX + OPTIONS);
+        for (int i = 0; i < 320; i++)
+            execute("INSERT INTO %s (id, body) VALUES (?, ?)", i, i % 2 == 0 ? "red shoe" : "shoe red");
+        flush();
+
+        ColumnFamilyStore bigCfs = getCurrentColumnFamilyStore();
+        IndexContext bigCtx = ((StorageAttachedIndex) bigCfs.indexManager.getIndexByName(bigIdx)).getIndexContext();
+        SSTableReader bigSstable = bigCfs.getLiveSSTables().iterator().next();
+        IndexDescriptor bigDesc = IndexDescriptor.load(bigSstable, Collections.singleton(bigCtx));
+        IndexComponents.ForRead bigComps = bigDesc.perIndexComponents(bigCtx);
+        assertThat(bigComps.has(IndexComponentType.POSTING_POSITIONS)).isTrue();
+        assertThat(bigComps.isValid(true)).isTrue();
+        assertThat(execute(SELECT, "\"red shoe\"").size()).isEqualTo(160);
+
+        // 3. Truncating POSTING_POSITIONS fails validation and openPerIndexFiles naming the file.
+        File posFile = bigComps.get(IndexComponentType.POSTING_POSITIONS).file();
+        NetworkFileSystem networkFs = StorageProvider.instance instanceof NetworkStorageProvider
+                                      ? NetworkStorageProvider.fileSystem()
+                                      : null;
+        Path localPosPath = networkFs != null ? networkFs.local(posFile.toPath()) : posFile.toPath();
+        byte[] origPos = Files.readAllBytes(localPosPath);
+        try
+        {
+            Files.write(localPosPath, new byte[128], StandardOpenOption.TRUNCATE_EXISTING);
+            if (networkFs != null)
+                networkFs.emptyFasterLayers();
+            if (ChunkCache.instance != null)
+                ChunkCache.instance.clear();
+            IndexDescriptor truncDesc = IndexDescriptor.load(bigSstable, Collections.singleton(bigCtx));
+            IndexComponents.ForRead truncComps = truncDesc.perIndexComponents(bigCtx);
+            assertThat(truncComps.isValid(false)).isFalse();
+            assertThatThrownBy(() -> V10OnDiskFormat.instance.openPerIndexFiles(truncComps, null))
+                .isInstanceOf(UncheckedIOException.class)
+                .hasCauseInstanceOf(CorruptIndexException.class)
+                .hasStackTraceContaining(posFile.path());
+
+            // 4. Deleting POSTING_POSITIONS fails validation and openPerIndexFiles naming the missing file.
+            Files.delete(localPosPath);
+            if (networkFs != null)
+                networkFs.emptyFasterLayers();
+            if (ChunkCache.instance != null)
+                ChunkCache.instance.clear();
+            IndexDescriptor missingDesc = IndexDescriptor.load(bigSstable, Collections.singleton(bigCtx));
+            IndexComponents.ForRead missingComps = missingDesc.perIndexComponents(bigCtx);
+            assertThat(missingComps.has(IndexComponentType.POSTING_POSITIONS)).isFalse();
+            assertThat(missingComps.isValid(false)).isFalse();
+            assertThatThrownBy(() -> V10OnDiskFormat.instance.openPerIndexFiles(missingComps, null))
+                .isInstanceOf(UncheckedIOException.class)
+                .hasCauseInstanceOf(CorruptIndexException.class)
+                .hasStackTraceContaining(posFile.path());
+        }
+        finally
+        {
+            Files.write(localPosPath, origPos, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
+            if (networkFs != null)
+                networkFs.emptyFasterLayers();
+            if (ChunkCache.instance != null)
+                ChunkCache.instance.clear();
+        }
     }
 }

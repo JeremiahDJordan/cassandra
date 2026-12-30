@@ -65,6 +65,7 @@ public final class V10BlockCodec
     public static final int FLAG_WIDE_SECTION_A = 1 << 8;
     public static final int FLAG_ROW_ID_DELTA_BITPACKED = 1 << 9;
     public static final int FLAG_SPLIT_SLOTS = 1 << 10;
+    public static final int FLAG_HAS_LEAF_POSITIONS = 1 << 11;
 
     private V10BlockCodec()
     {

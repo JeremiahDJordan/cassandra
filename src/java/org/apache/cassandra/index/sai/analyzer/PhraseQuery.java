@@ -199,4 +199,9 @@ public final class PhraseQuery implements Index.Analyzer
     {
         return matcher.matches(positions);
     }
+
+    public boolean matches(int[][] positions, int[] counts)
+    {
+        return matcher.matches(positions, counts);
+    }
 }

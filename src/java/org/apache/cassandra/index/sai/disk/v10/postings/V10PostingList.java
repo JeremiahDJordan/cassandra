@@ -31,6 +31,7 @@ import org.apache.cassandra.index.sai.disk.v10.V10RebuffererPageSource;
 import org.apache.cassandra.index.sai.disk.v10.dict.V10PageCursor;
 import org.apache.cassandra.index.sai.metrics.QueryEventListener;
 import org.apache.cassandra.io.util.FileHandle;
+import org.apache.cassandra.io.util.Prefetches;
 import org.apache.lucene.index.CorruptIndexException;
 
 import static org.apache.cassandra.index.sai.disk.v10.postings.V10Bm25Impacts.MAX_COARSE_LEVELS;
@@ -43,7 +44,6 @@ import static org.apache.cassandra.index.sai.disk.v10.postings.V10PostingsWriter
 import static org.apache.cassandra.index.sai.disk.v10.postings.V10PostingsWriter.DIR_FLAG_HAS_MULTI_LEVEL;
 import static org.apache.cassandra.index.sai.disk.v10.postings.V10PostingsWriter.DIR_FLAG_HAS_POSITIONS;
 import static org.apache.cassandra.index.sai.disk.v10.postings.V10PostingsWriter.DIR_FLAG_WIDE_OFFSETS;
-import static org.apache.cassandra.index.sai.disk.v10.postings.V10PostingsWriter.FREQ_HAS_POSITIONS;
 import static org.apache.cassandra.index.sai.disk.v10.postings.V10PostingsWriter.FREQ_MODE_ALL_ONE;
 import static org.apache.cassandra.index.sai.disk.v10.postings.V10PostingsWriter.FREQ_MODE_CONSTANT;
 import static org.apache.cassandra.index.sai.disk.v10.postings.V10PostingsWriter.FREQ_MODE_PFOR128;
@@ -56,13 +56,8 @@ import static org.apache.cassandra.index.sai.disk.v10.postings.V10PostingsWriter
 
 /**
  * Posting list readers for SAI format JA: tiny singleton, compact inline array, bitset-backed wide
- * range, and lazy streaming external PFOR-128 posting lists.
- * <p>
- * External lists defer loading block 0 until the first {@link #nextPosting()} call (reading straight from
- * {@code blocksStart} with zero footer I/O on sequential scans), while {@link #advance(int)} and
- * {@link #findBlock(int, int)} jump directly to the factor-8 grouped delta-VInt skip directory at
- * {@code footerOffset}. Its Pareto impacts are only decoded by {@link #loadBlockImpacts} and
- * {@link #loadCoarseImpacts}.
+ * range, and lazy streaming external PFOR-128 posting lists with optional lazy LEB128 positions
+ * streamed directly from the separate {@code POSTING_POSITIONS} component.
  */
 @NotThreadSafe
 public final class V10PostingList implements PostingList
@@ -83,7 +78,13 @@ public final class V10PostingList implements PostingList
         void reset();
     }
 
+    private static final int UNKNOWN_DIR_LEN = -1;
+
     private final FileHandle postingsFile;
+    @Nullable
+    private final FileHandle positionsFile;
+    @Nullable
+    private final String expectedPositionsPath;
     private final V10RebuffererPageSource source;
     private final V10PageCursor cursor;
     @Nullable
@@ -91,8 +92,10 @@ public final class V10PostingList implements PostingList
     private final long blocksStart;
     private final long footerOffset;
     private final int totalCount;
+    private final int dirLen;
     private final int blockCount;
     private final boolean hasFrequenciesOnDisk;
+    private final boolean hasPositionsOnDisk;
     private final boolean readFrequencies;
     private final boolean forScan;
 
@@ -104,6 +107,7 @@ public final class V10PostingList implements PostingList
     private boolean dirLoaded = false;
     private boolean wideDirOffsets;
     private boolean hasImpacts = false;
+    private boolean dirHasPositions = false;
     private int coarseLevelCount = 0;
     private int dirGroupCount = 0;
     private int dirGroupDataLen = 0;
@@ -112,6 +116,7 @@ public final class V10PostingList implements PostingList
     private long dirGroupFirstBlockRelsPos = -1L;
     private long dirGroupDataOffsetsPos = -1L;
     private long dirGroupDataPos = -1L;
+    private long posDirStartPos = -1L;
 
     // Coarse level (1..MAX_COARSE_LEVELS) metadata (coarseIdx = level - 1; coarseIdx 0 reuses dirGroupMaxRowIdsPos)
     private int[] coarseNodeCounts;
@@ -133,6 +138,44 @@ public final class V10PostingList implements PostingList
     private long cachedGroupEnd = -1L;
     private int impactsDecoded;
 
+    // Lazily parsed trailing positions offset table (never loaded unless position methods are called)
+    private boolean posDirLoaded = false;
+    private long posSectionStart = -1L;
+    private long singleBlockPosLen = -1L;
+    private boolean widePosDirOffsets = false;
+    private long posDirGroupFirstRelsPos = -1L;
+    private long posDirGroupDataOffsetsPos = -1L;
+    private long posDirGroupDataPos = -1L;
+    private int posDirGroupDataLen = 0;
+    private int cachedPosGroupIdx = -1;
+    private long[] cachedPosBlockStarts;
+    private long[] cachedPosBlockEnds;
+
+    // Lazy cursor over POSTING_POSITIONS (untouched unless position data is actually read)
+    @Nullable
+    private V10RebuffererPageSource posSource;
+    @Nullable
+    private V10PageCursor posCursor;
+    private int posBlockIdx = -1;
+    private int posRowInBlock = 0;
+    private long posCursorOffset = -1L;
+    private long posBlockStart = -1L;
+    private long posBlockEnd = -1L;
+    private int posStreamRow = -1;
+    private int posStreamRemaining = 0;
+    private final int[] posAccumScratch = new int[1];
+    private final int[] singlePosScratch = new int[1];
+    private int lastPositionsBlockIdx = -1;
+    private int lastPositionsRow = -1;
+    @Nullable
+    private int[] currentPositions;
+
+    // Optional caller abort check and skip byte budget checked inside the SWAR skip loop
+    @Nullable
+    private Runnable positionAbortCheck;
+    private long maxPositionSkipBytes = Long.MAX_VALUE;
+    private final long[] positionBytesSkipped = new long[1];
+
     private int currentBlockIdx = -1;
     private long nextBlockPos;
     private boolean exhausted = false;
@@ -146,9 +189,6 @@ public final class V10PostingList implements PostingList
     // Lazily decoded per-block frequencies (scratch array retained across constant/all-one blocks)
     private long pendingFreqPos = -1L;
     private int pendingFreqCount = 0;
-    private boolean hasPositions;
-    private int positionRow;
-    private int[] currentPositions;
     private int freqState = FREQ_STATE_CONSTANT;
     private int constantFreq = 1;
     private int[] freqs;
@@ -157,23 +197,34 @@ public final class V10PostingList implements PostingList
     private int[] wordScratch;
 
     private V10PostingList(FileHandle postingsFile,
+                           @Nullable FileHandle positionsFile,
+                           @Nullable String expectedPositionsPath,
                            V10RebuffererPageSource source,
                            long blocksStart,
                            long footerOffset,
                            int totalCount,
+                           int dirLen,
+                           boolean allowUnknownDirLen,
                            boolean hasFrequenciesOnDisk,
+                           boolean hasPositionsOnDisk,
                            boolean readFrequencies,
                            boolean forScan,
                            @Nullable QueryEventListener.PostingListEventListener listener) throws IOException
     {
         this.postingsFile = postingsFile;
+        this.positionsFile = positionsFile;
+        this.expectedPositionsPath = expectedPositionsPath != null
+                                     ? expectedPositionsPath
+                                     : (positionsFile != null ? positionsFile.path() : null);
         this.source = source;
         this.cursor = new V10PageCursor(source);
         this.blocksStart = blocksStart;
         this.footerOffset = footerOffset;
         this.totalCount = totalCount;
+        this.dirLen = dirLen;
         this.blockCount = (totalCount + BP128_SIZE - 1) >>> 7;
         this.hasFrequenciesOnDisk = hasFrequenciesOnDisk;
+        this.hasPositionsOnDisk = hasPositionsOnDisk;
         this.readFrequencies = readFrequencies && hasFrequenciesOnDisk;
         this.forScan = forScan;
         this.listener = listener;
@@ -183,11 +234,43 @@ public final class V10PostingList implements PostingList
         if (totalCount <= 0 || blocksStart < 0L || footerOffset <= blocksStart || footerOffset > cursor.fileLength())
             throw new CorruptIndexException("Invalid external posting list bounds: start=" + blocksStart
                                             + ", footer=" + footerOffset + ", count=" + totalCount, path);
+        if (dirLen < 0 && (!allowUnknownDirLen || dirLen != UNKNOWN_DIR_LEN))
+            throw new CorruptIndexException("Negative external posting directory length " + dirLen, path);
+        if (dirLen >= 0)
+        {
+            if (dirLen > cursor.fileLength() - footerOffset)
+                throw new CorruptIndexException("Posting skip directory extends past EOF: footer=" + footerOffset
+                                                + ", dirLen=" + dirLen + ", fileLength=" + cursor.fileLength(), path);
+            if (blockCount == 1 && !hasPositionsOnDisk && dirLen != 0)
+                throw new CorruptIndexException("Unexpected non-zero directory length " + dirLen + " for 1-block list without positions", path);
+            if ((blockCount > 1 || hasPositionsOnDisk) && dirLen == 0)
+                throw new CorruptIndexException("Missing skip directory for external posting list (blocks=" + blockCount
+                                                + ", hasPositions=" + hasPositionsOnDisk + ')', path);
+        }
+        if (hasPositionsOnDisk)
+        {
+            if (!hasFrequenciesOnDisk)
+                throw new CorruptIndexException("Posting positions require term frequencies", path);
+            if (positionsFile == null)
+            {
+                String posPath = this.expectedPositionsPath != null ? this.expectedPositionsPath : path;
+                throw new CorruptIndexException("Missing POSTING_POSITIONS file for position-enabled external posting list", posPath);
+            }
+        }
     }
 
     public static PostingList singleton(int rowId, @Nullable QueryEventListener.PostingListEventListener listener)
     {
-        return new SingletonPostingList(rowId, 1, listener);
+        return new SingletonPostingList(rowId, 1, null, listener, null);
+    }
+
+    public static PostingList singletonWithPositions(int rowId,
+                                                     int freq,
+                                                     byte[] posBytes,
+                                                     @Nullable QueryEventListener.PostingListEventListener listener,
+                                                     String filePath)
+    {
+        return new SingletonPostingList(rowId, freq, posBytes, listener, filePath);
     }
 
     public static PostingList ofArray(int[] rows, int count)
@@ -195,8 +278,8 @@ public final class V10PostingList implements PostingList
         if (count <= 0)
             return PostingList.EMPTY;
         if (count == 1)
-            return new SingletonPostingList(rows[0], 1, null);
-        return new InlineArrayPostingList(rows, null, count, null);
+            return new SingletonPostingList(rows[0], 1, null, null, null);
+        return new InlineArrayPostingList(rows, null, count, null, null, null);
     }
 
     public static PostingList ofBitset(long[] words, int wordCount, int baseRowId, int count)
@@ -226,10 +309,79 @@ public final class V10PostingList implements PostingList
                                               boolean forScan,
                                               @Nullable QueryEventListener.PostingListEventListener listener) throws IOException
     {
+        return openExternalInternal(postingsFile, null, null, blocksStart, footerOffset, totalCount, UNKNOWN_DIR_LEN,
+                                    true, hasFrequenciesOnDisk, false, readFrequencies, forScan, listener);
+    }
+
+    public static V10PostingList openExternal(FileHandle postingsFile,
+                                              @Nullable FileHandle positionsFile,
+                                              long blocksStart,
+                                              long footerOffset,
+                                              int totalCount,
+                                              int dirLen,
+                                              boolean hasFrequenciesOnDisk,
+                                              boolean hasPositionsOnDisk,
+                                              boolean readFrequencies,
+                                              @Nullable QueryEventListener.PostingListEventListener listener) throws IOException
+    {
+        return openExternal(postingsFile, positionsFile, null, blocksStart, footerOffset, totalCount, dirLen,
+                            hasFrequenciesOnDisk, hasPositionsOnDisk, readFrequencies, false, listener);
+    }
+
+    public static V10PostingList openExternal(FileHandle postingsFile,
+                                              @Nullable FileHandle positionsFile,
+                                              @Nullable String expectedPositionsPath,
+                                              long blocksStart,
+                                              long footerOffset,
+                                              int totalCount,
+                                              int dirLen,
+                                              boolean hasFrequenciesOnDisk,
+                                              boolean hasPositionsOnDisk,
+                                              boolean readFrequencies,
+                                              @Nullable QueryEventListener.PostingListEventListener listener) throws IOException
+    {
+        return openExternal(postingsFile, positionsFile, expectedPositionsPath, blocksStart, footerOffset, totalCount, dirLen,
+                            hasFrequenciesOnDisk, hasPositionsOnDisk, readFrequencies, false, listener);
+    }
+
+    public static V10PostingList openExternal(FileHandle postingsFile,
+                                              @Nullable FileHandle positionsFile,
+                                              @Nullable String expectedPositionsPath,
+                                              long blocksStart,
+                                              long footerOffset,
+                                              int totalCount,
+                                              int dirLen,
+                                              boolean hasFrequenciesOnDisk,
+                                              boolean hasPositionsOnDisk,
+                                              boolean readFrequencies,
+                                              boolean forScan,
+                                              @Nullable QueryEventListener.PostingListEventListener listener) throws IOException
+    {
+        return openExternalInternal(postingsFile, positionsFile, expectedPositionsPath, blocksStart, footerOffset,
+                                    totalCount, dirLen, false, hasFrequenciesOnDisk, hasPositionsOnDisk,
+                                    readFrequencies, forScan, listener);
+    }
+
+    private static V10PostingList openExternalInternal(FileHandle postingsFile,
+                                                       @Nullable FileHandle positionsFile,
+                                                       @Nullable String expectedPositionsPath,
+                                                       long blocksStart,
+                                                       long footerOffset,
+                                                       int totalCount,
+                                                       int dirLen,
+                                                       boolean allowUnknownDirLen,
+                                                       boolean hasFrequenciesOnDisk,
+                                                       boolean hasPositionsOnDisk,
+                                                       boolean readFrequencies,
+                                                       boolean forScan,
+                                                       @Nullable QueryEventListener.PostingListEventListener listener) throws IOException
+    {
         V10RebuffererPageSource source = new V10RebuffererPageSource(postingsFile, forScan);
         try
         {
-            return new V10PostingList(postingsFile, source, blocksStart, footerOffset, totalCount, hasFrequenciesOnDisk, readFrequencies, forScan, listener);
+            return new V10PostingList(postingsFile, positionsFile, expectedPositionsPath, source, blocksStart, footerOffset,
+                                      totalCount, dirLen, allowUnknownDirLen, hasFrequenciesOnDisk, hasPositionsOnDisk,
+                                      readFrequencies, forScan, listener);
         }
         catch (Throwable t)
         {
@@ -249,11 +401,19 @@ public final class V10PostingList implements PostingList
                                                @Nullable QueryEventListener.PostingListEventListener listener,
                                                String filePath) throws IOException
     {
-        return decodeInlineList(data, off, limit, hasFrequencies, readFrequencies, false, listener, filePath);
+        return decodeInlineList(data, off, limit, hasFrequencies, readFrequencies, null, listener, filePath);
     }
 
-    public static PostingList decodeInlineList(ByteBuffer data, int off, int limit, boolean hasFrequencies,
-                                               boolean readFrequencies, boolean readPositions,
+    /**
+     * Decodes an inline posting list ({@code count >= 1}) with optional LEB128 position bytes copied
+     * from the leaf positions trailer.
+     */
+    public static PostingList decodeInlineList(ByteBuffer data,
+                                               int off,
+                                               int limit,
+                                               boolean hasFrequencies,
+                                               boolean readFrequencies,
+                                               @Nullable byte[] posBytes,
                                                @Nullable QueryEventListener.PostingListEventListener listener,
                                                String filePath) throws IOException
     {
@@ -271,14 +431,14 @@ public final class V10PostingList implements PostingList
         int firstRow = V10PageCursor.readVInt(data, p, limit, filePath);
         p += V10PageCursor.unsignedVIntSize(data, p);
 
-        if (count == 1 && !readPositions)
+        if (count == 1)
         {
             int freq = 1;
-            if (hasFreqPayload && readFrequencies)
+            if (hasFreqPayload && (readFrequencies || posBytes != null))
             {
                 if (p >= limit)
                     throw new CorruptIndexException("Truncated inline posting frequency mode", filePath);
-                int fMode = data.get(p++) & 0x7F;
+                int fMode = data.get(p++) & 0xFF;
                 if (fMode == INLINE_FREQ_RAW_BYTE)
                 {
                     if (p >= limit)
@@ -294,7 +454,7 @@ public final class V10PostingList implements PostingList
                     throw new CorruptIndexException("Unknown inline posting frequency mode " + fMode, filePath);
                 }
             }
-            return new SingletonPostingList(firstRow, freq, listener);
+            return new SingletonPostingList(firstRow, freq, posBytes, listener, filePath);
         }
 
         int[] rows = new int[count];
@@ -309,14 +469,11 @@ public final class V10PostingList implements PostingList
         }
 
         int[] freqs = null;
-        boolean hasPositions = false;
-        if (hasFreqPayload && readFrequencies)
+        if (hasFreqPayload && (readFrequencies || posBytes != null))
         {
             if (p >= limit)
                 throw new CorruptIndexException("Truncated inline posting frequency mode", filePath);
             int fMode = data.get(p++) & 0xFF;
-            hasPositions = (fMode & FREQ_HAS_POSITIONS) != 0;
-            fMode &= ~FREQ_HAS_POSITIONS;
             if (fMode == INLINE_FREQ_SPARSE)
             {
                 if (p >= limit)
@@ -360,31 +517,83 @@ public final class V10PostingList implements PostingList
                 throw new CorruptIndexException("Unknown inline posting frequency mode " + fMode, filePath);
             }
         }
-        InlineArrayPostingList result = new InlineArrayPostingList(rows, freqs, count, listener);
-        if (readPositions)
-        {
-            if (!hasPositions)
-                throw new CorruptIndexException("Missing inline token positions", filePath);
-            // The dictionary releases its leaf buffer when the lookup returns.
-            result.positions = new int[count][];
-            for (int i = 0; i < count; i++)
-            {
-                int frequency = result.freqAt(i);
-                if (frequency <= 0 || frequency > limit - p)
-                    throw new CorruptIndexException("Invalid inline position count " + frequency, filePath);
-                int[] occurrences = result.positions[i] = new int[frequency];
-                int position = 0;
-                for (int j = 0; j < frequency; j++)
-                {
-                    position += V10PageCursor.readVInt(data, p, limit, filePath);
-                    if (position < 0)
-                        throw new CorruptIndexException("Invalid inline token position", filePath);
-                    p += V10PageCursor.unsignedVIntSize(data, p);
-                    occurrences[j] = position;
-                }
-            }
-        }
-        return result;
+        return new InlineArrayPostingList(rows, freqs, count, posBytes, listener, filePath);
+    }
+
+    public long blocksStart()
+    {
+        return blocksStart;
+    }
+
+    public long footerOffset()
+    {
+        return footerOffset;
+    }
+
+    public int directoryLength()
+    {
+        return dirLen;
+    }
+
+    public boolean hasPositions()
+    {
+        return hasPositionsOnDisk;
+    }
+
+    public FileHandle postingsFile()
+    {
+        return postingsFile;
+    }
+
+    @Nullable
+    public FileHandle positionsFile()
+    {
+        return positionsFile;
+    }
+
+    /**
+     * Prefetches the exact skip directory (and trailing positions offset table, if present) in one read.
+     */
+    public void prefetchDirectory(Prefetches prefetches)
+    {
+        if (dirLen > 0)
+            prefetches.ask(postingsFile, footerOffset, footerOffset + dirLen);
+    }
+
+    /**
+     * Configures an abort callback and optional maximum skip byte budget checked inside the SWAR
+     * intra-block position skip loop.
+     */
+    public void setPositionCheck(@Nullable Runnable checkAborted, long maxSkipBytes)
+    {
+        this.positionAbortCheck = checkAborted;
+        this.maxPositionSkipBytes = maxSkipBytes;
+    }
+
+    public void setQueryContext(@Nullable QueryContext context)
+    {
+        this.positionAbortCheck = context == null ? null : context::checkpoint;
+    }
+
+    public long positionBytesSkipped()
+    {
+        return positionBytesSkipped[0];
+    }
+
+    /**
+     * Populates {@code outStartEnd[0] = start, outStartEnd[1] = end} with the byte range in
+     * {@code POSTING_POSITIONS} covering the current row's block without touching {@code POSTING_POSITIONS}.
+     *
+     * @return {@code true} if the current block has a position range, or {@code false} if no block is loaded
+     *         or this list has no positions
+     */
+    public boolean positionBlockRange(long[] outStartEnd) throws IOException
+    {
+        if (!hasPositionsOnDisk || currentBlockIdx < 0)
+            return false;
+        ensurePosDirectoryLoaded();
+        resolvePosBlockRange(currentBlockIdx, outStartEnd);
+        return true;
     }
 
     @Override
@@ -892,6 +1101,11 @@ public final class V10PostingList implements PostingList
     {
         if (!readFrequencies)
             return 1;
+        return currentBlockFreqInternal(idx);
+    }
+
+    private int currentBlockFreqInternal(int idx)
+    {
         if (freqState == FREQ_STATE_CONSTANT)
             return constantFreq;
         if (freqState == FREQ_STATE_UNLOADED)
@@ -942,8 +1156,16 @@ public final class V10PostingList implements PostingList
         pendingFreqCount = 0;
         freqState = FREQ_STATE_CONSTANT;
         constantFreq = 1;
-        hasPositions = false;
-        positionRow = 0;
+        posBlockIdx = -1;
+        posRowInBlock = 0;
+        posCursorOffset = -1L;
+        posBlockStart = -1L;
+        posBlockEnd = -1L;
+        posStreamRow = -1;
+        posStreamRemaining = 0;
+        posAccumScratch[0] = 0;
+        lastPositionsBlockIdx = -1;
+        lastPositionsRow = -1;
         currentPositions = null;
     }
 
@@ -952,33 +1174,44 @@ public final class V10PostingList implements PostingList
         source.release();
         if (dirSource != null)
             dirSource.release();
+        if (posSource != null)
+            posSource.release();
+    }
+
+    private void ensureDirCursor()
+    {
+        if (dirCursor == null)
+        {
+            dirSource = new V10RebuffererPageSource(postingsFile, forScan);
+            dirCursor = new V10PageCursor(dirSource);
+        }
     }
 
     private void ensureDirectoryLoaded() throws IOException
     {
         if (dirLoaded)
             return;
-        if (dirCursor == null)
-        {
-            dirSource = new V10RebuffererPageSource(postingsFile, forScan);
-            dirCursor = new V10PageCursor(dirSource);
-        }
+        ensureDirCursor();
         String path = dirCursor.filePath();
         dirCursor.seek(footerOffset);
         int flags = dirCursor.readUnsignedByte();
         int knownFlags = DIR_FLAG_WIDE_OFFSETS | DIR_FLAG_HAS_IMPACTS | DIR_FLAG_HAS_MULTI_LEVEL | DIR_FLAG_HAS_POSITIONS;
         if ((flags & ~knownFlags) != 0)
             throw new CorruptIndexException("Unknown posting directory flags 0x" + Integer.toHexString(flags), path);
-        if ((flags & DIR_FLAG_HAS_POSITIONS) != 0 && !hasFrequenciesOnDisk)
+        boolean dirPosFlag = (flags & DIR_FLAG_HAS_POSITIONS) != 0;
+        if (dirPosFlag != hasPositionsOnDisk)
+            throw new CorruptIndexException("Posting directory positions flag mismatch: dir=" + dirPosFlag + ", descriptor=" + hasPositionsOnDisk, path);
+        if (dirPosFlag && !hasFrequenciesOnDisk)
             throw new CorruptIndexException("Posting positions require term frequencies", path);
         this.wideDirOffsets = (flags & DIR_FLAG_WIDE_OFFSETS) != 0;
         this.hasImpacts = (flags & DIR_FLAG_HAS_IMPACTS) != 0;
+        this.dirHasPositions = dirPosFlag;
         boolean hasMultiLevel = (flags & DIR_FLAG_HAS_MULTI_LEVEL) != 0;
         if (hasMultiLevel && (!hasImpacts || blockCount < V10Bm25Impacts.MIN_BLOCKS_FOR_MULTI_LEVEL))
             throw new CorruptIndexException("Invalid multi-level directory flags 0x" + Integer.toHexString(flags)
                                             + " for blockCount " + blockCount, path);
 
-        long dirLimit = dirCursor.fileLength();
+        long dirLimit = dirLen > 0 ? footerOffset + dirLen : dirCursor.fileLength();
         int numGroups = (blockCount + SKIP_FANOUT - 1) >>> SKIP_FANOUT_SHIFT;
         long groupMaxPos = (dirCursor.position() + 3L) & ~3L;
         long afterGroupMax = groupMaxPos + (long) numGroups * Integer.BYTES;
@@ -1027,6 +1260,7 @@ public final class V10PostingList implements PostingList
         this.dirGroupDataOffsetsPos = gOffsetsPos;
         this.dirGroupDataPos = gDataPos;
 
+        long cur = dirEnd;
         if (hasMultiLevel)
         {
             if (dirEnd >= dirLimit)
@@ -1044,7 +1278,7 @@ public final class V10PostingList implements PostingList
             long[] dataPos = new long[cLevels];
             long[] dataEnd = new long[cLevels];
 
-            long cur = dirCursor.position();
+            cur = dirCursor.position();
             for (int c = 0; c < cLevels; c++)
             {
                 int nodes = V10Bm25Impacts.levelNodeCount(blockCount, c + 1);
@@ -1092,9 +1326,244 @@ public final class V10PostingList implements PostingList
             this.cachedCoarseMaxRowId = new int[cLevels];
         }
 
+        this.posDirStartPos = cur;
         long lastMaxPos = groupMaxPos + (long) (numGroups - 1) * Integer.BYTES;
         this.lastBlockMaxRowId = dirCursor.readIntAt(lastMaxPos);
         this.dirLoaded = true;
+    }
+
+    private void ensurePosDirectoryLoaded() throws IOException
+    {
+        if (posDirLoaded)
+            return;
+        if (!hasPositionsOnDisk)
+            throw new CorruptIndexException("Missing token positions", cursor.filePath());
+        if (positionsFile == null)
+        {
+            String posPath = expectedPositionsPath != null ? expectedPositionsPath : cursor.filePath();
+            throw new CorruptIndexException("Missing POSTING_POSITIONS file", posPath);
+        }
+
+        long posFileLen = positionsFile.dataLength();
+        String posPath = positionsFile.path();
+
+        if (blockCount == 1)
+        {
+            ensureDirCursor();
+            String dirPath = dirCursor.filePath();
+            long dirLimit = dirLen > 0 ? footerOffset + dirLen : dirCursor.fileLength();
+            if (footerOffset >= dirLimit)
+                throw new CorruptIndexException("Truncated 1-block positions footer", dirPath);
+            dirCursor.seek(footerOffset);
+            long sectionStart = dirCursor.readUnsignedVInt();
+            long blockPosLen = dirCursor.readUnsignedVInt();
+            if (dirLen > 0 && dirCursor.position() != dirLimit)
+                throw new CorruptIndexException("Invalid 1-block positions footer length: end=" + dirCursor.position() + ", expected=" + dirLimit, dirPath);
+            if (sectionStart < 0L || blockPosLen <= 0L || sectionStart > posFileLen || blockPosLen > posFileLen - sectionStart)
+                throw new CorruptIndexException("Invalid 1-block position range: start=" + sectionStart + ", len=" + blockPosLen
+                                                + ", fileLength=" + posFileLen, posPath);
+            this.posSectionStart = sectionStart;
+            this.singleBlockPosLen = blockPosLen;
+            this.posDirLoaded = true;
+            return;
+        }
+
+        ensureDirectoryLoaded();
+        String dirPath = dirCursor.filePath();
+        if (!dirHasPositions)
+            throw new CorruptIndexException("Missing DIR_FLAG_HAS_POSITIONS in posting skip directory", dirPath);
+        long dirLimit = dirLen > 0 ? footerOffset + dirLen : dirCursor.fileLength();
+        if (posDirStartPos < 0L || posDirStartPos >= dirLimit)
+            throw new CorruptIndexException("Truncated trailing positions offset table", dirPath);
+
+        dirCursor.seek(posDirStartPos);
+        long sectionStart = dirCursor.readUnsignedVInt();
+        if (dirCursor.position() >= dirLimit)
+            throw new CorruptIndexException("Truncated trailing positions directory flags", dirPath);
+        int posFlags = dirCursor.readUnsignedByte();
+        if ((posFlags & ~DIR_FLAG_WIDE_OFFSETS) != 0)
+            throw new CorruptIndexException("Unknown trailing positions directory flags 0x" + Integer.toHexString(posFlags), dirPath);
+        if (sectionStart < 0L || sectionStart >= posFileLen)
+            throw new CorruptIndexException("Invalid position section start " + sectionStart + " for file length " + posFileLen, posPath);
+
+        boolean widePos = (posFlags & DIR_FLAG_WIDE_OFFSETS) != 0;
+        long groupFirstPos;
+        long afterGroupRels;
+        if (dirGroupCount > 1)
+        {
+            if (widePos)
+            {
+                groupFirstPos = (dirCursor.position() + 7L) & ~7L;
+                afterGroupRels = groupFirstPos + ((long) (dirGroupCount - 1) << 3);
+            }
+            else
+            {
+                groupFirstPos = (dirCursor.position() + 3L) & ~3L;
+                afterGroupRels = groupFirstPos + (long) (dirGroupCount - 1) * Integer.BYTES;
+            }
+            if (afterGroupRels > dirLimit)
+                throw new CorruptIndexException("Truncated trailing positions group offsets for " + dirGroupCount + " groups", dirPath);
+        }
+        else
+        {
+            groupFirstPos = dirCursor.position();
+            afterGroupRels = groupFirstPos;
+        }
+
+        long pDataHdrPos = (afterGroupRels + 3L) & ~3L;
+        if (pDataHdrPos + Integer.BYTES > dirLimit)
+            throw new CorruptIndexException("Truncated trailing positions group data length", dirPath);
+        int pDataLen = dirCursor.readIntAt(pDataHdrPos);
+        if (pDataLen <= 0)
+            throw new CorruptIndexException("Invalid trailing positions group data length " + pDataLen, dirPath);
+        long pOffsetsPos = pDataHdrPos + Integer.BYTES;
+        long pDataPos = pOffsetsPos + (long) dirGroupCount * Integer.BYTES;
+        long pDataEnd = pDataPos + pDataLen;
+        if (pDataEnd > dirLimit || (dirLen > 0 && pDataEnd != dirLimit))
+            throw new CorruptIndexException("Invalid trailing positions offset table end " + pDataEnd + " (dirLimit=" + dirLimit + ')', dirPath);
+
+        this.posSectionStart = sectionStart;
+        this.widePosDirOffsets = widePos;
+        this.posDirGroupFirstRelsPos = groupFirstPos;
+        this.posDirGroupDataOffsetsPos = pOffsetsPos;
+        this.posDirGroupDataPos = pDataPos;
+        this.posDirGroupDataLen = pDataLen;
+        this.posDirLoaded = true;
+    }
+
+    private void resolvePosBlockRange(int blockIdx, long[] outStartEnd) throws IOException
+    {
+        if (blockCount == 1)
+        {
+            outStartEnd[0] = posSectionStart;
+            outStartEnd[1] = posSectionStart + singleBlockPosLen;
+            return;
+        }
+        int gIdx = blockIdx >>> SKIP_FANOUT_SHIFT;
+        int slot = blockIdx & SKIP_FANOUT_MASK;
+        ensurePosGroupDecoded(gIdx);
+        outStartEnd[0] = cachedPosBlockStarts[slot];
+        outStartEnd[1] = cachedPosBlockEnds[slot];
+    }
+
+    private void ensurePosGroupDecoded(int groupIdx) throws IOException
+    {
+        if (groupIdx == cachedPosGroupIdx)
+            return;
+        if (cachedPosBlockStarts == null)
+        {
+            cachedPosBlockStarts = new long[SKIP_FANOUT];
+            cachedPosBlockEnds = new long[SKIP_FANOUT];
+        }
+
+        int blocksInGroup = Math.min(SKIP_FANOUT, blockCount - (groupIdx << SKIP_FANOUT_SHIFT));
+        long firstRel = groupIdx == 0 ? 0L : readGroupFirstPosRel(groupIdx);
+        long posFileLen = positionsFile.dataLength();
+        String posPath = positionsFile.path();
+        String dirPath = dirCursor.filePath();
+
+        long offPos = posDirGroupDataOffsetsPos + (long) groupIdx * Integer.BYTES;
+        int relOff = dirCursor.readIntAt(offPos);
+        if (relOff < 0 || relOff > posDirGroupDataLen)
+            throw new CorruptIndexException("Invalid position group data offset " + relOff + " for group " + groupIdx, dirPath);
+
+        int nextRelOff;
+        if (groupIdx + 1 < dirGroupCount)
+        {
+            long nextOffPos = posDirGroupDataOffsetsPos + (long) (groupIdx + 1) * Integer.BYTES;
+            nextRelOff = dirCursor.readIntAt(nextOffPos);
+            if (nextRelOff < relOff || nextRelOff > posDirGroupDataLen)
+                throw new CorruptIndexException("Invalid next position group data offset " + nextRelOff, dirPath);
+        }
+        else
+        {
+            nextRelOff = posDirGroupDataLen;
+        }
+
+        int groupByteLen = nextRelOff - relOff;
+        long dataPos = posDirGroupDataPos + relOff;
+        long curAbs = posSectionStart + firstRel;
+        if (curAbs < posSectionStart || curAbs >= posFileLen)
+            throw new CorruptIndexException("Invalid position group start " + curAbs + " for file length " + posFileLen, posPath);
+
+        cachedPosGroupIdx = -1;
+        int contiguous = groupByteLen > 0 ? dirCursor.contiguousOffset(dataPos, groupByteLen) : -1;
+        if (contiguous >= 0)
+        {
+            ByteBuffer buf = dirCursor.currentBuffer();
+            int p = contiguous;
+            int lim = contiguous + groupByteLen;
+            for (int s = 0; s < blocksInGroup; s++)
+            {
+                long blockLen;
+                byte b0 = p < lim ? buf.get(p) : -1;
+                if (b0 >= 0)
+                {
+                    blockLen = b0;
+                    p++;
+                }
+                else
+                {
+                    blockLen = V10PageCursor.readVLong(buf, p, lim, dirPath);
+                    p += V10PageCursor.unsignedVIntSize(buf, p);
+                }
+                if (blockLen <= 0L || blockLen > posFileLen - curAbs)
+                    throw new CorruptIndexException("Invalid position block range: start=" + curAbs + ", len=" + blockLen
+                                                    + ", fileLength=" + posFileLen, posPath);
+                long nextAbs = curAbs + blockLen;
+                cachedPosBlockStarts[s] = curAbs;
+                cachedPosBlockEnds[s] = nextAbs;
+                curAbs = nextAbs;
+            }
+            if (p != lim)
+                throw new CorruptIndexException("Position group data length mismatch for group " + groupIdx, dirPath);
+        }
+        else
+        {
+            dirCursor.seek(dataPos);
+            long groupEnd = dataPos + groupByteLen;
+            for (int s = 0; s < blocksInGroup; s++)
+            {
+                long blockLen = dirCursor.readUnsignedVInt();
+                if (blockLen <= 0L || blockLen > posFileLen - curAbs)
+                    throw new CorruptIndexException("Invalid position block range: start=" + curAbs + ", len=" + blockLen
+                                                    + ", fileLength=" + posFileLen, posPath);
+                long nextAbs = curAbs + blockLen;
+                cachedPosBlockStarts[s] = curAbs;
+                cachedPosBlockEnds[s] = nextAbs;
+                curAbs = nextAbs;
+            }
+            if (dirCursor.position() != groupEnd)
+                throw new CorruptIndexException("Position group data length mismatch for group " + groupIdx, dirPath);
+        }
+
+        if (groupIdx + 1 < dirGroupCount)
+        {
+            long expectedNext = posSectionStart + readGroupFirstPosRel(groupIdx + 1);
+            if (curAbs != expectedNext)
+                throw new CorruptIndexException("Position group boundary mismatch: actual=" + curAbs + ", expected=" + expectedNext, posPath);
+        }
+        cachedPosGroupIdx = groupIdx;
+    }
+
+    private long readGroupFirstPosRel(int groupIdx) throws IOException
+    {
+        long rel;
+        if (widePosDirOffsets)
+        {
+            long pos = posDirGroupFirstRelsPos + ((long) (groupIdx - 1) << 3);
+            rel = dirCursor.readLongAt(pos);
+        }
+        else
+        {
+            long pos = posDirGroupFirstRelsPos + (long) (groupIdx - 1) * Integer.BYTES;
+            rel = dirCursor.readIntAt(pos) & 0xFFFFFFFFL;
+        }
+        long posFileLen = positionsFile.dataLength();
+        if (rel < 0L || posSectionStart > posFileLen || rel >= posFileLen - posSectionStart)
+            throw new CorruptIndexException("Invalid group position offset: sectionStart=" + posSectionStart + ", rel=" + rel
+                                            + ", fileLength=" + posFileLen + " for group " + groupIdx, positionsFile.path());
+        return rel;
     }
 
     private int findBlockInDirectory(int lo, int targetRowID) throws IOException
@@ -1291,7 +1760,7 @@ public final class V10PostingList implements PostingList
                                 throw new CorruptIndexException("Frequency payload extends past posting list end", path);
                             pendingFreqPos = afterHeader;
                             pendingFreqCount = BP128_SIZE;
-                            freqState = readFrequencies ? FREQ_STATE_UNLOADED : FREQ_STATE_CONSTANT;
+                            freqState = FREQ_STATE_UNLOADED;
                             constantFreq = 1;
                             nextBlockPos = afterFreq;
                         }
@@ -1360,7 +1829,7 @@ public final class V10PostingList implements PostingList
                     throw new CorruptIndexException("Frequency payload extends past posting list end", path);
                 pendingFreqPos = freqStart;
                 pendingFreqCount = count;
-                freqState = readFrequencies ? FREQ_STATE_UNLOADED : FREQ_STATE_CONSTANT;
+                freqState = FREQ_STATE_UNLOADED;
                 constantFreq = 1;
                 nextBlockPos = afterFreq;
             }
@@ -1382,8 +1851,6 @@ public final class V10PostingList implements PostingList
         rowPos = 0;
         rowLimit = count;
         currentBlockIdx = blockIdx;
-        hasPositions = false;
-        positionRow = 0;
         postingsDecoded += count;
     }
 
@@ -1409,8 +1876,6 @@ public final class V10PostingList implements PostingList
             if (cursor.position() != pendingFreqPos)
                 cursor.seek(pendingFreqPos);
             int fMode = cursor.readUnsignedByte();
-            hasPositions = (fMode & FREQ_HAS_POSITIONS) != 0;
-            fMode &= ~FREQ_HAS_POSITIONS;
             if (fMode == FREQ_MODE_ALL_ONE)
             {
                 constantFreq = 1;
@@ -1457,34 +1922,140 @@ public final class V10PostingList implements PostingList
         }
     }
 
+    private void ensurePosCursor() throws IOException
+    {
+        ensurePosDirectoryLoaded();
+        if (posCursor == null)
+        {
+            posSource = new V10RebuffererPageSource(positionsFile, forScan);
+            posCursor = new V10PageCursor(posSource);
+        }
+    }
+
+    private void prepareRowPositions(int targetRow) throws IOException
+    {
+        if (currentBlockIdx < 0 || targetRow < 0 || targetRow >= rowLimit)
+            throw new IllegalStateException("No current posting row");
+        ensurePosCursor();
+
+        if (posBlockIdx != currentBlockIdx)
+        {
+            long[] range = new long[2];
+            resolvePosBlockRange(currentBlockIdx, range);
+            posBlockIdx = currentBlockIdx;
+            posBlockStart = range[0];
+            posBlockEnd = range[1];
+            posCursorOffset = posBlockStart;
+            posRowInBlock = 0;
+            posStreamRow = -1;
+            posStreamRemaining = 0;
+            posAccumScratch[0] = 0;
+        }
+
+        if (posStreamRow == targetRow)
+            return;
+
+        if (targetRow < posRowInBlock)
+            throw new IllegalStateException("Cannot seek backwards within position block: cur=" + posRowInBlock + ", target=" + targetRow);
+
+        long valuesToSkip = 0L;
+        if (posStreamRow >= 0 && posStreamRemaining > 0)
+        {
+            valuesToSkip += posStreamRemaining;
+            posStreamRemaining = 0;
+        }
+        for (int r = posRowInBlock; r < targetRow; r++)
+        {
+            int f = currentBlockFreqInternal(r);
+            if (f <= 0)
+                throw new CorruptIndexException("Invalid posting frequency " + f + " at row " + r, cursor.filePath());
+            valuesToSkip += f;
+        }
+
+        if (valuesToSkip > 0L)
+        {
+            long remainingBudget = maxPositionSkipBytes == Long.MAX_VALUE
+                                   ? Long.MAX_VALUE
+                                   : Math.max(0L, maxPositionSkipBytes - positionBytesSkipped[0]);
+            posCursorOffset = V10PositionsCodec.skipLeb128Cursor(posCursor, posCursorOffset, posBlockEnd,
+                                                                 valuesToSkip, remainingBudget,
+                                                                 positionAbortCheck, positionBytesSkipped);
+            if (posCursorOffset >= posBlockEnd)
+                throw new CorruptIndexException("Position block ended before row " + targetRow
+                                                + " (offset=" + posCursorOffset + ", blockEnd=" + posBlockEnd + ')',
+                                                positionsFile.path());
+        }
+
+        int targetFreq = currentBlockFreqInternal(targetRow);
+        if (targetFreq <= 0)
+            throw new CorruptIndexException("Invalid posting frequency " + targetFreq + " at row " + targetRow, cursor.filePath());
+
+        posStreamRow = targetRow;
+        posStreamRemaining = targetFreq;
+        posAccumScratch[0] = 0;
+        posRowInBlock = targetRow + 1;
+    }
+
     @Override
     public int[] positions() throws IOException
     {
-        if (freqState == FREQ_STATE_UNLOADED)
-            loadPendingFrequencies();
-        if (!hasPositions)
-            throw new CorruptIndexException("Missing token positions", cursor.filePath());
+        int targetRow = rowPos - 1;
+        if (currentBlockIdx >= 0 && currentBlockIdx == lastPositionsBlockIdx && targetRow == lastPositionsRow && currentPositions != null)
+            return currentPositions;
+        int freq = currentBlockFreqInternal(targetRow);
+        if (freq <= 0)
+            throw new CorruptIndexException("Invalid posting frequency " + freq, cursor.filePath());
+        int[] result = new int[freq];
+        readPositions(result);
+        currentPositions = result;
+        lastPositionsBlockIdx = currentBlockIdx;
+        lastPositionsRow = targetRow;
+        return result;
+    }
 
-        // Loading frequencies leaves the cursor at the first position delta. A block jump resets positionRow.
-        while (positionRow < rowPos)
+    @Override
+    public int readPositions(int[] dst) throws IOException
+    {
+        int targetRow = rowPos - 1;
+        prepareRowPositions(targetRow);
+        int freq = currentBlockFreqInternal(targetRow);
+        if (posStreamRemaining != freq)
+            throw new IllegalStateException("Positions for current row were already partially or fully read");
+        if (dst.length < freq)
+            throw new IllegalArgumentException("Destination buffer length " + dst.length + " is smaller than frequency " + freq);
+        currentPositions = null;
+        lastPositionsRow = -1;
+        return readPositions(dst, 0, freq);
+    }
+
+    @Override
+    public int readPositions(int[] dst, int off, int maxCount) throws IOException
+    {
+        if (off < 0 || maxCount < 0 || off > dst.length - maxCount)
+            throw new IllegalArgumentException("Invalid destination slice [" + off + ", " + maxCount + ") for length " + dst.length);
+        int targetRow = rowPos - 1;
+        prepareRowPositions(targetRow);
+        if (posStreamRemaining == 0 || maxCount == 0)
+            return 0;
+
+        int take = Math.min(maxCount, posStreamRemaining);
+        posCursorOffset = V10PositionsCodec.readPositionsCursor(posCursor, posCursorOffset, posBlockEnd,
+                                                                take, dst, off, posAccumScratch, positionAbortCheck);
+        posStreamRemaining -= take;
+        if (posStreamRemaining == 0 && targetRow == rowLimit - 1 && posCursorOffset != posBlockEnd)
         {
-            int count = freqState == FREQ_STATE_CONSTANT ? constantFreq : freqs[positionRow];
-            if (count <= 0 || count > nextBlockPos - cursor.position())
-                throw new CorruptIndexException("Invalid position count " + count, cursor.filePath());
-            boolean keep = ++positionRow == rowPos;
-            if (keep)
-                currentPositions = new int[count];
-            int position = 0;
-            for (int i = 0; i < count; i++)
-            {
-                position += cursor.readUnsignedVInt32();
-                if (cursor.position() > nextBlockPos || position < 0)
-                    throw new CorruptIndexException("Invalid token position", cursor.filePath());
-                if (keep)
-                    currentPositions[i] = position;
-            }
+            throw new CorruptIndexException("Position block boundary mismatch at block " + posBlockIdx
+                                            + ": cursor=" + posCursorOffset + ", blockEnd=" + posBlockEnd,
+                                            positionsFile.path());
         }
-        return currentPositions;
+        return take;
+    }
+
+    @Override
+    public int nextPosition() throws IOException
+    {
+        int n = readPositions(singlePosScratch, 0, 1);
+        return n == 0 ? -1 : singlePosScratch[0];
     }
 
     private void ensureWordScratch()
@@ -1514,8 +2085,16 @@ public final class V10PostingList implements PostingList
         }
         finally
         {
-            if (dirSource != null)
-                dirSource.close();
+            try
+            {
+                if (dirSource != null)
+                    dirSource.close();
+            }
+            finally
+            {
+                if (posSource != null)
+                    posSource.close();
+            }
         }
     }
 
@@ -1526,14 +2105,30 @@ public final class V10PostingList implements PostingList
         private int rowId;
         private final int freq;
         @Nullable
+        private final byte[] posBytes;
+        @Nullable
         private final QueryEventListener.PostingListEventListener listener;
+        @Nullable
+        private final String filePath;
+        private boolean posStarted;
+        private int posRemaining;
+        private final int[] posState = new int[2];
+        private final int[] singleScratch = new int[1];
+        @Nullable
+        private int[] cachedPositions;
 
-        SingletonPostingList(int rowId, int freq, @Nullable QueryEventListener.PostingListEventListener listener)
+        SingletonPostingList(int rowId,
+                             int freq,
+                             @Nullable byte[] posBytes,
+                             @Nullable QueryEventListener.PostingListEventListener listener,
+                             @Nullable String filePath)
         {
             this.initialRowId = rowId;
             this.rowId = rowId;
             this.freq = freq;
+            this.posBytes = posBytes;
             this.listener = listener;
+            this.filePath = filePath;
         }
 
         @Override
@@ -1558,6 +2153,11 @@ public final class V10PostingList implements PostingList
         public void reset()
         {
             rowId = initialRowId;
+            posStarted = false;
+            posRemaining = 0;
+            posState[0] = 0;
+            posState[1] = 0;
+            cachedPositions = null;
         }
 
         @Override
@@ -1604,9 +2204,69 @@ public final class V10PostingList implements PostingList
         {
             return 1;
         }
+
+        private void ensurePositionsStarted() throws CorruptIndexException
+        {
+            if (posBytes == null)
+                throw new IllegalStateException("Posting list has no token positions");
+            if (!posStarted)
+            {
+                if (freq <= 0)
+                    throw new CorruptIndexException("Invalid singleton position frequency " + freq, filePath);
+                posStarted = true;
+                posRemaining = freq;
+                posState[0] = 0;
+                posState[1] = 0;
+            }
+        }
+
+        @Override
+        public int[] positions() throws IOException
+        {
+            if (cachedPositions != null)
+                return cachedPositions;
+            int[] dst = new int[freq];
+            readPositions(dst);
+            cachedPositions = dst;
+            return dst;
+        }
+
+        @Override
+        public int readPositions(int[] dst) throws IOException
+        {
+            ensurePositionsStarted();
+            if (posRemaining != freq)
+                throw new IllegalStateException("Positions for singleton row were already read");
+            if (dst.length < freq)
+                throw new IllegalArgumentException("Destination buffer length " + dst.length + " is smaller than frequency " + freq);
+            return readPositions(dst, 0, freq);
+        }
+
+        @Override
+        public int readPositions(int[] dst, int off, int maxCount) throws IOException
+        {
+            if (off < 0 || maxCount < 0 || off > dst.length - maxCount)
+                throw new IllegalArgumentException("Invalid destination slice [" + off + ", " + maxCount + ") for length " + dst.length);
+            ensurePositionsStarted();
+            if (posRemaining == 0 || maxCount == 0)
+                return 0;
+            int take = Math.min(maxCount, posRemaining);
+            V10PositionsCodec.readPositionsArray(posBytes, posState[0], posBytes.length, take, dst, off, posState, filePath);
+            posRemaining -= take;
+            if (posRemaining == 0 && posState[0] != posBytes.length)
+                throw new CorruptIndexException("Singleton position boundary mismatch: cursor=" + posState[0] + ", len=" + posBytes.length, filePath);
+            return take;
+        }
+
+        @Override
+        public int nextPosition() throws IOException
+        {
+            int n = readPositions(singleScratch, 0, 1);
+            return n == 0 ? -1 : singleScratch[0];
+        }
     }
 
-    /** Compact inline-array posting list with binary-search advance and optional frequencies. */
+    /** Compact inline-array posting list with binary-search advance, optional frequencies, and lazy LEB128 positions. */
     private static final class InlineArrayPostingList implements PostingList, InMemoryView
     {
         private final int[] rows;
@@ -1614,22 +2274,34 @@ public final class V10PostingList implements PostingList
         private final int[] freqs;
         private final int count;
         @Nullable
+        private final byte[] posBytes;
+        @Nullable
         private final QueryEventListener.PostingListEventListener listener;
+        @Nullable
+        private final String filePath;
         private int pos;
-        private int[][] positions;
+        private int posRowInList = 0;
+        private int posStreamRow = -1;
+        private int posStreamRemaining = 0;
+        private final int[] posState = new int[2];
+        private final int[] singleScratch = new int[1];
+        private int lastCachedRow = -1;
+        @Nullable
+        private int[] cachedPositions;
 
-        @Override
-        public int[] positions()
-        {
-            return positions[pos - 1];
-        }
-
-        InlineArrayPostingList(int[] rows, @Nullable int[] freqs, int count, @Nullable QueryEventListener.PostingListEventListener listener)
+        InlineArrayPostingList(int[] rows,
+                               @Nullable int[] freqs,
+                               int count,
+                               @Nullable byte[] posBytes,
+                               @Nullable QueryEventListener.PostingListEventListener listener,
+                               @Nullable String filePath)
         {
             this.rows = rows;
             this.freqs = freqs;
             this.count = count;
+            this.posBytes = posBytes;
             this.listener = listener;
+            this.filePath = filePath;
         }
 
         @Override
@@ -1654,6 +2326,13 @@ public final class V10PostingList implements PostingList
         public void reset()
         {
             pos = 0;
+            posRowInList = 0;
+            posStreamRow = -1;
+            posStreamRemaining = 0;
+            posState[0] = 0;
+            posState[1] = 0;
+            lastCachedRow = -1;
+            cachedPositions = null;
         }
 
         @Override
@@ -1685,6 +2364,17 @@ public final class V10PostingList implements PostingList
                 pos = lo + 1;
                 return rows[lo];
             }
+            int step = 1;
+            int probe = lo + 1;
+            while (probe < hi && rows[probe] < targetRowID)
+            {
+                lo = probe;
+                step <<= 1;
+                probe = lo + step;
+            }
+            if (probe < hi)
+                hi = probe;
+            lo++;
             while (lo < hi)
             {
                 int mid = (lo + hi) >>> 1;
@@ -1732,6 +2422,95 @@ public final class V10PostingList implements PostingList
         public int size()
         {
             return count;
+        }
+
+        private void prepareInlineRowPositions(int targetRow) throws CorruptIndexException
+        {
+            if (posBytes == null)
+                throw new IllegalStateException("Posting list has no token positions");
+            if (targetRow < 0 || targetRow >= count)
+                throw new IllegalStateException("No current posting row");
+            if (posStreamRow == targetRow)
+                return;
+            if (targetRow < posRowInList)
+                throw new IllegalStateException("Cannot seek backwards in inline positions: cur=" + posRowInList + ", target=" + targetRow);
+
+            long valuesToSkip = 0L;
+            if (posStreamRow >= 0 && posStreamRemaining > 0)
+            {
+                valuesToSkip += posStreamRemaining;
+                posStreamRemaining = 0;
+            }
+            for (int r = posRowInList; r < targetRow; r++)
+            {
+                int f = freqAt(r);
+                if (f <= 0)
+                    throw new CorruptIndexException("Invalid inline posting frequency " + f, filePath);
+                valuesToSkip += f;
+            }
+            if (valuesToSkip > 0L)
+                posState[0] = V10PositionsCodec.skipLeb128Array(posBytes, posState[0], posBytes.length, valuesToSkip, filePath);
+
+            int f = freqAt(targetRow);
+            if (f <= 0)
+                throw new CorruptIndexException("Invalid inline posting frequency " + f, filePath);
+            posStreamRow = targetRow;
+            posStreamRemaining = f;
+            posState[1] = 0;
+            posRowInList = targetRow + 1;
+        }
+
+        @Override
+        public int[] positions() throws IOException
+        {
+            int targetRow = pos - 1;
+            if (targetRow == lastCachedRow && cachedPositions != null)
+                return cachedPositions;
+            int f = freqAt(targetRow);
+            int[] dst = new int[f];
+            readPositions(dst);
+            lastCachedRow = targetRow;
+            cachedPositions = dst;
+            return dst;
+        }
+
+        @Override
+        public int readPositions(int[] dst) throws IOException
+        {
+            int targetRow = pos - 1;
+            prepareInlineRowPositions(targetRow);
+            int f = freqAt(targetRow);
+            if (posStreamRemaining != f)
+                throw new IllegalStateException("Positions for current inline row were already read");
+            if (dst.length < f)
+                throw new IllegalArgumentException("Destination buffer length " + dst.length + " is smaller than frequency " + f);
+            cachedPositions = null;
+            lastCachedRow = -1;
+            return readPositions(dst, 0, f);
+        }
+
+        @Override
+        public int readPositions(int[] dst, int off, int maxCount) throws IOException
+        {
+            if (off < 0 || maxCount < 0 || off > dst.length - maxCount)
+                throw new IllegalArgumentException("Invalid destination slice [" + off + ", " + maxCount + ") for length " + dst.length);
+            int targetRow = pos - 1;
+            prepareInlineRowPositions(targetRow);
+            if (posStreamRemaining == 0 || maxCount == 0)
+                return 0;
+            int take = Math.min(maxCount, posStreamRemaining);
+            V10PositionsCodec.readPositionsArray(posBytes, posState[0], posBytes.length, take, dst, off, posState, filePath);
+            posStreamRemaining -= take;
+            if (posStreamRemaining == 0 && targetRow == count - 1 && posState[0] != posBytes.length)
+                throw new CorruptIndexException("Inline position boundary mismatch: cursor=" + posState[0] + ", len=" + posBytes.length, filePath);
+            return take;
+        }
+
+        @Override
+        public int nextPosition() throws IOException
+        {
+            int n = readPositions(singleScratch, 0, 1);
+            return n == 0 ? -1 : singleScratch[0];
         }
     }
 

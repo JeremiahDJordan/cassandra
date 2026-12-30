@@ -67,6 +67,17 @@ public class PerIndexFiles implements Closeable
         return getFile(IndexComponentType.POSTING_LISTS).sharedCopy();
     }
 
+    /**
+     * Returns a shared copy of the optional {@code POSTING_POSITIONS} handle, or {@code null} if absent.
+     * It is the caller's responsibility to close any non-null returned file handle.
+     */
+    @Nullable
+    public FileHandle postingPositions()
+    {
+        FileHandle file = files.get(IndexComponentType.POSTING_POSITIONS);
+        return file == null ? null : file.sharedCopy();
+    }
+
     /** It is the caller's responsibility to close the returned file handle. */
     public FileHandle kdtree()
     {

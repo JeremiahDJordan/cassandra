@@ -157,18 +157,67 @@ public final class V10LiteralIndexWriter implements Closeable
     }
 
     /**
+     * Adds one strictly ascending term slice with strictly ascending row IDs, term frequencies, and
+     * pre-encoded LEB128 position slices. If an {@link IOException} is thrown mid-term, the writer
+     * must be closed and discarded.
+     */
+    public void addTerm(byte[] term,
+                        int off,
+                        int len,
+                        int[] rowIds,
+                        int[] freqs,
+                        int count,
+                        byte[] posBytes,
+                        int[] posOffsets,
+                        int[] posLengths) throws IOException
+    {
+        dictionaryWriter.addTerm(term, off, len, rowIds, freqs, count, posBytes, posOffsets, posLengths);
+    }
+
+    /**
      * Begins a strictly ascending term whose sorted row IDs are appended via {@link #addTermRows}
-     * and completed via {@link #finishTerm()}. If an {@link IOException} is thrown mid-term,
-     * the writer must be closed and discarded.
+     * or {@link #addTermRowsWithPositions} and completed via {@link #finishTerm()}. If an
+     * {@link IOException} is thrown mid-term, the writer must be closed and discarded.
      */
     public void startTerm(byte[] term, int off, int len)
     {
         dictionaryWriter.startTerm(term, off, len);
     }
 
+    public void startTerm(byte[] term, int off, int len, boolean hasPositions)
+    {
+        dictionaryWriter.startTerm(term, off, len, hasPositions);
+    }
+
     public void addTermRows(int[] rowIds, @Nullable int[] freqs, int from, int count) throws IOException
     {
         dictionaryWriter.addTermRows(rowIds, freqs, from, count);
+    }
+
+    public void addTermRowsWithPositions(int[] rowIds,
+                                         int[] freqs,
+                                         int from,
+                                         int count,
+                                         byte[] posBytes,
+                                         int[] posOffsets,
+                                         int[] posLengths) throws IOException
+    {
+        dictionaryWriter.addTermRowsWithPositions(rowIds, freqs, from, count, posBytes, posOffsets, posLengths);
+    }
+
+    public void startTermRow(int rowId, int freq) throws IOException
+    {
+        dictionaryWriter.startTermRow(rowId, freq);
+    }
+
+    public void addTermRowPositions(byte[] posBytes, int off, int len) throws IOException
+    {
+        dictionaryWriter.addTermRowPositions(posBytes, off, len);
+    }
+
+    public void finishTermRow() throws IOException
+    {
+        dictionaryWriter.finishTermRow();
     }
 
     public void finishTerm() throws IOException

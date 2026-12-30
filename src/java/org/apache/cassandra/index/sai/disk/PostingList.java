@@ -59,6 +59,35 @@ public interface PostingList extends Closeable
         throw new IllegalStateException("Posting list has no token positions");
     }
 
+    /**
+     * Reads all token positions of the current row into {@code dst[0..freq)} and returns {@code freq}.
+     */
+    default int readPositions(int[] dst) throws IOException
+    {
+        int[] pos = positions();
+        if (dst.length < pos.length)
+            throw new IllegalArgumentException("Destination buffer length " + dst.length + " is smaller than frequency " + pos.length);
+        System.arraycopy(pos, 0, dst, 0, pos.length);
+        return pos.length;
+    }
+
+    /**
+     * Reads up to {@code maxCount} remaining token positions of the current row into
+     * {@code dst[off .. off + n)}, returning the count read or {@code 0} when exhausted.
+     */
+    default int readPositions(int[] dst, int off, int maxCount) throws IOException
+    {
+        throw new IllegalStateException("Posting list does not support streaming token positions");
+    }
+
+    /**
+     * Reads and returns the next token position of the current row, or {@code -1} when exhausted.
+     */
+    default int nextPosition() throws IOException
+    {
+        throw new IllegalStateException("Posting list does not support streaming token positions");
+    }
+
     int size();
 
     /**

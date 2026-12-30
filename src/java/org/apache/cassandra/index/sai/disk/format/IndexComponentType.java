@@ -69,7 +69,14 @@ public enum IndexComponentType
      */
     POSTING_LISTS("PostingLists"),
     /**
-     * Stores per-4-KiB-page CRC32C checksums for format JA {@code TERMS_DATA} and {@code POSTING_LISTS}.
+     * Stores optional LEB128 delta-encoded token positions for format JA external posting lists.
+     * <p>
+     * V10
+     */
+    POSTING_POSITIONS("PostingPositions"),
+    /**
+     * Stores per-4-KiB-page CRC32C checksums for format JA {@code TERMS_DATA}, {@code POSTING_LISTS},
+     * and optional {@code POSTING_POSITIONS}.
      * <p>
      * V10
      */

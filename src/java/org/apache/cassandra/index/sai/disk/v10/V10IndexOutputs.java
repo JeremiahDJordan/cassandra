@@ -18,6 +18,7 @@ package org.apache.cassandra.index.sai.disk.v10;
 
 import java.io.Closeable;
 import java.io.IOException;
+import javax.annotation.Nullable;
 import javax.annotation.concurrent.NotThreadSafe;
 
 import com.google.common.annotations.VisibleForTesting;
@@ -35,9 +36,10 @@ import org.apache.cassandra.utils.Throwables;
 import org.apache.lucene.index.CorruptIndexException;
 
 /**
- * Long-lived format JA output session holding one sequential writer for {@code TERMS_DATA} and one for
- * {@code POSTING_LISTS} across all segments of an index build, streaming per-page {@link java.util.zip.CRC32C}
- * checksums into {@link IndexComponentType#PAGE_CHECKSUMS} on {@link #finish()}.
+ * Long-lived format JA output session holding sequential writers for {@code TERMS_DATA}, {@code POSTING_LISTS},
+ * and optional {@code POSTING_POSITIONS} (created lazily only when an external posting list writes positions)
+ * across all segments of an index build, streaming per-page {@link java.util.zip.CRC32C} checksums into
+ * {@link IndexComponentType#PAGE_CHECKSUMS} on {@link #finish()}.
  */
 @NotThreadSafe
 public final class V10IndexOutputs implements Closeable
@@ -54,20 +56,26 @@ public final class V10IndexOutputs implements Closeable
     {
         public final long termsLength;
         public final long postingsLength;
+        public final long positionsLength;
 
-        public FileLengths(long termsLength, long postingsLength)
+        public FileLengths(long termsLength, long postingsLength, long positionsLength)
         {
             this.termsLength = termsLength;
             this.postingsLength = postingsLength;
+            this.positionsLength = positionsLength;
         }
     }
 
     private final IndexComponents.ForWrite components;
+    private final int maxInMemoryChecksums;
     private final PageChecksums.Output termsOutput;
     private final PageChecksums.Output postingsOutput;
+    @Nullable
+    private PageChecksums.Output positionsOutput;
 
     private long termsLength;
     private long postingsLength;
+    private long positionsLength;
     private boolean finished;
     private boolean aborted;
 
@@ -80,6 +88,7 @@ public final class V10IndexOutputs implements Closeable
     public V10IndexOutputs(IndexComponents.ForWrite components, int maxInMemoryChecksums) throws IOException
     {
         this.components = components;
+        this.maxInMemoryChecksums = maxInMemoryChecksums;
         PageChecksums.Output terms = null;
         PageChecksums.Output postings = null;
         try
@@ -121,6 +130,26 @@ public final class V10IndexOutputs implements Closeable
         return postingsOutput;
     }
 
+    /**
+     * Lazily creates and returns the {@code POSTING_POSITIONS} output on first external position write.
+     */
+    public PageChecksums.Output positionsOutput() throws IOException
+    {
+        if (finished || aborted)
+            throw new IllegalStateException("V10IndexOutputs is already closed");
+        if (positionsOutput == null)
+        {
+            SequentialWriter posSeq = components.addOrGet(IndexComponentType.POSTING_POSITIONS).openUnchecksummedOutput();
+            positionsOutput = new PageChecksums.Output(posSeq, () -> components.tmpFileFor("positions_page_checksums"), maxInMemoryChecksums);
+        }
+        return positionsOutput;
+    }
+
+    public boolean hasPositionsOutput()
+    {
+        return positionsOutput != null;
+    }
+
     public long termsLength()
     {
         return termsLength;
@@ -131,10 +160,15 @@ public final class V10IndexOutputs implements Closeable
         return postingsLength;
     }
 
+    public long positionsLength()
+    {
+        return positionsLength;
+    }
+
     /**
-     * Finishes {@code TERMS_DATA} and {@code POSTING_LISTS}, writes packed checksum pages
-     * {@code [termsData CRC32Cs][postingLists CRC32Cs]} into {@code PAGE_CHECKSUMS}, and removes
-     * any temporary spill files.
+     * Finishes {@code TERMS_DATA}, {@code POSTING_LISTS}, and optional {@code POSTING_POSITIONS},
+     * writes packed checksum pages {@code [termsData CRC32Cs][postingLists CRC32Cs][postingPositions CRC32Cs]}
+     * into {@code PAGE_CHECKSUMS}, and removes any temporary spill files.
      */
     public void finish() throws IOException
     {
@@ -155,14 +189,28 @@ public final class V10IndexOutputs implements Closeable
             assert (termsLength & PageChecksums.PAGE_MASK) == 0L : "Unaligned terms length: " + termsLength;
             assert (postingsLength & PageChecksums.PAGE_MASK) == 0L : "Unaligned postings length: " + postingsLength;
 
+            if (positionsOutput != null)
+            {
+                positionsOutput.padToPageBoundary();
+                positionsOutput.finishData();
+                this.positionsLength = positionsOutput.position();
+                assert (positionsLength & PageChecksums.PAGE_MASK) == 0L : "Unaligned positions length: " + positionsLength;
+            }
+            else
+            {
+                this.positionsLength = 0L;
+            }
+
             try (SequentialWriter checksumsSeq = components.addOrGet(IndexComponentType.PAGE_CHECKSUMS).openUnchecksummedOutput())
             {
                 PageChecksums.Writer writer = new PageChecksums.Writer(checksumsSeq);
                 termsOutput.copyChecksumsTo(writer);
                 postingsOutput.copyChecksumsTo(writer);
+                if (positionsOutput != null)
+                    positionsOutput.copyChecksumsTo(writer);
                 writer.finish();
             }
-            Throwable closeFail = Throwables.close(null, termsOutput, postingsOutput);
+            Throwable closeFail = Throwables.close(null, termsOutput, postingsOutput, positionsOutput);
             Throwables.maybeFail(closeFail, IOException.class);
         }
         catch (Throwable t)
@@ -173,7 +221,7 @@ public final class V10IndexOutputs implements Closeable
     }
 
     /**
-     * Persists exact {@code TERMS_DATA} and {@code POSTING_LISTS} file lengths into {@code META}.
+     * Persists exact {@code TERMS_DATA}, {@code POSTING_LISTS}, and {@code POSTING_POSITIONS} file lengths into {@code META}.
      */
     public void writeMetadata(MetadataWriter writer) throws IOException
     {
@@ -183,6 +231,7 @@ public final class V10IndexOutputs implements Closeable
         {
             out.writeLong(termsLength);
             out.writeLong(postingsLength);
+            out.writeLong(positionsLength);
         }
     }
 
@@ -199,13 +248,18 @@ public final class V10IndexOutputs implements Closeable
         }
         try (IndexInput input = in)
         {
-            if (input.length() != 2L * Long.BYTES)
+            if (input.length() != 3L * Long.BYTES)
                 throw new CorruptIndexException("Invalid " + PAGE_CHECKSUMS_META_NAME + " metadata length " + input.length(), resourceDescription);
             long termsLen = input.readLong();
             long postingsLen = input.readLong();
-            if (termsLen < 0L || postingsLen < 0L)
-                throw new CorruptIndexException("Negative JA component lengths in META: terms=" + termsLen + ", postings=" + postingsLen, resourceDescription);
-            return new FileLengths(termsLen, postingsLen);
+            long positionsLen = input.readLong();
+            if (termsLen < 0L || postingsLen < 0L || positionsLen < 0L)
+            {
+                throw new CorruptIndexException("Negative JA component lengths in META: terms=" + termsLen
+                                                + ", postings=" + postingsLen + ", positions=" + positionsLen,
+                                                resourceDescription);
+            }
+            return new FileLengths(termsLen, postingsLen, positionsLen);
         }
     }
 
@@ -216,6 +270,8 @@ public final class V10IndexOutputs implements Closeable
         aborted = true;
         termsOutput.abort();
         postingsOutput.abort();
+        if (positionsOutput != null)
+            positionsOutput.abort();
     }
 
     @Override
