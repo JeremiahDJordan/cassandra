@@ -38,6 +38,7 @@ import org.apache.cassandra.cql3.CQL3Type;
 import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.cql3.CqlBuilder;
 import org.apache.cassandra.cql3.FunctionContext;
+import org.apache.cassandra.cql3.functions.AbstractFunction;
 import org.apache.cassandra.cql3.functions.Arguments;
 import org.apache.cassandra.cql3.functions.Function;
 import org.apache.cassandra.cql3.functions.FunctionName;
@@ -155,7 +156,7 @@ public class ColumnMask
 
         for (int i = 1; i < argTypes.size(); i++)
         {
-            if (!function.argTypes().get(i).asCQL3Type().equals(argTypes.get(i).asCQL3Type()))
+            if (!AbstractFunction.typesMatch(function.argTypes().get(i), argTypes.get(i)))
                 return false;
         }
         return true;

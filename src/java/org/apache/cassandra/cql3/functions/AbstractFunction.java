@@ -199,7 +199,7 @@ public abstract class AbstractFunction implements Function
         return true;
     }
 
-    private static boolean typesMatch(AbstractType<?> t1, AbstractType<?> t2)
+    public static boolean typesMatch(AbstractType<?> t1, AbstractType<?> t2)
     {
         return t1.freeze().asCQL3Type().toString().equals(t2.freeze().asCQL3Type().toString());
     }

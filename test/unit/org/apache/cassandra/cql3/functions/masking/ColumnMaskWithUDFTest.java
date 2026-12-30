@@ -305,6 +305,17 @@ public class ColumnMaskWithUDFTest extends ColumnMaskTester
         assertMaskIsRead(table);
     }
 
+    @Test
+    public void testAlterTableAfterCommentOnType() throws Throwable
+    {
+        String type = createType("CREATE TYPE %s (a int)");
+        String function = createFunction(KEYSPACE, "int, " + type, "CREATE FUNCTION %s (v int, u " + type + ") CALLED ON NULL INPUT RETURNS int LANGUAGE java AS 'return 0;'");
+        String table = createTable(KEYSPACE, "CREATE TABLE %s (k int PRIMARY KEY, v int MASKED WITH " + function + "(null))");
+        schemaChange("COMMENT ON TYPE " + KEYSPACE + '.' + type + " IS 'commented'");
+        alterTable("ALTER TABLE %s ADD a int");
+        assertMaskIsRead(table);
+    }
+
     private void assertMaskIsRead(String table) throws Throwable
     {
         ColumnIdentifier column = ColumnIdentifier.getInterned("v", false);
