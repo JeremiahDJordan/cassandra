@@ -25,6 +25,7 @@ import com.google.common.collect.Sets;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.SerializationHeader;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
+import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.SSTableRewriter;
 import org.apache.cassandra.io.sstable.ScannerList;
@@ -89,7 +90,12 @@ public class Upgrader
             writer.switchWriter(createCompactionWriter(sstable.getSSTableMetadata()));
             iter.setTargetDirectory(writer.currentWriter().getFilename());
             while (iter.hasNext())
-                writer.append(iter.next());
+            {
+                try (UnfilteredRowIterator partition = iter.next())
+                {
+                    writer.append(partition);
+                }
+            }
 
             writer.finish();
             outputHandler.output("Upgrade of " + sstable + " complete.");

@@ -110,8 +110,11 @@ public class DuplicateRowChecker extends Transformation<BaseRowIterator<?>>
     {
         if (!DatabaseDescriptor.checkForDuplicateRowsDuringCompaction())
             return iterator;
-        final List<InetAddressAndPort> address = Collections.singletonList(FBUtilities.getBroadcastAddressAndPort());
-        final boolean snapshot = DatabaseDescriptor.snapshotOnDuplicateRowDetection();
+        final boolean snapshot = DatabaseDescriptor.snapshotOnDuplicateRowDetection()
+                                 && DatabaseDescriptor.isDaemonInitialized();
+        final List<InetAddressAndPort> address = snapshot
+                                                 ? Collections.singletonList(FBUtilities.getBroadcastAddressAndPort())
+                                                 : Collections.emptyList();
         return Transformation.apply(iterator, new Transformation<UnfilteredRowIterator>()
         {
             protected UnfilteredRowIterator applyToPartition(UnfilteredRowIterator partition)
