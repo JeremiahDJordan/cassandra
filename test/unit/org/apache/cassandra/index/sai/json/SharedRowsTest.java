@@ -337,14 +337,21 @@ public class SharedRowsTest extends JsonIndexTester
     {
         createTableOfRows();
         createRowIndex();
+        // a comparison that a search waits for can have begun with any of the flushes
+        long start = System.nanoTime();
         write("a", 0, 100, 1);
         write("a", 1000, 1001, 1);
         slowDownBackground(5000);
         Injections.inject(Injections.newCustom("not_prepared").add(in(SSTableSegments.class, "compareShared")).add(ActionBuilder.newActionBuilder().actions().doReturn("")).build());
+        Injections.Counter looks = Injections.newCounter("looks").add(in(JsonIndexGroup.class, "waitForComparison")).build();
+        Injections.inject(looks);
         write("b", 0, 100, 2);
-        assertThat(millisUntilRefused()).isGreaterThan(300);
+        assertRefused();
+        assertThat(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)).isGreaterThan(800);
         // the others don't keep their threads for as long again
-        assertThat(millisUntilRefused()).isLessThan(500);
+        looks.reset();
+        assertRefused();
+        assertThat(looks.get()).isOne();
         // its SSTable shares no rows with others that have the partition
         assertRows(execute("SELECT id FROM %s WHERE id = 1000 AND expr(" + index + ", '{\"filter\": {\"a\": 1}}')"), row(1000));
         Util.spinAssertEquals(50, () -> {
@@ -359,11 +366,9 @@ public class SharedRowsTest extends JsonIndexTester
         }, 30);
     }
 
-    private long millisUntilRefused()
+    private void assertRefused()
     {
-        long start = System.nanoTime();
         assertThatThrownBy(() -> find(BOTH)).isInstanceOf(RowsNotComparedException.class);
-        return TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
     }
 
     /**
