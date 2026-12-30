@@ -18,24 +18,31 @@ package org.apache.cassandra.index.sai;
 
 import java.io.Closeable;
 import java.io.IOException;
+import java.util.AbstractSet;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.WeakHashMap;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BooleanSupplier;
 import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.Iterators;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -58,7 +65,11 @@ import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.utils.NoSpamLogger;
+import org.apache.cassandra.utils.concurrent.OpOrder;
 import org.apache.cassandra.utils.concurrent.Ref;
+import org.apache.cassandra.utils.concurrent.UncheckedInterruptedException;
+
+import static org.apache.cassandra.utils.Clock.Global.nanoTime;
 
 /**
  * Table-scoped row-overlap tracker for multi-column SAI queries sharing {@link SharedRows} and
@@ -73,6 +84,10 @@ public final class SaiSharedRows implements Closeable
     private static final NoSpamLogger noSpamLogger = NoSpamLogger.getLogger(logger, 1L, TimeUnit.MINUTES);
     private static final int ROWS_BETWEEN_CHECKS = 1024;
     private static final int SYNC_CHUNK_ROWS = 2048;
+    private static final int LOOKUPS_BETWEEN_CHECKS = 64;
+    /** After this many chunks a background memtable sync goes to the end of the queue of the comparer. */
+    private static final int BACKGROUND_SYNC_CHUNKS = 4;
+    private static final long BACKGROUND_SYNC_RETRY_NANOS = TimeUnit.SECONDS.toNanos(5L);
     private static final long BYTES_PER_MEMTABLE_SHARED_KEY = 256L;
     private static final long MEMTABLE_SHARED_HEAP_DIVISOR = 64L;
 
@@ -519,172 +534,349 @@ public final class SaiSharedRows implements Closeable
     }
 
     /**
+     * The first {@code size} keys that were added to a map that only grows.
+     */
+    private static final class BoundedKeySet extends AbstractSet<PrimaryKey>
+    {
+        private final Map<PrimaryKey, Integer> ordinals;
+        private final int size;
+
+        private BoundedKeySet(Map<PrimaryKey, Integer> ordinals, int size)
+        {
+            this.ordinals = ordinals;
+            this.size = size;
+        }
+
+        @Override
+        public boolean contains(Object key)
+        {
+            Integer ordinal = ordinals.get(key);
+            return ordinal != null && ordinal < size;
+        }
+
+        @Override
+        public Iterator<PrimaryKey> iterator()
+        {
+            return Iterators.transform(Iterators.filter(ordinals.entrySet().iterator(), e -> e.getValue() < size), Map.Entry::getKey);
+        }
+
+        @Override
+        public int size()
+        {
+            return size;
+        }
+    }
+
+    /**
+     * How far the rows of a memtable were looked up in one SSTable, and the rows of the SSTable that were found.
+     */
+    private static final class SstableProgress
+    {
+        /** The number of rows looked up by index and part. Replaced and never changed, so SSTables can share it. */
+        private int[][] synced = new int[0][];
+        private final SharedInMemory shared = new SharedInMemory();
+    }
+
+    /**
      * Incremental per-memtable overlap tracker backed by {@link SharedInMemory}.
      */
-    private static final class MemtableState
+    private final class MemtableState
     {
-        private final Map<CompactTextMemtableIndex, Map<String, int[]>> comparedRowByIndexAndSstable = new IdentityHashMap<>();
-        private final Map<String, SharedInMemory> sstableShared = new HashMap<>();
-        private final Set<PrimaryKey> sharedKeys = new HashSet<>();
-        private Set<PrimaryKey> sharedKeysSnapshot = Collections.emptySet();
-        private boolean snapshotDirty;
-        private int seq;
-        private boolean overflowed;
-
+        private final ReentrantLock lock = new ReentrantLock();
+        /** Every index of the memtable that a query used, so that the background sync covers all of them. */
+        private final CopyOnWriteArrayList<CompactTextMemtableIndex> indexes = new CopyOnWriteArrayList<>();
+        private final Map<String, SstableProgress> progressBySstable = new HashMap<>();
+        /** Null once there were too many. Snapshots keep the map they were made with. */
         @Nullable
-        synchronized Set<PrimaryKey> sync(List<MemtableIndex> fieldIndexes,
-                                          List<SstableSegment> sstables,
-                                          int maxSharedKeys,
-                                          QueryContext queryContext,
-                                          Map<Descriptor, List<SharedInMemory.Rows>> outExclusions,
-                                          Map<CompactTextMemtableIndex, int[]> outVisibleRows) throws IOException
+        private Map<PrimaryKey, Integer> sharedKeys = new ConcurrentHashMap<>();
+        private int sharedKeyCount;
+        private int seq;
+        private volatile boolean backgroundRunning;
+        private volatile boolean discarded;
+
+        private void track(List<MemtableIndex> fieldIndexes)
         {
-            if (overflowed)
-                return null;
-
-            // Capture one visible-row watermark per index part for both overlap detection and query scoring.
             for (int f = 0; f < fieldIndexes.size(); f++)
             {
-                MemtableIndex idx = fieldIndexes.get(f);
-                if (!(idx instanceof CompactTextMemtableIndex))
-                    continue;
-                CompactTextMemtableIndex compact = (CompactTextMemtableIndex) idx;
-                if (outVisibleRows.containsKey(compact))
-                    continue;
-                int partCount = compact.partCount();
-                int[] visible = new int[partCount];
-                for (int p = 0; p < partCount; p++)
-                    visible[p] = compact.partVisibleRows(p);
-                outVisibleRows.put(compact, visible);
+                MemtableIndex index = fieldIndexes.get(f);
+                if (index instanceof CompactTextMemtableIndex)
+                    indexes.addIfAbsent((CompactTextMemtableIndex) index);
             }
+        }
 
-            if (sstables.isEmpty())
-                return sharedKeysSnapshot;
-
-            for (int f = 0; f < fieldIndexes.size(); f++)
+        /**
+         * @return the shared keys, or null if there are too many or if the sync isn't done when {@code isOver}
+         */
+        @Nullable
+        private Set<PrimaryKey> sync(List<SstableSegment> sstables,
+                                     BooleanSupplier isOver,
+                                     Map<Descriptor, List<SharedInMemory.Rows>> outExclusions,
+                                     Map<CompactTextMemtableIndex, int[]> outVisibleRows) throws IOException
+        {
+            if (!lockUnlessOver(isOver))
             {
-                MemtableIndex idx = fieldIndexes.get(f);
-                if (!(idx instanceof CompactTextMemtableIndex))
-                    continue;
-                CompactTextMemtableIndex compact = (CompactTextMemtableIndex) idx;
-                int[] visible = outVisibleRows.get(compact);
-                int partCount = visible.length;
-                Map<String, int[]> bySstable = comparedRowByIndexAndSstable.computeIfAbsent(compact, k -> new HashMap<>());
+                // A running background sync doesn't take the rows written since it began.
+                triggerMemtableSync();
+                return null;
+            }
+            try
+            {
+                // One visible-row watermark per index part, for both overlap detection and query scoring.
+                int[][] visible = visibleRows();
+                while (true)
+                {
+                    if (sharedKeys == null)
+                        return null;
+                    List<SstableSegment> pending = nextPending(sstables, visible);
+                    if (pending.isEmpty())
+                        break;
+                    if (isOver.getAsBoolean())
+                    {
+                        triggerMemtableSync();
+                        return null;
+                    }
+                    syncNextChunk(pending, visible, isOver);
+                }
 
+                for (int i = 0; i < visible.length; i++)
+                    outVisibleRows.put(indexes.get(i), visible[i]);
                 for (int s = 0; s < sstables.size(); s++)
                 {
-                    SstableSegment seg = sstables.get(s);
-                    if (seg.rowCount == 0 && !seg.sstable.mayHaveTombstones())
-                        continue;
-                    int[] compared = bySstable.computeIfAbsent(seg.key(), k -> new int[partCount]);
-                    boolean segHasTombstones = seg.sstable.mayHaveTombstones();
-                    for (int p = 0; p < partCount; p++)
-                    {
-                        int vis = visible[p];
-                        int pos = compared[p];
-                        while (pos < vis)
-                        {
-                            int chunkEnd = Math.min(vis, pos + SYNC_CHUNK_ROWS);
-                            List<PrimaryKey> candidates = null;
-                            for (int r = pos; r < chunkEnd; r++)
-                            {
-                                queryContext.checkpointPeriodically(r);
-                                if (!compact.partIsLive(p, r, vis))
-                                    continue;
-                                PrimaryKey pk = compact.partPrimaryKeyOrNull(p, r);
-                                if (pk == null)
-                                    continue;
-                                DecoratedKey dk = pk.partitionKey();
-                                if (dk.compareTo(seg.sstable.getFirst()) >= 0
-                                    && dk.compareTo(seg.sstable.getLast()) <= 0
-                                    && seg.sstable.mayContainAssumingKeyIsInRange(dk))
-                                {
-                                    if (candidates == null)
-                                        candidates = new ArrayList<>();
-                                    candidates.add(pk);
-                                }
-                            }
+                    SstableSegment segment = sstables.get(s);
+                    SstableProgress progress = progressBySstable.get(segment.key());
+                    if (progress != null)
+                        progress.shared.addTo(outExclusions.computeIfAbsent(segment.descriptor, k -> new ArrayList<>()), seq);
+                }
+                return new BoundedKeySet(sharedKeys, sharedKeyCount);
+            }
+            finally
+            {
+                lock.unlock();
+            }
+        }
 
-                            if (candidates != null && !candidates.isEmpty())
-                            {
-                                // PrimaryKeyMap is forward-only, so sort and open one per chunk.
-                                Collections.sort(candidates);
-                                SharedInMemory inMem = sstableShared.computeIfAbsent(seg.key(), k -> new SharedInMemory());
-                                PrimaryKeyMap pkm = seg.rowCount > 0
-                                                    ? seg.context.primaryKeyMapFactory().newPerSSTablePrimaryKeyMap()
-                                                    : null;
-                                try
-                                {
-                                    PrimaryKey prev = null;
-                                    for (int i = 0; i < candidates.size(); i++)
-                                    {
-                                        PrimaryKey pk = candidates.get(i);
-                                        if (prev != null && prev.equals(pk))
-                                            continue;
-                                        prev = pk;
-                                        queryContext.checkpointPeriodically(i);
-                                        long rowInSeg = pkm != null ? pkm.exactRowIdOrInvertedCeiling(pk) : -1L;
-                                        if (rowInSeg >= 0)
-                                        {
-                                            inMem.add((int) rowInSeg, seq++);
-                                            if (sharedKeys.add(pk))
-                                                snapshotDirty = true;
-                                        }
-                                        else if (segHasTombstones && seg.sstable.getPosition(pk.partitionKey(), SSTableReader.Operator.EQ) >= 0L)
-                                        {
-                                            if (sharedKeys.add(pk))
-                                                snapshotDirty = true;
-                                        }
-                                        if (sharedKeys.size() > maxSharedKeys)
-                                        {
-                                            overflowed = true;
-                                            sharedKeys.clear();
-                                            sharedKeysSnapshot = Collections.emptySet();
-                                            snapshotDirty = false;
-                                            sstableShared.clear();
-                                            comparedRowByIndexAndSstable.clear();
-                                            return null;
-                                        }
-                                    }
-                                }
-                                finally
-                                {
-                                    FileUtils.closeQuietly(pkm);
-                                }
-                            }
-                            // Commit progress per chunk so an aborted query does not re-scan prior chunks.
-                            compared[p] = chunkEnd;
-                            pos = chunkEnd;
-                        }
+        private boolean lockUnlessOver(BooleanSupplier isOver)
+        {
+            try
+            {
+                while (!lock.tryLock(backgroundRunning ? 0L : 1L, TimeUnit.MILLISECONDS))
+                {
+                    if (backgroundRunning || isOver.getAsBoolean())
+                        return false;
+                }
+                return true;
+            }
+            catch (InterruptedException e)
+            {
+                throw new UncheckedInterruptedException(e);
+            }
+        }
+
+        /**
+         * Syncs the rows that are visible at the start, so that it ends while there are writes.
+         *
+         * @return the number of chunks, less than {@code maxChunks} if nothing is left
+         */
+        private int syncInBackground(List<SstableSegment> sstables, int maxChunks) throws IOException
+        {
+            int[][] visible = null;
+            for (int chunks = 0; chunks < maxChunks; chunks++)
+            {
+                // The keys can be in native memory, which is freed after the discard once earlier reads have ended.
+                try (OpOrder.Group reading = cfs.readOrdering.start())
+                {
+                    lock.lock();
+                    try
+                    {
+                        if (closed || discarded || sharedKeys == null)
+                            return chunks;
+                        if (visible == null)
+                            visible = visibleRows();
+                        List<SstableSegment> pending = nextPending(sstables, visible);
+                        if (pending.isEmpty())
+                            return chunks;
+                        backgroundRunning = true;
+                        syncNextChunk(pending, visible, () -> closed || discarded);
+                    }
+                    finally
+                    {
+                        backgroundRunning = false;
+                        lock.unlock();
+                    }
+                }
+            }
+            return maxChunks;
+        }
+
+        private int[][] visibleRows()
+        {
+            int[][] visible = new int[indexes.size()][];
+            for (int i = 0; i < visible.length; i++)
+            {
+                CompactTextMemtableIndex index = indexes.get(i);
+                visible[i] = new int[index.partCount()];
+                for (int p = 0; p < visible[i].length; p++)
+                    visible[i][p] = index.partVisibleRows(p);
+            }
+            return visible;
+        }
+
+        /**
+         * @return the first SSTable that lacks visible rows, with the others that were synced equally far
+         */
+        private List<SstableSegment> nextPending(List<SstableSegment> sstables, int[][] visible)
+        {
+            List<SstableSegment> pending = new ArrayList<>();
+            int[][] first = null;
+            for (int s = 0; s < sstables.size(); s++)
+            {
+                SstableSegment segment = sstables.get(s);
+                if (segment.rowCount == 0 && !segment.sstable.mayHaveTombstones())
+                    continue;
+                int[][] synced = synced(segment, visible);
+                if (first == null && isPending(synced, visible))
+                    first = synced;
+                if (first != null && Arrays.deepEquals(first, synced))
+                    pending.add(segment);
+            }
+            return pending;
+        }
+
+        private int[][] synced(SstableSegment segment, int[][] visible)
+        {
+            SstableProgress progress = progressBySstable.computeIfAbsent(segment.key(), k -> new SstableProgress());
+            int known = progress.synced.length;
+            if (known < visible.length)
+            {
+                int[][] synced = Arrays.copyOf(progress.synced, visible.length);
+                for (int i = known; i < visible.length; i++)
+                    synced[i] = new int[visible[i].length];
+                progress.synced = synced;
+            }
+            return progress.synced;
+        }
+
+        private boolean isPending(int[][] synced, int[][] visible)
+        {
+            for (int i = 0; i < visible.length; i++)
+            {
+                for (int p = 0; p < visible[i].length; p++)
+                {
+                    if (synced[i][p] < visible[i][p])
+                        return true;
+                }
+            }
+            return false;
+        }
+
+        /**
+         * Looks up the next rows of all indexes in SSTables that were synced equally far.
+         */
+        private void syncNextChunk(List<SstableSegment> pending, int[][] visible, BooleanSupplier isOver) throws IOException
+        {
+            int[][] synced = synced(pending.get(0), visible).clone();
+            List<PrimaryKey> keys = new ArrayList<>();
+            // Indexes have the rows of a write at about the same place, so an equal share of each has the most duplicates.
+            int rowsPerIndex = Math.max(1, SYNC_CHUNK_ROWS / visible.length);
+            for (int i = 0; i < visible.length; i++)
+            {
+                CompactTextMemtableIndex index = indexes.get(i);
+                synced[i] = synced[i].clone();
+                int left = rowsPerIndex;
+                for (int p = 0; p < visible[i].length && left > 0; p++)
+                {
+                    int end = Math.min(visible[i][p], synced[i][p] + left);
+                    for (int row = synced[i][p]; row < end; row++)
+                    {
+                        PrimaryKey pk = index.partIsLive(p, row, visible[i][p]) ? index.partPrimaryKeyOrNull(p, row) : null;
+                        if (pk != null)
+                            keys.add(pk);
+                    }
+                    if (end > synced[i][p])
+                    {
+                        left -= end - synced[i][p];
+                        synced[i][p] = end;
                     }
                 }
             }
 
-            if (snapshotDirty)
+            // Equal keys can have different bytes, by which the set of shared keys tells them apart.
+            keys.sort(PrimaryKey.STATIC_BEFORE_ROWS);
+            List<List<PrimaryKey>> distinct = new ArrayList<>();
+            for (int from = 0, to; from < keys.size(); from = to)
             {
-                sharedKeysSnapshot = Collections.unmodifiableSet(new HashSet<>(sharedKeys));
-                snapshotDirty = false;
+                to = from + 1;
+                while (to < keys.size() && PrimaryKey.STATIC_BEFORE_ROWS.compare(keys.get(from), keys.get(to)) == 0)
+                    to++;
+                distinct.add(keys.subList(from, to));
             }
 
-            int endSeq = seq;
-            for (int s = 0; s < sstables.size(); s++)
+            for (int s = 0; s < pending.size(); s++)
             {
-                SstableSegment seg = sstables.get(s);
-                SharedInMemory inMem = sstableShared.get(seg.key());
-                if (inMem != null)
-                {
-                    List<SharedInMemory.Rows> list = outExclusions.computeIfAbsent(seg.descriptor, k -> new ArrayList<>());
-                    inMem.addTo(list, endSeq);
-                }
+                SstableSegment segment = pending.get(s);
+                SstableProgress progress = progressBySstable.get(segment.key());
+                if (!findShared(segment, progress.shared, distinct, isOver))
+                    return;
+                progress.synced = synced;
             }
-            return sharedKeysSnapshot;
+        }
+
+        /**
+         * @return false if it was over before the last key, or if there are too many shared keys
+         */
+        private boolean findShared(SstableSegment segment,
+                                   SharedInMemory shared,
+                                   List<List<PrimaryKey>> distinct,
+                                   BooleanSupplier isOver) throws IOException
+        {
+            SSTableReader sstable = segment.sstable;
+            PrimaryKeyMap pkm = null;
+            try
+            {
+                for (int i = 0; i < distinct.size(); i++)
+                {
+                    if ((i & LOOKUPS_BETWEEN_CHECKS - 1) == 0 && isOver.getAsBoolean())
+                        return false;
+                    List<PrimaryKey> equalKeys = distinct.get(i);
+                    PrimaryKey pk = equalKeys.get(0);
+                    DecoratedKey dk = pk.partitionKey();
+                    if (dk.compareTo(sstable.getFirst()) < 0)
+                        continue;
+                    if (dk.compareTo(sstable.getLast()) > 0)
+                        break;
+                    if (!sstable.mayContainAssumingKeyIsInRange(dk))
+                        continue;
+                    if (pkm == null && segment.rowCount > 0)
+                        pkm = segment.context.primaryKeyMapFactory().newPerSSTablePrimaryKeyMap();
+                    long row = pkm == null ? -1L : pkm.exactRowIdOrInvertedCeiling(pk);
+                    if (row >= 0)
+                        shared.add((int) row, seq++);
+                    else if (!sstable.mayHaveTombstones() || sstable.getPosition(dk, SSTableReader.Operator.EQ) < 0L)
+                        continue;
+                    for (int k = 0; k < equalKeys.size(); k++)
+                    {
+                        if (sharedKeys.putIfAbsent(equalKeys.get(k), sharedKeyCount) == null && ++sharedKeyCount > maxSharedMemtableKeys)
+                        {
+                            sharedKeys = null;
+                            progressBySstable.clear();
+                            return false;
+                        }
+                    }
+                }
+                return true;
+            }
+            finally
+            {
+                FileUtils.closeQuietly(pkm);
+            }
         }
     }
 
     private final ColumnFamilyStore cfs;
     private final SSTableContextManager contextManager;
     private final SharedRows<SstableSegment> sharedRows;
-    private final int maxSharedMemtableKeys;
+    private volatile int maxSharedMemtableKeys;
+    private volatile long foregroundSyncNanosForTesting = -1L;
     private final Map<Descriptor, SstableSegment> segments = new HashMap<>();
     private final Object memtableLock = new Object();
     private final Map<Memtable, MemtableState> memtableStates = new IdentityHashMap<>();
@@ -694,6 +886,10 @@ public final class SaiSharedRows implements Closeable
     private final AtomicLong sstableGeneration = new AtomicLong();
     private volatile long failedGeneration = -1L;
     private volatile boolean needsRecheck;
+    // The next three are guarded by backgroundLock.
+    private boolean memtableSyncScheduled;
+    private boolean memtableSyncRequested;
+    private long memtableSyncFailedUntil = nanoTime();
     private volatile boolean closed;
 
     public SaiSharedRows(ColumnFamilyStore cfs, SSTableContextManager contextManager)
@@ -845,7 +1041,10 @@ public final class SaiSharedRows implements Closeable
         for (int i = 0; i < toRelease.size(); i++)
             toRelease.get(i).markRemovedAndRelease();
         if (anyAddedNewKey && isUsable())
+        {
             triggerBackgroundCompare();
+            triggerMemtableSync();
+        }
     }
 
     public void onMemtableDiscarded(Memtable memtable)
@@ -853,7 +1052,9 @@ public final class SaiSharedRows implements Closeable
         synchronized (memtableLock)
         {
             discardedMemtables.add(memtable);
-            memtableStates.remove(memtable);
+            MemtableState state = memtableStates.remove(memtable);
+            if (state != null)
+                state.discarded = true;
         }
     }
 
@@ -946,8 +1147,118 @@ public final class SaiSharedRows implements Closeable
     }
 
     /**
+     * Has the comparer look up the rows of the live memtables that queries used in the SSTables.
+     */
+    private void triggerMemtableSync()
+    {
+        synchronized (memtableLock)
+        {
+            if (memtableStates.isEmpty())
+                return;
+        }
+        synchronized (backgroundLock)
+        {
+            memtableSyncRequested = true;
+            if (closed || memtableSyncScheduled || nanoTime() - memtableSyncFailedUntil < 0L)
+                return;
+            memtableSyncScheduled = true;
+        }
+        SharedRows.comparer.execute(this::runMemtableSync);
+    }
+
+    private void runMemtableSync()
+    {
+        synchronized (backgroundLock)
+        {
+            memtableSyncRequested = false;
+        }
+        boolean isDone = false;
+        boolean hasFailed = false;
+        List<SstableSegment> active = retainLiveSegments();
+        try
+        {
+            isDone = syncMemtables(active);
+        }
+        catch (Throwable t)
+        {
+            hasFailed = true;
+            noSpamLogger.warn("Background SAI shared-rows memtable sync for {}.{} failed",
+                              cfs.keyspace.getName(), cfs.name, t);
+        }
+        finally
+        {
+            releaseAll(active);
+        }
+        synchronized (backgroundLock)
+        {
+            if (hasFailed)
+                memtableSyncFailedUntil = nanoTime() + BACKGROUND_SYNC_RETRY_NANOS;
+            if (closed || hasFailed || isDone && !memtableSyncRequested)
+            {
+                memtableSyncScheduled = false;
+                backgroundLock.notifyAll();
+                return;
+            }
+        }
+        SharedRows.comparer.execute(this::runMemtableSync);
+    }
+
+    /**
+     * @return whether nothing is left to sync
+     */
+    private boolean syncMemtables(List<SstableSegment> active) throws IOException
+    {
+        List<MemtableState> states;
+        synchronized (memtableLock)
+        {
+            states = new ArrayList<>(memtableStates.values());
+        }
+        int chunks = 0;
+        for (int i = 0; i < states.size() && chunks < BACKGROUND_SYNC_CHUNKS; i++)
+            chunks += states.get(i).syncInBackground(active, BACKGROUND_SYNC_CHUNKS - chunks);
+        return chunks < BACKGROUND_SYNC_CHUNKS;
+    }
+
+    /**
+     * Waits until any background memtable sync completes, also after {@link #close()}.
+     */
+    @VisibleForTesting
+    void awaitBackgroundMemtableSync() throws InterruptedException
+    {
+        synchronized (backgroundLock)
+        {
+            while (memtableSyncScheduled)
+                backgroundLock.wait(50L);
+        }
+    }
+
+    @VisibleForTesting
+    void setForegroundSyncNanosForTesting(long nanos)
+    {
+        foregroundSyncNanosForTesting = nanos;
+    }
+
+    @VisibleForTesting
+    void setMaxSharedMemtableKeysForTesting(int maxKeys)
+    {
+        maxSharedMemtableKeys = maxKeys;
+    }
+
+    /**
+     * How long a query syncs memtables before it leaves the rest to the background, 20 ms with the default timeout.
+     */
+    private long foregroundSyncNanos()
+    {
+        long forTesting = foregroundSyncNanosForTesting;
+        if (forTesting >= 0L)
+            return forTesting;
+        long budget = DatabaseDescriptor.getReadRpcTimeout(TimeUnit.NANOSECONDS) / 250L;
+        return Math.max(TimeUnit.MILLISECONDS.toNanos(5L), Math.min(TimeUnit.MILLISECONDS.toNanos(25L), budget));
+    }
+
+    /**
      * Acquires a consistent {@link QuerySnapshot} for the given SSTables and live memtables.
-     * Returns {@code null} if shared-row tracking is not ready yet (kicking off background comparison)
+     * Returns {@code null} if shared-row tracking is not ready yet (kicking off background work)
      * or cannot cover this view so the caller falls back to live reconciliation without blocking.
      */
     @Nullable
@@ -1025,6 +1336,8 @@ public final class SaiSharedRows implements Closeable
             Set<PrimaryKey> mergedSharedKeys = null;
             try
             {
+                // All are known before the first sync, so that the background sync covers them if it runs out of time.
+                List<MemtableState> states = new ArrayList<>(memtableIndexesByMemtable.size());
                 for (Map.Entry<Memtable, List<MemtableIndex>> entry : memtableIndexesByMemtable.entrySet())
                 {
                     Memtable memtable = entry.getKey();
@@ -1040,12 +1353,19 @@ public final class SaiSharedRows implements Closeable
                         }
                         state = memtableStates.computeIfAbsent(memtable, k -> new MemtableState());
                     }
-                    Set<PrimaryKey> keys = state.sync(entry.getValue(),
-                                                      activeSegments,
-                                                      maxSharedMemtableKeys,
-                                                      queryContext,
-                                                      memExclusions,
-                                                      visibleRowsByIndex);
+                    state.track(entry.getValue());
+                    states.add(state);
+                }
+
+                long syncStart = nanoTime();
+                long syncBudget = foregroundSyncNanos();
+                BooleanSupplier isOver = () -> {
+                    queryContext.checkpoint();
+                    return nanoTime() - syncStart >= syncBudget;
+                };
+                for (int i = 0; i < states.size(); i++)
+                {
+                    Set<PrimaryKey> keys = states.get(i).sync(activeSegments, isOver, memExclusions, visibleRowsByIndex);
                     if (keys == null)
                     {
                         FileUtils.closeQuietly(view);
