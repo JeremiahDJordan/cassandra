@@ -123,6 +123,33 @@ public class ColumnMaskMetadataSnapshotTest extends TestBaseImpl
         }
     }
 
+    /**
+     * Tests that a node can restart from a snapshot if the mask of a descending timeuuid column is read after a mask whose
+     * function has an overload for timeuuid.
+     */
+    @Test
+    public void testRestartWithDescendingTimeUUID() throws Throwable
+    {
+        try (Cluster cluster = init(build(1)))
+        {
+            cluster.schemaChange(withKeyspace("CREATE FUNCTION %s.u (v uuid) CALLED ON NULL INPUT RETURNS timeuuid LANGUAGE java AS 'return null;'"));
+            cluster.schemaChange(withKeyspace("CREATE TABLE %s." + TABLE + " (k int, v timeuuid MASKED WITH u(), PRIMARY KEY (k, v)) WITH CLUSTERING ORDER BY (v DESC)"));
+            cluster.schemaChange(withKeyspace("CREATE FUNCTION %s.m (v timeuuid) CALLED ON NULL INPUT RETURNS ascii LANGUAGE java AS 'return null;'"));
+            cluster.schemaChange(withKeyspace("CREATE FUNCTION %s.m (v text) CALLED ON NULL INPUT RETURNS ascii LANGUAGE java AS 'return null;'"));
+            cluster.schemaChange(withKeyspace("CREATE TABLE %s.other (k int, v ascii MASKED WITH m(), PRIMARY KEY (k, v)) WITH CLUSTERING ORDER BY (v DESC)"));
+            // an altered table is the last one in the snapshot
+            cluster.schemaChange(withKeyspace("ALTER TABLE %s." + TABLE + " WITH comment = 'altered'"));
+
+            IInvokableInstance node = cluster.get(1);
+            node.nodetoolResult("cms", "snapshot").asserts().success();
+
+            node.shutdown().get();
+            node.startup();
+
+            assertEquals("uuid", node.callOnInstance(maskedType(KEYSPACE)));
+        }
+    }
+
     private static Cluster build(int nodeCount) throws IOException
     {
         return Cluster.build()

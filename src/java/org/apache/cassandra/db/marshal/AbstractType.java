@@ -974,8 +974,10 @@ public abstract class AbstractType<T> implements Comparator<ByteBuffer>, Assignm
         if (!isMultiCell())
             receiverType = receiverType.freeze();
 
+        // The receiver isn't reversed instead, as columns would then share the ReversedType of an equal type. The
+        // LegacyTimeUUIDType of functions is equal to TimeUUIDType.
         if (isReversed() && !receiverType.isReversed())
-            receiverType = ReversedType.getInstance(receiverType);
+            return unwrap().testAssignment(receiverType);
 
         if (equals(receiverType))
             return AssignmentTestable.TestResult.EXACT_MATCH;
