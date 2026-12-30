@@ -289,9 +289,17 @@ public class MutationSerializationTest extends CQLTester
         throw new AssertionError("No blob length gives a mutation of " + size + " bytes");
     }
 
+    /** Only a single update has its length, at the versions with trie updates. */
+    private static boolean hasLength(Mutation mutation, int version)
+    {
+        return mutation.getPartitionUpdates().size() == 1 && PartitionUpdate.PartitionUpdateSerializer.hasFormatByte(version);
+    }
+
     private static long expectedSize(Mutation mutation, int version)
     {
         long size = TypeSizes.sizeofUnsignedVInt(mutation.getPartitionUpdates().size());
+        if (hasLength(mutation, version))
+            size += TypeSizes.INT_SIZE;
         for (PartitionUpdate update : mutation.getPartitionUpdates())
             size += PartitionUpdate.serializer.serializedSize(update, version);
         return size;
@@ -303,6 +311,8 @@ public class MutationSerializationTest extends CQLTester
         try (DataOutputBuffer out = new DataOutputBuffer())
         {
             out.writeUnsignedVInt32(mutation.getPartitionUpdates().size());
+            if (hasLength(mutation, version))
+                out.writeInt((int) PartitionUpdate.serializer.serializedSize(mutation.getPartitionUpdates().iterator().next(), version));
             for (PartitionUpdate update : mutation.getPartitionUpdates())
                 PartitionUpdate.serializer.serialize(update, out, version);
             return out.toByteArray();

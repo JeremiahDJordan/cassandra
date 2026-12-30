@@ -341,6 +341,18 @@ public interface PartitionUpdate extends Partition
     }
 
     /**
+     * @return the number of columns of the rows of this update, not counting its static row, as {@link Row#columnCount}
+     * counts them
+     */
+    default int rowsColumnCount()
+    {
+        int count = 0;
+        for (Row row : rows())
+            count += row.columnCount();
+        return count;
+    }
+
+    /**
      * Interface for building partition updates geared towards human.
      * <p>
      * This should generally not be used when performance matters too much, but provides a more convenient interface to
@@ -514,6 +526,12 @@ public interface PartitionUpdate extends Partition
         {
             Preconditions.checkArgument(version != MessagingService.VERSION_DSE_68,
                                         "Can't serialize to version " + version);
+            byte[] serialized = TrieWriteEncoder.serializedAsMutation(update, version);
+            if (serialized != null)
+            {
+                out.write(serialized, TrieWriteEncoder.SERIALIZED_UPDATE_OFFSET, serialized.length - TrieWriteEncoder.SERIALIZED_UPDATE_OFFSET);
+                return;
+            }
             update.metadata().id.serialize(out);
 
             if (!hasFormatByte(version))
@@ -625,6 +643,9 @@ public interface PartitionUpdate extends Partition
 
         public long serializedSize(PartitionUpdate update, int version)
         {
+            byte[] serialized = TrieWriteEncoder.serializedAsMutation(update, version);
+            if (serialized != null)
+                return serialized.length - TrieWriteEncoder.SERIALIZED_UPDATE_OFFSET;
             long size = update.metadata().id.serializedSize();
 
             if (!hasFormatByte(version))

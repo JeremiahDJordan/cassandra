@@ -89,6 +89,16 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
         EnumSet.of(TrieTombstoneMarker.Kind.ROW, TrieTombstoneMarker.Kind.RANGE, TrieTombstoneMarker.Kind.PARTITION);
 
     final int dataSize;
+    /// The serialization of a mutation of only this update at the versions [TrieWriteEncoder#hasEncoding] accepts,
+    /// whose end this update's trie is read from, or null.
+    private final byte[] serializedAsMutation;
+    /// The bytes that the trie is read from if they are its serialization with the stats of this update, or null.
+    private final ByteBuffer serializedTrie;
+    /// The number of columns in the trie that [#affectedColumnCount] counts, or -1 until it is counted.
+    private int columnCount;
+    /// The number of columns of the rows other than the static row, or -1 if it was not counted when the update was
+    /// built.
+    private final int rowsColumnCount;
     private final boolean mayHaveDeletionOrExpiring;
 
     /**
@@ -105,8 +115,53 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
                         DeletionAwareTrie<Object, TrieTombstoneMarker> trie,
                         boolean mayHaveDeletionOrExpiring)
     {
+        this(metadata, key, columns, stats, rowCountIncludingStatic, tombstoneCount, dataSize, trie, null, mayHaveDeletionOrExpiring);
+    }
+
+    /// Used by [TriePartitionUpdateSerializer], which gives the bytes that the trie was read from.
+    TriePartitionUpdate(TableMetadata metadata,
+                        DecoratedKey key,
+                        RegularAndStaticColumns columns,
+                        EncodingStats stats,
+                        int rowCountIncludingStatic,
+                        int tombstoneCount,
+                        int dataSize,
+                        DeletionAwareTrie<Object, TrieTombstoneMarker> trie,
+                        ByteBuffer serializedTrie,
+                        boolean mayHaveDeletionOrExpiring)
+    {
         super(key, columns, stats, rowCountIncludingStatic, tombstoneCount, trie, metadata);
         this.dataSize = dataSize;
+        this.serializedAsMutation = null;
+        this.serializedTrie = serializedTrie;
+        this.columnCount = -1;
+        this.rowsColumnCount = -1;
+        this.mayHaveDeletionOrExpiring = mayHaveDeletionOrExpiring;
+    }
+
+    /// Used by [TrieWriteEncoder], which gives the partition deletion, whether there is a static row, and the counts of
+    /// columns.
+    TriePartitionUpdate(TableMetadata metadata,
+                        DecoratedKey key,
+                        RegularAndStaticColumns columns,
+                        EncodingStats stats,
+                        int rowCountIncludingStatic,
+                        int tombstoneCount,
+                        int dataSize,
+                        DeletionTime partitionLevelDeletion,
+                        boolean hasStaticRow,
+                        DeletionAwareTrie<Object, TrieTombstoneMarker> trie,
+                        byte[] serializedAsMutation,
+                        int columnCount,
+                        int rowsColumnCount,
+                        boolean mayHaveDeletionOrExpiring)
+    {
+        super(key, columns, stats, rowCountIncludingStatic, tombstoneCount, partitionLevelDeletion, hasStaticRow, trie, metadata);
+        this.dataSize = dataSize;
+        this.serializedAsMutation = serializedAsMutation;
+        this.serializedTrie = null;
+        this.columnCount = columnCount;
+        this.rowsColumnCount = rowsColumnCount;
         this.mayHaveDeletionOrExpiring = mayHaveDeletionOrExpiring;
     }
 
@@ -114,6 +169,19 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
     public boolean mayHaveDeletionOrExpiring()
     {
         return mayHaveDeletionOrExpiring;
+    }
+
+    /// The serialization of a mutation of only this update at the versions [TrieWriteEncoder#hasEncoding] accepts, or
+    /// null if it was not built with one. It must not be modified.
+    public byte[] serializedAsMutation()
+    {
+        return serializedAsMutation;
+    }
+
+    /// The serialization of the trie, or null if it has to be laid out. It must not be modified.
+    ByteBuffer serializedTrie()
+    {
+        return serializedTrie;
     }
 
     /// This is extremely inefficient and is to be used by tests only.
@@ -404,9 +472,19 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
         if (!partitionLevelDeletion().isLive())
             return metadata().regularAndStaticColumns().size();
 
-        return TrieBackedRow.countColumns(trie) +
+        // The update is immutable, so the count is kept; a race only counts it more than once.
+        int count = columnCount;
+        if (count < 0)
+            columnCount = count = TrieBackedRow.countColumns(trie);
+        return count +
                // Each range delete should correspond to at least one intended row deletion, and with it, its regular columns.
                tombstoneCount * metadata().regularColumns().size();
+    }
+
+    @Override
+    public int rowsColumnCount()
+    {
+        return rowsColumnCount >= 0 ? rowsColumnCount : PartitionUpdate.super.rowsColumnCount();
     }
 
     @Override

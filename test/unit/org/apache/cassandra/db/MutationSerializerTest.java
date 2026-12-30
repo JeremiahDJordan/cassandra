@@ -128,6 +128,9 @@ public class MutationSerializerTest extends CQLTester
         try (DataOutputBuffer out = new DataOutputBuffer())
         {
             out.writeUnsignedVInt32(mutation.getPartitionUpdates().size());
+            // Only a single update has its length.
+            if (mutation.getPartitionUpdates().size() == 1 && PartitionUpdate.PartitionUpdateSerializer.hasFormatByte(VERSION))
+                out.writeInt((int) PartitionUpdate.serializer.serializedSize(mutation.getPartitionUpdates().iterator().next(), VERSION));
             for (PartitionUpdate update : mutation.getPartitionUpdates())
                 PartitionUpdate.serializer.serialize(update, out, VERSION);
             return out.toByteArray();

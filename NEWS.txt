@@ -472,6 +472,12 @@ New features
       metadata is present and omits both when `SKIP_METADATA` matches a layout-inclusive `result_metadata_id` on
       prepared `EXECUTE` requests. Clients that do not negotiate `TRIE_FORMAT=1` or run older protocol versions continue
       to use standard `ROWS` framing unchanged.
+      With `trie_native_protocol_enabled: true`, `INSERT` and `UPDATE` statements, and batches made only of them, on
+      tables using trie memtables write their partition updates directly in the serialized form the commit log and the
+      replicas take, without building rows or an in-memory trie first, when the storage compatibility mode writes
+      partition updates in the trie encoding. This applies to standard `QUERY`, `EXECUTE` and `BATCH` requests from any
+      client. Conditional and counter updates, list operations that read before writing, and `DELETE` statements, and
+      batches holding any of them, keep the existing path.
       Clients that negotiate `TRIE_FORMAT=1` receive SAI `ORDER BY` results as `TRIE_ROWS`. Such a response is not paged
       and has a single segment with flag `0x08` set, followed after its trie bytes by one unsigned vint per row giving
       the row order.

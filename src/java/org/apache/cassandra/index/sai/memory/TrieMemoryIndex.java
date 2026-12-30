@@ -1245,8 +1245,19 @@ public class TrieMemoryIndex extends MemoryIndex
         // An alternative solution could use the trie to find the min/max term, but the trie has ByteComparable
         // objects, not the ByteBuffer, and we would need to implement a custom decoder to undo the encodeForTrie
         // mapping.
-        minTerm = TypeUtil.min(term, minTerm, indexContext.getValidator(), version);
-        maxTerm = TypeUtil.max(term, maxTerm, indexContext.getValidator(), version);
+        ByteBuffer newMin = TypeUtil.min(term, minTerm, indexContext.getValidator(), version);
+        if (newMin != minTerm)
+            minTerm = copyIfOversizedBacking(newMin);
+        ByteBuffer newMax = TypeUtil.max(term, maxTerm, indexContext.getValidator(), version);
+        if (newMax != maxTerm)
+            maxTerm = copyIfOversizedBacking(newMax);
+    }
+
+    private static ByteBuffer copyIfOversizedBacking(ByteBuffer buf)
+    {
+        return (buf != null && buf.hasArray() && buf.array().length > buf.remaining())
+               ? ByteBufferUtil.clone(buf)
+               : buf;
     }
 
     /**

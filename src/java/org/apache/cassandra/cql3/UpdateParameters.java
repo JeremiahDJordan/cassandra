@@ -22,6 +22,7 @@ import java.util.Map;
 
 import org.apache.cassandra.db.guardrails.Guardrails;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
+import org.apache.cassandra.db.partitions.TrieWriteEncoder;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.db.*;
@@ -57,6 +58,9 @@ public class UpdateParameters
     // The builder currently in use. Will alias either staticBuilder or regularBuilder, which are themselves built lazily.
     private Row.Builder builder;
 
+    // Takes the place of both builders when the rows go to a TrieWriteEncoder.UpdateBuilder; null otherwise.
+    private final TrieWriteEncoder.RowRecorder rowRecorder;
+
     public UpdateParameters(TableMetadata metadata,
                             RegularAndStaticColumns updatedColumns,
                             ClientState clientState,
@@ -65,6 +69,22 @@ public class UpdateParameters
                             long nowInSec,
                             int ttl,
                             Map<DecoratedKey, Partition> prefetchedRows)
+    throws InvalidRequestException
+    {
+        this(metadata, updatedColumns, clientState, options, timestamp, nowInSec, ttl, prefetchedRows, false);
+    }
+
+    /// With `recordRows`, the rows are added by [#addRow] to [TrieWriteEncoder.UpdateBuilder]s, and [#buildRow] and
+    /// [#getPrefetchedRow] cannot be used.
+    public UpdateParameters(TableMetadata metadata,
+                            RegularAndStaticColumns updatedColumns,
+                            ClientState clientState,
+                            QueryOptions options,
+                            long timestamp,
+                            long nowInSec,
+                            int ttl,
+                            Map<DecoratedKey, Partition> prefetchedRows,
+                            boolean recordRows)
     throws InvalidRequestException
     {
         this.metadata = metadata;
@@ -79,6 +99,7 @@ public class UpdateParameters
         this.deletionTime = DeletionTime.build(timestamp, nowInSec);
 
         this.prefetchedRows = prefetchedRows;
+        this.rowRecorder = recordRows ? new TrieWriteEncoder.RowRecorder() : null;
 
         // We use MIN_VALUE internally to mean the absence of of timestamp (in Selection, in sstable stats, ...), so exclude
         // it to avoid potential confusion.
@@ -101,7 +122,11 @@ public class UpdateParameters
             }
         }
 
-        if (clustering == Clustering.STATIC_CLUSTERING)
+        if (rowRecorder != null)
+        {
+            builder = rowRecorder;
+        }
+        else if (clustering == Clustering.STATIC_CLUSTERING)
         {
             if (staticBuilder == null)
                 staticBuilder = PartitionUpdate.rowBuilder(metadata, true, false);
@@ -210,6 +235,18 @@ public class UpdateParameters
         Row built = builder.build();
         builder = null; // Resetting to null just so we quickly bad usage where we forget to call newRow() after that.
         return built;
+    }
+
+    /// Adds the row started by [#newRow] to the given update.
+    public void addRow(PartitionUpdate.Builder updateBuilder)
+    {
+        if (rowRecorder == null)
+        {
+            updateBuilder.add(buildRow());
+            return;
+        }
+        ((TrieWriteEncoder.UpdateBuilder) updateBuilder).add(rowRecorder.take());
+        builder = null;
     }
 
     public DeletionTime deletionTime()

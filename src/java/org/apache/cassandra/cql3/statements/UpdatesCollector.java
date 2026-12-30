@@ -31,4 +31,11 @@ public interface UpdatesCollector
 {
     PartitionUpdate.Builder getPartitionUpdateBuilder(TableMetadata metadata, DecoratedKey dk, ConsistencyLevel consistency);
     List<IMutation> toMutations(ClientState state);
+
+    /// Whether the update builders are [org.apache.cassandra.db.partitions.TrieWriteEncoder.UpdateBuilder]s, to which
+    /// the rows are added as an [org.apache.cassandra.cql3.UpdateParameters] that records them gives them.
+    default boolean recordsRows()
+    {
+        return false;
+    }
 }

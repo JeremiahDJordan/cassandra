@@ -215,7 +215,10 @@ public final class Hint
             int modCountSize = VIntCoding.computeUnsignedVIntSize(hintBuffer, offset, hintBuffer.limit());
             if (modCountSize < 0)
                 return null;
+            int modCount = VIntCoding.getUnsignedVInt32(hintBuffer, offset);
             offset += modCountSize;
+            if (Mutation.MutationSerializer.hasLengthOfUpdate(modCount, version))
+                offset += Integer.BYTES;
 
             // read the first TableId (16 bytes) using absolute get to leave position untouched
             if (offset + Long.BYTES * 2 > hintBuffer.limit())

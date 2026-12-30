@@ -35,6 +35,7 @@ import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.RegularAndStaticColumns;
 import org.apache.cassandra.db.commitlog.CommitLogSegment;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
+import org.apache.cassandra.db.partitions.TrieWriteEncoder;
 import org.apache.cassandra.db.virtual.VirtualMutation;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadata;
@@ -57,9 +58,7 @@ final class BatchUpdatesCollector implements UpdatesCollector
      */
     private final Map<TableId, RegularAndStaticColumns> updatedColumns;
 
-    /**
-     * The number of updated rows per table and key.
-     */
+    /** The number of updated rows per key of each table, or null if the rows are recorded. */
     private final Map<TableId, HashMultiset<ByteBuffer>> perPartitionKeyCounts;
 
     /**
@@ -81,6 +80,18 @@ final class BatchUpdatesCollector implements UpdatesCollector
         this.perPartitionKeyCounts = perPartitionKeyCounts;
     }
 
+    /// A collector whose update builders are [TrieWriteEncoder.UpdateBuilder]s.
+    BatchUpdatesCollector(Map<TableId, RegularAndStaticColumns> updatedColumns)
+    {
+        this(updatedColumns, null);
+    }
+
+    @Override
+    public boolean recordsRows()
+    {
+        return perPartitionKeyCounts == null;
+    }
+
     /**
      * Gets the <code>PartitionUpdate.Builder</code> for the specified column family and key. If the builder does not
      * exist it will be created.
@@ -98,7 +109,9 @@ final class BatchUpdatesCollector implements UpdatesCollector
         {
             RegularAndStaticColumns columns = updatedColumns.get(metadata.id);
             assert columns != null;
-            upd = PartitionUpdate.builder(metadata, dk, columns, perPartitionKeyCounts.get(metadata.id).count(dk.getKey()));
+            upd = perPartitionKeyCounts == null
+                  ? new TrieWriteEncoder.UpdateBuilder(metadata, dk, columns)
+                  : PartitionUpdate.builder(metadata, dk, columns, perPartitionKeyCounts.get(metadata.id).count(dk.getKey()));
             mut.add(upd);
         }
         return upd;

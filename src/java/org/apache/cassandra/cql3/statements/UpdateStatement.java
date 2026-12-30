@@ -115,7 +115,7 @@ public class UpdateStatement extends ModificationStatement
             for (int i = 0, isize = updates.size(); i < isize; i++)
                 updates.get(i).execute(updateBuilder.partitionKey(), params);
 
-            updateBuilder.add(params.buildRow());
+            params.addRow(updateBuilder);
         }
 
         if (updatesStaticRow())
@@ -124,7 +124,7 @@ public class UpdateStatement extends ModificationStatement
             List<Operation> staticOps = getStaticOperations();
             for (int i = 0, isize = staticOps.size(); i < isize; i++)
                 staticOps.get(i).execute(updateBuilder.partitionKey(), params);
-            updateBuilder.add(params.buildRow());
+            params.addRow(updateBuilder);
         }
     }
 

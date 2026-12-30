@@ -18,6 +18,7 @@
 package org.apache.cassandra.db;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -32,6 +33,7 @@ import java.util.function.Supplier;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableCollection;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.primitives.Ints;
 import org.apache.commons.lang3.StringUtils;
 
 import org.apache.cassandra.concurrent.Stage;
@@ -39,12 +41,15 @@ import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.commitlog.CommitLog;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
+import org.apache.cassandra.db.partitions.TriePartitionUpdate;
+import org.apache.cassandra.db.partitions.TrieWriteEncoder;
 import org.apache.cassandra.db.rows.DeserializationHelper;
 import org.apache.cassandra.io.IVersionedSerializer;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.io.util.LimitedDataOutputPlus;
+import org.apache.cassandra.io.util.OwnedDataInputBuffer;
 import org.apache.cassandra.io.util.TeeDataInputPlus;
 import org.apache.cassandra.locator.ReplicaPlan;
 import org.apache.cassandra.net.DseCompat;
@@ -57,6 +62,7 @@ import org.apache.cassandra.sensors.RequestTracker;
 import org.apache.cassandra.service.AbstractWriteResponseHandler;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.concurrent.Future;
+import org.apache.cassandra.utils.vint.VIntCoding;
 
 import static org.apache.cassandra.net.MessagingService.VERSION_30;
 import static org.apache.cassandra.net.MessagingService.VERSION_3014;
@@ -131,6 +137,7 @@ public class Mutation implements IMutation, Supplier<Mutation>
         this.cdcEnabled = cdcEnabled;
         this.approxCreatedAtNanos = approxCreatedAtNanos;
         this.requestTracker = RequestTracker.instance;
+        cacheSerializationOfSingleUpdate();
     }
 
     private static boolean cdcEnabled(Iterable<PartitionUpdate> modifications)
@@ -173,6 +180,22 @@ public class Mutation implements IMutation, Supplier<Mutation>
     {
         this.origin = origin == null ? WriteOrigin.LOCAL : origin;
         return this;
+    }
+
+    /// Takes the [TriePartitionUpdate#serializedAsMutation] of a single update as this mutation's serialization at the
+    /// versions it is for, whatever its size: the update reads its trie from it, so it is kept in memory anyway.
+    private void cacheSerializationOfSingleUpdate()
+    {
+        if (modifications.size() != 1)
+            return;
+        PartitionUpdate update = modifications.values().iterator().next();
+        if (!(update instanceof TriePartitionUpdate))
+            return;
+        byte[] serialized = ((TriePartitionUpdate) update).serializedAsMutation();
+        if (serialized == null)
+            return;
+        // VERSION_DS_23 shares the cached serialization of VERSION_DS_21.
+        cachedSerializations[MutationSerializer.cachedSerializationOrdinal(MessagingService.VERSION_DS_21)] = new CachedSerialization(serialized);
     }
 
     /** Never null; {@link WriteOrigin#LOCAL} for a mutation that did not arrive over the wire. */
@@ -225,8 +248,8 @@ public class Mutation implements IMutation, Supplier<Mutation>
 
     public void validateSize(int version, int overhead)
     {
-        long totalSize = serializedSize(version) + overhead;
-        if(totalSize > MAX_MUTATION_SIZE)
+        long totalSize = serializer.serializedSize(this, version) + overhead;
+        if (totalSize > MAX_MUTATION_SIZE)
         {
             CommitLog.instance.metrics.oversizedMutations.mark();
             throw new MutationExceededMaxSizeException(this, version, totalSize);
@@ -611,7 +634,9 @@ public class Mutation implements IMutation, Supplier<Mutation>
         {
             try (DataOutputBuffer dob = DataOutputBuffer.scratchBuffer.get())
             {
-                serializeInternal(partitionUpdateSerializer, mutation, new LimitedDataOutputPlus(dob, CACHEABLE_MUTATION_SIZE_LIMIT), version);
+                serializeInternal(partitionUpdateSerializer, mutation, 0, new LimitedDataOutputPlus(dob, CACHEABLE_MUTATION_SIZE_LIMIT), version);
+                if (hasLengthOfUpdate(mutation.modifications.size(), version))
+                    TrieWriteEncoder.setLengthOfSingleUpdate(dob.buffer());
                 return new CachedSerialization(dob.toByteArray());
             }
             catch (LimitedDataOutputPlus.LimitReachedException e)
@@ -626,8 +651,22 @@ public class Mutation implements IMutation, Supplier<Mutation>
             }
         }
 
+        /**
+         * Whether the length of the update follows the number of updates, for a receiver to read a mutation of a single update at
+         * once, and use its bytes for the trie of the update and as the serialization of the mutation.
+         */
+        public static boolean hasLengthOfUpdate(int size, int version)
+        {
+            return size == 1 && PartitionUpdate.PartitionUpdateSerializer.hasFormatByte(version);
+        }
+
+        /**
+         * @param serializedSize the serialized size of the mutation, which only matters for one of a single update, and can be set
+         *                       afterwards with {@link TrieWriteEncoder#setLengthOfSingleUpdate}
+         */
         static void serializeInternal(PartitionUpdate.PartitionUpdateSerializer serializer,
                                          Mutation mutation,
+                                         long serializedSize,
                                          DataOutputPlus out,
                                          int version) throws IOException
         {
@@ -636,6 +675,8 @@ public class Mutation implements IMutation, Supplier<Mutation>
             /* serialize the modifications in the mutation */
             int size = modifications.size();
             out.writeUnsignedVInt32(size);
+            if (hasLengthOfUpdate(size, version))
+                out.writeInt(Ints.checkedCast(Math.max(0, serializedSize - TrieWriteEncoder.SERIALIZED_UPDATE_OFFSET)));
 
             assert size > 0;
             for (PartitionUpdate partitionUpdate : modifications.values())
@@ -646,14 +687,27 @@ public class Mutation implements IMutation, Supplier<Mutation>
 
         public Mutation deserialize(DataInputPlus in, int version, DeserializationHelper.Flag flag) throws IOException
         {
+            int size = in.readUnsignedVInt32();
+            assert size > 0;
             // A mutation read with the LOCAL flag is replayed from the commit log, and is not logged or sent again.
-            if (flag == DeserializationHelper.Flag.LOCAL)
-                return deserializeUpdates(in, version, flag);
+            boolean keepsSerialization = flag != DeserializationHelper.Flag.LOCAL;
+            if (hasLengthOfUpdate(size, version))
+            {
+                int length = in.readInt();
+                if (length <= 0)
+                    throw new IOException("Invalid length " + length + " of a partition update");
+                if (keepsSerialization && length <= CACHEABLE_MUTATION_SIZE_LIMIT - TrieWriteEncoder.SERIALIZED_UPDATE_OFFSET)
+                    return deserializeSingleUpdate(in, length, version, flag);
+                keepsSerialization = false;
+            }
+            if (!keepsSerialization)
+                return deserializeUpdates(in, size, version, flag);
 
             try (DataOutputBuffer dob = DataOutputBuffer.scratchBuffer.get())
             {
+                dob.writeUnsignedVInt32(size);
                 TeeDataInputPlus teeIn = new TeeDataInputPlus(in, dob, CACHEABLE_MUTATION_SIZE_LIMIT);
-                Mutation m = deserializeUpdates(teeIn, version, flag);
+                Mutation m = deserializeUpdates(teeIn, size, version, flag);
 
                 //Only cache serializations that don't hit the limit
                 if (!teeIn.isLimitReached())
@@ -664,11 +718,27 @@ public class Mutation implements IMutation, Supplier<Mutation>
             }
         }
 
-        private Mutation deserializeUpdates(DataInputPlus in, int version, DeserializationHelper.Flag flag) throws IOException
+        /**
+         * Reads an update of {@code length} bytes, which refers to the serialization that the mutation keeps.
+         */
+        private Mutation deserializeSingleUpdate(DataInputPlus in, int length, int version, DeserializationHelper.Flag flag) throws IOException
         {
-            int size = in.readUnsignedVInt32();
-            assert size > 0;
+            byte[] serialized = new byte[TrieWriteEncoder.SERIALIZED_UPDATE_OFFSET + length];
+            VIntCoding.writeUnsignedVInt32(1, ByteBuffer.wrap(serialized));
+            TrieWriteEncoder.setLengthOfSingleUpdate(ByteBuffer.wrap(serialized));
+            in.readFully(serialized, TrieWriteEncoder.SERIALIZED_UPDATE_OFFSET, length);
+            try (OwnedDataInputBuffer updateIn = new OwnedDataInputBuffer(serialized, TrieWriteEncoder.SERIALIZED_UPDATE_OFFSET, length))
+            {
+                Mutation m = new Mutation(partitionUpdateSerializer.deserialize(updateIn, version, flag));
+                if (updateIn.available() > 0)
+                    throw new IOException(updateIn.available() + " bytes after a partition update of " + length);
+                m.cachedSerializations[cachedSerializationOrdinal(version)] = new CachedSerialization(serialized);
+                return m;
+            }
+        }
 
+        private Mutation deserializeUpdates(DataInputPlus in, int size, int version, DeserializationHelper.Flag flag) throws IOException
+        {
             PartitionUpdate update = partitionUpdateSerializer.deserialize(in, version, flag);
             if (size == 1)
                 return new Mutation(update);
@@ -743,7 +813,7 @@ public class Mutation implements IMutation, Supplier<Mutation>
         @Override
         void serialize(PartitionUpdate.PartitionUpdateSerializer serializer, Mutation mutation, DataOutputPlus out, int version) throws IOException
         {
-            MutationSerializer.serializeInternal(serializer, mutation, out, version);
+            MutationSerializer.serializeInternal(serializer, mutation, serializedSize(serializer, mutation, version), out, version);
         }
 
         @Override
@@ -752,7 +822,9 @@ public class Mutation implements IMutation, Supplier<Mutation>
             long size = this.size;
             if (size == 0L)
             {
-                size = TypeSizes.sizeofUnsignedVInt(mutation.modifications.size());
+                size = MutationSerializer.hasLengthOfUpdate(mutation.modifications.size(), version)
+                       ? TrieWriteEncoder.SERIALIZED_UPDATE_OFFSET
+                       : TypeSizes.sizeofUnsignedVInt(mutation.modifications.size());
                 for (PartitionUpdate partitionUpdate : mutation.modifications.values())
                     size += serializer.serializedSize(partitionUpdate, version);
                 this.size = size;

@@ -21,6 +21,7 @@ import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.util.Objects;
 
+import io.netty.util.concurrent.FastThreadLocal;
 import org.agrona.collections.Object2IntHashMap;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.cql3.ColumnIdentifier;
@@ -51,6 +52,7 @@ import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.io.util.LimitedDataOutputPlus;
+import org.apache.cassandra.io.util.OwnedDataInputBuffer;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.DroppedColumn;
@@ -106,6 +108,10 @@ public class TriePartitionUpdateSerializer
     /// enabled in production, where it would lay out and walk every update another time.
     static final boolean CHECKS_SERIALIZED_TRIES = CassandraRelevantProperties.TEST_STRICT_RUNTIME_CHECKS.getBoolean();
 
+    /// For laying out tries before they are written with their length. This is not [DataOutputBuffer#scratchBuffer], which can be
+    /// what they are written to.
+    private static final FastThreadLocal<DataOutputBuffer> LAYOUT_BUFFER = DataOutputBuffer.newScratchBuffer();
+
     private TriePartitionUpdateSerializer()
     {
     }
@@ -150,7 +156,7 @@ public class TriePartitionUpdateSerializer
     /// among all the static or regular columns of the update's table, as [TrieBackedRow] numbers them. A receiver
     /// whose schema numbers the columns differently -- one that has added or dropped a column the sender has not, or
     /// the other way round -- cannot use the trie's keys as they are, and needs these to translate them.
-    private static void serializeColumnIndexes(TableMetadata metadata, RegularAndStaticColumns columns, DataOutputPlus out) throws IOException
+    static void serializeColumnIndexes(TableMetadata metadata, RegularAndStaticColumns columns, DataOutputPlus out) throws IOException
     {
         Object2IntHashMap<ColumnIdentifier> staticIds = TrieBackedRow.columnIdsMap(metadata.regularAndStaticColumns().statics);
         for (ColumnMetadata column : columns.statics)
@@ -160,7 +166,7 @@ public class TriePartitionUpdateSerializer
             out.writeUnsignedVInt32(columnIndex(metadata, regularIds, column));
     }
 
-    private static long columnIndexesSerializedSize(TableMetadata metadata, RegularAndStaticColumns columns)
+    static long columnIndexesSerializedSize(TableMetadata metadata, RegularAndStaticColumns columns)
     {
         long size = 0;
         Object2IntHashMap<ColumnIdentifier> staticIds = TrieBackedRow.columnIdsMap(metadata.regularAndStaticColumns().statics);
@@ -187,7 +193,7 @@ public class TriePartitionUpdateSerializer
         return localIds.getValue(column.name);
     }
 
-    private static int[] deserializeColumnIndexes(DataInputPlus in, Columns columns) throws IOException
+    static int[] deserializeColumnIndexes(DataInputPlus in, Columns columns) throws IOException
     {
         int[] indexes = new int[columns.size()];
         for (int i = 0; i < indexes.length; ++i)
@@ -229,7 +235,13 @@ public class TriePartitionUpdateSerializer
                                   SerializationHeader header,
                                   DataOutputPlus out) throws IOException
     {
-        try (DataOutputBuffer trieBytes = new DataOutputBuffer())
+        ByteBuffer serialized = trieUpdate.serializedTrie();
+        if (serialized != null)
+        {
+            ByteBufferUtil.writeWithVIntLength(serialized, out);
+            return;
+        }
+        try (DataOutputBuffer trieBytes = LAYOUT_BUFFER.get())
         {
             layOut(trieUpdate,
                    header,
@@ -288,7 +300,8 @@ public class TriePartitionUpdateSerializer
         // The trie is walked in place over these bytes rather than rebuilt, so the update holds a
         // view over the buffer. TrieBackedPartition stores a DeletionAwareTrie, not specifically an
         // in-memory one, which is what makes reading without materialising possible.
-        ByteBuffer trieBytes = ByteBufferUtil.readWithVIntLength(in);
+        ByteBuffer trieBytes = in instanceof OwnedDataInputBuffer ? ((OwnedDataInputBuffer) in).readSliceWithVIntLength()
+                                                                  : ByteBufferUtil.readWithVIntLength(in);
         // Everything else reads the bytes of the trie lazily, and a mutation keeps them, so walk those of another node once
         // here, and reject them if they are not an update's trie. The commit log's checksums cover those of this node.
         boolean mayHaveDeletionOrExpiring = true;
@@ -326,7 +339,8 @@ public class TriePartitionUpdateSerializer
         if (metadata.isCounter())
             trie = TriePartitionUpdate.copyToMemory(trie);
 
-        return new TriePartitionUpdate(localMetadata, key, header.columns(), header.stats(), rowCountIncludingStatic, tombstoneCount, dataSize, trie, mayHaveDeletionOrExpiring);
+        return new TriePartitionUpdate(localMetadata, key, header.columns(), header.stats(), rowCountIncludingStatic, tombstoneCount, dataSize, trie,
+                                       metadata.isCounter() ? null : trieBytes, mayHaveDeletionOrExpiring);
     }
 
     /// Fails if a node would not accept the given update from this one. The update is laid out an additional time.
@@ -427,6 +441,8 @@ public class TriePartitionUpdateSerializer
     /// off the structure. It is written to an output that only counts the bytes.
     private static long serializedTrieSize(TriePartitionUpdate trieUpdate, SerializationHeader header)
     {
+        if (trieUpdate.serializedTrie() != null)
+            return ByteBufferUtil.serializedSizeWithVIntLength(trieUpdate.serializedTrie());
         try
         {
             CountingDataOutputPlus trieBytes = new CountingDataOutputPlus();
@@ -581,7 +597,9 @@ public class TriePartitionUpdateSerializer
                 in.skipBytesFully((int) valueLength);
                 return CHECKED_CELL;
             }
-            ByteBuffer value = ByteBufferUtil.read(in, (int) valueLength);
+            // The trie of an update is read from a heap buffer the update holds and nothing writes to, so a value is a
+            // slice of it, except the one of a counter, which the counter leader rewrites in place.
+            ByteBuffer value = isCounter ? ByteBufferUtil.read(in, (int) valueLength) : OnDiskCursor.readSliceOrCopy(in, (int) valueLength);
             // An empty value has no shards to clear, and Cell.Serializer does not clear one either.
             if (isCounter && valueLength > 0)
             {
