@@ -18,11 +18,13 @@ package org.apache.cassandra.index.sai.json;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.OptionalLong;
+import java.util.TreeSet;
 import java.util.concurrent.TimeUnit;
 import java.util.function.ToLongFunction;
 import javax.annotation.Nullable;
@@ -140,8 +142,6 @@ final class JsonCount extends StorageAttachedIndexQueryPlan.IndexCount
     {
         if (!CassandraRelevantProperties.JSON_INDEX_COUNT_FROM_LISTS.getBoolean())
             return "index counts are disabled";
-        if (group.index.documents().areMerged())
-            return "a segment can have only a part of a row";
         RowFilter.FilterElement filter = command.rowFilter().root;
         if (filter.isDisjunction() || !filter.children().isEmpty() || filter.expressions().size() != 1 ||
             expression.isOrdered() || expression.query().usesId() || !command.limits().isUnlimited() ||
@@ -151,7 +151,7 @@ final class JsonCount extends StorageAttachedIndexQueryPlan.IndexCount
             return "the table has clustering columns, static columns or strict liveness";
         if (table.params.defaultTimeToLive != 0)
             return "the table has a default TTL";
-        if (table.hasMaskedColumns() || table.getDroppedColumn(group.index.column().name.bytes) != null)
+        if (table.hasMaskedColumns() || !group.index.documents().areMerged() && table.getDroppedColumn(group.index.column().name.bytes) != null)
             return "the table has a mask or the indexed column was dropped";
         return null;
     }
@@ -187,7 +187,19 @@ final class JsonCount extends StorageAttachedIndexQueryPlan.IndexCount
             SearchLimit work = limit.withCheck(context::checkpoint);
             List<SegmentCondition> cut = new ArrayList<>();
             Filter filter = expression.query().filter();
-            FilterConditions conditions = new FilterConditions(filter, group.index.patternPaths(), work, cut);
+            boolean areMerged = group.index.documents().areMerged();
+            FilterConditions conditions = new FilterConditions(filter, group.index.patternPaths(), areMerged ? group.index : null, work, cut);
+            // a row whose only cells are deletions has a document, but isn't there
+            if (areMerged && !cut.isEmpty())
+            {
+                readInstead(group, "the lists only have the beginning of a string of the filter");
+                return;
+            }
+            if (areMerged && !FilterConditions.needsValue(filter, group.index, work))
+            {
+                readInstead(group, "the lists cannot tell which of the rows are there");
+                return;
+            }
             if (!conditions.isExact())
             {
                 readInstead(group, "the lists cannot decide the filter");
@@ -226,9 +238,11 @@ final class JsonCount extends StorageAttachedIndexQueryPlan.IndexCount
                     return;
                 }
                 List<SegmentCondition> wanted = FilterConditions.orAnyDocument(conditions.conditions);
-                ComparedRows compared = compare(view, wanted, cut.isEmpty(), work, limit);
+                ComparedRows compared = areMerged ? null : compare(view, wanted, cut.isEmpty(), work, limit);
                 long count = 0;
-                if (compared != null)
+                if (areMerged)
+                    count = countMerged(view, wanted, local == null ? created : local, work, limit);
+                else if (compared != null)
                 {
                     ComparedRows.RowsToRead excluded = exclusions(view, compared, cut, work);
                     count = count(view, wanted, excluded, local == null ? created : local, work);
@@ -237,7 +251,7 @@ final class JsonCount extends StorageAttachedIndexQueryPlan.IndexCount
                     return;
                 if (count < 0 || !conditions.isExact())
                 {
-                    readInstead(group, "a condition was left to the documents");
+                    readInstead(group, areMerged ? "too many rows would have to be read, or a condition was left to them" : "a condition was left to the documents");
                     return;
                 }
                 if (!isQueryable() || view.reasonToRead() != null)
@@ -351,7 +365,120 @@ final class JsonCount extends StorageAttachedIndexQueryPlan.IndexCount
         if (found < 0)
             return found;
         view.spendOnKeyPages(work);
-        Iterator<RowKey> keys = excluded.keys();
+        return found + countMatching(excluded.keys(), controller, work);
+    }
+
+    /**
+     * Counts the rows that one source has all of from the lists, and reads the others that may match.
+     *
+     * @return -1 if it isn't known which divided rows can match, if there are more than can be read, or if a condition was left to the documents
+     */
+    private long countMerged(JsonIndexView view, List<SegmentCondition> filter, ReadExecutionController controller, SearchLimit work, PageLimit limit) throws IOException
+    {
+        TreeSet<RowKey> keys = new TreeSet<>();
+        List<SegmentCondition> wanted = new ArrayList<>(filter);
+        if (view.dividedRows() != null)
+        {
+            DividedRows divided = new DividedRows(view, filter, work);
+            if (!divided.isEmpty())
+            {
+                if (!divided.areCandidatesKnown())
+                    return -1;
+                divided.testCandidates();
+                wanted.add(divided.notCandidates());
+                divided.forEachCandidate((source, row) -> add(view, source, row, keys, work));
+            }
+        }
+        // what the index has of these can match or not
+        for (Segment segment : view.segments())
+        {
+            int[] runs = segment.segment.notWhole.length == 0 ? new int[0] : segment.rowsIn(group.cfs, work);
+            for (int row : segment.segment.notWhole)
+            {
+                if (isIn(runs, row))
+                    add(view, segment, row, keys, work);
+            }
+        }
+        for (Shard shard : view.shards())
+        {
+            if (!view.canHaveRowsIn(shard.documents.bounds))
+                continue;
+            shard.documents.waitForMarks();
+            for (int row : shard.notWhole())
+            {
+                if (shard.isLast(row))
+                    add(view, shard, row, keys, work);
+            }
+        }
+
+        if ((long) keys.size() * SearchSteps.ROW_READ > limit.remainingSteps())
+            return -1;
+
+        long found = 0;
+        view.askForEdges(work);
+        for (Segment segment : view.segments())
+        {
+            int[] runs = segment.rowsIn(group.cfs, work);
+            if (runs.length == 0)
+                continue;
+            // they are read
+            int[] notWhole = segment.segment.notWhole;
+            try (RowSearch search = RowSearch.open(segment.reader, segment, wanted, runs, true, work))
+            {
+                if (!isExact(wanted))
+                    return -1;
+                for (int size = search.nextMatches(batch); size > 0; size = search.nextMatches(batch))
+                {
+                    found += size;
+                    for (int j = 0; j < size && notWhole.length > 0; j++)
+                    {
+                        if (Arrays.binarySearch(notWhole, batch[j]) >= 0)
+                            found--;
+                    }
+                }
+            }
+        }
+        for (int i = 0; i < view.shards().size(); i++)
+        {
+            Shard shard = view.shards().get(i);
+            if (shard.end == 0 || !view.canHaveRowsIn(shard.documents.bounds))
+                continue;
+            RowIterator rows = view.searchedShard(i).rows(wanted, true, work).iterator();
+            if (!isExact(wanted))
+                return -1;
+            for (int row = rows.next(); row != RowIterator.END; row = rows.next())
+            {
+                work.spend(SearchSteps.ROW_TESTED);
+                if (view.isInRanges(shard.documents.key(row)) && shard.isLast(row))
+                    found++;
+            }
+        }
+        view.spendOnKeyPages(work);
+        return found + countMatching(keys.iterator(), controller, work);
+    }
+
+    /**
+     * @param runs for each the first row and the one after the last
+     */
+    private static boolean isIn(int[] runs, int row)
+    {
+        int place = Arrays.binarySearch(runs, row);
+        return place < 0 ? (~place & 1) == 1 : (place & 1) == 0;
+    }
+
+    private static void add(JsonIndexView view, Source source, int row, TreeSet<RowKey> keys, SearchLimit work) throws IOException
+    {
+        RowKey key = source.rowKey(row);
+        if (!view.isInRanges(key.partitionKey))
+            return;
+        if ((keys.size() & 1023) == 0)
+            work.hold(keys, keys, 200L * (keys.size() + 1024));
+        keys.add(key);
+    }
+
+    private long countMatching(Iterator<RowKey> keys, ReadExecutionController controller, SearchLimit work)
+    {
+        long found = 0;
         if (!keys.hasNext())
             return found;
 

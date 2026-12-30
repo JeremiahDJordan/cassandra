@@ -85,6 +85,7 @@ public class JsonCountDistributedTest extends JsonIndexTestBase
                                                           .set("aggregation_subpage_size", "1KiB"))
                               .start());
         cluster.schemaChange("CREATE KEYSPACE single_copy WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}");
+        cluster.schemaChange("CREATE KEYSPACE two_copies WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 2}");
     }
 
     @AfterClass
@@ -303,6 +304,62 @@ public class JsonCountDistributedTest extends JsonIndexTestBase
         asked.clear();
         assertThat(count(ConsistencyLevel.QUORUM)).isOne();
         assertThat(asked).isEmpty();
+    }
+
+    /**
+     * Rows that a node has a part of in several SSTables or memtables are read for the count, but not those of ranges that another node is asked for.
+     */
+    @Test
+    public void testRowsOfTheTable()
+    {
+        CassandraRelevantProperties.JSON_INDEX_ROWS.setBoolean(true);
+        try
+        {
+            String name = "documents" + tables++;
+            table = "two_copies." + name;
+            index = name + "_idx";
+            cluster.schemaChange("CREATE TABLE " + table + " (id int PRIMARY KEY, a int, b int)");
+            cluster.schemaChange("CREATE CUSTOM INDEX " + index + " ON " + table + " () USING '" + JsonIndex.class.getName() + "'");
+            SAIUtil.waitForIndexQueryableOnAllNodes(cluster, "two_copies", index);
+            // so many that each node has some near the ends of the ranges that it is asked for
+            for (int id = 0; id < 1000; id++)
+                cluster.coordinator(1).execute("INSERT INTO " + table + " (id, a) VALUES (?, ?)", ConsistencyLevel.ALL, id, id % 2);
+            cluster.forEach(node -> node.flush("two_copies"));
+            for (int id = 0; id < 600; id++)
+                cluster.coordinator(1).execute("UPDATE " + table + " SET b = 1 WHERE id = ?", ConsistencyLevel.ALL, id);
+            for (boolean isFlushed : new boolean[]{ false, true })
+            {
+                for (ConsistencyLevel level : new ConsistencyLevel[]{ ConsistencyLevel.ONE, ConsistencyLevel.QUORUM })
+                {
+                    long before = countsFromLists();
+                    assertRows("{\"a\": 1}", level, 500);
+                    assertRows("{\"a\": 1, \"b\": 1}", level, 300);
+                    assertRows("{\"b\": 1}", level, 600);
+                    if (level == ConsistencyLevel.ONE)
+                        assertThat(countsFromLists()).isGreaterThan(before);
+                    else
+                        assertThat(countsFromLists()).isEqualTo(before);
+                }
+                if (!isFlushed)
+                    cluster.forEach(node -> node.flush("two_copies"));
+            }
+        }
+        finally
+        {
+            CassandraRelevantProperties.JSON_INDEX_ROWS.setBoolean(false);
+        }
+    }
+
+    private long countsFromLists()
+    {
+        return metric(1, "CountedFromLists") + metric(2, "CountedFromLists") + metric(3, "CountedFromLists");
+    }
+
+    private void assertRows(String filter, ConsistencyLevel level, int expected)
+    {
+        String where = " FROM " + table + " WHERE expr(" + index + ", '{\"filter\": " + filter + "}')";
+        assertThat(cluster.coordinator(1).execute("SELECT id" + where + " LIMIT 1000", level).length).as(filter + level).isEqualTo(expected);
+        assertThat(cluster.coordinator(1).execute("SELECT count(*)" + where, level)[0][0]).as(filter + level).isEqualTo((long) expected);
     }
 
     public static class FailingIndex extends JsonIndex

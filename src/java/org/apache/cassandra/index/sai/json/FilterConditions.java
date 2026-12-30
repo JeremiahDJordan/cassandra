@@ -64,7 +64,7 @@ final class FilterConditions
         this(filter, patternPaths, null, work, cut);
     }
 
-    private FilterConditions(Filter filter, Set<String> patternPaths, @Nullable JsonIndex merged, SearchLimit work, @Nullable List<SegmentCondition> cut)
+    FilterConditions(Filter filter, Set<String> patternPaths, @Nullable JsonIndex merged, SearchLimit work, @Nullable List<SegmentCondition> cut)
     {
         this.cut = cut;
         add(filter, patternPaths, merged, work, conditions);
@@ -81,6 +81,51 @@ final class FilterConditions
                 return false;
         }
         return true;
+    }
+
+    /**
+     * @return whether each document that matches has a value outside the key, as far as the conditions tell. An update that only deletes values gives a document, too, which has
+     * the columns of the key
+     */
+    static boolean needsValue(Filter filter, JsonIndex merged, SearchLimit work)
+    {
+        switch (filter.kind())
+        {
+            case AND:
+                for (Filter member : ((Filter.Group) filter).members())
+                {
+                    if (needsValue(member, merged, work))
+                        return true;
+                }
+                return false;
+            case OR:
+                for (Filter member : ((Filter.Group) filter).members())
+                {
+                    if (!needsValue(member, merged, work))
+                        return false;
+                }
+                return true;
+            case CONDITION:
+                if (merged.isOfKey(((Filter.Condition) filter).segments()))
+                    return false;
+                break;
+            case TEXT:
+                if (merged.hasPathOfKey(((Filter.TextMatch) filter).query()))
+                    return false;
+                break;
+            case PHRASE:
+                if (merged.hasPathOfKey(((Filter.PhraseMatch) filter).phrase().words()))
+                    return false;
+                break;
+            default:
+                return false;
+        }
+        for (SegmentCondition condition : new FilterConditions(filter, merged.patternPaths(), merged, work).conditions)
+        {
+            if (condition.needsValue())
+                return true;
+        }
+        return false;
     }
 
     /**

@@ -26,11 +26,13 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.OptionalLong;
 import java.util.Random;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 
@@ -39,10 +41,12 @@ import com.google.common.net.InetAddresses;
 import org.apache.cassandra.Util;
 import org.apache.cassandra.index.json.JsonExpression;
 import org.apache.cassandra.index.json.search.ExpensiveSearch;
+import org.apache.cassandra.index.json.search.PageLimit;
 import org.apache.cassandra.index.json.search.SearchTooExpensiveException;
 import org.apache.cassandra.index.sai.disk.json.SegmentReader;
 import org.apache.cassandra.inject.Injections;
 import org.apache.cassandra.inject.InvokePointBuilder;
+import org.junit.After;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
@@ -54,6 +58,8 @@ import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Directories;
 import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.PartitionPosition;
+import org.apache.cassandra.db.PartitionRangeReadCommand;
+import org.apache.cassandra.db.RowUpdateBuilder;
 import org.apache.cassandra.db.compaction.CompactionManager;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.AsciiType;
@@ -84,6 +90,8 @@ import org.apache.cassandra.db.rows.BufferCell;
 import org.apache.cassandra.db.rows.CellPath;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.dht.AbstractBounds;
+import org.apache.cassandra.dht.Range;
+import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.inject.ActionBuilder;
 import org.apache.cassandra.inject.Expression;
@@ -109,6 +117,13 @@ public class RowIndexTest extends JsonIndexTester
     public static void allowRows()
     {
         CassandraRelevantProperties.JSON_INDEX_ROWS.setBoolean(true);
+    }
+
+    @After
+    public void releaseHolds()
+    {
+        Injections.Hold.releaseAll();
+        Injections.deleteAll();
     }
 
     @Test
@@ -1255,6 +1270,306 @@ public class RowIndexTest extends JsonIndexTester
         }
     }
 
+    private long countedFromLists()
+    {
+        return ((JsonIndexGroup) getCurrentColumnFamilyStore().indexManager.listIndexGroups().iterator().next()).queryMetrics.countedFromLists.getCount();
+    }
+
+    private void assertCount(long expected, boolean isFromLists, String filter) throws Throwable
+    {
+        long before = countedFromLists();
+        assertRows(execute("SELECT count(*) FROM %s WHERE expr(" + index + ", ?)", "{\"filter\": " + filter + '}'), row(expected));
+        assertThat(countedFromLists() - before).as(filter).isEqualTo(isFromLists ? 1 : 0);
+    }
+
+    /**
+     * Rows in one source are counted without a read, and the others that may match are read.
+     */
+    @Test
+    public void testCountFromLists() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int, c map<text, int>)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        for (int id = 0; id < 100; id++)
+            execute("UPDATE %s SET a = ?, b = ? WHERE id = ?", id % 10, id % 2, id);
+        assertCount(10, true, "{\"a\": 3}");
+        flush();
+        assertCount(10, true, "{\"a\": 3}");
+
+        // 3, 13 and 23 lose the value, 4 gets it, 33 is deleted, 43 gets another column, 53 only loses b
+        for (int id : new int[]{ 3, 13, 23 })
+            execute("UPDATE %s SET a = 4 WHERE id = ?", id);
+        execute("UPDATE %s SET a = 3 WHERE id = 4");
+        execute("DELETE FROM %s WHERE id = 33");
+        execute("UPDATE %s SET c['x'] = 1 WHERE id = 43");
+        execute("UPDATE %s SET b = null WHERE id = 53");
+        // a value that is replaced in the same memtable
+        execute("UPDATE %s SET a = 3 WHERE id = 100");
+        execute("UPDATE %s SET a = 4 WHERE id = 100");
+        // a row that isn't there
+        execute("UPDATE %s SET a = null WHERE id = 200");
+        beforeAndAfterFlush(() -> {
+            assertCount(7, true, "{\"a\": 3}");
+            assertCount(6, true, "{\"a\": 3, \"b\": {\"$exists\": true}}");
+            assertCount(1, true, "{\"a\": 3, \"c.x\": 1}");
+            assertCount(17, true, "{\"$or\": [{\"a\": 3}, {\"a\": 5}]}");
+            assertCount(6, true, "{\"a\": 3, \"c\": {\"$exists\": false}}");
+            assertCount(0, false, "{\"a\": {\"$exists\": false}}");
+            // the index has the key of the row that isn't there
+            assertCount(0, false, "{\"id\": {\"$gt\": 150}}");
+            assertCount(0, true, "{\"id\": {\"$gt\": 150}, \"a\": {\"$gte\": 0}}");
+            assertCount(93, false, "{\"a\": {\"$ne\": 3}}");
+        });
+    }
+
+    /**
+     * As on a node that has more rows than those of the ranges that the coordinator asks it for.
+     */
+    @Test
+    public void testCountInRanges() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int, m map<text, int>)");
+        disableCompaction();
+        // the index can't have such a long key, so that these rows aren't in it whole
+        for (int id = 100; id < 110; id++)
+            execute("INSERT INTO %s (id, a, m) VALUES (?, 3, {'" + "x".repeat(1050) + "': 1})", id);
+        flush();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        for (int id = 0; id < 60; id++)
+            execute("UPDATE %s SET a = 3 WHERE id = ?", id);
+        flush();
+        for (int id = 0; id < 40; id++)
+            execute("UPDATE %s SET b = 1 WHERE id = ?", id);
+        beforeAndAfterFlush(() -> {
+            assertCount(70, true, "{\"a\": 3}");
+            // the last one is only known from the parts in the memtable at first
+            for (String filter : new String[]{ "{\"a\": 3}", "{\"a\": 3, \"b\": 1}", "{\"b\": 1}" })
+            {
+                long all = 0;
+                Token least = getCurrentColumnFamilyStore().getPartitioner().getMinimumToken();
+                Token middle = getCurrentColumnFamilyStore().getPartitioner().getToken(Int32Type.instance.decompose(7));
+                for (Range<PartitionPosition> range : List.of(Range.makeRowRange(least, middle), Range.makeRowRange(middle, least)))
+                {
+                    String expression = "{\"filter\": " + filter + '}';
+                    int expected = execute("SELECT id FROM %s WHERE token(id) " + (range.right.isMinimum() ? ">" : "<=") + " token(7) AND expr(" + index + ", ?)", expression).size();
+                    assertThat(expected).isPositive();
+                    assertThat(countIn(range, expression)).as(filter + range).hasValue(expected);
+                    all += expected;
+                }
+                assertThat(all).isEqualTo(filter.contains("b") ? 40 : 70);
+            }
+        });
+    }
+
+    private long count(String filter)
+    {
+        return execute("SELECT count(*) FROM %s WHERE expr(" + index + ", ?)", "{\"filter\": " + filter + '}').one().getLong("count");
+    }
+
+    private void createRowsToCount(boolean isInMemory)
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        for (int id = 0; id < 50; id++)
+            execute("UPDATE %s SET b = 1 WHERE id = ?", id);
+        if (!isInMemory)
+            flush();
+        for (int id = 0; id < 100; id++)
+            execute("UPDATE %s SET a = 3 WHERE id = ?", id);
+    }
+
+    /**
+     * The rows get the value that they have, one that is only in the memtable and one that has another part in an SSTable.
+     */
+    @Test
+    public void testCountWhileRowsAreWrittenAgain() throws Throwable
+    {
+        // nothing is compared for a memtable alone
+        for (boolean isInMemory : new boolean[]{ true, false })
+        {
+            createRowsToCount(isInMemory);
+            assertCount(100, true, "{\"a\": 3}");
+            writeRowsAgain();
+        }
+    }
+
+    private void writeRowsAgain() throws Throwable
+    {
+        for (int id : new int[]{ 80, 20 })
+        {
+            // while the count takes its view
+            Injections.Hold view = Injections.newHold("view_of_count_" + UUID.randomUUID())
+                                             .add(InvokePointBuilder.newInvokePoint().onClass(JsonIndexGroup.class.getName()).onMethod("addMemtables").atEntry())
+                                             .build();
+            Injections.inject(view);
+            CompletableFuture<Long> count = CompletableFuture.supplyAsync(() -> count("{\"a\": 3}"));
+            view.awaitHeld();
+            execute("UPDATE %s SET a = 3 WHERE id = ?", id);
+            view.release();
+            assertThat(count.get(60, TimeUnit.SECONDS)).as("row %d, written during the view", id).isEqualTo(100);
+
+            // the index has the new document and hasn't marked the old one yet
+            Injections.Hold write = Injections.newHold("write_of_row_" + UUID.randomUUID())
+                                              .add(InvokePointBuilder.newInvokePoint().onClass(MemtableDocuments.class.getName() + "$Shard").onMethod("markReplaced").atEntry())
+                                              .build();
+            Injections.inject(write);
+            CompletableFuture<Void> written = CompletableFuture.runAsync(() -> execute("UPDATE %s SET a = 3 WHERE id = ?", id));
+            write.awaitHeld();
+            count = CompletableFuture.supplyAsync(() -> count("{\"a\": 3}"));
+            Thread.sleep(500);
+            write.release();
+            written.get(60, TimeUnit.SECONDS);
+            assertThat(count.get(60, TimeUnit.SECONDS)).as("row %d, view during the write", id).isEqualTo(100);
+        }
+    }
+
+    /**
+     * An older document that the index hasn't whole is read, and the newer one is in the lists.
+     */
+    @Test
+    public void testCountWhileRowBecomesWhole() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, f frozen<map<text, int>>)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        // a client can't write such a long key, but a replica takes it
+        new RowUpdateBuilder(currentTableMetadata(), 1, 1).noRowMarker().add("a", 3).add("f", Map.of("x".repeat(1050), 1)).build().applyUnsafe();
+        assertThat(count("{\"a\": 3}")).isOne();
+        Injections.Hold view = Injections.newHold("view_of_count_" + UUID.randomUUID())
+                                         .add(InvokePointBuilder.newInvokePoint().onClass(JsonIndexGroup.class.getName()).onMethod("addMemtables").atEntry())
+                                         .build();
+        Injections.inject(view);
+        CompletableFuture<Long> count = CompletableFuture.supplyAsync(() -> count("{\"a\": 3}"));
+        view.awaitHeld();
+        execute("UPDATE %s SET f = {'x': 1} WHERE id = 1");
+        view.release();
+        assertThat(count.get(60, TimeUnit.SECONDS)).isOne();
+    }
+
+    /**
+     * A row that the index hasn't whole comes after the end of the rows of the view and before the list of such rows.
+     */
+    @Test
+    public void testCountWhileRowThatIsNotWholeIsWritten() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, m map<text, int>)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        // the view has the end of the first shard when it is held, but not those of the others
+        ColumnFamilyStore table = getCurrentColumnFamilyStore();
+        AbstractBounds<PartitionPosition> first = table.localRangeSplits(AbstractShardedMemtable.getDefaultShardCount()).getBounds(0);
+        int id = 0;
+        while (!first.contains(table.decorateKey(Int32Type.instance.decompose(id))))
+            id++;
+        execute("INSERT INTO %s (id, a) VALUES (?, 3)", id);
+        flush();
+        for (int other = 1; other < 200; other++)
+            execute("INSERT INTO %s (id, a) VALUES (?, 4)", id + other);
+        assertThat(count("{\"a\": 3}")).isOne();
+        Injections.Hold view = Injections.newHold("rows_that_are_not_whole")
+                                         .add(InvokePointBuilder.newInvokePoint().onClass(MemtableDocuments.class.getName() + "$Shard").onMethod("notWhole").atEntry())
+                                         .build();
+        Injections.inject(view);
+        long before = countedFromLists();
+        CompletableFuture<Long> count = CompletableFuture.supplyAsync(() -> count("{\"a\": 3}"));
+        view.awaitHeld();
+        new RowUpdateBuilder(currentTableMetadata(), 1, id).noRowMarker().add("m", Map.of("x".repeat(1050), 1)).build().applyUnsafe();
+        view.release();
+        assertThat(count.get(60, TimeUnit.SECONDS)).isOne();
+        assertThat(countedFromLists() - before).isOne();
+    }
+
+    @Test
+    public void testRowsReadForTwoConditions() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int, c int)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        for (int id = 0; id < 2000; id++)
+            execute("INSERT INTO %s (id, a, b) VALUES (?, ?, ?)", id, id % 50, id / 50);
+        flush();
+        for (int id = 0; id < 2000; id++)
+            execute("UPDATE %s SET c = 1 WHERE id = ?", id);
+        Injections.Counter reads = Injections.newCounter("rows_read")
+                                             .add(InvokePointBuilder.newInvokePoint().onClass(JsonExpression.class).onMethod("isSatisfiedBy").atEntry())
+                                             .build();
+        Injections.inject(reads);
+        beforeAndAfterFlush(() -> {
+            // 40 and 50 rows match one of the conditions
+            long before = reads.get();
+            assertRows(search("{\"filter\": {\"a\": 5, \"b\": 7}}"), row(355));
+            assertThat(reads.get() - before).isBetween(1L, 5L);
+            before = reads.get();
+            assertThat(count("{\"a\": 5, \"b\": 7}")).isOne();
+            assertThat(reads.get() - before).isBetween(1L, 5L);
+        });
+    }
+
+    @Test
+    public void testCountsBesideWrites() throws Throwable
+    {
+        checkCountsBesideWrites(false);
+    }
+
+    @Test
+    public void testCountsBesideWritesFlushesAndCompactions() throws Throwable
+    {
+        checkCountsBesideWrites(true);
+    }
+
+    /**
+     * The writes don't change which rows match.
+     */
+    private void checkCountsBesideWrites(boolean isFlushed) throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int, c int)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        int rows = 1000;
+        for (int id = 0; id < rows; id++)
+            execute("INSERT INTO %s (id, a, b) VALUES (?, 3, ?)", id, id % 2);
+        String[] updates = { formatQuery("UPDATE %s SET c = ? WHERE id = ?"), formatQuery("UPDATE %s SET c = ?, a = 3 WHERE id = ?") };
+        AtomicBoolean isOver = new AtomicBoolean();
+        List<CompletableFuture<Void>> writers = new ArrayList<>();
+        for (int i = 0; i < 2; i++)
+        {
+            Random random = new Random(i);
+            writers.add(CompletableFuture.runAsync(() -> {
+                while (!isOver.get())
+                    executeFormattedQuery(updates[random.nextInt(2)], random.nextInt(), random.nextInt(rows));
+            }));
+        }
+        try
+        {
+            long before = countedFromLists();
+            long end = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            for (int i = 1; System.nanoTime() < end; i++)
+            {
+                assertThat(count("{\"a\": 3}")).isEqualTo(rows);
+                assertThat(count("{\"a\": 3, \"b\": 1}")).isEqualTo(rows / 2);
+                if (isFlushed && i % 25 == 0)
+                    flush();
+                if (isFlushed && i % 100 == 0)
+                    compact();
+            }
+            assertThat(countedFromLists()).isGreaterThan(before);
+        }
+        finally
+        {
+            isOver.set(true);
+            for (CompletableFuture<Void> writer : writers)
+                writer.join();
+        }
+    }
+
+    private OptionalLong countIn(Range<PartitionPosition> range, String expression)
+    {
+        PartitionRangeReadCommand command = (PartitionRangeReadCommand) parseReadCommand("SELECT count(*) FROM %s WHERE expr(" + index + ", '" + expression + "')");
+        return ((JsonIndex) getCurrentColumnFamilyStore().indexManager.getIndexByName(index)).countRanges(command, List.of(range), PageLimit.ofSteps(command));
+    }
+
     private void assertNumberOfWords(String paths, int least, Integer... ids) throws Throwable
     {
         Object[][] rows = new Object[ids.length][];
@@ -2365,28 +2680,5 @@ public class RowIndexTest extends JsonIndexTester
     private void insertRow(String id, String title, String body, long created, int votes, String... tags) throws Throwable
     {
         execute("INSERT INTO %s (id, title, body, tags, created, votes) VALUES (?, ?, ?, ?, ?, ?)", id, title, body, set((Object[]) tags), new Date(created), votes);
-    }
-
-    @Test
-    public void testRowsReadForTwoConditions() throws Throwable
-    {
-        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int, c int)");
-        disableCompaction();
-        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
-        for (int id = 0; id < 2000; id++)
-            execute("INSERT INTO %s (id, a, b) VALUES (?, ?, ?)", id, id % 50, id / 50);
-        flush();
-        for (int id = 0; id < 2000; id++)
-            execute("UPDATE %s SET c = 1 WHERE id = ?", id);
-        Injections.Counter reads = Injections.newCounter("rows_read")
-                                             .add(InvokePointBuilder.newInvokePoint().onClass(JsonExpression.class).onMethod("isSatisfiedBy").atEntry())
-                                             .build();
-        Injections.inject(reads);
-        beforeAndAfterFlush(() -> {
-            // 40 and 50 rows match one of the conditions
-            long before = reads.get();
-            assertRows(search("{\"filter\": {\"a\": 5, \"b\": 7}}"), row(355));
-            assertThat(reads.get() - before).isBetween(1L, 5L);
-        });
     }
 }

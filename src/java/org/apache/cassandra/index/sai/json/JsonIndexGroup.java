@@ -178,7 +178,8 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
     @Nullable
     private volatile JsonIndexMetrics metrics;
     @Nullable
-    private volatile JsonQueryMetrics queryMetrics;
+    @VisibleForTesting
+    volatile JsonQueryMetrics queryMetrics;
 
     private static final class RunningOperation
     {

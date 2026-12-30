@@ -208,6 +208,40 @@ public final class SegmentCondition
         return this;
     }
 
+    /**
+     * @return whether a document without any value can't match
+     */
+    public boolean needsValue()
+    {
+        switch (kind)
+        {
+            case ANY_OF:
+            case RANGE:
+            case PATTERN:
+            case ELEMENT_IN_RANGE:
+            case TEXT:
+                return true;
+            case EXISTS:
+                return !Arrays.equals(prefix, isDocument().prefix);
+            case UNION:
+                for (SegmentCondition member : members)
+                {
+                    if (!member.needsValue())
+                        return false;
+                }
+                return true;
+            case INTERSECTION:
+                for (SegmentCondition member : members)
+                {
+                    if (member.needsValue())
+                        return true;
+                }
+                return false;
+            default:
+                return false;
+        }
+    }
+
     public boolean isUnion()
     {
         return kind == Kind.UNION;

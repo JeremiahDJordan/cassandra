@@ -32,6 +32,7 @@ import java.util.function.ToLongFunction;
 import javax.annotation.Nullable;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.cql3.statements.schema.IndexTarget;
 import org.apache.cassandra.db.CassandraWriteContext;
 import org.apache.cassandra.db.Clustering;
@@ -281,6 +282,25 @@ public class JsonIndex extends AbstractJsonIndex implements AttachedIndex, KeyFi
                 columns.add(column);
         }
         return columns;
+    }
+
+    /**
+     * @param path in an index of rows
+     */
+    boolean isOfKey(List<String> path)
+    {
+        ColumnMetadata column = baseCfs.metadata().getColumn(new ColumnIdentifier(path.get(0), true));
+        return column != null && column.isPrimaryKeyColumn();
+    }
+
+    boolean hasPathOfKey(TextQuery search)
+    {
+        for (int i = 0; i < search.pathCount(); i++)
+        {
+            if (isOfKey(EscapedPaths.split(textPaths().path(search.path(i)))))
+                return true;
+        }
+        return false;
     }
 
     /**

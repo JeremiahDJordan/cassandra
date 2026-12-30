@@ -21,6 +21,7 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.OptionalLong;
 import java.util.Random;
 import java.util.Set;
 import java.util.TreeMap;
@@ -33,6 +34,10 @@ import java.util.function.Supplier;
 
 import com.datastax.driver.core.exceptions.InvalidQueryException;
 import org.apache.cassandra.db.Directories;
+import org.apache.cassandra.db.Keyspace;
+import org.apache.cassandra.db.PartitionPosition;
+import org.apache.cassandra.db.PartitionRangeReadCommand;
+import org.apache.cassandra.db.RowUpdateBuilder;
 import org.apache.cassandra.io.util.File;
 import org.junit.After;
 import org.junit.BeforeClass;
@@ -41,11 +46,16 @@ import org.junit.Test;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.compaction.CompactionManager;
+import org.apache.cassandra.dht.Murmur3Partitioner;
+import org.apache.cassandra.dht.Range;
+import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.index.json.search.PageLimit;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.inject.Injections;
 import org.apache.cassandra.inject.InvokePointBuilder;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.concurrent.ImmediateFuture;
 
@@ -62,6 +72,7 @@ public class RandomPartsTest extends JsonIndexTester
     private static final int SEARCHES = 250;
 
     private static final int MAX_LIMIT = 5000;
+    private static final String LONG_KEY = "k".repeat(1050);
 
     private static final String[] COLUMNS = { "a", "e", "s", "c", "u", "g", "f", "fl", "mm", "ml", "t", "w", "wf", "lt", "nums", "tags", "attr", "lm", "sm",
                                                 "ip", "day", "tod", "uu", "tu", "ok", "num", "big", "dec", "at", "hex", "nt", "lu", "mt" };
@@ -234,6 +245,8 @@ public class RandomPartsTest extends JsonIndexTester
                 {
                     for (int i = random.nextInt(3); i > 0; i--)
                     {
+                        if (kind == Kind.ANY && random.nextInt(20) == 0 && writeLongKey(id, steps, parts, whole))
+                            continue;
                         String write = write() + id;
                         steps.computeIfAbsent(id, key -> new ArrayList<>()).add(write.replace("#T", "t"));
                         write(write, parts, whole);
@@ -402,8 +415,32 @@ public class RandomPartsTest extends JsonIndexTester
                 message.append('\n').append(String.join("; ", steps.getOrDefault(id, List.of())));
             throw new AssertionError(message);
         }
-        if (filter != null && !isRanked && limit == MAX_LIMIT && where.isEmpty())
-            assertThat(execute("SELECT count(*) FROM " + parts + " WHERE expr(" + index + ", ?)", expression).one().getLong("count")).as(search).isEqualTo(expected.size());
+        if (filter != null && !isRanked && limit == MAX_LIMIT)
+        {
+            assertThat(execute("SELECT count(*) FROM " + parts + " WHERE " + where + "expr(" + index + ", ?)", expression).one().getLong("count")).as(search).isEqualTo(expected.size());
+            if (where.isEmpty() && sort == null)
+                countInRanges(search, expression, expected.size());
+        }
+    }
+
+    /**
+     * A coordinator can ask a node for a part of its rows. The index doesn't count for each filter.
+     */
+    private void countInRanges(String search, String expression, int expected)
+    {
+        ColumnFamilyStore table = getCurrentColumnFamilyStore();
+        PartitionRangeReadCommand command = (PartitionRangeReadCommand) parseReadCommand("SELECT count(*) FROM %s WHERE expr(" + index + ", '" + expression.replace("'", "''").replace("%", "%%") + "')");
+        Token least = table.getPartitioner().getMinimumToken();
+        Token middle = new Murmur3Partitioner.LongToken(random.nextLong());
+        long all = 0;
+        for (Range<PartitionPosition> range : List.of(Range.makeRowRange(least, middle), Range.makeRowRange(middle, least)))
+        {
+            OptionalLong count = ((JsonIndex) table.indexManager.getIndexByName(index)).countRanges(command, List.of(range), PageLimit.ofSteps(command));
+            if (count.isEmpty())
+                return;
+            all += count.getAsLong();
+        }
+        assertThat(all).as(search + " in two ranges").isEqualTo(expected);
     }
 
     /**
@@ -442,6 +479,30 @@ public class RandomPartsTest extends JsonIndexTester
         for (com.datastax.driver.core.Row row : executeNet("SELECT * FROM " + table))
             rows.add(row.toString());
         return rows;
+    }
+
+    /**
+     * Writes a map with a key that is too long for the index, so that the row isn't in it whole. A client can't, but a replica takes what it gets.
+     */
+    private boolean writeLongKey(int id, Map<Integer, List<String>> steps, String... tables)
+    {
+        String column = random.nextBoolean() ? "attr" : "f";
+        if (columnsUsed != null && !columnsUsed.contains(column))
+            return false;
+        int time = purgedUpTo + 1 + random.nextInt(maxTime);
+        Map<String, Integer> map = random.nextBoolean() ? Map.of(LONG_KEY, 1) : Map.of(LONG_KEY, 1, "x", random.nextInt(4));
+        Integer other = random.nextBoolean() || columnsUsed != null && !columnsUsed.contains("a") ? null : random.nextInt(4);
+        for (String table : tables)
+        {
+            TableMetadata metadata = Keyspace.open(KEYSPACE).getColumnFamilyStore(table.substring(table.indexOf('.') + 1)).metadata();
+            RowUpdateBuilder update = new RowUpdateBuilder(metadata, time, id).noRowMarker().add(column, map);
+            if (other != null)
+                update.add("a", other);
+            update.build().applyUnsafe();
+        }
+        steps.computeIfAbsent(id, key -> new ArrayList<>()).add("UPDATE t USING TIMESTAMP " + time + " SET " + column + " = " + map.toString().replace(LONG_KEY, "<long>") +
+                                                               (other == null ? "" : ", a = " + other) + " WHERE id = " + id);
+        return true;
     }
 
     private void write(String write, String... tables) throws Throwable

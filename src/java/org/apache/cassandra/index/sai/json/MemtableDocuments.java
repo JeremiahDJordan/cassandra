@@ -279,6 +279,22 @@ final class MemtableDocuments
         }
 
         /**
+         * Waits for a document that can be seen while the one before it isn't marked yet.
+         */
+        synchronized void waitForMarks()
+        {
+        }
+
+        /**
+         * @return whether the memtable has a later document of the row, at any time
+         */
+        boolean isMarked(int row, Memtable memtable)
+        {
+            DeadRows rows = replaced.get(memtable);
+            return rows != null && rows.contains(row, Long.MAX_VALUE);
+        }
+
+        /**
          * @return whether all documents that a read has found in the memtable are in the index
          */
         boolean isComplete()

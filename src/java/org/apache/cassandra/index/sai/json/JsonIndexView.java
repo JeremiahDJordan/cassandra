@@ -174,8 +174,12 @@ final class JsonIndexView implements Closeable
             shard.end = searchedShard.rowCount();
             if (part != null)
                 part.add(i, shard, searchedShard);
-            // after the number of the rows that are searched
-            shard.notWhole = documentsOfShard.notWhole();
+            // after the number of the rows that are searched, so it can have later ones
+            int[] notWhole = documentsOfShard.notWhole();
+            int size = notWhole.length;
+            while (size > 0 && notWhole[size - 1] >= shard.end)
+                size--;
+            shard.notWhole = Arrays.copyOf(notWhole, size);
         }
     }
 
@@ -1510,6 +1514,16 @@ final class JsonIndexView implements Closeable
                     return new VersionPairs.InMemory(null);
                 return documents.comparisons.computeIfAbsent(key, k -> new VersionPairs.InMemory(memtable));
             }
+        }
+
+        /**
+         * To be called after {@link MemtableDocuments.Shard#waitForMarks}. A search can find two documents of a row that is written while the view is taken.
+         *
+         * @return whether no later document of the row is in the view
+         */
+        boolean isLast(int row)
+        {
+            return !documents.isMarked(row, memtable) || find(documents.rowKey(row)) == row;
         }
 
         private boolean isLeftOut(int row)
