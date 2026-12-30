@@ -946,6 +946,10 @@ New features
       no "tie_breaker" and no search for all words.
       With "best_fields" a document has the score of one path, the one where all words together add the most, and in a search
       for all words this path has to have each of them. It takes no "tie_breaker".
+      With "minimumShouldMatch" in place of "matchCriteria", in "$match" and "$search", a document needs at least so many of
+      the words, as in 3, or a share of them, rounded down, as in "75%". It always needs one, and never more than there are.
+      A word that is typed twice counts twice. One that the analyzer of a path leaves out doesn't count, unless no other word
+      is there. With "best_fields" one path has to have so many of them, and "most_fields" takes no more than 1.
       A {"$date": ...}, a {"$uuid": "..."} and an {"$objectId": "..."} are types of their own, so a string with the same text
       isn't equal to them, and "$like" and "$fuzzy" don't find them. A UUID that a client writes as a plain string stays a
       string, and is found with a string. UUIDs, and object ids after them, are sorted between arrays and booleans.

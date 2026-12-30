@@ -29,6 +29,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.function.IntPredicate;
 import java.util.regex.Pattern;
@@ -1466,6 +1467,88 @@ public class JsonTextIndexTest extends JsonTextIndexTester
         page(search.replace("\"query\": \"zor\"", "\"query\": \"zoraa\"").replace("\"prefix\": true", "\"fuzzy\": {}, \"maxExpansions\": 3"), 100, null);
         assertThat(lastWarnings).isEmpty();
         assertThat(JsonSearchMetrics.bestWordsOfFuzzy.getCount()).isEqualTo(before + 1);
+    }
+
+    /**
+     * A filter, a ranked search and a count find the rows that have so many of the words. Stop words aren't among these, and one that is typed twice counts twice.
+     */
+    @Test
+    public void testSomeOfTheWords()
+    {
+        createTableWithIndex("{'text_paths': 'title, body', 'index_analyzer.title': 'english'}");
+        Random random = new Random(3);
+        String[] words = { "abak", "abap", "ubak", "zorbak", "zorbap", "zorbuk", "zorbakum", "kim", "kom", "kum" };
+        Map<String, Row> rows = new TreeMap<>();
+        for (int place = 0; place < 3; place++)
+        {
+            for (int i = 0; i < 150; i++)
+            {
+                String id = "k" + random.nextInt(350);
+                String doc = "{\"title\": \"" + someOf(random, words, 4) + " the\", \"body\": \"" + someOf(random, words, 3) + "\"}";
+                execute("INSERT INTO %s (id, doc) VALUES (?, ?)", id, doc);
+                rows.put(id, new Row(id, doc, null));
+            }
+            if (place < 2)
+                flush();
+            for (int i = 0; i < 60; i++)
+            {
+                String text = someOf(random, words, 6);
+                if (text.isEmpty())
+                    continue;
+                if (random.nextInt(3) == 0)
+                    text += ' ' + text.split(" ")[0];
+                Map<String, Double> paths = random.nextBoolean() ? Map.of("title", 1.0) : Map.of("title", 3.0, "body", 0.5);
+                int maxEdits = random.nextInt(3);
+                boolean hasPrefix = random.nextInt(3) == 0;
+                String minimum = random.nextBoolean() ? Integer.toString(1 + random.nextInt(6)) : 10 * random.nextInt(11) + "%";
+                TextModel.Search wanted = new TextModel.Search(text, paths, false, maxEdits, 1, hasPrefix).withMinimum(minimum);
+                TextModel.Search asked = new TextModel.Search("the " + text.replace(" ", " of "), paths, false, maxEdits, 1, hasPrefix).withMinimum(minimum);
+                Set<String> expected = rows.values().stream().filter(wanted::matches).map(row -> row.id).collect(Collectors.toSet());
+                String filter = "{\"filter\": " + asked.match() + '}';
+                assertThat(all(select(filter, 0))).as(filter).isEqualTo(expected);
+                String ranked = "{\"sort\": " + asked.sort() + '}';
+                assertThat(all(select(ranked, 1000))).as(ranked).isEqualTo(expected);
+                long count = execute(select(filter, 0).replace("id, doc, note", "count(*)")).one().getLong("count");
+                assertThat(count).as(filter).isEqualTo(expected.size());
+            }
+        }
+    }
+
+    /**
+     * After the rows with the best words for what is typed, those that have so many words only with another one.
+     */
+    @Test
+    public void testOtherWordsBesideANumberOfWords()
+    {
+        createTableWithIndex("{'text_paths': 'title'}");
+        createRows(Map.of("both", "{\"title\": \"red shoe\"}", "shoe", "{\"title\": \"shoe\"}", "shoe2", "{\"title\": \"shoe\"}",
+                          "without", "{\"title\": \"red blue\"}", "other", "{\"title\": \"red shovel\"}", "one", "{\"title\": \"shovel\"}"));
+        String query = select("{\"sort\": {\"$search\": {\"query\": \"red blue sho\", \"path\": \"title\", \"prefix\": true, \"maxExpansions\": 1, \"minimumShouldMatch\": 2}}}", 10);
+        for (int i = 0; i < 2; i++)
+        {
+            assertThat(all(query)).containsExactly("both", "other", "without");
+            assertThat(page(query, 10, null)).extracting(row -> row.id).endsWith("other");
+            flush();
+        }
+    }
+
+    private static String someOf(Random random, String[] words, int most)
+    {
+        return IntStream.range(0, random.nextInt(most + 1)).mapToObj(i -> words[random.nextInt(words.length)]).collect(Collectors.joining(" "));
+    }
+
+    private Set<String> all(String query)
+    {
+        List<String> ids = new ArrayList<>();
+        byte[] state = null;
+        do
+        {
+            page(query, 37, state).forEach(row -> ids.add(row.id));
+            state = lastState;
+        }
+        while (state != null);
+        assertThat(ids).as(query).doesNotHaveDuplicates();
+        return new TreeSet<>(ids);
     }
 
     /**

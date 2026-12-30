@@ -268,11 +268,15 @@ final class MemoryWord
     }
 
     /**
+     * @param words the one with the fewest rows first
      * @param isAll whether a row needs every word
+     * @param minWords that a row needs otherwise
      * @return the first row from the target on that has the words, to which those that have it are moved
      */
-    static int advance(List<MemoryWord> words, boolean isAll, int target)
+    static int advance(List<MemoryWord> words, boolean isAll, int minWords, int target)
     {
+        if (!isAll && minWords > 1)
+            return advanceToSeveral(words, minWords, target);
         if (!isAll)
         {
             int first = RowIterator.END;
@@ -302,5 +306,51 @@ final class MemoryWord
                 words.get(i).advance(row);
         }
         return words.isEmpty() ? RowIterator.END : row;
+    }
+
+    /**
+     * A row that has so many of the words has one of the rarest, those that are left without one less than so many of the others.
+     */
+    private static int advanceToSeveral(List<MemoryWord> words, int minWords, int target)
+    {
+        int count = 0;
+        for (int i = 0; i < words.size(); i++)
+            count += words.get(i).isShare ? 0 : 1;
+        if (count < minWords)
+            return RowIterator.END;
+        for (int from = target; ; from++)
+        {
+            int row = RowIterator.END;
+            int leading = 0;
+            int next = 0;
+            for (; leading <= count - minWords; next++)
+            {
+                if (words.get(next).isShare)
+                    continue;
+                row = Math.min(row, words.get(next).advance(from));
+                leading++;
+            }
+            if (row == RowIterator.END)
+                return row;
+            int found = 0;
+            int left = count - leading;
+            for (int i = 0; i < next; i++)
+                found += !words.get(i).isShare && words.get(i).row == row ? 1 : 0;
+            for (; next < words.size() && found + left >= minWords; next++)
+            {
+                if (words.get(next).isShare)
+                    continue;
+                left--;
+                found += words.get(next).advance(row) == row ? 1 : 0;
+            }
+            if (found >= minWords)
+            {
+                // the score has the shares and every word
+                for (int i = 0; i < words.size(); i++)
+                    words.get(i).advance(row);
+                return row;
+            }
+            from = row;
+        }
     }
 }

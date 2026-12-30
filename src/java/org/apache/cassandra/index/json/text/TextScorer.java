@@ -44,14 +44,14 @@ public final class TextScorer
             return scoreOfBestPath(document);
 
         double sum = 0;
-        boolean isFound = false;
+        int found = 0;
         for (int word = 0; word < ranked.wordCount(); )
         {
             double part = ranked.parts(word, document).sum();
             word = next(word);
             if (part > 0)
             {
-                isFound = true;
+                found++;
                 sum += part;
             }
             else if (ranked.isAll())
@@ -59,7 +59,7 @@ public final class TextScorer
                 return Float.NaN;
             }
         }
-        return isFound ? (float) sum : Float.NaN;
+        return found > 0 && (ranked.isAll() || found >= ranked.minWords()) ? (float) sum : Float.NaN;
     }
 
     private float scoreOfBestPath(TextDocument document)
@@ -80,7 +80,7 @@ public final class TextScorer
         double best = 0;
         for (int field = 0; field < sums.length; field++)
         {
-            if (!ranked.isAll() || found[field] == words)
+            if (found[field] >= (ranked.isAll() ? words : ranked.minWords()))
                 best = Math.max(best, sums[field]);
         }
         return best > 0 ? (float) best : Float.NaN;

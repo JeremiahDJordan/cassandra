@@ -23,11 +23,14 @@ public final class SearchArrays
     /** The rows that can be good enough, with what they have so far. */
     int[] rows = new int[0];
     double[] sums = new double[0];
+    /** Of the words that a row has, for a search that needs several but not all. */
+    int[] countsOfRows = new int[0];
     long[] inFilter = new long[0];
 
     /** These hold nothing but 0 when the search of a segment is over. */
     float[] parts = new float[0];
     double[] scores = new double[0];
+    int[] counts = new int[0];
     long[] found = new long[0];
     long[] foundOfWord = new long[0];
 
@@ -40,6 +43,7 @@ public final class SearchArrays
         {
             parts = new float[parts.length];
             scores = new double[scores.length];
+            counts = new int[counts.length];
             found = new long[found.length];
             foundOfWord = new long[foundOfWord.length];
         }
@@ -58,6 +62,7 @@ public final class SearchArrays
         rows = new int[count];
         sums = new double[count];
         parts = new float[count];
+        countsOfRows = new int[count];
     }
 
     void makeRoomForWindow(int wordsOfBits)
@@ -66,6 +71,7 @@ public final class SearchArrays
         if (found.length >= wordsOfBits)
             return;
         scores = new double[wordsOfBits * Long.SIZE];
+        counts = new int[wordsOfBits * Long.SIZE];
         found = new long[wordsOfBits];
         foundOfWord = new long[wordsOfBits];
         inFilter = new long[wordsOfBits];

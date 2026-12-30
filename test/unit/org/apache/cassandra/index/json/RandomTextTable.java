@@ -158,6 +158,8 @@ public final class RandomTextTable
         }
     }
 
+    private static final String[] MINIMUMS = { "2", "2", "3", "3", "60%", "75%", "100", "1" };
+
     private final Random random;
     private final int keys;
     /** Phrases taken from a recent write have a chance to match even with four words. */
@@ -301,7 +303,9 @@ public final class RandomTextTable
         // the random numbers after this one don't depend on the way that the paths are put together
         int way = isRanked ? (weights.toString().hashCode() >>> 3) % 8 : 0;
         String type = way == 1 || way == 2 ? "cross_fields" : way == 3 && !isAll ? "most_fields" : way >= 6 ? "best_fields" : "best_fields_per_word";
-        return new Search(String.join(" ", words), weights, isAll, maxEdits, prefixLength, hasPrefix, maxExpansions, type, way == 2 || way == 4 ? 0.3 : way == 5 ? 1 : 0);
+        int least = (words.hashCode() >>> 2) % 16;
+        return new Search(String.join(" ", words), weights, isAll, maxEdits, prefixLength, hasPrefix, maxExpansions, type, way == 2 || way == 4 ? 0.3 : way == 5 ? 1 : 0)
+               .withMinimum(type.equals("most_fields") || least >= MINIMUMS.length ? null : MINIMUMS[least]);
     }
 
     /**
@@ -311,7 +315,7 @@ public final class RandomTextTable
     {
         Search search = search(true);
         boolean hasPrefix = random.nextBoolean();
-        search = new Search(search.text, search.paths, search.isAll, hasPrefix ? 0 : 2, 0, hasPrefix, 1, search.type, search.tieBreaker);
+        search = new Search(search.text, search.paths, search.isAll, hasPrefix ? 0 : 2, 0, hasPrefix, 1, search.type, search.tieBreaker).withMinimumOf(search);
         return new Query("{\"price\": {\"$gt\": " + random.nextInt(3) + "}}", List.of(), false, false, null, search, 60);
     }
 

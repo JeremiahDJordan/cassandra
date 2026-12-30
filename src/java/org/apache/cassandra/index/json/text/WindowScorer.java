@@ -333,6 +333,10 @@ final class WindowScorer
 
     private final OpenWord[] words;
     private final boolean isAll;
+    /** That a row needs of the words if it doesn't need all. */
+    private final int minWords;
+    /** Without the shares. */
+    private final int wordCount;
     private final TextSearch.BestRows best;
     @Nullable
     private final RowFilter filter;
@@ -349,6 +353,7 @@ final class WindowScorer
     /** Of a window, for its rows. */
     private final double[] scores;
     private final float[] partsOfWord;
+    private final int[] counts;
     private final long[] found;
     private final long[] foundOfWord;
     private final long[] inFilter;
@@ -357,16 +362,19 @@ final class WindowScorer
     /** The rows that still can be good enough, with what they have so far. */
     private final int[] rows;
     private final double[] sums;
+    private final int[] countsOfRows;
     /** What the words up to one can add at most. */
     private final double[] limits;
 
     /**
      * @param asksFirst whether the rows of the filter are read before the entries of the words. Otherwise it is only asked for the rows that are good enough
      */
-    WindowScorer(List<OpenWord> words, boolean isAll, @Nullable RowFilter filter, boolean asksFirst, TextSearch.BestRows best, TextReader reader, SearchArrays arrays, int rowCount)
+    WindowScorer(List<OpenWord> words, boolean isAll, int minWords, @Nullable RowFilter filter, boolean asksFirst, TextSearch.BestRows best, TextReader reader, SearchArrays arrays, int rowCount)
     {
         this.words = words.toArray(new OpenWord[0]);
         this.isAll = isAll;
+        this.minWords = minWords;
+        this.wordCount = countWords(words.size());
         this.filter = filter;
         this.asksFirst = asksFirst;
         this.best = best;
@@ -377,11 +385,13 @@ final class WindowScorer
         arrays.makeRoomForWindow(wordsOfBits);
         this.scores = arrays.scores;
         this.partsOfWord = arrays.parts;
+        this.counts = arrays.counts;
         this.found = arrays.found;
         this.foundOfWord = arrays.foundOfWord;
         this.inFilter = arrays.inFilter;
         this.rows = arrays.rows;
         this.sums = arrays.sums;
+        this.countsOfRows = arrays.countsOfRows;
     }
 
     void search(int first, int end) throws IOException
@@ -474,7 +484,7 @@ final class WindowScorer
     private int lead(int from, int last) throws IOException
     {
         double needed = needed();
-        boolean isPossible = true;
+        int possible = 0;
         for (OpenWord word : words)
         {
             word.limit = word.others == null ? 0 : word.others.limit(from, last);
@@ -484,9 +494,9 @@ final class WindowScorer
                 word.limit = Math.max(word.limit, term.current);
             }
             reader.step(word.terms.length * SearchSteps.ENTRY);
-            isPossible &= !isAll || word.isShare || word.limit > 0;
+            possible += !word.isShare && word.limit > 0 ? 1 : 0;
         }
-        if (!isPossible)
+        if (possible < (isAll ? wordCount : minWords))
             return words.length;
         order(0);
         int leading = firstLeading(needed);
@@ -541,7 +551,24 @@ final class WindowScorer
         int leading = 0;
         while (limits[leading + 1] <= needed)
             leading++;
+        if (minWords > 1)
+        {
+            // the words before these are too few
+            while (countWords(leading + 1) < minWords)
+                leading++;
+        }
         return leading;
+    }
+
+    /**
+     * @return how many of the first ones aren't shares
+     */
+    private int countWords(int size)
+    {
+        int count = 0;
+        for (int i = 0; i < size; i++)
+            count += words[i].isShare ? 0 : 1;
+        return count;
     }
 
     private boolean isBefore(OpenWord word, OpenWord other)
@@ -558,7 +585,7 @@ final class WindowScorer
             return;
         int size = addLeading(from, end, leading);
         for (int i = leading - 1; i >= 0 && size > 0; i--)
-            size = addParts(words[i], size, needed() - limits[i]);
+            size = addParts(words[i], size, needed() - limits[i], minWords == 1 ? 0 : countWords(i));
         for (int i = 0; i < size; i++)
         {
             if (best.canHave(rows[i], (float) sums[i]) && (filter == null || filter.matches(rows[i])))
@@ -575,6 +602,7 @@ final class WindowScorer
             addEntries(words[i], from, end);
         int size = 0;
         double needed = needed() - limits[leading];
+        int neededCount = minWords == 1 ? 0 : minWords - countWords(leading);
         for (int i = 0; i < wordsOfBits; i++)
         {
             long left = found[i];
@@ -582,12 +610,14 @@ final class WindowScorer
             for (; left != 0; left &= left - 1)
             {
                 int place = i * Long.SIZE + Long.numberOfTrailingZeros(left);
-                if (scores[place] > needed)
+                if (scores[place] > needed && counts[place] >= neededCount)
                 {
                     rows[size] = from + place;
+                    countsOfRows[size] = counts[place];
                     sums[size++] = scores[place];
                 }
                 scores[place] = 0;
+                counts[place] = 0;
             }
         }
         return size;
@@ -637,7 +667,7 @@ final class WindowScorer
     private void addEntries(OpenWord word, int from, int end) throws IOException
     {
         double needed = neededOf(word);
-        if (word.terms.length == 1 && word.others == null)
+        if (word.terms.length == 1 && word.others == null && minWords == 1)
         {
             addEntries(word.terms[0], from, end, needed, true);
             return;
@@ -649,6 +679,7 @@ final class WindowScorer
         }
         if (word.others != null)
             addEntries(word.others, from, end, needed);
+        int countOfWord = minWords > 1 && !word.isShare ? 1 : 0;
         for (int i = 0; i < wordsOfBits; i++)
         {
             long left = foundOfWord[i];
@@ -658,6 +689,7 @@ final class WindowScorer
             {
                 int place = i * Long.SIZE + Long.numberOfTrailingZeros(left);
                 scores[place] += partsOfWord[place];
+                counts[place] += countOfWord;
                 partsOfWord[place] = 0;
             }
         }
@@ -772,9 +804,10 @@ final class WindowScorer
 
     /**
      * @param needed a row with no more than this is dropped
+     * @param left the number of words after this one
      * @return how many rows are left
      */
-    private int addParts(OpenWord word, int size, double needed) throws IOException
+    private int addParts(OpenWord word, int size, double needed, int left) throws IOException
     {
         double neededOfTerm = neededOf(word);
         for (OpenTerm term : word.terms)
@@ -801,8 +834,10 @@ final class WindowScorer
         for (int i = 0; i < size; i++)
         {
             double sum = sums[i] + partsOfWord[i];
-            if (sum > needed && !(isAll && !word.isShare && partsOfWord[i] == 0))
+            int count = countsOfRows[i] + (partsOfWord[i] == 0 || word.isShare ? 0 : 1);
+            if (sum > needed && !(isAll && !word.isShare && partsOfWord[i] == 0) && (minWords == 1 || count + left >= minWords))
             {
+                countsOfRows[kept] = count;
                 rows[kept] = rows[i];
                 sums[kept++] = sum;
             }

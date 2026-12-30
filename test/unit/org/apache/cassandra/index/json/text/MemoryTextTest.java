@@ -379,7 +379,12 @@ public class MemoryTextTest
 
     private TextQuery.Options options(boolean isAll, boolean hasPrefix, int maxExpansions) throws InvalidTextQueryException
     {
-        int way = random.nextInt(4);
+        int way = random.nextInt(5);
+        if (way == 4)
+        {
+            int minWords = 1 + random.nextInt(4);
+            return new TextQuery.Options(isAll, words -> minWords, 0, 0, false, hasPrefix, maxExpansions, false, random.nextInt(3) / 2f, false);
+        }
         return new TextQuery.Options(isAll, 0, 0, false, hasPrefix, maxExpansions, false, way == 1 ? 0.4f : way == 2 ? 1 : 0, way == 3);
     }
 
@@ -416,7 +421,7 @@ public class MemoryTextTest
                 isFound |= Arrays.stream(texts.get(row)[query.path(i)]).anyMatch(other -> word.pattern() == null ? other.equals(expected) : other.startsWith(expected));
             found += isFound ? 1 : 0;
         }
-        return query.isAll() ? found == query.words().size() : found > 0;
+        return query.isAll() ? found == query.words().size() : found >= query.minWords();
     }
 
     @Test
@@ -601,21 +606,27 @@ public class MemoryTextTest
     }
 
     /**
-     * A path that lacks a word adds nothing in a search for all words, also if it is the better one for the other word.
+     * A path that lacks a word that is needed adds nothing, also if it is the better one for the other word.
      */
     @Test
-    public void testAllWordsAtOnePath() throws Exception
+    public void testNeededWordsAtOnePath() throws Exception
+    {
+        assertOnlySecondRow("red shoes", 2, "{\"b\": \"shoes\"}", "{\"a\": \"red shoes\", \"b\": \"red red\"}");
+        assertOnlySecondRow("red shoes hat cap", 3, "{\"b\": \"shoes\"}", "{\"a\": \"red shoes hat\", \"b\": \"cap hat\"}", "{\"b\": \"hat shoes\"}", "{\"b\": \"shoes\"}");
+    }
+
+    private static void assertOnlySecondRow(String text, int minWords, String... rows) throws Exception
     {
         TextPaths paths = Texts.paths("whitespace", "a", "b");
-        List<TextDocument> documents = List.of(Texts.document(paths, "{\"b\": \"shoes\"}"), Texts.document(paths, "{\"a\": \"red shoes\", \"b\": \"red red\"}"));
-        MemoryText two = new MemoryText(paths);
-        documents.forEach(two::add);
-        TextQuery query = paths.query("red shoes", Map.of("a", 1f, "b", 50f), new TextQuery.Options(true, 0, 0, false, false, null, false, 0, true));
-        RankedText ranked = RankedText.of(query, TextStatistics.of(query, List.of(two), NO_LIMIT), false);
-        ScoredRows found = two.ranked(ranked, Integer::compare).best(3, null, null, new WorstScore(), NO_LIMIT);
+        MemoryText memory = new MemoryText(paths);
+        for (String row : rows)
+            memory.add(Texts.document(paths, row));
+        TextQuery query = paths.query(text, Map.of("a", 1f, "b", 50f), new TextQuery.Options(false, words -> minWords, 0, 0, false, false, null, false, 0, true));
+        RankedText ranked = RankedText.of(query, TextStatistics.of(query, List.of(memory), NO_LIMIT), false);
+        ScoredRows found = memory.ranked(ranked, Integer::compare).best(3, null, null, new WorstScore(), NO_LIMIT);
         assertTrue(found.next());
         assertEquals(1, found.row());
-        assertEquals(new TextScorer(ranked).score(documents.get(1)), found.score(), 0);
+        assertEquals(new TextScorer(ranked).score(Texts.document(paths, rows[1])), found.score(), 0);
         assertFalse(found.next());
     }
 

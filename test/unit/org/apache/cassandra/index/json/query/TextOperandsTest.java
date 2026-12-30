@@ -138,7 +138,13 @@ public class TextOperandsTest
         assertInvalid("{\"filter\": {\"title\": {\"$match\": {\"query\": \"a\", \"matchCriteria\": \"ALL\"}}}}", "Neither \"any\" nor \"all\"");
         assertInvalid("{\"filter\": {\"title\": {\"$match\": {\"query\": \"a\", \"path\": \"title\"}}}}", "Unknown key");
         assertInvalid("{\"filter\": {\"title\": {\"$match\": {\"query\": \"a\", \"prefix\": 1}}}}", "Not a boolean");
-        assertInvalid("{\"filter\": {\"title\": {\"$match\": {\"query\": \"a\", \"minimumShouldMatch\": 1}}}}", "does not support");
+        for (String minimum : List.of("0", "-1", "1.5", "true", "null", "\"2\"", "\"-25%\"", "\"101%\"", "\"2<75%\"", "[2]"))
+        {
+            String error = "Neither an integer of 1 or more nor a share of the words from \"0%\" to \"100%\"";
+            assertInvalid("{\"filter\": {\"title\": {\"$match\": {\"query\": \"a\", \"minimumShouldMatch\": " + minimum + "}}}}", error);
+            assertInvalid("{\"sort\": {\"$search\": {\"query\": \"a\", \"path\": \"title\", \"minimumShouldMatch\": " + minimum + "}}}", error);
+        }
+        assertInvalid("{\"filter\": {\"title\": {\"$match\": {\"query\": \"a\", \"minimumShouldMatch\": 1, \"matchCriteria\": \"any\"}}}}", "Not beside matchCriteria");
         for (String fuzzy : List.of("true", "{\"maxEdits\": 0}", "{\"maxEdits\": 3}", "{\"maxEdits\": 1.5}", "{\"maxEdits\": \"1\"}", "{\"prefixLength\": 21}",
                                     "{\"prefixLength\": -1}", "{\"maxExpansions\": 10}", "{\"edits\": 1}"))
             assertInvalid("{\"filter\": {\"title\": {\"$match\": {\"query\": \"a\", \"fuzzy\": " + fuzzy + "}}}}", "");
@@ -229,6 +235,25 @@ public class TextOperandsTest
         assertThat(query.isOfOnePath()).isFalse();
         assertThat(search(ofTwo.replace("red", "red shoes") + "\"type\": \"best_fields\"}}").isOfOnePath()).isTrue();
         assertThat(search(ofTwo + "\"type\": \"most_fields\"}}").shareOfOtherPaths()).isEqualTo(1);
+    }
+
+    @Test
+    public void testMinimumOfWords() throws Exception
+    {
+        String[] minimums = { "1", "2", "3", "4", "9999999999", "\"0%\"", "\"49%\"", "\"50%\"", "\"75%\"", "\"99%\"", "\"100%\"" };
+        int[] expected = { 1, 2, 3, 0, 0, 1, 1, 2, 3, 3, 0 };
+        for (int i = 0; i < minimums.length; i++)
+        {
+            TextQuery query = search("{\"$search\": {\"query\": \"red blue red green\", \"path\": \"title\", \"minimumShouldMatch\": " + minimums[i] + "}}");
+            assertThat(query.isAll()).as(minimums[i]).isEqualTo(expected[i] == 0);
+            assertThat(query.minWords()).as(minimums[i]).isEqualTo(Math.max(1, expected[i]));
+        }
+        String ofMost = "{\"$search\": {\"query\": \"red blue\", \"path\": \"title\", \"type\": \"most_fields\", \"minimumShouldMatch\": ";
+        assertThat(search(ofMost + "1}}").minWords()).isEqualTo(1);
+        // the paths of a single word all count in full
+        assertThat(search(ofMost.replace("red blue", "red") + "1}}").isAll()).isFalse();
+        for (String minimum : List.of("2", "\"50%\""))
+            assertInvalid("{\"sort\": " + ofMost + minimum + "}}}", "does not support a minimumShouldMatch above 1");
     }
 
     @Test

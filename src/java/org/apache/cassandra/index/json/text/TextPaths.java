@@ -742,8 +742,10 @@ public final class TextPaths implements AutoCloseable
         int wordCount = 0;
         for (TextQuery.Word word : all)
             wordCount += word.isAlternative() ? 0 : 1;
+        int minWords = options.minWords == null ? 1 : options.minWords.applyAsInt(wordCount);
+        boolean isAll = options.isAll || options.minWords != null && wordCount > 1 && minWords >= wordCount;
         // the best path of a single word is the best one of all
-        return new TextQuery(Arrays.copyOf(places, size), Arrays.copyOf(weightOf, size), Arrays.copyOf(fieldOf, size), all, options.isAll, options.maxExpansions,
+        return new TextQuery(Arrays.copyOf(places, size), Arrays.copyOf(weightOf, size), Arrays.copyOf(fieldOf, size), all, isAll, isAll || wordCount <= 1 ? 1 : minWords, options.maxExpansions,
                              options.isCrossFields, weights.size() == 1 ? 0 : options.shareOfOtherPaths, options.isOfOnePath && weights.size() > 1 && wordCount > 1);
     }
 
@@ -1321,6 +1323,7 @@ public final class TextPaths implements AutoCloseable
 
     private static List<TextQuery.Word> wordsOfQuery(List<WordInForms> words, TextQuery.Options options) throws InvalidTextQueryException
     {
+        boolean areCounted = options.isAll || options.minWords != null;
         boolean isAnyInAll = false;
         for (WordInForms word : words)
             isAnyInAll |= word.isInAll;
@@ -1331,11 +1334,11 @@ public final class TextPaths implements AutoCloseable
         for (WordInForms word : words)
         {
             // a stop word can be in a document where nobody knows of it, so it isn't one of all words
-            if (options.isAll && isAnyInAll && !word.isInAll)
+            if (areCounted && isAnyInAll && !word.isInAll)
                 continue;
             List<PlacedTerms> forms = word.forms;
             if (options.hasPrefix && !before.isEmpty())
-                forms = withoutLetter(forms, before, previous, options.isAll);
+                forms = withoutLetter(forms, before, previous, areCounted);
             if (forms.isEmpty())
                 continue;
             if (++count > TextQuery.MAX_WORDS)

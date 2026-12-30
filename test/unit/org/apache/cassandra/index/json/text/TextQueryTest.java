@@ -628,6 +628,14 @@ public class TextQueryTest
             for (TextQuery other : queries)
                 assertThat(copy.isOf(other)).isEqualTo(other == query);
         }
+        queries.add(paths.query("red shoes hat", weights("title", "body"), new TextQuery.Options(false, words -> 2, 0, 0, false, false, null, false, 0, false)));
+        queries.add(paths.query("red shoes hat", weights("title", "body"), new TextQuery.Options(false, 0, 0, false, null)));
+        for (TextQuery query : queries.subList(4, 6))
+            assertThat(Texts.copy(RankedText.of(query, new TextStatistics(query), false), RankedText.stateSerializer).isOf(queries.get(query == queries.get(4) ? 5 : 4))).isFalse();
+        TextQuery ofNone = paths.query("red shoes", weights("title", "body"), new TextQuery.Options(false, words -> 0, 0, 0, false, false, null, false, 0, false));
+        RankedText withoutWords = RankedText.of(ofNone, new TextStatistics(ofNone), false);
+        assertThatExceptionOfType(IOException.class).isThrownBy(() -> Texts.copy(ofNone, TextQuery.serializer));
+        assertThatExceptionOfType(IOException.class).isThrownBy(() -> Texts.copy(withoutWords, RankedText.stateSerializer));
         for (float share : new float[]{ -0.1f, 1.1f, Float.NaN })
         {
             RankedText wrong = RankedText.of(paths.query("red shoes", weights("title", "body"), new TextQuery.Options(false, 0, 0, false, false, null, false, share, false)),

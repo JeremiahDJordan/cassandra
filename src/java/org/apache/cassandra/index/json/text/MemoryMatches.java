@@ -28,6 +28,7 @@ final class MemoryMatches implements RowIterator
 {
     private final List<MemoryWord> words;
     private final boolean isAll;
+    private final int minWords;
     private final MemoryWord.Steps steps;
     private int row = -1;
 
@@ -35,6 +36,7 @@ final class MemoryMatches implements RowIterator
     {
         this.steps = new MemoryWord.Steps(work);
         this.isAll = query.isAll();
+        this.minWords = query.minWords();
         int rows = text.rows();
         this.words = new ArrayList<>(query.words().size());
         HeldTerms held = new HeldTerms(text, query, work);
@@ -69,7 +71,7 @@ final class MemoryMatches implements RowIterator
     public int advance(int target)
     {
         if (row != END)
-            row = MemoryWord.advance(words, isAll, target);
+            row = MemoryWord.advance(words, isAll, minWords, target);
         if (row == END)
             steps.spend();
         return row;

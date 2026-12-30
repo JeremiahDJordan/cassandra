@@ -125,6 +125,9 @@ public final class TextModel
         private final int maxExpansions;
         public final String type;
         public final double tieBreaker;
+        /** As in the request, {@code null} if {@link #isAll} tells. */
+        @Nullable
+        private final String minimum;
 
         public Search(String text, Map<String, Double> paths, boolean isAll, int maxEdits, int prefixLength, boolean hasPrefix)
         {
@@ -138,6 +141,11 @@ public final class TextModel
 
         public Search(String text, Map<String, Double> paths, boolean isAll, int maxEdits, int prefixLength, boolean hasPrefix, int maxExpansions, String type, double tieBreaker)
         {
+            this(text, paths, isAll, maxEdits, prefixLength, hasPrefix, maxExpansions, type, tieBreaker, null);
+        }
+
+        private Search(String text, Map<String, Double> paths, boolean isAll, int maxEdits, int prefixLength, boolean hasPrefix, int maxExpansions, String type, double tieBreaker, @Nullable String minimum)
+        {
             this.text = text;
             this.paths = paths;
             this.isAll = isAll;
@@ -147,17 +155,42 @@ public final class TextModel
             this.maxExpansions = maxExpansions;
             this.type = type;
             this.tieBreaker = tieBreaker;
+            this.minimum = minimum;
+        }
+
+        /**
+         * @param number of the words that a row needs, or a share as in "75%"
+         */
+        public Search withMinimum(@Nullable String number)
+        {
+            return new Search(text, paths, isAll, maxEdits, prefixLength, hasPrefix, maxExpansions, type, tieBreaker, number);
+        }
+
+        /**
+         * @return the same number for other options of the search
+         */
+        public Search withMinimumOf(Search other)
+        {
+            return withMinimum(other.minimum);
+        }
+
+        private boolean isFound(int found, int words)
+        {
+            if (minimum == null)
+                return found > 0 && (!isAll || found == words);
+            int least = minimum.endsWith("%") ? words * Integer.parseInt(minimum.replace("%", "")) / 100 : Integer.parseInt(minimum);
+            return found >= Math.min(words, Math.max(1, least)) && found > 0;
         }
 
         /** For the counts, which don't depend on how the paths are put together. */
         private Search withAllWords()
         {
-            return new Search(text, paths, isAll, maxEdits, prefixLength, hasPrefix, maxEdits == 0 && !hasPrefix ? 0 : hasPrefix ? 1000 : 200, type.equals("cross_fields") ? type : "best_fields_per_word", 0);
+            return new Search(text, paths, isAll, maxEdits, prefixLength, hasPrefix, maxEdits == 0 && !hasPrefix ? 0 : hasPrefix ? 1000 : 200, type.equals("cross_fields") ? type : "best_fields_per_word", 0, minimum);
         }
 
         private String members()
         {
-            return "\"query\": \"" + text + "\", \"matchCriteria\": \"" + (isAll ? "all" : "any") + '"' +
+            return "\"query\": \"" + text + "\", " + (minimum == null ? "\"matchCriteria\": \"" + (isAll ? "all" : "any") + '"' : "\"minimumShouldMatch\": " + (minimum.endsWith("%") ? '"' + minimum + '"' : minimum)) +
                    (maxEdits == 0 ? "" : ", \"fuzzy\": {\"maxEdits\": " + maxEdits + ", \"prefixLength\": " + prefixLength + '}') +
                    (hasPrefix ? ", \"prefix\": true" : "");
         }
@@ -547,7 +580,7 @@ public final class TextModel
             if (text.stream().anyMatch(word -> model.near(position, word) > 0))
                 found++;
         }
-        return model.search.isAll ? found > 0 && found == model.words.size() : found > 0;
+        return model.search.isFound(found, model.words.size());
     }
 
     /**
@@ -605,10 +638,10 @@ public final class TextModel
         }
         if (search.type.equals("best_fields"))
         {
-            return scores.entrySet().stream().filter(path -> path.getValue() > 0 && (!search.isAll || foundAtPath.get(path.getKey()) == words.size()))
+            return scores.entrySet().stream().filter(path -> search.isFound(foundAtPath.get(path.getKey()), words.size()))
                          .map(Map.Entry::getValue).max(Comparator.naturalOrder()).orElse(null);
         }
-        return found == 0 || (search.isAll && found < words.size()) ? null : score;
+        return search.isFound(found, words.size()) ? score : null;
     }
 
     /** The length of a text in one byte: above 39 only the first four bits of what is over 24. */

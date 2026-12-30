@@ -24,6 +24,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeSet;
+import java.util.function.IntUnaryOperator;
 import javax.annotation.Nullable;
 
 import com.google.common.primitives.Bytes;
@@ -71,6 +72,9 @@ public final class TextQuery
     public static final class Options
     {
         final boolean isAll;
+        /** By the number of words, how many of them a document needs, or {@code null} for all or any. */
+        @Nullable
+        final IntUnaryOperator minWords;
         final int maxEdits;
         final int prefixLength;
         final boolean areEditsExact;
@@ -101,11 +105,21 @@ public final class TextQuery
         public Options(boolean isAll, int maxEdits, int prefixLength, boolean areEditsExact, boolean hasPrefix, @Nullable Integer maxExpansions,
                        boolean isCrossFields, float shareOfOtherPaths, boolean isOfOnePath) throws InvalidTextQueryException
         {
+            this(isAll, null, maxEdits, prefixLength, areEditsExact, hasPrefix, maxExpansions, isCrossFields, shareOfOtherPaths, isOfOnePath);
+        }
+
+        /**
+         * @param minWords by the number of words, how many of them a document needs. {@code null} if {@code isAll} tells
+         */
+        public Options(boolean isAll, @Nullable IntUnaryOperator minWords, int maxEdits, int prefixLength, boolean areEditsExact, boolean hasPrefix,
+                       @Nullable Integer maxExpansions, boolean isCrossFields, float shareOfOtherPaths, boolean isOfOnePath) throws InvalidTextQueryException
+        {
             check("number of edits", maxEdits, 0, StringPattern.MAX_EDITS);
             check("length of the prefix", prefixLength, 0, MAX_PREFIX_LENGTH);
             if (maxExpansions != null)
                 check("number of expansions", maxExpansions, 1, hasPrefix ? MAX_EXPANSIONS : MAX_EXPANSIONS_OF_FUZZY);
-            this.isAll = isAll;
+            this.isAll = isAll && minWords == null;
+            this.minWords = minWords;
             this.maxEdits = maxEdits;
             this.prefixLength = prefixLength;
             this.areEditsExact = areEditsExact;
@@ -541,6 +555,7 @@ public final class TextQuery
     private final int[] fields;
     private final List<Word> words;
     private final boolean isAll;
+    private final int minWords;
     /** 0 for the default. */
     private final int maxExpansions;
     private final boolean isCrossFields;
@@ -551,16 +566,17 @@ public final class TextQuery
 
     TextQuery(int[] paths, float[] weights, List<Word> words, boolean isAll, int maxExpansions)
     {
-        this(paths, weights, new int[paths.length], words, isAll, maxExpansions, false, 0, false);
+        this(paths, weights, new int[paths.length], words, isAll, 1, maxExpansions, false, 0, false);
     }
 
-    TextQuery(int[] paths, float[] weights, int[] fields, List<Word> words, boolean isAll, int maxExpansions, boolean isCrossFields, float shareOfOtherPaths, boolean isOfOnePath)
+    TextQuery(int[] paths, float[] weights, int[] fields, List<Word> words, boolean isAll, int minWords, int maxExpansions, boolean isCrossFields, float shareOfOtherPaths, boolean isOfOnePath)
     {
         this.paths = paths;
         this.weights = weights;
         this.fields = fields;
         this.words = Collections.unmodifiableList(words);
         this.isAll = isAll;
+        this.minWords = minWords;
         this.maxExpansions = maxExpansions;
         this.isCrossFields = isCrossFields;
         this.shareOfOtherPaths = shareOfOtherPaths;
@@ -572,7 +588,7 @@ public final class TextQuery
             ofTerms += word.kind == Kind.EXACT ? (long) word.terms.size() * Long.bitCount(word.places) : 0;
             ofPatterns += word.kind == Kind.EXACT ? 0 : (long) defaultExpansions(word) * Long.bitCount(word.places);
         }
-        shareOfDefaults = Math.min(1, Math.max(0, MAX_LISTS / listsOfTerm(isAll, shareOfOtherPaths) - ofTerms) / (double) Math.max(1, ofPatterns));
+        shareOfDefaults = Math.min(1, Math.max(0, MAX_LISTS / listsOfTerm(isAll || minWords > 1, shareOfOtherPaths) - ofTerms) / (double) Math.max(1, ofPatterns));
     }
 
     private static int defaultExpansions(Word word)
@@ -620,6 +636,14 @@ public final class TextQuery
     }
 
     /**
+     * @return how many of the words a document needs if it doesn't need all, 1 for any of them. The forms of a word are one
+     */
+    public int minWords()
+    {
+        return minWords;
+    }
+
+    /**
      * @return whether a word is equally rare at all paths, by the largest of its counts there. Otherwise its count at each path has to be known
      */
     public boolean isCrossFields()
@@ -652,16 +676,16 @@ public final class TextQuery
         long lists = 0;
         for (Word word : words)
             lists += (long) (word.kind == Kind.EXACT ? word.terms.size() : maxExpansions(word)) * Long.bitCount(word.places);
-        return lists * listsOfTerm(isAll, shareOfOtherPaths);
+        return lists * listsOfTerm(isAll || minWords > 1, shareOfOtherPaths);
     }
 
     /**
-     * @return how often the rows of a term are read: for the best path of the word and for the share of its own one. If all paths count in full, only a document that needs
-     * all words needs the best one too
+     * @return how often the rows of a term are read: for the best path of the word and for the share of its own one. If all paths count in full, only a search that
+     * counts the words of a document needs the best one too
      */
-    static int listsOfTerm(boolean isAll, float shareOfOtherPaths)
+    static int listsOfTerm(boolean countsWords, float shareOfOtherPaths)
     {
-        return shareOfOtherPaths > 0 && (shareOfOtherPaths < 1 || isAll) ? 2 : 1;
+        return shareOfOtherPaths > 0 && (shareOfOtherPaths < 1 || countsWords) ? 2 : 1;
     }
 
     /**
@@ -742,14 +766,18 @@ public final class TextQuery
     {
         if (document == null || words.isEmpty())
             return false;
+        int found = 0;
         for (int i = 0; i < words.size(); )
         {
             boolean isFound = false;
             do
                 isFound |= hasWord(document, words.get(i++));
             while (i < words.size() && words.get(i).isAlternative());
-            if (isFound != isAll)
-                return !isAll;
+            if (isAll && !isFound)
+                return false;
+            found += isFound ? 1 : 0;
+            if (!isAll && found == minWords)
+                return true;
         }
         return isAll;
     }
@@ -863,6 +891,13 @@ public final class TextQuery
             throw new IOException("Not a text search");
     }
 
+    static int readMinWords(DataInputPlus in, boolean isAll) throws IOException
+    {
+        int minWords = CheckedInput.readNumber(in, MAX_WORDS);
+        check(minWords == 1 || minWords > 1 && !isAll);
+        return minWords;
+    }
+
     static float readShare(DataInputPlus in) throws IOException
     {
         float share = in.readFloat();
@@ -887,6 +922,7 @@ public final class TextQuery
         public void serialize(TextQuery query, DataOutputPlus out, int version) throws IOException
         {
             out.writeBoolean(query.isAll);
+            out.writeUnsignedVInt32(query.minWords);
             out.writeBoolean(query.isCrossFields);
             out.writeFloat(query.shareOfOtherPaths);
             out.writeBoolean(query.isOfOnePath);
@@ -907,6 +943,7 @@ public final class TextQuery
         public TextQuery deserialize(DataInputPlus in, int version) throws IOException
         {
             boolean isAll = in.readBoolean();
+            int minWords = readMinWords(in, isAll);
             boolean isCrossFields = in.readBoolean();
             float shareOfOtherPaths = readShare(in);
             boolean isOfOnePath = in.readBoolean();
@@ -924,13 +961,13 @@ public final class TextQuery
             List<Word> words = new ArrayList<>(wordCount);
             for (int i = 0; i < wordCount; i++)
                 words.add(Word.deserialize(in));
-            return new TextQuery(paths, weights, fields, words, isAll, maxExpansions, isCrossFields, shareOfOtherPaths, isOfOnePath);
+            return new TextQuery(paths, weights, fields, words, isAll, minWords, maxExpansions, isCrossFields, shareOfOtherPaths, isOfOnePath);
         }
 
         @Override
         public long serializedSize(TextQuery query, int version)
         {
-            long size = TypeSizes.sizeof(query.isAll) + TypeSizes.sizeof(query.isCrossFields) + TypeSizes.sizeof(query.shareOfOtherPaths) + TypeSizes.sizeof(query.isOfOnePath) + TypeSizes.sizeofUnsignedVInt(query.maxExpansions)
+            long size = TypeSizes.sizeof(query.isAll) + TypeSizes.sizeofUnsignedVInt(query.minWords) + TypeSizes.sizeof(query.isCrossFields) + TypeSizes.sizeof(query.shareOfOtherPaths) + TypeSizes.sizeof(query.isOfOnePath) + TypeSizes.sizeofUnsignedVInt(query.maxExpansions)
                         + TypeSizes.sizeofUnsignedVInt(query.paths.length) + TypeSizes.sizeofUnsignedVInt(query.words.size());
             for (int i = 0; i < query.paths.length; i++)
                 size += TypeSizes.sizeofUnsignedVInt(query.paths[i]) + TypeSizes.sizeof(query.weights[i]) + TypeSizes.sizeofUnsignedVInt(query.fields[i]);

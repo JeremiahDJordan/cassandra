@@ -101,7 +101,7 @@ final class MemoryRanking implements RankedSegment
                 if (!word.isShare())
                     ofSearch = ranked.isAll() ? Math.min(ofSearch, word.expectedRows()) : ofSearch + word.expectedRows();
             }
-            matching += ofSearch;
+            matching += ofSearch / ranked.minWords();
         }
         RowIterator filtered = matching > 1 && filter != null && filter.costOfRows() <= matching / 2 ? filter.rows() : null;
         // versions of a row with the same score are there once, as they would take the places of other rows
@@ -115,7 +115,7 @@ final class MemoryRanking implements RankedSegment
                 searches.get(0).get(0).needsPart(best.size() < limit ? worst.get() : Math.max(worst.get(), best.last().score));
             int row = RowIterator.END;
             for (int i = 0; i < searches.size(); i++)
-                row = Math.min(row, MemoryWord.advance(searches.get(i), ranked.isAll(), next));
+                row = Math.min(row, MemoryWord.advance(searches.get(i), ranked.isAll(), ranked.minWords(), next));
             if (row >= end)
                 break;
             next = row + 1;
@@ -160,14 +160,18 @@ final class MemoryRanking implements RankedSegment
             List<MemoryWord> words = searches.get(i);
             double sum = 0;
             boolean hasAll = true;
+            int found = 0;
             for (int j = 0; j < words.size(); j++)
             {
                 if (words.get(j).row() == row)
+                {
                     sum += words.get(j).part();
+                    found += words.get(j).isShare() ? 0 : 1;
+                }
                 else
                     hasAll &= words.get(j).isShare();
             }
-            if (hasAll || !ranked.isAll())
+            if (ranked.isAll() ? hasAll : found >= ranked.minWords())
                 best = Math.max(best, sum);
         }
         return best;

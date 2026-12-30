@@ -343,9 +343,9 @@ public final class TextSegment implements TextSource, RowText, Closeable
             long ofWord = query.documentsIn(this, counts, query.words().get(i++), work);
             for (; i < query.words().size() && query.words().get(i).isAlternative(); i++)
                 ofWord += query.documentsIn(this, counts, query.words().get(i), work);
-            expected = query.isAll() ? Math.min(expected, ofWord) : Math.min(rows, expected + ofWord);
+            expected = query.isAll() ? Math.min(expected, ofWord) : expected + ofWord;
         }
-        return expected;
+        return Math.min(rows, expected / query.minWords());
     }
 
     @Override

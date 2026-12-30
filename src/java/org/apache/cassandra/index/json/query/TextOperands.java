@@ -22,7 +22,11 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.IntUnaryOperator;
+import java.util.regex.Pattern;
 import javax.annotation.Nullable;
+
+import com.google.common.primitives.Ints;
 
 import org.apache.cassandra.index.json.model.EscapedPaths;
 import org.apache.cassandra.index.json.model.JsonValue;
@@ -50,6 +54,8 @@ final class TextOperands
     private static final String QUERY = "query";
     private static final String PATH = "path";
     private static final String MATCH_CRITERIA = "matchCriteria";
+    private static final String MINIMUM_SHOULD_MATCH = "minimumShouldMatch";
+    private static final Pattern SHARE_OF_WORDS = Pattern.compile("(100|[1-9]?[0-9])%");
     private static final String FUZZY = "fuzzy";
     private static final String PREFIX = "prefix";
     private static final String MAX_EDITS = "maxEdits";
@@ -69,11 +75,10 @@ final class TextOperands
     private static final String REGEX = "regex";
     private static final String ESCAPE = "escape";
     private static final Set<String> LIKE_KEYS = Set.of(LIKE, ESCAPE);
-    private static final Set<String> MATCH_KEYS = Set.of(QUERY, MATCH_CRITERIA, FUZZY, PREFIX);
-    private static final Set<String> SEARCH_KEYS = Set.of(QUERY, PATH, MATCH_CRITERIA, FUZZY, PREFIX, MAX_EXPANSIONS, TYPE, TIE_BREAKER);
+    private static final Set<String> MATCH_KEYS = Set.of(QUERY, MATCH_CRITERIA, MINIMUM_SHOULD_MATCH, FUZZY, PREFIX);
+    private static final Set<String> SEARCH_KEYS = Set.of(QUERY, PATH, MATCH_CRITERIA, MINIMUM_SHOULD_MATCH, FUZZY, PREFIX, MAX_EXPANSIONS, TYPE, TIE_BREAKER);
     private static final Set<String> FUZZY_KEYS = Set.of(MAX_EDITS, PREFIX_LENGTH, PatternOperands.EXACT_EDITS);
-    private static final Map<String, String> UNSUPPORTED_KEYS = Map.of("boost", "a boost of the score",
-                                                                       "minimumShouldMatch", "a least number of words");
+    private static final Map<String, String> UNSUPPORTED_KEYS = Map.of("boost", "a boost of the score");
 
     private static final int DEFAULT_MAX_EDITS = 2;
     private static final int DEFAULT_PREFIX_LENGTH = 1;
@@ -95,7 +100,7 @@ final class TextOperands
         for (String path : name.split(",", -1))
             addPath(weights, path.trim(), 1, position);
         if (operand.kind() == Kind.STRING)
-            return new Filter.TextMatch(name, query(((TextValue) operand).text(), weights, true, 0, 0, false, false, null, false, 0, false, position), isNegated);
+            return new Filter.TextMatch(name, query(((TextValue) operand).text(), weights, true, null, 0, 0, false, false, null, false, 0, false, position), isNegated);
 
         if (operand.kind() == Kind.OBJECT && ((ObjectValue) operand).get(LIKE) != null)
             return new Filter.TextMatch(name, wordLike((ObjectValue) operand, weights.keySet(), position), isNegated);
@@ -158,7 +163,7 @@ final class TextOperands
     {
         Map<String, Float> weights = new LinkedHashMap<>();
         addPath(weights, path, 1, position);
-        return new SortOrder(query(((TextValue) text).text(), weights, false, 0, 0, false, false, null, false, 0, false, position));
+        return new SortOrder(query(((TextValue) text).text(), weights, false, null, 0, 0, false, false, null, false, 0, false, position));
     }
 
     SortOrder search(JsonValue operand, ValuePath position) throws InvalidExpressionException
@@ -256,6 +261,24 @@ final class TextOperands
         return share;
     }
 
+    /**
+     * @return by the number of words, how many of them a document needs
+     */
+    private static IntUnaryOperator minWords(JsonValue minimum, ValuePath position) throws InvalidExpressionException
+    {
+        if (minimum.kind() == Kind.STRING && SHARE_OF_WORDS.matcher(((TextValue) minimum).text()).matches())
+        {
+            String text = ((TextValue) minimum).text();
+            int percent = Integer.parseInt(text.substring(0, text.length() - 1));
+            return words -> Math.max(1, words * percent / 100);
+        }
+        Number number = minimum.kind() == Kind.NUMBER ? ((NumberValue) minimum).canonical() : null;
+        if (!(number instanceof Long) || (Long) number < 1)
+            throw InvalidExpressionException.at(position, "Neither an integer of 1 or more nor a share of the words from \"0%\" to \"100%\"");
+        int least = Ints.saturatedCast((Long) number);
+        return words -> least;
+    }
+
     private TextQuery query(ObjectValue members, Map<String, Float> weights, boolean isRanked, ValuePath position)
     throws InvalidExpressionException
     {
@@ -267,6 +290,15 @@ final class TextOperands
             isAll = text.equals("all");
             if (!isAll && !text.equals("any"))
                 throw InvalidExpressionException.at(position.member(MATCH_CRITERIA), "Neither \"any\" nor \"all\"");
+        }
+
+        IntUnaryOperator minWords = null;
+        JsonValue minimum = members.get(MINIMUM_SHOULD_MATCH);
+        if (minimum != null)
+        {
+            if (criteria != null)
+                throw InvalidExpressionException.at(position.member(MINIMUM_SHOULD_MATCH), "Not beside " + MATCH_CRITERIA);
+            minWords = minWords(minimum, position.member(MINIMUM_SHOULD_MATCH));
         }
 
         JsonValue prefix = members.get(PREFIX);
@@ -296,18 +328,20 @@ final class TextOperands
         if (members.get(MAX_EXPANSIONS) != null && maxEdits == 0 && !hasPrefix)
             throw InvalidExpressionException.at(position.member(MAX_EXPANSIONS), "Only for " + FUZZY + " and " + PREFIX);
         String type = type(members, position);
-        return query(text(members.get(QUERY), position.member(QUERY)), weights, isAll, maxEdits, prefixLength, areEditsExact, hasPrefix,
+        if (type.equals(MOST_FIELDS) && minWords != null && minWords.applyAsInt(TextQuery.MAX_WORDS) > 1)
+            throw QueryExpressionParser.unsupported("a " + MINIMUM_SHOULD_MATCH + " above 1 with \"" + MOST_FIELDS + '"', position.member(MINIMUM_SHOULD_MATCH));
+        return query(text(members.get(QUERY), position.member(QUERY)), weights, isAll, minWords, maxEdits, prefixLength, areEditsExact, hasPrefix,
                      members.get(MAX_EXPANSIONS) == null ? null : integer(members, MAX_EXPANSIONS, 0, position), type.equals(CROSS_FIELDS),
                      shareOfOtherPaths(members, type, isAll, position), type.equals(BEST_FIELDS), position);
     }
 
-    private TextQuery query(String text, Map<String, Float> weights, boolean isAll, int maxEdits, int prefixLength, boolean areEditsExact, boolean hasPrefix,
+    private TextQuery query(String text, Map<String, Float> weights, boolean isAll, @Nullable IntUnaryOperator minWords, int maxEdits, int prefixLength, boolean areEditsExact, boolean hasPrefix,
                             @Nullable Integer maxExpansions, boolean isCrossFields, float shareOfOtherPaths, boolean isOfOnePath, ValuePath position) throws InvalidExpressionException
     {
         try
         {
             return paths.query(text, Collections.unmodifiableMap(weights),
-                               new TextQuery.Options(isAll, maxEdits, prefixLength, areEditsExact, hasPrefix, maxExpansions, isCrossFields, shareOfOtherPaths, isOfOnePath));
+                               new TextQuery.Options(isAll, minWords, maxEdits, prefixLength, areEditsExact, hasPrefix, maxExpansions, isCrossFields, shareOfOtherPaths, isOfOnePath));
         }
         catch (InvalidTextQueryException e)
         {

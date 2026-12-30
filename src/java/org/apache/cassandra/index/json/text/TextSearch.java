@@ -353,6 +353,7 @@ final class TextSearch implements RankedSegment
         int terms = 0;
         long entries = 0;
         long matching = ranked.isAll() ? segment.rows() : 0;
+        int foundWords = 0;
         for (List<FoundTerm> found : all)
         {
             long ofWord = 0;
@@ -361,6 +362,7 @@ final class TextSearch implements RankedSegment
             boolean isShare = isShare(found);
             entries += ofWord;
             terms += found.size();
+            foundWords += found.isEmpty() || isShare ? 0 : 1;
             if (!found.isEmpty())
                 words.add(found);
             else if (ranked.isAll())
@@ -368,8 +370,9 @@ final class TextSearch implements RankedSegment
             if (!isShare)
                 matching = ranked.isAll() ? Math.min(matching, ofWord) : Math.min(segment.rows(), matching + ofWord);
         }
-        if (words.isEmpty())
+        if (words.isEmpty() || foundWords < ranked.minWords() && !ranked.isAll())
             return false;
+        matching /= ranked.minWords();
         // the terms after one that isn't good enough aren't either
         if (words.size() == 1)
             words.get(0).sort((left, right) -> Float.compare(right.weight, left.weight));
@@ -810,7 +813,7 @@ final class TextSearch implements RankedSegment
                 shortLists = null;
             open.add(new WindowScorer.OpenWord(terms, shortLists, isShare(word)));
         }
-        new WindowScorer(open, ranked.isAll(), filter, asksFirst, best, reader, arrays, end - first).search(first, end);
+        new WindowScorer(open, ranked.isAll(), ranked.minWords(), filter, asksFirst, best, reader, arrays, end - first).search(first, end);
     }
 
     private static void release(@Nullable TextLengths.Reader lengths)
@@ -854,6 +857,10 @@ final class TextSearch implements RankedSegment
         double[] limits = new double[words.size() + 1];
         for (int i = words.size() - 1; i >= 0; i--)
             limits[i] = limits[i + 1] + largestWeight(words.get(i)) + ROUNDING;
+        int minWords = ranked.minWords();
+        int wordCount = 0;
+        for (List<FoundTerm> word : words)
+            wordCount += isShare(word) ? 0 : 1;
 
         int chunk = FIRST_CHUNK;
         int next = all.next();
@@ -863,6 +870,7 @@ final class TextSearch implements RankedSegment
             int[] rows = arrays.rows;
             double[] scores = arrays.sums;
             float[] parts = arrays.parts;
+            int[] counts = arrays.countsOfRows;
             int size = 0;
             for (; next < end && size < chunk; next = all.next())
             {
@@ -872,10 +880,15 @@ final class TextSearch implements RankedSegment
             boolean isFull = size == chunk;
             // a row has no score until it has a word
             Arrays.fill(scores, 0, size, 0);
+            if (minWords > 1)
+                Arrays.fill(counts, 0, size, 0);
+            int left = wordCount;
             double needed = Math.nextDown(best.needed());
             for (int word = 0; word < words.size() && size > 0; word++)
             {
-                boolean isNeeded = ranked.isAll() && !isShare(words.get(word));
+                boolean isShare = isShare(words.get(word));
+                boolean isNeeded = ranked.isAll() && !isShare;
+                left -= isShare ? 0 : 1;
                 for (FoundTerm term : words.get(word))
                 {
                     // the terms of a word that is alone are in the order of their weights
@@ -891,6 +904,13 @@ final class TextSearch implements RankedSegment
                     parts[i] = 0;
                     if (!hasWord && isNeeded || score + limits[word + 1] <= needed)
                         continue;
+                    if (minWords > 1)
+                    {
+                        int count = counts[i] + (hasWord && !isShare ? 1 : 0);
+                        if (count + left < minWords)
+                            continue;
+                        counts[kept] = count;
+                    }
                     rows[kept] = rows[i];
                     scores[kept++] = score;
                 }
@@ -1086,8 +1106,10 @@ final class TextSearch implements RankedSegment
             List<V10SectionB.Entry> terms = new ArrayList<>();
             do
                 addTerms(segment, query, query.words().get(next++), reader, held, terms, ahead);
-            while (next < query.words().size() && (!query.isAll() || query.words().get(next).isAlternative()));
+            while (next < query.words().size() && (!query.isAll() && query.minWords() == 1 || query.words().get(next).isAlternative()));
             ahead.askForLists();
+            if (terms.isEmpty() && query.minWords() > 1)
+                continue;
             if (terms.isEmpty())
                 return NO_ROWS;
             if (terms.size() > MAX_OPEN_TERMS_OF_WORD)
@@ -1100,10 +1122,10 @@ final class TextSearch implements RankedSegment
                 words.add(openLists(reader, terms, held));
             }
         }
-        if (words.isEmpty())
+        if (words.isEmpty() || words.size() < query.minWords())
             return NO_ROWS;
 
-        RowIterator matches = words.size() == 1 ? words.get(0).iterator : new AllRows(words);
+        RowIterator matches = words.size() == 1 ? words.get(0).iterator : query.isAll() || words.size() == query.minWords() ? new AllRows(words) : new RowsOfSeveral(words, query.minWords());
         return new RowIterator()
         {
             @Override
@@ -1276,6 +1298,61 @@ final class TextSearch implements RankedSegment
             }
             row = END;
             return END;
+        }
+    }
+
+    /**
+     * The rows that at least so many of the lists have. Each has one of the shortest lists, those that are left without one less than so many of the others, so these lead.
+     */
+    private static final class RowsOfSeveral implements RowIterator
+    {
+        private final int minLists;
+        private final int leading;
+        private final RowIterator[] lists;
+        private final int[] current;
+        private int row = -1;
+
+        private RowsOfSeveral(List<CostedRows> children, int minLists)
+        {
+            children.sort(Comparator.comparingLong(c -> c.cost));
+            this.minLists = minLists;
+            this.leading = children.size() - minLists + 1;
+            this.lists = new RowIterator[children.size()];
+            this.current = new int[children.size()];
+            Arrays.fill(this.current, -1);
+            for (int i = 0; i < children.size(); i++)
+                this.lists[i] = children.get(i).iterator;
+        }
+
+        @Override
+        public int next() throws IOException
+        {
+            return row == END ? END : advance(row + 1);
+        }
+
+        @Override
+        public int advance(int target) throws IOException
+        {
+            for (int from = target; ; from = row + 1)
+            {
+                row = END;
+                for (int i = 0; i < leading; i++)
+                    row = Math.min(row, advance(i, from));
+                if (row == END)
+                    return END;
+                int found = 0;
+                for (int i = 0; i < lists.length && found < minLists && found + lists.length - i >= minLists; i++)
+                    found += advance(i, row) == row ? 1 : 0;
+                if (found == minLists)
+                    return row;
+            }
+        }
+
+        private int advance(int i, int target) throws IOException
+        {
+            if (current[i] < target)
+                current[i] = target == current[i] + 1 ? lists[i].next() : lists[i].advance(target);
+            return current[i];
         }
     }
 
