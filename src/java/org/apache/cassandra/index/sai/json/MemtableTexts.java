@@ -19,13 +19,9 @@ package org.apache.cassandra.index.sai.json;
 import java.util.Arrays;
 import java.util.concurrent.atomic.AtomicLong;
 
-import com.google.common.annotations.VisibleForTesting;
-
-import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.index.json.text.MemoryText;
 import org.apache.cassandra.index.json.text.TextDocument;
 import org.apache.cassandra.index.json.text.TextPaths;
-import org.apache.cassandra.utils.FBUtilities;
 
 /**
  * The words of the documents of several shards of a memtable. A search looks for each word in each part, so there are fewer of these than shards.
@@ -35,9 +31,6 @@ import org.apache.cassandra.utils.FBUtilities;
  */
 final class MemtableTexts
 {
-    private static final int CORES_FOR_A_PART = 4;
-    /** Of all memtables on the heap, for each part. The addresses in a part end at 2 GiB. */
-    private static final int MAX_MEBIBYTES = 1024;
     private static final int PAGE_SHIFT = 7;
     private static final int PAGE_ROWS = 1 << PAGE_SHIFT;
 
@@ -50,14 +43,6 @@ final class MemtableTexts
     private MemtableTexts(TextPaths paths)
     {
         text = new MemoryText(paths);
-    }
-
-    @VisibleForTesting
-    static int count(int shards)
-    {
-        int byCores = FBUtilities.getAvailableProcessors() / CORES_FOR_A_PART;
-        long needed = (DatabaseDescriptor.getMemtableHeapSpaceInMiB() + MAX_MEBIBYTES - 1) / MAX_MEBIBYTES;
-        return (int) Math.min(shards, Math.max(1, Math.max(needed, byCores)));
     }
 
     /**
@@ -80,7 +65,7 @@ final class MemtableTexts
 
     static MemtableTexts[] of(TextPaths paths, int shards)
     {
-        MemtableTexts[] parts = new MemtableTexts[count(shards)];
+        MemtableTexts[] parts = new MemtableTexts[MemoryText.partCount(shards)];
         for (int i = 0; i < parts.length; i++)
             parts[i] = new MemtableTexts(paths);
         return parts;

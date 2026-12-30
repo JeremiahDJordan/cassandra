@@ -661,7 +661,7 @@ public class RankedTextTest extends JsonSAITester
         Injections.inject(flushes,
                           // else each part has the words of some rows only, the fewer the more cores there are
                           Injections.newCustom("one_part")
-                                    .add(InvokePointBuilder.newInvokePoint().onClass(MemtableTexts.class).onMethod("count"))
+                                    .add(InvokePointBuilder.newInvokePoint().onClass(MemoryText.class).onMethod("partCount"))
                                     .add(ActionBuilder.newActionBuilder().actions().doReturn(1))
                                     .build(),
                           Injections.newCustom("words_nearly_full")
@@ -831,7 +831,7 @@ public class RankedTextTest extends JsonSAITester
         for (int i = 0; i < 2; i++)
         {
             // each part of the words of the memtable and each segment is asked for each word
-            int sources = i == 0 ? MemtableTexts.count(AbstractShardedMemtable.getDefaultShardCount()) : 1;
+            int sources = i == 0 ? MemoryText.partCount(AbstractShardedMemtable.getDefaultShardCount()) : 1;
             try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT, 12_000 + 3 * SearchSteps.LOOKUP * sources))
             {
                 assertThatThrownBy(() -> ids(dear[0], 10)).isInstanceOf(InvalidQueryException.class).hasMessageContaining("is too expensive.");

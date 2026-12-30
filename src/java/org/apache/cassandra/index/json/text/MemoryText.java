@@ -27,6 +27,8 @@ import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.utils.FBUtilities;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.MSBRadixSorter;
 import org.apache.lucene.util.StringHelper;
@@ -52,6 +54,11 @@ public final class MemoryText implements TextSource, RowText
     private static final int LIMIT = 6;
     private static final int LAST_ROW = 7;
     private static final int RECORD_SHIFT = 3;
+
+    /** With more parts a frequent word is in more of them, and a write takes more CPU, with hardly more writes per second. */
+    private static final int CORES_FOR_A_PART = 4;
+    /** Of all memtables on the heap, for each part. The addresses in a part end at 2 GiB. */
+    private static final int MAX_MEBIBYTES_OF_PART = 1024;
 
     private static final int NOT_FOUND = -1;
     /** Of a place in the table. The bits above it are the first ones of the hash, so that most other words needn't be compared. */
@@ -115,6 +122,17 @@ public final class MemoryText implements TextSource, RowText
     MemoryText(TextPaths paths, int maxBytes)
     {
         this(paths.size(), TextPaths.MAX_WORD_BYTES, true, maxBytes);
+    }
+
+    /**
+     * @param shards of the memtable
+     * @return how many instances share the shards
+     */
+    public static int partCount(int shards)
+    {
+        int byCores = FBUtilities.getAvailableProcessors() / CORES_FOR_A_PART;
+        long needed = (DatabaseDescriptor.getMemtableHeapSpaceInMiB() + MAX_MEBIBYTES_OF_PART - 1) / MAX_MEBIBYTES_OF_PART;
+        return (int) Math.min(shards, Math.max(1, Math.max(needed, byCores)));
     }
 
     /**

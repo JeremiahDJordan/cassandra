@@ -32,7 +32,6 @@ import javax.annotation.Nullable;
 import com.google.common.annotations.VisibleForTesting;
 
 import org.agrona.collections.Int2IntHashMap;
-import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ColumnFamilyStore;
@@ -82,7 +81,6 @@ import org.apache.cassandra.utils.AbstractIterator;
 import org.apache.cassandra.utils.ByteArrayUtil;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.CloseableIterator;
-import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.Pair;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.concurrent.OpOrder;
@@ -97,9 +95,6 @@ import org.apache.lucene.util.automaton.CompiledAutomaton;
  */
 public final class CompactTextMemtableIndex extends AbstractMemtableIndex
 {
-    private static final int CORES_FOR_A_PART = 4;
-    private static final int MAX_MEBIBYTES_PER_PART = 1024;
-
     private final ShardBoundaries boundaries;
     private final CompactTextShard[] parts;
     private final AbstractType<?> validator;
@@ -141,7 +136,7 @@ public final class CompactTextMemtableIndex extends AbstractMemtableIndex
         this.boundaries = indexContext.columnFamilyStore().localRangeSplits(shardCount);
 
         int totalShards = boundaries.shardCount();
-        int partCount = requestedPartCount > 0 ? Math.min(totalShards, requestedPartCount) : defaultPartCount(totalShards);
+        int partCount = requestedPartCount > 0 ? Math.min(totalShards, requestedPartCount) : MemoryText.partCount(totalShards);
         this.parts = new CompactTextShard[partCount];
         for (int p = 0; p < partCount; p++)
         {
@@ -153,13 +148,6 @@ public final class CompactTextMemtableIndex extends AbstractMemtableIndex
                                                                              lastBounds.right, lastBounds.inclusiveRight());
             this.parts[p] = new CompactTextShard(indexContext, version, keyFactory, bounds);
         }
-    }
-
-    private static int defaultPartCount(int totalShards)
-    {
-        int byCores = FBUtilities.getAvailableProcessors() / CORES_FOR_A_PART;
-        long needed = (DatabaseDescriptor.getMemtableHeapSpaceInMiB() + MAX_MEBIBYTES_PER_PART - 1) / MAX_MEBIBYTES_PER_PART;
-        return (int) Math.min(totalShards, Math.max(1L, Math.max(needed, byCores)));
     }
 
     private static int partForShard(int shard, int totalShards, int partCount)
