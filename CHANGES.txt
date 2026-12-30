@@ -1,4 +1,5 @@
 6.0-alpha3
+ * Send a request again if replicas don't know its table or columns yet (CASSANDRA-XXXXX)
  * Let a replica catch up when it gets a request with a column that it doesn't know yet (CASSANDRA-XXXXX)
  * Bound the wait for TCM requests by their retry deadline to fix simulator tests failing on shutdown (CASSANDRA-21953)
  * Fix race in CassandraRoleManager invalid role disconnect task rescheduling (CASSANDRA-21476)
