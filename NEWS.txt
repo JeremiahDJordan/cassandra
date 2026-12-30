@@ -257,6 +257,13 @@ Upgrading
     - ADD IDENTITY now requires ALTER permission on the target role, in addition to CREATE on ALL ROLES, unless
       the target is the caller's own role. Creators of a role are granted ALTER on it automatically. Roles that
       bind identities to other existing roles must be granted ALTER on those roles. (CASSANDRA-21969)
+    - CREATE FUNCTION is refused if a masked column uses a function of the same name and the stored mask would no longer
+      tell which of them it uses, for example because the new one also accepts and returns the type of the column. A
+      node that read such a mask from a snapshot of the cluster metadata didn't start. This includes CREATE OR REPLACE
+      FUNCTION with another return type. Use another function name, or keep the return type. For existing cases, check
+      the functions that system_schema.column_masks names and that have several overloads in system_schema.functions. To
+      drop such an overload, first drop the masks that use a function of this name, and mask the columns again
+      afterwards. (CASSANDRA-XXXXX)
 
 Deprecation
 -----------
