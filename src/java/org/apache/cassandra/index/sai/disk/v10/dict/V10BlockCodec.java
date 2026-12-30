@@ -304,6 +304,7 @@ public final class V10BlockCodec
                                        int bufLim,
                                        long blockStart,
                                        long blocksEnd,
+                                       int maxLeafEntries,
                                        BlockView out,
                                        String path) throws CorruptIndexException
     {
@@ -344,13 +345,14 @@ public final class V10BlockCodec
             p += 2;
             prevBlockDelta = buf.getShort(p) & 0xFFFF;
         }
-        populateValidatedHeader(blockStart, blocksEnd, entryCount, flags, hdrLen, secARawLen, secAStoredLen, secBLen, prevBlockDelta, out, path);
+        populateValidatedHeader(blockStart, blocksEnd, maxLeafEntries, entryCount, flags, hdrLen, secARawLen, secAStoredLen, secBLen, prevBlockDelta, out, path);
         return true;
     }
 
     private static void parseHeaderFromCursor(V10PageCursor cursor,
                                               long blockStart,
                                               long blocksEnd,
+                                              int maxLeafEntries,
                                               BlockView out,
                                               String path) throws IOException
     {
@@ -379,11 +381,12 @@ public final class V10BlockCodec
             secBLen = cursor.readUnsignedShort();
             prevBlockDelta = cursor.readUnsignedShort();
         }
-        populateValidatedHeader(blockStart, blocksEnd, entryCount, flags, hdrLen, secARawLen, secAStoredLen, secBLen, prevBlockDelta, out, path);
+        populateValidatedHeader(blockStart, blocksEnd, maxLeafEntries, entryCount, flags, hdrLen, secARawLen, secAStoredLen, secBLen, prevBlockDelta, out, path);
     }
 
     private static void populateValidatedHeader(long blockStart,
                                                 long blocksEnd,
+                                                int maxLeafEntries,
                                                 int entryCount,
                                                 int flags,
                                                 int hdrLen,
@@ -397,12 +400,13 @@ public final class V10BlockCodec
         long bodyLen = (long) secAStoredLen + secBLen;
         long totalLen = hdrLen + bodyLen;
         long afterBlock = blockStart + totalLen;
-        if (entryCount == 0 || secARawLen < 0 || secAStoredLen < 0 || secBLen < 0 || prevBlockDelta < 0
+        if (entryCount == 0 || entryCount > maxLeafEntries || secARawLen < 0 || secAStoredLen < 0 || secBLen < 0 || prevBlockDelta < 0
             || totalLen > Integer.MAX_VALUE
             || afterBlock < blockStart
             || afterBlock > blocksEnd)
         {
             throw new CorruptIndexException("Invalid leaf block header at " + blockStart + ": entryCount=" + entryCount
+                                            + ", maxLeafEntries=" + maxLeafEntries
                                             + ", secARawLen=" + secARawLen + ", secAStoredLen=" + secAStoredLen
                                             + ", secBLen=" + secBLen, path);
         }
@@ -426,7 +430,19 @@ public final class V10BlockCodec
                                  @Nullable CompressionParams compression,
                                  BlockView out) throws IOException
     {
+        readBlock(cursor, blockStart, blocksEnd, compression, MAX_ENTRIES_PER_BLOCK, out);
+    }
+
+    public static void readBlock(V10PageCursor cursor,
+                                 long blockStart,
+                                 long blocksEnd,
+                                 @Nullable CompressionParams compression,
+                                 int maxLeafEntries,
+                                 BlockView out) throws IOException
+    {
         String path = cursor.filePath();
+        if (maxLeafEntries <= 0 || maxLeafEntries > MAX_ENTRIES_PER_BLOCK)
+            throw new IllegalArgumentException("Invalid maxLeafEntries: " + maxLeafEntries);
         if (blockStart < 0L || blockStart + COMPACT_UNCOMPRESSED_HEADER_BYTES > blocksEnd
             || blocksEnd > cursor.fileLength())
             throw new CorruptIndexException("Invalid leaf block bounds: start=" + blockStart + ", blocksEnd=" + blocksEnd, path);
@@ -436,7 +452,7 @@ public final class V10BlockCodec
         {
             ByteBuffer buf = cursor.currentBuffer();
             int singlePageAvail = singlePageAvailable(cursor, blockStart, rel);
-            if (parseHeader(buf, rel, rel + singlePageAvail, blockStart, blocksEnd, out, path))
+            if (parseHeader(buf, rel, rel + singlePageAvail, blockStart, blocksEnd, maxLeafEntries, out, path))
             {
                 int bodyLen = out.parsedSecAStoredLen + out.secBLen;
                 if (out.parsedHdrLen + bodyLen <= singlePageAvail)
@@ -450,7 +466,7 @@ public final class V10BlockCodec
             }
         }
 
-        parseHeaderFromCursor(cursor, blockStart, blocksEnd, out, path);
+        parseHeaderFromCursor(cursor, blockStart, blocksEnd, maxLeafEntries, out, path);
         readCrossPageBody(cursor, blockStart, out.parsedSecAStoredLen + out.secBLen, compression, out, path);
     }
 
@@ -556,7 +572,19 @@ public final class V10BlockCodec
                                         @Nullable CompressionParams compression,
                                         BlockView out) throws IOException
     {
+        readSectionAOnly(cursor, blockStart, blocksEnd, compression, MAX_ENTRIES_PER_BLOCK, out);
+    }
+
+    public static void readSectionAOnly(V10PageCursor cursor,
+                                        long blockStart,
+                                        long blocksEnd,
+                                        @Nullable CompressionParams compression,
+                                        int maxLeafEntries,
+                                        BlockView out) throws IOException
+    {
         String path = cursor.filePath();
+        if (maxLeafEntries <= 0 || maxLeafEntries > MAX_ENTRIES_PER_BLOCK)
+            throw new IllegalArgumentException("Invalid maxLeafEntries: " + maxLeafEntries);
         if (blockStart < 0L || blockStart + COMPACT_UNCOMPRESSED_HEADER_BYTES > blocksEnd
             || blocksEnd > cursor.fileLength())
             throw new CorruptIndexException("Invalid leaf block bounds: start=" + blockStart + ", blocksEnd=" + blocksEnd, path);
@@ -566,7 +594,7 @@ public final class V10BlockCodec
         {
             ByteBuffer buf = cursor.currentBuffer();
             int singlePageAvail = singlePageAvailable(cursor, blockStart, rel);
-            if (parseHeader(buf, rel, rel + singlePageAvail, blockStart, blocksEnd, out, path))
+            if (parseHeader(buf, rel, rel + singlePageAvail, blockStart, blocksEnd, maxLeafEntries, out, path))
             {
                 int secAStored = out.parsedSecAStoredLen;
                 if (out.parsedHdrLen + secAStored + out.secBLen <= singlePageAvail)
@@ -597,7 +625,7 @@ public final class V10BlockCodec
             }
         }
 
-        parseHeaderFromCursor(cursor, blockStart, blocksEnd, out, path);
+        parseHeaderFromCursor(cursor, blockStart, blocksEnd, maxLeafEntries, out, path);
         readCrossPageSectionAOnly(cursor, blockStart, out.parsedSecAStoredLen, compression, out, path);
     }
 
@@ -661,7 +689,18 @@ public final class V10BlockCodec
                                         long blocksEnd,
                                         BlockView out) throws IOException
     {
+        readSectionBOnly(cursor, blockStart, blocksEnd, MAX_ENTRIES_PER_BLOCK, out);
+    }
+
+    public static void readSectionBOnly(V10PageCursor cursor,
+                                        long blockStart,
+                                        long blocksEnd,
+                                        int maxLeafEntries,
+                                        BlockView out) throws IOException
+    {
         String path = cursor.filePath();
+        if (maxLeafEntries <= 0 || maxLeafEntries > MAX_ENTRIES_PER_BLOCK)
+            throw new IllegalArgumentException("Invalid maxLeafEntries: " + maxLeafEntries);
         if (blockStart < 0L || blockStart + COMPACT_UNCOMPRESSED_HEADER_BYTES > blocksEnd
             || blocksEnd > cursor.fileLength())
             throw new CorruptIndexException("Invalid leaf block bounds: start=" + blockStart + ", blocksEnd=" + blocksEnd, path);
@@ -672,10 +711,10 @@ public final class V10BlockCodec
         if (rel >= 0)
         {
             singlePageAvail = singlePageAvailable(cursor, blockStart, rel);
-            parsedInBuf = parseHeader(cursor.currentBuffer(), rel, rel + singlePageAvail, blockStart, blocksEnd, out, path);
+            parsedInBuf = parseHeader(cursor.currentBuffer(), rel, rel + singlePageAvail, blockStart, blocksEnd, maxLeafEntries, out, path);
         }
         if (!parsedInBuf)
-            parseHeaderFromCursor(cursor, blockStart, blocksEnd, out, path);
+            parseHeaderFromCursor(cursor, blockStart, blocksEnd, maxLeafEntries, out, path);
 
         out.secABuf = null;
         out.secAOff = 0;

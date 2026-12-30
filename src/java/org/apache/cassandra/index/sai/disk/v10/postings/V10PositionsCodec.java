@@ -26,7 +26,7 @@ import javax.annotation.Nullable;
 import org.apache.cassandra.index.sai.disk.v10.dict.V10PageCursor;
 import org.apache.cassandra.index.sai.utils.AbortedOperationException;
 import org.apache.cassandra.io.util.DataOutputBuffer;
-import org.apache.cassandra.io.util.PageChecksums;
+import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.lucene.index.CorruptIndexException;
 
 /**
@@ -140,7 +140,7 @@ public final class V10PositionsCodec
      * Delta-encodes {@code count} non-decreasing non-negative positions directly into {@code out}
      * via a caller-supplied scratch buffer without allocating per row.
      */
-    public static long encodePositions(int[] positions, int from, int count, byte[] scratch, PageChecksums.Output out) throws IOException
+    public static long encodePositions(int[] positions, int from, int count, byte[] scratch, DataOutputPlus out) throws IOException
     {
         if (count <= 0)
             throw new IllegalArgumentException("Expected at least one position, got " + count);

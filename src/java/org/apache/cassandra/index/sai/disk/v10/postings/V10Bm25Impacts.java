@@ -447,8 +447,17 @@ public final class V10Bm25Impacts
             throw new CorruptIndexException("Invalid BM25 impact pair count " + count, filePath);
         for (int i = 0; i < count; i++)
         {
-            if (pos < limit)
+            if (pos >= limit)
+                throw new CorruptIndexException("Truncated BM25 impact pair " + i + " of " + count, filePath);
+            if (buf.get(pos) >= 0)
+            {
+                pos++;
+            }
+            else
+            {
+                V10PageCursor.readVInt(buf, pos, limit, filePath);
                 pos += V10PageCursor.unsignedVIntSize(buf, pos);
+            }
             if (pos >= limit)
                 throw new CorruptIndexException("Truncated BM25 impact pair " + i + " of " + count, filePath);
             pos++;

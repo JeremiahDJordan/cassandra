@@ -54,7 +54,10 @@ import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.v1.SegmentMetadata;
 import org.apache.cassandra.index.sai.disk.v10.dict.V10PageCursor;
+import org.apache.cassandra.index.sai.disk.v10.dict.V10PageSource;
+import org.apache.cassandra.index.sai.disk.v10.dict.V10SectionB;
 import org.apache.cassandra.index.sai.disk.v10.postings.Bp128;
+import org.apache.cassandra.index.sai.disk.v10.postings.V10Bm25Impacts;
 import org.apache.cassandra.index.sai.disk.v10.postings.V10PositionsCodec;
 import org.apache.cassandra.index.sai.disk.v10.postings.V10PostingList;
 import org.apache.cassandra.index.sai.disk.v10.postings.V10PostingsWriter;
@@ -77,6 +80,8 @@ import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.MockSchema;
 import org.apache.cassandra.schema.TableId;
 import org.apache.lucene.index.CorruptIndexException;
+import org.apache.lucene.store.ByteBuffersDataOutput;
+import org.apache.lucene.store.ByteBuffersIndexOutput;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -1237,6 +1242,491 @@ public class V10PostingsTest
                 return b.complete(f -> new ChannelProxy(f, customChannel));
             return b.complete();
         }
+    }
+
+    private static final class InMemoryPageSource implements V10PageSource
+    {
+        private final byte[] bytes;
+        private final String path;
+        private final int pageSize;
+        private final AtomicInteger pageLoads;
+        private ByteBuffer loaded;
+        private long loadedStart = -1L;
+
+        InMemoryPageSource(byte[] bytes, String path, int pageSize, AtomicInteger pageLoads)
+        {
+            this.bytes = bytes;
+            this.path = path;
+            this.pageSize = pageSize;
+            this.pageLoads = pageLoads;
+        }
+
+        @Override
+        public int pageSize()
+        {
+            return pageSize;
+        }
+
+        @Override
+        public int loadedOffset(long place, int length)
+        {
+            if (loaded == null || place < loadedStart)
+                return -1;
+            if (place + length > loadedStart + loaded.limit())
+                return -1;
+            return (int) (place - loadedStart);
+        }
+
+        @Override
+        public int contiguousOffset(long place, int length) throws IOException
+        {
+            if (place < 0L || length < 0 || place + length > bytes.length)
+                throw new IOException("Read past EOF at " + place);
+            long pageStart = (place / pageSize) * pageSize;
+            int pageLen = (int) Math.min(pageSize, bytes.length - pageStart);
+            if (loaded == null || loadedStart != pageStart)
+            {
+                pageLoads.incrementAndGet();
+                loaded = ByteBuffer.wrap(bytes, (int) pageStart, pageLen).slice().order(ByteOrder.BIG_ENDIAN);
+                loadedStart = pageStart;
+            }
+            int rel = (int) (place - pageStart);
+            return rel + length <= pageLen ? rel : -1;
+        }
+
+        @Override
+        public ByteBuffer bigEndianPage()
+        {
+            return loaded;
+        }
+
+        @Override
+        public int pageRemaining(long place)
+        {
+            if (loaded == null || place < loadedStart)
+                return 0;
+            return Math.max(0, loaded.limit() - (int) (place - loadedStart));
+        }
+
+        @Override
+        public long length()
+        {
+            return bytes.length;
+        }
+
+        @Override
+        public String filePath()
+        {
+            return path;
+        }
+
+        @Override
+        public void readBytes(long place, byte[] dst, int dstOff, int length) throws IOException
+        {
+            if (place < 0L || length < 0 || place + length > bytes.length)
+                throw new IOException("Read past EOF at " + place);
+            long pos = place;
+            int rem = length;
+            int off = dstOff;
+            while (rem > 0)
+            {
+                int rel = contiguousOffset(pos, 1);
+                int take = Math.min(rem, pageRemaining(pos));
+                System.arraycopy(bytes, (int) (loadedStart + rel), dst, off, take);
+                pos += take;
+                off += take;
+                rem -= take;
+            }
+        }
+
+        @Override
+        public V10PageSource clone()
+        {
+            return new InMemoryPageSource(bytes, path, pageSize, pageLoads);
+        }
+
+        @Override
+        public void release()
+        {
+            loaded = null;
+            loadedStart = -1L;
+        }
+    }
+
+    @Test
+    public void testStandalonePostingsPageSourceWindowsShallowImpactsAndCheckedFreq() throws IOException
+    {
+        // Write a 130-block (multi-level L1+L2, >128 blocks) posting list with positions via standalone outputs.
+        int count = 130 * Bp128.BLOCK_SIZE + 17;
+        int[] rows = new int[count];
+        int[] freqs = new int[count];
+        byte[] norms = new byte[count * 2 + 16];
+        for (int i = 0; i < count; i++)
+        {
+            rows[i] = i * 2 + 1;
+            freqs[i] = 1 + ((i * 7 + (i >>> 7)) % 12);
+            norms[rows[i]] = V10Bm25Impacts.encodeNorm(8 + (i % 200));
+        }
+
+        ByteBuffersDataOutput rowsBuf = new ByteBuffersDataOutput();
+        ByteBuffersDataOutput posBuf = new ByteBuffersDataOutput();
+        ByteBuffersIndexOutput rowsOut = new ByteBuffersIndexOutput(rowsBuf, "stand.rows", "stand.rows");
+        rowsOut.writeLong(0L);
+        rowsOut.writeLong(0L);
+
+        long blocksStart;
+        long footerOffset;
+        int dirLen;
+        try (V10PostingsWriter writer = V10PostingsWriter.forOutputs(rowsOut, () -> new ByteBuffersIndexOutput(posBuf, "stand.pos", "stand.pos"), true))
+        {
+            writer.setEncodedDocLengths(norms);
+            writer.startList(true);
+            for (int i = 0; i < count; i++)
+            {
+                int f = freqs[i];
+                int[] pos = new int[f];
+                for (int p = 0; p < f; p++)
+                    pos[p] = p * 5 + (i % 3);
+                writer.addRow(rows[i], f, pos);
+            }
+            assertThat(writer.finishList()).isTrue();
+            blocksStart = writer.lastBlocksStart();
+            footerOffset = writer.lastFooterOffset();
+            dirLen = writer.lastDirLen();
+            writer.complete();
+        }
+
+        byte[] rowBytes = rowsBuf.toArrayCopy();
+        byte[] posBytes = posBuf.toArrayCopy();
+        V10SectionB.Entry entry = V10SectionB.Entry.external(count, blocksStart, footerOffset, dirLen, true, true);
+        assertThat(entry.hasSkipTable()).isTrue();
+        assertThat(V10PostingList.usesSeparateDirCursor(entry, 4096)).isTrue();
+        assertThat(V10PostingList.dirWindowBytes(entry, 4096)).isGreaterThanOrEqualTo(0);
+
+        AtomicInteger loads = new AtomicInteger();
+        InMemoryPageSource rowsSrc = new InMemoryPageSource(rowBytes, "stand.rows", 4096, loads);
+        InMemoryPageSource posSrc = new InMemoryPageSource(posBytes, "stand.pos", 4096, new AtomicInteger());
+
+        // 1. Verify advanceShallow, multi-level impacts soundness, blockStartForRow, and cursor independence.
+        int[] impFreqs = new int[V10Bm25Impacts.MAX_PARETO_PAIRS];
+        byte[] impNorms = new byte[V10Bm25Impacts.MAX_PARETO_PAIRS];
+        try (V10PostingList pl = V10PostingList.open(entry, rowsSrc, posSrc, "stand.pos", true, 128))
+        {
+            // Calling frequencyChecked before positioning throws CorruptIndexException directly (not UncheckedIOException).
+            assertThatThrownBy(pl::frequencyChecked).isInstanceOf(CorruptIndexException.class);
+
+            long blkStart0 = pl.blockStartForRow(rows[0]);
+            long blkStartMid = pl.blockStartForRow(rows[65 * Bp128.BLOCK_SIZE]);
+            long blkStartPast = pl.blockStartForRow(rows[count - 1] + 100);
+            assertThat(blkStart0).isEqualTo(blocksStart);
+            assertThat(blkStartMid).isGreaterThan(blocksStart).isLessThan(footerOffset);
+            assertThat(blkStartPast).isEqualTo(footerOffset);
+
+            for (int targetBlock : new int[]{ 0, 5, 63, 64, 129, 130 })
+            {
+                int targetIdx = targetBlock * Bp128.BLOCK_SIZE;
+                int upTo0 = pl.advanceShallow(rows[targetIdx]);
+                assertThat(upTo0).isGreaterThanOrEqualTo(rows[targetIdx]);
+                int levels = pl.impactLevelCount();
+                assertThat(levels).isEqualTo(1 + V10Bm25Impacts.coarseLevelCount(131));
+                int prevUpTo = -1;
+                for (int lvl = 0; lvl < levels; lvl++)
+                {
+                    int upTo = pl.impactDocIdUpTo(lvl);
+                    assertThat(upTo).isGreaterThanOrEqualTo(prevUpTo);
+                    prevUpTo = upTo;
+                    int pairs = pl.loadImpacts(lvl, impFreqs, impNorms);
+                    assertThat(pairs).isBetween(1, V10Bm25Impacts.MAX_PARETO_PAIRS);
+                    // Verify Pareto skyline soundly dominates the row at targetIdx.
+                    int obsFreq = freqs[targetIdx];
+                    int obsNorm = norms[rows[targetIdx]] & 0xFF;
+                    boolean dominated = false;
+                    for (int p = 0; p < pairs; p++)
+                    {
+                        if (impFreqs[p] >= obsFreq && (impNorms[p] & 0xFF) <= obsNorm)
+                            dominated = true;
+                    }
+                    assertThat(dominated).isTrue();
+                }
+            }
+            assertThat(pl.advanceShallow(rows[count - 1] + 10)).isEqualTo(PostingList.END_OF_STREAM);
+            assertThat(pl.loadImpacts(0, impFreqs, impNorms)).isZero();
+
+            // Main posting cursor was never moved by advanceShallow or blockStartForRow.
+            assertThat(pl.nextPosting()).isEqualTo(rows[0]);
+            // Read 6 single slots in block 0 (crosses SINGLE_FREQ_UNPACK_THRESHOLD=4 from decodeOnePfor to full unpack).
+            for (int slot = 0; slot < 6; slot++)
+                assertThat(pl.currentBlockFreqAtChecked(slot)).isEqualTo(freqs[slot]);
+            assertThatThrownBy(() -> pl.currentBlockFreqAtChecked(-1)).isInstanceOf(CorruptIndexException.class);
+            assertThatThrownBy(() -> pl.currentBlockFreqAtChecked(Bp128.BLOCK_SIZE)).isInstanceOf(CorruptIndexException.class);
+
+            // Jump to block 65 and verify positions still decode cleanly even with multi-level coarse skip dir.
+            int idx65 = 65 * Bp128.BLOCK_SIZE + 7;
+            assertThat(pl.advance(rows[idx65])).isEqualTo(rows[idx65]);
+            assertThat(pl.frequencyChecked()).isEqualTo(freqs[idx65]);
+            int[] gotPos = pl.positions();
+            assertThat(gotPos).hasSize(freqs[idx65]);
+            for (int p = 0; p < freqs[idx65]; p++)
+                assertThat(gotPos[p]).isEqualTo(p * 5 + (idx65 % 3));
+        }
+
+        // 2. Shared reusable cursor opens without cloning and reads cleanly without positionsSource.
+        V10PageCursor sharedCursor = new V10PageCursor(rowsSrc.clone());
+        try (V10PostingList shared = V10PostingList.open(entry, sharedCursor, true))
+        {
+            assertThat(shared.advance(rows[1000])).isEqualTo(rows[1000]);
+            assertThat(shared.frequencyChecked()).isEqualTo(freqs[1000]);
+        }
+        sharedCursor.release();
+
+        // 3. Corrupt frequency payload throws CorruptIndexException directly from frequencyChecked().
+        ByteBuffersDataOutput badBuf = new ByteBuffersDataOutput();
+        ByteBuffersIndexOutput badOut = new ByteBuffersIndexOutput(badBuf, "bad.rows", "bad.rows");
+        long bStart;
+        long bFooter;
+        try (V10PostingsWriter bw = V10PostingsWriter.forOutputs(badOut, null, true))
+        {
+            bw.startList(false);
+            bw.addRow(1, 2);
+            bw.addRow(3, 5);
+            bw.finishList();
+            bStart = bw.lastBlocksStart();
+            bFooter = bw.lastFooterOffset();
+        }
+        byte[] badArr = badBuf.toArrayCopy();
+        // Tail block layout ends with [freqPayloadLen=3][mode=FREQ_MODE_VINT][f0=2][f1=5].
+        badArr[badArr.length - 3] = 99;
+        InMemoryPageSource badSrc = new InMemoryPageSource(badArr, "bad.rows", 4096, new AtomicInteger());
+        try (V10PostingList badPl = V10PostingList.openExternal(badSrc, null, null, bStart, bFooter, 2, 0, true, false, true))
+        {
+            assertThat(badPl.nextPosting()).isEqualTo(1);
+            assertThatThrownBy(badPl::frequencyChecked).isInstanceOf(CorruptIndexException.class);
+        }
+
+        // 4. V10Bm25Impacts.skipInBuffer rejects a 5-byte VInt exceeding Integer.MAX_VALUE.
+        ByteBuffer badImpact = ByteBuffer.wrap(new byte[]{ (byte) 0x81, (byte) 0xF0, (byte) 0x80, 0x00, 0x00, 0x00, 0x01 });
+        assertThatThrownBy(() -> V10Bm25Impacts.skipInBuffer(badImpact, 0, badImpact.limit(), "bad.impacts"))
+            .isInstanceOf(CorruptIndexException.class);
+
+        // 5. Positions still decode exact frequencies when opened with readFrequencies = false.
+        try (V10PostingList posNoFreq = V10PostingList.openExternal(rowsSrc, posSrc, "stand.pos", blocksStart, footerOffset,
+                                                                    count, dirLen, true, true, false))
+        {
+            int targetIdx = 15; // after several multi-freq rows in block 0
+            assertThat(posNoFreq.advance(rows[targetIdx])).isEqualTo(rows[targetIdx]);
+            int[] got = posNoFreq.positions();
+            assertThat(got).hasSize(freqs[targetIdx]);
+            for (int p = 0; p < freqs[targetIdx]; p++)
+                assertThat(got[p]).isEqualTo(p * 5 + (targetIdx % 3));
+        }
+
+        // 6. Multi-block list without norms (!hasImpacts) returns 0 from loadImpacts once past end.
+        ByteBuffersDataOutput noNormBuf = new ByteBuffersDataOutput();
+        ByteBuffersIndexOutput noNormOut = new ByteBuffersIndexOutput(noNormBuf, "nonorm.rows", "nonorm.rows");
+        long nnStart;
+        long nnFooter;
+        int nnDirLen;
+        int nnCount = 3 * Bp128.BLOCK_SIZE;
+        try (V10PostingsWriter nw = V10PostingsWriter.forOutputs(noNormOut, null, true))
+        {
+            nw.startList(false);
+            for (int i = 0; i < nnCount; i++)
+                nw.addRow(i * 2, 1 + (i % 3));
+            nw.finishList();
+            nnStart = nw.lastBlocksStart();
+            nnFooter = nw.lastFooterOffset();
+            nnDirLen = nw.lastDirLen();
+            nw.complete();
+        }
+        InMemoryPageSource nnSrc = new InMemoryPageSource(noNormBuf.toArrayCopy(), "nonorm.rows", 4096, new AtomicInteger());
+        try (V10PostingList nnPl = V10PostingList.openExternal(nnSrc, null, null, nnStart, nnFooter, nnCount, nnDirLen, true, false, true))
+        {
+            assertThat(nnPl.advanceShallow(0)).isGreaterThanOrEqualTo(0);
+            assertThat(nnPl.loadImpacts(0, impFreqs, impNorms)).isEqualTo(1);
+            assertThat(nnPl.advanceShallow(nnCount * 2 + 10)).isEqualTo(PostingList.END_OF_STREAM);
+            assertThat(nnPl.loadImpacts(0, impFreqs, impNorms)).isZero();
+        }
+
+        // 7. PFOR-128 overflowed frequency (minFreq + delta wraps <= 0) throws CorruptIndexException on both single-slot and full unpack.
+        ByteBuffersDataOutput ovfBuf = new ByteBuffersDataOutput();
+        ByteBuffersIndexOutput ovfOut = new ByteBuffersIndexOutput(ovfBuf, "ovf.rows", "ovf.rows");
+        long ovfStart;
+        long ovfFooter;
+        try (V10PostingsWriter ow = V10PostingsWriter.forOutputs(ovfOut, null, true))
+        {
+            ow.startList(false);
+            for (int i = 0; i < Bp128.BLOCK_SIZE; i++)
+                ow.addRow(i * 2, i == 0 ? 10 : 12); // minFreq = 10 > 1 -> writes FREQ_MODE_PFOR128
+            ow.finishList();
+            ovfStart = ow.lastBlocksStart();
+            ovfFooter = ow.lastFooterOffset();
+            ow.complete();
+        }
+        byte[] origOvf = ovfBuf.toArrayCopy();
+        // Rebuild the block replacing minFreq=10 (1 byte) with Integer.MAX_VALUE (5 bytes) so delta 2 overflows int.
+        int freqPayloadPos = (int) ovfFooter - 2;
+        while (freqPayloadPos > 0 && (origOvf[freqPayloadPos] != V10PostingsWriter.FREQ_MODE_PFOR128 || origOvf[freqPayloadPos + 1] != 10))
+            freqPayloadPos--;
+        assertThat(freqPayloadPos).isGreaterThan(0);
+        int lenBytePos = freqPayloadPos - 1;
+        int oldFreqLen = origOvf[lenBytePos] & 0xFF;
+        int newFreqLen = oldFreqLen + 4;
+        ByteBuffersDataOutput patchedOvf = new ByteBuffersDataOutput();
+        patchedOvf.writeBytes(origOvf, 0, lenBytePos);
+        patchedOvf.writeByte((byte) newFreqLen);
+        patchedOvf.writeByte((byte) V10PostingsWriter.FREQ_MODE_PFOR128);
+        // Unsigned VInt for Integer.MAX_VALUE (0x7FFFFFFF) in Cassandra VIntCoding format: 5 bytes
+        ByteBuffersIndexOutput vOut = new ByteBuffersIndexOutput(patchedOvf, "v", "v");
+        org.apache.cassandra.utils.vint.VIntCoding.writeUnsignedVInt32(Integer.MAX_VALUE, new V10PageCursor.PageAwareOutput(vOut));
+        patchedOvf.writeBytes(origOvf, freqPayloadPos + 2, (int) ovfFooter - (freqPayloadPos + 2));
+        byte[] patchedOvfBytes = patchedOvf.toArrayCopy();
+        InMemoryPageSource ovfSrc = new InMemoryPageSource(patchedOvfBytes, "ovf.rows", 4096, new AtomicInteger());
+        try (V10PostingList ovfPl = V10PostingList.openExternal(ovfSrc, null, null, ovfStart, patchedOvfBytes.length,
+                                                               Bp128.BLOCK_SIZE, 0, true, false, true))
+        {
+            assertThat(ovfPl.nextPosting()).isEqualTo(0);
+            // Slot 0 has delta 0 -> Integer.MAX_VALUE (valid); slot 1 has delta 2 -> wraps negative (corrupt).
+            assertThat(ovfPl.currentBlockFreqAtChecked(0)).isEqualTo(Integer.MAX_VALUE);
+            assertThatThrownBy(() -> ovfPl.currentBlockFreqAtChecked(1))
+                .isInstanceOf(CorruptIndexException.class);
+        }
+        // Trigger full-block unpack after 4 valid single-slot reads on slot 0 -> unpackPfor rejects slot 1 <= 0.
+        try (V10PostingList ovfPl2 = V10PostingList.openExternal(ovfSrc, null, null, ovfStart, patchedOvfBytes.length,
+                                                                Bp128.BLOCK_SIZE, 0, true, false, true))
+        {
+            assertThat(ovfPl2.nextPosting()).isEqualTo(0);
+            for (int k = 0; k < 4; k++)
+                assertThat(ovfPl2.currentBlockFreqAtChecked(0)).isEqualTo(Integer.MAX_VALUE);
+            assertThatThrownBy(() -> ovfPl2.currentBlockFreqAtChecked(0))
+                .isInstanceOf(CorruptIndexException.class);
+        }
+
+        // 8. Large multi-page skip directory (> COARSE_SEARCH_MIN_GROUPS = 1024 groups) verifies
+        //    bounded IntWindow directory loads and deferred coarse-level loading.
+        int bigBlocks = 1040 * 8; // 1040 groups (> 1024)
+        int bigCount = bigBlocks * Bp128.BLOCK_SIZE;
+        byte[] bigNorms = new byte[bigCount];
+        for (int i = 0; i < bigCount; i++)
+            bigNorms[i] = V10Bm25Impacts.encodeNorm(10 + (i & 31));
+        ByteBuffersDataOutput bigBuf = new ByteBuffersDataOutput();
+        ByteBuffersIndexOutput bigOut = new ByteBuffersIndexOutput(bigBuf, "big.rows", "big.rows");
+        long bigStart;
+        long bigFooter;
+        int bigDirLen;
+        try (V10PostingsWriter bw = V10PostingsWriter.forOutputs(bigOut, null, true))
+        {
+            bw.setEncodedDocLengths(bigNorms);
+            bw.startList(false);
+            for (int i = 0; i < bigCount; i++)
+                bw.addRow(i, 1 + (i & 3));
+            bw.finishList();
+            bigStart = bw.lastBlocksStart();
+            bigFooter = bw.lastFooterOffset();
+            bigDirLen = bw.lastDirLen();
+            bw.complete();
+        }
+        byte[] bigBytes = bigBuf.toArrayCopy();
+        V10SectionB.Entry bigEntry = V10SectionB.Entry.external(bigCount, bigStart, bigFooter, bigDirLen, true, false);
+        assertThat(bigDirLen).isGreaterThan(4096 * 4);
+        assertThat(V10PostingList.dirWindowBytes(bigEntry, 4096)).isGreaterThan(0);
+
+        // Sequential advances across 200 consecutive groups stay tightly bounded in total page loads.
+        AtomicInteger bigLoads = new AtomicInteger();
+        InMemoryPageSource bigSrc = new InMemoryPageSource(bigBytes, "big.rows", 4096, bigLoads);
+        try (V10PostingList bigPl = V10PostingList.open(bigEntry, bigSrc, true))
+        {
+            for (int g = 0; g < 200; g++)
+            {
+                int targetRow = (g * 8 + 4) * Bp128.BLOCK_SIZE + 17;
+                assertThat(bigPl.advance(targetRow)).isEqualTo(targetRow);
+            }
+        }
+        // 200 posting-block loads plus far fewer than 100 directory page loads via IntWindow caching.
+        assertThat(bigLoads.get()).isLessThan(300);
+
+        // On a >COARSE_SEARCH_MIN_GROUPS list, corrupt coarse skip levels fail both deep advance and advanceShallow.
+        byte[] badCoarseBytes = bigBytes.clone();
+        int numGroups = 1040;
+        long p = alignInPageForTest(bigFooter + 1L, Integer.BYTES);
+        p += (long) numGroups * Integer.BYTES;
+        boolean wide = (badCoarseBytes[(int) bigFooter] & 1) != 0;
+        if (wide)
+            p = alignInPageForTest(p, Long.BYTES) + (long) (numGroups - 1) * Long.BYTES;
+        else
+            p += (long) (numGroups - 1) * Integer.BYTES;
+        p = alignInPageForTest(p, Integer.BYTES);
+        int gDataLen = ByteBuffer.wrap(badCoarseBytes, (int) p, 4).order(ByteOrder.BIG_ENDIAN).getInt();
+        long coarseStart = p + Integer.BYTES + (long) numGroups * Integer.BYTES + gDataLen;
+        badCoarseBytes[(int) coarseStart] = 99; // invalid coarse level count
+
+        InMemoryPageSource badCoarseSrc = new InMemoryPageSource(badCoarseBytes, "badcoarse.rows", 4096, new AtomicInteger());
+        try (V10PostingList badCoarsePl = V10PostingList.open(bigEntry, badCoarseSrc, true))
+        {
+            assertThatThrownBy(() -> badCoarsePl.advanceShallow(0))
+                .isInstanceOf(CorruptIndexException.class)
+                .hasMessageContaining("Invalid coarse skip level count");
+        }
+
+        // On a multi-level list with <= COARSE_SEARCH_MIN_GROUPS (128 groups = 1024 blocks, 2 coarse levels),
+        // corrupt coarse skip levels do NOT break sequential advance (deferred coarse load) but fail advanceShallow.
+        int medBlocks = 128 * 8;
+        int medCount = medBlocks * Bp128.BLOCK_SIZE;
+        byte[] medNorms = new byte[medCount];
+        for (int i = 0; i < medCount; i++)
+            medNorms[i] = V10Bm25Impacts.encodeNorm(10 + (i & 31));
+        ByteBuffersDataOutput medBuf = new ByteBuffersDataOutput();
+        ByteBuffersIndexOutput medOut = new ByteBuffersIndexOutput(medBuf, "med.rows", "med.rows");
+        long medStart;
+        long medFooter;
+        int medDirLen;
+        try (V10PostingsWriter mw = V10PostingsWriter.forOutputs(medOut, null, true))
+        {
+            mw.setEncodedDocLengths(medNorms);
+            mw.startList(false);
+            for (int i = 0; i < medCount; i++)
+                mw.addRow(i, 1 + (i & 3));
+            mw.finishList();
+            medStart = mw.lastBlocksStart();
+            medFooter = mw.lastFooterOffset();
+            medDirLen = mw.lastDirLen();
+            mw.complete();
+        }
+        byte[] medBadCoarse = medBuf.toArrayCopy();
+        int medGroups = 128;
+        long mp = alignInPageForTest(medFooter + 1L, Integer.BYTES);
+        mp += (long) medGroups * Integer.BYTES;
+        boolean medWide = (medBadCoarse[(int) medFooter] & 1) != 0;
+        if (medWide)
+            mp = alignInPageForTest(mp, Long.BYTES) + (long) (medGroups - 1) * Long.BYTES;
+        else
+            mp += (long) (medGroups - 1) * Integer.BYTES;
+        mp = alignInPageForTest(mp, Integer.BYTES);
+        int medGDataLen = ByteBuffer.wrap(medBadCoarse, (int) mp, 4).order(ByteOrder.BIG_ENDIAN).getInt();
+        long medCoarseStart = mp + Integer.BYTES + (long) medGroups * Integer.BYTES + medGDataLen;
+        medBadCoarse[(int) medCoarseStart] = 99;
+
+        V10SectionB.Entry medEntry = V10SectionB.Entry.external(medCount, medStart, medFooter, medDirLen, true, false);
+        InMemoryPageSource medBadSrc = new InMemoryPageSource(medBadCoarse, "medbad.rows", 4096, new AtomicInteger());
+        try (V10PostingList medPl = V10PostingList.open(medEntry, medBadSrc, true))
+        {
+            for (int g = 0; g < 40; g++)
+            {
+                int targetRow = (g * 8) * Bp128.BLOCK_SIZE;
+                assertThat(medPl.advance(targetRow)).isEqualTo(targetRow);
+            }
+            assertThatThrownBy(() -> medPl.advanceShallow(0))
+                .isInstanceOf(CorruptIndexException.class)
+                .hasMessageContaining("Invalid coarse skip level count");
+        }
+    }
+
+    private static long alignInPageForTest(long pos, int align)
+    {
+        int offInPage = (int) (pos & (org.apache.cassandra.io.util.PageAware.PAGE_SIZE - 1));
+        int pad = (-offInPage) & (align - 1);
+        if (offInPage + pad + align > org.apache.cassandra.io.util.PageAware.PAGE_SIZE)
+            return org.apache.cassandra.io.util.PageAware.padded(pos);
+        return pos + pad;
     }
 
     private static int[] buildSkewed(Random rng, int baseBw, int excCount, int excVal)

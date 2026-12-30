@@ -20,17 +20,21 @@ import java.io.Closeable;
 import java.io.IOException;
 import java.util.Arrays;
 import java.util.BitSet;
+import java.util.Objects;
 import javax.annotation.Nullable;
 import javax.annotation.concurrent.NotThreadSafe;
 
 import org.agrona.collections.Int2IntHashMap;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.v10.V10PresentRows;
+import org.apache.cassandra.index.sai.disk.v10.dict.V10PageCursor;
 import org.apache.cassandra.index.sai.utils.SAICodecUtils;
 import org.apache.cassandra.io.util.DataOutputBuffer;
+import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.io.util.PageChecksums;
 import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.vint.VIntCoding;
+import org.apache.lucene.store.IndexOutput;
 
 /**
  * Streaming PFOR-128 posting list writer for SAI format JA.
@@ -80,15 +84,26 @@ public final class V10PostingsWriter implements Closeable
         PageChecksums.Output get() throws IOException;
     }
 
-    private final PageChecksums.Output out;
+    /** Lazily provides a standalone Lucene {@link IndexOutput} on first position write. */
+    @FunctionalInterface
+    public interface IndexOutputProvider
+    {
+        IndexOutput get() throws IOException;
+    }
+
+    private final DataOutputPlus out;
     @Nullable
     private final PositionsOutputProvider positionsOutputProvider;
+    @Nullable
+    private final IndexOutputProvider standalonePositionsProvider;
+    @Nullable
     private final Version version;
+    private final boolean standaloneOutputs;
     private final long startOffset;
     private final boolean writeFrequencies;
 
     @Nullable
-    private PageChecksums.Output posOut;
+    private DataOutputPlus posOut;
     private long positionsStartOffset = -1L;
 
     // Constant-space 128-row staging buffers; frequency buffers allocated only on scoring writers
@@ -182,11 +197,40 @@ public final class V10PostingsWriter implements Closeable
                              Version version,
                              boolean writeFrequencies) throws IOException
     {
+        this(out, positionsOutputProvider, null, version, false, writeFrequencies);
+    }
+
+    /**
+     * Creates a standalone postings writer backed directly by caller-owned Lucene {@link IndexOutput}s,
+     * without SAI codec headers or page-boundary tail padding.
+     */
+    public static V10PostingsWriter forOutputs(IndexOutput postingsOutput,
+                                               @Nullable IndexOutputProvider positionsOutputProvider,
+                                               boolean writeFrequencies)
+    {
+        Objects.requireNonNull(postingsOutput, "postingsOutput");
+        return new V10PostingsWriter(new V10PageCursor.PageAwareOutput(postingsOutput),
+                                     null,
+                                     positionsOutputProvider,
+                                     null,
+                                     true,
+                                     writeFrequencies);
+    }
+
+    private V10PostingsWriter(DataOutputPlus out,
+                              @Nullable PositionsOutputProvider positionsOutputProvider,
+                              @Nullable IndexOutputProvider standalonePositionsProvider,
+                              @Nullable Version version,
+                              boolean standaloneOutputs,
+                              boolean writeFrequencies)
+    {
         this.out = out;
         this.positionsOutputProvider = positionsOutputProvider;
+        this.standalonePositionsProvider = standalonePositionsProvider;
         this.version = version;
+        this.standaloneOutputs = standaloneOutputs;
         this.startOffset = out.position();
-        assert (startOffset & PageChecksums.PAGE_MASK) == 0L : "Unaligned postings segment start: " + startOffset;
+        assert standaloneOutputs || (startOffset & PageChecksums.PAGE_MASK) == 0L : "Unaligned postings segment start: " + startOffset;
         this.writeFrequencies = writeFrequencies;
         if (writeFrequencies)
         {
@@ -202,9 +246,22 @@ public final class V10PostingsWriter implements Closeable
         }
     }
 
+    private boolean hasPositionsProvider()
+    {
+        return positionsOutputProvider != null || standalonePositionsProvider != null;
+    }
+
+    private void alignOut(int align) throws IOException
+    {
+        if (out instanceof PageChecksums.Output)
+            ((PageChecksums.Output) out).alignInPage(align);
+        else
+            ((V10PageCursor.PageAwareOutput) out).alignInPage(align);
+    }
+
     private void ensureHeaderWritten() throws IOException
     {
-        if (out.position() == 0L)
+        if (!standaloneOutputs && out.position() == 0L)
             SAICodecUtils.writeHeader(SAICodecUtils.toLuceneOutput(out), version);
     }
 
@@ -212,6 +269,15 @@ public final class V10PostingsWriter implements Closeable
     {
         if (posOut == null)
         {
+            if (standaloneOutputs)
+            {
+                if (standalonePositionsProvider == null)
+                    throw new IllegalStateException("No positions output configured on V10PostingsWriter");
+                IndexOutput raw = Objects.requireNonNull(standalonePositionsProvider.get(), "positionsOutput");
+                posOut = new V10PageCursor.PageAwareOutput(raw);
+                positionsStartOffset = posOut.position();
+                return;
+            }
             if (positionsOutputProvider == null)
                 throw new IllegalStateException("No positions output configured on V10PostingsWriter");
             posOut = positionsOutputProvider.get();
@@ -458,7 +524,7 @@ public final class V10PostingsWriter implements Closeable
         {
             if (!writeFrequencies)
                 throw new IllegalArgumentException("Token positions require term frequencies");
-            if (positionsOutputProvider == null)
+            if (!hasPositionsProvider())
                 throw new IllegalStateException("No positions output configured on V10PostingsWriter");
         }
         listHasPositions = hasPositions;
@@ -829,7 +895,7 @@ public final class V10PostingsWriter implements Closeable
                            | (coarseLevels > 0 ? DIR_FLAG_HAS_MULTI_LEVEL : 0)
                            | (listHasPositions ? DIR_FLAG_HAS_POSITIONS : 0);
             out.writeByte(dirFlags);
-            out.alignInPage(Integer.BYTES);
+            alignOut(Integer.BYTES);
 
             // Group max row IDs (shared directly by Level-0 lookup and coarse Level 1).
             for (int g = 0; g < groupCount; g++)
@@ -840,7 +906,7 @@ public final class V10PostingsWriter implements Closeable
             {
                 if (wideOffsets)
                 {
-                    out.alignInPage(Long.BYTES);
+                    alignOut(Long.BYTES);
                     for (int g = 1; g < groupCount; g++)
                         out.writeLong(groupFirstBlockRels[g]);
                 }
@@ -852,7 +918,7 @@ public final class V10PostingsWriter implements Closeable
             }
 
             // Compact per-group delta-VInt (maxRowIds, blockStartDeltas, optional Pareto impacts).
-            out.alignInPage(Integer.BYTES);
+            alignOut(Integer.BYTES);
             int gDataLen = level0GroupDataBuf.getLength();
             out.writeInt(gDataLen);
             for (int g = 0; g < groupCount; g++)
@@ -868,7 +934,7 @@ public final class V10PostingsWriter implements Closeable
                     int expectedNodes = V10Bm25Impacts.levelNodeCount(blockCount, c + 1);
                     assert coarseNodeCounts[c] == expectedNodes
                         : "Coarse level " + (c + 1) + " node count mismatch: " + coarseNodeCounts[c] + " vs " + expectedNodes;
-                    out.alignInPage(Integer.BYTES);
+                    alignOut(Integer.BYTES);
                     int cLen = coarseImpactBufs[c].getLength();
                     out.writeInt(cLen);
                     // Coarse level 0 (L1) reuses groupMaxRowIds directly with zero duplication.
@@ -898,18 +964,18 @@ public final class V10PostingsWriter implements Closeable
                 {
                     if (widePos)
                     {
-                        out.alignInPage(Long.BYTES);
+                        alignOut(Long.BYTES);
                         for (int g = 1; g < posGroupCount; g++)
                             out.writeLong(groupFirstPosRels[g]);
                     }
                     else
                     {
-                        out.alignInPage(Integer.BYTES);
+                        alignOut(Integer.BYTES);
                         for (int g = 1; g < posGroupCount; g++)
                             out.writeInt((int) groupFirstPosRels[g]);
                     }
                 }
-                out.alignInPage(Integer.BYTES);
+                alignOut(Integer.BYTES);
                 int pDataLen = posGroupDataBuf.getLength();
                 out.writeInt(pDataLen);
                 for (int g = 0; g < posGroupCount; g++)
@@ -1197,14 +1263,18 @@ public final class V10PostingsWriter implements Closeable
 
     public long writePresentRows(BitSet rows) throws IOException
     {
+        if (standaloneOutputs)
+            throw new IllegalStateException("Present rows are not supported on standalone V10PostingsWriter");
         if (rows != null && !rows.isEmpty() && rows.nextClearBit(0) != rows.length())
             ensureHeaderWritten();
-        return V10PresentRows.write(out, rows);
+        return V10PresentRows.write((PageChecksums.Output) out, rows);
     }
 
     public void complete() throws IOException
     {
         checkNotFailed();
+        if (standaloneOutputs)
+            return;
         out.padToPageBoundary();
         if (posOut != null)
             posOut.padToPageBoundary();

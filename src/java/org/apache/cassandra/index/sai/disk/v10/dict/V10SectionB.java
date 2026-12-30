@@ -28,9 +28,11 @@ import org.apache.cassandra.index.sai.metrics.QueryEventListener;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.io.util.FileHandle;
 import org.apache.cassandra.io.util.SizedInts;
+import org.apache.cassandra.utils.FastByteOperations;
 import org.apache.cassandra.utils.vint.VIntCoding;
 import org.apache.lucene.index.CorruptIndexException;
 import org.apache.lucene.util.BitSet;
+import org.apache.lucene.util.Bits;
 
 import static org.apache.cassandra.index.sai.disk.v10.dict.V10BlockCodec.FLAG_ALL_SINGLETONS;
 import static org.apache.cassandra.index.sai.disk.v10.dict.V10BlockCodec.FLAG_HAS_FREQUENCIES;
@@ -69,6 +71,129 @@ public final class V10SectionB
 
     private V10SectionB()
     {
+    }
+
+    /**
+     * Immutable dictionary entry snapshot describing where a term's posting list and optional
+     * positions reside, safe to hold after the leaf block buffer is released.
+     */
+    public static final class Entry
+    {
+        public static final int KIND_SINGLETON = 0;
+        public static final int KIND_INLINE = 1;
+        public static final int KIND_EXTERNAL = 2;
+
+        public final int kind;
+        public final int docFreq;
+        public final int singletonRow;
+        @Nullable
+        public final byte[] inlineBytes;
+        public final long blocksStart;
+        public final long footerOffset;
+        public final int dirLen;
+        public final long listEnd;
+        public final boolean hasFrequencies;
+        public final boolean hasPositions;
+        public final int singletonPosition;
+        public final long inlinePosStart;
+        public final int inlinePosLen;
+
+        private Entry(int kind,
+                      int docFreq,
+                      int singletonRow,
+                      @Nullable byte[] inlineBytes,
+                      long blocksStart,
+                      long footerOffset,
+                      int dirLen,
+                      boolean hasFrequencies,
+                      boolean hasPositions,
+                      int singletonPosition,
+                      long inlinePosStart,
+                      int inlinePosLen)
+        {
+            this.kind = kind;
+            this.docFreq = docFreq;
+            this.singletonRow = singletonRow;
+            this.inlineBytes = inlineBytes;
+            this.blocksStart = blocksStart;
+            this.footerOffset = footerOffset;
+            this.dirLen = dirLen;
+            this.listEnd = footerOffset + dirLen;
+            this.hasFrequencies = hasFrequencies;
+            this.hasPositions = hasPositions;
+            this.singletonPosition = singletonPosition;
+            this.inlinePosStart = inlinePosStart;
+            this.inlinePosLen = inlinePosLen;
+        }
+
+        public static Entry singleton(int row, boolean hasFrequencies)
+        {
+            return new Entry(KIND_SINGLETON, 1, row, null, 0L, 0L, 0, hasFrequencies, false, -1, -1L, 0);
+        }
+
+        public static Entry singletonWithPosition(int row, int position)
+        {
+            return new Entry(KIND_SINGLETON, 1, row, null, 0L, 0L, 0, true, true, position, -1L, 0);
+        }
+
+        public static Entry inline(int docFreq, byte[] bytes, boolean hasFrequencies)
+        {
+            return new Entry(KIND_INLINE, docFreq, -1, bytes, 0L, 0L, 0, hasFrequencies, false, -1, -1L, 0);
+        }
+
+        public static Entry inlineWithExternalPositions(int docFreq, byte[] bytes, long posStart, int posLen)
+        {
+            return new Entry(KIND_INLINE, docFreq, -1, bytes, 0L, 0L, 0, true, true, -1, posStart, posLen);
+        }
+
+        public static Entry external(int docFreq, long blocksStart, long footerOffset, int dirLen,
+                                     boolean hasFrequencies, boolean hasPositions)
+        {
+            return new Entry(KIND_EXTERNAL, docFreq, -1, null, blocksStart, footerOffset, dirLen,
+                             hasFrequencies, hasPositions, -1, -1L, 0);
+        }
+
+        public boolean isExternal()
+        {
+            return kind == KIND_EXTERNAL;
+        }
+
+        public boolean hasSkipTable()
+        {
+            return kind == KIND_EXTERNAL && docFreq > V10PostingsWriter.BP128_SIZE && dirLen > 0;
+        }
+
+        /**
+         * @return whether a row in this entry is marked in {@code rows}, or the list is external and cannot be
+         *         checked from the entry alone
+         */
+        public boolean mayMatch(Bits rows, String filePath) throws CorruptIndexException
+        {
+            if (isExternal())
+                return true;
+            if (kind == KIND_SINGLETON)
+            {
+                if (singletonRow < 0)
+                    throw new CorruptIndexException("Negative singleton row ID", filePath);
+                return singletonRow < rows.length() && rows.get(singletonRow);
+            }
+
+            ByteBuffer data = ByteBuffer.wrap(inlineBytes);
+            int p = V10PageCursor.unsignedVIntSize(data, 0);
+            int row = -1;
+            for (int i = 0; i < docFreq; i++)
+            {
+                row += V10PageCursor.readVInt(data, p, data.limit(), filePath) + 1;
+                if (row < 0)
+                    throw new CorruptIndexException("Non-monotonic inline posting row ID", filePath);
+                if (row >= rows.length())
+                    return false;
+                if (rows.get(row))
+                    return true;
+                p += V10PageCursor.unsignedVIntSize(data, p);
+            }
+            return false;
+        }
     }
 
     public static int packedTagBytes(int entryCount)
@@ -676,6 +801,361 @@ public final class V10SectionB
             throw new CorruptIndexException("Missing leaf token positions for entry " + entryIdx, filePath);
     }
 
+    private static boolean hasLeafPositionBit(ByteBuffer secB,
+                                              int baseSecBEnd,
+                                              int fullSecBEnd,
+                                              int entryCount,
+                                              int flags,
+                                              int entryIdx,
+                                              String filePath) throws CorruptIndexException
+    {
+        if ((flags & FLAG_HAS_LEAF_POSITIONS) == 0)
+            return false;
+        int lenFieldBytes = (flags & FLAG_WIDE_BLOCK) != 0 ? Integer.BYTES : Short.BYTES;
+        int posSectionLen = (fullSecBEnd - lenFieldBytes) - baseSecBEnd;
+        int bitsetBytes = posBitsetBytes(entryCount);
+        if (posSectionLen <= bitsetBytes)
+            throw new CorruptIndexException("Truncated leaf positions section", filePath);
+        int byteIdx = entryIdx >>> 3;
+        int bitMask = 1 << (entryIdx & 7);
+        return (secB.get(baseSecBEnd + byteIdx) & bitMask) != 0;
+    }
+
+    /**
+     * Reads one immutable {@link Entry} snapshot (including optional leaf or external position pointers)
+     * for {@code entryIdx} directly from Section B.
+     */
+    public static Entry readEntry(ByteBuffer secB,
+                                  int secBOff,
+                                  int secBLen,
+                                  int entryCount,
+                                  int flags,
+                                  int entryIdx,
+                                  String filePath) throws CorruptIndexException
+    {
+        return readEntry(secB, secBOff, secBLen, entryCount, flags, entryIdx, V10PostingsWriter.MAX_INLINE_ROWS, filePath);
+    }
+
+    public static Entry readEntry(ByteBuffer secB,
+                                  int secBOff,
+                                  int secBLen,
+                                  int entryCount,
+                                  int flags,
+                                  int entryIdx,
+                                  int maxInlineRows,
+                                  String filePath) throws CorruptIndexException
+    {
+        if (maxInlineRows < 0 || maxInlineRows > V10PostingsWriter.MAX_INLINE_ROWS)
+            throw new IllegalArgumentException("Invalid maxInlineRows: " + maxInlineRows);
+        if (entryCount <= 0 || entryIdx < 0 || entryIdx >= entryCount || secBOff < 0 || secBLen < 0 || secBLen > secB.limit() - secBOff)
+            throw new CorruptIndexException("Invalid Section B bounds: entryIdx=" + entryIdx + ", entryCount=" + entryCount
+                                            + ", secBLen=" + secBLen, filePath);
+
+        int fullSecBEnd = secBOff + secBLen;
+        int secBEnd = baseSectionBEnd(secB, secBOff, secBLen, flags, filePath);
+        int baseLen = secBEnd - secBOff;
+        boolean hasFreqs = (flags & FLAG_HAS_FREQUENCIES) != 0;
+
+        if ((flags & FLAG_ALL_SINGLETONS) != 0)
+        {
+            int rowId;
+            if ((flags & FLAG_ROW_ID_DELTA_BITPACKED) != 0)
+            {
+                if (baseLen < Integer.BYTES + Byte.BYTES)
+                    throw new CorruptIndexException("Truncated Section B delta bit-packed header", filePath);
+                int baseRow = secB.getInt(secBOff);
+                int bw = secB.get(secBOff + Integer.BYTES) & 0xFF;
+                if (bw > 31 || deltaBitPackedBytes(entryCount, bw) > baseLen)
+                    throw new CorruptIndexException("Invalid Section B delta bit-packed layout", filePath);
+                rowId = readDeltaBitPacked(secB, secBOff + 5, secBEnd, baseRow, bw, entryIdx);
+            }
+            else
+            {
+                int width = ((flags >>> ROW_ID_WIDTH_SHIFT) & ROW_ID_WIDTH_MASK) + 1;
+                if ((long) entryCount * width > baseLen)
+                    throw new CorruptIndexException("Truncated Section B singleton table", filePath);
+                rowId = readSlot(secB, secBOff + entryIdx * width, width);
+            }
+            if (hasLeafPositionBit(secB, secBEnd, fullSecBEnd, entryCount, flags, entryIdx, filePath))
+            {
+                long[] posInfo = new long[2];
+                extractLeafPositionEntry(secB, secBOff, secBEnd, fullSecBEnd, entryCount, flags, entryIdx,
+                                         TAG_SINGLETON_FREQ1, posInfo, filePath);
+                return Entry.singletonWithPosition(rowId, (int) posInfo[0]);
+            }
+            return Entry.singleton(rowId, hasFreqs);
+        }
+
+        int tagBytes = packedTagBytes(entryCount);
+        if ((flags & FLAG_SPLIT_SLOTS) != 0)
+        {
+            if ((long) tagBytes + 7L > baseLen)
+                throw new CorruptIndexException("Truncated Section B split-slot header", filePath);
+            int hdrOff = secBOff + tagBytes;
+            int widthByte = secB.get(hdrOff) & 0xFF;
+            int singW = (widthByte & 3) + 1;
+            int inlW = ((widthByte >>> 2) & 3) + 1;
+            int singCnt = secB.getShort(hdrOff + 1) & 0xFFFF;
+            int inlCnt = secB.getShort(hdrOff + 3) & 0xFFFF;
+            int extCnt = secB.getShort(hdrOff + 5) & 0xFFFF;
+            int singBase = hdrOff + 7;
+            long inlBaseL = singBase + (long) singCnt * singW;
+            long extBaseL = inlBaseL + (long) inlCnt * inlW;
+            long poolBaseL = extBaseL + (long) extCnt * EXT_ENTRY_BYTES;
+            if (singCnt + inlCnt + extCnt != entryCount || poolBaseL > secBEnd)
+                throw new CorruptIndexException("Invalid Section B split-slot counts", filePath);
+
+            int tag = readTag(secB, secBOff, entryIdx);
+            int rank = countTagBefore(secB, secBOff, entryIdx, tag);
+            if (tag == TAG_SINGLETON_FREQ1)
+            {
+                if (rank >= singCnt)
+                    throw new CorruptIndexException("Singleton rank out of bounds: " + rank, filePath);
+                int rowId = readSlot(secB, singBase + rank * singW, singW);
+                if (hasLeafPositionBit(secB, secBEnd, fullSecBEnd, entryCount, flags, entryIdx, filePath))
+                {
+                    long[] posInfo = new long[2];
+                    extractLeafPositionEntry(secB, secBOff, secBEnd, fullSecBEnd, entryCount, flags, entryIdx,
+                                             TAG_SINGLETON_FREQ1, posInfo, filePath);
+                    return Entry.singletonWithPosition(rowId, (int) posInfo[0]);
+                }
+                return Entry.singleton(rowId, hasFreqs);
+            }
+            if (tag == TAG_INLINE_LIST)
+            {
+                if (rank >= inlCnt)
+                    throw new CorruptIndexException("Inline rank out of bounds: " + rank, filePath);
+                int slot = readSlot(secB, (int) inlBaseL + rank * inlW, inlW);
+                int nextSlot = rank + 1 < inlCnt ? readSlot(secB, (int) inlBaseL + (rank + 1) * inlW, inlW) : (secBEnd - (int) poolBaseL);
+                return copyInlineEntry(secB, secBOff, (int) poolBaseL, slot, nextSlot, secBEnd, fullSecBEnd,
+                                       entryCount, flags, entryIdx, hasFreqs, maxInlineRows, filePath);
+            }
+            if (tag == TAG_EXTERNAL_LIST)
+            {
+                if (rank >= extCnt)
+                    throw new CorruptIndexException("External rank out of bounds: " + rank, filePath);
+                return readExternalEntrySnapshot(secB, (int) extBaseL + rank * EXT_ENTRY_BYTES, hasFreqs, filePath);
+            }
+            throw new CorruptIndexException("Unknown Section B posting tag " + tag, filePath);
+        }
+
+        int width = ((flags >>> ROW_ID_WIDTH_SHIFT) & ROW_ID_WIDTH_MASK) + 1;
+        if ((long) tagBytes + (long) entryCount * width + Integer.BYTES > baseLen)
+            throw new CorruptIndexException("Truncated Section B mixed header", filePath);
+
+        int slotsBase = secBOff + tagBytes;
+        int extCountOff = slotsBase + entryCount * width;
+        int extCount = secB.getInt(extCountOff);
+        int extTableBase = extCountOff + Integer.BYTES;
+        if (extCount < 0 || (long) extCount * EXT_ENTRY_BYTES > secBEnd - extTableBase)
+            throw new CorruptIndexException("Invalid Section B external posting count " + extCount, filePath);
+
+        int tag = readTag(secB, secBOff, entryIdx);
+        int slot = readSlot(secB, slotsBase + entryIdx * width, width);
+        if (tag == TAG_SINGLETON_FREQ1)
+        {
+            if (hasLeafPositionBit(secB, secBEnd, fullSecBEnd, entryCount, flags, entryIdx, filePath))
+            {
+                long[] posInfo = new long[2];
+                extractLeafPositionEntry(secB, secBOff, secBEnd, fullSecBEnd, entryCount, flags, entryIdx,
+                                         TAG_SINGLETON_FREQ1, posInfo, filePath);
+                return Entry.singletonWithPosition(slot, (int) posInfo[0]);
+            }
+            return Entry.singleton(slot, hasFreqs);
+        }
+        if (tag == TAG_INLINE_LIST)
+        {
+            int poolBase = extTableBase + extCount * EXT_ENTRY_BYTES;
+            int nextSlot = secBEnd - poolBase;
+            for (int i = entryIdx + 1; i < entryCount; i++)
+            {
+                if (readTag(secB, secBOff, i) == TAG_INLINE_LIST)
+                {
+                    nextSlot = readSlot(secB, slotsBase + i * width, width);
+                    break;
+                }
+            }
+            return copyInlineEntry(secB, secBOff, poolBase, slot, nextSlot, secBEnd, fullSecBEnd,
+                                   entryCount, flags, entryIdx, hasFreqs, maxInlineRows, filePath);
+        }
+        if (tag == TAG_EXTERNAL_LIST)
+        {
+            if (slot < 0 || slot >= extCount)
+                throw new CorruptIndexException("Invalid Section B external slot " + slot, filePath);
+            return readExternalEntrySnapshot(secB, extTableBase + slot * EXT_ENTRY_BYTES, hasFreqs, filePath);
+        }
+        throw new CorruptIndexException("Unknown Section B posting tag " + tag, filePath);
+    }
+
+    /**
+     * Reads only the document frequency for {@code entryIdx} without copying inline payload bytes.
+     */
+    public static int readDocFreq(ByteBuffer secB,
+                                  int secBOff,
+                                  int secBLen,
+                                  int entryCount,
+                                  int flags,
+                                  int entryIdx,
+                                  String filePath) throws CorruptIndexException
+    {
+        return readDocFreq(secB, secBOff, secBLen, entryCount, flags, entryIdx, V10PostingsWriter.MAX_INLINE_ROWS, filePath);
+    }
+
+    public static int readDocFreq(ByteBuffer secB,
+                                  int secBOff,
+                                  int secBLen,
+                                  int entryCount,
+                                  int flags,
+                                  int entryIdx,
+                                  int maxInlineRows,
+                                  String filePath) throws CorruptIndexException
+    {
+        if (maxInlineRows < 0 || maxInlineRows > V10PostingsWriter.MAX_INLINE_ROWS)
+            throw new IllegalArgumentException("Invalid maxInlineRows: " + maxInlineRows);
+        if (entryCount <= 0 || entryIdx < 0 || entryIdx >= entryCount || secBOff < 0 || secBLen < 0 || secBLen > secB.limit() - secBOff)
+            throw new CorruptIndexException("Invalid Section B bounds", filePath);
+        if ((flags & FLAG_ALL_SINGLETONS) != 0)
+            return 1;
+
+        int secBEnd = baseSectionBEnd(secB, secBOff, secBLen, flags, filePath);
+        int baseLen = secBEnd - secBOff;
+        boolean hasFreqs = (flags & FLAG_HAS_FREQUENCIES) != 0;
+        int tagBytes = packedTagBytes(entryCount);
+
+        if ((flags & FLAG_SPLIT_SLOTS) != 0)
+        {
+            if ((long) tagBytes + 7L > baseLen)
+                throw new CorruptIndexException("Truncated Section B split-slot header", filePath);
+            int hdrOff = secBOff + tagBytes;
+            int widthByte = secB.get(hdrOff) & 0xFF;
+            int singW = (widthByte & 3) + 1;
+            int inlW = ((widthByte >>> 2) & 3) + 1;
+            int singCnt = secB.getShort(hdrOff + 1) & 0xFFFF;
+            int inlCnt = secB.getShort(hdrOff + 3) & 0xFFFF;
+            int extCnt = secB.getShort(hdrOff + 5) & 0xFFFF;
+            int singBase = hdrOff + 7;
+            long inlBaseL = singBase + (long) singCnt * singW;
+            long extBaseL = inlBaseL + (long) inlCnt * inlW;
+            long poolBaseL = extBaseL + (long) extCnt * EXT_ENTRY_BYTES;
+            if (singCnt + inlCnt + extCnt != entryCount || poolBaseL > secBEnd)
+                throw new CorruptIndexException("Invalid Section B split-slot counts", filePath);
+
+            int tag = readTag(secB, secBOff, entryIdx);
+            if (tag == TAG_SINGLETON_FREQ1)
+                return 1;
+            int rank = countTagBefore(secB, secBOff, entryIdx, tag);
+            if (tag == TAG_INLINE_LIST)
+            {
+                if (rank >= inlCnt)
+                    throw new CorruptIndexException("Inline rank out of bounds: " + rank, filePath);
+                int slot = readSlot(secB, (int) inlBaseL + rank * inlW, inlW);
+                int poolBase = (int) poolBaseL;
+                if (slot < 0 || slot >= secBEnd - poolBase)
+                    throw new CorruptIndexException("Invalid inline slot " + slot, filePath);
+                int raw = V10PageCursor.readVInt(secB, poolBase + slot, secBEnd, filePath);
+                int count = hasFreqs ? (raw >>> 1) : raw;
+                if (count < 1 || count > maxInlineRows)
+                    throw new CorruptIndexException("Invalid inline count " + count, filePath);
+                return count;
+            }
+            if (tag == TAG_EXTERNAL_LIST)
+            {
+                if (rank >= extCnt)
+                    throw new CorruptIndexException("External rank out of bounds: " + rank, filePath);
+                int docFreq = secB.getInt((int) extBaseL + rank * EXT_ENTRY_BYTES + 2 * Long.BYTES) & EXT_COUNT_MASK;
+                if (docFreq <= 0)
+                    throw new CorruptIndexException("Invalid Section B external docFreq " + docFreq, filePath);
+                return docFreq;
+            }
+            throw new CorruptIndexException("Unknown Section B posting tag " + tag, filePath);
+        }
+
+        int width = ((flags >>> ROW_ID_WIDTH_SHIFT) & ROW_ID_WIDTH_MASK) + 1;
+        if ((long) tagBytes + (long) entryCount * width + Integer.BYTES > baseLen)
+            throw new CorruptIndexException("Truncated Section B mixed header", filePath);
+
+        int slotsBase = secBOff + tagBytes;
+        int extCountOff = slotsBase + entryCount * width;
+        int extCount = secB.getInt(extCountOff);
+        int extTableBase = extCountOff + Integer.BYTES;
+        if (extCount < 0 || (long) extCount * EXT_ENTRY_BYTES > secBEnd - extTableBase)
+            throw new CorruptIndexException("Invalid Section B external posting count " + extCount, filePath);
+
+        int tag = readTag(secB, secBOff, entryIdx);
+        if (tag == TAG_SINGLETON_FREQ1)
+            return 1;
+        int slot = readSlot(secB, slotsBase + entryIdx * width, width);
+        if (tag == TAG_INLINE_LIST)
+        {
+            int poolBase = extTableBase + extCount * EXT_ENTRY_BYTES;
+            if (slot < 0 || slot >= secBEnd - poolBase)
+                throw new CorruptIndexException("Invalid inline slot " + slot, filePath);
+            int raw = V10PageCursor.readVInt(secB, poolBase + slot, secBEnd, filePath);
+            int count = hasFreqs ? (raw >>> 1) : raw;
+            if (count < 1 || count > maxInlineRows)
+                throw new CorruptIndexException("Invalid inline count " + count, filePath);
+            return count;
+        }
+        if (tag == TAG_EXTERNAL_LIST)
+        {
+            if (slot < 0 || slot >= extCount)
+                throw new CorruptIndexException("Invalid external slot " + slot, filePath);
+            int docFreq = secB.getInt(extTableBase + slot * EXT_ENTRY_BYTES + 2 * Long.BYTES) & EXT_COUNT_MASK;
+            if (docFreq <= 0)
+                throw new CorruptIndexException("Invalid Section B external docFreq " + docFreq, filePath);
+            return docFreq;
+        }
+        throw new CorruptIndexException("Unknown Section B posting tag " + tag, filePath);
+    }
+
+    private static Entry readExternalEntrySnapshot(ByteBuffer secB, int extOff, boolean hasFreqs, String filePath) throws CorruptIndexException
+    {
+        long blocksStart = secB.getLong(extOff);
+        long footerOffset = secB.getLong(extOff + Long.BYTES);
+        int rawTotalCount = secB.getInt(extOff + 2 * Long.BYTES);
+        int dirLen = secB.getInt(extOff + 2 * Long.BYTES + Integer.BYTES);
+        boolean extHasPositions = (rawTotalCount & EXT_FLAG_HAS_POSITIONS) != 0;
+        int totalCount = rawTotalCount & EXT_COUNT_MASK;
+        if (blocksStart < 0L || footerOffset < blocksStart || dirLen < 0 || dirLen > Long.MAX_VALUE - footerOffset || totalCount <= 0)
+            throw new CorruptIndexException("Invalid external posting descriptor: start=" + blocksStart
+                                            + ", footer=" + footerOffset + ", dirLen=" + dirLen + ", count=" + totalCount, filePath);
+        return Entry.external(totalCount, blocksStart, footerOffset, dirLen, hasFreqs, extHasPositions);
+    }
+
+    private static Entry copyInlineEntry(ByteBuffer secB,
+                                         int secBOff,
+                                         int poolBase,
+                                         int slot,
+                                         int nextSlot,
+                                         int secBEnd,
+                                         int fullSecBEnd,
+                                         int entryCount,
+                                         int flags,
+                                         int entryIdx,
+                                         boolean hasFreqs,
+                                         int maxInlineRows,
+                                         String filePath) throws CorruptIndexException
+    {
+        int poolLen = secBEnd - poolBase;
+        if (slot < 0 || nextSlot <= slot || nextSlot > poolLen)
+            throw new CorruptIndexException("Invalid Section B inline list range [" + slot + ", " + nextSlot + ')', filePath);
+        int len = nextSlot - slot;
+        int raw = V10PageCursor.readVInt(secB, poolBase + slot, poolBase + nextSlot, filePath);
+        int count = hasFreqs ? (raw >>> 1) : raw;
+        if (count < 1 || count > maxInlineRows)
+            throw new CorruptIndexException("Invalid Section B inline list count " + count, filePath);
+        byte[] copy = new byte[len];
+        FastByteOperations.copy(secB, poolBase + slot, copy, 0, len);
+        if (hasLeafPositionBit(secB, secBEnd, fullSecBEnd, entryCount, flags, entryIdx, filePath))
+        {
+            long[] posInfo = new long[2];
+            extractLeafPositionEntry(secB, secBOff, secBEnd, fullSecBEnd, entryCount, flags, entryIdx,
+                                     TAG_INLINE_LIST, posInfo, filePath);
+            return Entry.inlineWithExternalPositions(count, copy, posInfo[0], (int) posInfo[1]);
+        }
+        return Entry.inline(count, copy, hasFreqs);
+    }
+
     private static int readTag(ByteBuffer secB, int tagBase, int entryIdx)
     {
         return ((secB.get(tagBase + (entryIdx >>> 2)) & 0xFF) >>> ((entryIdx & 3) << 1)) & 0x3;
@@ -1206,7 +1686,11 @@ public final class V10SectionB
             if (tag == TAG_SINGLETON_FREQ1)
                 return 1;
             if (tag == TAG_EXTERNAL_LIST)
+            {
+                if (totalCount <= 0)
+                    throw new CorruptIndexException("Invalid Section B external docFreq " + totalCount, filePath);
                 return totalCount;
+            }
             int rawCnt = V10PageCursor.readVInt(secB, inlineOffset, inlineLimit, filePath);
             int cnt = hasFrequencies ? (rawCnt >>> 1) : rawCnt;
             if (cnt < 1 || cnt > V10PostingsWriter.MAX_INLINE_ROWS)

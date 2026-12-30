@@ -24,6 +24,7 @@ import java.util.BitSet;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import javax.annotation.Nullable;
 import javax.annotation.concurrent.NotThreadSafe;
 
@@ -39,11 +40,13 @@ import org.apache.cassandra.index.sai.disk.v10.postings.V10PositionsCodec;
 import org.apache.cassandra.index.sai.disk.v10.postings.V10PostingsWriter;
 import org.apache.cassandra.index.sai.utils.SAICodecUtils;
 import org.apache.cassandra.io.util.DataOutputBuffer;
+import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.io.util.PageAware;
 import org.apache.cassandra.io.util.PageChecksums;
 import org.apache.cassandra.schema.CompressionParams;
 import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.vint.VIntCoding;
+import org.apache.lucene.store.IndexOutput;
 
 /**
  * Unified SAI format JA dictionary writer for both strings (literals) and 1D numerics.
@@ -81,8 +84,10 @@ public final class V10DictionaryWriter implements Closeable
     private final int auxFanout;
     private final long maxAuxMemoryBytes;
 
+    @Nullable
     private final Version version;
-    private final PageChecksums.Output termsWriter;
+    private final boolean standaloneOutputs;
+    private final DataOutputPlus termsWriter;
     private final V10PostingsWriter postingsWriter;
     private BitSet presentRows;
     private final long termsStartOffset;
@@ -167,6 +172,103 @@ public final class V10DictionaryWriter implements Closeable
              expectedTermCount, DEFAULT_MAX_AUX_MEMORY_BYTES);
     }
 
+    /**
+     * Metadata returned by {@link #finishBlocks()} and {@link #finishBlocks(IndexOutput)} for a standalone
+     * dictionary writer backed directly by caller-owned Lucene {@link IndexOutput}s.
+     */
+    public static final class StandaloneResult
+    {
+        public final long blocksStart;
+        public final long blocksEnd;
+        public final long lastBlockStart;
+        public final long trieRoot;
+        public final int numBlocks;
+        public final long termCount;
+        public final long postingCount;
+        public final long postingsStartOffset;
+        public final long postingsLength;
+        public final boolean hasExternalPositions;
+        public final long positionsStartOffset;
+        public final long positionsLength;
+
+        StandaloneResult(long blocksStart,
+                         long blocksEnd,
+                         long lastBlockStart,
+                         long trieRoot,
+                         int numBlocks,
+                         long termCount,
+                         long postingCount,
+                         long postingsStartOffset,
+                         long postingsLength,
+                         boolean hasExternalPositions,
+                         long positionsStartOffset,
+                         long positionsLength)
+        {
+            this.blocksStart = blocksStart;
+            this.blocksEnd = blocksEnd;
+            this.lastBlockStart = lastBlockStart;
+            this.trieRoot = trieRoot;
+            this.numBlocks = numBlocks;
+            this.termCount = termCount;
+            this.postingCount = postingCount;
+            this.postingsStartOffset = postingsStartOffset;
+            this.postingsLength = postingsLength;
+            this.hasExternalPositions = hasExternalPositions;
+            this.positionsStartOffset = positionsStartOffset;
+            this.positionsLength = positionsLength;
+        }
+    }
+
+    /**
+     * Creates a standalone string dictionary writer backed directly by caller-owned Lucene {@link IndexOutput}s,
+     * without SAI codec headers, Bloom filters, or page-boundary tail padding. Callers finalize with
+     * {@link #finishBlocks()} or {@link #finishBlocks(IndexOutput)} and remain responsible for closing the outputs.
+     */
+    public static V10DictionaryWriter forOutputs(IndexOutput wordsOutput,
+                                                 IndexOutput postingsOutput,
+                                                 @Nullable V10PostingsWriter.IndexOutputProvider positionsOutputProvider,
+                                                 boolean writeFrequencies)
+    {
+        Objects.requireNonNull(wordsOutput, "wordsOutput");
+        Objects.requireNonNull(postingsOutput, "postingsOutput");
+        return new V10DictionaryWriter(wordsOutput, postingsOutput, positionsOutputProvider, writeFrequencies);
+    }
+
+    private V10DictionaryWriter(IndexOutput wordsOutput,
+                                IndexOutput postingsOutput,
+                                @Nullable V10PostingsWriter.IndexOutputProvider positionsOutputProvider,
+                                boolean writeFrequencies)
+    {
+        this.version = null;
+        this.standaloneOutputs = true;
+        this.isNumeric = false;
+        this.writeFrequencies = writeFrequencies;
+        this.defaultWritePositions = false;
+        this.fixedValueLength = 0;
+        this.compression = null;
+        this.targetBlockBytes = DEFAULT_UNCOMPRESSED_STRING_BLOCK_BYTES;
+        this.maxEntriesPerBlock = MAX_UNCOMPRESSED_STRING_ENTRIES;
+        this.inlineFreqBuf = writeFrequencies ? new int[V10PostingsWriter.MAX_INLINE_ROWS + 1] : null;
+        this.maxAuxMemoryBytes = 0L;
+        this.auxEnabled = false;
+        this.auxBaseGroup = 0;
+        this.auxFanout = DEFAULT_AUX_FANOUT;
+        this.auxMinBlocks = Integer.MAX_VALUE;
+
+        this.termsWriter = new V10PageCursor.PageAwareOutput(wordsOutput);
+        this.termsStartOffset = termsWriter.position();
+        this.termsHeaderWritten = true;
+        this.blocksStart = termsStartOffset;
+        this.lastBlockStart = termsStartOffset;
+        this.postingsWriter = V10PostingsWriter.forOutputs(postingsOutput, positionsOutputProvider, writeFrequencies);
+        this.postingsStartOffset = postingsWriter.getStartOffset();
+        this.stringBlock = new V10StringLeafBlock.Builder();
+        this.numericBlock = null;
+        this.sectionB = new V10SectionB.Builder(writeFrequencies);
+        this.blockCompressor = null;
+        this.filterBuilder = null;
+    }
+
     public V10DictionaryWriter(V10IndexOutputs outputs,
                                boolean isNumeric,
                                boolean writeFrequencies,
@@ -178,6 +280,7 @@ public final class V10DictionaryWriter implements Closeable
     {
         IndexComponents.ForWrite components = outputs.components();
         this.version = outputs.version();
+        this.standaloneOutputs = false;
         this.isNumeric = isNumeric;
         this.writeFrequencies = !isNumeric && writeFrequencies;
         this.fixedValueLength = isNumeric ? fixedValueLength : 0;
@@ -1517,12 +1620,72 @@ public final class V10DictionaryWriter implements Closeable
         }
     }
 
+    private void alignTerms(int align) throws IOException
+    {
+        if (termsWriter instanceof PageChecksums.Output)
+            ((PageChecksums.Output) termsWriter).alignInPage(align);
+        else
+            ((V10PageCursor.PageAwareOutput) termsWriter).alignInPage(align);
+    }
+
+    /**
+     * Flushes the final leaf block for a standalone writer without writing a separate upper trie.
+     */
+    public StandaloneResult finishBlocks() throws IOException
+    {
+        return finishBlocks(null);
+    }
+
+    /**
+     * Flushes the final leaf block for a standalone writer and, when {@code treeOutput} is non-null and
+     * more than one leaf block was written, writes the page-aligned separator upper trie with absolute
+     * block start offsets into {@code treeOutput}. Leaves caller-owned outputs open and unpadded.
+     */
+    public StandaloneResult finishBlocks(@Nullable IndexOutput treeOutput) throws IOException
+    {
+        if (!standaloneOutputs)
+            throw new IllegalStateException("Use complete() on a V10IndexOutputs-backed V10DictionaryWriter");
+        checkNotFailed();
+        if (termActive)
+            throw new IllegalStateException("Active term must be finished with finishTerm() before finishBlocks()");
+        flushCurrentBlock(true);
+
+        long blocksEnd = termsWriter.position();
+        long trieRoot = -1L;
+        if (treeOutput != null && numBlocks > 1)
+        {
+            long[] blockStarts = new long[numBlocks];
+            for (int i = 0; i < numBlocks; i++)
+                blockStarts[i] = blocksStart + blockStartRelOffsets[i];
+            trieRoot = V10UpperTrie.write(treeOutput, separators, blockStarts, numBlocks);
+        }
+
+        long postingsLength = postingsWriter.getFilePointer() - postingsStartOffset;
+        boolean hasExtPos = postingsWriter.hasWrittenPositions();
+        long posStart = hasExtPos ? postingsWriter.positionsStartOffset() : -1L;
+        long posLength = hasExtPos ? postingsWriter.positionsFilePointer() - posStart : 0L;
+        return new StandaloneResult(blocksStart,
+                                    blocksEnd,
+                                    lastBlockStart,
+                                    trieRoot,
+                                    numBlocks,
+                                    termCount,
+                                    postingCount,
+                                    postingsStartOffset,
+                                    postingsLength,
+                                    hasExtPos,
+                                    posStart,
+                                    posLength);
+    }
+
     /**
      * Completes the segment, writes the optional aux pyramid directory, 4 KiB page-aligned upper trie,
      * and 64-byte aligned foldable Bloom filter, and pads both segment tails to a 4 KiB page boundary.
      */
     public SegmentMetadata.ComponentMetadataMap complete() throws IOException
     {
+        if (standaloneOutputs)
+            throw new IllegalStateException("Use finishBlocks() on a standalone V10DictionaryWriter");
         checkNotFailed();
         if (termActive)
             throw new IllegalStateException("Active term must be finished with finishTerm() before complete()");
@@ -1560,13 +1723,13 @@ public final class V10DictionaryWriter implements Closeable
                 termsWriter.writeShort(auxBaseGroup);
                 termsWriter.writeByte(auxFanout);
                 termsWriter.writeInt(auxGroupEndCount);
-                termsWriter.alignInPage(Long.BYTES);
+                alignTerms(Long.BYTES);
                 for (int i = 0; i < auxGroupEndCount; i++)
                     termsWriter.writeLong(auxGroupEndOffsets[i]);
                 for (int l = 0; l < validLevels; l++)
                 {
                     AuxLevelList nodes = auxLevels.get(l);
-                    termsWriter.alignInPage(Integer.BYTES);
+                    alignTerms(Integer.BYTES);
                     termsWriter.writeInt(nodes.size());
                     for (int i = 0; i < nodes.size(); i++)
                     {

@@ -549,6 +549,187 @@ public final class V10StringLeafBlock
     }
 
     /**
+     * Reusable holder for the first and last full keys of a leaf block.
+     */
+    public static final class BlockBounds
+    {
+        final ParsedLeaf leaf = new ParsedLeaf();
+        public byte[] firstKey = new byte[64];
+        public int firstKeyLen;
+        public byte[] lastKey = new byte[64];
+        public int lastKeyLen;
+
+        void ensureFirstCapacity(int needed)
+        {
+            if (firstKey.length < needed)
+                firstKey = new byte[Math.max(needed, firstKey.length * 2)];
+        }
+
+        void ensureLastCapacity(int needed)
+        {
+            if (lastKey.length < needed)
+                lastKey = Arrays.copyOf(lastKey, Math.max(needed, lastKey.length * 2));
+        }
+    }
+
+    /**
+     * Decodes the first and last keys of a Section A leaf block into {@code out}.
+     */
+    public static void readBounds(ByteBuffer secA, int secAOff, int secALen, int entryCount, int flags,
+                                  BlockBounds out, String filePath) throws CorruptIndexException
+    {
+        if (entryCount <= 0)
+            throw new CorruptIndexException("Empty string leaf block", filePath);
+        ParsedLeaf leaf = out.leaf;
+        leaf.parse(secA, secAOff, secALen, entryCount, flags, filePath);
+
+        leaf.decodeRestartEntry(secA, leaf.restartPos(secA, 0, filePath), filePath);
+        int firstLen = checkKeyLen(leaf.blockPrefixLen, leaf.entrySuffixLen, filePath);
+        out.ensureFirstCapacity(firstLen);
+        copyRestartKey(secA, leaf, out.firstKey);
+        out.firstKeyLen = firstLen;
+
+        if (entryCount == 1)
+        {
+            out.ensureLastCapacity(firstLen);
+            if (firstLen > 0)
+                System.arraycopy(out.firstKey, 0, out.lastKey, 0, firstLen);
+            out.lastKeyLen = firstLen;
+            return;
+        }
+
+        int lastRestart = leaf.numRestarts - 1;
+        int idx = lastRestart << 3;
+        int pos = leaf.decodeRestartEntry(secA, leaf.restartPos(secA, lastRestart, filePath), filePath);
+        int curLen = checkKeyLen(leaf.blockPrefixLen, leaf.entrySuffixLen, filePath);
+        out.ensureLastCapacity(curLen);
+        copyRestartKey(secA, leaf, out.lastKey);
+        idx++;
+        while (idx < entryCount)
+        {
+            pos = leaf.decodeEntry(secA, pos, filePath);
+            if (leaf.entryShared < 0 || leaf.entryShared > curLen - leaf.blockPrefixLen)
+                throw new CorruptIndexException("Invalid string leaf shared length", filePath);
+            int prefixLen = leaf.blockPrefixLen + leaf.entryShared;
+            int total = checkKeyLen(prefixLen, leaf.entrySuffixLen, filePath);
+            out.ensureLastCapacity(total);
+            if (leaf.entrySuffixLen > 0)
+                FastByteOperations.copy(secA, leaf.entrySuffixOff, out.lastKey, prefixLen, leaf.entrySuffixLen);
+            curLen = total;
+            idx++;
+        }
+        out.lastKeyLen = curLen;
+    }
+
+    private static int checkKeyLen(int prefixLen, int suffixLen, String filePath) throws CorruptIndexException
+    {
+        if (prefixLen > Integer.MAX_VALUE - suffixLen)
+            throw new CorruptIndexException("Invalid string leaf entry length", filePath);
+        return prefixLen + suffixLen;
+    }
+
+    private static void copyRestartKey(ByteBuffer secA, ParsedLeaf leaf, byte[] dst)
+    {
+        if (leaf.blockPrefixLen > 0)
+            FastByteOperations.copy(secA, leaf.blockPrefixOff, dst, 0, leaf.blockPrefixLen);
+        if (leaf.entrySuffixLen > 0)
+            FastByteOperations.copy(secA, leaf.entrySuffixOff, dst, leaf.blockPrefixLen, leaf.entrySuffixLen);
+    }
+
+    /**
+     * Searches Section A for {@code target}, returning its entry index if present or {@code ~insertionPoint} if absent.
+     */
+    public static int search(ByteBuffer buf, int secAOff, int secALen, int entryCount, int flags,
+                             byte[] target, int targetOff, int targetLen, String filePath) throws CorruptIndexException
+    {
+        if (entryCount == 0)
+            return ~0;
+        ParsedLeaf leaf = new ParsedLeaf();
+        leaf.parse(buf, secAOff, secALen, entryCount, flags, filePath);
+
+        if (leaf.blockPrefixLen > 0)
+        {
+            int cmpPrefix = FastByteOperations.compareUnsigned(buf, leaf.blockPrefixOff, leaf.blockPrefixLen,
+                                                               target, targetOff, Math.min(targetLen, leaf.blockPrefixLen));
+            if (cmpPrefix > 0)
+                return ~0;
+            if (cmpPrefix < 0)
+                return ~entryCount;
+            if (targetLen < leaf.blockPrefixLen)
+                return ~0;
+            targetOff += leaf.blockPrefixLen;
+            targetLen -= leaf.blockPrefixLen;
+        }
+
+        int lo = 0;
+        int hi = leaf.numRestarts - 1;
+        while (lo <= hi)
+        {
+            int mid = (lo + hi) >>> 1;
+            leaf.decodeRestartEntry(buf, leaf.restartPos(buf, mid, filePath), filePath);
+            int cmp = FastByteOperations.compareUnsigned(buf, leaf.entrySuffixOff, leaf.entrySuffixLen, target, targetOff, targetLen);
+            if (cmp == 0)
+                return mid * RESTART_INTERVAL;
+            if (cmp < 0)
+                lo = mid + 1;
+            else
+                hi = mid - 1;
+        }
+
+        if (hi < 0)
+            return ~0;
+
+        int entryIdx = hi * RESTART_INTERVAL;
+        int bucketEnd = Math.min(entryIdx + RESTART_INTERVAL, entryCount);
+        int pos = leaf.decodeRestartEntry(buf, leaf.restartPos(buf, hi, filePath), filePath);
+        int matched = commonPrefixBuf(buf, leaf.entrySuffixOff, leaf.entrySuffixLen, target, targetOff, targetLen);
+        int prevLen = leaf.entrySuffixLen;
+        entryIdx++;
+
+        while (entryIdx < bucketEnd)
+        {
+            pos = leaf.decodeEntry(buf, pos, filePath);
+            int shared = leaf.entryShared;
+            int suffixLen = leaf.entrySuffixLen;
+            if (shared < 0 || shared > prevLen || shared > Integer.MAX_VALUE - suffixLen)
+                throw new CorruptIndexException("Invalid string leaf entry lengths", filePath);
+            prevLen = shared + suffixLen;
+
+            if (shared > matched)
+            {
+                entryIdx++;
+                continue;
+            }
+            if (shared < matched)
+                return ~entryIdx;
+
+            int targetRem = targetLen - matched;
+            int minRem = Math.min(suffixLen, targetRem);
+            int k = 0;
+            int sOff = leaf.entrySuffixOff;
+            while (k < minRem && buf.get(sOff + k) == target[targetOff + matched + k])
+                k++;
+
+            if (k == minRem)
+            {
+                if (suffixLen == targetRem)
+                    return entryIdx;
+                if (suffixLen > targetRem)
+                    return ~entryIdx;
+                matched += k;
+            }
+            else
+            {
+                if ((buf.get(sOff + k) & 0xFF) > (target[targetOff + matched + k] & 0xFF))
+                    return ~entryIdx;
+                matched += k;
+            }
+            entryIdx++;
+        }
+        return ~bucketEnd;
+    }
+
+    /**
      * Exact match lookup directly inside a big-endian {@link ByteBuffer} holding Section A bytes.
      *
      * @return entry index in {@code 0..entryCount-1}, or {@code -1} if absent
@@ -789,6 +970,693 @@ public final class V10StringLeafBlock
     public interface EntryIndexVisitor
     {
         void visit(int entryIdx) throws IOException;
+    }
+
+    /** Callback receiving reconstructed term slices and entry indices without per-term array allocation. */
+    public interface PathEntryVisitor
+    {
+        void visit(byte[] termBuf, int termLen, int entryIdx) throws IOException;
+    }
+
+    /**
+     * Scans all entries of one 2-byte path-prefixed leaf block matching {@code [pathHi, pathLo] || dfa},
+     * reconstructing matched keys into {@code state.termBuf} without per-term allocations.
+     */
+    public static void scanPathAutomaton(ByteBuffer secA, int secAOff, int secALen,
+                                         int entryCount, int flags,
+                                         byte pathHi, byte pathLo,
+                                         V10UpperTrie.DfaLiveTable liveTable,
+                                         ScanState state,
+                                         PathEntryVisitor visitor,
+                                         String filePath) throws IOException
+    {
+        if (entryCount == 0)
+            return;
+        if (secAOff < 0 || secALen < 3 || secALen > secA.limit() - secAOff)
+            throw new CorruptIndexException("Invalid string leaf Section A bounds: entryCount=" + entryCount + ", secALen=" + secALen, filePath);
+
+        if (secA.hasArray())
+        {
+            scanPathAutomatonArr(secA.array(), secA.arrayOffset() + secAOff, secALen, entryCount, flags,
+                                 pathHi, pathLo, liveTable, state, visitor, filePath);
+            return;
+        }
+
+        ParsedLeaf leaf = state.leaf;
+        leaf.parse(secA, secAOff, secALen, entryCount, flags, filePath);
+        int bpl = leaf.blockPrefixLen;
+        if (bpl < 2 || liveTable.asciiAbsorb == null)
+        {
+            scanPathAutomatonArr(state.copySecAToArray(secA, secAOff, secALen), 0, secALen, entryCount, flags,
+                                 pathHi, pathLo, liveTable, state, visitor, filePath);
+            return;
+        }
+
+        int bpOff = leaf.blockPrefixOff;
+        if (secA.get(bpOff) != pathHi || secA.get(bpOff + 1) != pathLo)
+            return;
+        int prefixState1 = 1;
+        for (int j = 2; j < bpl && prefixState1 != 0; j++)
+            prefixState1 = liveTable.stepLive1(prefixState1, secA.get(bpOff + j) & 0xFF);
+        if (prefixState1 != 0)
+            scanPathAutomatonLinearBuf(secA, leaf, entryCount, prefixState1, liveTable, state, visitor, filePath);
+    }
+
+    private static void scanPathAutomatonArr(byte[] arr, int base, int secALen,
+                                             int entryCount, int flags,
+                                             byte pathHi, byte pathLo,
+                                             V10UpperTrie.DfaLiveTable liveTable,
+                                             ScanState state,
+                                             PathEntryVisitor visitor,
+                                             String filePath) throws IOException
+    {
+        ParsedLeaf leaf = state.leaf;
+        leaf.parseArr(arr, base, secALen, entryCount, flags, filePath);
+        int bpl = leaf.blockPrefixLen;
+        if (bpl < 2)
+        {
+            scanPathAutomatonTermsArr(arr, leaf, entryCount, pathHi, pathLo, liveTable, state, visitor, filePath);
+            return;
+        }
+
+        int bpOff = leaf.blockPrefixOff;
+        if (arr[bpOff] != pathHi || arr[bpOff + 1] != pathLo)
+            return;
+        int prefixState1 = 1;
+        for (int j = 2; j < bpl && prefixState1 != 0; j++)
+            prefixState1 = liveTable.stepLive1(prefixState1, arr[bpOff + j] & 0xFF);
+        if (prefixState1 == 0)
+            return;
+        if (liveTable.asciiAbsorb == null)
+            scanPathAutomatonTermsArr(arr, leaf, entryCount, pathHi, pathLo, liveTable, state, visitor, filePath);
+        else
+            scanPathAutomatonLinearArr(arr, leaf, entryCount, prefixState1, liveTable, state, visitor, filePath);
+    }
+
+    private static void scanPathAutomatonTermsArr(byte[] arr,
+                                                  ParsedLeaf leaf,
+                                                  int entryCount,
+                                                  byte pathHi,
+                                                  byte pathLo,
+                                                  V10UpperTrie.DfaLiveTable liveTable,
+                                                  ScanState state,
+                                                  PathEntryVisitor visitor,
+                                                  String filePath) throws IOException
+    {
+        int bpl = leaf.blockPrefixLen;
+        state.ensureTermBufCapacity(bpl + 64);
+        if (bpl > 0)
+            System.arraycopy(arr, leaf.blockPrefixOff, state.termBuf, 0, bpl);
+
+        int pathU = ((pathHi & 0xFF) << 8) | (pathLo & 0xFF);
+        int pos = leaf.restartPosArr(arr, 0, filePath);
+        int prevRem = 0;
+        for (int entryIdx = 0; entryIdx < entryCount; entryIdx++)
+        {
+            pos = (entryIdx & (RESTART_INTERVAL - 1)) == 0
+                  ? leaf.decodeRestartEntryArr(arr, pos, filePath)
+                  : leaf.decodeEntryArr(arr, pos, filePath);
+            int shared = leaf.entryShared;
+            int suffixLen = leaf.entrySuffixLen;
+            if (shared > prevRem)
+                throw new CorruptIndexException("Invalid string leaf entry lengths", filePath);
+            prevRem = shared + suffixLen;
+            int totalLen = checkKeyLen(bpl, prevRem, filePath);
+            state.ensureTermBufCapacity(totalLen);
+            if (suffixLen > 0)
+                System.arraycopy(arr, leaf.entrySuffixOff, state.termBuf, bpl + shared, suffixLen);
+            if (totalLen < 2)
+                continue;
+            int curPath = ((state.termBuf[0] & 0xFF) << 8) | (state.termBuf[1] & 0xFF);
+            if (curPath < pathU)
+                continue;
+            if (curPath > pathU)
+                return;
+            if (liveTable.dfa.run(state.termBuf, 2, totalLen - 2))
+                visitor.visit(state.termBuf, totalLen, entryIdx);
+        }
+    }
+
+    private static void scanPathAutomatonLinearBuf(ByteBuffer secA,
+                                                   ParsedLeaf leaf,
+                                                   int entryCount,
+                                                   int prefixState1,
+                                                   V10UpperTrie.DfaLiveTable liveTable,
+                                                   ScanState state,
+                                                   PathEntryVisitor visitor,
+                                                   String filePath) throws IOException
+    {
+        int lastBucket = (entryCount - 1) >>> 3;
+        int entryIdx = 0;
+        int curPos = leaf.restartPos(secA, 0, filePath);
+        int secAEnd = leaf.secAEnd;
+        int[] dfaStack = state.dfaStack;
+        dfaStack[0] = prefixState1;
+        short[] ascii = liveTable.asciiAbsorb;
+        boolean[] accept1 = liveTable.accept1;
+        boolean prefixCopied = false;
+        int liveDepth = 0;
+        int prevRem = 0;
+
+        while (entryIdx < entryCount)
+        {
+            if (curPos >= secAEnd)
+                throw new CorruptIndexException("Truncated string leaf bucket", filePath);
+            int hdr = secA.get(curPos++) & 0xFF;
+            int shared = hdr >>> 4;
+            int suffixLen = hdr & 0x0F;
+            if (shared != 0 && (entryIdx & (RESTART_INTERVAL - 1)) == 0)
+                throw new CorruptIndexException("Invalid non-zero shared prefix at string leaf restart", filePath);
+            int ep;
+            if (shared == 15 || suffixLen == 15)
+            {
+                curPos = leaf.decodeEntry(secA, curPos - 1, filePath);
+                shared = leaf.entryShared;
+                suffixLen = leaf.entrySuffixLen;
+                ep = leaf.entrySuffixOff;
+                if (shared > prevRem)
+                    throw new CorruptIndexException("Invalid string leaf entry lengths", filePath);
+                if (dfaStack.length <= shared + suffixLen)
+                {
+                    state.ensureDfaCapacity(shared + suffixLen + 1);
+                    dfaStack = state.dfaStack;
+                }
+            }
+            else
+            {
+                if (shared > prevRem || suffixLen > secAEnd - curPos)
+                    throw new CorruptIndexException("Invalid string leaf entry lengths", filePath);
+                ep = curPos;
+                curPos += suffixLen;
+            }
+
+            int remTotal = shared + suffixLen;
+            prevRem = remTotal;
+
+            if (shared <= liveDepth)
+            {
+                int s = dfaStack[shared];
+                if (suffixLen >= 2)
+                {
+                    short two = secA.getShort(ep);
+                    int s1;
+                    int s2;
+                    if ((two & 0x8080) == 0)
+                    {
+                        s1 = ascii[(s << 7) | (two >>> 8)];
+                        s2 = ascii[(s1 << 7) | (two & 0x7F)];
+                    }
+                    else
+                    {
+                        s1 = liveTable.stepLive1(s, (two >>> 8) & 0xFF);
+                        s2 = liveTable.stepLive1(s1, two & 0xFF);
+                    }
+                    if (s2 == 0)
+                    {
+                        dfaStack[shared + 1] = s1;
+                        liveDepth = (s1 == 0) ? shared : (shared + 1);
+                        if (shared == 0)
+                        {
+                            int b0 = (two >>> 8) & 0xFF;
+                            if (s1 == 0)
+                            {
+                                int nl = liveTable.nextLiveByteAfterFast(prefixState1 - 1, b0);
+                                if (nl < 0)
+                                    return;
+                                int nextBucket = (entryIdx >>> 3) + 1;
+                                if (nextBucket <= lastBucket && firstByteOfPathRestartBuf(secA, leaf, nextBucket, filePath) < nl)
+                                {
+                                    int lo = nextBucket + 1;
+                                    int hi = lastBucket;
+                                    int best = nextBucket;
+                                    while (lo <= hi)
+                                    {
+                                        int mid = (lo + hi) >>> 1;
+                                        if (firstByteOfPathRestartBuf(secA, leaf, mid, filePath) < nl)
+                                        {
+                                            best = mid;
+                                            lo = mid + 1;
+                                        }
+                                        else
+                                        {
+                                            hi = mid - 1;
+                                        }
+                                    }
+                                    curPos = leaf.decodeRestartEntry(secA, leaf.restartPos(secA, best, filePath), filePath);
+                                    entryIdx = (best << 3) + 1;
+                                    prevRem = leaf.entrySuffixLen;
+                                    continue;
+                                }
+                            }
+                            else if ((entryIdx & 7) == 0)
+                            {
+                                int nextBucket = (entryIdx >>> 3) + 1;
+                                if (nextBucket <= lastBucket)
+                                {
+                                    int nl = liveTable.nextLiveByteAfterFast(s1 - 1, two & 0xFF);
+                                    int targetKey = nl >= 0 ? ((b0 << 8) | nl) : ((b0 + 1) << 8);
+                                    int skipTo = -1;
+                                    while (nextBucket <= lastBucket && firstTwoBytesOfRestartBuf(secA, leaf, nextBucket, filePath) < targetKey)
+                                    {
+                                        skipTo = nextBucket;
+                                        nextBucket++;
+                                    }
+                                    if (skipTo >= 0)
+                                    {
+                                        curPos = leaf.decodeRestartEntry(secA, leaf.restartPos(secA, skipTo, filePath), filePath);
+                                        entryIdx = (skipTo << 3) + 1;
+                                        prevRem = leaf.entrySuffixLen;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                        entryIdx++;
+                        continue;
+                    }
+                    dfaStack[shared + 1] = s1;
+                    dfaStack[shared + 2] = s2;
+                    s = s2;
+                    int reached = shared + 2;
+                    for (int j = 2; j < suffixLen; j++)
+                    {
+                        byte bj = secA.get(ep + j);
+                        int ns = bj >= 0 ? ascii[(s << 7) | bj] : liveTable.stepLive1(s, bj & 0xFF);
+                        if (ns == 0)
+                            break;
+                        reached++;
+                        dfaStack[reached] = ns;
+                        s = ns;
+                    }
+                    liveDepth = reached;
+                    if (reached == remTotal && accept1[s])
+                    {
+                        emitPathMatchBuf(secA, leaf, entryIdx, prefixCopied, state, visitor, filePath);
+                        prefixCopied = true;
+                    }
+                }
+                else
+                {
+                    int reached = shared;
+                    if (suffixLen == 1)
+                    {
+                        byte b0 = secA.get(ep);
+                        int s1 = b0 >= 0 ? ascii[(s << 7) | b0] : liveTable.stepLive1(s, b0 & 0xFF);
+                        if (s1 != 0)
+                        {
+                            dfaStack[++reached] = s1;
+                            s = s1;
+                        }
+                    }
+                    liveDepth = reached;
+                    if (reached == remTotal && accept1[s])
+                    {
+                        emitPathMatchBuf(secA, leaf, entryIdx, prefixCopied, state, visitor, filePath);
+                        prefixCopied = true;
+                    }
+                }
+            }
+            entryIdx++;
+        }
+    }
+
+    private static int firstByteOfPathRestartBuf(ByteBuffer secA, ParsedLeaf leaf, int restartIdx, String filePath) throws CorruptIndexException
+    {
+        int p = leaf.restartPos(secA, restartIdx, filePath);
+        if (p >= leaf.secAEnd)
+            throw new CorruptIndexException("Truncated string leaf restart entry", filePath);
+        int hdr = secA.get(p++) & 0xFF;
+        if ((hdr >>> 4) != 0)
+            throw new CorruptIndexException("Invalid non-zero shared prefix at string leaf restart", filePath);
+        int suffixLen = hdr & 0x0F;
+        if (suffixLen == 15)
+        {
+            int ext = V10PageCursor.readVInt(secA, p, leaf.secAEnd, filePath);
+            p += V10PageCursor.unsignedVIntSize(secA, p);
+            if (ext < 0 || ext > leaf.secAEnd - p - 15)
+                throw new CorruptIndexException("Invalid string leaf suffix length", filePath);
+            suffixLen = 15 + ext;
+        }
+        if (suffixLen == 0)
+            return Integer.MAX_VALUE;
+        if (p >= leaf.secAEnd)
+            throw new CorruptIndexException("Invalid string leaf suffix length " + suffixLen, filePath);
+        return secA.get(p) & 0xFF;
+    }
+
+    private static int firstTwoBytesOfRestartBuf(ByteBuffer secA, ParsedLeaf leaf, int restartIdx, String filePath) throws CorruptIndexException
+    {
+        int p = leaf.restartPos(secA, restartIdx, filePath);
+        if (p >= leaf.secAEnd)
+            throw new CorruptIndexException("Truncated string leaf restart entry", filePath);
+        int hdr = secA.get(p++) & 0xFF;
+        if ((hdr >>> 4) != 0)
+            throw new CorruptIndexException("Invalid non-zero shared prefix at string leaf restart", filePath);
+        int suffixLen = hdr & 0x0F;
+        if (suffixLen == 15)
+        {
+            int ext = V10PageCursor.readVInt(secA, p, leaf.secAEnd, filePath);
+            p += V10PageCursor.unsignedVIntSize(secA, p);
+            if (ext < 0 || ext > leaf.secAEnd - p - 15)
+                throw new CorruptIndexException("Invalid string leaf suffix length", filePath);
+            suffixLen = 15 + ext;
+        }
+        if (suffixLen >= 2)
+        {
+            if (p + 2 > leaf.secAEnd)
+                throw new CorruptIndexException("Invalid string leaf suffix length " + suffixLen, filePath);
+            return secA.getShort(p) & 0xFFFF;
+        }
+        if (suffixLen == 1)
+        {
+            if (p >= leaf.secAEnd)
+                throw new CorruptIndexException("Invalid string leaf suffix length 1", filePath);
+            return (secA.get(p) & 0xFF) << 8;
+        }
+        return Integer.MAX_VALUE;
+    }
+
+    private static void emitPathMatchBuf(ByteBuffer secA,
+                                         ParsedLeaf leaf,
+                                         int entryIdx,
+                                         boolean prefixCopied,
+                                         ScanState state,
+                                         PathEntryVisitor visitor,
+                                         String filePath) throws IOException
+    {
+        if (!prefixCopied)
+        {
+            state.ensureTermBufCapacity(leaf.blockPrefixLen + 64);
+            FastByteOperations.copy(secA, leaf.blockPrefixOff, state.termBuf, 0, leaf.blockPrefixLen);
+        }
+        int totalLen = decodeEntryIntoTermBuf(secA, leaf, entryIdx, state, filePath);
+        visitor.visit(state.termBuf, totalLen, entryIdx);
+    }
+
+    private static int decodeEntryIntoTermBuf(ByteBuffer secA, ParsedLeaf leaf, int targetIdx, ScanState state, String filePath) throws CorruptIndexException
+    {
+        int bpl = leaf.blockPrefixLen;
+        int bucket = targetIdx >>> 3;
+        int pos = leaf.restartPos(secA, bucket, filePath);
+        int startIdx = bucket << 3;
+        int prevRem = 0;
+        int totalLen = bpl;
+        for (int idx = startIdx; idx <= targetIdx; idx++)
+        {
+            pos = idx == startIdx ? leaf.decodeRestartEntry(secA, pos, filePath) : leaf.decodeEntry(secA, pos, filePath);
+            int shared = leaf.entryShared;
+            int suffixLen = leaf.entrySuffixLen;
+            if (shared > prevRem)
+                throw new CorruptIndexException("Invalid string leaf entry lengths", filePath);
+            int remTotal = shared + suffixLen;
+            totalLen = checkKeyLen(bpl, remTotal, filePath);
+            prevRem = remTotal;
+            state.ensureTermBufCapacity(totalLen);
+            if (suffixLen > 0)
+                FastByteOperations.copy(secA, leaf.entrySuffixOff, state.termBuf, bpl + shared, suffixLen);
+        }
+        return totalLen;
+    }
+
+    private static void scanPathAutomatonLinearArr(byte[] arr,
+                                                   ParsedLeaf leaf,
+                                                   int entryCount,
+                                                   int prefixState1,
+                                                   V10UpperTrie.DfaLiveTable liveTable,
+                                                   ScanState state,
+                                                   PathEntryVisitor visitor,
+                                                   String filePath) throws IOException
+    {
+        int lastBucket = (entryCount - 1) >>> 3;
+        int entryIdx = 0;
+        int curPos = leaf.restartPosArr(arr, 0, filePath);
+        int secAEnd = leaf.secAEnd;
+        int[] dfaStack = state.dfaStack;
+        dfaStack[0] = prefixState1;
+        short[] ascii = liveTable.asciiAbsorb;
+        boolean[] accept1 = liveTable.accept1;
+        boolean prefixCopied = false;
+        int liveDepth = 0;
+        int prevRem = 0;
+
+        while (entryIdx < entryCount)
+        {
+            if (curPos >= secAEnd)
+                throw new CorruptIndexException("Truncated string leaf bucket", filePath);
+            int hdr = arr[curPos++] & 0xFF;
+            int shared = hdr >>> 4;
+            int suffixLen = hdr & 0x0F;
+            if (shared != 0 && (entryIdx & (RESTART_INTERVAL - 1)) == 0)
+                throw new CorruptIndexException("Invalid non-zero shared prefix at string leaf restart", filePath);
+            int ep;
+            if (shared == 15 || suffixLen == 15)
+            {
+                curPos = leaf.decodeEntryArr(arr, curPos - 1, filePath);
+                shared = leaf.entryShared;
+                suffixLen = leaf.entrySuffixLen;
+                ep = leaf.entrySuffixOff;
+                if (shared > prevRem)
+                    throw new CorruptIndexException("Invalid string leaf entry lengths", filePath);
+                if (dfaStack.length <= shared + suffixLen)
+                {
+                    state.ensureDfaCapacity(shared + suffixLen + 1);
+                    dfaStack = state.dfaStack;
+                }
+            }
+            else
+            {
+                if (shared > prevRem || suffixLen > secAEnd - curPos)
+                    throw new CorruptIndexException("Invalid string leaf entry lengths", filePath);
+                ep = curPos;
+                curPos += suffixLen;
+            }
+
+            int remTotal = shared + suffixLen;
+            prevRem = remTotal;
+
+            if (shared <= liveDepth)
+            {
+                int s = dfaStack[shared];
+                if (suffixLen >= 2)
+                {
+                    short two = ByteArrayUtil.getShort(arr, ep);
+                    int s1;
+                    int s2;
+                    if ((two & 0x8080) == 0)
+                    {
+                        s1 = ascii[(s << 7) | (two >>> 8)];
+                        s2 = ascii[(s1 << 7) | (two & 0x7F)];
+                    }
+                    else
+                    {
+                        s1 = liveTable.stepLive1(s, (two >>> 8) & 0xFF);
+                        s2 = liveTable.stepLive1(s1, two & 0xFF);
+                    }
+                    if (s2 == 0)
+                    {
+                        dfaStack[shared + 1] = s1;
+                        liveDepth = (s1 == 0) ? shared : (shared + 1);
+                        if (shared == 0)
+                        {
+                            int b0 = (two >>> 8) & 0xFF;
+                            if (s1 == 0)
+                            {
+                                int nl = liveTable.nextLiveByteAfterFast(prefixState1 - 1, b0);
+                                if (nl < 0)
+                                    return;
+                                int nextBucket = (entryIdx >>> 3) + 1;
+                                if (nextBucket <= lastBucket && firstByteOfPathRestartArr(arr, leaf, nextBucket, filePath) < nl)
+                                {
+                                    int lo = nextBucket + 1;
+                                    int hi = lastBucket;
+                                    int best = nextBucket;
+                                    while (lo <= hi)
+                                    {
+                                        int mid = (lo + hi) >>> 1;
+                                        if (firstByteOfPathRestartArr(arr, leaf, mid, filePath) < nl)
+                                        {
+                                            best = mid;
+                                            lo = mid + 1;
+                                        }
+                                        else
+                                        {
+                                            hi = mid - 1;
+                                        }
+                                    }
+                                    curPos = leaf.decodeRestartEntryArr(arr, leaf.restartPosArr(arr, best, filePath), filePath);
+                                    entryIdx = (best << 3) + 1;
+                                    prevRem = leaf.entrySuffixLen;
+                                    continue;
+                                }
+                            }
+                            else if ((entryIdx & 7) == 0)
+                            {
+                                int nextBucket = (entryIdx >>> 3) + 1;
+                                if (nextBucket <= lastBucket)
+                                {
+                                    int nl = liveTable.nextLiveByteAfterFast(s1 - 1, two & 0xFF);
+                                    int targetKey = nl >= 0 ? ((b0 << 8) | nl) : ((b0 + 1) << 8);
+                                    int skipTo = -1;
+                                    while (nextBucket <= lastBucket && firstTwoBytesOfRestartArr(arr, leaf, nextBucket, filePath) < targetKey)
+                                    {
+                                        skipTo = nextBucket;
+                                        nextBucket++;
+                                    }
+                                    if (skipTo >= 0)
+                                    {
+                                        curPos = leaf.decodeRestartEntryArr(arr, leaf.restartPosArr(arr, skipTo, filePath), filePath);
+                                        entryIdx = (skipTo << 3) + 1;
+                                        prevRem = leaf.entrySuffixLen;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                        entryIdx++;
+                        continue;
+                    }
+                    dfaStack[shared + 1] = s1;
+                    dfaStack[shared + 2] = s2;
+                    s = s2;
+                    int reached = shared + 2;
+                    for (int j = 2; j < suffixLen; j++)
+                    {
+                        byte bj = arr[ep + j];
+                        int ns = bj >= 0 ? ascii[(s << 7) | bj] : liveTable.stepLive1(s, bj & 0xFF);
+                        if (ns == 0)
+                            break;
+                        reached++;
+                        dfaStack[reached] = ns;
+                        s = ns;
+                    }
+                    liveDepth = reached;
+                    if (reached == remTotal && accept1[s])
+                    {
+                        emitPathMatchArr(arr, leaf, entryIdx, prefixCopied, state, visitor, filePath);
+                        prefixCopied = true;
+                    }
+                }
+                else
+                {
+                    int reached = shared;
+                    if (suffixLen == 1)
+                    {
+                        byte b0 = arr[ep];
+                        int s1 = b0 >= 0 ? ascii[(s << 7) | b0] : liveTable.stepLive1(s, b0 & 0xFF);
+                        if (s1 != 0)
+                        {
+                            dfaStack[++reached] = s1;
+                            s = s1;
+                        }
+                    }
+                    liveDepth = reached;
+                    if (reached == remTotal && accept1[s])
+                    {
+                        emitPathMatchArr(arr, leaf, entryIdx, prefixCopied, state, visitor, filePath);
+                        prefixCopied = true;
+                    }
+                }
+            }
+            entryIdx++;
+        }
+    }
+
+    private static int firstByteOfPathRestartArr(byte[] arr, ParsedLeaf leaf, int restartIdx, String filePath) throws CorruptIndexException
+    {
+        int p = leaf.restartPosArr(arr, restartIdx, filePath);
+        if (p >= leaf.secAEnd)
+            throw new CorruptIndexException("Truncated string leaf restart entry", filePath);
+        int hdr = arr[p++] & 0xFF;
+        if ((hdr >>> 4) != 0)
+            throw new CorruptIndexException("Invalid non-zero shared prefix at string leaf restart", filePath);
+        int suffixLen = hdr & 0x0F;
+        if (suffixLen == 15)
+        {
+            int ext = readVIntArr(arr, p, leaf.secAEnd, filePath);
+            p += unsignedVIntSizeArr(arr, p);
+            if (ext < 0 || ext > leaf.secAEnd - p - 15)
+                throw new CorruptIndexException("Invalid string leaf suffix length", filePath);
+            suffixLen = 15 + ext;
+        }
+        if (suffixLen == 0)
+            return Integer.MAX_VALUE;
+        if (p >= leaf.secAEnd)
+            throw new CorruptIndexException("Invalid string leaf suffix length " + suffixLen, filePath);
+        return arr[p] & 0xFF;
+    }
+
+    private static int firstTwoBytesOfRestartArr(byte[] arr, ParsedLeaf leaf, int restartIdx, String filePath) throws CorruptIndexException
+    {
+        int p = leaf.restartPosArr(arr, restartIdx, filePath);
+        if (p >= leaf.secAEnd)
+            throw new CorruptIndexException("Truncated string leaf restart entry", filePath);
+        int hdr = arr[p++] & 0xFF;
+        if ((hdr >>> 4) != 0)
+            throw new CorruptIndexException("Invalid non-zero shared prefix at string leaf restart", filePath);
+        int suffixLen = hdr & 0x0F;
+        if (suffixLen == 15)
+        {
+            int ext = readVIntArr(arr, p, leaf.secAEnd, filePath);
+            p += unsignedVIntSizeArr(arr, p);
+            if (ext < 0 || ext > leaf.secAEnd - p - 15)
+                throw new CorruptIndexException("Invalid string leaf suffix length", filePath);
+            suffixLen = 15 + ext;
+        }
+        if (suffixLen >= 2)
+        {
+            if (p + 2 > leaf.secAEnd)
+                throw new CorruptIndexException("Invalid string leaf suffix length " + suffixLen, filePath);
+            return ByteArrayUtil.getShort(arr, p) & 0xFFFF;
+        }
+        if (suffixLen == 1)
+        {
+            if (p >= leaf.secAEnd)
+                throw new CorruptIndexException("Invalid string leaf suffix length 1", filePath);
+            return (arr[p] & 0xFF) << 8;
+        }
+        return Integer.MAX_VALUE;
+    }
+
+    private static void emitPathMatchArr(byte[] arr,
+                                         ParsedLeaf leaf,
+                                         int entryIdx,
+                                         boolean prefixCopied,
+                                         ScanState state,
+                                         PathEntryVisitor visitor,
+                                         String filePath) throws IOException
+    {
+        if (!prefixCopied)
+        {
+            state.ensureTermBufCapacity(leaf.blockPrefixLen + 64);
+            System.arraycopy(arr, leaf.blockPrefixOff, state.termBuf, 0, leaf.blockPrefixLen);
+        }
+        int totalLen = decodeEntryIntoTermBufArr(arr, leaf, entryIdx, state, filePath);
+        visitor.visit(state.termBuf, totalLen, entryIdx);
+    }
+
+    private static int decodeEntryIntoTermBufArr(byte[] arr, ParsedLeaf leaf, int targetIdx, ScanState state, String filePath) throws CorruptIndexException
+    {
+        int bpl = leaf.blockPrefixLen;
+        int bucket = targetIdx >>> 3;
+        int pos = leaf.restartPosArr(arr, bucket, filePath);
+        int startIdx = bucket << 3;
+        int prevRem = 0;
+        int totalLen = bpl;
+        for (int idx = startIdx; idx <= targetIdx; idx++)
+        {
+            pos = idx == startIdx ? leaf.decodeRestartEntryArr(arr, pos, filePath) : leaf.decodeEntryArr(arr, pos, filePath);
+            int shared = leaf.entryShared;
+            int suffixLen = leaf.entrySuffixLen;
+            if (shared > prevRem)
+                throw new CorruptIndexException("Invalid string leaf entry lengths", filePath);
+            int remTotal = shared + suffixLen;
+            totalLen = checkKeyLen(bpl, remTotal, filePath);
+            prevRem = remTotal;
+            state.ensureTermBufCapacity(totalLen);
+            if (suffixLen > 0)
+                System.arraycopy(arr, leaf.entrySuffixOff, state.termBuf, bpl + shared, suffixLen);
+        }
+        return totalLen;
     }
 
     /**
@@ -1153,7 +2021,11 @@ public final class V10StringLeafBlock
 
         while (entryIdx < toIdx)
         {
-            pos = leaf.decodeEntryArr(arr, pos, filePath);
+            if ((entryIdx & (RESTART_INTERVAL - 1)) == 0)
+                prevRem = 0;
+            pos = (entryIdx & (RESTART_INTERVAL - 1)) == 0
+                  ? leaf.decodeRestartEntryArr(arr, pos, filePath)
+                  : leaf.decodeEntryArr(arr, pos, filePath);
             int shared = leaf.entryShared;
             int suffixLen = leaf.entrySuffixLen;
             if (shared > prevRem)
@@ -1526,6 +2398,123 @@ public final class V10StringLeafBlock
 
         private byte[] matchedTerm;
         private int matchedEntryIdx = -1;
+        private int curTermLen = 0;
+
+        /**
+         * Resets this cursor for zero-allocation forward iteration starting directly on {@code fromIdx}.
+         * After returning, {@link #hasCurrent()} is {@code true} iff {@code fromIdx < entryCount}, and
+         * {@link #currentBuffer()} / {@link #currentLength()} expose the reconstructed key without copying.
+         */
+        public void reset(ByteBuffer secA, int secAOff, int secALen, int entryCount, int flags,
+                          int fromIdx, String filePath) throws CorruptIndexException
+        {
+            this.buf = secA;
+            this.entryCount = entryCount;
+            this.fromIdx = fromIdx;
+            this.toIdx = entryCount;
+            this.ascending = true;
+            this.filePath = filePath;
+            this.matchedTerm = null;
+            this.matchedEntryIdx = -1;
+            this.curTermLen = 0;
+            if (fromIdx >= entryCount || entryCount == 0)
+            {
+                this.curIdx = entryCount;
+                return;
+            }
+
+            leaf.parse(secA, secAOff, secALen, entryCount, flags, filePath);
+            if (keyBuf.length < leaf.blockPrefixLen)
+                keyBuf = new byte[Math.max(leaf.blockPrefixLen, keyBuf.length * 2)];
+            if (leaf.blockPrefixLen > 0)
+                FastByteOperations.copy(secA, leaf.blockPrefixOff, keyBuf, 0, leaf.blockPrefixLen);
+
+            int restartIdx = fromIdx >>> 3;
+            int idx = restartIdx << 3;
+            curPos = leaf.decodeRestartEntry(secA, leaf.restartPos(secA, restartIdx, filePath), filePath);
+            prevRemLen = leaf.entrySuffixLen;
+            curTermLen = checkKeyLen(leaf.blockPrefixLen, prevRemLen, filePath);
+            if (keyBuf.length < curTermLen)
+                keyBuf = Arrays.copyOf(keyBuf, Math.max(curTermLen, keyBuf.length * 2));
+            if (leaf.entrySuffixLen > 0)
+                FastByteOperations.copy(secA, leaf.entrySuffixOff, keyBuf, leaf.blockPrefixLen, leaf.entrySuffixLen);
+            idx++;
+            while (idx <= fromIdx)
+            {
+                curPos = leaf.decodeEntry(secA, curPos, filePath);
+                if (leaf.entryShared < 0 || leaf.entryShared > prevRemLen)
+                    throw new CorruptIndexException("Invalid string leaf shared length", filePath);
+                prevRemLen = leaf.entryShared + leaf.entrySuffixLen;
+                int prefixLen = leaf.blockPrefixLen + leaf.entryShared;
+                curTermLen = checkKeyLen(prefixLen, leaf.entrySuffixLen, filePath);
+                if (keyBuf.length < curTermLen)
+                    keyBuf = Arrays.copyOf(keyBuf, Math.max(curTermLen, keyBuf.length * 2));
+                if (leaf.entrySuffixLen > 0)
+                    FastByteOperations.copy(secA, leaf.entrySuffixOff, keyBuf, prefixLen, leaf.entrySuffixLen);
+                idx++;
+            }
+            this.matchedEntryIdx = fromIdx;
+            this.curIdx = fromIdx + 1;
+        }
+
+        public boolean hasCurrent()
+        {
+            return matchedEntryIdx >= 0 && matchedEntryIdx < toIdx;
+        }
+
+        /**
+         * Advances one entry forward in zero-allocation mode, updating {@link #currentBuffer()},
+         * {@link #currentLength()}, and {@link #currentEntryIdx()}.
+         */
+        public boolean next() throws CorruptIndexException
+        {
+            if (curIdx >= toIdx)
+            {
+                matchedEntryIdx = toIdx;
+                return false;
+            }
+            int idx = curIdx++;
+            if ((idx & (RESTART_INTERVAL - 1)) == 0)
+            {
+                curPos = leaf.decodeRestartEntry(buf, curPos, filePath);
+                prevRemLen = leaf.entrySuffixLen;
+                curTermLen = checkKeyLen(leaf.blockPrefixLen, prevRemLen, filePath);
+                if (keyBuf.length < curTermLen)
+                    keyBuf = Arrays.copyOf(keyBuf, Math.max(curTermLen, keyBuf.length * 2));
+                if (leaf.entrySuffixLen > 0)
+                    FastByteOperations.copy(buf, leaf.entrySuffixOff, keyBuf, leaf.blockPrefixLen, leaf.entrySuffixLen);
+            }
+            else
+            {
+                curPos = leaf.decodeEntry(buf, curPos, filePath);
+                if (leaf.entryShared < 0 || leaf.entryShared > prevRemLen)
+                    throw new CorruptIndexException("Invalid string leaf shared length", filePath);
+                prevRemLen = leaf.entryShared + leaf.entrySuffixLen;
+                int prefixLen = leaf.blockPrefixLen + leaf.entryShared;
+                curTermLen = checkKeyLen(prefixLen, leaf.entrySuffixLen, filePath);
+                if (keyBuf.length < curTermLen)
+                    keyBuf = Arrays.copyOf(keyBuf, Math.max(curTermLen, keyBuf.length * 2));
+                if (leaf.entrySuffixLen > 0)
+                    FastByteOperations.copy(buf, leaf.entrySuffixOff, keyBuf, prefixLen, leaf.entrySuffixLen);
+            }
+            matchedEntryIdx = idx;
+            return true;
+        }
+
+        public void clear()
+        {
+            buf = null;
+        }
+
+        public byte[] currentBuffer()
+        {
+            return keyBuf;
+        }
+
+        public int currentLength()
+        {
+            return curTermLen;
+        }
 
         public void reset(ByteBuffer secA, int secAOff, int secALen, int entryCount, int flags,
                           int fromIdx, int toIdx, boolean ascending, String filePath) throws CorruptIndexException

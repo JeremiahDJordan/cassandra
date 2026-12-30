@@ -71,9 +71,11 @@ import org.apache.cassandra.index.sai.disk.v10.dict.V10BlockCodec;
 import org.apache.cassandra.index.sai.disk.v10.dict.V10DictionaryReader;
 import org.apache.cassandra.index.sai.disk.v10.dict.V10DictionaryWriter;
 import org.apache.cassandra.index.sai.disk.v10.dict.V10PageCursor;
+import org.apache.cassandra.index.sai.disk.v10.dict.V10PageSource;
 import org.apache.cassandra.index.sai.disk.v10.dict.V10SectionB;
 import org.apache.cassandra.index.sai.disk.v10.dict.V10SegmentMeta;
 import org.apache.cassandra.index.sai.disk.v10.dict.V10StringLeafBlock;
+import org.apache.cassandra.index.sai.disk.v10.dict.V10UpperTrie;
 import org.apache.cassandra.index.sai.disk.v10.postings.V10Bm25Impacts;
 import org.apache.cassandra.index.sai.disk.v10.postings.V10PositionsCodec;
 import org.apache.cassandra.index.sai.disk.v10.postings.V10PostingList;
@@ -110,10 +112,16 @@ import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.bytecomparable.ByteSourceInverse;
 import org.apache.cassandra.utils.vint.VIntCoding;
 import org.apache.lucene.index.CorruptIndexException;
-import org.apache.lucene.util.automaton.Automata;
+import org.apache.lucene.store.ByteBuffersDataOutput;
+import org.apache.lucene.store.ByteBuffersIndexOutput;
 import org.apache.lucene.util.BitSet;
+import org.apache.lucene.util.FixedBitSet;
 import org.apache.lucene.util.SparseFixedBitSet;
+import org.apache.lucene.util.automaton.Automata;
+import org.apache.lucene.util.automaton.ByteRunAutomaton;
 import org.apache.lucene.util.automaton.CompiledAutomaton;
+import org.apache.lucene.util.automaton.Operations;
+import org.apache.lucene.util.automaton.RegExp;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -3629,6 +3637,564 @@ public class V10DictionaryTest
             assertThat(sing.nextPosition()).isEqualTo(-1);
             assertThatThrownBy(sing::positions).isInstanceOf(IllegalStateException.class);
         }
+    }
+
+    /** In-memory 4 KiB page-oriented {@link V10PageSource} for standalone writer and walk tests. */
+    private static final class ArrayPageSource implements V10PageSource
+    {
+        private final byte[] bytes;
+        private final String path;
+        private final int pageSize;
+        private final AtomicInteger pageLoads;
+        private ByteBuffer loadedPage;
+        private long loadedPageStart = -1L;
+
+        ArrayPageSource(byte[] bytes, String path, int pageSize, AtomicInteger pageLoads)
+        {
+            this.bytes = bytes;
+            this.path = path;
+            this.pageSize = pageSize;
+            this.pageLoads = pageLoads;
+        }
+
+        @Override
+        public int pageSize()
+        {
+            return pageSize;
+        }
+
+        @Override
+        public int loadedOffset(long place, int length)
+        {
+            if (loadedPage == null || place < loadedPageStart)
+                return -1;
+            long end = loadedPageStart + loadedPage.limit();
+            if (place + length > end)
+                return -1;
+            return (int) (place - loadedPageStart);
+        }
+
+        @Override
+        public int contiguousOffset(long place, int length) throws IOException
+        {
+            if (place < 0L || length < 0 || place + length > bytes.length)
+                throw new IOException("Read past EOF at " + place);
+            long pageStart = (place / pageSize) * pageSize;
+            int pageLen = (int) Math.min(pageSize, bytes.length - pageStart);
+            if (loadedPage == null || loadedPageStart != pageStart)
+            {
+                pageLoads.incrementAndGet();
+                loadedPage = ByteBuffer.wrap(bytes, (int) pageStart, pageLen).slice().order(ByteOrder.BIG_ENDIAN);
+                loadedPageStart = pageStart;
+            }
+            int rel = (int) (place - pageStart);
+            return rel + length <= pageLen ? rel : -1;
+        }
+
+        @Override
+        public ByteBuffer bigEndianPage()
+        {
+            return loadedPage;
+        }
+
+        @Override
+        public int pageRemaining(long place)
+        {
+            if (loadedPage == null || place < loadedPageStart)
+                return 0;
+            return Math.max(0, loadedPage.limit() - (int) (place - loadedPageStart));
+        }
+
+        @Override
+        public long length()
+        {
+            return bytes.length;
+        }
+
+        @Override
+        public String filePath()
+        {
+            return path;
+        }
+
+        @Override
+        public void readBytes(long place, byte[] dst, int dstOff, int length) throws IOException
+        {
+            if (place < 0L || length < 0 || place + length > bytes.length)
+                throw new IOException("Read past EOF at " + place);
+            long pos = place;
+            int rem = length;
+            int off = dstOff;
+            while (rem > 0)
+            {
+                int rel = contiguousOffset(pos, 1);
+                int take = Math.min(rem, pageRemaining(pos));
+                System.arraycopy(bytes, (int) (loadedPageStart + rel), dst, off, take);
+                pos += take;
+                off += take;
+                rem -= take;
+            }
+        }
+
+        @Override
+        public V10PageSource clone()
+        {
+            return new ArrayPageSource(bytes, path, pageSize, pageLoads);
+        }
+
+        @Override
+        public void release()
+        {
+            loadedPage = null;
+            loadedPageStart = -1L;
+        }
+    }
+
+    private static byte[] pathKey(int path, String word)
+    {
+        byte[] w = word.getBytes(StandardCharsets.UTF_8);
+        byte[] k = new byte[2 + w.length];
+        k[0] = (byte) (path >>> 8);
+        k[1] = (byte) path;
+        System.arraycopy(w, 0, k, 2, w.length);
+        return k;
+    }
+
+    @Test
+    public void testStandaloneOutputsFinishBlocksMixedPathsAndReaderLimits() throws IOException
+    {
+        // Only freq-1 singletons carry positions alongside non-position terms, so the positions supplier stays unused.
+        ByteBuffersDataOutput singWordsBuf = new ByteBuffersDataOutput();
+        ByteBuffersDataOutput singRowsBuf = new ByteBuffersDataOutput();
+        ByteBuffersIndexOutput singWordsOut = new ByteBuffersIndexOutput(singWordsBuf, "sing.words", "sing.words");
+        ByteBuffersIndexOutput singRowsOut = new ByteBuffersIndexOutput(singRowsBuf, "sing.rows", "sing.rows");
+        singWordsOut.writeLong(0L);
+        singWordsOut.writeLong(0L);
+        singRowsOut.writeLong(0L);
+        singRowsOut.writeLong(0L);
+        AtomicInteger posSupplierCalls = new AtomicInteger();
+
+        V10DictionaryWriter.StandaloneResult singResult;
+        try (V10DictionaryWriter writer = V10DictionaryWriter.forOutputs(singWordsOut, singRowsOut, () -> {
+            posSupplierCalls.incrementAndGet();
+            return new ByteBuffersIndexOutput(new ByteBuffersDataOutput(), "sing.pos", "sing.pos");
+        }, true))
+        {
+            writer.setMaxInlineRows(128);
+            byte[] k0 = pathKey(0, "alpha");
+            writer.addTerm(k0, 0, k0.length, new int[]{ 7 }, new int[]{ 1 }, 1);
+            byte[] k1 = pathKey(1, "beta");
+            byte[] p0 = new byte[1];
+            V10PositionsCodec.writeLeb128(0, p0, 0);
+            writer.addTerm(k1, 0, k1.length, new int[]{ 11 }, new int[]{ 1 }, 1, p0, new int[]{ 0 }, new int[]{ 1 });
+            byte[] k2 = pathKey(1, "gamma");
+            byte[] pBig = new byte[5];
+            int pBigLen = V10PositionsCodec.writeLeb128(25_000_000, pBig, 0);
+            writer.addTerm(k2, 0, k2.length, new int[]{ 19 }, new int[]{ 1 }, 1, pBig, new int[]{ 0 }, new int[]{ pBigLen });
+            // complete() must be refused on standalone writers.
+            assertThatThrownBy(writer::complete).isInstanceOf(IllegalStateException.class);
+            singResult = writer.finishBlocks();
+        }
+        assertThat(posSupplierCalls.get()).isZero();
+        assertThat(singResult.hasExternalPositions).isFalse();
+        assertThat(singResult.blocksStart).isEqualTo(16L);
+        assertThat(singResult.numBlocks).isEqualTo(1);
+        assertThat(singResult.termCount).isEqualTo(3L);
+
+        ArrayPageSource singWordsSrc = new ArrayPageSource(singWordsBuf.toArrayCopy(), "sing.words", 4096, new AtomicInteger());
+        ArrayPageSource singRowsSrc = new ArrayPageSource(singRowsBuf.toArrayCopy(), "sing.rows", 4096, new AtomicInteger());
+        V10PageCursor singCursor = new V10PageCursor(singWordsSrc);
+        try (V10BlockCodec.BlockView view = new V10BlockCodec.BlockView())
+        {
+            // maxLeafEntries < actual entryCount must fail before array sizing.
+            assertThatThrownBy(() -> V10BlockCodec.readSectionAOnly(singCursor, singResult.blocksStart, singResult.blocksEnd, null, 2, view))
+                .isInstanceOf(CorruptIndexException.class);
+
+            V10BlockCodec.readSectionAOnly(singCursor, singResult.blocksStart, singResult.blocksEnd, null, 128, view);
+            V10BlockCodec.ensureSectionBLoaded(singCursor, singResult.blocksStart, view);
+            V10SectionB.Entry e0 = V10SectionB.readEntry(view.secBBuf, view.secBOff, view.secBLen, view.entryCount, view.flags, 0, 128, "sing.words");
+            V10SectionB.Entry e1 = V10SectionB.readEntry(view.secBBuf, view.secBOff, view.secBLen, view.entryCount, view.flags, 1, 128, "sing.words");
+            V10SectionB.Entry e2 = V10SectionB.readEntry(view.secBBuf, view.secBOff, view.secBLen, view.entryCount, view.flags, 2, 128, "sing.words");
+            assertThat(e0.hasPositions).isFalse();
+            assertThat(e1.hasPositions).isTrue();
+            assertThat(e1.singletonPosition).isZero();
+            assertThat(e2.hasPositions).isTrue();
+            assertThat(e2.singletonPosition).isEqualTo(25_000_000);
+            try (V10PostingList pl1 = V10PostingList.open(e1, singRowsSrc, true);
+                 V10PostingList pl2 = V10PostingList.open(e2, singRowsSrc, true))
+            {
+                assertThat(pl1.nextPosting()).isEqualTo(11);
+                assertThat(pl1.positions()).containsExactly(0);
+                assertThat(pl2.nextPosting()).isEqualTo(19);
+                assertThat(pl2.positions()).containsExactly(25_000_000);
+            }
+        }
+
+        // Multi-block standalone dictionary with mixed-path positions (path 0 without positions and path 1 with
+        // freq-1 singletons, inline df=12, and external df=300), caller headers, separate tree output, and reader helpers.
+        ByteBuffersDataOutput wordsBuf = new ByteBuffersDataOutput();
+        ByteBuffersDataOutput rowsBuf = new ByteBuffersDataOutput();
+        ByteBuffersDataOutput posBuf = new ByteBuffersDataOutput();
+        ByteBuffersDataOutput treeBuf = new ByteBuffersDataOutput();
+        ByteBuffersIndexOutput wordsOut = new ByteBuffersIndexOutput(wordsBuf, "mix.words", "mix.words");
+        ByteBuffersIndexOutput rowsOut = new ByteBuffersIndexOutput(rowsBuf, "mix.rows", "mix.rows");
+        ByteBuffersIndexOutput treeOut = new ByteBuffersIndexOutput(treeBuf, "mix.tree", "mix.tree");
+        wordsOut.writeLong(0x54584A4100000001L);
+        wordsOut.writeLong(0L);
+        rowsOut.writeLong(0x54584A4100000001L);
+        rowsOut.writeLong(0L);
+
+        byte[] norms = new byte[4096];
+        Arrays.fill(norms, V10Bm25Impacts.encodeNorm(32));
+        AtomicInteger extPosOpens = new AtomicInteger();
+
+        int numTermsPerPath = 180;
+        List<byte[]> allKeys = new ArrayList<>();
+        V10DictionaryWriter.StandaloneResult res;
+        try (V10DictionaryWriter writer = V10DictionaryWriter.forOutputs(wordsOut, rowsOut, () -> {
+            extPosOpens.incrementAndGet();
+            ByteBuffersIndexOutput out = new ByteBuffersIndexOutput(posBuf, "mix.pos", "mix.pos");
+            out.writeLong(0x54584A4100000001L);
+            out.writeLong(0L);
+            return out;
+        }, true);
+             DataOutputBuffer enc = new DataOutputBuffer(1024))
+        {
+            writer.setMaxInlineRows(128);
+            writer.setEncodedDocLengths(norms);
+            for (int path = 0; path < 2; path++)
+            {
+                boolean withPos = (path == 1);
+                for (int i = 0; i < numTermsPerPath; i++)
+                {
+                    byte[] k = pathKey(path, String.format("term_%04d", i));
+                    allKeys.add(k);
+                    int count = (i % 60 == 0) ? 300 : ((i % 5 == 0) ? 12 : 1);
+                    int[] r = new int[count];
+                    int[] f = new int[count];
+                    int[] pOff = new int[count];
+                    int[] pLen = new int[count];
+                    enc.clear();
+                    for (int j = 0; j < count; j++)
+                    {
+                        r[j] = j * 3 + (i & 1);
+                        f[j] = (count == 1) ? 1 : (1 + (j % 3));
+                        if (withPos)
+                        {
+                            int[] positions = new int[f[j]];
+                            for (int p = 0; p < f[j]; p++)
+                                positions[p] = p * 7 + (i % 13);
+                            pOff[j] = enc.getLength();
+                            pLen[j] = V10PositionsCodec.encodePositions(positions, 0, f[j], enc);
+                        }
+                    }
+                    if (withPos)
+                        writer.addTerm(k, 0, k.length, r, f, count, enc.getData(), pOff, pLen);
+                    else
+                        writer.addTerm(k, 0, k.length, r, f, count);
+                }
+            }
+            res = writer.finishBlocks(treeOut);
+        }
+        assertThat(extPosOpens.get()).isEqualTo(1);
+        assertThat(res.hasExternalPositions).isTrue();
+        assertThat(res.numBlocks).isGreaterThan(1);
+        assertThat(res.trieRoot).isGreaterThanOrEqualTo(0L);
+        assertThat(res.positionsStartOffset).isEqualTo(16L);
+        assertThat(res.positionsLength).isGreaterThan(0L);
+
+        ArrayPageSource wordsSrc = new ArrayPageSource(wordsBuf.toArrayCopy(), "mix.words", 4096, new AtomicInteger());
+        ArrayPageSource rowsSrc = new ArrayPageSource(rowsBuf.toArrayCopy(), "mix.rows", 4096, new AtomicInteger());
+        ArrayPageSource posSrc = new ArrayPageSource(posBuf.toArrayCopy(), "mix.pos", 4096, new AtomicInteger());
+        ArrayPageSource treeSrc = new ArrayPageSource(treeBuf.toArrayCopy(), "mix.tree", 4096, new AtomicInteger());
+
+        V10PageCursor treeCursor = new V10PageCursor(treeSrc);
+        V10UpperTrie.BlockLocation loc = new V10UpperTrie.BlockLocation();
+        V10PageCursor wordsCursor = new V10PageCursor(wordsSrc);
+        V10StringLeafBlock.BlockBounds bounds = new V10StringLeafBlock.BlockBounds();
+        V10StringLeafBlock.TermCursor termCursor = new V10StringLeafBlock.TermCursor();
+
+        try (V10BlockCodec.BlockView view = new V10BlockCodec.BlockView())
+        {
+            // Verify static V10UpperTrie.floor, readBounds, search, readDocFreq, readEntry, mayMatch, and non-phrase vs phrase reads.
+            for (int path = 0; path < 2; path++)
+            {
+                for (int i : new int[]{ 0, 5, 17, 60, 120, 179 })
+                {
+                    byte[] k = pathKey(path, String.format("term_%04d", i));
+                    V10UpperTrie.floor(treeCursor, res.trieRoot, false, k, 0, k.length, loc);
+                    long blockStart = loc.relOffset;
+                    V10BlockCodec.readSectionAOnly(wordsCursor, blockStart, res.blocksEnd, null, 128, view);
+                    V10StringLeafBlock.readBounds(view.secABuf, view.secAOff, view.secALen, view.entryCount, view.flags, bounds, "mix.words");
+                    assertThat(Arrays.compareUnsigned(bounds.firstKey, 0, bounds.firstKeyLen, k, 0, k.length)).isLessThanOrEqualTo(0);
+                    assertThat(Arrays.compareUnsigned(bounds.lastKey, 0, bounds.lastKeyLen, k, 0, k.length)).isGreaterThanOrEqualTo(0);
+
+                    int idx = V10StringLeafBlock.search(view.secABuf, view.secAOff, view.secALen, view.entryCount, view.flags, k, 0, k.length, "mix.words");
+                    assertThat(idx).isGreaterThanOrEqualTo(0);
+                    V10BlockCodec.ensureSectionBLoaded(wordsCursor, blockStart, view);
+
+                    int expectedCount = (i % 60 == 0) ? 300 : ((i % 5 == 0) ? 12 : 1);
+                    assertThat(V10SectionB.readDocFreq(view.secBBuf, view.secBOff, view.secBLen, view.entryCount, view.flags, idx, 128, "mix.words"))
+                        .isEqualTo(expectedCount);
+                    if (expectedCount == 12)
+                    {
+                        // Reader maxInlineRows limit rejects inline lists exceeding the cap before allocating.
+                        assertThatThrownBy(() -> V10SectionB.readEntry(view.secBBuf, view.secBOff, view.secBLen, view.entryCount, view.flags, idx, 8, "mix.words"))
+                            .isInstanceOf(CorruptIndexException.class);
+                    }
+                    V10SectionB.Entry entry = V10SectionB.readEntry(view.secBBuf, view.secBOff, view.secBLen, view.entryCount, view.flags, idx, 128, "mix.words");
+                    assertThat(entry.docFreq).isEqualTo(expectedCount);
+                    assertThat(entry.hasPositions).isEqualTo(path == 1);
+
+                    FixedBitSet matchBit = new FixedBitSet(1000);
+                    matchBit.set((i & 1));
+                    assertThat(entry.mayMatch(matchBit, "mix.words")).isTrue();
+
+                    // Non-phrase open WITHOUT positionsSource succeeds even on position-bearing external & inline entries.
+                    try (V10PostingList noPosList = V10PostingList.open(entry, rowsSrc, true))
+                    {
+                        for (int j = 0; j < expectedCount; j++)
+                        {
+                            assertThat(noPosList.nextPosting()).isEqualTo(j * 3 + (i & 1));
+                            assertThat(noPosList.frequencyChecked()).isEqualTo(expectedCount == 1 ? 1 : (1 + (j % 3)));
+                        }
+                        assertThat(noPosList.nextPosting()).isEqualTo(PostingList.END_OF_STREAM);
+                    }
+
+                    // Phrase open WITH positionsSource reads exact positions and exposes positionBlockRange for multi-occ entries.
+                    if (path == 1)
+                    {
+                        try (V10PostingList posList = V10PostingList.open(entry, rowsSrc, posSrc, "mix.pos", true, 128))
+                        {
+                            long[] range = new long[2];
+                            for (int j = 0; j < expectedCount; j++)
+                            {
+                                assertThat(posList.nextPosting()).isEqualTo(j * 3 + (i & 1));
+                                if (j == 0)
+                                    assertThat(posList.positionBlockRange(range)).isEqualTo(expectedCount > 1);
+                                int f = expectedCount == 1 ? 1 : (1 + (j % 3));
+                                int[] got = posList.positions();
+                                assertThat(got).hasSize(f);
+                                for (int p = 0; p < f; p++)
+                                    assertThat(got[p]).isEqualTo(p * 7 + (i % 13));
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Verify zero-allocation forward TermCursor walks every key across all leaf blocks in exact order.
+            int seen = 0;
+            long blk = res.blocksStart;
+            while (blk < res.blocksEnd)
+            {
+                V10BlockCodec.readSectionAOnly(wordsCursor, blk, res.blocksEnd, null, 128, view);
+                termCursor.reset(view.secABuf, view.secAOff, view.secALen, view.entryCount, view.flags, 0, "mix.words");
+                while (termCursor.hasCurrent())
+                {
+                    byte[] expected = allKeys.get(seen++);
+                    assertThat(Arrays.copyOf(termCursor.currentBuffer(), termCursor.currentLength())).isEqualTo(expected);
+                    if (!termCursor.next())
+                        break;
+                }
+                termCursor.clear();
+                blk = view.nextBlockStart;
+            }
+            assertThat(seen).isEqualTo(allKeys.size());
+        }
+        treeCursor.release();
+    }
+
+    @Test
+    public void testStepLimitedPathAutomatonWalkAndLeafScan() throws IOException
+    {
+        ByteBuffersDataOutput wordsBuf = new ByteBuffersDataOutput();
+        ByteBuffersDataOutput rowsBuf = new ByteBuffersDataOutput();
+        ByteBuffersDataOutput treeBuf = new ByteBuffersDataOutput();
+        ByteBuffersIndexOutput wordsOut = new ByteBuffersIndexOutput(wordsBuf, "pat.words", "pat.words");
+        ByteBuffersIndexOutput rowsOut = new ByteBuffersIndexOutput(rowsBuf, "pat.rows", "pat.rows");
+        ByteBuffersIndexOutput treeOut = new ByteBuffersIndexOutput(treeBuf, "pat.tree", "pat.tree");
+
+        List<String> path1Words = new ArrayList<>();
+        V10DictionaryWriter.StandaloneResult res;
+        try (V10DictionaryWriter writer = V10DictionaryWriter.forOutputs(wordsOut, rowsOut, null, true))
+        {
+            writer.setMaxInlineRows(128);
+            for (int path = 0; path < 3; path++)
+            {
+                for (int i = 0; i < 600; i++)
+                {
+                    String w = String.format("w%02d_%03d_%s", i / 20, i, (i % 7 == 0) ? "cat" : "dog");
+                    if (path == 1)
+                        path1Words.add(w);
+                    byte[] k = pathKey(path, w);
+                    writer.addTerm(k, 0, k.length, new int[]{ i }, new int[]{ 1 }, 1);
+                }
+            }
+            res = writer.finishBlocks(treeOut);
+        }
+        assertThat(res.numBlocks).isGreaterThan(10);
+
+        AtomicInteger treeLoads = new AtomicInteger();
+        ArrayPageSource wordsSrc = new ArrayPageSource(wordsBuf.toArrayCopy(), "pat.words", 4096, new AtomicInteger());
+        ArrayPageSource treeSrc = new ArrayPageSource(treeBuf.toArrayCopy(), "pat.tree", 4096, treeLoads);
+
+        ByteRunAutomaton dfa = new ByteRunAutomaton(Operations.determinize(new RegExp("w0[12]_.*cat").toAutomaton(), Operations.DEFAULT_DETERMINIZE_WORK_LIMIT));
+        V10UpperTrie.DfaLiveTable table = V10UpperTrie.DfaLiveTable.forAutomaton(dfa);
+        assertThat(table).isNotNull();
+        assertThat(table.isStartLive()).isTrue();
+
+        V10UpperTrie.BlockOffsetCollector blocks = new V10UpperTrie.BlockOffsetCollector();
+        boolean completed = V10UpperTrie.collectAutomatonBlocks(treeSrc.clone(), res.trieRoot, res.blocksEnd, res.numBlocks,
+                                                                1, new byte[]{ 'w', '0' }, table, nodes -> true, blocks);
+        assertThat(completed).isTrue();
+        assertThat(blocks.count).isGreaterThan(0);
+
+        // Scan collected blocks via both array-backed and direct ByteBuffer paths and compare against brute force.
+        List<String> expected = new ArrayList<>();
+        for (String w : path1Words)
+        {
+            byte[] wb = w.getBytes(StandardCharsets.UTF_8);
+            if (dfa.run(wb, 0, wb.length))
+                expected.add(w);
+        }
+        assertThat(expected).isNotEmpty();
+
+        V10StringLeafBlock.ScanState scanState = new V10StringLeafBlock.ScanState();
+        V10PageCursor wordsCursor = new V10PageCursor(wordsSrc);
+        for (boolean directBuf : new boolean[]{ false, true })
+        {
+            List<String> found = new ArrayList<>();
+            try (V10BlockCodec.BlockView view = new V10BlockCodec.BlockView())
+            {
+                for (int b = 0; b < blocks.count; b++)
+                {
+                    V10BlockCodec.readSectionAOnly(wordsCursor, blocks.offsets[b], res.blocksEnd, null, 128, view);
+                    ByteBuffer secA = view.secABuf;
+                    int secAOff = view.secAOff;
+                    if (directBuf)
+                    {
+                        ByteBuffer direct = ByteBuffer.allocateDirect(view.secALen).order(ByteOrder.BIG_ENDIAN);
+                        ByteBuffer dup = secA.duplicate();
+                        dup.position(secAOff).limit(secAOff + view.secALen);
+                        direct.put(dup);
+                        direct.flip();
+                        secA = direct;
+                        secAOff = 0;
+                    }
+                    V10StringLeafBlock.scanPathAutomaton(secA, secAOff, view.secALen, view.entryCount, view.flags,
+                                                         (byte) 0, (byte) 1, table, scanState,
+                                                         (termBuf, termLen, entryIdx) -> found.add(new String(termBuf, 2, termLen - 2, StandardCharsets.UTF_8)),
+                                                         "pat.words");
+                }
+            }
+            assertThat(found).isEqualTo(expected);
+        }
+
+        // Multi-page upper trie (1500 separators -> multiple 4 KiB pages & >256-node spendNodes checks).
+        int multiBlocks = 1500;
+        List<byte[]> multiSeps = new ArrayList<>(multiBlocks);
+        long[] multiStarts = new long[multiBlocks];
+        for (int i = 0; i < multiBlocks; i++)
+        {
+            multiSeps.add(i == 0 ? new byte[0] : pathKey(1, String.format("k_%04d_word_%04d", i, i)));
+            multiStarts[i] = (long) i * 128L;
+        }
+        long multiBlocksEnd = (long) multiBlocks * 128L;
+        ByteBuffersDataOutput multiTreeBuf = new ByteBuffersDataOutput();
+        ByteBuffersIndexOutput multiTreeOut = new ByteBuffersIndexOutput(multiTreeBuf, "multi.tree", "multi.tree");
+        long multiRoot = V10UpperTrie.write(multiTreeOut, multiSeps, multiStarts, multiBlocks);
+        byte[] multiTreeBytes = multiTreeBuf.toArrayCopy();
+        assertThat(multiTreeBytes.length).isGreaterThan(4096 * 3);
+
+        ByteRunAutomaton wideDfa = new ByteRunAutomaton(Operations.determinize(new RegExp(".*").toAutomaton(), Operations.DEFAULT_DETERMINIZE_WORK_LIMIT));
+        V10UpperTrie.DfaLiveTable wideTable = V10UpperTrie.DfaLiveTable.forAutomaton(wideDfa);
+
+        // Stop on the 2nd spendNodes check -> partial results emitted before stop and 0 page loads afterward.
+        AtomicInteger multiLoads = new AtomicInteger();
+        ArrayPageSource multiTreeSrc = new ArrayPageSource(multiTreeBytes, "multi.tree", 4096, multiLoads);
+        AtomicInteger spendCalls = new AtomicInteger();
+        AtomicInteger loadsAtStop = new AtomicInteger(-1);
+        V10UpperTrie.BlockOffsetCollector multiCollector = new V10UpperTrie.BlockOffsetCollector();
+        boolean stoppedMid = V10UpperTrie.collectAutomatonBlocks(multiTreeSrc.clone(), multiRoot, multiBlocksEnd, multiBlocks,
+                                                                 1, null, wideTable, nodes -> {
+                                                                     if (spendCalls.incrementAndGet() >= 2)
+                                                                     {
+                                                                         loadsAtStop.set(multiLoads.get());
+                                                                         return false;
+                                                                     }
+                                                                     return true;
+                                                                 }, multiCollector);
+        assertThat(stoppedMid).isFalse();
+        assertThat(spendCalls.get()).isEqualTo(2);
+        assertThat(multiCollector.count).isGreaterThan(0).isLessThan(multiBlocks);
+        assertThat(loadsAtStop.get()).isGreaterThan(0);
+        assertThat(multiLoads.get()).isEqualTo(loadsAtStop.get());
+
+        // Stop inside floorRel (deep 300-byte common prefix hits the 256-node spend check during floorRel).
+        byte[] deepPfx = new byte[300];
+        Arrays.fill(deepPfx, (byte) 'a');
+        List<byte[]> deepSeps = new ArrayList<>(2);
+        byte[] deep0 = new byte[2 + deepPfx.length + 1];
+        deep0[1] = 1;
+        System.arraycopy(deepPfx, 0, deep0, 2, deepPfx.length);
+        deep0[deep0.length - 1] = 'b';
+        byte[] deep1 = Arrays.copyOf(deep0, deep0.length);
+        deep1[deep1.length - 1] = 'c';
+        deepSeps.add(new byte[0]);
+        deepSeps.add(deep0);
+        deepSeps.add(deep1);
+        long[] deepStarts = new long[]{ 0L, 128L, 256L };
+        ByteBuffersDataOutput deepTreeBuf = new ByteBuffersDataOutput();
+        ByteBuffersIndexOutput deepTreeOut = new ByteBuffersIndexOutput(deepTreeBuf, "deep.tree", "deep.tree");
+        long deepRoot = V10UpperTrie.write(deepTreeOut, deepSeps, deepStarts, 3);
+        AtomicInteger deepLoads = new AtomicInteger();
+        AtomicInteger deepLoadsAtStop = new AtomicInteger(-1);
+        ArrayPageSource deepTreeSrc = new ArrayPageSource(deepTreeBuf.toArrayCopy(), "deep.tree", 4096, deepLoads);
+        V10UpperTrie.BlockOffsetCollector deepCollector = new V10UpperTrie.BlockOffsetCollector();
+        boolean stoppedFloor = V10UpperTrie.collectAutomatonBlocks(deepTreeSrc.clone(), deepRoot, 512L, 3,
+                                                                   1, deepPfx, wideTable, nodes -> {
+                                                                       deepLoadsAtStop.set(deepLoads.get());
+                                                                       return false;
+                                                                   }, deepCollector);
+        assertThat(stoppedFloor).isFalse();
+        assertThat(deepCollector.count).isZero();
+        assertThat(deepLoadsAtStop.get()).isGreaterThan(0);
+        assertThat(deepLoads.get()).isEqualTo(deepLoadsAtStop.get());
+
+        // Exceeding MAX_OFFSETS (4096) triggers fallbackSequential cleanly.
+        int fallbackBlocks = 4150;
+        List<byte[]> fbSeps = new ArrayList<>(fallbackBlocks);
+        long[] fbStarts = new long[fallbackBlocks];
+        for (int i = 0; i < fallbackBlocks; i++)
+        {
+            fbSeps.add(i == 0 ? new byte[0] : pathKey(1, String.format("fb_%05d", i)));
+            fbStarts[i] = (long) i * 64L;
+        }
+        ByteBuffersDataOutput fbTreeBuf = new ByteBuffersDataOutput();
+        ByteBuffersIndexOutput fbTreeOut = new ByteBuffersIndexOutput(fbTreeBuf, "fb.tree", "fb.tree");
+        long fbRoot = V10UpperTrie.write(fbTreeOut, fbSeps, fbStarts, fallbackBlocks);
+        ArrayPageSource fbTreeSrc = new ArrayPageSource(fbTreeBuf.toArrayCopy(), "fb.tree", 4096, new AtomicInteger());
+        V10UpperTrie.BlockOffsetCollector fbCollector = new V10UpperTrie.BlockOffsetCollector();
+        boolean fbCompleted = V10UpperTrie.collectAutomatonBlocks(fbTreeSrc.clone(), fbRoot, (long) fallbackBlocks * 64L, fallbackBlocks,
+                                                                  1, null, wideTable, nodes -> true, fbCollector);
+        assertThat(fbCompleted).isTrue();
+        assertThat(fbCollector.fallbackSequential).isTrue();
+        assertThat(fbCollector.count).isGreaterThan(0).isLessThan(fallbackBlocks);
+        assertThat(fbCollector.startRel).isLessThanOrEqualTo(fbCollector.endRel);
+
+        // Corrupt upper trie with reversed offsets (maxRel < minRel) throws CorruptIndexException.
+        List<byte[]> revSeps = Arrays.asList(new byte[0], pathKey(1, "a"), pathKey(1, "az"));
+        long[] revStarts = new long[]{ 0L, 512L, 128L };
+        ByteBuffersDataOutput revTreeBuf = new ByteBuffersDataOutput();
+        ByteBuffersIndexOutput revTreeOut = new ByteBuffersIndexOutput(revTreeBuf, "rev.tree", "rev.tree");
+        long revRoot = V10UpperTrie.write(revTreeOut, revSeps, revStarts, 3);
+        ArrayPageSource revTreeSrc = new ArrayPageSource(revTreeBuf.toArrayCopy(), "rev.tree", 4096, new AtomicInteger());
+        assertThatThrownBy(() -> V10UpperTrie.collectAutomatonBlocks(revTreeSrc.clone(), revRoot, 1024L, 3,
+                                                                     1, new byte[]{ 'a' }, wideTable, nodes -> true,
+                                                                     new V10UpperTrie.BlockOffsetCollector()))
+            .isInstanceOf(CorruptIndexException.class)
+            .hasMessageContaining("Invalid upper trie block offsets");
     }
 
     private static List<Integer> drainOrdered(CloseableIterator<RowIdWithByteComparable> it)
