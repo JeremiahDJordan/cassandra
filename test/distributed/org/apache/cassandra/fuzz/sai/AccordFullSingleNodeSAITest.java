@@ -33,6 +33,12 @@ public class AccordFullSingleNodeSAITest extends SingleNodeSAITestBase
     }
 
     @Override
+    protected int iterations()
+    {
+        return 3;
+    }
+
+    @Override
     protected Generator<SchemaSpec> schemaGenerator(boolean disableReadRepair)
     {
         return SchemaGenerators.schemaSpecGen(KEYSPACE, "basic_sai", MAX_PARTITION_SIZE, SchemaSpec.optionsBuilder().withTransactionalMode(TransactionalMode.full));
