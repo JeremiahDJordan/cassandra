@@ -103,7 +103,8 @@ final class PartsWithoutPlace
     }
 
     /**
-     * Those of a shard in memory, up to a row.
+     * Those of a shard in memory, up to a row. A search can use what a later one has found, which can be by a value that the view of the first one doesn't have yet. The table
+     * has that value then, so the read of the first one would reject the part as well.
      */
     static final class InMemory
     {
@@ -142,6 +143,17 @@ final class PartsWithoutPlace
     PartsWithoutPlace(@Nullable int[][] onDisk)
     {
         this.onDisk = onDisk;
+    }
+
+    /**
+     * @return how much memory those of the sstables take
+     */
+    long bytes()
+    {
+        long bounds = 0;
+        for (int i = 0; onDisk != null && i < onDisk.length; i++)
+            bounds += onDisk[i].length;
+        return Integer.BYTES * bounds;
     }
 
     synchronized InMemory inMemory(MemtableDocuments.Shard shard)

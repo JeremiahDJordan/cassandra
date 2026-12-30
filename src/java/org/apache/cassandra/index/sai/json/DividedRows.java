@@ -1018,6 +1018,8 @@ final class DividedRows
                 }
                 if (bounds > MAX_BOUNDS_WITHOUT_PLACE)
                     return null;
+                if ((rows & ROWS_BETWEEN_CHECKS - 1) == 0)
+                    work.hold(temporary, found, Integer.BYTES * bounds);
             }
             int[][] onDisk = new int[found.length][];
             for (int source = 0; source < found.length; source++)
@@ -1185,6 +1187,8 @@ final class DividedRows
         int[][] changed = parts == null ? null : changedInMemory(paths);
         if (changed == null)
             return null;
+        // a copy of them is made for the search
+        work.hold(this, parts, 2 * parts.bytes());
         int[][] searched = new int[view.segments().size()][];
         for (int source = 0; source < searched.length; source++)
             searched[source] = PartsWithoutPlace.without(view.segments().get(source).rowsIn(work), parts.onDisk[source], changed[source]);
