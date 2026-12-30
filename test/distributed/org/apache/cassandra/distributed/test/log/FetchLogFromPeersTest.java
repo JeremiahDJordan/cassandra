@@ -47,6 +47,11 @@ import org.apache.cassandra.tcm.Epoch;
 import org.apache.cassandra.tcm.log.LogState;
 import org.apache.cassandra.tcm.transformations.TriggerSnapshot;
 
+import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
+import static org.apache.cassandra.distributed.api.Feature.NETWORK;
+import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
+import static org.apache.cassandra.distributed.shared.AssertUtils.row;
+import static org.awaitility.Awaitility.await;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
@@ -65,6 +70,32 @@ public class FetchLogFromPeersTest extends TestBaseImpl
                 return 3;
         }
         throw new IllegalStateException();
+    }
+
+    /**
+     * A node that is far behind gets a snapshot of the cluster metadata, with a new table and a view on it at once.
+     */
+    @Test
+    public void testTableAndViewInSnapshot() throws Exception
+    {
+        try (Cluster cluster = init(builder().withNodes(2)
+                                             .withConfig(c -> c.with(NETWORK, GOSSIP).set("materialized_views_enabled", true))
+                                             .start()))
+        {
+            IMessageFilters.Filter isolateNode2 = cluster.filters().inbound().to(2).drop();
+            cluster.get(1).schemaChangeInternal(withKeyspace("CREATE TABLE %s.tbl (k int PRIMARY KEY, v int)"));
+            cluster.get(1).schemaChangeInternal(withKeyspace("CREATE MATERIALIZED VIEW %1$s.mv AS SELECT k, v FROM %1$s.tbl WHERE v IS NOT NULL AND k IS NOT NULL PRIMARY KEY (v, k)"));
+            cluster.get(1).runOnInstance(() -> {
+                ClusterMetadataService.instance().triggerSnapshot();
+                ClusterMetadataService.instance().triggerSnapshot();
+            });
+            isolateNode2.off();
+
+            long epoch = cluster.get(1).callOnInstance(() -> ClusterMetadata.current().epoch.getEpoch());
+            await().atMost(1, TimeUnit.MINUTES).until(() -> cluster.get(2).callOnInstance(() -> ClusterMetadata.current().epoch.getEpoch()) >= epoch);
+            cluster.coordinator(2).execute(withKeyspace("INSERT INTO %s.tbl (k, v) VALUES (1, 2)"), ConsistencyLevel.ALL);
+            await().atMost(1, TimeUnit.MINUTES).untilAsserted(() -> assertRows(cluster.coordinator(2).execute(withKeyspace("SELECT v, k FROM %s.mv"), ConsistencyLevel.ALL), row(2, 1)));
+        }
     }
 
     @Test
