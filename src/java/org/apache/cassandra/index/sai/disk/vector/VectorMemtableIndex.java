@@ -123,6 +123,11 @@ public class VectorMemtableIndex extends AbstractMemtableIndex
         return memtable;
     }
 
+    public boolean hasFailedWrite()
+    {
+        return graph.hasFailedInsert();
+    }
+
     @VisibleForTesting
     public CassandraOnHeapGraph<PrimaryKey> getGraph()
     {
