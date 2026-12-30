@@ -2428,7 +2428,9 @@ drop_compact_storage_enabled: false
 # The fail thresholds of the four SAI term size guardrails below are also the maximum size of a term SAI indexes:
 # larger terms written by superusers or internally, which guardrails don't apply to, are not indexed. String and frozen
 # terms are never indexed over 32766 bytes, the most the index files can hold: client writes of larger ones are rejected
-# whatever the fail threshold.
+# whatever the fail threshold. On SAI format JA and later, non-analyzed and non-tokenizing text and ASCII indexes
+# without positions truncate values to a UTF-8 prefix of at most cassandra.sai.literal_prefix_bytes (256 bytes by
+# default) after normalization, so sai_string_term_size_* checks the indexed prefix length on those indexes.
 # Guardrail specifying warn/fail thresholds for the size of string terms written to an SAI index
 # sai_string_term_size_warn_threshold: 1KiB
 # sai_string_term_size_fail_threshold: 8KiB

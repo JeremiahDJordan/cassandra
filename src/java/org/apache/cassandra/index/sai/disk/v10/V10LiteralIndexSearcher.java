@@ -17,13 +17,16 @@
 package org.apache.cassandra.index.sai.disk.v10;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.lang.invoke.MethodHandles;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.Iterator;
 import java.util.List;
+import java.util.PriorityQueue;
 import java.util.concurrent.TimeUnit;
 import javax.annotation.Nullable;
 
@@ -33,13 +36,20 @@ import org.agrona.collections.IntArrayList;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.cql3.LikePatterns;
 import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.db.PartitionPosition;
+import org.apache.cassandra.db.RegularAndStaticColumns;
+import org.apache.cassandra.db.Slices;
+import org.apache.cassandra.db.filter.ColumnFilter;
+import org.apache.cassandra.db.rows.Cell;
+import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.index.FeatureNeedsIndexRebuildException;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.SSTableContext;
+import org.apache.cassandra.index.sai.analyzer.AbstractAnalyzer;
 import org.apache.cassandra.index.sai.analyzer.PhraseQuery;
 import org.apache.cassandra.index.sai.disk.PostingList;
 import org.apache.cassandra.index.sai.disk.PrimaryKeyMap;
@@ -51,7 +61,9 @@ import org.apache.cassandra.index.sai.disk.v1.IndexSearcher;
 import org.apache.cassandra.index.sai.disk.v1.InvertedIndexSearcher;
 import org.apache.cassandra.index.sai.disk.v1.PerIndexFiles;
 import org.apache.cassandra.index.sai.disk.v1.SegmentMetadata;
+import org.apache.cassandra.index.sai.disk.v1.postings.MergePostingList;
 import org.apache.cassandra.index.sai.disk.v10.dict.V10DictionaryReader;
+import org.apache.cassandra.index.sai.disk.v10.dict.V10SegmentMeta;
 import org.apache.cassandra.index.sai.disk.v10.postings.V10PostingList;
 import org.apache.cassandra.index.sai.disk.v10.postings.V10PostingsWriter;
 import org.apache.cassandra.index.sai.disk.v2.PrimaryKeyWithSource;
@@ -63,21 +75,29 @@ import org.apache.cassandra.index.sai.plan.Orderer;
 import org.apache.cassandra.index.sai.plan.Plan;
 import org.apache.cassandra.index.sai.plan.QueryController;
 import org.apache.cassandra.index.sai.utils.AutomatonQueries;
+import org.apache.cassandra.index.sai.utils.BM25Utils;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
+import org.apache.cassandra.index.sai.utils.PrimaryKeyWithByteComparable;
+import org.apache.cassandra.index.sai.utils.PrimaryKeyWithScore;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithSortKey;
 import org.apache.cassandra.index.sai.utils.RowIdWithByteComparable;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
+import org.apache.cassandra.io.sstable.SSTableReadsListener;
+import org.apache.cassandra.io.sstable.format.CellReader;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.FileHandle;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.io.util.PageAware;
 import org.apache.cassandra.io.util.Prefetches;
+import org.apache.cassandra.schema.ColumnMetadata;
+import org.apache.cassandra.utils.AbstractIterator;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.Clock;
 import org.apache.cassandra.utils.CloseableIterator;
 import org.apache.cassandra.utils.FastByteOperations;
 import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
+import org.apache.cassandra.utils.bytecomparable.ByteSource;
 import org.apache.cassandra.utils.bytecomparable.ByteSourceInverse;
 import org.apache.lucene.util.BitSet;
 import org.apache.lucene.util.SparseFixedBitSet;
@@ -108,6 +128,7 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
     private final Version version;
     private final ByteComparable.Version encodingVersion;
     private final boolean isRawLiteral;
+    private final int truncatedPrefixBytes;
     private final boolean hasCompletePostings;
     private final SSTableReader sstable;
     @Nullable
@@ -143,8 +164,15 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
         }
         this.reader = openedReader;
         this.docLengths = openedDocLengths;
+        this.truncatedPrefixBytes = openedReader.meta().truncatedPrefixBytes;
         this.hasCompletePostings = hasCompletePostings(indexContext, segmentMetadata)
+                                   && !hasTruncatedTerms()
                                    && openedReader.meta().postingCount >= segmentMetadata.numRows;
+    }
+
+    public boolean hasTruncatedTerms()
+    {
+        return truncatedPrefixBytes > 0;
     }
 
     public boolean hasCompletePostings()
@@ -161,6 +189,9 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
     public static boolean hasCompletePostings(IndexContext indexContext, SegmentMetadata segmentMetadata)
     {
         if (segmentMetadata.numRows < 0 || segmentMetadata.totalTermCount != segmentMetadata.numRows)
+            return false;
+        if (segmentMetadata.version.onOrAfter(Version.JA)
+            && V10SegmentMeta.hasTruncatedTerms(segmentMetadata.componentMetadatas.getOptional(IndexComponentType.TERMS_DATA)))
             return false;
         if (TypeUtil.skipsEmptyValue(indexContext.getValidator()))
             return false;
@@ -181,10 +212,11 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
     public long sampleAutomatonSelectivity(Expression exp, QueryContext context) throws IOException
     {
         byte[] needle = literalContainsNeedle(exp);
-        return reader.sampleAutomatonSelectivity(needle == null ? exp.getAutomaton() : null,
-                                                 needle,
-                                                 metadata.numRows,
-                                                 context);
+        long estimate = reader.sampleAutomatonSelectivity(needle == null ? exp.getAutomaton() : null,
+                                                          needle,
+                                                          metadata.numRows,
+                                                          context);
+        return hasTruncatedTerms() ? Math.min(metadata.numRows, estimate + reader.meta().truncatedRowsCount) : estimate;
     }
 
     @Nullable
@@ -233,6 +265,21 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
         for (int i = 0; i < expressions.size(); i++)
             terms.add(encodeTermBytes(expressions.get(i)));
         terms.sort(Arrays::compareUnsigned);
+        if (hasTruncatedTerms() && terms.size() > 1)
+        {
+            List<byte[]> unique = new ArrayList<>(terms.size());
+            byte[] prev = null;
+            for (int i = 0; i < terms.size(); i++)
+            {
+                byte[] cur = terms.get(i);
+                if (prev == null || !Arrays.equals(prev, cur))
+                {
+                    unique.add(cur);
+                    prev = cur;
+                }
+            }
+            terms = unique;
+        }
 
         QueryEventListener.TrieIndexEventListener listener = MulticastQueryEventListeners.of(context, perColumnEventListener);
         listener.onSegmentHit();
@@ -276,7 +323,11 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
     {
         ByteBuffer encoded = exp.lower.value.encoded;
         if (isRawLiteral)
+        {
+            if (hasTruncatedTerms() && encoded.remaining() > truncatedPrefixBytes)
+                encoded = IndexContext.truncateUtf8Prefix(encoded, truncatedPrefixBytes);
             return ByteBufferUtil.getArray(encoded);
+        }
         ByteComparable bc = version.onDiskFormat().encodeForTrie(encoded, indexContext.getValidator());
         return ByteSourceInverse.readBytes(bc.asComparableBytes(encodingVersion));
     }
@@ -322,6 +373,8 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
     {
         if (isRawLiteral)
         {
+            if (hasTruncatedTerms() && encoded.remaining() > truncatedPrefixBytes)
+                encoded = IndexContext.truncateUtf8Prefix(encoded, truncatedPrefixBytes);
             int len = encoded.remaining();
             if (encoded.hasArray())
                 return reader.exactCount(encoded.array(), encoded.arrayOffset() + encoded.position(), len, context);
@@ -390,6 +443,20 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
                 boolean lowerInc = exp.lower == null || exp.lower.inclusive;
                 byte[] upper = exp.upper == null ? null : ByteBufferUtil.getArray(exp.upper.value.encoded);
                 boolean upperInc = exp.upper == null || exp.upper.inclusive;
+                if (hasTruncatedTerms())
+                {
+                    int lowerPrefixLen = Math.max(0, truncatedPrefixBytes - 3);
+                    if (lower != null && lower.length >= lowerPrefixLen)
+                    {
+                        lower = IndexContext.rawPrefix(lower, lowerPrefixLen);
+                        lowerInc = true;
+                    }
+                    if (upper != null && upper.length > truncatedPrefixBytes)
+                    {
+                        upper = IndexContext.rawPrefix(upper, truncatedPrefixBytes);
+                        upperInc = true;
+                    }
+                }
                 result = reader.rangeMatch(lower, lowerInc, upper, upperInc, null, context,
                                            new SegmentRows(keyRange), listener, listener.postingListEventListener());
             }
@@ -405,9 +472,17 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
             else if (exp.getOp() == Expression.Op.PREFIX)
             {
                 byte[] lower = ByteBufferUtil.getArray(exp.lower.value.encoded);
-                byte[] upper = AutomatonQueries.prefixUpperBound(lower);
-                result = reader.rangeMatch(lower, true, upper, false, null, context,
-                                           new SegmentRows(keyRange), listener, listener.postingListEventListener());
+                if (hasTruncatedTerms() && lower.length > truncatedPrefixBytes)
+                {
+                    byte[] trunc = IndexContext.truncateUtf8Prefix(lower, truncatedPrefixBytes);
+                    result = reader.exactMatch(trunc, 0, trunc.length, false, listener.postingListEventListener());
+                }
+                else
+                {
+                    byte[] upper = AutomatonQueries.prefixUpperBound(lower);
+                    result = reader.rangeMatch(lower, true, upper, false, null, context,
+                                               new SegmentRows(keyRange), listener, listener.postingListEventListener());
+                }
             }
             else if (exp.getOp() == Expression.Op.AUTOMATON)
             {
@@ -428,6 +503,8 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
                     result = reader.rangeMatch(lower, true, upper, false, exp.getAutomaton(), context,
                                                new SegmentRows(keyRange), listener, listener.postingListEventListener());
                 }
+                if (hasTruncatedTerms())
+                    result = unionWithTruncatedRows(result, context, listener.postingListEventListener());
             }
             else
             {
@@ -623,6 +700,8 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
     {
         if (isRawLiteral)
         {
+            if (hasTruncatedTerms() && encoded.remaining() > truncatedPrefixBytes)
+                encoded = IndexContext.truncateUtf8Prefix(encoded, truncatedPrefixBytes);
             int len = encoded.remaining();
             if (encoded.hasArray())
                 return reader.exactMatch(encoded.array(), encoded.arrayOffset() + encoded.position(), len, readFrequencies, postingListener);
@@ -645,13 +724,503 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
         return reader.exactMatch(termBytes, 0, termBytes.length, readFrequencies, postingListener);
     }
 
+    @Nullable
+    private PostingList unionWithTruncatedRows(@Nullable PostingList base,
+                                               @Nullable QueryContext context,
+                                               @Nullable QueryEventListener.PostingListEventListener postingListener) throws IOException
+    {
+        PostingList truncated = null;
+        try
+        {
+            truncated = reader.openTruncatedRows(context, postingListener);
+            if (truncated == null)
+                return base;
+            if (base == null)
+                return truncated;
+            return MergePostingList.merge(List.of(base, truncated));
+        }
+        catch (Throwable t)
+        {
+            FileUtils.closeQuietly(base);
+            FileUtils.closeQuietly(truncated);
+            throw t;
+        }
+    }
+
     @Override
     public CloseableIterator<PrimaryKeyWithSortKey> orderBy(Orderer orderer, Expression slice, AbstractBounds<PartitionPosition> keyRange, QueryContext queryContext, int limit) throws IOException
     {
         if (!orderer.isBM25())
-            return toMetaSortedIterator(openOrderedPostings(slice, orderer, queryContext), queryContext);
+        {
+            if (!hasTruncatedTerms())
+                return toMetaSortedIterator(openOrderedPostings(slice, orderer, queryContext), queryContext);
+            return orderByWithTruncatedRows(orderer, slice, keyRange, queryContext, limit);
+        }
 
         return orderByBM25(orderer, queryContext, limit, null);
+    }
+
+    /**
+     * Lazily walks the ordered dictionary in {@code truncatedPrefixBytes - 3} prefix groups. Terms shorter than
+     * {@code truncatedPrefixBytes - 3} cannot collide with any truncated value and are emitted directly with zero
+     * cell reads. Only terms of length {@code >= truncatedPrefixBytes - 3} sharing a group prefix are sorted with
+     * full cell values for truncated rows, using a bounded top-K heap with refill so large collision groups stay
+     * bounded in heap.
+     */
+    private CloseableIterator<PrimaryKeyWithSortKey> orderByWithTruncatedRows(Orderer orderer,
+                                                                              @Nullable Expression slice,
+                                                                              @Nullable AbstractBounds<PartitionPosition> keyRange,
+                                                                              QueryContext queryContext,
+                                                                              int limit) throws IOException
+    {
+        SparseFixedBitSet truncatedSet = new SparseFixedBitSet(1 + metadata.toSegmentRowId(metadata.maxSSTableRowId));
+        int truncatedCount = 0;
+        try (PostingList truncatedPostings = reader.openTruncatedRows(queryContext, null))
+        {
+            if (truncatedPostings != null)
+            {
+                for (int row = truncatedPostings.nextPosting(); row != PostingList.END_OF_STREAM; row = truncatedPostings.nextPosting())
+                {
+                    queryContext.checkpointPeriodically(truncatedCount++);
+                    truncatedSet.set(row);
+                }
+            }
+        }
+        if (truncatedCount == 0)
+            return toMetaSortedIterator(openOrderedPostings(slice, orderer, queryContext), queryContext);
+
+        int groupPrefixLen = Math.max(1, truncatedPrefixBytes - 3);
+        byte[] lower = null;
+        boolean lowerInc = true;
+        byte[] upper = null;
+        boolean upperInc = true;
+        CompiledAutomaton automaton = null;
+        if (slice != null)
+        {
+            if (slice.getOp() == Expression.Op.PREFIX)
+            {
+                byte[] prefix = ByteBufferUtil.getArray(slice.lower.value.encoded);
+                if (prefix.length >= groupPrefixLen)
+                    prefix = Arrays.copyOf(prefix, groupPrefixLen);
+                lower = prefix.length == 0 ? null : prefix;
+                upper = AutomatonQueries.prefixUpperBound(prefix);
+                upperInc = false;
+            }
+            else if (slice.getOp() == Expression.Op.AUTOMATON)
+            {
+                byte[] prefix = slice.getAutomatonCommonPrefix();
+                if (prefix.length >= groupPrefixLen)
+                    prefix = Arrays.copyOf(prefix, groupPrefixLen);
+                lower = prefix.length == 0 ? null : prefix;
+                upper = AutomatonQueries.prefixUpperBound(prefix);
+                upperInc = false;
+                automaton = slice.getAutomaton();
+            }
+            else if (slice.isLiteralTermRange())
+            {
+                lower = slice.lower == null ? null : ByteBufferUtil.getArray(slice.lower.value.encoded);
+                lowerInc = slice.lower == null || slice.lower.inclusive;
+                upper = slice.upper == null ? null : ByteBufferUtil.getArray(slice.upper.value.encoded);
+                upperInc = slice.upper == null || slice.upper.inclusive;
+                if (lower != null && lower.length >= groupPrefixLen)
+                {
+                    lower = Arrays.copyOf(lower, groupPrefixLen);
+                    lowerInc = true;
+                }
+                if (upper != null && upper.length > truncatedPrefixBytes)
+                {
+                    upper = Arrays.copyOf(upper, truncatedPrefixBytes);
+                    upperInc = true;
+                }
+            }
+        }
+
+        byte[] scanResumeTerm = orderer.resumeTerm;
+        int scanResumeRow = resumeRow(orderer);
+        if (scanResumeTerm != null && scanResumeTerm.length >= groupPrefixLen)
+        {
+            byte[] resumeGroup = Arrays.copyOf(scanResumeTerm, groupPrefixLen);
+            if (orderer.isAscending())
+            {
+                scanResumeTerm = resumeGroup;
+                scanResumeRow = 0;
+            }
+            else
+            {
+                byte[] groupUpper = AutomatonQueries.prefixUpperBound(resumeGroup);
+                if (groupUpper != null && (upper == null || Arrays.compareUnsigned(groupUpper, 0, groupUpper.length, upper, 0, upper.length) <= 0))
+                {
+                    upper = groupUpper;
+                    upperInc = false;
+                }
+                scanResumeTerm = null;
+                scanResumeRow = 0;
+            }
+        }
+
+        if (isEmptyByteRange(lower, lowerInc, upper, upperInc))
+            return CloseableIterator.emptyIterator();
+
+        CloseableIterator<RowIdWithByteComparable> walk = null;
+        PrimaryKeyMap pkm = null;
+        try
+        {
+            walk = reader.orderedPostings(lower, lowerInc, upper, upperInc, null, orderer.isAscending(), queryContext,
+                                          scanResumeTerm, scanResumeRow);
+            pkm = primaryKeyMapFactory.newPerSSTablePrimaryKeyMap();
+            return new LazyTruncatedOrderByIterator(walk, pkm, truncatedSet, groupPrefixLen,
+                                                    orderer, slice, automaton, keyRange, queryContext, limit);
+        }
+        catch (Throwable t)
+        {
+            FileUtils.closeQuietly(walk);
+            FileUtils.closeQuietly(pkm);
+            throw t;
+        }
+    }
+
+    private static boolean isEmptyByteRange(@Nullable byte[] lower, boolean lowerInc,
+                                            @Nullable byte[] upper, boolean upperInc)
+    {
+        if (lower == null || upper == null)
+            return false;
+        int cmp = Arrays.compareUnsigned(lower, 0, lower.length, upper, 0, upper.length);
+        return cmp > 0 || (cmp == 0 && !(lowerInc && upperInc));
+    }
+
+    private static boolean hasPrefix(byte[] term, byte[] prefix)
+    {
+        return term.length >= prefix.length && Arrays.equals(term, 0, prefix.length, prefix, 0, prefix.length);
+    }
+
+    private static final long MAX_GROUP_WINDOW_BYTES = 4L * 1024 * 1024;
+
+    private static final class SizedEntry
+    {
+        final PrimaryKeyWithByteComparable entry;
+        final int bytes;
+
+        SizedEntry(PrimaryKeyWithByteComparable entry, int bytes)
+        {
+            this.entry = entry;
+            this.bytes = bytes;
+        }
+    }
+
+    private final class LazyTruncatedOrderByIterator extends AbstractIterator<PrimaryKeyWithSortKey>
+    {
+        private final CloseableIterator<RowIdWithByteComparable> walk;
+        private final PrimaryKeyMap pkm;
+        private final SparseFixedBitSet truncatedSet;
+        private final int groupPrefixLen;
+        private final Orderer orderer;
+        private final Comparator<PrimaryKeyWithByteComparable> groupComparator;
+        private final Comparator<SizedEntry> heapComparator;
+        @Nullable
+        private final Expression slice;
+        @Nullable
+        private final CompiledAutomaton automaton;
+        @Nullable
+        private final AbstractBounds<PartitionPosition> keyRange;
+        private final QueryContext queryContext;
+        private final ColumnMetadata column;
+        @Nullable
+        private final ColumnFilter staticFilter;
+        private int windowSize;
+        private long activeHeapBytes;
+        @Nullable
+        private PrimaryKeyWithByteComparable overflowCutoff;
+
+        @Nullable
+        private CellReader cells;
+        @Nullable
+        private RowIdWithByteComparable peekedItem;
+        @Nullable
+        private byte[] peekedTermBytes;
+
+        @Nullable
+        private PrimaryKeyWithByteComparable[] groupBatch;
+        private int groupBatchIdx;
+        private int groupBatchLen;
+        @Nullable
+        private byte[] activeGroupPrefix;
+        private boolean activeGroupOverflow;
+        @Nullable
+        private PrimaryKeyWithByteComparable lastEmittedInGroup;
+
+        LazyTruncatedOrderByIterator(CloseableIterator<RowIdWithByteComparable> walk,
+                                     PrimaryKeyMap pkm,
+                                     SparseFixedBitSet truncatedSet,
+                                     int groupPrefixLen,
+                                     Orderer orderer,
+                                     @Nullable Expression slice,
+                                     @Nullable CompiledAutomaton automaton,
+                                     @Nullable AbstractBounds<PartitionPosition> keyRange,
+                                     QueryContext queryContext,
+                                     int limit)
+        {
+            this.walk = walk;
+            this.pkm = pkm;
+            this.truncatedSet = truncatedSet;
+            this.groupPrefixLen = groupPrefixLen;
+            this.orderer = orderer;
+            this.groupComparator = (a, b) -> {
+                int cmp = orderer.compareTerms(a.term(), b.term());
+                if (cmp != 0)
+                    return orderer.isAscending() ? cmp : -cmp;
+                return PrimaryKey.STATIC_BEFORE_ROWS.compare(a.primaryKey(), b.primaryKey());
+            };
+            this.heapComparator = (a, b) -> groupComparator.compare(b.entry, a.entry);
+            this.slice = slice;
+            this.automaton = automaton;
+            this.keyRange = keyRange;
+            this.queryContext = queryContext;
+            this.column = indexContext.getDefinition();
+            this.staticFilter = column.isStatic() ? ColumnFilter.selection(RegularAndStaticColumns.of(column)) : null;
+            this.windowSize = Math.max(64, Math.min(limit <= 0 ? 1024 : limit, 4096));
+        }
+
+        @Override
+        protected PrimaryKeyWithSortKey computeNext()
+        {
+            try
+            {
+                while (true)
+                {
+                    if (groupBatch != null && groupBatchIdx < groupBatchLen)
+                    {
+                        PrimaryKeyWithByteComparable next = groupBatch[groupBatchIdx++];
+                        lastEmittedInGroup = next;
+                        return next;
+                    }
+
+                    if (activeGroupPrefix != null && activeGroupOverflow)
+                    {
+                        refillActiveGroup();
+                        if (groupBatch != null && groupBatchIdx < groupBatchLen)
+                            continue;
+                    }
+
+                    activeGroupPrefix = null;
+                    activeGroupOverflow = false;
+                    lastEmittedInGroup = null;
+                    groupBatch = null;
+                    groupBatchIdx = 0;
+                    groupBatchLen = 0;
+
+                    RowIdWithByteComparable item;
+                    byte[] termBytes;
+                    if (peekedItem != null)
+                    {
+                        item = peekedItem;
+                        termBytes = peekedTermBytes;
+                        peekedItem = null;
+                        peekedTermBytes = null;
+                    }
+                    else
+                    {
+                        if (!walk.hasNext())
+                            return endOfData();
+                        item = walk.next();
+                        termBytes = ByteSourceInverse.readBytes(TypeUtil.termBytes(item.term()));
+                    }
+
+                    queryContext.checkpoint();
+
+                    if (termBytes.length < groupPrefixLen)
+                    {
+                        if (automaton != null && !LikePatterns.accepts(automaton, termBytes))
+                            continue;
+                        PrimaryKey pk = pkm.primaryKeyFromRowId(metadata.segmentRowIdOffset + item.getSegmentRowId());
+                        if (keyRange != null && !keyRange.contains(pk.partitionKey()))
+                            continue;
+                        PrimaryKeyWithByteComparable entry = new PrimaryKeyWithByteComparable(indexContext, sstable.descriptor.id, pk, item.term());
+                        if (!orderer.isAfterCursor(entry))
+                            continue;
+                        return entry;
+                    }
+
+                    loadPrefixGroup(item, termBytes);
+                }
+            }
+            catch (IOException e)
+            {
+                throw new UncheckedIOException(e);
+            }
+        }
+
+        private void loadPrefixGroup(RowIdWithByteComparable firstItem, byte[] firstTermBytes)
+        {
+            byte[] groupPrefix = Arrays.copyOf(firstTermBytes, groupPrefixLen);
+            PriorityQueue<SizedEntry> heap = new PriorityQueue<>(Math.min(windowSize, 64), heapComparator);
+            activeHeapBytes = 0L;
+            overflowCutoff = null;
+            offerGroupItem(firstItem.getSegmentRowId(), firstTermBytes, firstItem.term(), null, heap);
+
+            while (walk.hasNext())
+            {
+                RowIdWithByteComparable next = walk.next();
+                byte[] nextTermBytes = ByteSourceInverse.readBytes(TypeUtil.termBytes(next.term()));
+                if (!hasPrefix(nextTermBytes, groupPrefix))
+                {
+                    peekedItem = next;
+                    peekedTermBytes = nextTermBytes;
+                    break;
+                }
+                queryContext.checkpoint();
+                offerGroupItem(next.getSegmentRowId(), nextTermBytes, next.term(), null, heap);
+            }
+
+            installGroupBatch(heap, groupPrefix, overflowCutoff != null);
+        }
+
+        private void refillActiveGroup() throws IOException
+        {
+            windowSize = Math.min(windowSize * 2, 4096);
+            PriorityQueue<SizedEntry> heap = new PriorityQueue<>(Math.min(windowSize, 64), heapComparator);
+            activeHeapBytes = 0L;
+            overflowCutoff = null;
+            byte[] groupUpper = AutomatonQueries.prefixUpperBound(activeGroupPrefix);
+            try (CloseableIterator<RowIdWithByteComparable> scoped = reader.orderedPostings(activeGroupPrefix, true, groupUpper, false,
+                                                                                            null, orderer.isAscending(), queryContext))
+            {
+                while (scoped.hasNext())
+                {
+                    queryContext.checkpoint();
+                    RowIdWithByteComparable item = scoped.next();
+                    byte[] termBytes = ByteSourceInverse.readBytes(TypeUtil.termBytes(item.term()));
+                    offerGroupItem(item.getSegmentRowId(), termBytes, item.term(), lastEmittedInGroup, heap);
+                }
+            }
+            installGroupBatch(heap, activeGroupPrefix, overflowCutoff != null);
+        }
+
+        private void offerGroupItem(int rowId,
+                                    byte[] termBytes,
+                                    ByteComparable termComparable,
+                                    @Nullable PrimaryKeyWithByteComparable afterEntry,
+                                    PriorityQueue<SizedEntry> heap)
+        {
+            boolean isTruncated = rowId >= 0 && rowId < truncatedSet.length() && truncatedSet.get(rowId);
+            PrimaryKeyWithByteComparable entry;
+            int entryBytes;
+            if (!isTruncated)
+            {
+                if (automaton != null && !LikePatterns.accepts(automaton, termBytes))
+                    return;
+                PrimaryKey pk = pkm.primaryKeyFromRowId(metadata.segmentRowIdOffset + rowId);
+                if (keyRange != null && !keyRange.contains(pk.partitionKey()))
+                    return;
+                if (slice != null && automaton == null && !slice.isIndexedLiteralTermSatisfiedBy(termBytes))
+                    return;
+                entry = new PrimaryKeyWithByteComparable(indexContext, sstable.descriptor.id, pk, termComparable);
+                entryBytes = termBytes.length;
+            }
+            else
+            {
+                PrimaryKey pk = pkm.primaryKeyFromRowId(metadata.segmentRowIdOffset + rowId);
+                if (keyRange != null && !keyRange.contains(pk.partitionKey()))
+                    return;
+                ByteBuffer raw = readFullColumnValueLazy(pk);
+                if (raw == null)
+                    return;
+                if (slice != null && !slice.isSatisfiedBy(raw))
+                    return;
+                ByteBuffer sortKey = indexContext.sortKey(raw);
+                if (sortKey == null)
+                    return;
+                ByteComparable encoded = v -> ByteSource.preencoded(sortKey);
+                entry = new PrimaryKeyWithByteComparable(indexContext, sstable.descriptor.id, pk, encoded);
+                entryBytes = sortKey.remaining();
+            }
+
+            if (!orderer.isAfterCursor(entry))
+                return;
+            if (afterEntry != null && groupComparator.compare(entry, afterEntry) <= 0)
+                return;
+            if (overflowCutoff != null && groupComparator.compare(entry, overflowCutoff) >= 0)
+                return;
+
+            if (!heap.isEmpty()
+                && (heap.size() >= windowSize || activeHeapBytes + entryBytes > MAX_GROUP_WINDOW_BYTES)
+                && groupComparator.compare(entry, heap.peek().entry) >= 0)
+            {
+                updateOverflowCutoff(entry);
+                return;
+            }
+            heap.add(new SizedEntry(entry, entryBytes));
+            activeHeapBytes += entryBytes;
+            while (heap.size() > 1 && (heap.size() > windowSize || activeHeapBytes > MAX_GROUP_WINDOW_BYTES))
+            {
+                SizedEntry evicted = heap.poll();
+                activeHeapBytes -= evicted.bytes;
+                updateOverflowCutoff(evicted.entry);
+            }
+        }
+
+        private void updateOverflowCutoff(PrimaryKeyWithByteComparable candidate)
+        {
+            if (overflowCutoff == null || groupComparator.compare(candidate, overflowCutoff) < 0)
+                overflowCutoff = candidate;
+        }
+
+        private void installGroupBatch(PriorityQueue<SizedEntry> heap, byte[] groupPrefix, boolean overflow)
+        {
+            int count = heap.size();
+            if (count == 0)
+            {
+                groupBatch = null;
+                groupBatchIdx = 0;
+                groupBatchLen = 0;
+                activeGroupPrefix = null;
+                activeGroupOverflow = false;
+                return;
+            }
+            PrimaryKeyWithByteComparable[] sorted = new PrimaryKeyWithByteComparable[count];
+            for (int i = count - 1; i >= 0; i--)
+                sorted[i] = heap.poll().entry;
+            groupBatch = sorted;
+            groupBatchIdx = 0;
+            groupBatchLen = count;
+            activeGroupPrefix = overflow ? groupPrefix : null;
+            activeGroupOverflow = overflow;
+        }
+
+        @Nullable
+        private ByteBuffer readFullColumnValueLazy(PrimaryKey pk)
+        {
+            if (column.isRegular() && cells == null)
+                cells = sstable.cellReader(column);
+            return readFullColumnValue(pk, column, cells, staticFilter);
+        }
+
+        @Override
+        public void close()
+        {
+            FileUtils.closeQuietly(walk);
+            FileUtils.closeQuietly(cells);
+            FileUtils.closeQuietly(pkm);
+        }
+    }
+
+    @Nullable
+    private ByteBuffer readFullColumnValue(PrimaryKey pk,
+                                           ColumnMetadata column,
+                                           @Nullable CellReader cells,
+                                           @Nullable ColumnFilter staticFilter)
+    {
+        if (column.isPrimaryKeyColumn())
+            return indexContext.primaryKeyValue(pk);
+        if (column.isStatic())
+        {
+            try (UnfilteredRowIterator rows = sstable.rowIterator(pk.partitionKey(), Slices.NONE, staticFilter, false, SSTableReadsListener.NOOP_LISTENER))
+            {
+                Cell<?> cell = rows.staticRow().getCell(column);
+                return cell == null || cell.isTombstone() ? null : cell.buffer();
+            }
+        }
+        Cell<?> cell = cells.read(pk.partitionKey(), pk.clustering());
+        return cell == null || cell.isTombstone() ? null : cell.buffer();
     }
 
     /**
@@ -682,6 +1251,9 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
         int minimum = orderer.minimumShouldMatch();
         if (queryTerms.isEmpty() || minimum > queryTerms.size())
             return CloseableIterator.emptyIterator();
+
+        if (hasTruncatedTerms())
+            return orderTruncatedBM25(orderer, queryContext, limit, keys, queryTerms, minimum);
 
         boolean isOldFormat = metadata.totalTermCount == INVALID_TOTAL_TERM_COUNT
                               || orderer.bm25stats.hasOldFormatIndex();
@@ -800,6 +1372,391 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
     {
         QueryEventListener.TrieIndexEventListener listener = MulticastQueryEventListeners.of(queryContext, perColumnEventListener);
         return lookupBM25Term(term, listener);
+    }
+
+    /**
+     * Scores candidate rows on a truncated format JA segment against their live cells while keeping the
+     * {@link PrimaryKeyMap} and {@link CellReader} open until exhausted or closed, streaming merged postings
+     * in row-ID order and refilling bounded top-K batches lazily if downstream filtering consumes past the
+     * initial batch.
+     */
+    private CloseableIterator<PrimaryKeyWithSortKey> orderTruncatedBM25(Orderer orderer,
+                                                                        QueryContext queryContext,
+                                                                        int limit,
+                                                                        @Nullable List<PrimaryKey> keys,
+                                                                        List<ByteBuffer> queryTerms,
+                                                                        int minimum) throws IOException
+    {
+        boolean isOldFormat = metadata.totalTermCount == INVALID_TOTAL_TERM_COUNT
+                              || orderer.bm25stats.hasOldFormatIndex();
+        double avgDocLength = orderer.bm25stats.getAvgDocLength();
+        boolean quantizeDocLength = metadata.version.onOrAfter(Version.JA);
+        boolean canBatchRefill = !isOldFormat && avgDocLength > 0.0 && Double.isFinite(avgDocLength);
+
+        if (!canBatchRefill)
+        {
+            AbstractAnalyzer analyzer = indexContext.getAnalyzerFactory().create();
+            PrimaryKey.Factory pkFactory = indexContext.keyFactory();
+            QueryEventListener.TrieIndexEventListener listener = MulticastQueryEventListeners.of(queryContext, perColumnEventListener);
+            try (PrimaryKeyMap pkm = keys == null ? primaryKeyMapFactory.newPerSSTablePrimaryKeyMap() : null;
+                 CellReader cells = sstable.cellReader(indexContext.getDefinition());
+                 CloseableIterator<PrimaryKey> keyStream = openTruncatedBM25KeyStream(keys, queryTerms, minimum, listener, pkm, pkFactory, queryContext))
+            {
+                Iterator<BM25Utils.DocTF> documents = new AbstractIterator<BM25Utils.DocTF>()
+                {
+                    @Override
+                    protected BM25Utils.DocTF computeNext()
+                    {
+                        while (keyStream.hasNext())
+                        {
+                            queryContext.checkpoint();
+                            PrimaryKey pk = keyStream.next();
+                            Cell<?> cell = cells.read(pk.partitionKey(), pk.clustering());
+                            BM25Utils.DocTF doc = BM25Utils.EagerDocTF.createFromDocument(pk, cell, analyzer, queryTerms, minimum);
+                            if (doc != null)
+                                return doc;
+                        }
+                        return endOfData();
+                    }
+                };
+                return BM25Utils.computeScores(queryContext,
+                                               documents,
+                                               queryTerms,
+                                               orderer.bm25stats,
+                                               indexContext,
+                                               sstable.descriptor.id,
+                                               isOldFormat,
+                                               quantizeDocLength);
+            }
+        }
+
+        PrimaryKeyMap pkm = null;
+        CellReader cells = null;
+        try
+        {
+            pkm = keys == null ? primaryKeyMapFactory.newPerSSTablePrimaryKeyMap() : null;
+            cells = sstable.cellReader(indexContext.getDefinition());
+            return new LazyTruncatedBM25Iterator(pkm, cells, keys, queryTerms, minimum, orderer,
+                                                 avgDocLength, quantizeDocLength, queryContext, limit);
+        }
+        catch (Throwable t)
+        {
+            FileUtils.closeQuietly(cells);
+            FileUtils.closeQuietly(pkm);
+            throw t;
+        }
+    }
+
+    private CloseableIterator<PrimaryKey> openTruncatedBM25KeyStream(@Nullable List<PrimaryKey> keys,
+                                                                     List<ByteBuffer> queryTerms,
+                                                                     int minimum,
+                                                                     QueryEventListener.TrieIndexEventListener listener,
+                                                                     @Nullable PrimaryKeyMap pkm,
+                                                                     PrimaryKey.Factory pkFactory,
+                                                                     QueryContext queryContext) throws IOException
+    {
+        if (keys != null)
+            return CloseableIterator.wrap(keys.iterator());
+
+        int termCount = queryTerms.size();
+        PostingList[] opened = new PostingList[termCount];
+        int count = 0;
+        try
+        {
+            for (int i = 0; i < termCount; i++)
+            {
+                queryContext.checkpointPeriodically(i);
+                PostingList postings = lookupBM25Term(queryTerms.get(i), listener);
+                if (postings == null || postings.isEmpty())
+                {
+                    FileUtils.closeQuietly(postings);
+                    if (count + termCount - i - 1 < minimum)
+                    {
+                        for (int j = 0; j < count; j++)
+                            FileUtils.closeQuietly(opened[j]);
+                        return CloseableIterator.emptyIterator();
+                    }
+                    continue;
+                }
+                opened[count++] = postings;
+            }
+            if (count < minimum)
+            {
+                for (int j = 0; j < count; j++)
+                    FileUtils.closeQuietly(opened[j]);
+                return CloseableIterator.emptyIterator();
+            }
+            PostingList[] active = count == termCount ? opened : Arrays.copyOf(opened, count);
+            return new MergedPostingKeyIterator(active, minimum, pkm, pkFactory, queryContext);
+        }
+        catch (Throwable t)
+        {
+            for (int j = 0; j < count; j++)
+                FileUtils.closeQuietly(opened[j]);
+            throw t;
+        }
+    }
+
+    /**
+     * Streams materialized {@link PrimaryKey}s in ascending segment row-ID order for rows appearing in at
+     * least {@code minimum} posting lists using O(termCount) memory.
+     */
+    private final class MergedPostingKeyIterator extends AbstractIterator<PrimaryKey>
+    {
+        private final PostingList[] lists;
+        private final int[] currentRows;
+        private final int minimum;
+        private final PrimaryKeyMap pkm;
+        private final PrimaryKey.Factory pkFactory;
+        private final QueryContext queryContext;
+        private int scanSteps;
+
+        MergedPostingKeyIterator(PostingList[] lists,
+                                 int minimum,
+                                 PrimaryKeyMap pkm,
+                                 PrimaryKey.Factory pkFactory,
+                                 QueryContext queryContext) throws IOException
+        {
+            this.lists = lists;
+            this.currentRows = new int[lists.length];
+            this.minimum = minimum;
+            this.pkm = pkm;
+            this.pkFactory = pkFactory;
+            this.queryContext = queryContext;
+            for (int i = 0; i < lists.length; i++)
+            {
+                queryContext.checkpointPeriodically(i);
+                currentRows[i] = lists[i].nextPosting();
+            }
+        }
+
+        @Override
+        protected PrimaryKey computeNext()
+        {
+            try
+            {
+                if (lists.length == 1)
+                {
+                    queryContext.checkpointPeriodically(scanSteps++);
+                    int row = currentRows[0];
+                    if (row == PostingList.END_OF_STREAM)
+                        return endOfData();
+                    currentRows[0] = lists[0].nextPosting();
+                    PrimaryKey deferred = pkm.primaryKeyFromRowId(metadata.segmentRowIdOffset + row);
+                    return pkFactory.create(deferred.partitionKey(), deferred.clustering());
+                }
+
+                while (true)
+                {
+                    queryContext.checkpointPeriodically(scanSteps++);
+                    int minRow = Integer.MAX_VALUE;
+                    int activeLists = 0;
+                    for (int i = 0; i < lists.length; i++)
+                    {
+                        int r = currentRows[i];
+                        if (r != PostingList.END_OF_STREAM)
+                        {
+                            activeLists++;
+                            if (r < minRow)
+                                minRow = r;
+                        }
+                    }
+                    if (activeLists < minimum || minRow == Integer.MAX_VALUE)
+                        return endOfData();
+
+                    int hits = 0;
+                    for (int i = 0; i < lists.length; i++)
+                    {
+                        if (currentRows[i] == minRow)
+                        {
+                            hits++;
+                            currentRows[i] = lists[i].nextPosting();
+                        }
+                    }
+                    if (hits >= minimum)
+                    {
+                        PrimaryKey deferred = pkm.primaryKeyFromRowId(metadata.segmentRowIdOffset + minRow);
+                        return pkFactory.create(deferred.partitionKey(), deferred.clustering());
+                    }
+                }
+            }
+            catch (IOException e)
+            {
+                throw new UncheckedIOException(e);
+            }
+        }
+
+        @Override
+        public void close()
+        {
+            for (int i = 0; i < lists.length; i++)
+                FileUtils.closeQuietly(lists[i]);
+        }
+    }
+
+    private final class LazyTruncatedBM25Iterator extends AbstractIterator<PrimaryKeyWithSortKey>
+    {
+        private static final int MIN_BM25_BATCH_SIZE = 256;
+        private static final int MAX_BM25_BATCH_SIZE = 4096;
+
+        @Nullable
+        private PrimaryKeyMap pkm;
+        @Nullable
+        private CellReader cells;
+        @Nullable
+        private final List<PrimaryKey> fixedKeys;
+        private final List<ByteBuffer> queryTerms;
+        private final int minimum;
+        private final Orderer orderer;
+        private final Comparator<? super PrimaryKeyWithSortKey> orderCmp;
+        private final double avgDocLength;
+        private final boolean quantizeDocLength;
+        private final QueryContext queryContext;
+        private final QueryEventListener.TrieIndexEventListener listener;
+        private final AbstractAnalyzer analyzer;
+        private final PrimaryKey.Factory pkFactory;
+
+        private int batchSize;
+        @Nullable
+        private PrimaryKeyWithScore[] batch;
+        private int batchIdx;
+        private int batchLen;
+        @Nullable
+        private PrimaryKeyWithScore lastEmitted;
+        private boolean exhausted;
+
+        LazyTruncatedBM25Iterator(@Nullable PrimaryKeyMap pkm,
+                                  CellReader cells,
+                                  @Nullable List<PrimaryKey> fixedKeys,
+                                  List<ByteBuffer> queryTerms,
+                                  int minimum,
+                                  Orderer orderer,
+                                  double avgDocLength,
+                                  boolean quantizeDocLength,
+                                  QueryContext queryContext,
+                                  int limit)
+        {
+            this.pkm = pkm;
+            this.cells = cells;
+            this.fixedKeys = fixedKeys;
+            this.queryTerms = queryTerms;
+            this.minimum = minimum;
+            this.orderer = orderer;
+            this.orderCmp = orderer.getComparator();
+            this.avgDocLength = avgDocLength;
+            this.quantizeDocLength = quantizeDocLength;
+            this.queryContext = queryContext;
+            this.listener = MulticastQueryEventListeners.of(queryContext, perColumnEventListener);
+            this.analyzer = indexContext.getAnalyzerFactory().create();
+            this.pkFactory = indexContext.keyFactory();
+            int initial = limit <= 0 || limit == Integer.MAX_VALUE ? MIN_BM25_BATCH_SIZE : Math.max(limit, MIN_BM25_BATCH_SIZE);
+            this.batchSize = Math.min(initial, MAX_BM25_BATCH_SIZE);
+        }
+
+        @Override
+        protected PrimaryKeyWithSortKey computeNext()
+        {
+            try
+            {
+                while (true)
+                {
+                    if (batch != null && batchIdx < batchLen)
+                    {
+                        PrimaryKeyWithScore next = batch[batchIdx++];
+                        lastEmitted = next;
+                        return next;
+                    }
+                    if (exhausted)
+                        return endOfData();
+                    fillBatch();
+                }
+            }
+            catch (IOException e)
+            {
+                throw new UncheckedIOException(e);
+            }
+        }
+
+        private void fillBatch() throws IOException
+        {
+            if (batch != null)
+                batchSize = Math.min(batchSize * 2, MAX_BM25_BATCH_SIZE);
+
+            PriorityQueue<PrimaryKeyWithScore> topK = new PriorityQueue<>(Math.min(batchSize, 64), orderCmp.reversed());
+            boolean overflow = false;
+            try (CloseableIterator<PrimaryKey> keyStream = openTruncatedBM25KeyStream(fixedKeys, queryTerms, minimum, listener, pkm, pkFactory, queryContext))
+            {
+                while (keyStream.hasNext())
+                {
+                    queryContext.checkpoint();
+                    PrimaryKey pk = keyStream.next();
+                    Cell<?> cell = cells.read(pk.partitionKey(), pk.clustering());
+                    BM25Utils.DocTF doc = BM25Utils.EagerDocTF.createFromDocument(pk, cell, analyzer, queryTerms, minimum);
+                    if (doc == null)
+                        continue;
+                    float score = BM25Utils.scoreDoc(doc,
+                                                     orderer.bm25stats.getFrequencies(),
+                                                     orderer.bm25stats.getDocCount(),
+                                                     avgDocLength,
+                                                     queryTerms,
+                                                     quantizeDocLength);
+                    PrimaryKeyWithScore scored = new PrimaryKeyWithScore(indexContext, sstable.descriptor.id, pk, score, false);
+                    if (lastEmitted != null && orderCmp.compare(scored, lastEmitted) <= 0)
+                        continue;
+
+                    if (topK.size() < batchSize)
+                    {
+                        topK.add(scored);
+                    }
+                    else if (orderCmp.compare(scored, topK.peek()) < 0)
+                    {
+                        topK.poll();
+                        topK.add(scored);
+                        overflow = true;
+                    }
+                    else
+                    {
+                        overflow = true;
+                    }
+                }
+            }
+
+            int count = topK.size();
+            if (count == 0)
+            {
+                batch = null;
+                batchIdx = 0;
+                batchLen = 0;
+                exhausted = true;
+                closeResources();
+                return;
+            }
+            PrimaryKeyWithScore[] sorted = new PrimaryKeyWithScore[count];
+            for (int i = count - 1; i >= 0; i--)
+                sorted[i] = topK.poll();
+            batch = sorted;
+            batchIdx = 0;
+            batchLen = count;
+            if (!overflow)
+            {
+                exhausted = true;
+                closeResources();
+            }
+        }
+
+        private void closeResources()
+        {
+            FileUtils.closeQuietly(cells);
+            cells = null;
+            FileUtils.closeQuietly(pkm);
+            pkm = null;
+        }
+
+        @Override
+        public void close()
+        {
+            closeResources();
+        }
     }
 
     public DocLengthsReader openDocLengthsReader() throws IOException

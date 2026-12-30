@@ -1271,6 +1271,29 @@ public final class V10PostingsWriter implements Closeable
         blockBuf.write(freqBuf.getData(), 0, payloadLen);
     }
 
+    public boolean writeBitSet(@Nullable BitSet rows) throws IOException
+    {
+        if (rows == null || rows.isEmpty())
+            return false;
+        startList(false);
+        int[] chunk = new int[BP128_SIZE];
+        int count = 0;
+        for (int row = rows.nextSetBit(0); row >= 0; row = rows.nextSetBit(row + 1))
+        {
+            chunk[count++] = row;
+            if (count == chunk.length)
+            {
+                addRows(chunk, null, 0, count);
+                count = 0;
+            }
+            if (row == Integer.MAX_VALUE)
+                break;
+        }
+        if (count > 0)
+            addRows(chunk, null, 0, count);
+        return finishList();
+    }
+
     public long writePresentRows(BitSet rows) throws IOException
     {
         if (standaloneOutputs)

@@ -90,6 +90,11 @@ public final class V10LiteralIndexWriter implements Closeable
         dictionaryWriter.setPresentRows(rows);
     }
 
+    public void setTruncatedRows(@Nullable BitSet rows, int prefixBytes)
+    {
+        dictionaryWriter.setTruncatedRows(rows, prefixBytes);
+    }
+
     public void setMaxInlineRows(int maxInlineRows)
     {
         dictionaryWriter.setMaxInlineRows(maxInlineRows);

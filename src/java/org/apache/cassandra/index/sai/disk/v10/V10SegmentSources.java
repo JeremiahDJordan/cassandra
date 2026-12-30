@@ -112,6 +112,11 @@ public final class V10SegmentSources implements Closeable
             lastReadSSTable = sstable.descriptor;
             sources[i] = new Source(this, index);
             sources[i].open();
+            for (SourceSegment segment : sources[i].segments)
+            {
+                if (V10SegmentMeta.hasTruncatedTerms(segment.segment.metadata.componentMetadatas.getOptional(IndexComponentType.TERMS_DATA)))
+                    return false;
+            }
         }
         if (!isCopyFaster(keyCount))
             return false;

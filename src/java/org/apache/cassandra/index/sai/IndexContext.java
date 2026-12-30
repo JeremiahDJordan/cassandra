@@ -22,6 +22,7 @@ import java.io.EOFException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Iterator;
@@ -91,6 +92,7 @@ import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
 import org.apache.cassandra.index.sai.iterators.KeyRangeUnionIterator;
 import org.apache.cassandra.index.sai.memory.MemtableIndex;
 import org.apache.cassandra.index.sai.memory.MemtableKeyRangeIterator;
+import org.apache.cassandra.index.sai.memory.TrieMemtableIndex;
 import org.apache.cassandra.index.sai.metrics.AbstractMetrics;
 import org.apache.cassandra.index.sai.metrics.ColumnQueryMetrics;
 import org.apache.cassandra.index.sai.metrics.IndexMetrics;
@@ -119,6 +121,7 @@ import org.apache.cassandra.utils.concurrent.OpOrder;
 import org.apache.lucene.index.CorruptIndexException;
 import org.apache.lucene.util.ByteBlockPool;
 
+import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_LITERAL_PREFIX_BYTES;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_MAX_ANALYZED_SIZE;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_MAX_FROZEN_TERM_SIZE;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_MAX_STRING_TERM_SIZE;
@@ -144,6 +147,8 @@ public class IndexContext implements ComponentsContext
     public static final int MAX_VECTOR_TERM_SIZE = SAI_MAX_VECTOR_TERM_SIZE.getInt() * 1024;
     public static final int MAX_ANALYZED_SIZE = SAI_MAX_ANALYZED_SIZE.getInt() * 1024;
     public static final int DEFAULT_JA_MAX_ANALYZED_SIZE = 1024 * 1024;
+    public static final int MIN_LITERAL_PREFIX_BYTES = 4;
+    private static final int INITIAL_LITERAL_PREFIX_BYTES = literalPrefixBytes();
     // The largest term RAMStringIndexer's BytesRefHash holds; larger ones would fail flushes and compactions.
     public static final long MAX_ON_DISK_TERM_SIZE = ByteBlockPool.BYTE_BLOCK_SIZE - 2;
     private static final String INVALID_PLACE_MESSAGE =
@@ -212,6 +217,7 @@ public class IndexContext implements ComponentsContext
     private final ColumnQueryMetrics columnQueryMetrics;
     private final IndexWriterConfig indexWriterConfig;
     private final boolean isAnalyzed;
+    private final boolean isNonTokenizingAnalyzed;
     private final boolean isAnalyzedMapEntries;
     private final boolean hasEuclideanSimilarityFunc;
     private final AbstractAnalyzer.AnalyzerFactory analyzerFactory;
@@ -261,6 +267,7 @@ public class IndexContext implements ComponentsContext
             String fullIndexName = String.format("%s.%s.%s", this.keyspace, this.table, this.config.name);
             this.indexWriterConfig = IndexWriterConfig.fromOptions(fullIndexName, validator, config.options);
             this.isAnalyzed = AbstractAnalyzer.isAnalyzed(config.options);
+            this.isNonTokenizingAnalyzed = this.isAnalyzed && !config.options.containsKey(LuceneAnalyzer.INDEX_ANALYZER);
             // map entries whose analyzers aren't valid are indexed as they are
             Map<String, String> analyzerOptions = isAnalyzedMapEntries || !isAnalyzedMapEntries(validator, config.options)
                                                   ? config.options
@@ -282,6 +289,7 @@ public class IndexContext implements ComponentsContext
         {
             this.indexWriterConfig = IndexWriterConfig.emptyConfig();
             this.isAnalyzed = AbstractAnalyzer.isAnalyzed(Collections.emptyMap());
+            this.isNonTokenizingAnalyzed = false;
             this.analyzerFactory = AbstractAnalyzer.fromOptions(columnName, validator, Collections.EMPTY_MAP);
             this.queryAnalyzerFactory = this.analyzerFactory;
             this.vectorSimilarityFunction = null;
@@ -324,7 +332,8 @@ public class IndexContext implements ComponentsContext
         }
         this.maxTermSizeOverride = maxTermSizeOverride(maxTermSizeProperty);
         this.maxTermSizeWithoutGuardrail = maxTermSizeWithoutGuardrail(maxTermSizeProperty, isVector());
-
+        if (usesLiteralPrefix(version()))
+            literalPrefixBytes();
 
         logger.debug(logMessage("Initialized index context with index writer config: {}"), indexWriterConfig);
     }
@@ -506,6 +515,91 @@ public class IndexContext implements ComponentsContext
     }
 
     /**
+     * Maximum byte length of indexed prefixes for long non-analyzed and non-tokenizing text and ASCII literals on format JA.
+     */
+    public static int literalPrefixBytes()
+    {
+        int bytes = SAI_LITERAL_PREFIX_BYTES.getInt();
+        if (bytes < MIN_LITERAL_PREFIX_BYTES)
+            throw new IllegalArgumentException(SAI_LITERAL_PREFIX_BYTES.getKey() + " must be at least " + MIN_LITERAL_PREFIX_BYTES + ", got " + bytes);
+        return bytes;
+    }
+
+    /**
+     * Whether this index truncates long non-analyzed or non-tokenizing normalized text or ASCII values to
+     * UTF-8 prefixes in the given version.
+     */
+    public boolean usesLiteralPrefix(Version version)
+    {
+        return version.onOrAfter(Version.JA)
+               && !hasPositions()
+               && (!isAnalyzed || isNonTokenizingAnalyzed)
+               && TypeUtil.isUTF8OrAscii(getValidator());
+    }
+
+    /**
+     * Returns the largest length at or below {@code maxBytes} that ends on a UTF-8 codepoint boundary.
+     */
+    public static int truncatedUtf8Length(ByteBuffer value, int maxBytes)
+    {
+        int len = value.remaining();
+        if (len <= maxBytes)
+            return len;
+        int pos = value.position();
+        int cut = maxBytes;
+        int minCut = Math.max(0, maxBytes - 3);
+        while (cut > minCut && (value.get(pos + cut) & 0xC0) == 0x80)
+            cut--;
+        return cut;
+    }
+
+    /**
+     * Returns the largest length at or below {@code maxBytes} that ends on a UTF-8 codepoint boundary.
+     */
+    public static int truncatedUtf8Length(byte[] bytes, int off, int len, int maxBytes)
+    {
+        if (len <= maxBytes)
+            return len;
+        int cut = maxBytes;
+        int minCut = Math.max(0, maxBytes - 3);
+        while (cut > minCut && (bytes[off + cut] & 0xC0) == 0x80)
+            cut--;
+        return cut;
+    }
+
+    /**
+     * Returns {@code value} if its length is within {@code maxBytes}, or a zero-copy prefix slice ending
+     * on a UTF-8 codepoint boundary.
+     */
+    public static ByteBuffer truncateUtf8Prefix(ByteBuffer value, int maxBytes)
+    {
+        int cut = truncatedUtf8Length(value, maxBytes);
+        if (cut == value.remaining())
+            return value;
+        ByteBuffer dup = value.duplicate();
+        dup.limit(dup.position() + cut);
+        return dup;
+    }
+
+    /**
+     * Returns {@code bytes} if its length is within {@code maxBytes}, or a prefix copy ending on a UTF-8
+     * codepoint boundary.
+     */
+    public static byte[] truncateUtf8Prefix(byte[] bytes, int maxBytes)
+    {
+        int cut = truncatedUtf8Length(bytes, 0, bytes.length, maxBytes);
+        return cut == bytes.length ? bytes : Arrays.copyOf(bytes, cut);
+    }
+
+    /**
+     * Returns {@code bytes} if its length is within {@code maxBytes}, or a copy of its first {@code maxBytes} bytes.
+     */
+    public static byte[] rawPrefix(byte[] bytes, int maxBytes)
+    {
+        return bytes.length <= maxBytes ? bytes : Arrays.copyOf(bytes, maxBytes);
+    }
+
+    /**
      * Returns the maximum size of the terms of a vector index, see {@link #maxTermSize()}.
      */
     public static long maxVectorTermSize()
@@ -591,23 +685,36 @@ public class IndexContext implements ComponentsContext
         Version version = version();
         long maxTermSize = maxTermSize();
         long maxAnalyzedSize = maxAnalyzedSize(version);
+        boolean usesLiteralPrefix = usesLiteralPrefix(version);
+        int literalPrefixBytes = usesLiteralPrefix ? literalPrefixBytes() : 0;
         boolean hasMaxTermSize = (isLiteral() || isVector()) && (state == null || state.isOrdinaryUser());
         if (isAnalyzed)
         {
-            // An analyzer can make a term larger than the value, so its terms are checked unless it bounds them by the
-            // size of the value under every limit below. Analyzers with a bound only take text, whose on-disk size is
-            // its size.
-            long maxTermsBound = analyzerFactory.maxTermsSize(cellBuffer.remaining());
-            long maxTermBound = analyzerFactory.maxTermSize(cellBuffer.remaining());
-            if (maxTermsBound >= 0 && maxTermsBound < maxAnalyzedSize
-                && (!hasMaxTermSize || maxTermBound <= maxTermSize)
-                && !termSizeGuardrail.triggersOn(maxTermBound, state))
-                return;
+            if (usesLiteralPrefix)
+            {
+                // A non-tokenizing analyzer produces at most one term, truncated to literalPrefixBytes.
+                if ((!hasMaxTermSize || literalPrefixBytes <= maxTermSize)
+                    && !termSizeGuardrail.triggersOn(literalPrefixBytes, state))
+                    return;
+            }
+            else
+            {
+                // An analyzer can make a term larger than the value, so its terms are checked unless it bounds them by the
+                // size of the value under every limit below. Analyzers with a bound only take text, whose on-disk size is
+                // its size.
+                long maxTermsBound = analyzerFactory.maxTermsSize(cellBuffer.remaining());
+                long maxTermBound = analyzerFactory.maxTermSize(cellBuffer.remaining());
+                if (maxTermsBound >= 0 && maxTermsBound < maxAnalyzedSize
+                    && (!hasMaxTermSize || maxTermBound <= maxTermSize)
+                    && !termSizeGuardrail.triggersOn(maxTermBound, state))
+                    return;
+            }
         }
         else
         {
-            boolean overMaxTermSize = hasMaxTermSize && !fitsMaxTermSize(cellBuffer, maxTermSize, version);
-            if (!overMaxTermSize && !termSizeGuardrail.triggersOn(cellBuffer.remaining(), state))
+            ByteBuffer checked = usesLiteralPrefix ? truncateUtf8Prefix(cellBuffer, literalPrefixBytes) : cellBuffer;
+            boolean overMaxTermSize = hasMaxTermSize && !fitsMaxTermSize(checked, maxTermSize, version);
+            if (!overMaxTermSize && !termSizeGuardrail.triggersOn(checked.remaining(), state))
                 return;
         }
 
@@ -620,6 +727,8 @@ public class IndexContext implements ComponentsContext
             while (analyzer.hasNext())
             {
                 ByteBuffer term = analyzer.next();
+                if (usesLiteralPrefix)
+                    term = truncateUtf8Prefix(term, literalPrefixBytes);
                 int size = term.remaining();
                 termCount++;
                 termsSize += size;
@@ -720,6 +829,8 @@ public class IndexContext implements ComponentsContext
 
         Version version = version();
         long maxAnalyzedSize = maxAnalyzedSize(version);
+        boolean usesLiteralPrefix = usesLiteralPrefix(version);
+        int literalPrefixBytes = usesLiteralPrefix ? literalPrefixBytes() : 0;
         analyzer.reset(cellBuffer);
         try
         {
@@ -730,6 +841,8 @@ public class IndexContext implements ComponentsContext
             while (analyzer.hasNext())
             {
                 ByteBuffer term = analyzer.next();
+                if (usesLiteralPrefix)
+                    term = truncateUtf8Prefix(term, literalPrefixBytes);
                 int size = term.remaining();
                 if (!validateMaxTermSize(key, term, version))
                 {
@@ -945,6 +1058,7 @@ public class IndexContext implements ComponentsContext
         if (!subtractMatches
             || TypeUtil.supportsRounding(expression.validator)
             || hasPartitionAwareIndex(memtables)
+            || hasTruncatedTerms(memtables)
             || expression.hasUnindexedEmptyValue()
             || !canSubtractMatches(expression))
         {
@@ -978,6 +1092,16 @@ public class IndexContext implements ComponentsContext
         for (MemtableIndex memtable : memtables)
         {
             if (!memtable.version().onDiskFormat().indexFeatureSet().isRowAware())
+                return true;
+        }
+        return false;
+    }
+
+    private static boolean hasTruncatedTerms(Collection<MemtableIndex> memtables)
+    {
+        for (MemtableIndex memtable : memtables)
+        {
+            if (memtable instanceof TrieMemtableIndex && ((TrieMemtableIndex) memtable).hasTruncatedTerms())
                 return true;
         }
         return false;
@@ -1527,6 +1651,22 @@ public class IndexContext implements ComponentsContext
         if (operator == Expression.Op.NOT_EQ)
             return !isAnalyzed && !TypeUtil.isBytes(validator);
         return operator != null;
+    }
+
+    @Nullable
+    public ByteBuffer primaryKeyValue(PrimaryKey pk)
+    {
+        switch (column.kind)
+        {
+            case PARTITION_KEY:
+                return partitionKeyType instanceof CompositeType
+                       ? CompositeType.extractComponent(pk.partitionKey().getKey(), column.position())
+                       : pk.partitionKey().getKey();
+            case CLUSTERING:
+                return pk.isStaticRow() || pk.clustering() == null ? null : pk.clustering().bufferAt(column.position());
+            default:
+                return null;
+        }
     }
 
     public ByteBuffer getValueOf(DecoratedKey key, Row row, long nowInSecs)

@@ -357,6 +357,16 @@ cluster that mixes it with this version. All but the last affect which schemas a
 
 New features
 ------------
+    - On SAI format JA, non-analyzed and non-tokenizing (case_sensitive, normalize, ascii, without positions) literal
+      indexes on text, varchar, and ascii columns index a UTF-8 prefix of up to cassandra.sai.literal_prefix_bytes
+      bytes (default 256, minimum 4) for values whose indexed term exceeds that limit instead of skipping or rejecting
+      them. Normalization runs before truncation. All equality, range, LIKE, TOKEN_LIKE, REGEX, FUZZY, negation,
+      ORDER BY, BM25, COUNT(*), and FACET queries preserve exact full-value semantics, with zero metadata or storage
+      overhead on segments that contain no truncated values. Segments that contain truncated rows disable COUNT(*)
+      pushdown and direct segment merge, and read cells for equal-prefix ORDER BY groups. On these format JA indexes,
+      the sai_string_term_size_warn_threshold and sai_string_term_size_fail_threshold guardrails apply to the indexed
+      prefix length rather than the full value length; they continue to apply unchanged to individual tokens of
+      index_analyzer indexes, position-enabled indexes, map entries, and formats before JA.
     - On SAI format JA, the default limit on the cumulative size of analyzed tokens for a single value is raised
       from 8 KiB to 1024 KiB (1 MiB) when cassandra.sai.max_analyzed_size_kb is not set. Setting
       -Dcassandra.sai.max_analyzed_size_kb overrides this limit for all formats, and formats before JA keep the

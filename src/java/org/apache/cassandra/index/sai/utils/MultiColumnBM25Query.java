@@ -491,6 +491,8 @@ public final class MultiColumnBM25Query
                 AbstractAnalyzer analyzer = docAnalyzers[f];
                 Version version = ctx.version();
                 long maxAnalyzedSize = IndexContext.maxAnalyzedSize(version);
+                boolean usesLiteralPrefix = ctx.usesLiteralPrefix(version);
+                int literalPrefixBytes = usesLiteralPrefix ? IndexContext.literalPrefixBytes() : 0;
                 int rawTokenCount = 0;
                 long bytesCount = 0L;
                 int indexedTokenCount = 0;
@@ -509,7 +511,10 @@ public final class MultiColumnBM25Query
                             dropped = true;
                             break;
                         }
-                        if (!ctx.validateMaxTermSize(partitionKey, token, version))
+                        ByteBuffer checkedToken = usesLiteralPrefix && token.remaining() > literalPrefixBytes
+                                                  ? IndexContext.truncateUtf8Prefix(token, literalPrefixBytes)
+                                                  : token;
+                        if (!ctx.validateMaxTermSize(partitionKey, checkedToken, version))
                             continue;
                         indexedTokenCount++;
                         if (wanted.contains(token))

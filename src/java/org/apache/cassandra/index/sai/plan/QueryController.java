@@ -1021,7 +1021,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
             if (index instanceof TrieMemtableIndex)
             {
                 TrieMemtableIndex trie = (TrieMemtableIndex) index;
-                if (trie.hasSkippedTerms() || trie.hasUnindexedValues())
+                if (trie.hasSkippedTerms() || trie.hasUnindexedValues() || trie.hasTruncatedTerms())
                     return false;
             }
             else if (index instanceof CompactTextMemtableIndex)
@@ -1057,10 +1057,11 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     }
 
     /**
-     * Whether a literal index is known to have omitted rows (oversized/unindexed memtable terms, failed writes,
-     * unindexed empty values, or post-ED SSTable segments whose term count does not match their row count).
-     * Unlike {@link #hasCompleteLiteralIndex(IndexContext)}, legacy pre-ED SSTables without term-count metadata
-     * and empty indexes are not treated as incomplete so automatic leaf removal preserves ordered text scans there.
+     * Whether a literal index is known to have omitted or prefix-truncated rows (oversized/unindexed/truncated
+     * memtable terms, failed writes, unindexed empty values, or post-ED SSTable segments whose postings are
+     * incomplete or prefix-truncated). Unlike {@link #hasCompleteLiteralIndex(IndexContext)}, legacy pre-ED
+     * SSTables without term-count metadata and empty indexes are not treated as incomplete so automatic leaf
+     * removal preserves ordered text scans there.
      */
     private boolean hasKnownIncompleteLiteralIndex(IndexContext context)
     {
@@ -1077,7 +1078,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
             if (index instanceof TrieMemtableIndex)
             {
                 TrieMemtableIndex trie = (TrieMemtableIndex) index;
-                if (trie.hasSkippedTerms() || trie.hasUnindexedValues())
+                if (trie.hasSkippedTerms() || trie.hasUnindexedValues() || trie.hasTruncatedTerms())
                     return true;
             }
             else if (index instanceof CompactTextMemtableIndex)

@@ -22,6 +22,7 @@ import java.lang.invoke.MethodHandles;
 import java.util.BitSet;
 import java.util.Collections;
 import java.util.Map;
+import java.util.NavigableSet;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 import java.util.function.LongSupplier;
@@ -237,6 +238,8 @@ public class MemtableIndexWriter implements PerIndexWriter
                 byte[] encodedDocLengths = null;
                 int maxDocRowId = -1;
                 Int2IntHashMap docLengths;
+                BitSet truncatedRows = null;
+                int truncatedPrefixBytes = 0;
                 long termSum = 0L;
                 long rowCount = 0L;
                 if (prebuiltDocLengths != null)
@@ -254,6 +257,26 @@ public class MemtableIndexWriter implements PerIndexWriter
                     for (int i = 0; i < rangeIndexes.length; i++)
                     {
                         TrieMemoryIndex trieMemoryIndex = (TrieMemoryIndex) rangeIndexes[i];
+                        if (isJA && trieMemoryIndex.hasTruncatedTerms())
+                        {
+                            NavigableSet<PrimaryKey> truncKeys = trieMemoryIndex.truncatedKeys();
+                            if (truncKeys != null)
+                            {
+                                for (PrimaryKey pk : truncKeys)
+                                {
+                                    int rowId = rowMapping.get(pk);
+                                    if (rowId >= 0)
+                                    {
+                                        if (truncatedRows == null)
+                                        {
+                                            truncatedRows = new BitSet();
+                                            truncatedPrefixBytes = trieMemoryIndex.literalPrefixBytes();
+                                        }
+                                        truncatedRows.set(rowId);
+                                    }
+                                }
+                            }
+                        }
                         for (Map.Entry<PrimaryKey, Integer> entry : trieMemoryIndex.getDocLengths().entrySet())
                         {
                             int rowId = rowMapping.get(entry.getKey());
@@ -292,6 +315,7 @@ public class MemtableIndexWriter implements PerIndexWriter
                     try (V10LiteralIndexWriter writer = new V10LiteralIndexWriter(v10Outputs, writeBM25, compression, expectedTerms))
                     {
                         writer.setPresentRows(presentRows);
+                        writer.setTruncatedRows(truncatedRows, truncatedPrefixBytes);
                         if (encodedDocLengths != null)
                             indexMetas = writer.writeAll(metadataBuilder.intercept(terms), encodedDocLengths, maxDocRowId + 1);
                         else

@@ -88,6 +88,16 @@ public class PrimaryKeys implements Iterable<MemoryIndex.PkWithFrequency>
         MAP_ENTRY_OVERHEAD = nodeSize + (nodeSize / 2);
     }
 
+    public static long mapBaseSize()
+    {
+        return MAP_BASE_SIZE;
+    }
+
+    public static long mapEntryOverhead()
+    {
+        return MAP_ENTRY_OVERHEAD;
+    }
+
     // Holds one of four states published by a single volatile write:
     //   null                                      -> empty
     //   PrimaryKey                                -> single key with frequency 1 (no positions)

@@ -960,6 +960,13 @@ public enum CassandraRelevantProperties
     SAI_LATEST_VERSION("cassandra.sai.latest_version", "dc"),
 
     /**
+     * Maximum byte length of indexed prefixes for long non-analyzed and non-tokenizing normalized (without positions)
+     * text and ASCII literals on format JA and later. Values whose indexed term exceeds this limit are truncated at a
+     * UTF-8 codepoint boundary after normalization instead of being skipped. Must be at least 4.
+     */
+    SAI_LITERAL_PREFIX_BYTES("cassandra.sai.literal_prefix_bytes", "256"),
+
+    /**
      * Maximum cumulative size in KiB of analyzed tokens indexed for a single value.
      * Defaults to 8 KiB on formats before JA and 1024 KiB on format JA when unset.
      */

@@ -306,14 +306,15 @@ public final class MultiColumnBM25Executor
         {
             for (SSTableIndex index : views[f].sstableIndexes)
             {
-                if (!index.getVersion().onOrAfter(Version.JA))
+                if (!index.getVersion().onOrAfter(Version.JA) || index.hasTruncatedTerms())
                     return false;
                 List<Segment> segments = index.getSegments();
                 for (int s = 0; s < segments.size(); s++)
                 {
                     Segment seg = segments.get(s);
                     if (seg.metadata.totalTermCount == INVALID_TOTAL_TERM_COUNT
-                        || !(seg.indexSearcher() instanceof V10LiteralIndexSearcher))
+                        || !(seg.indexSearcher() instanceof V10LiteralIndexSearcher)
+                        || ((V10LiteralIndexSearcher) seg.indexSearcher()).hasTruncatedTerms())
                         return false;
                 }
             }

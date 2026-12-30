@@ -40,12 +40,14 @@ import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.index.sai.disk.EmptyIndex;
 import org.apache.cassandra.index.sai.disk.PrimaryKeyMapIterator;
 import org.apache.cassandra.index.sai.disk.SearchableIndex;
+import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
 import org.apache.cassandra.index.sai.disk.format.IndexComponents;
 import org.apache.cassandra.index.sai.disk.format.IndexFeatureSet;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.v1.Segment;
 import org.apache.cassandra.index.sai.disk.v1.V1SearchableIndex;
 import org.apache.cassandra.index.sai.disk.v10.V10PresentRows;
+import org.apache.cassandra.index.sai.disk.v10.dict.V10SegmentMeta;
 import org.apache.cassandra.index.sai.iterators.KeyRangeAntiJoinIterator;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIntersectionIterator;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
@@ -282,7 +284,8 @@ public class SSTableIndex implements Comparable<SSTableIndex>
             || TypeUtil.supportsRounding(expression.validator)
             || !this.getVersion().onDiskFormat().indexFeatureSet().isRowAware()
             || expression.hasUnindexedEmptyValue()
-            || !IndexContext.canSubtractMatches(expression))
+            || !IndexContext.canSubtractMatches(expression)
+            || hasTruncatedTerms())
         {
             return allKeys;
         }
@@ -347,6 +350,22 @@ public class SSTableIndex implements Comparable<SSTableIndex>
     }
 
     /**
+     * @return whether any segment of this index contains prefix-truncated literal terms
+     */
+    public boolean hasTruncatedTerms()
+    {
+        if (!getVersion().onOrAfter(Version.JA) || indexContext.isVector() || !(searchableIndex instanceof V1SearchableIndex))
+            return false;
+        List<Segment> segments = getSegments();
+        for (int i = 0; i < segments.size(); i++)
+        {
+            if (V10SegmentMeta.hasTruncatedTerms(segments.get(i).metadata.componentMetadatas.getOptional(IndexComponentType.TERMS_DATA)))
+                return true;
+        }
+        return false;
+    }
+
+    /**
      * @return the rows with a value for the column, or {@code null} if they aren't known
      */
     @Nullable
@@ -388,8 +407,8 @@ public class SSTableIndex implements Comparable<SSTableIndex>
         }
 
         assert expression.getOp() == Expression.Op.NOT_MATCH;
-        // An expired or deleted term can still have a posting.
-        if (!expression.canSubtractMatches() || sstable.mayHaveTombstones() || expression.hasUnindexedEmptyValue())
+        // An expired or deleted term can still have a posting, and prefix-truncated terms can produce false positives.
+        if (!expression.canSubtractMatches() || sstable.mayHaveTombstones() || expression.hasUnindexedEmptyValue() || hasTruncatedTerms())
             return candidates;
 
         KeyRangeIntersectionIterator.Builder matches = KeyRangeIntersectionIterator.builder().withTimeoutChecks(context);

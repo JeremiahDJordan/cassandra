@@ -58,6 +58,7 @@ import org.apache.cassandra.index.sai.disk.v10.V10OnDiskFormat;
 import org.apache.cassandra.index.sai.disk.v10.V10PresentRows;
 import org.apache.cassandra.index.sai.disk.v10.V10SegmentSources;
 import org.apache.cassandra.index.sai.disk.v10.V10TermsMerge;
+import org.apache.cassandra.index.sai.disk.v10.dict.V10SegmentMeta;
 import org.apache.cassandra.index.sai.disk.vector.CassandraDiskAnn;
 import org.apache.cassandra.index.sai.disk.vector.CassandraOnHeapGraph;
 import org.apache.cassandra.index.sai.disk.vector.VectorCompression.CompressionType;
@@ -386,9 +387,28 @@ public class SSTableIndexWriter implements PerIndexWriter
         }
 
         long allocated = -1;
-        // a term over the size limit isn't in the index
-        if (sources != null && (indexContext.isAnalyzed() || indexContext.validateMaxTermSize(key.partitionKey(), term, perIndexComponents.version())))
-            allocated = copyTerms(key, sstableRowId);
+        if (sources != null)
+        {
+            // a term over the size limit isn't in the index; a term that may exceed the JA literal prefix length must be truncated
+            boolean canCopy;
+            if (currentBuilder.literalPrefixBytes > 0)
+            {
+                long maxNormalizedBytes = indexContext.isAnalyzed()
+                                          ? indexContext.getAnalyzerFactory().maxTermSize(term.remaining())
+                                          : term.remaining();
+                canCopy = maxNormalizedBytes >= 0
+                          && maxNormalizedBytes <= currentBuilder.literalPrefixBytes
+                          && maxNormalizedBytes <= indexContext.maxTermSize()
+                          && indexContext.validateMaxTermSize(key.partitionKey(), term, perIndexComponents.version());
+            }
+            else
+            {
+                canCopy = indexContext.isAnalyzed()
+                          || indexContext.validateMaxTermSize(key.partitionKey(), term, perIndexComponents.version());
+            }
+            if (canCopy)
+                allocated = copyTerms(key, sstableRowId);
+        }
         if (needsRowRebuild)
             return;
         if (allocated < 0)
@@ -564,13 +584,18 @@ public class SSTableIndexWriter implements PerIndexWriter
         if (missingPresence && perIndexComponents.version() == Version.JA && !indexContext.isVector())
             V10PresentRows.discard(segments.get(0).componentMetadatas);
 
-        // A scalar cell supplies at most one term. Empty or oversized values can leave it without one.
+        // A scalar cell supplies at most one term. Empty, oversized, or prefix-truncated values cannot use exact counts.
         if (checkCount)
         {
             long terms = 0;
+            boolean anyTruncated = false;
             for (SegmentMetadata segment : segments)
+            {
                 terms += segment.totalTermCount;
-            if (terms == indexedCells)
+                if (V10SegmentMeta.hasTruncatedTerms(segment.componentMetadatas.getOptional(IndexComponentType.TERMS_DATA)))
+                    anyTruncated = true;
+            }
+            if (!anyTruncated && terms == indexedCells)
             {
                 for (SegmentMetadata segment : segments)
                     segment.componentMetadatas.get(IndexComponentType.TERMS_DATA).attributes.put(V10OnDiskFormat.EXACT_COUNT, "1");

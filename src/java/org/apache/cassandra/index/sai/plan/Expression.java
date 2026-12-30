@@ -26,6 +26,7 @@ package org.apache.cassandra.index.sai.plan;
 
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
@@ -938,6 +939,55 @@ public class Expression
 
         int cmp = compareLiteral(value, upper.value.raw);
         return cmp < 0 || cmp == 0 && upper.inclusive;
+    }
+
+    /**
+     * Checks whether an already-indexed (already-normalized) literal term satisfies this expression's bounds
+     * without re-running the analyzer.
+     */
+    public boolean isIndexedLiteralTermSatisfiedBy(byte[] termBytes)
+    {
+        if (operation == Op.AUTOMATON)
+            return LikePatterns.accepts(getAutomaton(), termBytes);
+        if (operation == Op.PREFIX)
+        {
+            byte[] prefix = ByteBufferUtil.getArray(lower.value.encoded);
+            return termBytes.length >= prefix.length
+                   && Arrays.equals(termBytes, 0, prefix.length, prefix, 0, prefix.length);
+        }
+        ByteBuffer buf = ByteBuffer.wrap(termBytes);
+        if (operation == Op.NOT_EQ)
+        {
+            if (lower != null && ByteBufferUtil.compareUnsigned(buf, lower.value.encoded) == 0)
+                return false;
+            for (ByteBuffer excluded : exclusions)
+            {
+                if (ByteBufferUtil.compareUnsigned(buf, excluded) == 0)
+                    return false;
+            }
+            return true;
+        }
+        if (lower != null)
+        {
+            int cmp = ByteBufferUtil.compareUnsigned(buf, lower.value.encoded);
+            if (cmp < 0 || (cmp == 0 && !lower.inclusive))
+                return false;
+        }
+        if (upper != null)
+        {
+            int cmp = ByteBufferUtil.compareUnsigned(buf, upper.value.encoded);
+            if (cmp > 0 || (cmp == 0 && !upper.inclusive))
+                return false;
+        }
+        if (!exclusions.isEmpty())
+        {
+            for (ByteBuffer excluded : exclusions)
+            {
+                if (ByteBufferUtil.compareUnsigned(buf, excluded) == 0)
+                    return false;
+            }
+        }
+        return true;
     }
 
     /**

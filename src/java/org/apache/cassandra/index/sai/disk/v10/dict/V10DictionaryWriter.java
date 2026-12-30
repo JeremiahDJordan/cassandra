@@ -90,6 +90,9 @@ public final class V10DictionaryWriter implements Closeable
     private final DataOutputPlus termsWriter;
     private final V10PostingsWriter postingsWriter;
     private BitSet presentRows;
+    @Nullable
+    private BitSet truncatedRows;
+    private int truncatedPrefixBytes;
     private final long termsStartOffset;
     private final long postingsStartOffset;
     private boolean termsHeaderWritten;
@@ -356,6 +359,22 @@ public final class V10DictionaryWriter implements Closeable
     public void setPresentRows(BitSet rows)
     {
         this.presentRows = rows;
+    }
+
+    public void setTruncatedRows(@Nullable BitSet rows, int prefixBytes)
+    {
+        if (rows != null && !rows.isEmpty())
+        {
+            if (prefixBytes <= 0)
+                throw new IllegalArgumentException("truncated prefixBytes must be positive, got " + prefixBytes);
+            this.truncatedRows = rows;
+            this.truncatedPrefixBytes = prefixBytes;
+        }
+        else
+        {
+            this.truncatedRows = null;
+            this.truncatedPrefixBytes = 0;
+        }
     }
 
     public long getPostingCount()
@@ -1815,6 +1834,21 @@ public final class V10DictionaryWriter implements Closeable
 
         long dataEnd = termsWriter.position();
         termsWriter.padToPageBoundary();
+        int metaTruncPrefixBytes = 0;
+        long truncRowsStart = -1L;
+        long truncRowsFooter = -1L;
+        int truncRowsCount = 0;
+        int truncRowsDirLen = 0;
+        boolean truncRowsHasFreqs = false;
+        if (truncatedRows != null && !truncatedRows.isEmpty() && postingsWriter.writeBitSet(truncatedRows))
+        {
+            metaTruncPrefixBytes = truncatedPrefixBytes;
+            truncRowsStart = postingsWriter.lastBlocksStart();
+            truncRowsFooter = postingsWriter.lastFooterOffset();
+            truncRowsCount = postingsWriter.lastRowCount();
+            truncRowsDirLen = postingsWriter.lastDirLen();
+            truncRowsHasFreqs = writeFrequencies;
+        }
         long presentRoot = postingsWriter.writePresentRows(presentRows);
         postingsWriter.complete();
 
@@ -1824,7 +1858,9 @@ public final class V10DictionaryWriter implements Closeable
 
         V10SegmentMeta meta = new V10SegmentMeta(isNumeric, fixedValueLength, blocksStart, blocksEnd, lastBlockStart,
                                                  trieRoot, filterStart, filterBlockCount, auxDirStart, dataEnd,
-                                                 numBlocks, termCount, postingCount, hasExternalPositions, compression);
+                                                 numBlocks, termCount, postingCount, hasExternalPositions,
+                                                 metaTruncPrefixBytes, truncRowsStart, truncRowsFooter,
+                                                 truncRowsCount, truncRowsDirLen, truncRowsHasFreqs, compression);
         Map<String, String> attrs = meta.toAttributes();
 
         SegmentMetadata.ComponentMetadataMap metadataMap = new SegmentMetadata.ComponentMetadataMap();

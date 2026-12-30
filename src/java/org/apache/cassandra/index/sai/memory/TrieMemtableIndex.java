@@ -186,10 +186,20 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
             return false;
         for (TrieMemoryIndex memoryIndex : rangeIndexes)
         {
-            if (memoryIndex.hasSkippedTerms())
+            if (memoryIndex.hasSkippedTerms() || memoryIndex.hasTruncatedTerms())
                 return false;
         }
         return true;
+    }
+
+    public boolean hasTruncatedTerms()
+    {
+        for (TrieMemoryIndex memoryIndex : rangeIndexes)
+        {
+            if (memoryIndex.hasTruncatedTerms())
+                return true;
+        }
+        return false;
     }
 
     public boolean hasSkippedTerms()
@@ -510,16 +520,30 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
                     return List.of(rows);
             }
 
-            var iterators = new ArrayList<CloseableIterator<PrimaryKeyWithSortKey>>(endShard - startShard + 1);
+            List<CloseableIterator<PrimaryKeyWithSortKey>> iterators = new ArrayList<>(endShard - startShard + 1);
+            ColumnMetadata column = indexContext.getDefinition();
             for (int shard = startShard; shard <= endShard; ++shard)
             {
                 assert rangeIndexes[shard] != null;
-                iterators.add(orderer.isGeo()
-                              ? rangeIndexes[shard].nearest(orderer.geoOrder(), slice == null ? null : slice.getGeoPredicate(), queryContext)
-                              : rangeIndexes[shard].orderBy(orderer, slice));
+                if (orderer.isGeo())
+                    iterators.add(rangeIndexes[shard].nearest(orderer.geoOrder(), slice == null ? null : slice.getGeoPredicate(), queryContext));
+                else if (rangeIndexes[shard].hasTruncatedTerms())
+                    iterators.add(rangeIndexes[shard].orderBy(orderer, slice, keyRange, queryContext, limit,
+                                                              pk -> readFullMemtableValue(queryContext, pk, column)));
+                else
+                    iterators.add(rangeIndexes[shard].orderBy(orderer, slice));
             }
             return iterators;
         }
+    }
+
+    @Nullable
+    private ByteBuffer readFullMemtableValue(QueryContext queryContext, PrimaryKey pk, ColumnMetadata column)
+    {
+        if (column.isPrimaryKeyColumn())
+            return indexContext.primaryKeyValue(pk);
+        Cell<?> cell = getCellForKey(queryContext, pk);
+        return cell == null || cell.isTombstone() ? null : cell.buffer();
     }
 
     /**
@@ -555,7 +579,7 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
             case NOT_CONTAINS_KEY:
             case NOT_CONTAINS_VALUE:
                 // The search returns all the rows when it can't subtract the matches of the negated expression
-                if (TypeUtil.supportsRounding(expression.validator) || !IndexContext.canSubtractMatches(expression))
+                if (TypeUtil.supportsRounding(expression.validator) || !IndexContext.canSubtractMatches(expression) || hasTruncatedTerms())
                     return Memtable.estimateRowCount(memtable);
                 else
                     // need to clamp at 0, because row count is imprecise

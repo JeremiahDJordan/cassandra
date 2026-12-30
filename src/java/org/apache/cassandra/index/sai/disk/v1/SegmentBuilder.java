@@ -135,6 +135,9 @@ public abstract class SegmentBuilder
     private long maxSSTableRowId = -1;
     long segmentRowIdOffset = 0;
     protected final BitSet presentRows;
+    protected final int literalPrefixBytes;
+    @Nullable
+    protected BitSet truncatedRows;
     int rowCount = 0;
     private long lastCountedRowId = -1;
     long totalTermCount = 0;
@@ -288,6 +291,7 @@ public abstract class SegmentBuilder
                 try (V10LiteralIndexWriter writer = new V10LiteralIndexWriter(outputs, writeBM25, compression, ramIndexer.termCount()))
                 {
                     writer.setPresentRows(presentRows);
+                    writer.setTruncatedRows(truncatedRows, literalPrefixBytes);
                     SegmentMetadata.ComponentMetadataMap metadataMap = writer.writeAll(ramIndexer, metadataBuilder,
                                                                                        writeBM25 ? ramIndexer.getDocLengths() : null);
                     metadataBuilder.setComponentsMetadata(metadataMap);
@@ -399,6 +403,7 @@ public abstract class SegmentBuilder
             try (V10LiteralIndexWriter writer = new V10LiteralIndexWriter(v10OutputsProvider.get(), writeBM25, compression, terms.expectedTermCount()))
             {
                 writer.setPresentRows(presentRows);
+                writer.setTruncatedRows(truncatedRows, literalPrefixBytes);
                 metadataBuilder.setComponentsMetadata(writer.writeAll(terms, metadataBuilder, writeBM25 ? ramIndexer.getDocLengths() : null));
                 metadataBuilder.setTermRange(first, decode(writer.lastTerm()));
                 if (writeBM25)
@@ -671,6 +676,7 @@ public abstract class SegmentBuilder
         this.limiter = limiter;
         this.segmentRowIdOffset = rowIdOffset;
         this.presentRows = V10PresentRows.builder(components);
+        this.literalPrefixBytes = context.usesLiteralPrefix(components.version()) ? IndexContext.literalPrefixBytes() : 0;
         this.lastValidSegmentRowID = testLastValidSegmentRowId >= 0 ? testLastValidSegmentRowId : LAST_VALID_SEGMENT_ROW_ID;
 
         minimumFlushBytes = limiter.limitBytes() / ACTIVE_BUILDER_COUNT.getAndIncrement();
@@ -724,7 +730,30 @@ public abstract class SegmentBuilder
             if (positions != null)
                 positions.clear();
             List<ByteBuffer> terms = new ArrayList<>(ByteLimitedMaterializer.materializeTokens(analyzer, rawTerm, context, key, positions, components.version()));
+            boolean truncated = false;
+            if (literalPrefixBytes > 0)
+            {
+                for (int i = 0; i < terms.size(); i++)
+                {
+                    ByteBuffer term = terms.get(i);
+                    if (term.remaining() > literalPrefixBytes)
+                    {
+                        terms.set(i, IndexContext.truncateUtf8Prefix(term, literalPrefixBytes));
+                        truncated = true;
+                    }
+                }
+            }
             terms.removeIf(term -> !context.validateMaxTermSize(key.partitionKey(), term, components.version()));
+            if (truncated && !terms.isEmpty())
+            {
+                if (truncatedRows == null)
+                    truncatedRows = new BitSet();
+                int prevBytes = truncatedRows.size() / Byte.SIZE;
+                truncatedRows.set(Math.toIntExact(sstableRowId - segmentRowIdOffset));
+                long added = truncatedRows.size() / Byte.SIZE - prevBytes;
+                totalBytesAllocated += added;
+                totalSize += added;
+            }
             totalSize += add(terms, key, sstableRowId);
             totalTermCount += terms.size();
             if (indexMetrics != null)

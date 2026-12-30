@@ -2325,7 +2325,10 @@ drop_compact_storage_enabled: false
 # before emitting a failure (defaults to -1 to disable)
 #sai_sstable_indexes_per_query_fail_threshold: -1
 
-# Guardrail specifying warn/fail thresholds for the size of string terms written to an SAI index
+# Guardrail specifying warn/fail thresholds for the size of string terms written to an SAI index.
+# On SAI format JA and later, non-analyzed and non-tokenizing text and ASCII indexes without positions truncate
+# values to a UTF-8 prefix of at most cassandra.sai.literal_prefix_bytes (256 bytes by default) after normalization,
+# so these thresholds apply to the indexed prefix length on those indexes.
 # sai_string_term_size_warn_threshold: 1KiB
 # sai_string_term_size_fail_threshold: 8KiB
 

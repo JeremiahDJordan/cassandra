@@ -666,7 +666,7 @@ public class FormatJACountTest extends SAITester
         try
         {
             execute("INSERT INTO %s (pk, ck, s) VALUES (1, 0, ?)", longValue);
-            Guardrails.instance.setSaiStringTermSizeThreshold(null, "1KiB");
+            Guardrails.instance.setSaiStringTermSizeThreshold(null, "128B");
             execute("UPDATE %s SET s = 'short' WHERE pk = 1 AND ck = 0");
         }
         finally
@@ -689,7 +689,7 @@ public class FormatJACountTest extends SAITester
         try
         {
             execute("INSERT INTO %s (pk, ck, vals) VALUES (1, 0, ?)", set(longValue, "short"));
-            Guardrails.instance.setSaiStringTermSizeThreshold(null, "1KiB");
+            Guardrails.instance.setSaiStringTermSizeThreshold(null, "128B");
             execute("UPDATE %s SET vals = ? WHERE pk = 1 AND ck = 0", Collections.singleton("short"));
         }
         finally

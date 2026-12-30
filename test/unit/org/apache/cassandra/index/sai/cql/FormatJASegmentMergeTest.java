@@ -494,7 +494,7 @@ public class FormatJASegmentMergeTest extends SAITester
                               new String[]{ "(label)" + SAI, "(body)" + ANALYZED },
                               new String[]{ "SELECT pk FROM %s WHERE label > 'a'" },
                               () -> {
-                                  Guardrails.instance.setSaiStringTermSizeThreshold(null, "1KiB");
+                                  Guardrails.instance.setSaiStringTermSizeThreshold(null, "128B");
                                   executeInternal("INSERT INTO %s (pk, label, body) VALUES (1, ?, 'red')", label);
                                   executeInternal("INSERT INTO %s (pk, label, body) VALUES (2, 'b', 'red')");
                                   flush();

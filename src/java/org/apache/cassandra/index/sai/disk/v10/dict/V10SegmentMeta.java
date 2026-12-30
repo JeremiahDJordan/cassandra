@@ -22,6 +22,7 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import javax.annotation.Nullable;
 
+import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.disk.v1.SegmentMetadata;
 import org.apache.cassandra.index.sai.utils.SAICodecUtils;
 import org.apache.cassandra.schema.CompressionParams;
@@ -45,6 +46,12 @@ public final class V10SegmentMeta
     private static final String ATTR_TERM_COUNT = "term_count";
     private static final String ATTR_POSTING_COUNT = "posting_count";
     public static final String ATTR_HAS_EXT_POSITIONS = "has_ext_positions";
+    public static final String ATTR_TRUNC_PREFIX_BYTES = "trunc_prefix_bytes";
+    private static final String ATTR_TRUNC_ROWS_START = "trunc_rows_start";
+    private static final String ATTR_TRUNC_ROWS_FOOTER = "trunc_rows_footer";
+    private static final String ATTR_TRUNC_ROWS_COUNT = "trunc_rows_count";
+    private static final String ATTR_TRUNC_ROWS_DIR_LEN = "trunc_rows_dir_len";
+    private static final String ATTR_TRUNC_ROWS_FREQS = "trunc_rows_freqs";
     private static final String ATTR_COMP_PREFIX = "comp.";
 
     public final boolean isNumeric;
@@ -61,6 +68,12 @@ public final class V10SegmentMeta
     public final long termCount;
     public final long postingCount;
     public final boolean hasExternalPositions;
+    public final int truncatedPrefixBytes;
+    public final long truncatedRowsStart;
+    public final long truncatedRowsFooter;
+    public final int truncatedRowsCount;
+    public final int truncatedRowsDirLen;
+    public final boolean truncatedRowsHasFreqs;
     @Nullable
     public final CompressionParams compression;
 
@@ -100,6 +113,33 @@ public final class V10SegmentMeta
                           boolean hasExternalPositions,
                           @Nullable CompressionParams compression)
     {
+        this(isNumeric, fixedValueLength, blocksStart, blocksEnd, lastBlockStart, trieRoot,
+             filterStart, filterBlockCount, auxDirStart, dataEnd, numBlocks, termCount,
+             postingCount, hasExternalPositions, 0, -1L, -1L, 0, 0, false, compression);
+    }
+
+    public V10SegmentMeta(boolean isNumeric,
+                          int fixedValueLength,
+                          long blocksStart,
+                          long blocksEnd,
+                          long lastBlockStart,
+                          long trieRoot,
+                          long filterStart,
+                          int filterBlockCount,
+                          long auxDirStart,
+                          long dataEnd,
+                          int numBlocks,
+                          long termCount,
+                          long postingCount,
+                          boolean hasExternalPositions,
+                          int truncatedPrefixBytes,
+                          long truncatedRowsStart,
+                          long truncatedRowsFooter,
+                          int truncatedRowsCount,
+                          int truncatedRowsDirLen,
+                          boolean truncatedRowsHasFreqs,
+                          @Nullable CompressionParams compression)
+    {
         this.isNumeric = isNumeric;
         this.fixedValueLength = fixedValueLength;
         this.blocksStart = blocksStart;
@@ -114,6 +154,12 @@ public final class V10SegmentMeta
         this.termCount = termCount;
         this.postingCount = postingCount;
         this.hasExternalPositions = hasExternalPositions;
+        this.truncatedPrefixBytes = truncatedPrefixBytes;
+        this.truncatedRowsStart = truncatedRowsStart;
+        this.truncatedRowsFooter = truncatedRowsFooter;
+        this.truncatedRowsCount = truncatedRowsCount;
+        this.truncatedRowsDirLen = truncatedRowsDirLen;
+        this.truncatedRowsHasFreqs = truncatedRowsHasFreqs;
         this.compression = compression;
     }
 
@@ -123,6 +169,19 @@ public final class V10SegmentMeta
     public static long termCount(SegmentMetadata.ComponentMetadata termsMeta)
     {
         return Long.parseLong(termsMeta.attributes.get(ATTR_TERM_COUNT));
+    }
+
+    /**
+     * @return whether the segment contains prefix-truncated literal terms, without opening its dictionary
+     */
+    public static boolean hasTruncatedTerms(@Nullable SegmentMetadata.ComponentMetadata termsMeta)
+    {
+        return termsMeta != null && termsMeta.attributes != null && termsMeta.attributes.containsKey(ATTR_TRUNC_PREFIX_BYTES);
+    }
+
+    public boolean hasTruncatedTerms()
+    {
+        return truncatedPrefixBytes > 0;
     }
 
     public boolean hasAuxPyramid()
@@ -165,6 +224,16 @@ public final class V10SegmentMeta
         attrs.put(ATTR_POSTING_COUNT, Long.toString(postingCount));
         if (hasExternalPositions)
             attrs.put(ATTR_HAS_EXT_POSITIONS, "1");
+        if (truncatedPrefixBytes > 0)
+        {
+            attrs.put(ATTR_TRUNC_PREFIX_BYTES, Integer.toString(truncatedPrefixBytes));
+            attrs.put(ATTR_TRUNC_ROWS_START, Long.toString(truncatedRowsStart));
+            attrs.put(ATTR_TRUNC_ROWS_FOOTER, Long.toString(truncatedRowsFooter));
+            attrs.put(ATTR_TRUNC_ROWS_COUNT, Integer.toString(truncatedRowsCount));
+            attrs.put(ATTR_TRUNC_ROWS_DIR_LEN, Integer.toString(truncatedRowsDirLen));
+            if (truncatedRowsHasFreqs)
+                attrs.put(ATTR_TRUNC_ROWS_FREQS, "1");
+        }
         if (compression != null && compression.isEnabled())
         {
             for (Map.Entry<String, String> e : compression.asMap().entrySet())
@@ -199,6 +268,12 @@ public final class V10SegmentMeta
             long termCount = parseLongAttr(attrs, ATTR_TERM_COUNT, -1L);
             long postingCount = parseLongAttr(attrs, ATTR_POSTING_COUNT, -1L);
             boolean hasExternalPositions = "1".equals(attrs.get(ATTR_HAS_EXT_POSITIONS));
+            int truncatedPrefixBytes = parseIntAttr(attrs, ATTR_TRUNC_PREFIX_BYTES, 0);
+            long truncatedRowsStart = parseLongAttr(attrs, ATTR_TRUNC_ROWS_START, -1L);
+            long truncatedRowsFooter = parseLongAttr(attrs, ATTR_TRUNC_ROWS_FOOTER, -1L);
+            int truncatedRowsCount = parseIntAttr(attrs, ATTR_TRUNC_ROWS_COUNT, 0);
+            int truncatedRowsDirLen = parseIntAttr(attrs, ATTR_TRUNC_ROWS_DIR_LEN, 0);
+            boolean truncatedRowsHasFreqs = "1".equals(attrs.get(ATTR_TRUNC_ROWS_FREQS));
 
             if (numBlocks <= 0 || termCount < 0L || postingCount < 0L
                 || dataEnd <= 0L || dataEnd > fileLength
@@ -209,6 +284,15 @@ public final class V10SegmentMeta
                 throw new CorruptIndexException("Invalid JA segment metadata bounds: blocks=[" + blocksStart
                                                 + ", " + blocksEnd + "), last=" + lastBlockStart + ", dataEnd=" + dataEnd
                                                 + ", numBlocks=" + numBlocks, filePath);
+            }
+            if (truncatedPrefixBytes < 0
+                || (truncatedPrefixBytes > 0 && (truncatedPrefixBytes < IndexContext.MIN_LITERAL_PREFIX_BYTES
+                                                 || truncatedRowsCount <= 0 || truncatedRowsStart < 0L
+                                                 || truncatedRowsFooter <= truncatedRowsStart || truncatedRowsDirLen < 0)))
+            {
+                throw new CorruptIndexException("Invalid JA truncated rows metadata: prefixBytes=" + truncatedPrefixBytes
+                                                + ", count=" + truncatedRowsCount + ", start=" + truncatedRowsStart
+                                                + ", footer=" + truncatedRowsFooter + ", dirLen=" + truncatedRowsDirLen, filePath);
             }
             if (numBlocks > 1 && (trieRoot < blocksEnd || trieRoot >= dataEnd))
                 throw new CorruptIndexException("Invalid JA upper trie root " + trieRoot, filePath);
@@ -243,7 +327,9 @@ public final class V10SegmentMeta
 
             return new V10SegmentMeta(isNumeric, fixedLen, blocksStart, blocksEnd, lastBlockStart, trieRoot,
                                       filterStart, filterBlocks, auxDirStart, dataEnd, numBlocks, termCount,
-                                      postingCount, hasExternalPositions, compression);
+                                      postingCount, hasExternalPositions, truncatedPrefixBytes, truncatedRowsStart,
+                                      truncatedRowsFooter, truncatedRowsCount, truncatedRowsDirLen,
+                                      truncatedRowsHasFreqs, compression);
         }
         catch (CorruptIndexException e)
         {

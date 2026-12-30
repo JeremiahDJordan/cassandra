@@ -238,6 +238,24 @@ public final class V10DictionaryReader implements Closeable
         return meta;
     }
 
+    /**
+     * Opens the segment's posting list of prefix-truncated row IDs, or {@code null} if no term was truncated.
+     */
+    @Nullable
+    public PostingList openTruncatedRows(@Nullable QueryContext context,
+                                         @Nullable QueryEventListener.PostingListEventListener listener) throws IOException
+    {
+        if (!meta.hasTruncatedTerms())
+            return null;
+        V10PostingList postings = V10PostingList.openExternal(postingsFile, null, null,
+                                                              meta.truncatedRowsStart, meta.truncatedRowsFooter,
+                                                              meta.truncatedRowsCount, meta.truncatedRowsDirLen,
+                                                              meta.truncatedRowsHasFreqs, false, false, false, listener);
+        if (context != null)
+            postings.setQueryContext(context);
+        return postings;
+    }
+
     public long dictionaryBytes()
     {
         return meta.blocksEnd - meta.blocksStart;

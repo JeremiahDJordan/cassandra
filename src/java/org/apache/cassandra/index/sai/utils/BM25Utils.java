@@ -217,12 +217,12 @@ public class BM25Utils
         return normalizedTf * idf;
     }
 
-    private static float scoreDoc(DocTF doc,
-                                  Map<ByteBuffer, Long> frequencies,
-                                  long docCount,
-                                  double avgDocLength,
-                                  List<ByteBuffer> queryTerms,
-                                  boolean quantizeDocLength)
+    public static float scoreDoc(DocTF doc,
+                                 Map<ByteBuffer, Long> frequencies,
+                                 long docCount,
+                                 double avgDocLength,
+                                 List<ByteBuffer> queryTerms,
+                                 boolean quantizeDocLength)
     {
         int docLength = quantizeDocLength ? V10Bm25Impacts.quantizeDocLength(doc.termCount()) : doc.termCount();
         double score = 0.0;
