@@ -134,7 +134,7 @@ public class ViewManager
         for (Map.Entry<String, ViewMetadata> entry : newViewsByName.entrySet())
         {
             if (!viewsByName.containsKey(entry.getKey()))
-                addView(entry.getValue());
+                addView(entry.getValue(), keyspaceMetadata);
         }
     }
 
@@ -168,7 +168,7 @@ public class ViewManager
         }
     }
 
-    public void addView(ViewMetadata definition)
+    private void addView(ViewMetadata definition, KeyspaceMetadata keyspaceMetadata)
     {
         // Skip if the base table doesn't exist due to schema propagation issues, see CASSANDRA-13737
         if (!keyspace.hasColumnFamilyStore(definition.baseTableId))
@@ -180,7 +180,8 @@ public class ViewManager
         }
 
         View view = new View(definition, keyspace.getColumnFamilyStore(definition.baseTableId));
-        forTable(keyspace.getMetadata().tables.getNullable(view.getDefinition().baseTableId)).add(view);
+        // the base table can be new in the same schema change, so the current schema may not have it yet
+        forTable(keyspaceMetadata.tables.getNullable(definition.baseTableId)).add(view);
         viewsByName.put(definition.name(), view);
     }
 

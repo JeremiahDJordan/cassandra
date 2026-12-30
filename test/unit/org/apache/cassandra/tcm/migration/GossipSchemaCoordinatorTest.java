@@ -323,6 +323,30 @@ public class GossipSchemaCoordinatorTest
     }
 
     @Test
+    public void testTableAndViewInOneChangeFromPeer()
+    {
+        boolean viewsEnabled = DatabaseDescriptor.getMaterializedViewsEnabled();
+        DatabaseDescriptor.setMaterializedViewsEnabled(true);
+        try
+        {
+            Keyspaces before = ClusterMetadata.current().schema.getKeyspaces();
+            execute("CREATE TABLE %s.base (k int PRIMARY KEY, v int)");
+            Keyspaces after = execute("CREATE MATERIALIZED VIEW %1$s.mv AS SELECT * FROM %1$s.base WHERE v IS NOT NULL AND k IS NOT NULL PRIMARY KEY (v, k)").schema.getKeyspaces();
+            execute("DROP MATERIALIZED VIEW %s.mv");
+            execute("DROP TABLE %s.base");
+
+            coordinator.applyMutations(SchemaKeyspace.convertSchemaDiffToMutations(Keyspaces.diff(before, after), FBUtilities.timestampMicros()), false);
+            assertNotNull(Keyspace.open(KEYSPACE).viewManager.getByName("mv"));
+            execute("DROP MATERIALIZED VIEW %s.mv");
+            execute("DROP TABLE %s.base");
+        }
+        finally
+        {
+            DatabaseDescriptor.setMaterializedViewsEnabled(viewsEnabled);
+        }
+    }
+
+    @Test
     public void testPeerChangeThatFailsNotPulledAgain() throws Exception
     {
         ClusterMetadata before = ClusterMetadata.current();
