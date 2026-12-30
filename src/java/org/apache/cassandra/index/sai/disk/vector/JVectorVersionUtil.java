@@ -68,7 +68,7 @@ public class JVectorVersionUtil
 
     /**
      * Decide whether we should write NVQ vectors to disk.
-     * With NVQ, we use M * (7 + D / M) bytes, where D is the number of dimensions and M is the number of subvectors.
+     * With NVQ, we use 4 + 28M + D bytes, where D is the number of dimensions and M is the number of subvectors.
      * For FP vectors, we trivially use 4D bytes
      * @param dimension vector dimension for the index
      * @param version SAI on disk version, which internally determines the jvector version
@@ -76,7 +76,7 @@ public class JVectorVersionUtil
      */
     public static boolean shouldWriteNVQ(int dimension, Version version)
     {
-        return ENABLE_NVQ && versionSupportsNVQ(version) && NUM_SUB_VECTORS * (7 + dimension / NUM_SUB_VECTORS) < 4 * dimension;
+        return ENABLE_NVQ && versionSupportsNVQ(version) && 4 + 28 * NUM_SUB_VECTORS + dimension < 4 * dimension;
     }
 
     public static boolean versionSupportsNVQ(Version version)

@@ -68,7 +68,7 @@ import static org.junit.Assert.assertTrue;
 public class VectorParallelFlushTest extends VectorTester.Versioned
 {
     private static final VectorTypeSupport vts = VectorizationProvider.getInstance().getVectorTypeSupport();
-    private static final int DIMENSION = 16;
+    private static final int DIMENSION = 32;
     private static final int ROWS = MIN_PQ_ROWS + 500; // enough for the flush to train PQ
     private static final int ROWS_WITH_HOLES = 2 * MIN_PQ_ROWS; // still enough distinct vectors to train PQ
 
