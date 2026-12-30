@@ -36,11 +36,15 @@ import org.apache.cassandra.cql3.functions.FunctionName;
 import org.apache.cassandra.cql3.functions.UDAggregate;
 import org.apache.cassandra.cql3.functions.UDFunction;
 import org.apache.cassandra.cql3.functions.UserFunction;
+import org.apache.cassandra.cql3.functions.masking.ColumnMask;
 import org.apache.cassandra.db.marshal.AbstractType;
+import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.KeyspaceMetadata;
+import org.apache.cassandra.schema.KeyspaceMetadata.KeyspaceDiff;
 import org.apache.cassandra.schema.Keyspaces;
 import org.apache.cassandra.schema.Keyspaces.KeyspacesDiff;
 import org.apache.cassandra.schema.Schema;
+import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.schema.UserFunctions;
 import org.apache.cassandra.schema.UserFunctions.FunctionsDiff;
 import org.apache.cassandra.service.ClientState;
@@ -174,6 +178,35 @@ public final class CreateFunctionStatement extends AlterSchemaStatement
         }
 
         return schema.withAddedOrUpdated(keyspace.withSwapped(functions));
+    }
+
+    @Override
+    void validateSubmitted(KeyspacesDiff diff)
+    {
+        KeyspaceDiff keyspace = diff.altered.get(0);
+        validateMasks(keyspace.before, keyspace.after.userFunctions, !keyspace.udfs.altered.isEmpty());
+    }
+
+    /**
+     * The stored mask of a column doesn't say which overload it uses, so nodes couldn't read it with some of them.
+     */
+    private void validateMasks(KeyspaceMetadata keyspace, UserFunctions functions, boolean isReplaced)
+    {
+        FunctionName name = new FunctionName(keyspaceName, functionName);
+        for (TableMetadata table : keyspace.tablesAndViews())
+        {
+            for (ColumnMetadata column : table.columns())
+            {
+                ColumnMask mask = column.getMask();
+                if (mask == null || !mask.function.name().equals(name))
+                    continue;
+
+                if (mask.isReadableWith(column.type, keyspace.userFunctions) && !mask.isReadableWith(column.type, functions))
+                    throw ire("Cannot %s function '%s', as it would no longer be clear which function masks column '%s' of table '%s'. %s",
+                              isReplaced ? "replace" : "create", functionName, column.name, table,
+                              isReplaced ? "Keep the return type" : "Use another function name");
+            }
+        }
     }
 
     SchemaChange schemaChangeEvent(KeyspacesDiff diff)

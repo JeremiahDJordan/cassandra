@@ -725,6 +725,13 @@ Upgrading
       can be missing from them. Restore the table from them, for example with nodetool import before you create its
       indexes, or delete them by hand. Move them away on every affected node before you create a table with the same id
       (WITH ID), or with the same name if the directory has no id in its name, as the node loads them otherwise.
+    - CREATE FUNCTION is refused if a masked column uses a function of the same name and the stored mask would no longer
+      tell which of them it uses, for example because the new one also accepts and returns the type of the column. A
+      node that read such a mask from a snapshot of the cluster metadata didn't start. This includes CREATE OR REPLACE
+      FUNCTION with another return type. Use another function name, or keep the return type. For existing cases, check
+      the functions that system_schema.column_masks names and that have several overloads in system_schema.functions. To
+      drop such an overload, first drop the masks that use a function of this name, and mask the columns again
+      afterwards. (CASSANDRA-XXXXX)
 
 Deprecation
 -----------
