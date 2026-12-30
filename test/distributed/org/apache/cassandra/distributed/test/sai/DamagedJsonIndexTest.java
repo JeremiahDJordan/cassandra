@@ -100,7 +100,10 @@ public class DamagedJsonIndexTest extends JsonIndexTestBase
     public static void setupCluster() throws IOException
     {
         cluster = init(Cluster.build(3)
-                              .withConfig(config -> config.with(NETWORK, GOSSIP))
+                              .withConfig(config -> config.with(NETWORK, GOSSIP)
+                                                          // the damaged replica also reads for its own coordinator when it is slow
+                                                          .set("dynamic_snitch", false)
+                                                          .set("dynamic_snitch_badness_threshold", Double.MAX_VALUE))
                               .withInstanceInitializer((loader, number) -> BuildInterceptor.install(loader))
                               .start());
         cluster.disableAutoCompaction(KEYSPACE);
