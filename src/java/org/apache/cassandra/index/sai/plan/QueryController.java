@@ -240,6 +240,8 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     private OrderedSSTables cachedV10OrderSSTables;
     @Nullable
     private OrderedSSTables cachedV10Bm25SSTables;
+    @Nullable
+    private Boolean cachedCompleteOrderIndex;
     private double cachedBm25Selectivity = -1.0;
 
     private final boolean coversFullRing;
@@ -652,7 +654,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
             if (canFallBackToFilterThenSort()
                 && optimizerOptions.hybridSortOrder() == OptimizerOptions.HybridSortOrder.AUTO
                 && !hasPartitionKeys(origPlan)
-                && hasCompleteLiteralIndex(orderer.context)
+                && hasCompleteOrderIndex(orderer)
                 && !(command instanceof SinglePartitionReadCommand))
             {
                 Plan.RowsIteration sortThenFilter = origPlan.withSortThenFilter();
@@ -663,13 +665,14 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
 
         plan = plan.limitIntersectedClauses(optimizerOptions.intersectionClauseLimit());
         if (optimizerOptions.queryOptimizationLevel() > 0)
-            plan = plan.replaceOverCapKeysSort();
+            plan = plan.preferCheaperFormatJABm25Scan().replaceOverCapKeysSort();
 
         // Apply the hybrid sort-order override AFTER optimization, so the optimizer cannot undo it.
         // (The optimizer replaces any KeysSort back to a ScoredIndexScan for non-selective WHERE clauses.)
         plan = applyHybridSortOrderOverrideToRows(plan);
         if (orderer != null)
         {
+            hasCompleteOrderIndex(orderer);
             v10FilteredOrderSSTables(orderer);
             v10Bm25SSTables(orderer);
             if (orderer.isBM25())
@@ -879,6 +882,15 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
             if (scan.predicate != null)
                 existing.add(scan.predicate);
 
+        boolean skipLessSelectiveTerms = optimizerOptions.queryOptimizationLevel() > 0 && isFormatJABm25Only();
+        double sourceExpectedKeys = skipLessSelectiveTerms ? source.expectedKeys() : Double.POSITIVE_INFINITY;
+        if (skipLessSelectiveTerms)
+        {
+            int maxKeys = maxFilterThenSortKeys();
+            if (maxKeys > 0 && maxKeys != Integer.MAX_VALUE && sourceExpectedKeys > maxKeys)
+                skipLessSelectiveTerms = false;
+        }
+
         List<Plan.KeysIteration> termScans = new ArrayList<>();
         for (ByteBuffer term : orderer.getQueryTerms())
         {
@@ -886,10 +898,31 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
             if (existing.contains(expression))
                 continue;
             long expectedMatchingRowCount = Math.min(estimateMatchingRowCount(expression, Plan.DataScope.ALL), planFactory.tableMetrics.rows);
+            // Format JA BM25 already intersects query terms with the candidate bitset per segment,
+            // so cross-SSTable intersections with less selective terms only add skip overhead.
+            if (skipLessSelectiveTerms && expectedMatchingRowCount > 0L && expectedMatchingRowCount >= sourceExpectedKeys)
+                continue;
             termScans.add(planFactory.indexScan(expression, expectedMatchingRowCount));
         }
 
         return termScans.isEmpty() ? source : planFactory.intersection(source, termScans);
+    }
+
+    private boolean isFormatJABm25Only()
+    {
+        int rowLimit = command.limits().rows();
+        if (orderer == null
+            || !orderer.isBM25()
+            || orderer.isMultiColumnBM25()
+            || QueryView.Builder.isSingleKey(mergeRange)
+            || rowLimit <= 0
+            || rowLimit == Integer.MAX_VALUE)
+            return false;
+        QueryView view = getOrderingQueryView(orderer);
+        if (hasMemtableData(view) || view.sstableIndexes.isEmpty())
+            return false;
+        Plan.CostEstimator.OrderedSSTables tables = v10Bm25SSTables(orderer);
+        return tables.total > 0 && tables.v10Filtered == tables.total;
     }
 
     /**
@@ -2994,6 +3027,19 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         return capsFilterThenSort()
                ? configuredMaxFilterThenSortKeys()
                : Integer.MAX_VALUE;
+    }
+
+    @Override
+    public boolean hasCompleteOrderIndex(Orderer ordering)
+    {
+        if (ordering.isANN() || ordering.isBM25() || ordering.context == null)
+            return true;
+        if (ordering == orderer && cachedCompleteOrderIndex != null)
+            return cachedCompleteOrderIndex;
+        boolean complete = !queryViewsClosed && hasCompleteLiteralIndex(ordering.context);
+        if (ordering == orderer)
+            cachedCompleteOrderIndex = complete;
+        return complete;
     }
 
     @Override

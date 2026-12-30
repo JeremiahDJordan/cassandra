@@ -615,6 +615,39 @@ public class FilterThenSortBoundsTest extends SAITester
     }
 
     @Test
+    public void testNoSinglePredicateOrderedScanWithOversizedLiteral() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, tag text, title text, PRIMARY KEY (pk, ck))");
+        createIndex("CREATE CUSTOM INDEX ON %s(tag) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex'");
+
+        String oversized = "0" + "a".repeat((int) IndexContext.MAX_STRING_TERM_SIZE + 64);
+        for (int i = 0; i < 3000; i++)
+        {
+            String tag = i < 1500 ? "x" : "y";
+            String title = i == 100 ? oversized : String.format("b_%04d", i);
+            execute("INSERT INTO %s (pk, ck, tag, title) VALUES (?, ?, ?, ?)",
+                    i / 1500, i % 1500, tag, title);
+        }
+
+        String query = "SELECT pk, ck FROM %s WHERE tag = 'x' ORDER BY title LIMIT 1";
+        beforeAndAfterFlush(() -> assertSwitch(false, query, row(0, 100)));
+
+        // When the literal ordering index is complete (format >= ED records term counts on disk),
+        // the same query still chooses the ordered scan both before and after flush.
+        if (!Version.current(KEYSPACE).onOrAfter(Version.ED))
+            SAIUtil.setCurrentVersion(Version.ED);
+        createTable("CREATE TABLE %s (pk int, ck int, tag text, title text, PRIMARY KEY (pk, ck))");
+        createIndex("CREATE CUSTOM INDEX ON %s(tag) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex'");
+        for (int i = 0; i < 3000; i++)
+            execute("INSERT INTO %s (pk, ck, tag, title) VALUES (?, ?, ?, ?)",
+                    i / 1500, i % 1500, i < 1500 ? "x" : "y", String.format("b_%04d", i));
+
+        beforeAndAfterFlush(() -> assertSwitch(true, query, row(0, 0)));
+    }
+
+    @Test
     public void testNoFallBackForIsNullWithDroppedStaticColumn() throws Throwable
     {
         createTable("CREATE TABLE %s (pk int, ck int, s int static, tag text, last int, PRIMARY KEY (pk, ck))");

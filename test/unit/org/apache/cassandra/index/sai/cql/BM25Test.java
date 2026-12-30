@@ -1543,10 +1543,15 @@ public class BM25Test extends SAITester
         assertThatPlanFor("SELECT k FROM %s WHERE a < 500 AND b < 500 ORDER BY s BM25 OF '0' LIMIT 10", 10)
                 .uses(Plan.Bm25IndexScan.class);
 
-        // Intersection is better than BM25 but the individual intersected filters are not better;
-        // we use filter-then-sort including BM25 as a filter
-        assertThatPlanFor("SELECT k FROM %s WHERE a < 200 AND b < 200 ORDER BY s BM25 OF '0' LIMIT 10", 10)
-                .uses(Plan.NumericIndexScan.class, Plan.LiteralIndexScan.class);
+        // Intersection is better than BM25, while the individual intersected filters are not.
+        // Format JA scores less selective BM25 terms per segment against the candidate bitset,
+        // while older formats keep the BM25 term in the intersection.
+        if (testVersion.onOrAfter(Version.JA))
+            assertThatPlanFor("SELECT k FROM %s WHERE a < 200 AND b < 200 ORDER BY s BM25 OF '0' LIMIT 10", 10)
+                    .uses(Plan.NumericIndexScan.class);
+        else
+            assertThatPlanFor("SELECT k FROM %s WHERE a < 200 AND b < 200 ORDER BY s BM25 OF '0' LIMIT 10", 10)
+                    .uses(Plan.NumericIndexScan.class, Plan.LiteralIndexScan.class);
 
         // Intersection and its components are better than BM25;
         // we use filter-then-sort without including BM25 as a filter

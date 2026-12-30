@@ -21,6 +21,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Set;
+import java.util.function.DoubleSupplier;
 
 import org.junit.After;
 import org.junit.Test;
@@ -40,6 +41,7 @@ import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReadExecutionController;
 import org.apache.cassandra.db.filter.IndexHints;
 import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.db.marshal.Redaction;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.dht.AbstractBounds;
@@ -135,6 +137,8 @@ public class QueryControllerTest extends SAITester
     @Test
     public void testTokenRangeContainsAndBm25Estimates()
     {
+        DoubleSupplier savedHitRate = Plan.hitRateSupplier;
+        Plan.hitRateSupplier = () -> 1.0;
         StorageCompatibilityMode savedMode = DatabaseDescriptor.getStorageCompatibilityMode();
         DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
         SAIUtil.setCurrentVersion(Version.JA);
@@ -345,6 +349,159 @@ public class QueryControllerTest extends SAITester
         }
         finally
         {
+            Plan.hitRateSupplier = savedHitRate;
+            DatabaseDescriptor.setStorageCompatibilityMode(savedMode);
+        }
+    }
+
+    @Test
+    public void testFormatJAConjunctiveBm25SkipsLessSelectiveTermIntersections()
+    {
+        DoubleSupplier savedHitRate = Plan.hitRateSupplier;
+        Plan.hitRateSupplier = () -> 1.0;
+        StorageCompatibilityMode savedMode = DatabaseDescriptor.getStorageCompatibilityMode();
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
+        SAIUtil.setCurrentVersion(Version.JA);
+        CassandraRelevantProperties.SAI_MAX_FILTER_THEN_SORT_KEYS.setInt(10_000);
+        try
+        {
+            createTable("CREATE TABLE %s (pk int PRIMARY KEY, tag text, body text) " +
+                        "WITH compaction = {'class': 'SizeTieredCompactionStrategy', 'enabled': false}");
+            createIndex("CREATE INDEX ON %s(tag) USING 'sai'");
+            createIndex("CREATE INDEX ON %s(body) USING 'sai' WITH OPTIONS = {'index_analyzer': 'standard'}");
+
+            for (int s = 0; s < 4; s++)
+            {
+                int base = s * 500;
+                for (int pk = base; pk < base + 500; pk++)
+                {
+                    String tag = pk % 10 == 0 ? "t10" : (pk % 2 == 0 ? "t50" : "other");
+                    StringBuilder body = new StringBuilder();
+                    if (pk % 3 == 0)
+                        body.append("alpha ");
+                    if (pk % 2 == 0)
+                        body.append("beta ");
+                    if (pk % 100 == 2)
+                        body.append("rareword rarefilter ");
+                    body.append("doc").append(pk % 17);
+                    execute("INSERT INTO %s (pk, tag, body) VALUES (?, ?, ?)", pk, tag, body.toString());
+                }
+                flush();
+            }
+
+            ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+            assertEquals(4, cfs.getLiveSSTables().size());
+            IndexFeatureSet featureSet = Version.JA.onDiskFormat().indexFeatureSet();
+
+            // When BM25 terms ('alpha' ~33%, 'beta' ~50%) are less selective than the WHERE filter ('t10' ~10%),
+            // format JA skips adding cross-SSTable BM25 term intersections and keeps exact non-empty result parity.
+            String medCql = "SELECT pk FROM %s WHERE tag = 't10' ORDER BY body BM25 OF 'alpha beta' LIMIT 100";
+            ReadCommand medCmd = parseReadCommand(medCql);
+            Orderer medOrderer = Orderer.from(cfs.indexManager, medCmd.rowFilter());
+            QueryController medController = new QueryController(cfs, medCmd, medOrderer, featureSet, new QueryContext(), null);
+            try
+            {
+                Plan plan = medController.buildPlan();
+                assertTrue(plan.contains(p -> p instanceof Plan.KeysSort));
+                assertFalse("Should not intersect less selective BM25 terms on format JA:\n" + plan.toStringRecursive(Redaction.NONE),
+                            plan.contains(p -> p instanceof Plan.Intersection));
+            }
+            finally
+            {
+                medController.finish();
+            }
+            Object[][] medRows = getRows(execute(medCql));
+            assertTrue(medRows.length > 0);
+            assertRowsIgnoringOrder(execute(medCql + SORT_THEN_FILTER), medRows);
+            assertRowsIgnoringOrder(execute(medCql + FILTER_THEN_SORT), medRows);
+
+            // With query_optimization_level = 0, heuristic BM25 term pruning is disabled.
+            String opt0Cql = medCql + " WITH optimizer_options = {'query_optimization_level': 0}";
+            ReadCommand opt0Cmd = parseReadCommand(opt0Cql);
+            Orderer opt0Orderer = Orderer.from(cfs.indexManager, opt0Cmd.rowFilter());
+            QueryController opt0Controller = new QueryController(cfs, opt0Cmd, opt0Orderer, featureSet, new QueryContext(), null);
+            try
+            {
+                Plan plan = opt0Controller.buildPlan();
+                assertTrue(plan.contains(p -> p instanceof Plan.Intersection));
+            }
+            finally
+            {
+                opt0Controller.finish();
+            }
+
+            // A rare BM25 term (~1%, on pk % 100 == 2 with tag='t50') more selective than a broad WHERE filter ('t50' ~40%)
+            // is still intersected into whereKeysPlan and returns non-empty matching rows.
+            String rareCql = "SELECT pk FROM %s WHERE tag = 't50' ORDER BY body BM25 OF 'rareword beta' LIMIT 100";
+            ReadCommand rareCmd = parseReadCommand(rareCql + FILTER_THEN_SORT);
+            Orderer rareOrderer = Orderer.from(cfs.indexManager, rareCmd.rowFilter());
+            QueryController rareController = new QueryController(cfs, rareCmd, rareOrderer, featureSet, new QueryContext(), null);
+            try
+            {
+                Plan plan = rareController.buildPlan();
+                assertTrue(plan.contains(p -> p instanceof Plan.KeysSort));
+                assertTrue(plan.contains(p -> p instanceof Plan.Intersection));
+                assertEquals(20.0, plan.firstNodeOfType(Plan.LiteralIndexScan.class).expectedKeys(), 5.0);
+            }
+            finally
+            {
+                rareController.finish();
+            }
+            Object[][] rareRows = getRows(execute(rareCql));
+            assertEquals(20, rareRows.length);
+            assertRowsIgnoringOrder(execute(rareCql + FILTER_THEN_SORT), rareRows);
+            assertRowsIgnoringOrder(execute(rareCql + SORT_THEN_FILTER), rareRows);
+
+            // When the WHERE source exceeds maxFilterThenSortKeys, less selective BM25 terms are still intersected
+            // so the narrowed intersection can remain under the cap.
+            CassandraRelevantProperties.SAI_MAX_FILTER_THEN_SORT_KEYS.setInt(150);
+            String capCql = "SELECT pk FROM %s WHERE tag = 't10' ORDER BY body BM25 OF 'alpha' LIMIT 100";
+            ReadCommand capCmd = parseReadCommand(capCql);
+            Orderer capOrderer = Orderer.from(cfs.indexManager, capCmd.rowFilter());
+            QueryController capController = new QueryController(cfs, capCmd, capOrderer, featureSet, new QueryContext(), null);
+            try
+            {
+                Plan plan = capController.buildPlan();
+                assertTrue(plan.contains(p -> p instanceof Plan.KeysSort));
+                assertTrue(plan.contains(p -> p instanceof Plan.Intersection));
+            }
+            finally
+            {
+                capController.finish();
+            }
+            Object[][] capRows = getRows(execute(capCql));
+            assertTrue(capRows.length > 0);
+            assertRowsIgnoringOrder(execute(capCql + SORT_THEN_FILTER), capRows);
+
+            // A selective filter on the same BM25 column ('rarefilter' ~1%) is kept under KeysSort rather than
+            // collapsing directly into Bm25IndexScan for a broader BM25 query term ('beta' ~50%).
+            CassandraRelevantProperties.SAI_MAX_FILTER_THEN_SORT_KEYS.setInt(10_000);
+            String sameColCql = "SELECT pk FROM %s WHERE body : 'rarefilter' ORDER BY body BM25 OF 'beta' LIMIT 100";
+            ReadCommand sameColCmd = parseReadCommand(sameColCql);
+            Orderer sameColOrderer = Orderer.from(cfs.indexManager, sameColCmd.rowFilter());
+            QueryController sameColController = new QueryController(cfs, sameColCmd, sameColOrderer, featureSet, new QueryContext(), null);
+            try
+            {
+                Plan plan = sameColController.buildPlan();
+                assertTrue(plan.contains(p -> p instanceof Plan.KeysSort));
+                assertFalse(plan.contains(p -> p instanceof Plan.Bm25IndexScan));
+                assertEquals(20.0, plan.firstNodeOfType(Plan.LiteralIndexScan.class).expectedKeys(), 5.0);
+            }
+            finally
+            {
+                sameColController.finish();
+            }
+            Object[][] sameColRows = getRows(execute(sameColCql));
+            assertEquals(20, sameColRows.length);
+            assertRowsIgnoringOrder(execute(sameColCql + SORT_THEN_FILTER), sameColRows);
+
+            // A missing conjunctive BM25 term still short-circuits to an empty result.
+            String missingCql = "SELECT pk FROM %s WHERE tag = 't10' ORDER BY body BM25 OF 'nonexistent alpha' LIMIT 10";
+            assertEmpty(execute(missingCql));
+        }
+        finally
+        {
+            Plan.hitRateSupplier = savedHitRate;
             DatabaseDescriptor.setStorageCompatibilityMode(savedMode);
         }
     }

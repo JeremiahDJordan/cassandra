@@ -433,27 +433,51 @@ abstract public class Plan
 
             boolean bestOverCap = bestPlanSoFar.exceedsFilterThenSortCap();
             boolean candidateOverCap = candidate.exceedsFilterThenSortCap();
-            if (!candidateOverCap && (bestOverCap || candidate.fullCost() <= bestPlanSoFar.fullCost()))
+            if (!candidateOverCap
+                && (bestOverCap
+                    || (!bestPlanSoFar.dropsIncompleteOrderKeysSort(candidate)
+                        && candidate.fullCost() <= bestPlanSoFar.fullCost())))
                 bestPlanSoFar = candidate;
         }
 
-        for (KeysSort ks : bestPlanSoFar.nodesOfType(KeysSort.class))
-        {
-            if (ks.ordering.isBM25()
-                && !ks.usesIncludedIndex()
-                && factory.costEstimator.v10Bm25SSTables(ks.ordering).v10Filtered > 0)
-            {
-                Plan sortThenFilter = bestPlanSoFar.replaceNode(ks.id, ks.getSortThenFilterScan(null));
-                if (sortThenFilter.fullCost() <= bestPlanSoFar.fullCost())
-                    bestPlanSoFar = sortThenFilter;
-            }
-        }
-
+        bestPlanSoFar = bestPlanSoFar.preferCheaperFormatJABm25Scan();
         bestPlanSoFar = bestPlanSoFar.replaceOverCapKeysSort();
 
         if (logger.isTraceEnabled())
             logger.trace("Optimized plan:\n{}", bestPlanSoFar.toStringRecursive(Redaction.REDACT));
         return bestPlanSoFar;
+    }
+
+    private boolean dropsIncompleteOrderKeysSort(Plan candidate)
+    {
+        for (KeysSort ks : nodesOfType(KeysSort.class))
+        {
+            if (!factory.costEstimator.hasCompleteOrderIndex(ks.ordering)
+                && !candidate.contains(node -> node instanceof KeysSort))
+                return true;
+        }
+        return false;
+    }
+
+    /**
+     * Replaces any format JA BM25 {@link KeysSort} without a pinned source index by a
+     * {@link Bm25IndexScan} when the ordered scan is no more expensive.
+     */
+    protected Plan preferCheaperFormatJABm25Scan()
+    {
+        Plan result = this;
+        for (KeysSort ks : result.nodesOfType(KeysSort.class))
+        {
+            if (ks.ordering.isBM25()
+                && !ks.usesIncludedIndex()
+                && factory.costEstimator.v10Bm25SSTables(ks.ordering).v10Filtered > 0)
+            {
+                Plan sortThenFilter = result.replaceNode(ks.id, ks.getSortThenFilterScan(null));
+                if (sortThenFilter.fullCost() <= result.fullCost())
+                    result = sortThenFilter;
+            }
+        }
+        return result;
     }
 
     /**
@@ -1289,7 +1313,7 @@ abstract public class Plan
         {
             return Objects.equals(this.access, access)
                    ? this
-                   : new LiteralIndexScan(factory, id, predicate, matchingKeysCount, this.access, ordering, scope);
+                   : new LiteralIndexScan(factory, id, predicate, matchingKeysCount, access, ordering, scope);
         }
     }
 
@@ -1647,14 +1671,111 @@ abstract public class Plan
         @Override
         protected double estimateSelectivity()
         {
-            if (ordering.isBM25() && (ordering.isMultiColumnBM25() || ordering.minimumShouldMatch() < ordering.queryTermCount()))
+            if (ordering.isBM25())
             {
-                double bm25Selectivity = factory.costEstimator.estimateBM25Selectivity(ordering);
-                if (sourceMatchesQueryTerm())
-                    return min(source.selectivity(), bm25Selectivity);
-                return min(source.selectivity() * bm25Selectivity, bm25Selectivity);
+                if (ordering.isMultiColumnBM25() || ordering.minimumShouldMatch() < ordering.queryTermCount())
+                {
+                    double bm25Selectivity = factory.costEstimator.estimateBM25Selectivity(ordering);
+                    if (sourceMatchesQueryTerm())
+                        return min(source.selectivity(), bm25Selectivity);
+                    return min(source.selectivity() * bm25Selectivity, bm25Selectivity);
+                }
+                CostEstimator.OrderedSSTables tables = factory.costEstimator.v10Bm25SSTables(ordering);
+                if (tables.v10Filtered > 0 || factory.tableMetrics.sstables == 0)
+                    return conjunctiveBm25Selectivity(factory.costEstimator.estimateBM25Selectivity(ordering));
             }
             return source.selectivity();
+        }
+
+        private double conjunctiveBm25Selectivity(double bm25Selectivity)
+        {
+            return min(selectivityGivenConjunctiveBm25(source) * bm25Selectivity, bm25Selectivity);
+        }
+
+        private double selectivityGivenConjunctiveBm25(KeysIteration node)
+        {
+            if (isSingleColumnBm25QueryTermScan(node))
+                return 1.0;
+            if (node instanceof Intersection)
+            {
+                double product = 1.0;
+                List<KeysIteration> subplans = ((Intersection) node).subplansSupplier.orig;
+                for (int i = 0; i < subplans.size(); i++)
+                    product *= selectivityGivenConjunctiveBm25(subplans.get(i));
+                return product;
+            }
+            if (node instanceof Union)
+            {
+                Union union = (Union) node;
+                List<KeysIteration> subplans = union.subplansSupplier.orig;
+                if (union.disjoint)
+                {
+                    double sum = 0.0;
+                    for (int i = 0; i < subplans.size(); i++)
+                        sum += selectivityGivenConjunctiveBm25(subplans.get(i));
+                    return min(1.0, sum);
+                }
+                double inverse = 1.0;
+                for (int i = 0; i < subplans.size(); i++)
+                    inverse *= (1.0 - selectivityGivenConjunctiveBm25(subplans.get(i)));
+                return 1.0 - inverse;
+            }
+            return node.selectivity();
+        }
+
+        private boolean isSingleColumnBm25QueryTermScan(Plan node)
+        {
+            if (!(node instanceof IndexScan))
+                return false;
+            IndexScan scan = (IndexScan) node;
+            String indexName = ordering.getIndexName();
+            if (indexName == null
+                || !indexName.equals(scan.getIndexName())
+                || scan.predicate == null
+                || scan.predicate.phrase() != null
+                || scan.predicate.lower == null
+                || scan.predicate.lower.value == null)
+                return false;
+            Expression.Op op = scan.predicate.getOp();
+            if (op != Expression.Op.MATCH && op != Expression.Op.EQ)
+                return false;
+            List<ByteBuffer> queryTerms = ordering.getQueryTerms();
+            return !queryTerms.isEmpty()
+                   && (queryTerms.contains(scan.predicate.lower.value.raw)
+                       || queryTerms.contains(scan.predicate.lower.value.encoded));
+        }
+
+        private boolean isMultiColumnBm25QueryTermScan(Plan node, MultiColumnBM25Query query)
+        {
+            if (!(node instanceof IndexScan))
+                return false;
+            IndexScan scan = (IndexScan) node;
+            String scanIndex = scan.getIndexName();
+            if (scanIndex == null
+                || scan.predicate == null
+                || scan.predicate.phrase() != null
+                || scan.predicate.lower == null
+                || scan.predicate.lower.value == null)
+                return false;
+            Expression.Op op = scan.predicate.getOp();
+            if (op != Expression.Op.MATCH && op != Expression.Op.EQ)
+                return false;
+            ByteBuffer raw = scan.predicate.lower.value.raw;
+            ByteBuffer encoded = scan.predicate.lower.value.encoded;
+            int fieldCount = query.fieldCount();
+            int wordCount = query.wordCount();
+            for (int f = 0; f < fieldCount; f++)
+            {
+                if (!scanIndex.equals(query.context(f).getIndexName()))
+                    continue;
+                for (int w = 0; w < wordCount; w++)
+                {
+                    List<ByteBuffer> terms = query.word(w).terms(f);
+                    if (terms.contains(raw) || terms.contains(encoded))
+                        return true;
+                }
+            }
+            return false;
         }
 
         private boolean sourceMatchesQueryTerm()
@@ -1662,60 +1783,13 @@ abstract public class Plan
             if (ordering.isMultiColumnBM25())
             {
                 MultiColumnBM25Query query = ordering.getMultiColumnBM25Query();
-                int fieldCount = query.fieldCount();
-                int wordCount = query.wordCount();
-                if (wordCount == 0)
+                if (query.wordCount() == 0)
                     return false;
-                return source.contains(node -> {
-                    if (!(node instanceof IndexScan))
-                        return false;
-                    IndexScan scan = (IndexScan) node;
-                    String scanIndex = scan.getIndexName();
-                    if (scanIndex == null
-                        || scan.predicate == null
-                        || scan.predicate.lower == null
-                        || scan.predicate.lower.value == null)
-                        return false;
-                    Expression.Op op = scan.predicate.getOp();
-                    if (op != Expression.Op.MATCH && op != Expression.Op.EQ)
-                        return false;
-                    ByteBuffer raw = scan.predicate.lower.value.raw;
-                    ByteBuffer encoded = scan.predicate.lower.value.encoded;
-                    for (int f = 0; f < fieldCount; f++)
-                    {
-                        if (!scanIndex.equals(query.context(f).getIndexName()))
-                            continue;
-                        for (int w = 0; w < wordCount; w++)
-                        {
-                            List<ByteBuffer> terms = query.word(w).terms(f);
-                            if (terms.contains(raw) || terms.contains(encoded))
-                                return true;
-                        }
-                    }
-                    return false;
-                });
+                return source.contains(node -> isMultiColumnBm25QueryTermScan(node, query));
             }
-            String indexName = ordering.getIndexName();
-            if (indexName == null)
+            if (ordering.getIndexName() == null || ordering.getQueryTerms().isEmpty())
                 return false;
-            List<ByteBuffer> queryTerms = ordering.getQueryTerms();
-            if (queryTerms.isEmpty())
-                return false;
-            return source.contains(node -> {
-                if (!(node instanceof IndexScan))
-                    return false;
-                IndexScan scan = (IndexScan) node;
-                if (!indexName.equals(scan.getIndexName())
-                    || scan.predicate == null
-                    || scan.predicate.lower == null
-                    || scan.predicate.lower.value == null)
-                    return false;
-                Expression.Op op = scan.predicate.getOp();
-                if (op != Expression.Op.MATCH && op != Expression.Op.EQ)
-                    return false;
-                return queryTerms.contains(scan.predicate.lower.value.raw)
-                       || queryTerms.contains(scan.predicate.lower.value.encoded);
-            });
+            return source.contains(this::isSingleColumnBm25QueryTermScan);
         }
 
         @Override
@@ -2166,6 +2240,12 @@ abstract public class Plan
         public final RowsIteration limitIntersectedClauses(int clauseLimit)
         {
             return (RowsIteration) super.limitIntersectedClauses(clauseLimit);
+        }
+
+        @Override
+        public final RowsIteration preferCheaperFormatJABm25Scan()
+        {
+            return (RowsIteration) super.preferCheaperFormatJABm25Scan();
         }
 
         @Override
@@ -2649,13 +2729,32 @@ abstract public class Plan
                 // then we collapse sorting with filtering in a single plan node as the index
                 // is already sorted.
                 IndexScan indexScan = (IndexScan) source;
-                if (indexScan.scope == DataScope.ALL && indexScan.getIndexName().equals(ordering.getIndexName()))
+                if (indexScan.scope == DataScope.ALL
+                    && indexScan.getIndexName().equals(ordering.getIndexName())
+                    && (!ordering.isBM25() || matchesSingleBm25QueryTerm(indexScan, ordering)))
                     return indexScan(indexScan.predicate, indexScan.matchingKeysCount, ordering, id);
             }
 
             return (source instanceof Everything)
                    ? indexScan(null, tableMetrics.rows, ordering, id)
                    : new KeysSort(this, id, source, defaultAccess, ordering);
+        }
+
+        private static boolean matchesSingleBm25QueryTerm(IndexScan indexScan, Orderer ordering)
+        {
+            if (ordering.isMultiColumnBM25() || indexScan.predicate == null || indexScan.predicate.phrase() != null)
+                return false;
+            Expression.Op op = indexScan.predicate.getOp();
+            if ((op != Expression.Op.MATCH && op != Expression.Op.EQ)
+                || indexScan.predicate.lower == null
+                || indexScan.predicate.lower.value == null)
+                return false;
+            List<ByteBuffer> queryTerms = ordering.getQueryTerms();
+            if (queryTerms.size() != 1)
+                return false;
+            ByteBuffer term = queryTerms.get(0);
+            return term.equals(indexScan.predicate.lower.value.raw)
+                   || term.equals(indexScan.predicate.lower.value.encoded);
         }
 
         /**
@@ -2822,6 +2921,16 @@ abstract public class Plan
         default OrderedSSTables v10Bm25SSTables(Orderer ordering)
         {
             return OrderedSSTables.NONE;
+        }
+
+        /**
+         * Returns whether the ordering index contains every non-null value of its column, so
+         * automatic leaf removal may replace a {@link KeysSort} with an ordered scan without
+         * missing rows whose values were omitted from the index.
+         */
+        default boolean hasCompleteOrderIndex(Orderer ordering)
+        {
+            return true;
         }
 
         /**
@@ -3248,13 +3357,13 @@ abstract public class Plan
             if (this == o) return true;
             if (o == null || getClass() != o.getClass()) return false;
             Access that = (Access) o;
-            return Arrays.equals(counts, that.counts) && Arrays.equals(distances, that.distances);
+            return forceSkip == that.forceSkip && Arrays.equals(counts, that.counts) && Arrays.equals(distances, that.distances);
         }
 
         @Override
         public int hashCode()
         {
-            return Objects.hash(Arrays.hashCode(counts), Arrays.hashCode(distances));
+            return Objects.hash(forceSkip, Arrays.hashCode(counts), Arrays.hashCode(distances));
         }
     }
 

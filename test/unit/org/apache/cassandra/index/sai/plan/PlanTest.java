@@ -40,6 +40,7 @@ import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.marshal.Redaction;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.index.sai.IndexContext;
+import org.apache.cassandra.index.sai.analyzer.PhraseQuery;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.vector.VectorMemtableIndex;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
@@ -1397,6 +1398,9 @@ public class PlanTest
         Mockito.when(term1.getIndexName()).thenReturn("body_idx");
         Mockito.when(term2.getIndexName()).thenReturn("body_idx");
         Mockito.when(term3.getIndexName()).thenReturn("body_idx");
+        term1.lower = new Expression.Bound(andOrderer.getQueryTerms().get(0), UTF8Type.instance, true);
+        term2.lower = new Expression.Bound(andOrderer.getQueryTerms().get(1), UTF8Type.instance, true);
+        term3.lower = new Expression.Bound(andOrderer.getQueryTerms().get(2), UTF8Type.instance, true);
         Plan.KeysIteration conjInter = conjFactory.intersection(Lists.newArrayList(conjFactory.indexScan(saiPred1, 800_000),
                                                                                    conjFactory.indexScan(term1, 1_600_000),
                                                                                    conjFactory.indexScan(term2, 1_600_000),
@@ -1456,6 +1460,142 @@ public class PlanTest
         assertTrue(Double.isFinite(zeroBm25.fullCost()));
     }
 
+    @Test
+    public void testLiteralIndexScanAccessAndConjunctiveBm25Selectivity()
+    {
+        // Ordered LiteralIndexScan applies pushed-down Limit/Filter access instead of keeping default full-table access.
+        Plan.TableMetrics table1M = new Plan.TableMetrics(1_000_000, 10, 500, 13);
+        Orderer literalOrderer = Mockito.mock(Orderer.class);
+        Mockito.when(literalOrderer.isLiteral()).thenReturn(true);
+        Mockito.when(literalOrderer.getIndexName()).thenReturn("title_idx");
+        Mockito.when(literalOrderer.toString(Redaction.REDACT)).thenReturn("ORDER BY title ASC");
+        Mockito.when(literalOrderer.toString(Redaction.NONE)).thenReturn("ORDER BY title ASC");
+
+        Plan.Factory litFactory = new Plan.Factory(KEYSPACE, table1M, new CostEstimator(table1M, 13, 13, 32_768), IndexHints.NONE);
+        Plan.RowsIteration litPlan = litFactory.limit(
+            litFactory.recheckFilter(rowFilter1,
+                                     litFactory.fetch(litFactory.sort(litFactory.indexScan(saiPred4, 100_000), literalOrderer))),
+            10).optimize();
+        Plan.LiteralIndexScan orderedLitScan = litPlan.firstNodeOfType(Plan.LiteralIndexScan.class);
+        assertNotNull(orderedLitScan);
+        assertEquals(100.0, orderedLitScan.expectedKeys(), 0.01);
+        assertEquals(100.0 * SAI_KEY_COST, orderedLitScan.iterCost(), 0.01);
+
+        // An incomplete literal ordering index keeps KeysSort during leaf removal instead of collapsing to LiteralIndexScan.
+        Plan.Factory incompleteLitFactory = new Plan.Factory(KEYSPACE, table1M,
+                                                             new CostEstimator(table1M, 13, 13, 200_000, 0, 1.0, 1.0, false),
+                                                             IndexHints.NONE);
+        Plan.RowsIteration incompleteLitPlan = incompleteLitFactory.limit(
+            incompleteLitFactory.recheckFilter(rowFilter1,
+                                               incompleteLitFactory.fetch(incompleteLitFactory.sort(incompleteLitFactory.indexScan(saiPred4, 100_000), literalOrderer))),
+            10).optimize();
+        assertTrue(incompleteLitPlan.contains(p -> p instanceof Plan.KeysSort));
+        assertEquals(0, incompleteLitPlan.nodesOfType(Plan.LiteralIndexScan.class).stream().filter(s -> s.ordering() != null).count());
+
+        // Intersected LiteralIndexScan propagates skip distance and forceSkip cost across multiple SSTables.
+        Expression litA = saiPred("tag_a", Expression.Op.EQ, true);
+        Expression litB = saiPred("tag_b", Expression.Op.EQ, true);
+        Plan.KeysIteration inter = litFactory.intersection(Lists.newArrayList(litFactory.indexScan(litA, 100_000),
+                                                                              litFactory.indexScan(litB, 200_000)));
+        List<Plan> children = inter.subplans();
+        Plan.LiteralIndexScan second = (Plan.LiteralIndexScan) children.get(1);
+        assertTrue(second.access.meanDistance() > 1.0);
+        assertTrue(second.costPerKey() > SAI_KEY_COST);
+        assertNotEquals(Plan.Access.sequential(100), Plan.Access.sequential(100).forceSkip());
+
+        // Conjunctive BM25 KeysSort preserves BM25 selectivity whether term leaves are present, partially dropped, or absent.
+        Plan.TableMetrics table520k = new Plan.TableMetrics(520_000, 10, 300, 13);
+        Orderer andOrderer = bm25Orderer("body_idx", 2, 2);
+        Plan.Factory bm25Factory = new Plan.Factory(KEYSPACE, table520k, new CostEstimator(table520k, 0, 13, 65_536, 13, 0.05, 1.0), IndexHints.NONE);
+        Expression termA = saiPred("body_a", Expression.Op.MATCH, true);
+        Expression termB = saiPred("body_b", Expression.Op.MATCH, true);
+        Mockito.when(termA.getIndexName()).thenReturn("body_idx");
+        Mockito.when(termB.getIndexName()).thenReturn("body_idx");
+        termA.lower = new Expression.Bound(andOrderer.getQueryTerms().get(0), UTF8Type.instance, true);
+        termB.lower = new Expression.Bound(andOrderer.getQueryTerms().get(1), UTF8Type.instance, true);
+
+        Plan.KeysIteration termAScan = bm25Factory.indexScan(termA, 104_000);
+        Plan.KeysIteration termBScan = bm25Factory.indexScan(termB, 130_000);
+        Plan.KeysIteration whereOnly = bm25Factory.indexScan(litA, 52_000);
+        Plan.KeysIteration withOneTerm = bm25Factory.intersection(Lists.newArrayList(whereOnly, termAScan));
+        Plan.KeysIteration withBothTerms = bm25Factory.intersection(Lists.newArrayList(whereOnly, termAScan, termBScan));
+
+        Plan.KeysIteration sortWhereOnly = bm25Factory.sort(whereOnly, andOrderer);
+        Plan.KeysIteration sortWithOne = bm25Factory.sort(withOneTerm, andOrderer);
+        Plan.KeysIteration sortWithBoth = bm25Factory.sort(withBothTerms, andOrderer);
+        assertEquals(0.005, sortWhereOnly.selectivity(), 1e-9);
+        assertEquals(0.005, sortWithOne.selectivity(), 1e-9);
+        assertEquals(0.005, sortWithBoth.selectivity(), 1e-9);
+
+        // Removing conjunctive BM25 term leaves below a recheck filter does not inflate Fetch rows beyond LIMIT.
+        Plan.RowsIteration limitedWithBoth = bm25Factory.limit(bm25Factory.recheckFilter(rowFilter1, bm25Factory.fetch(sortWithBoth)), 1000);
+        Plan.RowsIteration limitedAfterRemovals = (Plan.RowsIteration) limitedWithBoth.removeRestriction(termAScan.id)
+                                                                                      .removeRestriction(termBScan.id);
+        assertEquals(1000.0, limitedAfterRemovals.estimatedRowsToFetch(), 0.01);
+
+        // Nested Union containing a bare BM25 query term does not double-count that term.
+        Plan.KeysIteration unionWithTerm = bm25Factory.union(Lists.newArrayList(bm25Factory.indexScan(termA, 104_000),
+                                                                                bm25Factory.indexScan(litB, 26_000)));
+        Plan.KeysIteration interWithUnion = bm25Factory.intersection(Lists.newArrayList(whereOnly, unionWithTerm));
+        assertEquals(0.005, bm25Factory.sort(interWithUnion, andOrderer).selectivity(), 1e-9);
+
+        // Nested Union of an Intersection containing a query term preserves exact conditional selectivity.
+        Plan.KeysIteration interTermAndFilter = bm25Factory.intersection(Lists.newArrayList(bm25Factory.indexScan(termA, 104_000),
+                                                                                            bm25Factory.indexScan(litB, 26_000)));
+        Plan.KeysIteration unionOfInter = bm25Factory.union(Lists.newArrayList(interTermAndFilter, bm25Factory.indexScan(litA, 52_000)));
+        double expectedUnionGivenBm25 = 1.0 - (1.0 - 0.05) * (1.0 - 0.10);
+        assertEquals(expectedUnionGivenBm25 * 0.05, bm25Factory.sort(unionOfInter, andOrderer).selectivity(), 1e-9);
+
+        // Phrase predicates beginning with a BM25 query term are not treated as bare query-term scans or collapsed into Bm25IndexScan.
+        Orderer singleTermOrderer = bm25Orderer("body_idx", 1, 1);
+        Expression phraseExpr = saiPred("body_phrase", Expression.Op.MATCH, true);
+        Mockito.when(phraseExpr.getIndexName()).thenReturn("body_idx");
+        Mockito.when(phraseExpr.phrase()).thenReturn(Mockito.mock(PhraseQuery.class));
+        phraseExpr.lower = new Expression.Bound(singleTermOrderer.getQueryTerms().get(0), UTF8Type.instance, true);
+        Plan.KeysIteration phraseSort = bm25Factory.sort(bm25Factory.indexScan(phraseExpr, 5_200), singleTermOrderer);
+        assertTrue(phraseSort instanceof Plan.KeysSort);
+        assertEquals(0.01 * 0.05, phraseSort.selectivity(), 1e-9);
+
+        // Same-index non-query filter does not collapse into Bm25IndexScan, while an identical single-term scan does.
+        Expression bodyOther = saiPred("body_other", Expression.Op.MATCH, true);
+        Mockito.when(bodyOther.getIndexName()).thenReturn("body_idx");
+        bodyOther.lower = new Expression.Bound(UTF8Type.instance.decompose("other_term"), UTF8Type.instance, true);
+        Plan.KeysIteration sameIndexOtherSort = bm25Factory.sort(bm25Factory.indexScan(bodyOther, 5_200), singleTermOrderer);
+        assertTrue(sameIndexOtherSort instanceof Plan.KeysSort);
+        Plan.KeysIteration sameIndexMatchSort = bm25Factory.sort(bm25Factory.indexScan(termA, 104_000), singleTermOrderer);
+        assertTrue(sameIndexMatchSort instanceof Plan.Bm25IndexScan);
+
+        // Flushed pre-JA BM25 (jaTables == 0, total > 0) and single-partition / NONE counts (0, 0) keep legacy selectivity.
+        Plan.TableMetrics table100k = new Plan.TableMetrics(100_000, 10, 300, 1);
+        Plan.Factory preJaFactory = new Plan.Factory(KEYSPACE, table100k, new CostEstimator(table100k, 0, 1, 65_536, 0, 0.2, 1.0), IndexHints.NONE);
+        Plan.KeysIteration preJaSource = preJaFactory.indexScan(litA, 1_000);
+        Plan.KeysIteration preJaSort = preJaFactory.sort(preJaSource, andOrderer);
+        assertEquals(preJaSource.selectivity(), preJaSort.selectivity(), 1e-9);
+        Plan.RowsIteration preJaOpt = preJaFactory.limit(preJaFactory.recheckFilter(rowFilter1, preJaFactory.fetch(preJaSort)), 10).optimize();
+        assertTrue(preJaOpt.contains(p -> p instanceof Plan.KeysSort));
+        assertFalse(preJaOpt.contains(p -> p instanceof Plan.Bm25IndexScan));
+
+        Plan.Factory singleKeyPreJaFactory = new Plan.Factory(KEYSPACE, table100k, new CostEstimator(table100k, 0, 0, 65_536, 0, 0.2, 1.0), IndexHints.NONE);
+        Plan.KeysIteration singleKeySource = singleKeyPreJaFactory.indexScan(litA, 1_000);
+        assertEquals(singleKeySource.selectivity(), singleKeyPreJaFactory.sort(singleKeySource, andOrderer).selectivity(), 1e-9);
+
+        // Stripping an intersection clause after optimization re-checks Bm25IndexScan when the widened KeysSort becomes costlier.
+        Plan.TableMetrics table200k = new Plan.TableMetrics(200_000, 10, 300, 13);
+        Plan.Factory stripFactory = new Plan.Factory(KEYSPACE, table200k, new CostEstimator(table200k, 0, 13, 100_000, 13, 0.5, 1.0), IndexHints.NONE);
+        Expression eq1 = saiPred("eq1", Expression.Op.EQ, false);
+        Expression eq2 = saiPred("eq2", Expression.Op.EQ, false);
+        Expression eq3 = saiPred("eq3", Expression.Op.EQ, false);
+        Plan.KeysIteration threeLeaf = stripFactory.intersection(Lists.newArrayList(stripFactory.indexScan(eq1, 100_000),
+                                                                                    stripFactory.indexScan(eq2, 100_000),
+                                                                                    stripFactory.indexScan(eq3, 100_000)));
+        Plan.RowsIteration threeLeafPlan = stripFactory.limit(stripFactory.recheckFilter(rowFilter123, stripFactory.fetch(stripFactory.sort(threeLeaf, andOrderer))), 2800);
+        Plan.RowsIteration optimized = threeLeafPlan.optimize();
+        assertTrue(optimized.contains(p -> p instanceof Plan.KeysSort));
+        Plan.RowsIteration stripped = optimized.limitIntersectedClauses(2).preferCheaperFormatJABm25Scan();
+        assertTrue(stripped.contains(p -> p instanceof Plan.Bm25IndexScan));
+        assertFalse(stripped.contains(p -> p instanceof Plan.KeysSort));
+    }
+
     private List<Integer> ids(List<? extends Plan> subplans)
     {
         return subplans.stream().map(p -> p.id).collect(Collectors.toList());
@@ -1469,6 +1609,7 @@ public class PlanTest
         final int maxFilterThenSortKeys;
         final double bm25Selectivity;
         final double queryRangeFraction;
+        final boolean completeOrderIndex;
 
         CostEstimator(Plan.TableMetrics metrics)
         {
@@ -1493,12 +1634,31 @@ public class PlanTest
                       double bm25Selectivity,
                       double queryRangeFraction)
         {
+            this(metrics, v10Filtered, totalOrderingSSTables, maxFilterThenSortKeys, v10Bm25Tables, bm25Selectivity, queryRangeFraction, true);
+        }
+
+        CostEstimator(Plan.TableMetrics metrics,
+                      int v10Filtered,
+                      int totalOrderingSSTables,
+                      int maxFilterThenSortKeys,
+                      int v10Bm25Tables,
+                      double bm25Selectivity,
+                      double queryRangeFraction,
+                      boolean completeOrderIndex)
+        {
             this.metrics = metrics;
             this.v10FilteredOrderSSTables = new OrderedSSTables(v10Filtered, totalOrderingSSTables);
             this.v10Bm25SSTables = new OrderedSSTables(v10Bm25Tables, totalOrderingSSTables);
             this.maxFilterThenSortKeys = maxFilterThenSortKeys;
             this.bm25Selectivity = bm25Selectivity;
             this.queryRangeFraction = queryRangeFraction;
+            this.completeOrderIndex = completeOrderIndex;
+        }
+
+        @Override
+        public boolean hasCompleteOrderIndex(Orderer ordering)
+        {
+            return completeOrderIndex;
         }
 
         @Override
