@@ -239,6 +239,12 @@ public final class PackedCells
         return new PackedCells(this, deletesCells ? timestamp : deletedUpTo, remaining);
     }
 
+    /// The cells without the deletion of the column.
+    public PackedCells withoutDeletion()
+    {
+        return deletion.isLive() ? this : new PackedCells(this, deletedUpTo, DeletionTime.LIVE);
+    }
+
     /// The deletion of the column, or [DeletionTime#LIVE]. It is older than the cells.
     public DeletionTime deletion()
     {

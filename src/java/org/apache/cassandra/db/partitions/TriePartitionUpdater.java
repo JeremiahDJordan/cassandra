@@ -50,6 +50,7 @@ public class TriePartitionUpdater
 
     /// Holds a reference to the current partition's statistics, used to update them when merging data.
     protected PartitionData currentPartition;
+    private boolean trackWriteEpoch;
 
     public TriePartitionUpdater(TrieMemtable.MemtableShard owner,
                                 InMemoryDeletionAwareTrie<Object, TrieTombstoneMarker> data)
@@ -66,14 +67,24 @@ public class TriePartitionUpdater
     /// Merge the given update into the data trie.
     public void mergeUpdate(BasicDeletionAwareTrie<Object, TrieTombstoneMarker> update) throws TrieSpaceExhaustedException
     {
+        mergeUpdate(update, true);
+    }
+
+    /// Merge the given update into the data trie. Pure live non-expiring updates pass `trackWriteEpoch = false` and
+    /// skip incrementing the partition's write epoch.
+    public void mergeUpdate(BasicDeletionAwareTrie<Object, TrieTombstoneMarker> update, boolean trackWriteEpoch) throws TrieSpaceExhaustedException
+    {
         this.currentPartition = null;
         this.partitionsAdded = 0;
         this.dataSize = 0;
         this.colUpdateTimeDelta = Long.MAX_VALUE;
+        this.trackWriteEpoch = trackWriteEpoch;
 
         try
         {
             mutator.apply(update);
+            if (trackWriteEpoch && this.currentPartition != null)
+                this.currentPartition.incrementWriteEpoch();
         }
         finally
         {
@@ -186,6 +197,7 @@ public class TriePartitionUpdater
 
     private void recordMarkerMetadata(@Nullable TrieTombstoneMarker marker)
     {
+        assert trackWriteEpoch : "Deletion marker merged without write-epoch tracking";
         if (marker == null)
             return;
         recordCoveringMetadata(marker.leftDeletion());
@@ -240,9 +252,11 @@ public class TriePartitionUpdater
             LivenessInfo reconciled = LivenessInfo.merge(maybeDeleted(existing, applicable(incomingDeletion)),
                                                          insert);
             if (reconciled != existing)
+            {
                 this.dataSize += dataSizeOfLiveness(reconciled) - dataSizeOfLiveness(existing);
-            if (reconciled != null && reconciled.isExpiring())
-                recordCellOrExpiringMetadata(reconciled.timestamp());
+                if (reconciled != null && reconciled.isExpiring())
+                    recordCellOrExpiringMetadata(reconciled.timestamp());
+            }
 
             return reconciled;
         }
@@ -282,20 +296,21 @@ public class TriePartitionUpdater
                     if (timeDelta < colUpdateTimeDelta)
                         colUpdateTimeDelta = timeDelta;
                     this.dataSize += reconciled.dataSizeWithoutPath() - existing.dataSizeWithoutPath();
+                    if (reconciled.isTombstone() || reconciled.isExpiring())
+                        recordCellOrExpiringMetadata(reconciled.timestamp());
                 }
                 else
                 {
                     this.dataSize -= existing.dataSizeWithoutPath();
                 }
             }
-            if (reconciled != null && (reconciled.isTombstone() || reconciled.isExpiring()))
-                recordCellOrExpiringMetadata(reconciled.timestamp());
             return reconciled;
         }
     }
 
     private void recordCellOrExpiringMetadata(long timestamp)
     {
+        assert trackWriteEpoch : "Deletion or expiring entry merged without write-epoch tracking";
         int flags = TrieMemtable.PARTITION_FLAG_HAS_CELL_OR_EXPIRING;
         if (currentPartition.hasStaticColumns())
             flags |= TrieMemtable.PARTITION_FLAG_HAS_PARTITION_OR_STATIC_DELETION;

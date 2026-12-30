@@ -347,6 +347,7 @@ public class OutboundConnection
                 return;
         }
 
+        retainPayload(message);
         queue.add(message);
         delivery.execute();
 
@@ -355,6 +356,7 @@ public class OutboundConnection
         // can be opened in our place to try and send on.
         if (isClosing() && queue.remove(message))
         {
+            releasePayload(message);
             releaseCapacity(1, canonicalSize);
             throw new ClosedChannelException();
         }
@@ -469,6 +471,18 @@ public class OutboundConnection
         callbacks.onOverloaded(message, template.to);
     }
 
+    private static void retainPayload(Message<?> message)
+    {
+        if (message.payload instanceof SharedMessagePayload)
+            ((SharedMessagePayload) message.payload).retain();
+    }
+
+    private static void releasePayload(Message<?> message)
+    {
+        if (message.payload instanceof SharedMessagePayload)
+            ((SharedMessagePayload) message.payload).release();
+    }
+
     /**
      * Take any necessary cleanup action after a message has been selected to be discarded from the queue.
      *
@@ -477,11 +491,18 @@ public class OutboundConnection
     private boolean onExpired(Message<?> message)
     {
         noSpamLogger.warn("{} dropping message of type {} whose timeout expired before reaching the network", id(), message.verb());
-        releaseCapacity(1, canonicalSize(message));
-        expiredCount += 1;
-        expiredBytes += canonicalSize(message);
-        callbacks.onExpired(message, template.to);
-        return true;
+        try
+        {
+            releaseCapacity(1, canonicalSize(message));
+            expiredCount += 1;
+            expiredBytes += canonicalSize(message);
+            callbacks.onExpired(message, template.to);
+            return true;
+        }
+        finally
+        {
+            releasePayload(message);
+        }
     }
 
     /**
@@ -506,11 +527,18 @@ public class OutboundConnection
         else
             logger.warn("{} dropping message of type {} due to error", id(), message.verb(), t);
         JVMStabilityInspector.inspectThrowable(t);
-        releaseCapacity(1, canonicalSize(message));
-        errorCount += 1;
-        // a pre-4.0 sizing may be what failed: the canonical size was computed when the message was queued
-        errorBytes += pre40 ? canonicalSize(message) : message.serializedSize(messagingVersion);
-        callbacks.onFailedSerialize(message, template.to, messagingVersion, bytesWrittenToNetwork, t);
+        try
+        {
+            releaseCapacity(1, canonicalSize(message));
+            errorCount += 1;
+            // a pre-4.0 sizing may be what failed: the canonical size was computed when the message was queued
+            errorBytes += pre40 ? canonicalSize(message) : message.serializedSize(messagingVersion);
+            callbacks.onFailedSerialize(message, template.to, messagingVersion, bytesWrittenToNetwork, t);
+        }
+        finally
+        {
+            releasePayload(message);
+        }
     }
 
     /**
@@ -521,11 +549,18 @@ public class OutboundConnection
     {
         noSpamLogger.warn("{} not sending {}: the verb does not exist in the pre-4.0 dialect this peer speaks " +
                           "(DSE compatibility mode)", id(), message.verb());
-        releaseCapacity(1, canonicalSize(message));
-        errorCount += 1;
-        errorBytes += canonicalSize(message);
-        DseCompatRefusals.refused(DseCompat.refusedVerb(message.verb()));
-        callbacks.onRefused(message, template.to);
+        try
+        {
+            releaseCapacity(1, canonicalSize(message));
+            errorCount += 1;
+            errorBytes += canonicalSize(message);
+            DseCompatRefusals.refused(DseCompat.refusedVerb(message.verb()));
+            callbacks.onRefused(message, template.to);
+        }
+        finally
+        {
+            releasePayload(message);
+        }
     }
 
     /**
@@ -535,8 +570,15 @@ public class OutboundConnection
      */
     private void onClosed(Message<?> message)
     {
-        releaseCapacity(1, canonicalSize(message));
-        callbacks.onDiscardOnClose(message, template.to);
+        try
+        {
+            releaseCapacity(1, canonicalSize(message));
+            callbacks.onDiscardOnClose(message, template.to);
+        }
+        finally
+        {
+            releasePayload(message);
+        }
     }
 
     /**
@@ -852,6 +894,7 @@ public class OutboundConnection
                         canonicalSize += canonicalSize(next);
                         sendingCount += 1;
                         sendingBytes += messageSize;
+                        releasePayload(next);
                     }
                     catch (Throwable t)
                     {
@@ -1020,6 +1063,7 @@ public class OutboundConnection
                 sentCount += 1;
                 sentBytes += messageSize;
                 releaseCapacity(1, canonicalSize(send));
+                releasePayload(send);
                 return hasPending();
             }
             catch (Throwable t)

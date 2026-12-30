@@ -35,6 +35,7 @@ import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.LivenessInfo;
 import org.apache.cassandra.db.PartitionPosition;
+import org.apache.cassandra.db.RegularAndStaticColumns;
 import org.apache.cassandra.db.SerializationHeader;
 import org.apache.cassandra.db.Slices;
 import org.apache.cassandra.db.UnfilteredValidation;
@@ -169,6 +170,27 @@ public class TrieTableReader extends SSTableReaderWithFilter
         if (cause instanceof CorruptSSTableException)
             return (CorruptSSTableException) cause;
         return new CorruptSSTableException(cause, dfile.path());
+    }
+
+    /// If what this sstable has for the partition `key` is damaged, marks it as suspect and returns the exception to
+    /// report for a read of the partition that ended with `failure`, otherwise returns null.
+    ///
+    /// Data is not always verified when it is read, by `crc_check_chance`. A read can fail with any exception on what it makes of
+    /// damaged data, and one of several sstables does not learn from that which of them is damaged.
+    @Nullable
+    public CorruptSSTableException findDamage(DecoratedKey key, Throwable failure)
+    {
+        try
+        {
+            long root = TrieTablePartitionIndex.find(indexTrie, key);
+            if (root >= 0)
+                verifyFrame(root);
+            return null;
+        }
+        catch (RuntimeException | AssertionError e)
+        {
+            return corrupt(failure);
+        }
     }
 
     private static TrieTableSerDe.ContentSerDe contentSerDe(SerializationHeader header, TableMetadata metadata, Descriptor descriptor, boolean zeroCopyValueSlices)
@@ -663,6 +685,13 @@ public class TrieTableReader extends SSTableReaderWithFilter
             this.positionedTail = null;
             Throwables.maybeFail(Throwables.close(null, tail, window));
         }
+    }
+
+    /// Whether `columns` include all the columns of this sstable, and its content is as it was written, i.e. it needs
+    /// no normalization to the given metadata.
+    public boolean hasOnlyColumnsOf(RegularAndStaticColumns columns, TableMetadata targetMetadata)
+    {
+        return columns.includes(header.columns()) && !needsSchemaNormalization(targetMetadata);
     }
 
     /// Opens a partition of this sstable for a copy, which the consumer is given while the partition is open. The partition

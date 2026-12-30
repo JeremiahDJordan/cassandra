@@ -92,6 +92,20 @@ public final class TrieCellCodec
         return type(payload.get(payload.position()) & 0xFF);
     }
 
+    /// The number of bytes before the value in the payload of a cell.
+    public static int cellHeaderLength(ByteBuffer payload) throws IOException
+    {
+        int length = 1;
+        for (int times = timeCount(payload.get(payload.position())); times > 0; --times)
+        {
+            int size = VIntCoding.computeUnsignedVIntSize(payload, payload.position() + length, payload.limit());
+            if (size < 0 || length + size > payload.remaining())
+                throw new IOException("Cell payload of " + payload.remaining() + " bytes is too short for its header");
+            length += size;
+        }
+        return length;
+    }
+
     static int timeCount(int header)
     {
         if ((header & HAS_TIMES) != 0)

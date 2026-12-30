@@ -425,6 +425,14 @@ public abstract class ColumnFilter
             return !isFetched || hasSubselection(path);
         }
 
+        /**
+         * Whether all sub-selections are before the last path tested, so that no path after it is queried.
+         */
+        public boolean isExhausted()
+        {
+            return current == null && !iterator.hasNext();
+        }
+
         private boolean hasSubselection(CellPath path)
         {
             while (current != null || iterator.hasNext())

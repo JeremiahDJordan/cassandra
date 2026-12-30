@@ -116,6 +116,15 @@ public interface PartitionUpdate extends Partition
     @Override
     EncodingStats stats();
 
+    /**
+     * Whether this update may contain any partition, range, row, complex-column, or cell deletion, or any expiring
+     * liveness or cell. Implementations that do not track this return {@code true}.
+     */
+    default boolean mayHaveDeletionOrExpiring()
+    {
+        return true;
+    }
+
     Row staticRow();
 
     int rowCount();

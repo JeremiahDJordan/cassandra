@@ -19,13 +19,11 @@ package org.apache.cassandra.db.partitions;
 
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
 import com.google.common.annotations.VisibleForTesting;
-import com.google.common.collect.Iterators;
 import com.google.common.primitives.Ints;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -68,18 +66,27 @@ public class BTreePartitionUpdate extends AbstractBTreePartition implements Part
     private final TableMetadata metadata;
 
     private final boolean canHaveShadowedData;
+    private final boolean mayHaveDeletionOrExpiring;
 
     private BTreePartitionUpdate(TableMetadata metadata,
                                  DecoratedKey key,
                                  BTreePartitionData holder,
                                  MutableDeletionInfo deletionInfo,
-                                 boolean canHaveShadowedData)
+                                 boolean canHaveShadowedData,
+                                 boolean mayHaveDeletionOrExpiring)
     {
         super(key);
         this.metadata = metadata;
         this.holder = holder;
         this.deletionInfo = deletionInfo;
         this.canHaveShadowedData = canHaveShadowedData;
+        this.mayHaveDeletionOrExpiring = mayHaveDeletionOrExpiring;
+    }
+
+    @Override
+    public boolean mayHaveDeletionOrExpiring()
+    {
+        return mayHaveDeletionOrExpiring;
     }
 
     /**
@@ -94,7 +101,7 @@ public class BTreePartitionUpdate extends AbstractBTreePartition implements Part
     {
         MutableDeletionInfo deletionInfo = MutableDeletionInfo.live();
         BTreePartitionData holder = new BTreePartitionData(RegularAndStaticColumns.NONE, BTree.empty(), deletionInfo, Rows.EMPTY_STATIC_ROW, EncodingStats.NO_STATS);
-        return new BTreePartitionUpdate(metadata, key, holder, deletionInfo, false);
+        return new BTreePartitionUpdate(metadata, key, holder, deletionInfo, false, false);
     }
 
     /**
@@ -112,7 +119,7 @@ public class BTreePartitionUpdate extends AbstractBTreePartition implements Part
         MutableDeletionInfo deletionInfo = new MutableDeletionInfo(timestamp, nowInSec);
         EncodingStats stats = new EncodingStats(timestamp, nowInSec, LivenessInfo.NO_TTL);
         BTreePartitionData holder = new BTreePartitionData(RegularAndStaticColumns.NONE, BTree.empty(), deletionInfo, Rows.EMPTY_STATIC_ROW, stats);
-        return new BTreePartitionUpdate(metadata, key, holder, deletionInfo, false);
+        return new BTreePartitionUpdate(metadata, key, holder, deletionInfo, false, true);
     }
 
     /**
@@ -129,9 +136,13 @@ public class BTreePartitionUpdate extends AbstractBTreePartition implements Part
     {
         MutableDeletionInfo deletionInfo = MutableDeletionInfo.live();
         Row nonNullStaticRow = staticRow == null ? Rows.EMPTY_STATIC_ROW : staticRow;
-        EncodingStats stats = EncodingStats.Collector.collect(nonNullStaticRow,
-                                                              row == null ? Collections.emptyIterator() : Iterators.singletonIterator(row),
-                                                              deletionInfo);
+        EncodingStats.Collector statsCollector = new EncodingStats.Collector();
+        deletionInfo.collectStats(statsCollector);
+        if (!nonNullStaticRow.isEmpty())
+            Rows.collectStats(nonNullStaticRow, statsCollector);
+        if (row != null && !row.isEmpty())
+            Rows.collectStats(row, statsCollector);
+        EncodingStats stats = statsCollector.get();
         BTreePartitionData holder = new BTreePartitionData(
             new RegularAndStaticColumns(
                 staticRow == null ? Columns.NONE : Columns.from(staticRow),
@@ -142,7 +153,7 @@ public class BTreePartitionUpdate extends AbstractBTreePartition implements Part
             nonNullStaticRow,
             stats
         );
-        return new BTreePartitionUpdate(metadata, key, holder, deletionInfo, false);
+        return new BTreePartitionUpdate(metadata, key, holder, deletionInfo, false, statsCollector.hasDeletionOrExpiring());
     }
 
     /**
@@ -183,7 +194,7 @@ public class BTreePartitionUpdate extends AbstractBTreePartition implements Part
                 columnSet.add(column.column());
 
         RegularAndStaticColumns columns = RegularAndStaticColumns.builder().addAll(columnSet).build();
-        return new BTreePartitionUpdate(metadata, partitionKey, holder.withColumns(columns), deletionInfo.mutableCopy(), false);
+        return new BTreePartitionUpdate(metadata, partitionKey, holder.withColumns(columns), deletionInfo.mutableCopy(), false, mayHaveDeletionOrExpiring);
     }
 
     /**
@@ -199,7 +210,7 @@ public class BTreePartitionUpdate extends AbstractBTreePartition implements Part
     {
         BTreePartitionData holder = build(iterator, 16);
         MutableDeletionInfo deletionInfo = (MutableDeletionInfo) holder.deletionInfo;
-        return new BTreePartitionUpdate(iterator.metadata(), iterator.partitionKey(), holder, deletionInfo, false);
+        return new BTreePartitionUpdate(iterator.metadata(), iterator.partitionKey(), holder, deletionInfo, false, true);
     }
 
     /**
@@ -393,7 +404,7 @@ public class BTreePartitionUpdate extends AbstractBTreePartition implements Part
                                                        MutableDeletionInfo deletionInfo,
                                                        boolean canHaveShadowedData)
     {
-        return new BTreePartitionUpdate(metadata, key, holder, deletionInfo, canHaveShadowedData);
+        return new BTreePartitionUpdate(metadata, key, holder, deletionInfo, canHaveShadowedData, true);
     }
 
     @Override
@@ -538,7 +549,13 @@ public class BTreePartitionUpdate extends AbstractBTreePartition implements Part
             Object[] merged = BTree.<Row, Row, Row>update(tree, add, metadata.comparator,
                                                           UpdateFunction.Simple.of(Rows::merge));
 
-            EncodingStats newStats = EncodingStats.Collector.collect(staticRow, BTree.iterator(merged), deletionInfo);
+            EncodingStats.Collector statsCollector = new EncodingStats.Collector();
+            deletionInfo.collectStats(statsCollector);
+            if (!staticRow.isEmpty())
+                Rows.collectStats(staticRow, statsCollector);
+            for (Row row : BTree.<Row>iterable(merged))
+                Rows.collectStats(row, statsCollector);
+            EncodingStats newStats = statsCollector.get();
 
             isBuilt = true;
             return new BTreePartitionUpdate(metadata,
@@ -549,7 +566,8 @@ public class BTreePartitionUpdate extends AbstractBTreePartition implements Part
                                                               staticRow,
                                                               newStats),
                                             deletionInfo,
-                                            canHaveShadowedData);
+                                            canHaveShadowedData,
+                                            statsCollector.hasDeletionOrExpiring());
         }
 
         public RegularAndStaticColumns columns()

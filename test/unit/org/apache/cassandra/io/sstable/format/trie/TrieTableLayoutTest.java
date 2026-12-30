@@ -2319,13 +2319,25 @@ public class TrieTableLayoutTest extends CQLTester
         Object[][] expected = new Object[rows][];
         for (int ck = 0; ck < rows; ck++)
             expected[ck] = row(ck, null, 1, null, ck, ck == 7 ? "new" : null, ck, map(ck, ck));
-        assertRows(execute("SELECT ck, r, s, a, b, c, d, m FROM %s WHERE pk = 1"), expected);
-        assertRows(execute("SELECT ck, b, c, m FROM %s WHERE pk = 1 AND ck >= 5 AND ck < 9 ORDER BY ck DESC"),
-                   row(8, 8, null, map(8, 8)),
-                   row(7, 7, "new", map(7, 7)),
-                   row(6, 6, null, map(6, 6)),
-                   row(5, 5, null, map(5, 5)));
-        assertEmpty(execute("SELECT ck, a, b, c, d FROM %s WHERE pk = 1 AND ck = ?", rows));
+        boolean trieReadPath = DatabaseDescriptor.isTrieReadPathEnabled();
+        try
+        {
+            for (boolean enabled : new boolean[]{ false, true })
+            {
+                DatabaseDescriptor.setTrieReadPathEnabled(enabled);
+                assertRows(execute("SELECT ck, r, s, a, b, c, d, m FROM %s WHERE pk = 1"), expected);
+                assertRows(execute("SELECT ck, b, c, m FROM %s WHERE pk = 1 AND ck >= 5 AND ck < 9 ORDER BY ck DESC"),
+                           row(8, 8, null, map(8, 8)),
+                           row(7, 7, "new", map(7, 7)),
+                           row(6, 6, null, map(6, 6)),
+                           row(5, 5, null, map(5, 5)));
+                assertEmpty(execute("SELECT ck, a, b, c, d FROM %s WHERE pk = 1 AND ck = ?", rows));
+            }
+        }
+        finally
+        {
+            DatabaseDescriptor.setTrieReadPathEnabled(trieReadPath);
+        }
     }
 
     @Test

@@ -35,9 +35,9 @@ import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
 
 /**
- * {@code DSE_5_1} -> {@code UPGRADING} -> {@code NONE}, one node at a time (see {@link DseModeToUpgradingTestBase}):
- * the big me sstables of the mode are read after the switch, and the startup check of the DSE 5.1 mode refuses the
- * files of a node that ran outside it.
+ * {@code DSE_5_1} -> {@code UPGRADING} -> {@code NONE} -> trie sstables, one node at a time (see
+ * {@link DseModeToUpgradingTestBase}): the big me sstables of the mode are read after the switch, and the startup check
+ * of the DSE 5.1 mode refuses the files of a node that ran outside it.
  */
 @Category(SlowDseUpgradeTests.class)
 public class Dse51ModeToUpgradingTest extends DseModeToUpgradingTestBase
@@ -68,7 +68,7 @@ public class Dse51ModeToUpgradingTest extends DseModeToUpgradingTestBase
                 restart(instance, "DSE_5_1");
 
             // the system.local sstables written outside the mode are big oa, which the check of DSE_5_1 accepts
-            rollToUpgradingThenNone(cluster, UPGRADE_FILES, "DSE_5_1", null);
+            rollToUpgradingNoneAndTrie(cluster, UPGRADE_FILES, "DSE_5_1", null);
         }
     }
 }

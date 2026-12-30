@@ -64,6 +64,7 @@ import org.apache.cassandra.db.tries.DeletionAwareTrie;
 import org.apache.cassandra.db.tries.Direction;
 import org.apache.cassandra.db.tries.InMemoryDeletionAwareTrie;
 import org.apache.cassandra.db.tries.OnDiskDeletionAwareTrie;
+import org.apache.cassandra.db.tries.RangeTrie;
 import org.apache.cassandra.db.tries.TrieSpaceExhaustedException;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
@@ -88,6 +89,7 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
         EnumSet.of(TrieTombstoneMarker.Kind.ROW, TrieTombstoneMarker.Kind.RANGE, TrieTombstoneMarker.Kind.PARTITION);
 
     final int dataSize;
+    private final boolean mayHaveDeletionOrExpiring;
 
     /**
      * Package-private constructor used by {@link TriePartitionUpdateSerializer} and {@link TrieBuilder}
@@ -100,10 +102,18 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
                         int rowCountIncludingStatic,
                         int tombstoneCount,
                         int dataSize,
-                        DeletionAwareTrie<Object, TrieTombstoneMarker> trie)
+                        DeletionAwareTrie<Object, TrieTombstoneMarker> trie,
+                        boolean mayHaveDeletionOrExpiring)
     {
         super(key, columns, stats, rowCountIncludingStatic, tombstoneCount, trie, metadata);
         this.dataSize = dataSize;
+        this.mayHaveDeletionOrExpiring = mayHaveDeletionOrExpiring;
+    }
+
+    @Override
+    public boolean mayHaveDeletionOrExpiring()
+    {
+        return mayHaveDeletionOrExpiring;
     }
 
     /// This is extremely inefficient and is to be used by tests only.
@@ -139,7 +149,8 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
                                        0,
                                        0,
                                        0,
-                                       newTrieWithPartitionMarker());
+                                       newTrieWithPartitionMarker(),
+                                       false);
     }
 
     /** @see PartitionUpdate.Factory#fullPartitionDelete */
@@ -155,13 +166,17 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
                                        0,
                                        1,
                                        deletionTime.dataSize(),
-                                       trie);
+                                       trie,
+                                       true);
     }
 
     /** @see PartitionUpdate.Factory#singleRowUpdate */
     public static TriePartitionUpdate singleRowUpdate(TableMetadata metadata, DecoratedKey key, Row row)
     {
-        EncodingStats stats = row.isEmpty() ? EncodingStats.NO_STATS : EncodingStats.Collector.forRow(row);
+        EncodingStats.Collector statsCollector = new EncodingStats.Collector();
+        if (!row.isEmpty())
+            Rows.collectStats(row, statsCollector);
+        EncodingStats stats = row.isEmpty() ? EncodingStats.NO_STATS : statsCollector.get();
         InMemoryDeletionAwareTrie<Object, TrieTombstoneMarker> trie = newTrieWithPartitionMarker();
 
         RegularAndStaticColumns columns;
@@ -173,7 +188,15 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
         // Only count the row if it has live data, as the other ways of building trie-backed partitions do.
         boolean hasLiveData = putInTrie(trie, makeNoConflictMutator(trie), metadata, metadata.comparator, row);
 
-        return new TriePartitionUpdate(metadata, key, columns, stats, hasLiveData ? 1 : 0, row.deletion().isLive() ? 0 : 1, row.dataSize(), trie);
+        return new TriePartitionUpdate(metadata,
+                                       key,
+                                       columns,
+                                       stats,
+                                       hasLiveData ? 1 : 0,
+                                       row.deletion().isLive() ? 0 : 1,
+                                       row.dataSize(),
+                                       trie,
+                                       statsCollector.hasDeletionOrExpiring() || trie.hasDeletionBranchAtRoot());
     }
 
     /** @see PartitionUpdate.Factory#fromIterator(UnfilteredRowIterator)  */
@@ -190,7 +213,8 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
                                        builder.rowCountIncludingStatic(),
                                        builder.tombstoneCount(),
                                        builder.dataSize(),
-                                       builder.trie());
+                                       builder.trie(),
+                                       builder.hasDeletionOrExpiring() || builder.trie().hasDeletionBranchAtRoot());
     }
 
     /**
@@ -315,10 +339,10 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
             throw new AssertionError(e);
         }
         // Note: the tombstoneCount here may be an overestimation (some boundaries become covering deletions).
-        TriePartitionUpdate updated = new TriePartitionUpdate(metadata, partitionKey, columns, stats, rowCountIncludingStatic, tombstoneCount, dataSize, t);
+        TriePartitionUpdate updated = new TriePartitionUpdate(metadata, partitionKey, columns, stats, rowCountIncludingStatic, tombstoneCount, dataSize, t, mayHaveDeletionOrExpiring);
         // Paxos reads the proposing ballot back from stats().minTimestamp (Commit.isReproposal)
         EncodingStats updatedStats = EncodingStats.Collector.collect(updated.staticRow(), updated.rowIterator(), updated.deletionInfo());
-        return new TriePartitionUpdate(metadata, partitionKey, columns, updatedStats, rowCountIncludingStatic, tombstoneCount, dataSize, t);
+        return new TriePartitionUpdate(metadata, partitionKey, columns, updatedStats, rowCountIncludingStatic, tombstoneCount, dataSize, t, mayHaveDeletionOrExpiring);
     }
 
     @Override
@@ -537,7 +561,8 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
                                        rowCountIncludingStatic,
                                        tombstoneCount,
                                        dataSize,
-                                       trie);
+                                       trie,
+                                       mayHaveDeletionOrExpiring);
     }
 
     /// Copies the given trie, typically one read in place from its serialized form, into a new in-memory trie that
@@ -636,6 +661,7 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
         private long dataSize;
 
         private boolean isBuilt;
+        private boolean hasAnyMutation;
 
         public Builder(TableMetadata metadata,
                        DecoratedKey key,
@@ -670,6 +696,7 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
             if (row.isEmpty())
                 return;
 
+            hasAnyMutation = true;
             putInTrie(mutator, metadata, metadata.comparator, row);
         }
 
@@ -677,6 +704,8 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
         public void addPartitionDeletion(DeletionTime deletionTime)
         {
             assertNotBuilt();
+            if (!deletionTime.isLive())
+                hasAnyMutation = true;
             putPartitionDeletionInTrie(mutator, deletionTime);
         }
 
@@ -684,10 +713,121 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
         public void add(RangeTombstone range)
         {
             assertNotBuilt();
+            hasAnyMutation = true;
             putRangeDeletionInTrie(mutator,
                                    metadata.comparator.asByteComparable(range.deletedSlice().start()),
                                    metadata.comparator.asByteComparable(range.deletedSlice().end()),
                                    range.deletionTime());
+        }
+
+        public void addRangeDeletion(byte[] startBoundOss50, byte[] endBoundOss50, DeletionTime deletionTime)
+        {
+            assertNotBuilt();
+            if (deletionTime.isLive())
+                return;
+            hasAnyMutation = true;
+            putRangeDeletionInTrie(mutator,
+                                   ByteComparable.preencoded(BYTE_COMPARABLE_VERSION, startBoundOss50),
+                                   ByteComparable.preencoded(BYTE_COMPARABLE_VERSION, endBoundOss50),
+                                   deletionTime);
+        }
+
+        public void addRowDeletion(byte[] clusteringPath, DeletionTime deletionTime)
+        {
+            assertNotBuilt();
+            if (deletionTime.isLive())
+                return;
+            hasAnyMutation = true;
+            ByteComparable rowKey = ByteComparable.preencoded(BYTE_COMPARABLE_VERSION, clusteringPath);
+            try
+            {
+                mutator.delete(RangeTrie.branch(rowKey,
+                                                BYTE_COMPARABLE_VERSION,
+                                                TrieTombstoneMarker.covering(deletionTime, TrieTombstoneMarker.Kind.ROW)));
+                mutator.delete(RangeTrie.point(rowKey,
+                                               BYTE_COMPARABLE_VERSION,
+                                               true,
+                                               TrieTombstoneMarker.LevelMarker.ROW));
+                mutator.delete(RangeTrie.point(rowKey,
+                                               BYTE_COMPARABLE_VERSION,
+                                               false,
+                                               TrieTombstoneMarker.LevelMarker.ROW));
+            }
+            catch (TrieSpaceExhaustedException e)
+            {
+                throw new AssertionError(e);
+            }
+        }
+
+        public void addComplexDeletion(byte[] clusteringPath, byte[] colPath, DeletionTime deletionTime)
+        {
+            assertNotBuilt();
+            // a collection written at the lowest timestamp that CQL accepts has a deletion that deletes nothing
+            if (deletionTime.markedForDeleteAt() == Long.MIN_VALUE)
+                return;
+            hasAnyMutation = true;
+            ByteComparable rowKey = ByteComparable.preencoded(BYTE_COMPARABLE_VERSION, clusteringPath);
+            ByteComparable colKey = ByteComparable.preencoded(BYTE_COMPARABLE_VERSION, colPath);
+            try
+            {
+                mutator.delete(RangeTrie.branch(colKey,
+                                                BYTE_COMPARABLE_VERSION,
+                                                TrieTombstoneMarker.covering(deletionTime, TrieTombstoneMarker.Kind.COLUMN)));
+                mutator.delete(RangeTrie.point(rowKey,
+                                               BYTE_COMPARABLE_VERSION,
+                                               true,
+                                               TrieTombstoneMarker.LevelMarker.ROW));
+                mutator.delete(RangeTrie.point(rowKey,
+                                               BYTE_COMPARABLE_VERSION,
+                                               false,
+                                               TrieTombstoneMarker.LevelMarker.ROW));
+            }
+            catch (TrieSpaceExhaustedException e)
+            {
+                throw new AssertionError(e);
+            }
+        }
+
+        public void addLivenessInfo(byte[] clusteringPath, LivenessInfo info)
+        {
+            assertNotBuilt();
+            if (info.isEmpty())
+                return;
+            hasAnyMutation = true;
+            ByteComparable rowKey = ByteComparable.preencoded(BYTE_COMPARABLE_VERSION, clusteringPath);
+            try
+            {
+                mutator.apply(DeletionAwareTrie.singleton(rowKey, BYTE_COMPARABLE_VERSION, info));
+            }
+            catch (TrieSpaceExhaustedException e)
+            {
+                throw new AssertionError(e);
+            }
+        }
+
+        public void addCellData(byte[] clusteringPath, byte[] fullCellPath, byte[] complexColPath, CellData<?, ?> cell)
+        {
+            assertNotBuilt();
+            hasAnyMutation = true;
+            // Apply row marker, optional complex marker, and cell leaf in a single trie so empty ancestor markers are
+            // not pruned before their child cell is attached.
+            int[] lengths = complexColPath != null ? new int[]{ clusteringPath.length, complexColPath.length, fullCellPath.length }
+                                                   : new int[]{ clusteringPath.length, fullCellPath.length };
+            Object[] contents = complexColPath != null ? new Object[]{ LivenessInfo.EMPTY, TrieBackedRow.COMPLEX_COLUMN_MARKER, cell }
+                                                       : new Object[]{ LivenessInfo.EMPTY, cell };
+            try
+            {
+                mutator.apply(DeletionAwareTrie.path(fullCellPath, BYTE_COMPARABLE_VERSION, lengths, contents));
+            }
+            catch (TrieSpaceExhaustedException e)
+            {
+                throw new AssertionError(e);
+            }
+        }
+
+        public boolean isEmpty()
+        {
+            return !hasAnyMutation && rowCountIncludingStatic == 0 && tombstoneCount == 0 && dataSize == 0;
         }
 
         @Override
@@ -714,7 +854,8 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
                                            rowCountIncludingStatic,
                                            tombstoneCount,
                                            Ints.saturatedCast(dataSize),
-                                           trie);
+                                           trie,
+                                           statsCollector.hasDeletionOrExpiring() || trie.hasDeletionBranchAtRoot());
         }
 
         /** Merge in live data from the update trie. This can be various markers, liveness info or cells. */

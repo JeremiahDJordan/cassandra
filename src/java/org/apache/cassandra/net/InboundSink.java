@@ -124,6 +124,11 @@ public class InboundSink implements InboundMessageHandlers.MessageConsumer
                 throw new RuntimeException(t);
             }
         }
+        finally
+        {
+            if (message.payload instanceof SharedMessagePayload)
+                ((SharedMessagePayload) message.payload).release();
+        }
     }
 
     public void add(Predicate<Message<?>> allow)

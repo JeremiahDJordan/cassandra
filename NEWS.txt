@@ -436,6 +436,30 @@ New features
       a partition in memory, and fail with an IllegalStateException if those of its rows and ranges take more than about
       2 GiB there. Others, such as those of tables with other indexes or counters or with inputs in another format, use
       the iterators and follow `crc_check_chance`.
+    - An opt-in tombstone-independent trie read path (`trie_read_path_enabled`, default `false`) is available when all
+      participating replicas speak a messaging version from DS 23 up to, but not including, DS 30. DataStax 6.0 nodes do
+      not support it. When a read touches more deletion markers than `trie_read_exact_tombstone_budget` (default derived
+      from `tombstone_warn_threshold`), or its deletions take more than a 64th of `max_mutation_size` (but at least 4
+      KiB and at most 256 KiB), replicas switch from `EXACT` to `SUMMARIZED` deletion summaries so skipped tombstones
+      are neither scanned nor shipped. In `SUMMARIZED` mode, `read_repair = BLOCKING` still catches and repairs
+      tombstones shadowing live data on another contacted replica via the Step 2 deletion check, but dead-key-only
+      tombstones where no contacted replica holds live data are not propagated until anti-entropy repair (or until a
+      stale replica holding older live data is contacted). Because skipped tombstones are not materialized during reads,
+      `tombstone_warn_threshold`, `tombstone_failure_threshold`, and read tombstone metrics count only tombstones
+      actually visited by the read. Tables that cache rows (`rows_per_partition` in `caching` set to `ALL` or a positive
+      number) are read by the existing path, which uses the row cache of the nodes that have one (`row_cache_size`).
+      Internode trie read digests use logical XXH3-128 hashes over canonical live entries, the deletion summary mode,
+      and (in `EXACT` mode) the deletion summary contents at these messaging versions when `trie_read_path_enabled:
+      true`. Legacy read digests, repair Merkle trees, and SSTable checksums are unchanged.
+      When a read of several replicas selects only some of the columns or collection elements, the replicas first skip
+      the others, and only the queried ones are compared, with their deletions, the liveness of the rows, the deletions
+      of rows, ranges and partitions and, for rows without a live liveness, the first live cell. If that differs, or the
+      deletion summaries are `SUMMARIZED`, the same replicas are read again in full, and the result is merged and
+      repaired. Differences in columns or elements that are not queried are not detected. A read of a single replica
+      skips them too, and its response is used as it is. The tombstones of those that are skipped do not count towards
+      `tombstone_warn_threshold` and `tombstone_failure_threshold`. Pages limited in bytes do not skip anything, and
+      neither do reads of several replicas with `read_thresholds_enabled: true`, or of a single one that then has a
+      `local_read_size_warn_threshold` or `local_read_size_fail_threshold`, so that all counts towards those.
 
 Upgrading
 ---------

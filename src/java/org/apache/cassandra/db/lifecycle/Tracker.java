@@ -26,6 +26,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
 import javax.annotation.Nullable;
 
@@ -105,6 +106,8 @@ public class Tracker
     // Constructing views update can be quite slow so locking generates less CPU/garbage compared to CAS
     final ReentrantLock viewUpdateLock = new ReentrantLock(true);
     volatile View view = null;
+    private final AtomicLong viewGeneration = new AtomicLong();
+    private final AtomicLong truncateGeneration = new AtomicLong();
     public final boolean loadsstables;
 
     /**
@@ -200,6 +203,8 @@ public class Tracker
                 return null;
             updated = function.apply(cur);
             view = updated;
+            if (updated != cur)
+                viewGeneration.incrementAndGet();
         }
         finally
         {
@@ -366,6 +371,7 @@ public class Tracker
                             Collections.emptyMap(),
                             Collections.emptyMap(),
                             SSTableIntervalTree.empty());
+            viewGeneration.incrementAndGet();
         }
         finally
         {
@@ -677,6 +683,8 @@ public class Tracker
 
     public void notifyTruncated(CommitLogPosition replayAfter, long truncatedAt)
     {
+        truncateGeneration.incrementAndGet();
+        viewGeneration.incrementAndGet();
         notify(new TruncationNotification(replayAfter, truncatedAt));
     }
 
@@ -772,6 +780,16 @@ public class Tracker
     public View getView()
     {
         return view;
+    }
+
+    public long viewGeneration()
+    {
+        return viewGeneration.get();
+    }
+
+    public long truncateGeneration()
+    {
+        return truncateGeneration.get();
     }
 
     @VisibleForTesting

@@ -336,6 +336,27 @@ implements DeletionAwareTrie<T, D>
         }
     }
 
+    /// A forward cursor over the raw payloads of `tail`, none of which can be longer than `maxPayloadLength`, or null if
+    /// `tail` is not a branch of an on-disk trie as it was written.
+    @Nullable
+    @SuppressWarnings("unchecked")
+    public static OnDiskCursor<ByteBuffer> rawCursorOfTail(DeletionAwareTrie<?, ?> tail, int maxPayloadLength)
+    {
+        if (!(tail instanceof OnDiskDeletionAwareCursor.OnDiskTailTrie))
+            return null;
+        OnDiskCursor<?> cursor = (OnDiskCursor<?>) tail.cursor(Direction.FORWARD);
+        try
+        {
+            cursor.resetAsRawTailInPlace(maxPayloadLength);
+            return (OnDiskCursor<ByteBuffer>) cursor;
+        }
+        catch (Throwable t)
+        {
+            cursor.close();
+            throw t;
+        }
+    }
+
     /// The position of the root of `tail` if it is a branch of an on-disk trie as it was written, as a walk of that trie
     /// gives for the branches that are fully inside its bounds, or -1.
     public static long rootOfTail(DeletionAwareTrie<?, ?> tail)

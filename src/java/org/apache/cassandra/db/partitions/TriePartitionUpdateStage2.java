@@ -72,6 +72,7 @@ public class TriePartitionUpdateStage2 extends TrieBackedPartitionStage2 impleme
     final int dataSize;
     /** The part of {@link #affectedColumnCount()} that comes from the rows. */
     final int rowsAffectedColumnCount;
+    private final boolean mayHaveDeletionOrExpiring;
 
     private TriePartitionUpdateStage2(TableMetadata metadata,
                                       DecoratedKey key,
@@ -81,11 +82,19 @@ public class TriePartitionUpdateStage2 extends TrieBackedPartitionStage2 impleme
                                       int dataSize,
                                       int rowsAffectedColumnCount,
                                       Trie<Object> trie,
-                                      boolean canHaveShadowedData)
+                                      boolean canHaveShadowedData,
+                                      boolean mayHaveDeletionOrExpiring)
     {
         super(key, columns, stats, rowCountIncludingStatic, trie, metadata, canHaveShadowedData);
         this.dataSize = dataSize;
         this.rowsAffectedColumnCount = rowsAffectedColumnCount;
+        this.mayHaveDeletionOrExpiring = mayHaveDeletionOrExpiring;
+    }
+
+    @Override
+    public boolean mayHaveDeletionOrExpiring()
+    {
+        return mayHaveDeletionOrExpiring;
     }
 
     @Override
@@ -140,6 +149,7 @@ public class TriePartitionUpdateStage2 extends TrieBackedPartitionStage2 impleme
                                              0,
                                              0,
                                              newTrie(MutableDeletionInfo.live()),
+                                             false,
                                              false);
     }
 
@@ -164,7 +174,8 @@ public class TriePartitionUpdateStage2 extends TrieBackedPartitionStage2 impleme
                                              0,
                                              0,
                                              newTrie(deletion),
-                                             false);
+                                             false,
+                                             true);
     }
 
     /**
@@ -178,7 +189,10 @@ public class TriePartitionUpdateStage2 extends TrieBackedPartitionStage2 impleme
      */
     public static TriePartitionUpdateStage2 singleRowUpdate(TableMetadata metadata, DecoratedKey key, Row row)
     {
-        EncodingStats stats = row.isEmpty() ? EncodingStats.NO_STATS : EncodingStats.Collector.forRow(row);
+        EncodingStats.Collector statsCollector = new EncodingStats.Collector();
+        if (!row.isEmpty())
+            Rows.collectStats(row, statsCollector);
+        EncodingStats stats = row.isEmpty() ? EncodingStats.NO_STATS : statsCollector.get();
         InMemoryTrie<Object> trie = newTrie(DeletionInfo.LIVE);
 
         RegularAndStaticColumns columns;
@@ -197,7 +211,7 @@ public class TriePartitionUpdateStage2 extends TrieBackedPartitionStage2 impleme
             throw new AssertionError(e);
         }
 
-        return new TriePartitionUpdateStage2(metadata, key, columns, stats, 1, row.dataSize(), affectedColumnCount(data, metadata), trie, false);
+        return new TriePartitionUpdateStage2(metadata, key, columns, stats, 1, row.dataSize(), affectedColumnCount(data, metadata), trie, false, statsCollector.hasDeletionOrExpiring());
     }
 
     /**
@@ -235,7 +249,8 @@ public class TriePartitionUpdateStage2 extends TrieBackedPartitionStage2 impleme
                                              builder.dataSize(),
                                              builder.rowsAffectedColumnCount(),
                                              builder.trie(),
-                                             false);
+                                             false,
+                                             true);
     }
 
     public static TriePartitionUpdateStage2 asTrieUpdate(PartitionUpdate update)
@@ -315,10 +330,10 @@ public class TriePartitionUpdateStage2 extends TrieBackedPartitionStage2 impleme
         {
             throw new AssertionError(e);
         }
-        TriePartitionUpdateStage2 updated = new TriePartitionUpdateStage2(metadata, partitionKey, columns, stats, rowCountIncludingStatic, dataSize, rowsAffectedColumnCount, t, canHaveShadowedData);
+        TriePartitionUpdateStage2 updated = new TriePartitionUpdateStage2(metadata, partitionKey, columns, stats, rowCountIncludingStatic, dataSize, rowsAffectedColumnCount, t, canHaveShadowedData, mayHaveDeletionOrExpiring);
         // Paxos reads the proposing ballot back from stats().minTimestamp (Commit.isReproposal)
         EncodingStats updatedStats = EncodingStats.Collector.collect(updated.staticRow(), updated.rowIterator(), updated.deletionInfo());
-        return new TriePartitionUpdateStage2(metadata, partitionKey, columns, updatedStats, rowCountIncludingStatic, dataSize, rowsAffectedColumnCount, t, canHaveShadowedData);
+        return new TriePartitionUpdateStage2(metadata, partitionKey, columns, updatedStats, rowCountIncludingStatic, dataSize, rowsAffectedColumnCount, t, canHaveShadowedData, mayHaveDeletionOrExpiring);
     }
 
     /**
@@ -472,7 +487,7 @@ public class TriePartitionUpdateStage2 extends TrieBackedPartitionStage2 impleme
                 columnSet.add(column.column());
 
         RegularAndStaticColumns columns = RegularAndStaticColumns.builder().addAll(columnSet).build();
-        return new TriePartitionUpdateStage2(metadata, partitionKey, columns, stats, rowCountIncludingStatic, dataSize, rowsAffectedColumnCount, trie, false);
+        return new TriePartitionUpdateStage2(metadata, partitionKey, columns, stats, rowCountIncludingStatic, dataSize, rowsAffectedColumnCount, trie, false, mayHaveDeletionOrExpiring);
     }
 
     /**
@@ -599,7 +614,8 @@ public class TriePartitionUpdateStage2 extends TrieBackedPartitionStage2 impleme
                                                                          Ints.saturatedCast(dataSize),
                                                                          rowsAffectedColumnCount,
                                                                          trie,
-                                                                         canHaveShadowedData);
+                                                                         canHaveShadowedData,
+                                                                         statsCollector.hasDeletionOrExpiring());
 
             return pu;
         }

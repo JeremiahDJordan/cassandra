@@ -74,6 +74,15 @@ import org.apache.cassandra.utils.bytecomparable.ByteSource;
 public interface DeletionAwareTrie<T, D extends RangeState<D>>
 extends BaseTrie<T, DeletionAwareCursor<T, D>, DeletionAwareTrie<T, D>>, BasicDeletionAwareTrie<T, D>
 {
+    /// Creates a deletion-aware trie with content for a key and some of its prefixes.
+    ///
+    /// @param lengths  the lengths of the prefixes in ascending order, the last of which is that of the key
+    /// @param contents the content of each
+    static <T, D extends RangeState<D>> DeletionAwareTrie<T, D> path(byte[] key, ByteComparable.Version byteComparableVersion, int[] lengths, T[] contents)
+    {
+        return dir -> new PathCursor<>(dir, key, byteComparableVersion, lengths, contents);
+    }
+
     /// Creates a singleton deletion-aware trie containing only live data at the specified key.
     ///
     /// This method creates a trie with a single entry mapping the given byte-comparable key to the provided
@@ -328,6 +337,26 @@ extends BaseTrie<T, DeletionAwareCursor<T, D>, DeletionAwareTrie<T, D>>, BasicDe
                                                                                                includedInSource,
                                                                                                liveResolver,
                                                                                                deletionResolver));
+    }
+
+    /// Returns a view of this trie that applies `coveringRange` to live data and skips entire subtrees whenever
+    /// `coveringRange` is strictly ahead with a covering state satisfying `shouldSkipCovering`.
+    default DeletionAwareTrie<T, D> skipCoveredBy(RangeTrie<D> coveringRange,
+                                                  Predicate<? super D> shouldSkipCovering,
+                                                  BiFunction<D, T, T> deleter)
+    {
+        return dir -> {
+            RangeCursor<D> rangeCursor = coveringRange.cursor(dir);
+            try
+            {
+                return new RangeApplyCursor.SkippingDeletionAware<>(deleter, shouldSkipCovering, rangeCursor, cursor(dir));
+            }
+            catch (Throwable t)
+            {
+                rangeCursor.close();
+                throw t;
+            }
+        };
     }
 
     /// See [MergeResolver]

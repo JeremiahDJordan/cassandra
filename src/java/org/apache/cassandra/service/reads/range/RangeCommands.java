@@ -83,7 +83,7 @@ public class RangeCommands
         if (command.isTopK())
             return new ScanAllRangesCommandIterator(keyspace, replicaPlans, command, replicaPlans.size(), requestTime, readTracker);
 
-        int maxConcurrencyFactor = Math.min(replicaPlans.size(), MAX_CONCURRENT_RANGE_REQUESTS);
+        int maxConcurrencyFactor = maxConcurrencyFactor(replicaPlans.size());
         int concurrencyFactor = maxConcurrencyFactor;
         Index.QueryPlan queryPlan = command.indexQueryPlan();
         if (queryPlan == null || queryPlan.shouldEstimateInitialConcurrency())
@@ -117,6 +117,11 @@ public class RangeCommands
                                            replicaPlans.size(),
                                            requestTime,
                                            readTracker);
+    }
+
+    public static int maxConcurrencyFactor(int totalRanges)
+    {
+        return Math.max(1, Math.min(totalRanges, MAX_CONCURRENT_RANGE_REQUESTS));
     }
 
     /**

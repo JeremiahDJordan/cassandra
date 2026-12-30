@@ -171,7 +171,7 @@ public class MessageFiltersTest extends TestBaseImpl
 
             cluster.filters().reset();
             // Reads are going to timeout only when 1 serves as a coordinator
-            cluster.filters().verbs(Verb.RANGE_REQ.id).from(1).to(2).drop();
+            cluster.filters().verbs(Verb.RANGE_REQ.id, Verb.TRIE_RANGE_REQ.id).from(1).to(2).drop();
             assertTimeOut(() -> cluster.coordinator(1).execute(read, ConsistencyLevel.ALL));
             cluster.coordinator(2).execute(read, ConsistencyLevel.ALL);
 
@@ -196,6 +196,8 @@ public class MessageFiltersTest extends TestBaseImpl
 
             Set<Integer> verbs = Sets.newHashSet(Arrays.asList(Verb.RANGE_REQ.id,
                                                                Verb.RANGE_RSP.id,
+                                                               Verb.TRIE_RANGE_REQ.id,
+                                                               Verb.TRIE_RANGE_RSP.id,
                                                                Verb.MUTATION_REQ.id,
                                                                Verb.MUTATION_RSP.id));
 

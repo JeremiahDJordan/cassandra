@@ -38,6 +38,7 @@ import org.apache.cassandra.db.rows.TrieTombstoneMarker;
 import org.apache.cassandra.db.tries.OnDiskCursor;
 import org.apache.cassandra.db.tries.OnDiskTrieWriter;
 import org.apache.cassandra.io.util.DataInputPlus;
+import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
@@ -89,6 +90,22 @@ public final class TrieTableSerDe
 
     private TrieTableSerDe()
     {
+    }
+
+    /// The payload of the root of a partition in a read response, whose cells are copied from an sstable partition that is
+    /// encoded against `stats`: only those, without the key and what else an sstable has there.
+    public static ByteBuffer rawPartitionRoot(EncodingStats stats)
+    {
+        try (DataOutputBuffer out = new DataOutputBuffer(16))
+        {
+            out.writeByte(TYPE_PARTITION_DATA);
+            EncodingStats.serializer.serialize(stats, out);
+            return out.asNewBuffer();
+        }
+        catch (IOException e)
+        {
+            throw new AssertionError(e);
+        }
     }
 
     /// Reads the key of a partition from the payload of its root in an sstable.

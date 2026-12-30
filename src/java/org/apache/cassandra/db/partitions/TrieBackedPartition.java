@@ -41,6 +41,9 @@ import org.apache.cassandra.db.Slice;
 import org.apache.cassandra.db.Slices;
 import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.marshal.ByteBufferAccessor;
+import org.apache.cassandra.db.rows.Cell;
+import org.apache.cassandra.db.rows.ColumnData;
+import org.apache.cassandra.db.rows.ComplexColumnData;
 import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.db.rows.RangeTombstoneMarker;
 import org.apache.cassandra.db.rows.Row;
@@ -1116,6 +1119,7 @@ public class TrieBackedPartition implements Partition
         private int rowCountIncludingStatic;
         private int tombstoneCount;
         private long dataSize;
+        private boolean hasDeletionOrExpiring;
 
         private RangeTombstoneMarker openMarker = null;
         private final boolean isReverseOrder;
@@ -1139,6 +1143,7 @@ public class TrieBackedPartition implements Partition
             {
                 putPartitionDeletionInTrie(mutator, partitionLevelDeletion);
                 ++tombstoneCount;
+                hasDeletionOrExpiring = true;
             }
         }
 
@@ -1157,7 +1162,11 @@ public class TrieBackedPartition implements Partition
             if (putInTrie(trie, mutator, metadata, comparator, row))
                 ++rowCountIncludingStatic;
             if (collectDataSize)
+            {
                 dataSize += row.dataSize();
+                if (!hasDeletionOrExpiring && rowHasDeletionOrExpiring(row))
+                    hasDeletionOrExpiring = true;
+            }
             if (!row.deletion().isLive())
                 ++tombstoneCount;
             return this;
@@ -1165,6 +1174,7 @@ public class TrieBackedPartition implements Partition
 
         public ContentBuilder addRangeTombstoneMarker(RangeTombstoneMarker unfiltered)
         {
+            hasDeletionOrExpiring = true;
             if (openMarker != null)
             {
                 // This will check that unfiltered closes openMarker
@@ -1219,6 +1229,39 @@ public class TrieBackedPartition implements Partition
         {
             assert collectDataSize;
             return Ints.saturatedCast(dataSize);
+        }
+
+        public boolean hasDeletionOrExpiring()
+        {
+            assert collectDataSize;
+            return hasDeletionOrExpiring;
+        }
+
+        private static boolean rowHasDeletionOrExpiring(Row row)
+        {
+            if (!row.deletion().isLive() || row.primaryKeyLivenessInfo().isExpiring())
+                return true;
+            for (ColumnData cd : row)
+            {
+                if (cd.column().isSimple())
+                {
+                    Cell<?> cell = (Cell<?>) cd;
+                    if (cell.isTombstone() || cell.isExpiring())
+                        return true;
+                }
+                else
+                {
+                    ComplexColumnData complex = (ComplexColumnData) cd;
+                    if (!complex.complexDeletion().isLive())
+                        return true;
+                    for (Cell<?> cell : complex)
+                    {
+                        if (cell.isTombstone() || cell.isExpiring())
+                            return true;
+                    }
+                }
+            }
+            return false;
         }
     }
 }

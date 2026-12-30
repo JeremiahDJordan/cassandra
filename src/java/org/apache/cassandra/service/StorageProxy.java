@@ -152,6 +152,8 @@ import org.apache.cassandra.service.reads.AbstractReadExecutor;
 import org.apache.cassandra.service.reads.ReadCallback;
 import org.apache.cassandra.service.reads.range.RangeCommands;
 import org.apache.cassandra.service.reads.repair.ReadRepair;
+import org.apache.cassandra.service.reads.trie.TrieCoordinatorExecutor;
+import org.apache.cassandra.service.reads.trie.TrieReadPlan;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.triggers.TriggerExecutor;
@@ -2672,6 +2674,22 @@ public class StorageProxy implements StorageProxyMBean
         long start = nanoTime();
         try
         {
+            TrieReadPlan.SinglePartitionGroupPlan triePlan =
+                TrieReadPlan.planSinglePartitionGroup(group.queries, consistencyLevel);
+            if (triePlan != null)
+            {
+                PartitionIterator trieResult = TrieCoordinatorExecutor.executeSinglePartitionGroup(triePlan, requestTime, readTracker);
+                if (trieResult != null)
+                {
+                    if (group.queries.size() > 1)
+                    {
+                        boolean enforceStrictLiveness = group.queries.get(0).metadata().enforceStrictLiveness();
+                        trieResult = group.limits().filter(trieResult, group.nowInSec(), group.selectsFullPartition(), enforceStrictLiveness);
+                    }
+                    return trieResult;
+                }
+            }
+
             PartitionIterator result = fetchRows(group.queries, consistencyLevel, requestTime, readTracker);
 
             // Let the indexes do any processing here, including reordering results, before applying the limits.

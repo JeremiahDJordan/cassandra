@@ -1235,10 +1235,28 @@ public abstract class ReadCommand extends AbstractReadQuery
 
     private UnfilteredPartitionIterator maybeSlowDownForTesting(UnfilteredPartitionIterator iter)
     {
-        if (TEST_ITERATION_DELAY_MILLIS > 0 && !SchemaConstants.isSystemKeyspace(metadata().keyspace))
+        if (isSlowedDownForTesting())
             return Transformation.apply(iter, new DelayInjector());
         else
             return iter;
+    }
+
+    public boolean isSlowedDownForTesting()
+    {
+        return TEST_ITERATION_DELAY_MILLIS > 0 && !SchemaConstants.isSystemKeyspace(metadata().keyspace);
+    }
+
+    /**
+     * Waits like {@link DelayInjector} does for each partition and row, for reads that don't iterate over those.
+     *
+     * @return whether there was a delay
+     */
+    public boolean maybeDelayForTesting()
+    {
+        if (!isSlowedDownForTesting())
+            return false;
+        FBUtilities.sleepQuietly(TEST_ITERATION_DELAY_MILLIS);
+        return true;
     }
 
     /**
@@ -1285,7 +1303,7 @@ public abstract class ReadCommand extends AbstractReadQuery
         return withCustomParam(message, STATIC_CANDIDATES_PARAMS);
     }
 
-    protected static Message<ReadCommand> withCustomParam(Message<ReadCommand> message, Map<String, byte[]> params)
+    protected static <T> Message<T> withCustomParam(Message<T> message, Map<String, byte[]> params)
     {
         Map<String, byte[]> existing = message.header.customParams();
         if (existing == null || existing.isEmpty())

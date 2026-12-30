@@ -384,6 +384,18 @@ public abstract class DataLimits
 
     public abstract int perPartitionCount();
 
+    /// Remaining rows allowed in `key` for this limits instance (accounts for `CQLPagingLimits` continuation state).
+    public int perPartitionRemainingFor(DecoratedKey key)
+    {
+        return perPartitionCount();
+    }
+
+    /// True when `key` is the already-partially-returned partition of a `CQLPagingLimits` continuation page.
+    public boolean isContinuationPartition(DecoratedKey key)
+    {
+        return false;
+    }
+
     /**
      * Returns equivalent limits but where any internal state kept to track where we are of paging and/or grouping is
      * discarded.
@@ -930,6 +942,18 @@ public abstract class DataLimits
         public boolean isPagingContinuation()
         {
             return true;
+        }
+
+        @Override
+        public int perPartitionRemainingFor(DecoratedKey key)
+        {
+            return key.getKey().equals(lastReturnedKey) ? lastReturnedKeyRemaining : perPartitionCount();
+        }
+
+        @Override
+        public boolean isContinuationPartition(DecoratedKey key)
+        {
+            return key.getKey().equals(lastReturnedKey);
         }
 
         @Override
@@ -1605,6 +1629,18 @@ public abstract class DataLimits
         public boolean isPagingContinuation()
         {
             return true;
+        }
+
+        @Override
+        public int perPartitionRemainingFor(DecoratedKey key)
+        {
+            return key.getKey().equals(lastReturnedKey) ? lastReturnedKeyRemaining : perPartitionCount();
+        }
+
+        @Override
+        public boolean isContinuationPartition(DecoratedKey key)
+        {
+            return key.getKey().equals(lastReturnedKey);
         }
 
         @Override

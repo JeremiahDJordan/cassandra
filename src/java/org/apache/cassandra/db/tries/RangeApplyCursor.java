@@ -19,6 +19,7 @@
 package org.apache.cassandra.db.tries;
 
 import java.util.function.BiFunction;
+import java.util.function.Predicate;
 
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 
@@ -115,7 +116,7 @@ class RangeApplyCursor<T, S extends RangeState<S>> implements Cursor<T>
         return skipRangeToDataPosition(dataPosition);
     }
 
-    private long skipRangeToDataPosition(long dataPosition)
+    long skipRangeToDataPosition(long dataPosition)
     {
         long rangePosition = range.skipTo(dataPosition);
         return setAtRangeAndReturnPosition(Cursor.compare(rangePosition, dataPosition) == 0,
@@ -181,6 +182,117 @@ class RangeApplyCursor<T, S extends RangeState<S>> implements Cursor<T>
                 if (r == null)
                     r = RangeCursor.empty(direction, byteComparableVersion());
                 return new DeletionAwareLiveBranch<>(resolver, r, data.tailCursor(direction));
+            }
+        }
+    }
+
+    /// Deletion-aware range-apply cursor that skips entire subtrees of an older source whenever `range` is strictly
+    /// ahead with a covering state satisfying `shouldSkipCovering` (for example, when a newer source's covering
+    /// deletion timestamp is `>= olderSource.maxTimestamp()`).
+    ///
+    /// Always driven from `data` (never iterating `range` ahead of `data`), so sparse live data over millions of
+    /// disjoint tombstones in `range` skips via `range.skipTo(dataPosition)`, while millions of shadowed live rows in
+    /// `data` under a covering range deletion skip via `data.skipTo(rangePosition)`.
+    static class SkippingDeletionAware<T, D extends RangeState<D>> extends RangeApplyCursor<T, D> implements DeletionAwareCursor<T, D>
+    {
+        private final DeletionAwareCursor<T, D> daData;
+        private final Predicate<? super D> shouldSkipCovering;
+
+        SkippingDeletionAware(BiFunction<D, T, T> resolver,
+                              Predicate<? super D> shouldSkipCovering,
+                              RangeCursor<D> range,
+                              DeletionAwareCursor<T, D> data)
+        {
+            super(resolver, range, data);
+            this.daData = data;
+            this.shouldSkipCovering = shouldSkipCovering;
+        }
+
+        @Override
+        public long advanceMultiple(TransitionsReceiver receiver)
+        {
+            return advance();
+        }
+
+        @Override
+        long maybeSkipRange(long dataPosition)
+        {
+            return skipCovered(super.maybeSkipRange(dataPosition));
+        }
+
+        @Override
+        long skipRangeToDataPosition(long dataPosition)
+        {
+            return skipCovered(super.skipRangeToDataPosition(dataPosition));
+        }
+
+        private long skipCovered(long dataPosition)
+        {
+            while (!Cursor.isExhausted(dataPosition) && !atRange && Cursor.depth(dataPosition) > 0)
+            {
+                D covering = range.precedingState();
+                if (covering == null || !shouldSkipCovering.test(covering))
+                    return dataPosition;
+
+                long rangePosition = range.encodedPosition();
+                dataPosition = data.skipTo(rangePosition);
+                if (Cursor.isExhausted(dataPosition))
+                {
+                    atRange = Cursor.isExhausted(rangePosition);
+                    return dataPosition;
+                }
+                long cmp = Cursor.compare(dataPosition, rangePosition);
+                if (cmp == 0)
+                {
+                    atRange = true;
+                    return dataPosition;
+                }
+                if (cmp > 0)
+                {
+                    rangePosition = range.skipTo(dataPosition);
+                    atRange = Cursor.compare(rangePosition, dataPosition) == 0;
+                }
+                else
+                {
+                    return dataPosition;
+                }
+            }
+            return dataPosition;
+        }
+
+        @Override
+        public RangeCursor<D> deletionBranchCursor(Direction direction)
+        {
+            return daData.deletionBranchCursor(direction);
+        }
+
+        @Override
+        public DeletionAwareCursor<T, D> tailCursor(Direction direction)
+        {
+            if (atRange)
+            {
+                RangeCursor<D> rangeTail = range.tailCursor(direction);
+                try
+                {
+                    return new SkippingDeletionAware<>(resolver, shouldSkipCovering, rangeTail, daData.tailCursor(direction));
+                }
+                catch (Throwable t)
+                {
+                    rangeTail.close();
+                    throw t;
+                }
+            }
+            RangeCursor<D> r = range.precedingStateCursor(direction);
+            if (r == null)
+                return daData.tailCursor(direction);
+            try
+            {
+                return new SkippingDeletionAware<>(resolver, shouldSkipCovering, r, daData.tailCursor(direction));
+            }
+            catch (Throwable t)
+            {
+                r.close();
+                throw t;
             }
         }
     }

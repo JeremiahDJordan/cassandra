@@ -291,8 +291,9 @@ public class TriePartitionUpdateSerializer
         ByteBuffer trieBytes = ByteBufferUtil.readWithVIntLength(in);
         // Everything else reads the bytes of the trie lazily, and a mutation keeps them, so walk those of another node once
         // here, and reject them if they are not an update's trie. The commit log's checksums cover those of this node.
+        boolean mayHaveDeletionOrExpiring = true;
         if (flag != DeserializationHelper.Flag.LOCAL)
-            validate(trieBytes, header, desHelper, metadata, statics, staticIndexes, regulars, regularIndexes);
+            mayHaveDeletionOrExpiring = validate(trieBytes, header, desHelper, metadata, statics, staticIndexes, regulars, regularIndexes);
         DeletionAwareTrie<Object, TrieTombstoneMarker> trie =
             OnDiskDeletionAwareTrie.open(trieBytes,
                                          new ContentSerDe(header, desHelper, metadata.isCounter(), false),
@@ -313,7 +314,7 @@ public class TriePartitionUpdateSerializer
             || !hasLocalIndexes(TrieBackedRow.columnIdsMap(localMetadata.regularAndStaticColumns().statics), statics, staticIndexes)
             || !hasLocalIndexes(TrieBackedRow.columnIdsMap(localMetadata.regularAndStaticColumns().regulars), regulars, regularIndexes))
         {
-            TriePartitionUpdate senderKeyed = new TriePartitionUpdate(metadata, key, header.columns(), header.stats(), rowCountIncludingStatic, tombstoneCount, dataSize, trie);
+            TriePartitionUpdate senderKeyed = new TriePartitionUpdate(metadata, key, header.columns(), header.stats(), rowCountIncludingStatic, tombstoneCount, dataSize, trie, mayHaveDeletionOrExpiring);
             return TriePartitionUpdate.withColumnIndexes(senderKeyed,
                                                          localMetadata,
                                                          TrieBackedRow.columnIds(statics, staticIndexes),
@@ -325,7 +326,7 @@ public class TriePartitionUpdateSerializer
         if (metadata.isCounter())
             trie = TriePartitionUpdate.copyToMemory(trie);
 
-        return new TriePartitionUpdate(localMetadata, key, header.columns(), header.stats(), rowCountIncludingStatic, tombstoneCount, dataSize, trie);
+        return new TriePartitionUpdate(localMetadata, key, header.columns(), header.stats(), rowCountIncludingStatic, tombstoneCount, dataSize, trie, mayHaveDeletionOrExpiring);
     }
 
     /// Fails if a node would not accept the given update from this one. The update is laid out an additional time.
@@ -365,23 +366,27 @@ public class TriePartitionUpdateSerializer
     }
 
     /// Checks that the bytes are the trie of a partition update, without keeping the cells it reads.
-    private static void validate(ByteBuffer trieBytes,
-                                 SerializationHeader header,
-                                 DeserializationHelper desHelper,
-                                 TableMetadata metadata,
-                                 Columns statics,
-                                 int[] staticIndexes,
-                                 Columns regulars,
-                                 int[] regularIndexes) throws IOException
+    /// Returns whether the validated trie contains any deletion marker, cell tombstone, or expiring liveness/cell.
+    private static boolean validate(ByteBuffer trieBytes,
+                                    SerializationHeader header,
+                                    DeserializationHelper desHelper,
+                                    TableMetadata metadata,
+                                    Columns statics,
+                                    int[] staticIndexes,
+                                    Columns regulars,
+                                    int[] regularIndexes) throws IOException
     {
         PartitionTrieChecker checker = new PartitionTrieChecker(metadata.comparator, statics, staticIndexes, regulars, regularIndexes, false, false);
+        ContentSerDe contentSerDe = new ContentSerDe(header, desHelper, metadata.isCounter(), true);
+        MarkerSerDe markerSerDe = new MarkerSerDe(header);
         OnDiskDeletionAwareTrie.open(trieBytes,
-                                     new ContentSerDe(header, desHelper, metadata.isCounter(), true),
-                                     new MarkerSerDe(header),
+                                     contentSerDe,
+                                     markerSerDe,
                                      TrieBackedPartition.BYTE_COMPARABLE_VERSION,
                                      -1)
                                .validate(checker);
         checker.checkComplete();
+        return contentSerDe.hasDeletionOrExpiring || markerSerDe.hasMarker || checker.hasDeletionBranch();
     }
 
     /// The latest time any of the given columns was dropped here, or `Long.MIN_VALUE` if none of them was.
@@ -460,6 +465,7 @@ public class TriePartitionUpdateSerializer
         private final boolean isCounterTable;
         /// Only set for reading: whether the cells read are only checked, so that their values need not be kept.
         private final boolean onlyChecking;
+        boolean hasDeletionOrExpiring;
 
         /// For writing.
         ContentSerDe(SerializationHeader header)
@@ -554,6 +560,8 @@ public class TriePartitionUpdateSerializer
             int flags = in.readUnsignedByte();
             boolean isDeleted = (flags & CELL_IS_DELETED) != 0;
             boolean isExpiring = (flags & CELL_IS_EXPIRING) != 0;
+            if (isDeleted || isExpiring)
+                hasDeletionOrExpiring = true;
             // Cell.Serializer asks the cell's column, which the payload does not have, but every column of a counter
             // table outside its primary key holds counters (AbstractType#validateForColumn), and a counter cannot
             // expire, so a cell of a counter table is a counter if it is not deleted.
@@ -624,6 +632,8 @@ public class TriePartitionUpdateSerializer
         private LivenessInfo deserializeLiveness(DataInputPlus in) throws IOException
         {
             boolean isExpiring = in.readBoolean();
+            if (isExpiring)
+                hasDeletionOrExpiring = true;
             long ts = header.readTimestamp(in);
             if (ts == LivenessInfo.NO_TIMESTAMP)
                 throw new IOException("Empty liveness under the tag of a non-empty one");
@@ -654,6 +664,7 @@ public class TriePartitionUpdateSerializer
         }
 
         private final SerializationHeader header;
+        boolean hasMarker;
 
         MarkerSerDe(SerializationHeader header)
         {
@@ -676,6 +687,7 @@ public class TriePartitionUpdateSerializer
         @Override
         public TrieTombstoneMarker deserialize(DataInputPlus in, int length) throws IOException
         {
+            hasMarker = true;
             long start = OnDiskCursor.position(in);
             int type = in.readByte();
             if (type != TYPE_TRIE_TOMBSTONE_MARKER)
