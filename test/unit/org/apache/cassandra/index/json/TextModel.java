@@ -533,7 +533,13 @@ public final class TextModel
     public static boolean matches(Search search, Row row)
     {
         TextModel model = new TextModel(search, new Counts());
-        List<String> text = search.paths.keySet().stream().flatMap(path -> text(row, path).stream()).collect(Collectors.toList());
+        if (search.type.equals("best_fields"))
+            return search.paths.keySet().stream().anyMatch(path -> matches(model, text(row, path)));
+        return matches(model, search.paths.keySet().stream().flatMap(path -> text(row, path).stream()).collect(Collectors.toList()));
+    }
+
+    private static boolean matches(TextModel model, List<String> text)
+    {
         int found = 0;
         for (int i = 0; i < model.words.size(); i++)
         {
@@ -541,7 +547,7 @@ public final class TextModel
             if (text.stream().anyMatch(word -> model.near(position, word) > 0))
                 found++;
         }
-        return search.isAll ? found > 0 && found == model.words.size() : found > 0;
+        return model.search.isAll ? found > 0 && found == model.words.size() : found > 0;
     }
 
     /**
