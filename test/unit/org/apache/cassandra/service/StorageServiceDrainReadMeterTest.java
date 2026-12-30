@@ -58,7 +58,7 @@ import static org.junit.Assert.assertNotNull;
                            action = "org.apache.cassandra.service.StorageServiceDrainReadMeterTest.captureReadMeterSync($@)"),
                    @BMRule(name = "Release the last references to obsolete sstables after drain shuts the commit log down",
                            targetClass = "StorageService",
-                           targetMethod = "drain(boolean)",
+                           targetMethod = "doDrain(boolean)",
                            targetLocation = "AFTER INVOKE org.apache.cassandra.db.commitlog.CommitLog.shutdownBlocking",
                            action = "org.apache.cassandra.service.StorageServiceDrainReadMeterTest.releaseObsoleteSSTables()") })
 public class StorageServiceDrainReadMeterTest
