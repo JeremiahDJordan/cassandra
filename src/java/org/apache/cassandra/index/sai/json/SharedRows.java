@@ -21,6 +21,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
@@ -719,13 +720,16 @@ final class SharedRows implements Closeable
     private synchronized Map<SSTableSegment, List<SSTableSegment>> missing(List<SSTableSegment> segments, boolean onlyFirst)
     {
         Map<SSTableSegment, List<SSTableSegment>> missing = new IdentityHashMap<>();
-        for (int i = 0; i < segments.size(); i++)
+        List<SSTableSegment> byToken = new ArrayList<>(segments);
+        byToken.sort(Comparator.comparingLong(SSTableSegment::firstToken));
+        for (int i = 0; i < byToken.size(); i++)
         {
-            for (int j = i + 1; j < segments.size(); j++)
+            SSTableSegment segment = byToken.get(i);
+            for (int j = i + 1; j < byToken.size() && byToken.get(j).firstToken() <= segment.lastToken(); j++)
             {
-                if (!segments.get(i).overlaps(segments.get(j)) || areCompared(segments.get(i), segments.get(j)))
+                if (!segment.overlaps(byToken.get(j)) || areCompared(segment, byToken.get(j)))
                     continue;
-                missing.computeIfAbsent(segments.get(i), segment -> new ArrayList<>()).add(segments.get(j));
+                missing.computeIfAbsent(segment, key -> new ArrayList<>()).add(byToken.get(j));
                 if (onlyFirst)
                     return missing;
             }

@@ -36,16 +36,20 @@ final class SharedInMemory
     {
         private final long[][] sorted;
         /** Those that came last, in the order in which they came. */
-        private final long[] last = new long[MAX_LAST];
+        private final long[] last;
         private volatile int size;
 
-        private State(long[][] sorted)
+        private State(long[][] sorted, int maxLast)
         {
             this.sorted = sorted;
+            this.last = new long[maxLast];
         }
     }
 
-    private volatile State state = new State(new long[0][]);
+    /** Most pairs share no row. */
+    private static final State EMPTY = new State(new long[0][], 0);
+
+    private volatile State state = EMPTY;
 
     /**
      * @return by how many bytes it has grown
@@ -53,10 +57,13 @@ final class SharedInMemory
     long add(int row, int by)
     {
         State current = state;
+        boolean isFirst = current == EMPTY;
+        if (isFirst)
+            state = current = new State(new long[0][], MAX_LAST);
         current.last[current.size] = (long) row << 32 | by;
         current.size++;
         if (current.size < MAX_LAST)
-            return 0;
+            return isFirst ? (long) MAX_LAST * Long.BYTES : 0;
 
         long[] added = current.last.clone();
         Arrays.sort(added);
@@ -65,7 +72,7 @@ final class SharedInMemory
             added = merge(current.sorted[--kept], added);
         long[][] sorted = Arrays.copyOf(current.sorted, kept + 1);
         sorted[kept] = added;
-        state = new State(sorted);
+        state = new State(sorted, MAX_LAST);
         return (long) MAX_LAST * Long.BYTES;
     }
 
