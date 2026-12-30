@@ -302,7 +302,7 @@ public class ShardManagerTest
         assertEquals(2, capped.size());
         assertEquals(minimumToken, capped.get(0).left);
         // the tasks group the shards by their spans, not by the widened first range
-        assertEquals(ranges.get(2).right, capped.get(0).right);
+        assertEquals(ranges.get(1).right, capped.get(0).right);
     }
 
     @Test
@@ -719,6 +719,67 @@ public class ShardManagerTest
         // Drop sstables on both ends.
         testSplitSSTablesInRanges(5, ints(3, 4, 8),
                                 ints(0, 2), ints(0, 3), ints(0, 1, 6, 7));
+    }
+
+    @Test
+    public void testSplitSSTablesInShardsLimitedEvenly()
+    {
+        Token min = minimumToken;
+        testSplitSSTablesInShardsLimitedEvenly(new Range<>(min, min));
+        testSplitSSTablesInShardsLimitedEvenly(new Range<>(min, tokenAt(1.0 / 3)),
+                                               new Range<>(tokenAt(1.0 / 3), tokenAt(2.0 / 3)),
+                                               new Range<>(tokenAt(2.0 / 3), min));
+        // a node that only owns a part of the ring
+        testSplitSSTablesInShardsLimitedEvenly(new Range<>(tokenAt(0.1), tokenAt(0.3)));
+        testSplitSSTablesInShardsLimitedEvenly(new Range<>(min, tokenAt(0.1)),
+                                               new Range<>(tokenAt(0.4), tokenAt(0.45)),
+                                               new Range<>(tokenAt(0.9), min));
+    }
+
+    @Test
+    public void testSplitSSTablesInShardsLimitedEvenlyOnSecondDisk()
+    {
+        weightedRanges.clear();
+        weightedRanges.add(new Splitter.WeightedRange(1.0, new Range<>(minimumToken, tokenAt(0.18))));
+        weightedRanges.add(new Splitter.WeightedRange(1.0, new Range<>(tokenAt(0.98), minimumToken)));
+        ShardManager manager = new ShardManagerDiskAware(localRanges, List.of(tokenAt(0.1), partitioner.getMaximumToken()));
+        ByteBuffer empty = ByteBuffer.allocate(0);
+        CompactionSSTable sstable = mockSSTable(new BufferDecoratedKey(tokenAt(0.11), empty), new BufferDecoratedKey(tokenAt(0.99), empty));
+
+        List<Range<Token>> tasks = manager.splitSSTablesInShardsLimited(List.of(sstable), null, 4, 4, 2, (set, range) -> range);
+        assertEquals(2, tasks.size());
+        // 0.1 to 0.18 and 0.98 to 1 are on the disk
+        assertEquals(0.15, minimumToken.size(tasks.get(0).right), 1e-6);
+    }
+
+    @SafeVarargs
+    private void testSplitSSTablesInShardsLimitedEvenly(Range<Token>... ranges)
+    {
+        weightedRanges.clear();
+        for (Range<Token> range : ranges)
+            weightedRanges.add(new Splitter.WeightedRange(1.0, range));
+        ShardManager manager = new ShardManagerNoDisks(localRanges);
+        List<CompactionSSTable> sstables = mockNonOverlappingSSTables(1);
+
+        for (int numTasks : ints(2, 3, 4, 8))
+        {
+            for (int shardsPerTask = 2; shardsPerTask <= 16; ++shardsPerTask)
+            {
+                int numShards = numTasks * shardsPerTask;
+                List<Range<Token>> tasks = manager.splitSSTablesInShardsLimited(sstables,
+                                                                                null,
+                                                                                numShards,
+                                                                                numShards,
+                                                                                numTasks,
+                                                                                (set, range) -> range);
+                assertEquals(numTasks, tasks.size());
+                for (Range<Token> task : tasks)
+                    assertEquals(numShards + " shards in " + numTasks + " tasks",
+                                 manager.localSpaceCoverage() / numTasks,
+                                 manager.rangeSpanned(task),
+                                 1e-6);
+            }
+        }
     }
 
     public void testSplitSSTablesInRanges(int numShards, int[] perLevelCounts, int[]... dropsPerLevel)
