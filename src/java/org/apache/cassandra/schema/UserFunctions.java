@@ -273,13 +273,6 @@ public final class UserFunctions implements Iterable<UserFunction>
         return userFunctions;
     }
 
-    public static UserFunctions getCurrentUserFunctions(FunctionName name)
-    {
-        if (!name.hasKeyspace())
-            return UserFunctions.none();
-        return getCurrentUserFunctions(name, null);
-    }
-
     @Override
     public boolean equals(Object o)
     {
