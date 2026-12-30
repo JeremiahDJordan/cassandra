@@ -17,15 +17,19 @@
  */
 package org.apache.cassandra.distributed.test;
 
+import java.time.Duration;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.apache.commons.lang3.StringUtils;
+import org.awaitility.Awaitility;
 import org.junit.Test;
 
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.test.sai.SAIUtil;
 import org.apache.cassandra.net.Verb;
+import org.apache.cassandra.tcm.ClusterMetadata;
 
 import static org.apache.cassandra.distributed.api.Feature.GOSSIP;
 import static org.apache.cassandra.distributed.api.Feature.NETWORK;
@@ -44,21 +48,21 @@ public class UnknownColumnTest extends TestBaseImpl
     {
         try (Cluster cluster = start())
         {
-            changeSchema(cluster, "ALTER TABLE %s.tbl ADD a text");
+            changeSchemaAndCatchUp(cluster, "ALTER TABLE %s.tbl ADD a text");
             assertRows(execute(cluster, "SELECT k, v, a FROM %s.tbl WHERE k = 0"), row(0, 0, null));
 
-            changeSchema(cluster, "ALTER TABLE %s.tbl ADD b text");
+            changeSchemaAndCatchUp(cluster, "ALTER TABLE %s.tbl ADD b text");
             assertRows(execute(cluster, "SELECT k, v, a, b FROM %s.tbl"), row(0, 0, null, null));
 
-            changeSchema(cluster, "ALTER TABLE %s.tbl ADD c text");
+            changeSchemaAndCatchUp(cluster, "ALTER TABLE %s.tbl ADD c text");
             execute(cluster, "INSERT INTO %s.tbl (k, c) VALUES (0, 'c')");
 
             // a message of several frames
             String large = StringUtils.repeat('d', 200_000);
-            changeSchema(cluster, "ALTER TABLE %s.tbl ADD d text");
+            changeSchemaAndCatchUp(cluster, "ALTER TABLE %s.tbl ADD d text");
             execute(cluster, "INSERT INTO %s.tbl (k, d) VALUES (0, '" + large + "')");
 
-            changeSchema(cluster, "CREATE TABLE %s.tbl2 (k int PRIMARY KEY, v text)");
+            changeSchemaAndCatchUp(cluster, "CREATE TABLE %s.tbl2 (k int PRIMARY KEY, v text)");
             execute(cluster, "INSERT INTO %s.tbl2 (k, v) VALUES (0, '" + large + "')");
 
             cluster.filters().reset();
@@ -72,15 +76,15 @@ public class UnknownColumnTest extends TestBaseImpl
     {
         try (Cluster cluster = start())
         {
-            changeSchema(cluster, "ALTER TABLE %s.tbl ADD a text");
+            changeSchemaAndCatchUp(cluster, "ALTER TABLE %s.tbl ADD a text");
 
             // one pause for each partition would exceed the timeout
             StringBuilder batch = new StringBuilder("BEGIN UNLOGGED BATCH ");
-            for (int k = 0; k < 200; k++)
+            for (int k = 0; k < 500; k++)
                 batch.append("INSERT INTO %1$s.tbl (k, a) VALUES (").append(k).append(", 'a'); ");
             execute(cluster, batch.append("APPLY BATCH").toString());
 
-            assertRows(execute(cluster, "SELECT count(a) FROM %s.tbl"), row(200L));
+            assertRows(execute(cluster, "SELECT count(a) FROM %s.tbl"), row(500L));
         }
     }
 
@@ -97,7 +101,7 @@ public class UnknownColumnTest extends TestBaseImpl
             for (int k = 0; k < 10; k++)
                 execute(cluster, "INSERT INTO ks1.tbl (k, v) VALUES (" + k + ", [1, " + k + "])");
 
-            changeSchema(cluster, "ALTER TABLE ks1.tbl ADD a text");
+            changeSchemaAndCatchUp(cluster, "ALTER TABLE ks1.tbl ADD a text");
             assertEquals(10, execute(cluster, "SELECT k, a FROM ks1.tbl ORDER BY v ANN OF [1, 1] LIMIT 10").length);
         }
     }
@@ -143,6 +147,25 @@ public class UnknownColumnTest extends TestBaseImpl
         return requests;
     }
 
+    /**
+     * The refusals reach node 1 once the node that sent them has fetched the change, however long that takes.
+     */
+    private static void changeSchemaAndCatchUp(Cluster cluster, String statement)
+    {
+        changeSchema(cluster, statement);
+        long epoch = epoch(cluster, 1);
+        cluster.filters().inbound().verbs(Verb.FAILURE_RSP.id).to(1).messagesMatching((from, to, message) -> {
+            // without the 100 ms before the first check, as a batch has many refusals
+            Awaitility.await().pollDelay(Duration.ZERO).atMost(1, TimeUnit.MINUTES).until(() -> epoch(cluster, from) >= epoch);
+            return false;
+        }).drop();
+    }
+
+    private static long epoch(Cluster cluster, int node)
+    {
+        return cluster.get(node).callOnInstance(() -> ClusterMetadata.current().epoch.getEpoch());
+    }
+
     // nodes 2 and 3 only learn of the change if they fetch it
     private static void changeSchema(Cluster cluster, String statement)
     {
@@ -157,7 +180,7 @@ public class UnknownColumnTest extends TestBaseImpl
 
     private static Cluster start() throws Throwable
     {
-        Cluster cluster = init(Cluster.build(3).withDataDirCount(1).withConfig(c -> c.with(NETWORK, GOSSIP).set("write_request_timeout", "4s")).start());
+        Cluster cluster = init(Cluster.build(3).withDataDirCount(1).withConfig(c -> c.with(NETWORK, GOSSIP).set("write_request_timeout", "10s")).start());
         cluster.schemaChange(withKeyspace("CREATE TABLE %s.tbl (k int PRIMARY KEY, v int)"));
         cluster.coordinator(1).execute(withKeyspace("INSERT INTO %s.tbl (k, v) VALUES (0, 0)"), ConsistencyLevel.ALL);
         return cluster;
