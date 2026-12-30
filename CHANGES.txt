@@ -1,4 +1,5 @@
 6.0-alpha3
+ * Add a view whose base table is new in the same snapshot of the cluster metadata (CASSANDRA-XXXXX)
  * Find the function of a column mask when cluster metadata is read (CASSANDRA-XXXXX)
  * Send a request again if replicas don't know its table or columns yet (CASSANDRA-XXXXX)
  * Let a replica catch up when it gets a request with a column that it doesn't know yet (CASSANDRA-XXXXX)
