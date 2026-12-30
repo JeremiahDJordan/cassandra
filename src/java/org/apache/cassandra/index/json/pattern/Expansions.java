@@ -147,11 +147,29 @@ public final class Expansions
      */
     public static long documents(StringPattern pattern, Words source) throws IOException
     {
-        long documents = 0;
+        long[] documents = new long[1];
+        forEach(pattern, source, () -> {
+            documents[0] += source.documents();
+            return true;
+        });
+        return documents[0];
+    }
+
+    public interface Visitor
+    {
+        /**
+         * @return whether to go on to the next word
+         */
+        boolean visit() throws IOException;
+    }
+
+    /**
+     * Moves the source to each word that matches, one after the other.
+     */
+    public static void forEach(StringPattern pattern, Words source, Visitor visitor) throws IOException
+    {
         Matches matches = new Matches(pattern, source);
-        for (boolean hasMatch = matches.start(); hasMatch; hasMatch = matches.next())
-            documents += source.documents();
-        return documents;
+        for (boolean hasMatch = matches.start(); hasMatch && visitor.visit(); hasMatch = matches.next());
     }
 
     /**

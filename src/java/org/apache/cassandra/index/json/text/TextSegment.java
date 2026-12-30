@@ -364,14 +364,53 @@ public final class TextSegment implements TextSource, RowText, Closeable
         return new TextSearch(this, ranked, rows, arrays);
     }
 
+    public TextMatches matches(TextQuery query, SearchLimit work)
+    {
+        return new TextMatches(this, query, work);
+    }
+
+    /**
+     * @return about how many blocks of words a search goes through for the patterns of a query
+     */
+    public long blocksOfPatterns(TextQuery query) throws IOException
+    {
+        long[] blocks = new long[1];
+        checked(() -> {
+            // any word is found without a look at the words
+            for (int word = 0; !query.isAnyWord() && word < query.words().size(); word++)
+                blocks[0] += blocksOfPattern(query, query.words().get(word));
+            return 0;
+        });
+        return blocks[0];
+    }
+
+    private long blocksOfPattern(TextQuery query, TextQuery.Word word) throws IOException
+    {
+        long blocks = 0;
+        for (int i = 0; word.pattern() != null && i < query.pathCount(); i++)
+        {
+            if (word.isAt(i))
+                blocks += words.blocksWith(query.path(i), word.pattern().prefix());
+        }
+        return blocks;
+    }
+
     /**
      * @return all rows that match
      */
     public RowIterator rows(TextQuery query, SearchLimit work) throws IOException
     {
+        return rows(query, matches(query, work), work);
+    }
+
+    /**
+     * @param found has the rows of the patterns, or finds them
+     */
+    RowIterator rows(TextQuery query, TextMatches found, SearchLimit work) throws IOException
+    {
         RowIterator[] matches = new RowIterator[1];
         checked(() -> {
-            matches[0] = TextSearch.rows(this, query, work);
+            matches[0] = TextSearch.rows(this, query, found, work);
             return 0;
         });
         return matches[0];

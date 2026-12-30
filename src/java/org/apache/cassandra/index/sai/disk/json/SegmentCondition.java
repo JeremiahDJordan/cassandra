@@ -16,6 +16,7 @@
 
 package org.apache.cassandra.index.sai.disk.json;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -751,6 +752,19 @@ public final class SegmentCondition
                 return true;
         }
         return kind == Kind.ELEMENT_IN_RANGE || kind == Kind.TEXT && text.isLongWalk();
+    }
+
+    /**
+     * @return about how many blocks of words the patterns are looked for in
+     */
+    long blocksOfPatterns(SegmentReader segment) throws IOException
+    {
+        if (kind == Kind.TEXT)
+            return text.hasPatterns() ? segment.readText(segmentText -> segmentText.blocksOfPatterns(text)) : 0;
+        long blocks = 0;
+        for (SegmentCondition member : members)
+            blocks += member.blocksOfPatterns(segment);
+        return blocks;
     }
 
     boolean hasRange()

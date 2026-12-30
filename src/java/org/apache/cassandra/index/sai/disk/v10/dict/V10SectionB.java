@@ -2208,7 +2208,7 @@ public final class V10SectionB
      */
     public interface RowCollector
     {
-        void addRowId(int rowId);
+        void addRowId(int rowId) throws CorruptIndexException;
 
         void addExternalList(long blocksStart, long footerOffset, int totalCount, int dirLen,
                              boolean hasFrequencies, boolean hasPositions);

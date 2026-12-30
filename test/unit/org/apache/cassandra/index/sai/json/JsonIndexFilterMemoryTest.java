@@ -128,14 +128,18 @@ public class JsonIndexFilterMemoryTest extends JsonCQLTester
             }
         });
 
-        // in an SSTable all words of a part are open together
         for (String order : orders)
         {
             String wide = "{\"filter\": {" + match("sho", true) + '}' + order + '}';
             String twice = "{\"filter\": {\"$and\": [{" + match("shoe3", true) + "}, {" + match("shoe3", true) + "}]}" + order + '}';
             String few = "{\"filter\": {" + match("shoe39", true) + '}' + order + '}';
             assertThat(rows(twice)).as(order).isEqualTo(111);
-            try (WithProperties properties = withMemory(60_000))
+            // the rows are held, and not the words
+            try (WithProperties properties = withMemory(2000))
+            {
+                assertThat(rows(wide)).as(order).isEqualTo(WORDS);
+            }
+            try (WithProperties properties = withMemory(700))
             {
                 assertThatThrownBy(() -> rows(wide)).as(order).isInstanceOf(ExpensiveSearch.class)
                                                     .hasMessageContaining("The words that begin with 'sho' at 'title' may be too many. Give more letters");
@@ -170,19 +174,21 @@ public class JsonIndexFilterMemoryTest extends JsonCQLTester
         createTable("CREATE TABLE %s " + JsonTableModel.COLUMNS);
         disableCompaction();
         index = createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + indexClass() + "' WITH OPTIONS = {'text_paths': 'title'}");
-        for (int i = 0; i < WORDS; i++)
+        // each word has a list of its own
+        int rows = 980;
+        for (int i = 0; i < rows; i++)
         {
-            execute("INSERT INTO %s (id, doc) VALUES (?, ?)", "k" + i, "{\"title\": \"red shoe" + i + "\"}");
-            if (i % 50 == 49)
+            execute("INSERT INTO %s (id, doc) VALUES (?, ?)", "k" + i, "{\"title\": \"red shoe1 shoe2 shoe3 shoe4 shoe5 shoe6\"}");
+            if (i % 140 == 139)
                 flush();
         }
 
         String unordered = "{\"filter\": {" + match("sho", true) + "}}";
         String ranked = "{\"filter\": {" + match("sho", true) + "}, \"sort\": {\"title\": \"red\"}}";
-        assertThat(rows(unordered)).isEqualTo(WORDS);
-        try (WithProperties properties = withMemory(60_000))
+        assertThat(rows(unordered)).isEqualTo(rows);
+        try (WithProperties properties = withMemory(30_000))
         {
-            assertThat(rows(ranked)).isEqualTo(WORDS);
+            assertThat(rows(ranked)).isEqualTo(rows);
             assertThatThrownBy(() -> rows(unordered)).isInstanceOf(ExpensiveSearch.class);
         }
     }
@@ -325,9 +331,9 @@ public class JsonIndexFilterMemoryTest extends JsonCQLTester
         }
 
         @Override
-        public void release(Object segment, Object part)
+        public void releaseTo(Object segment, Object part, long bytes)
         {
-            held.getOrDefault(segment, new IdentityHashMap<>()).remove(part);
+            held.getOrDefault(segment, new IdentityHashMap<>()).computeIfPresent(part, (p, before) -> bytes == 0 ? null : (Long) Math.min(before, bytes));
         }
 
         private long sum()

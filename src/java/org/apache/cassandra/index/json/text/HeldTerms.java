@@ -15,6 +15,8 @@
  */
 package org.apache.cassandra.index.json.text;
 
+import java.util.function.LongPredicate;
+
 import org.apache.cassandra.index.sai.disk.v10.dict.V10SectionB;
 import org.apache.cassandra.index.sai.disk.v10.postings.V10PostingList;
 
@@ -36,6 +38,43 @@ final class HeldTerms
         this.segment = segment;
         this.query = query;
         this.work = work;
+    }
+
+    /**
+     * @return counts what a set of rows takes, which grows. It is never refused, but the query ends if it is too much
+     */
+    LongPredicate ofRows()
+    {
+        long[] before = new long[1];
+        return taken -> {
+            add(taken - before[0]);
+            before[0] = taken;
+            return true;
+        };
+    }
+
+    /**
+     * @return for a part of the query that comes on top of what this counts, and can begin again
+     */
+    HeldTerms onTop()
+    {
+        HeldTerms more = new HeldTerms(segment, query, work);
+        more.bytes = bytes;
+        return more;
+    }
+
+    long bytes()
+    {
+        return bytes;
+    }
+
+    /**
+     * @param before what was held at an earlier time
+     */
+    void giveBackTo(long before)
+    {
+        work.releaseTo(segment, query, before);
+        bytes = before;
     }
 
     void addTerms(int terms)
@@ -86,7 +125,16 @@ final class HeldTerms
 
     void add(long more)
     {
+        // which can refuse it
+        work.hold(segment, query, bytes + more);
         bytes += more;
-        work.hold(segment, query, bytes);
+    }
+
+    /**
+     * See {@link SearchLimit#keep}.
+     */
+    void keep()
+    {
+        work.keep(segment, query);
     }
 }

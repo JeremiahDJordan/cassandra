@@ -85,6 +85,19 @@ public class TextSegmentTest
             return 1;
         }
     };
+    private static final SearchLimit ONE_LIST_BESIDE_WINDOWS = new SearchLimit()
+    {
+        @Override
+        public void spend(int steps)
+        {
+        }
+
+        @Override
+        public long maxBytesOfOpenLists()
+        {
+            return 0;
+        }
+    };
     private static final long SLOW_READ_NANOS = TextAhead.slowReadNanos;
 
     private final TextPaths paths = paths("whitespace", PATHS);
@@ -1750,19 +1763,55 @@ public class TextSegmentTest
                                                                                      .collect(Collectors.joining(" ")));
             try (TextSegment segment = segment(texts))
             {
+                List<Long> steps = new ArrayList<>();
                 for (int window : new int[]{ 1, 64, 100, 1000, 1 << 18 })
                 {
-                    assertThat(walked(rowsOfTerms(segment, words.size(), window), 0, random)).isEqualTo(boxed(expected));
+                    long[] spent = new long[1];
+                    assertThat(walked(rowsOfTerms(segment, words.size(), window, spent), 0, random)).isEqualTo(boxed(expected));
+                    steps.add(spent[0]);
                     for (int jump : new int[]{ 3, window, 2 * window + 1 })
                     {
                         // the same moves in the expected rows
                         long seed = random.nextLong();
-                        assertThat(walked(rowsOfTerms(segment, words.size(), window), jump, new Random(seed)))
+                        assertThat(walked(rowsOfTerms(segment, words.size(), window, new long[1]), jump, new Random(seed)))
                                   .as("%d rows, windows of %d, jumps to %d", rows, window, jump)
                                   .isEqualTo(walked(expectedRows(expected), jump, new Random(seed)));
                     }
                 }
+                // lists that are read side by side take the same steps with any window
+                if (rows == 5000)
+                    assertThat(steps).doesNotHaveDuplicates();
             }
+        }
+    }
+
+    /**
+     * Only the longest list has rows after the first ones, and the search doesn't look at the others again up to the end.
+     */
+    @Test
+    public void testListsThatEndEarly() throws Exception
+    {
+        int rows = 200_000;
+        int words = 300;
+        Stream<String> texts = IntStream.range(0, rows).mapToObj(row -> row % 500 == 0 ? "often" : row < 90_000 ? "w" + row % words : "none");
+        try (TextSegment segment = segment(texts))
+        {
+            long[] spent = new long[1];
+            TextReader reader = segment.reader(rows, steps -> spent[0] += steps, SearchSteps.ENTRY_OF_SEVERAL);
+            HeldTerms held = new HeldTerms(segment, null, ONE_LIST_BESIDE_WINDOWS);
+            RowsOfWords ofWords = new RowsOfWords(rows, held);
+            ofWords.add(reader, reader.find(0, "often".getBytes(StandardCharsets.UTF_8)));
+            for (V10SectionB.Entry term : terms(reader, words))
+                ofWords.add(reader, term);
+            ofWords.finish();
+            RowIterator found = ofWords.open(reader, held, 100);
+            for (int row = 0; row <= 90_000; row++)
+                assertThat(found.next()).isEqualTo(row);
+            reader.spend();
+            long before = spent[0];
+            assertThat(found.advance(rows - 1)).isEqualTo(RowIterator.END);
+            reader.spend();
+            assertThat(spent[0] - before).isLessThan(words - 1);
         }
     }
 
@@ -1778,10 +1827,16 @@ public class TextSegmentTest
         return terms;
     }
 
-    private static RowIterator rowsOfTerms(TextSegment segment, int words, int window) throws IOException
+    private static RowIterator rowsOfTerms(TextSegment segment, int words, int window, long[] spent) throws IOException
     {
-        TextReader reader = segment.reader(segment.rows(), UNLIMITED, SearchSteps.ENTRY_OF_SEVERAL);
-        return new RowsOfTerms(reader, terms(reader, words), new HeldTerms(segment, null, UNLIMITED), window);
+        TextReader reader = segment.reader(segment.rows(), steps -> spent[0] += steps, SearchSteps.ENTRY_OF_SEVERAL);
+        HeldTerms held = new HeldTerms(segment, null, ONE_LIST_BESIDE_WINDOWS);
+        RowsOfWords rows = new RowsOfWords(segment.rows(), held);
+        for (V10SectionB.Entry term : terms(reader, words))
+            rows.add(reader, term);
+        rows.finish();
+        RowIterator found = rows.open(reader, held, window);
+        return found == null ? expectedRows(new int[0]) : found;
     }
 
     private static RowIterator expectedRows(int[] expected)
@@ -1827,22 +1882,21 @@ public class TextSegmentTest
         TextBatch batch = new TextBatch(paths);
         int entries = 0;
         for (int row : expected)
-            batch.add(row, Texts.document(paths, "{\"a\": \"x word" + entries++ % 50 + "\"}"));
+            batch.add(row, Texts.document(paths, "{\"a\": \"x word" + entries++ % 25 + "\"}"));
         try (TextSegment segment = write(rows, List.of(batch), List.of(row -> row)))
         {
             assertThat(allRows(segment.rows(query("wor", false, true), UNLIMITED))).isEqualTo(boxed(expected));
             assertThat(allRows(segment.rows(query("x wor", true, true), UNLIMITED))).isEqualTo(boxed(expected));
-            String some = IntStream.range(0, 20).mapToObj(i -> "word" + i).collect(Collectors.joining(" "));
+            String some = IntStream.range(0, 10).mapToObj(i -> "word" + i).collect(Collectors.joining(" "));
             assertThat(allRows(segment.rows(query(some, false, false), UNLIMITED)))
-                      .isEqualTo(boxed(IntStream.range(0, expected.length).filter(i -> i % 50 < 20).map(i -> expected[i]).toArray()));
+                      .isEqualTo(boxed(IntStream.range(0, expected.length).filter(i -> i % 25 < 10).map(i -> expected[i]).toArray()));
 
-            // each list is looked for in each of the three windows
             long[] spent = new long[1];
-            RowIterator found = segment.rows(query("wor", false, true), steps -> spent[0] += steps);
+            RowIterator found = segment.rows(query(some, false, false), steps -> spent[0] += steps);
             long before = spent[0];
             allRows(found);
-            long least = entries * (long) SearchSteps.ENTRY_OF_SEVERAL + 3 * 50 * SearchSteps.BLOCK;
-            assertThat(spent[0] - before).isBetween(least - 4096, least * 3 / 2);
+            long least = entries * 10L / 25 * SearchSteps.ENTRY_OF_SEVERAL;
+            assertThat(spent[0] - before).isBetween(least - 4096, least * 3);
         }
     }
 

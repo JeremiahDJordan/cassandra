@@ -78,6 +78,14 @@ public interface RowText extends TextIndex
         }
 
         /**
+         * Gives the rows with the current word, or the place of their list.
+         */
+        default void collectRows(V10SectionB.RowCollector rows) throws IOException
+        {
+            throw new UnsupportedOperationException();
+        }
+
+        /**
          * @param start in UTF-8
          * @param most the characters are only counted up to one more than these
          * @return the characters of the current word after the start, or -1 if it doesn't begin so

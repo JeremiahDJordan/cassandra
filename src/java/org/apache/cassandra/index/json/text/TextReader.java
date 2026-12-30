@@ -89,6 +89,11 @@ final class TextReader
         work.spend(steps);
     }
 
+    V10SectionB.Entry validated(V10SectionB.Entry entry) throws IOException
+    {
+        return words.validateEntry(entry);
+    }
+
     boolean mayMatch(V10SectionB.Entry entry, Bits rows) throws IOException
     {
         return words.mayMatch(entry, rows);

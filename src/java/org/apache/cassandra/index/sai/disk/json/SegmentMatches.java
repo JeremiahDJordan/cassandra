@@ -32,6 +32,7 @@ import org.apache.cassandra.index.sai.disk.PostingList;
 import org.apache.cassandra.index.sai.disk.v1.postings.MergePostingList;
 import org.apache.cassandra.index.json.text.RowIterator;
 import org.apache.cassandra.index.json.text.SearchSteps;
+import org.apache.cassandra.index.json.text.TextMatches;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.io.util.PageAware;
 
@@ -62,6 +63,8 @@ final class SegmentMatches implements Closeable
     static final int ROWS_FOR_A_PAGE = 64;
     /** So many keys can be looked up in the time that it takes to read a row and compare its document. */
     private static final int LOOKUPS_FOR_ONE_ROW = 16;
+    /** So many blocks of words can be gone through for a pattern in that time. */
+    private static final int BLOCKS_FOR_ONE_ROW = 4;
     /** More rows are never left to be read, as the number of those that match tells how to search for words. */
     private static final int MAX_ROWS_LEFT = 1000;
     /** To read so many rows and compare their documents costs less than to go through the keys or words of a pattern or of a range of elements. */
@@ -129,6 +132,9 @@ final class SegmentMatches implements Closeable
     private final Object marksOfTested = new Object();
     @Nullable
     private PatternMatches pattern;
+    /** Of a condition on words. */
+    @Nullable
+    private TextMatches text;
     /** The last advance found no match from textTarget up to but excluding textRow. */
     @Nullable
     private RowIterator textRows;
@@ -247,8 +253,11 @@ final class SegmentMatches implements Closeable
                 count = others.isEmpty() || others.condition.hasWords() || others.condition.kind == SegmentCondition.Kind.ROWS ? segment.documents() : segment.documents() == 0 ? 0 : Math.max(1, segment.documents() - others.count);
                 break;
             case TEXT:
-                long expected = segment.readText(text -> text.expectedRows(condition.text, condition.work));
+                text = segment.readText(segmentText -> segmentText.matches(condition.text, condition.work));
+                long expected = segment.readText(segmentText -> text.expectedRows(rowsLeft));
                 count = Math.min(expected, segment.documents());
+                // not before, as a walk that ends early and leaves nothing held drops the close
+                setCloseOfText();
                 break;
             case ROWS:
                 count = Math.min(condition.rows.count(), segment.documents());
@@ -272,6 +281,14 @@ final class SegmentMatches implements Closeable
     static boolean isLeftToRows(SegmentCondition condition, long rowsLeft)
     {
         return rowsLeft <= MAX_ROWS_LEFT && condition.lookups() > LOOKUPS_FOR_ONE_ROW * rowsLeft || rowsLeft <= MAX_ROWS_WITHOUT_WALK && condition.isLongWalk();
+    }
+
+    /**
+     * As the other one, and also for a pattern that is looked for among many words of the segment.
+     */
+    private static boolean isLeftToRows(SegmentReader segment, SegmentCondition condition, long rowsLeft) throws IOException
+    {
+        return isLeftToRows(condition, rowsLeft) || rowsLeft <= MAX_ROWS_LEFT && condition.blocksOfPatterns(segment) > BLOCKS_FOR_ONE_ROW * rowsLeft;
     }
 
     /**
@@ -302,7 +319,7 @@ final class SegmentMatches implements Closeable
             KeyLookups.askForConditions(List.of(segment), conditions, work);
             for (SegmentCondition condition : cheapestFirst(conditions))
             {
-                if (!isExact && (runs != null || !matches.isEmpty()) && isLeftToRows(condition, rowsLeft))
+                if (!isExact && (runs != null || !matches.isEmpty()) && isLeftToRows(segment, condition, rowsLeft))
                 {
                     // A count uses the same conditions again after the estimate, this time looking up every key.
                     if (!isEstimate)
@@ -1165,7 +1182,7 @@ final class SegmentMatches implements Closeable
 
     private RowIterator openTextRows() throws IOException
     {
-        RowIterator rows = segment.readText(text -> text.rows(condition.text, condition.work));
+        RowIterator rows = segment.readText(segmentText -> text.rows());
         return new RowIterator()
         {
             private boolean isOver;
@@ -1250,6 +1267,7 @@ final class SegmentMatches implements Closeable
     {
         condition.work.setClose(segment.text(), condition.text, () -> {
             closeTextRows();
+            text.forget();
             forgetRows();
         });
     }
@@ -1281,7 +1299,7 @@ final class SegmentMatches implements Closeable
         closeTextRows();
         // else a search still goes through the list
         if (condition.kind == SegmentCondition.Kind.TEXT && rowsInMemory.isEmpty())
-            condition.work.release(segment.text(), condition.text);
+            text.forget();
         if (!areTooMany)
             collected = rows.build();
     }
@@ -1787,7 +1805,17 @@ final class SegmentMatches implements Closeable
 
         private TextRows(int size) throws IOException
         {
-            this.rows = openTextRows();
+            // these rows would be found again and again if they could be given up for others
+            text.keep();
+            try
+            {
+                this.rows = openTextRows();
+            }
+            catch (Throwable t)
+            {
+                setCloseOfText();
+                throw t;
+            }
             this.size = size;
             rowsInMemory.add(this);
         }

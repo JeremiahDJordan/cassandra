@@ -1016,17 +1016,17 @@ final class TextSearch implements RankedSegment
     /**
      * @return the rows of a filter, which can be closed before the end of a search
      */
-    static RowIterator rows(TextSegment segment, TextQuery query, SearchLimit work) throws IOException
+    static RowIterator rows(TextSegment segment, TextQuery query, TextMatches found, SearchLimit work) throws IOException
     {
         // of a mapped file it has only a place
         if (segment.bytesOfReader() == 0)
-            return openRows(segment, query, work);
+            return openRows(segment, query, found, work);
         TextInput.ListChunks chunks = new TextInput.ListChunks();
         RowIterator rows;
         chunks.startRead();
         try
         {
-            rows = openRows(segment, query, work);
+            rows = openRows(segment, query, found, work);
         }
         catch (Throwable t)
         {
@@ -1073,7 +1073,7 @@ final class TextSearch implements RankedSegment
         };
     }
 
-    private static RowIterator openRows(TextSegment segment, TextQuery query, SearchLimit work) throws IOException
+    private static RowIterator openRows(TextSegment segment, TextQuery query, TextMatches found, SearchLimit work) throws IOException
     {
         if (query.isAnyWord())
         {
@@ -1084,17 +1084,30 @@ final class TextSearch implements RankedSegment
         }
         boolean isOneList = query.words().size() == 1 && query.words().get(0).pattern() == null && query.words().get(0).terms().size() == 1
                             && query.pathCount() == 1;
-        HeldTerms held = new HeldTerms(segment, query, work);
+        TextPhrase phrase = query.phrase();
+        if (phrase == null)
+            found.findPatterns();
+        HeldTerms held = found.held().onTop();
         TextReader reader = segment.reader(held, isOneList ? SearchSteps.ENTRY : SearchSteps.ENTRY_OF_SEVERAL);
         TextAhead.Search ahead = segment.ahead().new Search();
-        TextPhrase phrase = query.phrase();
         List<CostedRows> words = new ArrayList<>();
         for (int next = 0; next < query.words().size(); )
         {
+            int first = next;
+            next = query.afterAlternatives(first);
+            if (phrase == null && found.hasPattern(first, next))
+            {
+                RowsOfWords ofPatterns = found.rowsOfWords(first, next, Long.MAX_VALUE);
+                RowIterator rows = ofPatterns.open(reader, held);
+                if (rows != null)
+                    words.add(new CostedRows(rows, Math.min(ofPatterns.rows(), reader.maxDoc())));
+                else if (query.minWords() == 1)
+                    return NO_ROWS;
+                continue;
+            }
             List<V10SectionB.Entry> terms = new ArrayList<>();
-            do
-                addTerms(segment, query, query.words().get(next++), reader, held, terms, ahead);
-            while (next < query.words().size() && (!query.isAll() && query.minWords() == 1 || query.words().get(next).isAlternative()));
+            for (int i = first; i < next; i++)
+                addTerms(segment, query, query.words().get(i), reader, held, terms, ahead);
             ahead.askForLists();
             if (terms.isEmpty() && query.minWords() > 1)
                 continue;
@@ -1102,8 +1115,11 @@ final class TextSearch implements RankedSegment
                 return NO_ROWS;
             if (terms.size() > MAX_OPEN_TERMS_OF_WORD && phrase == null)
             {
-                RowsOfTerms windowed = new RowsOfTerms(reader, terms, held);
-                words.add(new CostedRows(windowed, windowed.cost()));
+                RowsOfWords ofTerms = new RowsOfWords(reader.maxDoc(), held);
+                for (V10SectionB.Entry term : terms)
+                    ofTerms.add(reader, term);
+                ofTerms.finish();
+                words.add(new CostedRows(ofTerms.open(reader, held), Math.min(ofTerms.rows(), reader.maxDoc())));
             }
             else
             {

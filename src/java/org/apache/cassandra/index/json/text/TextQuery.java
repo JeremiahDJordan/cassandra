@@ -833,6 +833,20 @@ public final class TextQuery
     }
 
     /**
+     * A row can have any of several words, one of which is needed.
+     *
+     * @param first the number of a word
+     * @return that of the first one after those that stand for it, too
+     */
+    int afterAlternatives(int first)
+    {
+        int next = first + 1;
+        while (next < words.size() && (!isAll() && minWords() == 1 || words.get(next).isAlternative()))
+            next++;
+        return next;
+    }
+
+    /**
      * @return whether each row with a word at one of the paths matches
      */
     public boolean isAnyWord()

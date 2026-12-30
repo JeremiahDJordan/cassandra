@@ -917,7 +917,7 @@ public class TextInputTest
     }
 
     /**
-     * Sequential posting reads in {@link RowsOfTerms} (more than 6 external terms) and {@link TextSearch#searchRows}
+     * Sequential posting reads in {@link RowsOfWords} (more than 6 external terms) and {@link TextSearch#searchRows}
      * reuse or release their cursors rather than pinning one cache chunk per term.
      */
     @Test
@@ -1538,10 +1538,10 @@ public class TextInputTest
     }
 
     /**
-     * The lists that a filter reads one after the other share a cursor, which holds one chunk also when the skip directory is in another one.
+     * A filter keeps few of its lists open if each holds chunks, and reads the others with one cursor.
      */
     @Test
-    public void testListsWithOneCursorTakeOneChunk() throws Exception
+    public void testManyListsHoldFewChunks() throws Exception
     {
         assumeTrue(way != Way.MAPPED);
         int rows = 60_000;
@@ -1564,12 +1564,8 @@ public class TextInputTest
                 assertThat(V10PostingList.usesSeparateDirCursor(entry, chunkBytes)).isTrue();
                 terms.add(entry);
             }
-            long maxWindowBytes = 0;
-            for (V10SectionB.Entry entry : terms)
-                maxWindowBytes = Math.max(maxWindowBytes, V10PostingList.dirWindowBytes(entry, chunkBytes));
-            int window = 1024;
-            long budget = window / Byte.SIZE + SearchLimit.BYTES_OF_AN_OPEN_LIST + chunkBytes + maxWindowBytes;
-            SearchLimit oneChunk = new SearchLimit()
+            long[] counted = new long[1];
+            SearchLimit limit = new SearchLimit()
             {
                 @Override
                 public void spend(int steps)
@@ -1577,27 +1573,34 @@ public class TextInputTest
                 }
 
                 @Override
+                public long maxBytesOfOpenLists()
+                {
+                    return 40_000;
+                }
+
+                @Override
                 public void hold(Object of, Object part, long bytes)
                 {
-                    if (bytes > budget)
-                        throw new FilterTooLargeException(bytes + " bytes");
+                    counted[0] = Math.max(counted[0], bytes);
                 }
             };
             cache.clear();
             long before = BufferPools.forChunkCache().usedSizeInBytes();
-            RowsOfTerms matches = new RowsOfTerms(reader, terms, new HeldTerms(segment, null, oneChunk), window);
+            HeldTerms held = new HeldTerms(segment, null, limit);
+            RowsOfWords words = new RowsOfWords(rows, held);
+            for (V10SectionB.Entry term : terms)
+                words.add(reader, term);
+            words.finish();
+            RowIterator matches = words.open(reader, held, 1024);
             for (int row = 0; row < rows; row++)
                 assertThat(matches.next()).isEqualTo(row);
             assertThat(matches.next()).isEqualTo(RowIterator.END);
             if (way == Way.CACHED)
             {
                 cache.clear();
-                assertThat(BufferPools.forChunkCache().usedSizeInBytes() - before).isEqualTo(chunkBytes);
+                assertThat(BufferPools.forChunkCache().usedSizeInBytes() - before).isLessThanOrEqualTo(counted[0]);
             }
-
-            // a list with cursors of its own holds two
-            HeldTerms held = new HeldTerms(segment, null, oneChunk);
-            assertThatThrownBy(() -> held.addList(terms.get(0))).isInstanceOf(FilterTooLargeException.class);
+            assertThat(counted[0]).isLessThan(16 * SearchLimit.BYTES_OF_AN_OPEN_LIST + 4L * chunkBytes + 20_000);
         }
     }
 

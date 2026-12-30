@@ -400,6 +400,26 @@ final class TextWordsReader implements Closeable
         }
     }
 
+    /**
+     * @param prefix of words, in UTF-8
+     * @return about how many blocks have words that begin with it
+     */
+    long blocksWith(int path, byte[] prefix) throws IOException
+    {
+        if (numBlocks <= 1)
+            return numBlocks;
+        byte[] from = new byte[2 + prefix.length];
+        from[0] = (byte) (path >>> 8);
+        from[1] = (byte) path;
+        System.arraycopy(prefix, 0, from, 2, prefix.length);
+        // no byte of UTF-8 is the largest one, and there are never so many paths
+        byte[] to = from.clone();
+        for (int i = to.length - 1; ++to[i] == 0; i--);
+        Tree tree = new Tree();
+        long bytes = tree.floor(to, to.length) - tree.floor(from, from.length);
+        return 1 + bytes * numBlocks / blocksEnd;
+    }
+
     interface RowPrefetcher
     {
         void ask(Prefetches loads, V10SectionB.Entry entry, int first, int last) throws IOException;
@@ -617,6 +637,16 @@ final class TextWordsReader implements Closeable
         public V10SectionB.Entry entry() throws IOException
         {
             return currentEntry();
+        }
+
+        @Override
+        public void collectRows(V10SectionB.RowCollector rows) throws IOException
+        {
+            int entryIdx = inPatternWalk ? walk.entryIndices[walk.matchPos] : termCursor.currentEntryIdx();
+            V10BlockCodec.ensureSectionBLoaded(wordsCursor, currentBlockStart, view);
+            if ((view.flags & V10BlockCodec.FLAG_HAS_FREQUENCIES) == 0)
+                throw new CorruptIndexException("A word without frequencies", wordsCursor.filePath());
+            V10SectionB.collectRange(view.secBBuf, view.secBOff, view.secBLen, view.entryCount, view.flags, entryIdx, entryIdx + 1, rows, wordsCursor.filePath());
         }
 
         @Override

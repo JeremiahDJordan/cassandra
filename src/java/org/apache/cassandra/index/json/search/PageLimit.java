@@ -63,6 +63,9 @@ public final class PageLimit implements SearchLimit
     /** One of so many of the steps are for all words that begin with what somebody types. */
     private static final int PART_OF_STARTED_WORDS = 2;
 
+    /** So many can have more than one list open for a part of a filter. */
+    private static final int SEGMENTS_WITH_OPEN_LISTS = 128;
+
     /** For the filters of all queries together. */
     private static final int PART_OF_THE_HEAP = 8;
 
@@ -387,6 +390,18 @@ public final class PageLimit implements SearchLimit
         closeable.add(new Closeable(segment, part, close));
     }
 
+    @Override
+    public long maxBytesOfOpenLists()
+    {
+        return maxHeldBytes() / SEGMENTS_WITH_OPEN_LISTS;
+    }
+
+    @Override
+    public synchronized void keep(Object segment, Object part)
+    {
+        closeable.removeIf(other -> other.segment == segment && other.part == part);
+    }
+
     private void closeOthers(Object segment, Object part)
     {
         for (Iterator<Closeable> all = closeable.iterator(); all.hasNext(); )
@@ -417,14 +432,20 @@ public final class PageLimit implements SearchLimit
     }
 
     @Override
-    public synchronized void release(Object segment, Object part)
+    public synchronized void releaseTo(Object segment, Object part, long bytes)
     {
         Map<Object, Long> byPart = held.get(segment);
-        Long bytes = byPart == null ? null : byPart.remove(part);
-        if (bytes == null)
+        Long before = byPart == null ? null : byPart.get(part);
+        if (before == null || bytes >= before)
             return;
+        heldBytes -= before - bytes;
+        if (bytes > 0)
+        {
+            byPart.put(part, bytes);
+            return;
+        }
+        byPart.remove(part);
         closeable.removeIf(other -> other.segment == segment && other.part == part);
-        heldBytes -= bytes;
     }
 
     /**

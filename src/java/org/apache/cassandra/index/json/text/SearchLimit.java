@@ -140,6 +140,21 @@ public interface SearchLimit
     }
 
     /**
+     * @return how much a part of the filter can take in one segment for lists that it only has open to be faster
+     */
+    default long maxBytesOfOpenLists()
+    {
+        return Long.MAX_VALUE;
+    }
+
+    /**
+     * To be called for a part that isn't closed for others any more, after {@link #setClose}.
+     */
+    default void keep(Object segment, Object part)
+    {
+    }
+
+    /**
      * As {@link #hold}, for a part that can do without the memory.
      *
      * @return whether it can take the memory, else nothing is counted
@@ -160,6 +175,16 @@ public interface SearchLimit
      * To be called when a part of the filter doesn't need its memory any more.
      */
     default void release(Object segment, Object part)
+    {
+        releaseTo(segment, part, 0);
+    }
+
+    /**
+     * To be called when a part of the filter needs less than it holds. It can still be closed for others if anything is left.
+     *
+     * @param bytes that the part goes on to hold in the segment in all
+     */
+    default void releaseTo(Object segment, Object part, long bytes)
     {
     }
 
@@ -259,6 +284,16 @@ public interface SearchLimit
             limit.setClose(segment, part, close);
         }
         @Override
+        public long maxBytesOfOpenLists()
+        {
+            return limit.maxBytesOfOpenLists();
+        }
+        @Override
+        public void keep(Object segment, Object part)
+        {
+            limit.keep(segment, part);
+        }
+        @Override
         public boolean tryHold(Object segment, Object part, long bytes)
         {
             return limit.tryHold(segment, part, bytes);
@@ -269,9 +304,9 @@ public interface SearchLimit
             limit.release(segment);
         }
         @Override
-        public void release(Object segment, Object part)
+        public void releaseTo(Object segment, Object part, long bytes)
         {
-            limit.release(segment, part);
+            limit.releaseTo(segment, part, bytes);
         }
     }
 }

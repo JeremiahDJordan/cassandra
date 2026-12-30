@@ -86,7 +86,7 @@ public final class RowSet
          * @param canHold gets the bytes of all rows before the memory for them is taken. If it refuses them there will be no set
          * @param expected how many rows there will be, about
          */
-        Builder(int rowCount, LongPredicate canHold, long expected)
+        public Builder(int rowCount, LongPredicate canHold, long expected)
         {
             this.rowCount = rowCount;
             this.canHold = canHold;
