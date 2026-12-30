@@ -116,7 +116,9 @@ abstract public class AlterSchemaStatement implements CQLStatement.SingleKeyspac
     {
         if (state != null)
             validate(state);
-        apply(metadata);
+        KeyspacesDiff diff = Keyspaces.diff(metadata.schema.getKeyspaces(), apply(metadata));
+        if (!diff.isEmpty())
+            validateSubmitted(diff);
 
         // the client doesn't need the same warning twice
         List<String> warnings = ClientWarn.instance.getWarnings();

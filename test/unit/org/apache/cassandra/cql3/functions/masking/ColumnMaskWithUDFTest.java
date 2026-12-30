@@ -350,6 +350,40 @@ public class ColumnMaskWithUDFTest extends ColumnMaskTester
         schemaChange("CREATE OR REPLACE FUNCTION " + function + " (v text, u " + type + ") CALLED ON NULL INPUT RETURNS ascii LANGUAGE java AS 'return \"replaced\";'");
     }
 
+    @Test
+    public void testOverloadAfterTypeIsAltered() throws Throwable
+    {
+        String type = createType("CREATE TYPE %s (a int)");
+        String function = createFunction(KEYSPACE, "ascii, " + type, "CREATE FUNCTION %s (v ascii, u " + type + ") CALLED ON NULL INPUT RETURNS ascii LANGUAGE java AS 'return \"masked\";'");
+        String table = createTable(KEYSPACE, "CREATE TABLE %s (k int PRIMARY KEY, v ascii MASKED WITH " + function + "(null))");
+        schemaChange("ALTER TYPE " + KEYSPACE + '.' + type + " ADD b int");
+
+        // the function of the mask is still the only one that takes exactly an ascii
+        createFunctionOverload(function, "text, " + type, "CREATE FUNCTION %s (v text, u " + type + ") CALLED ON NULL INPUT RETURNS ascii LANGUAGE java AS 'return \"other\";'");
+        assertMaskIsRead(table);
+        assertInvalidMessage("masks column 'v' of table '" + KEYSPACE + '.' + table + "'. Keep the return type",
+                             "CREATE OR REPLACE FUNCTION " + function + " (v ascii, u " + type + ") CALLED ON NULL INPUT RETURNS text LANGUAGE java AS 'return \"replaced\";'");
+    }
+
+    /**
+     * The column is masked after the statement has been validated, but before it's committed.
+     */
+    @Test
+    public void testOverloadWhileColumnIsMasked() throws Throwable
+    {
+        String function = createFunction(KEYSPACE, "text", "CREATE FUNCTION %s (v text) CALLED ON NULL INPUT RETURNS ascii LANGUAGE java AS 'return \"masked\";'");
+        String table = createTable(KEYSPACE, "CREATE TABLE %s (k int PRIMARY KEY, v ascii)");
+        ClusterMetadata validated = ClusterMetadata.current();
+        AlterSchemaStatement overload = (AlterSchemaStatement) QueryProcessor.parseStatement("CREATE FUNCTION " + function + " (v blob) CALLED ON NULL INPUT RETURNS ascii LANGUAGE java AS 'return \"other\";'",
+                                                                                             ClientState.forInternalCalls());
+        alterTable("ALTER TABLE %s ALTER v MASKED WITH " + function + "()");
+
+        Assertions.assertThatThrownBy(() -> Schema.instance.submitWithDiff(overload, validated))
+                  .isInstanceOf(InvalidRequestException.class)
+                  .hasMessageContaining("masks column 'v' of table '" + KEYSPACE + '.' + table + "'");
+        assertMaskIsRead(table);
+    }
+
     private void assertMaskIsRead(String table) throws Throwable
     {
         ColumnIdentifier column = ColumnIdentifier.getInterned("v", false);
