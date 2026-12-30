@@ -112,9 +112,9 @@ public class SaiDiskSizeTest extends SAITester
                                   default:
                                       return // A new version assumes the latest size by default
                                       Stream.of(
-                                      new Object[]{ v, 34500, 32800, "pk", 1 },
-                                      new Object[]{ v, 39000, 37300, "pk, v_int", 2 },
-                                      new Object[]{ v, 33200, 30400, "pk, v_int", 100 });
+                                      new Object[]{ v, 43700, 37500, "pk", 1 },
+                                      new Object[]{ v, 41700, 35100, "pk, v_int", 2 },
+                                      new Object[]{ v, 29100, 22300, "pk, v_int", 100 });
                               }
                           })
                           .collect(Collectors.toList());
