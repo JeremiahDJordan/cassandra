@@ -36,6 +36,8 @@ import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.ConcurrentSkipListMap;
+import java.util.concurrent.ForkJoinPool;
+import java.util.concurrent.ForkJoinWorkerThread;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
@@ -66,6 +68,7 @@ import io.github.jbellis.jvector.graph.disk.feature.InlineVectors;
 import io.github.jbellis.jvector.graph.disk.feature.NVQ;
 import io.github.jbellis.jvector.graph.similarity.DefaultSearchScoreProvider;
 import io.github.jbellis.jvector.quantization.CompressedVectors;
+import io.github.jbellis.jvector.quantization.KMeansPlusPlusClusterer;
 import io.github.jbellis.jvector.quantization.PQVectors;
 import io.github.jbellis.jvector.quantization.NVQuantization;
 import io.github.jbellis.jvector.quantization.ProductQuantization;
@@ -74,6 +77,7 @@ import io.github.jbellis.jvector.util.Accountable;
 import io.github.jbellis.jvector.util.Bits;
 import io.github.jbellis.jvector.util.DenseIntMap;
 import io.github.jbellis.jvector.util.ExplicitThreadLocal;
+import io.github.jbellis.jvector.util.PhysicalCoreExecutor;
 import io.github.jbellis.jvector.util.RamUsageEstimator;
 import io.github.jbellis.jvector.vector.VectorSimilarityFunction;
 import io.github.jbellis.jvector.vector.VectorUtil;
@@ -1072,7 +1076,7 @@ public class CassandraOnHeapGraph<T> implements Accountable
             {
                 // Note: the features implementation expects the pqVectors to be addressable on their old ordinal
                 // index, so we use the original vectorValues as the source without performing any remapping.
-                pqVectors = (PQVectors) compressor.encodeAll(vectorValues);
+                pqVectors = (PQVectors) compressor.encodeAll(vectorValues, pqExecutor());
             }
             features.put(FeatureId.FUSED_PQ, nodeId -> new FusedPQ.State(view, pqVectors::get, nodeId));
         }
@@ -1157,7 +1161,7 @@ public class CassandraOnHeapGraph<T> implements Accountable
             assert !vectorValues.isValueShared();
             // encode (compress) the vectors to save
             if (compressor != null && !writeFusedPQ)
-                cv = compressor.encodeAll(new RemappedVectorValues(remapped, remapped.maxNewOrdinal, vectorValues));
+                cv = compressor.encodeAll(new RemappedVectorValues(remapped, remapped.maxNewOrdinal, vectorValues), pqExecutor());
         }
 
         var actualType = compressor == null ? CompressionType.NONE : preferredCompression.type;
@@ -1199,7 +1203,8 @@ public class CassandraOnHeapGraph<T> implements Accountable
             if (vectorValues.size() < MIN_PQ_ROWS)
                 return null;
             else
-                return ProductQuantization.compute(vectorValues, preferredCompression.getCompressedSize(), 256, false);
+                return ProductQuantization.compute(vectorValues, preferredCompression.getCompressedSize(), 256, false,
+                                                   KMeansPlusPlusClusterer.UNWEIGHTED, pqExecutor(), pqExecutor());
         }
 
         // use the existing one unmodified if we either don't have enough rows to fine-tune, or
@@ -1209,7 +1214,40 @@ public class CassandraOnHeapGraph<T> implements Accountable
             return existingPQ;
 
         // refine the existing one
-        return existingPQ.refine(vectorValues);
+        return existingPQ.refine(vectorValues, 1, existingPQ.getAnisotropicThreshold(), pqExecutor(), pqExecutor());
+    }
+
+    /**
+     * The pool that trains the PQ codebook and encodes the vectors: that of the flushes for a memtable's graph, so that
+     * searches and writes keep the other processors, else JVector's own.
+     */
+    private ForkJoinPool pqExecutor()
+    {
+        return forSearching ? FlushPqPool.INSTANCE : PhysicalCoreExecutor.pool();
+    }
+
+    /** The number of threads of the pool shared by all memtable flushes: by default a quarter of the available processors. */
+    @VisibleForTesting
+    static int flushPqThreads()
+    {
+        int threads = CassandraRelevantProperties.SAI_VECTOR_FLUSH_PQ_NUM_THREADS.getInt(Math.max(1, FBUtilities.getAvailableProcessors() / 4));
+        return threads == 0 ? FBUtilities.getAvailableProcessors() : Math.max(1, threads);
+    }
+
+    private static class FlushPqPool
+    {
+        // Flushes submit from their own threads, and no task of the pool waits for another one that isn't part of it.
+        private static final ForkJoinPool INSTANCE = new ForkJoinPool(flushPqThreads(), // checkstyle: permit this instantiation
+                                                                      FlushPqPool::newThread,
+                                                                      null,
+                                                                      false);
+
+        private static ForkJoinWorkerThread newThread(ForkJoinPool pool)
+        {
+            ForkJoinWorkerThread thread = ForkJoinPool.defaultForkJoinWorkerThreadFactory.newThread(pool);
+            thread.setName("VectorFlushPQ-" + thread.getPoolIndex());
+            return thread;
+        }
     }
 
     public long ramBytesUsed()
