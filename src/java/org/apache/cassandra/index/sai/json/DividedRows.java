@@ -18,8 +18,10 @@ package org.apache.cassandra.index.sai.json;
 
 import java.io.Closeable;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.BitSet;
 import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
@@ -61,6 +63,7 @@ final class DividedRows
     @VisibleForTesting
     static volatile int minMatches = 4096;
     private static final int ROWS_BETWEEN_CHECKS = 1024;
+    private static final int MAX_LOOKUPS_IN_MEMORY = 1000;
     /** About what each match takes until its rows in all sources are found. */
     private static final int BYTES_OF_A_MATCH = 64;
 
@@ -275,6 +278,140 @@ final class DividedRows
     boolean isEmpty()
     {
         return isEmpty;
+    }
+
+    /**
+     * The rows of a segment that have a value at a path in one of their parts, as far as a look-up tells. They are looked for a few at a time while a search goes on.
+     */
+    private final class WithValue implements ListedRows
+    {
+        private static final int MAX_ROWS_AT_ONCE = 1024;
+
+        private final JsonIndexView.Segment segment;
+        private final List<String> path;
+        private final ListedRows divided;
+        /** Those with a value from {@link #start} to {@link #end}. */
+        private int[] found = new int[0];
+        private int start;
+        private int end;
+        private int rowsAtOnce;
+
+        private WithValue(int source, String path) throws IOException
+        {
+            this.segment = view.segments().get(source);
+            this.path = List.of(path);
+            this.divided = listed(source);
+        }
+
+        @Override
+        public int count()
+        {
+            return divided.count();
+        }
+
+        @Override
+        public int firstFrom(int row) throws IOException
+        {
+            int from = row;
+            while (from != DocIdSetIterator.NO_MORE_DOCS)
+            {
+                if (from < start || from >= end)
+                    search(from);
+                int position = Arrays.binarySearch(found, from);
+                position = position < 0 ? ~position : position;
+                if (position < found.length)
+                    return found[position];
+                // otherwise it would look up all rows for a few that a search wants, and the read rejects them as well
+                if (found.length == 0 && rowsAtOnce == MAX_ROWS_AT_ONCE)
+                    break;
+                from = end;
+            }
+            return DocIdSetIterator.NO_MORE_DOCS;
+        }
+
+        private void search(int from) throws IOException
+        {
+            rowsAtOnce = from == end ? Math.min(MAX_ROWS_AT_ONCE, 2 * rowsAtOnce + 1) : 8;
+            IntArrayList rows = new IntArrayList();
+            int next = divided.firstFrom(from);
+            while (next != DocIdSetIterator.NO_MORE_DOCS && rows.size() < rowsAtOnce)
+            {
+                rows.add(next);
+                next = divided.firstFrom(next + 1);
+            }
+            int[] listed = rows.toArray();
+            found = Arrays.copyOf(listed, keepWithValue(listed, listed.length));
+            start = from;
+            end = next;
+        }
+
+        @Override
+        public int filter(int[] rows, int size) throws IOException
+        {
+            return keepWithValue(rows, divided.filter(rows, size));
+        }
+
+        private int keepWithValue(int[] rows, int size) throws IOException
+        {
+            if (size == 0)
+                return 0;
+            List<RowKey> keys = new ArrayList<>(size);
+            for (int i = 0; i < size; i++)
+                keys.add(segment.rowKey(rows[i]));
+            BitSet withValue = haveValue(keys, path);
+            int kept = 0;
+            for (int i = withValue.nextSetBit(0); i >= 0; i = withValue.nextSetBit(i + 1))
+                rows[kept++] = rows[i];
+            return kept;
+        }
+
+        @Override
+        public void close()
+        {
+            divided.close();
+        }
+    }
+
+    /**
+     * @return the condition that no part has a value at the path. A part without one matches a filter for a missing value by itself, and the read would reject it
+     */
+    SegmentCondition withoutValue(String path) throws IOException
+    {
+        Map<SegmentReader, Supplier<ListedRows>> lists = new IdentityHashMap<>();
+        Map<MemorySearch.Shard, int[]> rows = new IdentityHashMap<>();
+        for (int i = 0; i < sources.size(); i++)
+        {
+            int source = i;
+            if (!hasRows(source))
+                continue;
+            if (sources.get(source) instanceof JsonIndexView.Segment)
+            {
+                lists.put(view.segments().get(source).reader, () -> {
+                    try
+                    {
+                        return new WithValue(source, path);
+                    }
+                    catch (IOException e)
+                    {
+                        throw new UncheckedIOException(e);
+                    }
+                });
+                continue;
+            }
+            // all at once, so not too many
+            if (countInMemory(source) > MAX_LOOKUPS_IN_MEMORY)
+                continue;
+            int[] ofShard = candidates == null ? allOfShard(source) : candidates[source];
+            List<RowKey> keys = new ArrayList<>(ofShard.length);
+            for (int row : ofShard)
+                keys.add(sources.get(source).rowKey(row));
+            BitSet withValue = haveValue(keys, List.of(path));
+            IntArrayList found = new IntArrayList();
+            for (int n = withValue.nextSetBit(0); n >= 0; n = withValue.nextSetBit(n + 1))
+                found.add(ofShard[n]);
+            rows.put(view.searchedShard(source - view.segments().size()), found.toArray());
+        }
+        return SegmentCondition.notRows(lists, rows);
     }
 
     /**
@@ -554,15 +691,15 @@ final class DividedRows
      * @param paths in one column, which one write has as a whole
      * @return which of the rows have one of the values in one of their parts and nothing that deletes it
      */
-    java.util.BitSet haveValue(List<RowKey> keys, List<String> paths) throws IOException
+    BitSet haveValue(List<RowKey> keys, List<String> paths) throws IOException
     {
-        java.util.BitSet deleted = new java.util.BitSet();
+        BitSet deleted = new BitSet();
         String column = EscapedPaths.join(EscapedPaths.split(paths.get(0)).subList(0, 1));
         List<SegmentCondition> any = new ArrayList<>(paths.size());
         for (String path : paths)
             any.add(SegmentCondition.exists(path));
-        java.util.BitSet[][] parts = matchingParts(keys, List.of(SegmentCondition.union(any), SegmentCondition.hasDeletion(List.of(column))), deleted);
-        java.util.BitSet withValue = new java.util.BitSet();
+        BitSet[][] parts = matchingParts(keys, List.of(SegmentCondition.union(any), SegmentCondition.hasDeletion(List.of(column))), deleted);
+        BitSet withValue = new BitSet();
         for (int source = 0; source < sources.size(); source++)
         {
             withValue.or(parts[0][source]);
@@ -578,12 +715,12 @@ final class DividedRows
      * @param sourceOfKey the source of each part
      * @return which of the rows have the place of another part, or were given by {@link #forEachWithoutPlace}
      */
-    java.util.BitSet havePlaceElsewhere(List<RowKey> keys, List<JsonIndexView.Source> sourceOfKey, List<String> columns) throws IOException
+    BitSet havePlaceElsewhere(List<RowKey> keys, List<JsonIndexView.Source> sourceOfKey, List<String> columns) throws IOException
     {
-        java.util.BitSet deleted = new java.util.BitSet();
-        java.util.BitSet[][] parts = matchingParts(keys, List.of(hasPart(columns), hasValue(columns)), deleted);
-        java.util.BitSet once = new java.util.BitSet();
-        java.util.BitSet elsewhere = new java.util.BitSet();
+        BitSet deleted = new BitSet();
+        BitSet[][] parts = matchingParts(keys, List.of(hasPart(columns), hasValue(columns)), deleted);
+        BitSet once = new BitSet();
+        BitSet elsewhere = new BitSet();
         for (int source = 0; source < sources.size(); source++)
         {
             for (int key = parts[0][source].nextSetBit(0); key >= 0; key = parts[0][source].nextSetBit(key + 1))
@@ -603,16 +740,16 @@ final class DividedRows
      * @param deleted gets the keys with a deletion of the row in a source
      * @return for each of the conditions and each source the keys with a part there that matches
      */
-    private java.util.BitSet[][] matchingParts(List<RowKey> keys, List<SegmentCondition> conditions, java.util.BitSet deleted) throws IOException
+    private BitSet[][] matchingParts(List<RowKey> keys, List<SegmentCondition> conditions, BitSet deleted) throws IOException
     {
         Map<RowKey, IntArrayList> positions = new LinkedHashMap<>();
         for (int i = 0; i < keys.size(); i++)
             positions.computeIfAbsent(keys.get(i), key -> new IntArrayList()).add(i);
-        java.util.BitSet[][] matching = new java.util.BitSet[conditions.size()][sources.size()];
+        BitSet[][] matching = new BitSet[conditions.size()][sources.size()];
         for (int source = 0; source < sources.size(); source++)
         {
-            for (java.util.BitSet[] ofCondition : matching)
-                ofCondition[source] = new java.util.BitSet();
+            for (BitSet[] ofCondition : matching)
+                ofCondition[source] = new BitSet();
             if (!hasRows(source))
                 continue;
             Map<Integer, IntArrayList> byRow = new TreeMap<>();
@@ -637,7 +774,7 @@ final class DividedRows
         return matching;
     }
 
-    private static void set(java.util.BitSet bits, IntArrayList positions)
+    private static void set(BitSet bits, IntArrayList positions)
     {
         for (int i = 0; i < positions.size(); i++)
             bits.set(positions.get(i));

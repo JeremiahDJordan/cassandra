@@ -146,6 +146,18 @@ public final class SegmentCondition
         return condition;
     }
 
+    /**
+     * The documents that aren't among some.
+     *
+     * @param lists as for {@link #rows}
+     */
+    public static SegmentCondition notRows(Map<SegmentReader, Supplier<ListedRows>> lists, Map<MemorySearch.Shard, int[]> rowsByShard)
+    {
+        SegmentCondition rows = rows(lists, rowsByShard);
+        rows.isExact = true;
+        return not(rows);
+    }
+
     SegmentCondition in(SegmentReader segment)
     {
         if (listsBySegment == null)

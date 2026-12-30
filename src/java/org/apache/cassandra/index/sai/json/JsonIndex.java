@@ -69,6 +69,7 @@ import org.apache.cassandra.index.json.SortedEntries;
 import org.apache.cassandra.index.json.SortedPlace;
 import org.apache.cassandra.index.json.model.EscapedPaths;
 import org.apache.cassandra.index.json.query.Filter;
+import org.apache.cassandra.index.json.query.Operator;
 import org.apache.cassandra.index.json.query.SortOrder;
 import org.apache.cassandra.index.json.search.ExpensiveSearch;
 import org.apache.cassandra.index.json.search.PageLimit;
@@ -281,8 +282,24 @@ public class JsonIndex extends AbstractJsonIndex implements AttachedIndex, KeyFi
     {
         FilterConditions conditions = new FilterConditions(filter, setOfPatternPaths, documents.areMerged() ? this : null, work);
         if (view.dividedRows() != null)
-            conditions.addDividedRows(new DividedRows(view, conditions.conditions, work), place);
+            conditions.addDividedRows(new DividedRows(view, conditions.conditions, work), place, missingPaths(filter));
         return conditions;
+    }
+
+    /**
+     * @return the paths that a document has no value at if it matches
+     */
+    private static List<String> missingPaths(Filter filter)
+    {
+        List<String> paths = new ArrayList<>();
+        if (filter.kind() == Filter.Kind.AND)
+        {
+            for (Filter member : ((Filter.Group) filter).members())
+                paths.addAll(missingPaths(member));
+        }
+        else if (filter.kind() == Filter.Kind.CONDITION && ((Filter.Condition) filter).operator() == Operator.NOT_EXISTS)
+            paths.add(((Filter.Condition) filter).path());
+        return paths;
     }
 
     @Override

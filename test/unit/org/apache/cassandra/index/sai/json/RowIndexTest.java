@@ -918,6 +918,72 @@ public class RowIndexTest extends JsonIndexTester
     }
 
     /**
+     * A part of a row without the value would match by itself. The read is left out only if nothing can have deleted the value of the other part.
+     */
+    @Test
+    public void testReadsForMissingValue() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int, m map<text, int>)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        int rows = 2000;
+        for (int id = 0; id < rows; id++)
+            execute("UPDATE %s SET a = 1, b = 1, m['x'] = 1 WHERE id = ?", id);
+        // has none
+        execute("INSERT INTO %s (id, b) VALUES (?, 1)", rows);
+        flush();
+        for (int id = 0; id < rows; id++)
+            execute("UPDATE %s SET b = 2 WHERE id = ?", id);
+        flush();
+        execute("UPDATE %s SET b = 2 WHERE id = ?", rows);
+        for (String delete : new String[]{ "DELETE a, m['x'] FROM %s WHERE id = 1", "DELETE a, m FROM %s WHERE id = 2", "DELETE FROM %s WHERE id = 3", "UPDATE %s SET a = null, m = {} WHERE id = 4", "UPDATE %s SET b = 3 WHERE id = 5" })
+            execute(delete);
+        execute("UPDATE %s SET b = 2 WHERE id = 3");
+        beforeAndAfterFlush(() -> {
+            for (String path : new String[]{ "a", "m.x" })
+            {
+                String isMissing = "\"" + path + "\": {\"$exists\": false}";
+                assertReads(30, "{\"filter\": {" + isMissing + "}, \"sort\": {\"id\": 1}}", 1, 2, 3, 4, rows);
+                assertReads(30, "{\"filter\": {\"b\": 2, " + isMissing + "}, \"sort\": {\"id\": -1}}", rows, 4, 3, 2, 1);
+                assertReads(30, "{\"filter\": {\"$not\": {\"" + path + "\": {\"$exists\": true}}}, \"sort\": {\"id\": 1}}", 1, 2, 3, 4, rows);
+                assertReads(30, "{\"filter\": {\"$nor\": [{\"b\": 1}, {\"" + path + "\": {\"$exists\": true}}]}, \"sort\": {\"id\": 1}}", 1, 2, 3, 4, rows);
+                assertThat(execute("SELECT count(*) FROM %s WHERE expr(" + index + ", '{\"filter\": {" + isMissing + "}}')").one().getLong("count")).isEqualTo(5);
+                assertRows(search("{\"filter\": {\"" + path + "\": null}}"));
+            }
+        });
+    }
+
+    /**
+     * No part has the value, so there is nothing that a look-up could leave out.
+     */
+    @Test
+    public void testLookupsForMissingValue() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int, c int)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        for (String column : new String[]{ "b", "c" })
+        {
+            for (int id = 0; id < 20_000; id++)
+                execute("UPDATE %s SET " + column + " = 1 WHERE id = ?", id);
+            flush();
+        }
+        Injections.Counter lookups = Injections.newCounter("lookups")
+                                               .add(InvokePointBuilder.newInvokePoint().onClass(DividedRows.class.getName()).onMethod("haveValue").atEntry())
+                                               .build();
+        Injections.inject(lookups);
+        try
+        {
+            assertThat(search("{\"filter\": {\"a\": {\"$exists\": false}}}").size()).isEqualTo(10);
+            assertThat(lookups.get()).isLessThan(25);
+        }
+        finally
+        {
+            Injections.deleteAll();
+        }
+    }
+
+    /**
      * The place comes from columns that can have a part in each SSTable, of which many have a value.
      */
     @Test

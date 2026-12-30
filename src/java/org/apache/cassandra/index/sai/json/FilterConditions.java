@@ -162,8 +162,9 @@ final class FilterConditions
      *
      * @param place the path of a sort that has the place of a row from one of its parts, or {@code null}. A part whose value there doesn't match hasn't the place of a row that
      * does, so a condition on it holds for each part
+     * @param missing the paths without a value in all documents that match
      */
-    void addDividedRows(DividedRows divided, @Nullable String place) throws IOException
+    void addDividedRows(DividedRows divided, @Nullable String place, List<String> missing) throws IOException
     {
         if (divided.isEmpty())
             return;
@@ -173,6 +174,8 @@ final class FilterConditions
             return;
         SegmentCondition candidates = divided.asCondition();
         conditions.replaceAll(condition -> place != null && condition.isAt(place) ? condition : SegmentCondition.union(List.of(condition, candidates)));
+        for (String path : missing)
+            conditions.add(divided.withoutValue(path));
     }
 
     private void addUnion(List<Filter> filters, Set<String> patternPaths, @Nullable JsonIndex merged, SearchLimit work, List<SegmentCondition> conditions)
