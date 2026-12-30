@@ -326,6 +326,27 @@ public class ColumnMaskWithUDFTest extends ColumnMaskTester
         assertMaskIsRead(table);
     }
 
+    @Test
+    public void testOverloadThatHidesMaskingFunction() throws Throwable
+    {
+        String function = createFunction(KEYSPACE, "text", "CREATE FUNCTION %s (v text) CALLED ON NULL INPUT RETURNS ascii LANGUAGE java AS 'return \"masked\";'");
+        String table = createTable(KEYSPACE, "CREATE TABLE %s (k int PRIMARY KEY, v ascii MASKED WITH " + function + "())");
+        String message = "masks column 'v' of table '" + KEYSPACE + '.' + table + "'. ";
+        String other = "CREATE FUNCTION " + function + " (v blob) CALLED ON NULL INPUT RETURNS ascii LANGUAGE java AS 'return \"other\";'";
+
+        // the call would be ambiguous, or find the other function
+        assertInvalidMessage(message + "Use another function name", other);
+        assertInvalidMessage(message + "Use another function name", "CREATE FUNCTION " + function + " (v ascii) CALLED ON NULL INPUT RETURNS ascii LANGUAGE java AS 'return v;'");
+        // a node applies the statement if it's in the log
+        AlterSchemaStatement statement = (AlterSchemaStatement) QueryProcessor.parseStatement(other, ClientState.forInternalCalls());
+        assertTrue(new AlterSchema(statement).execute(ClusterMetadata.current()).isSuccess());
+
+        createFunctionOverload(function, "blob", "CREATE FUNCTION %s (v blob) CALLED ON NULL INPUT RETURNS text LANGUAGE java AS 'return \"other\";'");
+        assertInvalidMessage(message + "Keep the return type", "CREATE OR REPLACE FUNCTION " + function + " (v text) CALLED ON NULL INPUT RETURNS text LANGUAGE java AS 'return \"replaced\";'");
+        schemaChange("CREATE OR REPLACE FUNCTION " + function + " (v text) CALLED ON NULL INPUT RETURNS ascii LANGUAGE java AS 'return \"replaced\";'");
+        assertMaskIsRead(table);
+    }
+
     private void assertMaskIsRead(String table) throws Throwable
     {
         ColumnIdentifier column = ColumnIdentifier.getInterned("v", false);

@@ -529,6 +529,27 @@ public class GossipSchemaCoordinatorTest
     }
 
     @Test
+    public void testFunctionThatHidesMaskingFunction()
+    {
+        boolean maskingEnabled = DatabaseDescriptor.getDynamicDataMaskingEnabled();
+        DatabaseDescriptor.setDynamicDataMaskingEnabled(true);
+        try
+        {
+            execute("CREATE FUNCTION %s.m (v text) CALLED ON NULL INPUT RETURNS ascii LANGUAGE java AS 'return null;'");
+            execute("CREATE TABLE %s.masked (k int PRIMARY KEY, v ascii MASKED WITH m())");
+            assertThatThrownBy(() -> execute("CREATE FUNCTION %s.m (v blob) CALLED ON NULL INPUT RETURNS ascii LANGUAGE java AS 'return null;'"))
+                .isInstanceOf(InvalidRequestException.class)
+                .hasMessageContaining("masks column 'v' of table '" + KEYSPACE + ".masked'");
+            execute("CREATE FUNCTION %s.m (v blob) CALLED ON NULL INPUT RETURNS int LANGUAGE java AS 'return null;'");
+            execute("DROP TABLE %s.masked");
+        }
+        finally
+        {
+            DatabaseDescriptor.setDynamicDataMaskingEnabled(maskingEnabled);
+        }
+    }
+
+    @Test
     public void testFeaturesBeforeInitialization()
     {
         execute("CREATE TABLE %s.features (k int PRIMARY KEY, v int, fm frozen<map<int, int>>)");

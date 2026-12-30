@@ -32,6 +32,7 @@ import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.ClusterMetadataService;
 import org.apache.cassandra.utils.ByteBufferUtil;
 
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 
@@ -108,6 +109,9 @@ public class ColumnMaskMetadataSnapshotTest extends TestBaseImpl
             cluster.schemaChange(withKeyspace("CREATE FUNCTION %s.m (v text) CALLED ON NULL INPUT RETURNS ascii LANGUAGE java AS 'return \"masked\";'"));
             cluster.schemaChange(withKeyspace("CREATE TABLE %s." + TABLE + " (k int PRIMARY KEY, v ascii MASKED WITH m())"));
             cluster.schemaChange(withKeyspace("CREATE FUNCTION %s.m (v blob) CALLED ON NULL INPUT RETURNS int LANGUAGE java AS 'return 0;'"));
+            // the mask would get this function when it's read, as the argument is exactly of the type of the column
+            assertThatThrownBy(() -> cluster.schemaChange(withKeyspace("CREATE FUNCTION %s.m (v ascii) CALLED ON NULL INPUT RETURNS ascii LANGUAGE java AS 'return v;'")))
+                .hasMessageContaining("it would no longer be clear which function masks column 'v'");
 
             IInvokableInstance node = cluster.get(1);
             node.nodetoolResult("cms", "snapshot").asserts().success();

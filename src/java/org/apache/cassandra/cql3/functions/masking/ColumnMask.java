@@ -147,6 +147,26 @@ public class ColumnMask
     }
 
     /**
+     * @param columnType the type of the masked column
+     * @param functions the user functions of the keyspace
+     * @return whether the function of this mask is found among the given functions when the stored mask is read
+     */
+    public boolean isReadableWith(AbstractType<?> columnType, UserFunctions functions)
+    {
+        List<AbstractType<?>> argTypes = new ArrayList<>(function.argTypes());
+        argTypes.set(0, columnType);
+        try
+        {
+            Function found = findFunction(function.name().keyspace, function.name(), argTypes, functions);
+            return found instanceof UserFunction && ((UserFunction) found).typesMatch(function.argTypes());
+        }
+        catch (InvalidRequestException e)
+        {
+            return false;
+        }
+    }
+
+    /**
      * Only the argument for the column can be of another type than the stored one.
      */
     private static boolean hasPartialArguments(UserFunction function, List<AbstractType<?>> argTypes)
