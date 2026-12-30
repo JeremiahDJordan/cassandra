@@ -524,10 +524,22 @@ New features
       value. The term is normalized, for example to lower case, but not stemmed. So if the analyzer indexes 'running'
       as 'run', 'running'~0 doesn't match it.
       If both kinds of index exist, FUZZY prefers the unanalyzed index unless an index hint selects the other.
-      Several FUZZY restrictions, TOKEN_LIKE and matches (:) can restrict the same column, also with ORDER BY BM25 OF.
-      They can hold for different tokens.
+      Several FUZZY restrictions, TOKEN_LIKE, TOKEN_REGEX, TOKEN_FUZZY and matches (:) can restrict the same column,
+      also with ORDER BY BM25 OF. They can hold for different tokens.
+    - On a text, varchar or ascii column outside of the primary key with an analyzed SAI index,
+      WHERE body TOKEN_REGEX 'pattern' (also TOKEN_RLIKE) matches a row if at least one indexed token matches the whole
+      regular expression, using the same Lucene RegExp syntax and limits as REGEX. Unlike TOKEN_LIKE, no analyzer or
+      case folding is applied to the expression, which is matched as written against the stored tokens. With the
+      standard analyzer, TOKEN_REGEX 'err.*' matches 'Error' (indexed as 'error'), whereas TOKEN_REGEX 'Err.*' does
+      not. The empty string never counts as a token, so expressions such as '.*' or 'a?' never match missing, empty or
+      tokenless values.
+      WHERE body TOKEN_FUZZY 'term' (with optional ~0, ~1 or ~2, defaulting to 2) matches a row if at least one indexed
+      token is within the Damerau-Levenshtein edit distance of the single normalized term that the query analyzer makes
+      of 'term'. Both TOKEN_REGEX and TOKEN_FUZZY require an analyzed SAI index and messaging version DS 23 in the 5.0
+      family on all nodes the query can contact.
     - SELECT accepts the negation of a pattern, as in NOT (c LIKE 'ab%'), NOT (c TOKEN_LIKE 'ab%'),
-      NOT (c REGEX 'ab.*'), NOT (c RLIKE 'ab.*') and NOT (c FUZZY 'abc'~1). ESCAPE is accepted after the pattern of
+      NOT (c REGEX 'ab.*'), NOT (c RLIKE 'ab.*'), NOT (c TOKEN_REGEX 'ab.*'), NOT (c TOKEN_RLIKE 'ab.*'),
+      NOT (c FUZZY 'abc'~1) and NOT (c TOKEN_FUZZY 'abc'~1). ESCAPE is accepted after the pattern of
       LIKE and TOKEN_LIKE, and c NOT LIKE 'ab%' is the same as NOT (c LIKE 'ab%').
       The negation matches every live row that the pattern doesn't match. Unlike in SQL, that includes the rows
       without a value for the column, as with NOT (c : 'term'). Add AND c IS NOT NULL to leave them out. For example,

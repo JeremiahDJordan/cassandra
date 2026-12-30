@@ -3953,6 +3953,10 @@ or not.
 |`TINYINT` |no
 |`TO` |yes
 |`TOKEN` |yes
+|`TOKEN_FUZZY` |no
+|`TOKEN_LIKE` |no
+|`TOKEN_REGEX` |no
+|`TOKEN_RLIKE` |no
 |`TRIGGER` |no
 |`TRUNCATE` |yes
 |`TTL` |no

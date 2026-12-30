@@ -30,7 +30,7 @@ public class ReservedKeywordsTest extends CQLTester
     @Test
     public void testRangeAndPatternKeywordsAsIdentifiers() throws Exception
     {
-        for (String word : new String[]{ "between", "regex", "rlike", "fuzzy" })
+        for (String word : new String[]{ "between", "regex", "rlike", "fuzzy", "token_regex", "token_rlike", "token_fuzzy" })
         {
             QueryProcessor.parseStatement("CREATE USER " + word + " WITH PASSWORD 'pwd'");
             QueryProcessor.parseStatement("ALTER USER " + word + " WITH PASSWORD 'newpwd'");

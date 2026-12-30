@@ -829,6 +829,63 @@ public class JsonTextIndexTest extends JsonTextIndexTester
         });
     }
 
+    @Test
+    public void testTokenRegexParityWithJsonRegex() throws Throwable
+    {
+        for (String analyzer : new String[]{ "standard", "english" })
+        {
+            createTableWithIndex("{'text_paths': 'title', 'index_analyzer.title': '" + analyzer + "'}");
+            createIndex("CREATE INDEX ON %s (note) USING 'sai' WITH OPTIONS = {'index_analyzer': '" + analyzer + "'}");
+
+            Map<String, String> texts = new LinkedHashMap<>();
+            texts.put("code", "Error404 on disk");
+            texts.put("two", "disk full err500");
+            texts.put("mixed", "Running Shoes error202");
+            texts.put("unicode", "Caf\u00e9 na\u00efve \uD83D\uDE00x");
+            texts.put("short", "a on");
+            texts.put("punct", "!!!");
+            texts.put("empty", "");
+            texts.put("none", null);
+
+            for (Map.Entry<String, String> entry : texts.entrySet())
+            {
+                String id = entry.getKey();
+                String text = entry.getValue();
+                if (text == null)
+                    execute("INSERT INTO %s (id, doc) VALUES (?, ?)", id, "{\"n\": 1}");
+                else
+                    execute("INSERT INTO %s (id, doc, note) VALUES (?, ?, ?)", id, "{\"title\": \"" + text + "\"}", text);
+            }
+
+            String[] regexes = {
+                "err(or)?[0-9]{3}", "err.*", "Err.*", "ERR.*",
+                "di.k", "rror", "disk full",
+                "", ".*", ".+", "a?", "(on)?", "[^\\w\\W]",
+                "shoe.*", "shoes", "run.*", "running",
+                "caf.*", "Caf.*", ".*\\d{3}", "[a-z]{2}"
+            };
+
+            runThenFlushThenCompact(() -> {
+                for (String regex : regexes)
+                {
+                    String escaped = regex.replace("\\", "\\\\").replace("\"", "\\\"");
+                    String jsonFilter = "{\"title\": {\"$match\": {\"regex\": \"" + escaped + "\"}}}";
+                    List<String> jsonPositive = ids("{\"filter\": " + jsonFilter + '}', 0);
+                    List<String> cqlPositive = new ArrayList<>();
+                    for (UntypedResultSet.Row row : execute("SELECT id FROM %s WHERE note TOKEN_REGEX ?", regex))
+                        cqlPositive.add(row.getString("id"));
+                    assertThat(cqlPositive).as(analyzer + " TOKEN_REGEX " + regex).containsExactlyInAnyOrderElementsOf(jsonPositive);
+
+                    List<String> jsonNegated = ids("{\"filter\": {\"$not\": " + jsonFilter + "}}", 0);
+                    List<String> cqlNegated = new ArrayList<>();
+                    for (UntypedResultSet.Row row : execute("SELECT id FROM %s WHERE NOT (note TOKEN_REGEX ?)", regex))
+                        cqlNegated.add(row.getString("id"));
+                    assertThat(cqlNegated).as(analyzer + " NOT TOKEN_REGEX " + regex).containsExactlyInAnyOrderElementsOf(jsonNegated);
+                }
+            });
+        }
+    }
+
     /**
      * The words are compared once, although the order comes to the rows in any order.
      */

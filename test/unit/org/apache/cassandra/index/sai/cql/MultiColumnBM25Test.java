@@ -719,6 +719,12 @@ public class MultiColumnBM25Test extends SAITester
                        row(2), row(3));
             assertRows(execute("SELECT k, c FROM %s WHERE title : 'alpha' AND category = 1 ORDER BY (title ^ 2.0, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 10"),
                        expectedCat1Rows);
+            // Patterns for single words can restrict any of the ordered columns.
+            for (String restriction : List.of("title TOKEN_REGEX 'al.*'", "body TOKEN_FUZZY 'bata'~1",
+                                              "title TOKEN_LIKE 'al%%' AND body TOKEN_REGEX 'be.a'"))
+                assertRows(execute("SELECT k, c FROM %s WHERE " + restriction + " AND category = 1 ORDER BY (title ^ 2.0, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 10"),
+                           expectedCat1Rows);
+            assertEmpty(execute("SELECT k, c FROM %s WHERE body TOKEN_REGEX 'al.*' ORDER BY (title ^ 2.0, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 10"));
             assertInvalidMessage("Ordering on non-clustering column requires each restricted column to be indexed",
                                  "SELECT k, c FROM %s WHERE unindexed = 3 ORDER BY (title ^ 2.0, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 5 ALLOW FILTERING");
         });

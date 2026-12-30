@@ -1203,6 +1203,8 @@ public class TrieMemoryIndex extends MemoryIndex
     {
         if (!TypeUtil.isLiteral(indexContext.getValidator()) || TypeUtil.isComposite(indexContext.getValidator()))
             throw new IllegalStateException("Automaton matching is only supported on non-composite literal indexes");
+        if (automaton.type == CompiledAutomaton.AUTOMATON_TYPE.NONE)
+            return KeyRangeIterator.empty();
 
         var capacity = Math.max(MINIMUM_QUEUE_SIZE, lastQueueSize.get());
         var mergingIteratorBuilder = MergingKeyRangeIterator.builder(keyBounds, keyFactory, capacity, mayHaveStaticKeys());

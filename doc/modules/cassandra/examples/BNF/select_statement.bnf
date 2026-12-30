@@ -23,8 +23,8 @@ relation::= column_name operator term
 	'(' column_name ( ',' column_name )* ')' operator tuple_literal 
 	TOKEN '(' column_name# ( ',' column_name )* ')' operator term 
 pattern::= ( LIKE | TOKEN_LIKE ) term [ ESCAPE ( `string` | `bind_marker` ) ]
-	| ( REGEX | RLIKE ) term
-	| FUZZY term [ '~' ( `integer` | `bind_marker` ) ]
+	| ( REGEX | RLIKE | TOKEN_REGEX | TOKEN_RLIKE ) term
+	| ( FUZZY | TOKEN_FUZZY ) term [ '~' ( `integer` | `bind_marker` ) ]
 operator::= '=' | '<' | '>' | '<=' | '>=' | '!=' | IN | CONTAINS | CONTAINS KEY 
 group_by_clause::= column_name ( ',' column_name )*
 ordering_clause::= column_name [ ASC | DESC ] ( ',' column_name [ ASC | DESC ] )*

@@ -69,6 +69,10 @@ public class OperatorTest
         codes.put(Operator.NOT_REGEX, 129);
         codes.put(Operator.NOT_FUZZY, 130);
         codes.put(Operator.NOT_GEO, 131);
+        codes.put(Operator.TOKEN_REGEX, 132);
+        codes.put(Operator.TOKEN_FUZZY, 133);
+        codes.put(Operator.NOT_TOKEN_REGEX, 134);
+        codes.put(Operator.NOT_TOKEN_FUZZY, 135);
         for (Map.Entry<Operator, Integer> entry : codes.entrySet())
         {
             Operator operator = entry.getKey();
@@ -96,6 +100,23 @@ public class OperatorTest
         Assertions.assertThat(Operator.TOKEN_LIKE.isSatisfiedByAnalyzed(type, terms, pattern)).isTrue();
         Assertions.assertThat(Operator.TOKEN_LIKE.isSatisfiedByAnalyzed(type, terms, List.of(type.decompose("r%e")))).isFalse();
         Assertions.assertThat(Operator.TOKEN_LIKE.isSatisfiedByAnalyzed(type, Collections.emptyList(), pattern)).isFalse();
+
+        List<ByteBuffer> regexPattern = List.of(type.decompose("sh(o|e)+"));
+        Assertions.assertThat(Operator.TOKEN_REGEX.isSatisfiedByAnalyzed(type, terms, regexPattern)).isTrue();
+        Assertions.assertThat(Operator.TOKEN_REGEX.isSatisfiedByAnalyzed(type, terms, List.of(type.decompose("SH.*")))).isFalse();
+        Assertions.assertThat(Operator.TOKEN_REGEX.isSatisfiedByAnalyzed(type, Collections.emptyList(), List.of(type.decompose(".*")))).isFalse();
+        Assertions.assertThat(Operator.TOKEN_REGEX.isSatisfiedByAnalyzed(type, List.of(type.decompose("")), List.of(type.decompose(".*")))).isFalse();
+        Assertions.assertThat(Operator.TOKEN_REGEX.isSatisfiedByAnalyzed(type, List.of(type.decompose("")), List.of(type.decompose("a?")))).isFalse();
+        Assertions.assertThat(Operator.TOKEN_REGEX.isSatisfiedByAnalyzed(type, terms, List.of(type.decompose("")))).isFalse();
+        Assertions.assertThat(Operator.NOT_TOKEN_REGEX.isSatisfiedByAnalyzed(type, Collections.emptyList(), List.of(type.decompose(".*")))).isTrue();
+        Assertions.assertThat(Operator.NOT_TOKEN_REGEX.isSatisfiedByAnalyzed(type, List.of(type.decompose("")), List.of(type.decompose(".*")))).isTrue();
+        Assertions.assertThat(Operator.NOT_TOKEN_REGEX.isSatisfiedByAnalyzed(type, terms, regexPattern)).isFalse();
+
+        List<ByteBuffer> fuzzyPattern = List.of(LikePatterns.fuzzyValue(Operator.TOKEN_FUZZY, type.decompose("sohe"), 1, null));
+        Assertions.assertThat(Operator.TOKEN_FUZZY.isSatisfiedByAnalyzed(type, terms, fuzzyPattern)).isTrue();
+        Assertions.assertThat(Operator.TOKEN_FUZZY.isSatisfiedByAnalyzed(type, Collections.emptyList(), fuzzyPattern)).isFalse();
+        Assertions.assertThat(Operator.NOT_TOKEN_FUZZY.isSatisfiedByAnalyzed(type, terms, fuzzyPattern)).isFalse();
+        Assertions.assertThat(Operator.NOT_TOKEN_FUZZY.isSatisfiedByAnalyzed(type, Collections.emptyList(), fuzzyPattern)).isTrue();
 
         List<ByteBuffer> bound = List.of(type.decompose("a"));
         Assertions.assertThat(Operator.NORMALIZED_GTE.isSatisfiedByAnalyzed(type, bound, bound)).isTrue();
@@ -186,7 +207,7 @@ public class OperatorTest
         for (Operator operator : Operator.values())
         {
             if (operator == Operator.EQ || operator == Operator.ANALYZER_MATCHES || operator == Operator.NOT_ANALYZER_MATCHES
-                || operator.withoutNegation() == Operator.TOKEN_LIKE || operator.withoutNegation() == Operator.FUZZY
+                || operator.withoutNegation().isTokenPattern() || operator.withoutNegation() == Operator.FUZZY
                 || (operator.isNormalized() && !operator.isOrderBy()))
                 continue;
 

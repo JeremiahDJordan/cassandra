@@ -2675,7 +2675,7 @@ public class RowFilter
             if (operator.isNegatedPattern())
                 return String.format("The NOT %s operator", operator.withoutNegation().isLike() ? "LIKE" : operator.withoutNegation());
 
-            if (operator == Operator.TOKEN_LIKE || operator == Operator.REGEX || operator == Operator.FUZZY || operator.isContainsElement())
+            if (operator.isTokenPattern() || operator == Operator.REGEX || operator == Operator.FUZZY || operator.isContainsElement())
                 return String.format("The %s operator", operator);
 
             switch (operator)
@@ -3352,6 +3352,8 @@ public class RowFilter
                         }
                     }
                 case TOKEN_LIKE:
+                case TOKEN_REGEX:
+                case TOKEN_FUZZY:
                 case NORMALIZED_LT:
                 case NORMALIZED_LTE:
                 case NORMALIZED_GT:
@@ -3363,6 +3365,8 @@ public class RowFilter
                 case REGEX:
                 case FUZZY:
                 case NOT_TOKEN_LIKE:
+                case NOT_TOKEN_REGEX:
+                case NOT_TOKEN_FUZZY:
                 case NOT_LIKE_PREFIX:
                 case NOT_LIKE_SUFFIX:
                 case NOT_LIKE_CONTAINS:
@@ -3591,9 +3595,10 @@ public class RowFilter
                 case ANN:
                     return String.format("ORDER BY %s ANN OF %s", column.name.toCQLString(), truncateValue(type.toCQLString(value, redaction)));
                 case FUZZY:
+                case TOKEN_FUZZY:
                     if (redaction.shouldRedact())
-                        return String.format("%s FUZZY ?", column.name.toCQLString());
-                    return String.format("%s FUZZY %s~%d", column.name.toCQLString(),
+                        return String.format("%s %s ?", column.name.toCQLString(), operator);
+                    return String.format("%s %s %s~%d", column.name.toCQLString(), operator,
                                          truncateValue(type.toCQLString(LikePatterns.fuzzyTerm(value), redaction)),
                                          LikePatterns.maxEdits(value));
                 case LIKE_PREFIX:

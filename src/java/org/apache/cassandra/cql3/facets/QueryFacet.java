@@ -29,6 +29,7 @@ import org.apache.cassandra.cql3.VariableSpecifications;
 import org.apache.cassandra.cql3.WhereClause;
 import org.apache.cassandra.cql3.functions.Function;
 import org.apache.cassandra.cql3.restrictions.Restriction;
+import org.apache.cassandra.cql3.restrictions.SingleColumnRestriction;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.filter.ANNOptions;
 import org.apache.cassandra.db.filter.IndexHints;
@@ -41,6 +42,7 @@ import org.apache.cassandra.schema.TableMetadata;
 
 import static org.apache.cassandra.cql3.statements.RequestValidations.checkFalse;
 import static org.apache.cassandra.cql3.statements.RequestValidations.checkTrue;
+import static org.apache.cassandra.cql3.statements.RequestValidations.invalidRequest;
 
 /**
  * Counts the rows that match each of the given conditions.
@@ -121,8 +123,12 @@ public final class QueryFacet extends Facet
                 Restriction restriction = relation.toRestriction(table, boundNames, indexRegistry, indexHints);
                 checkFalse(relation.operator().isNullPredicate() && restriction.getFirstColumn().isPrimaryKeyColumn(),
                            "Unsupported condition in a facet: %s", relation);
-                checkTrue(!relation.operator().requiresIndex() || restriction.hasSupportingIndex(indexRegistry, indexHints),
-                          "The condition %s in a facet needs an index that supports it", relation);
+                if (relation.operator().requiresIndex() && !restriction.hasSupportingIndex(indexRegistry, indexHints))
+                {
+                    String hint = SingleColumnRestriction.LikeRestriction.counterpartHint(relation.operator(), restriction.getFirstColumn());
+                    throw invalidRequest("The condition %s in a facet needs an index that supports it%s",
+                                         relation, hint.isEmpty() ? "" : "." + hint);
+                }
                 restrictions.add(restriction);
             }
             for (WhereClause.ContainerElement operation : element.operations())

@@ -413,7 +413,7 @@ public class FormatJALikeParityTest extends SAITester
                                      "SELECT pk FROM %s ORDER BY NORMALIZED(" + column + ") LIMIT 1");
             assertInvalidMessage("NORMALIZED requires a non-tokenizing normalized index on ck",
                                  "SELECT pk FROM %s WHERE NORMALIZED(ck) < 'b' ALLOW FILTERING");
-            assertInvalidMessage("TOKEN_LIKE requires an analyzed text index on ck",
+            assertInvalidMessage("TOKEN_LIKE is not supported on primary key column ck",
                                  "SELECT pk FROM %s WHERE ck TOKEN_LIKE 'a%%' ALLOW FILTERING");
         });
     }

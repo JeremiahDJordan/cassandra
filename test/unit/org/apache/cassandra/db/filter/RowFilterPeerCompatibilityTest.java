@@ -483,11 +483,17 @@ public class RowFilterPeerCompatibilityTest extends SAITester
         queries.put("SELECT * FROM %s WHERE m CONTAINS LIKE 'a_b%%'", "The CONTAINS LIKE operator");
         queries.put("SELECT * FROM %s WHERE m CONTAINS KEY LIKE 'a%%'", "The CONTAINS KEY LIKE operator");
         queries.put("SELECT * FROM %s WHERE t RLIKE 'ab.*'", "The REGEX operator");
+        queries.put("SELECT * FROM %s WHERE b TOKEN_REGEX 'ab.*'", "The TOKEN_REGEX operator");
+        queries.put("SELECT * FROM %s WHERE b TOKEN_RLIKE 'ab.*'", "The TOKEN_REGEX operator");
         queries.put("SELECT * FROM %s WHERE t FUZZY 'abc'~0", "The FUZZY operator");
         queries.put("SELECT * FROM %s WHERE n = 1 OR b FUZZY 'ABC'~1", "The FUZZY operator");
+        queries.put("SELECT * FROM %s WHERE b TOKEN_FUZZY 'ABC'~1", "The TOKEN_FUZZY operator");
         for (String pattern : new String[]{ "ab%%", "%%ab", "%%ab%%", "ab", "a_b!%%' ESCAPE '!" })
             queries.put("SELECT * FROM %s WHERE t NOT LIKE '" + pattern + "'", "The NOT LIKE operator");
         queries.put("SELECT * FROM %s WHERE NOT (b TOKEN_LIKE '_%%')", "The NOT TOKEN_LIKE operator");
+        queries.put("SELECT * FROM %s WHERE NOT (b TOKEN_REGEX 'ab.*')", "The NOT TOKEN_REGEX operator");
+        queries.put("SELECT * FROM %s WHERE NOT (b TOKEN_RLIKE 'ab.*')", "The NOT TOKEN_REGEX operator");
+        queries.put("SELECT * FROM %s WHERE NOT (b TOKEN_FUZZY 'ABC'~1)", "The NOT TOKEN_FUZZY operator");
         queries.put("SELECT * FROM %s WHERE NOT (t REGEX 'ab.*')", "The NOT REGEX operator");
         queries.put("SELECT * FROM %s WHERE NOT (t FUZZY 'abc'~0)", "The NOT FUZZY operator");
         queries.put("SELECT * FROM %s WHERE n = 1 OR NOT (b FUZZY 'ABC'~1)", "The NOT FUZZY operator");

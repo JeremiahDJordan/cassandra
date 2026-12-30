@@ -524,8 +524,23 @@ public class StatementRestrictions
                                 && !SingleColumnRestriction.LikeRestriction.supportsFiltering(restriction.getFirstColumn(), indexRegistry))))
                     {
                         Operator pattern = relation.operator().withoutNegation();
+                        boolean analyzedColumn = type.allowUseOfSecondaryIndices() && !forView
+                                                 && SingleColumnRestriction.LikeRestriction.hasAnalyzedIndex(restriction.getFirstColumn(), indexRegistry);
                         if (pattern == Operator.REGEX || pattern == Operator.FUZZY)
-                            throw invalidRequest("%s is not supported on column %s", relation.operator(), restriction.getFirstColumn());
+                        {
+                            String hint = analyzedColumn
+                                          ? SingleColumnRestriction.LikeRestriction.counterpartHint(relation.operator(), restriction.getFirstColumn())
+                                          : "";
+                            throw invalidRequest("%s is not supported on column %s%s",
+                                                 relation.operator(),
+                                                 restriction.getFirstColumn(),
+                                                 hint.isEmpty() ? "" : "." + hint);
+                        }
+
+                        if (analyzedColumn)
+                            throw invalidRequest(StatementRestrictions.INDEX_DOES_NOT_SUPPORT_LIKE_MESSAGE
+                                                 + SingleColumnRestriction.LikeRestriction.counterpartHint(relation.operator(), restriction.getFirstColumn()),
+                                                 restriction.getFirstColumn());
 
                         if (getColumnsWithUnsupportedIndexRestrictions(table, indexHints, ImmutableList.of(restriction)).isEmpty())
                         {
@@ -546,13 +561,21 @@ public class StatementRestrictions
                             && !SingleColumnRestriction.LikeRestriction.supportsElementFiltering(restriction.getFirstColumn(), relation.operator(), indexRegistry))
                             throw invalidRequest(INDEX_DOES_NOT_SUPPORT_CONTAINS_LIKE_MESSAGE, relation.operator(), restriction.getFirstColumn());
                     }
-                    boolean isTokenLike = relation.operator().withoutNegation() == Operator.TOKEN_LIKE;
-                    if ((isTokenLike || relation.operator().isNormalized())
+                    Operator tokenPattern = relation.operator().withoutNegation();
+                    if ((tokenPattern.isTokenPattern() || relation.operator().isNormalized())
                         && (!type.allowUseOfSecondaryIndices() || forView || indexRegistry == null
                             || !restriction.hasSupportingIndex(indexRegistry, indexHints)))
                     {
-                        if (isTokenLike)
-                            throw invalidRequest("%s requires an analyzed text index on %s", relation.operator(), restriction.getFirstColumn());
+                        if (tokenPattern.isTokenPattern())
+                        {
+                            String hint = type.allowUseOfSecondaryIndices() && !forView
+                                          ? SingleColumnRestriction.LikeRestriction.counterpartHint(relation.operator(), restriction.getFirstColumn())
+                                          : "";
+                            throw invalidRequest("%s requires an analyzed text index on %s%s",
+                                                 relation.operator(),
+                                                 restriction.getFirstColumn(),
+                                                 hint.isEmpty() ? "" : "." + hint);
+                        }
                         throw invalidRequest("NORMALIZED requires a non-tokenizing normalized index on %s", restriction.getFirstColumn());
                     }
                     if (relation.operator().isAnalyzerMatch())

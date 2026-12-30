@@ -240,6 +240,8 @@ public abstract class Relation
             case LIKE_MATCHES:
             case LIKE:
             case NOT_TOKEN_LIKE:
+            case NOT_TOKEN_REGEX:
+            case NOT_TOKEN_FUZZY:
             case NOT_REGEX:
             case NOT_FUZZY:
             case NOT_LIKE:

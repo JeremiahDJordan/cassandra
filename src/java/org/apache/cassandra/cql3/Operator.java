@@ -686,6 +686,36 @@ public enum Operator
         {
             throw new UnsupportedOperationException();
         }
+    },
+    TOKEN_REGEX(132, REGEX),
+    TOKEN_FUZZY(133, FUZZY),
+    NOT_TOKEN_REGEX(134)
+    {
+        @Override
+        public String toString()
+        {
+            return "NOT TOKEN_REGEX";
+        }
+
+        @Override
+        public boolean isSatisfiedByAnalyzed(AbstractType<?> type, List<ByteBuffer> leftTokens, List<ByteBuffer> rightTokens)
+        {
+            return !TOKEN_REGEX.isSatisfiedByAnalyzed(type, leftTokens, rightTokens);
+        }
+    },
+    NOT_TOKEN_FUZZY(135)
+    {
+        @Override
+        public String toString()
+        {
+            return "NOT TOKEN_FUZZY";
+        }
+
+        @Override
+        public boolean isSatisfiedByAnalyzed(AbstractType<?> type, List<ByteBuffer> leftTokens, List<ByteBuffer> rightTokens)
+        {
+            return !TOKEN_FUZZY.isSatisfiedByAnalyzed(type, leftTokens, rightTokens);
+        }
     };
 
     /**
@@ -731,9 +761,14 @@ public enum Operator
         return termOperator == null ? this : termOperator;
     }
 
+    public boolean isTokenPattern()
+    {
+        return this == TOKEN_LIKE || this == TOKEN_REGEX || this == TOKEN_FUZZY;
+    }
+
     public boolean isNormalized()
     {
-        return termOperator != null && this != TOKEN_LIKE;
+        return termOperator != null && !isTokenPattern();
     }
 
     public Operator normalizedSlice()
@@ -761,6 +796,8 @@ public enum Operator
             case NOT_LIKE_CONTAINS: return LIKE_CONTAINS;
             case NOT_LIKE_MATCHES: return LIKE_MATCHES;
             case NOT_TOKEN_LIKE: return TOKEN_LIKE;
+            case NOT_TOKEN_REGEX: return TOKEN_REGEX;
+            case NOT_TOKEN_FUZZY: return TOKEN_FUZZY;
             case NOT_REGEX: return REGEX;
             case NOT_FUZZY: return FUZZY;
             case NOT_GEO: return GEO;
@@ -781,6 +818,8 @@ public enum Operator
             case LIKE_CONTAINS: return NOT_LIKE_CONTAINS;
             case LIKE_MATCHES: return NOT_LIKE_MATCHES;
             case TOKEN_LIKE: return NOT_TOKEN_LIKE;
+            case TOKEN_REGEX: return NOT_TOKEN_REGEX;
+            case TOKEN_FUZZY: return NOT_TOKEN_FUZZY;
             case REGEX: return NOT_REGEX;
             case FUZZY: return NOT_FUZZY;
             default: throw new IllegalArgumentException("Expected a pattern operator, got " + this);
@@ -788,7 +827,8 @@ public enum Operator
     }
 
     /**
-     * Whether this operator is the negation of {@code LIKE}, {@code TOKEN_LIKE}, {@code REGEX}, {@code FUZZY} or a function of a place.
+     * Whether this operator is the negation of {@code LIKE}, {@code TOKEN_LIKE}, {@code REGEX}, {@code TOKEN_REGEX},
+     * {@code FUZZY}, {@code TOKEN_FUZZY} or a function of a place.
      */
     public boolean isNegatedPattern()
     {
@@ -876,6 +916,17 @@ public enum Operator
      */
     public boolean isSatisfiedByAnalyzed(AbstractType<?> type, List<ByteBuffer> leftTokens, List<ByteBuffer> rightTokens)
     {
+        if (this == TOKEN_REGEX || this == TOKEN_FUZZY)
+        {
+            if (rightTokens.isEmpty())
+                return false;
+
+            CompiledAutomaton automaton = LikePatterns.forPatternOperator(this, rightTokens.get(0), null);
+            for (ByteBuffer token : leftTokens)
+                if (LikePatterns.accepts(automaton, token))
+                    return true;
+            return false;
+        }
         if (termOperator != null && !isOrderBy())
         {
             for (ByteBuffer term : leftTokens)
@@ -1020,7 +1071,7 @@ public enum Operator
      */
     public boolean requiresIndex()
     {
-        return isOrderBy() || isAnalyzerMatch() || withoutNegation() == TOKEN_LIKE || isNormalized();
+        return isOrderBy() || isAnalyzerMatch() || withoutNegation().isTokenPattern() || isNormalized();
     }
 
     public boolean isNullPredicate()

@@ -1081,10 +1081,13 @@ class TestCqlshCompletion(CqlshCompletionCase):
 
     def test_complete_in_select_patterns(self):
         self.trycompletions('SELECT * FROM empty_table WHERE lonelykey ',
-                            choices=['=', '<=', '>=', '>', '<', 'CONTAINS', 'IN', '[', 'BETWEEN', 'REGEX', 'RLIKE', 'FUZZY',
-                                     'LIKE', 'TOKEN_LIKE', 'NOT'])
+                            choices=['=', '<=', '>=', '>', '<', 'CONTAINS', 'IN', '[', 'BETWEEN', 'REGEX', 'RLIKE',
+                                     'TOKEN_REGEX', 'TOKEN_RLIKE', 'FUZZY', 'TOKEN_FUZZY', 'LIKE', 'TOKEN_LIKE', 'NOT'])
         self.trycompletions('SELECT * FROM empty_table WHERE lonelykey BETWEEN 1 ', immediate='AND ')
         self.trycompletions("SELECT * FROM empty_table WHERE lonelycol FUZZY 'abc'~1 LI", immediate='MIT ')
+        self.trycompletions("SELECT * FROM empty_table WHERE lonelycol TOKEN_FUZZY 'abc'~1 LI", immediate='MIT ')
+        self.trycompletions("SELECT * FROM empty_table WHERE lonelycol TOKEN_REGEX 'a.*' LI", immediate='MIT ')
+        self.trycompletions("SELECT * FROM empty_table WHERE lonelycol TOKEN_RLIKE 'a.*' LI", immediate='MIT ')
         self.trycompletions('SELECT * FROM empty_table WHERE lonelycol NOT ', immediate='LIKE ')
         self.trycompletions("SELECT * FROM empty_table WHERE lonelycol NOT LIKE 'a!%' ES", immediate="CAPE ")
         self.trycompletions('SELECT * FROM empty_table WHERE NOT (', immediate='lonelycol ')
@@ -1093,8 +1096,12 @@ class TestCqlshCompletion(CqlshCompletionCase):
         self.trycompletions('SELECT * FROM has_all_types WHERE NOT (',
                             choices=['asciicol', 'textcol', 'varcharcol'])
         self.trycompletions('SELECT * FROM empty_table WHERE NOT (lonelycol ',
-                            choices=['LIKE', 'TOKEN_LIKE', 'REGEX', 'RLIKE', 'FUZZY'])
+                            choices=['LIKE', 'TOKEN_LIKE', 'REGEX', 'RLIKE', 'TOKEN_REGEX', 'TOKEN_RLIKE', 'FUZZY',
+                                     'TOKEN_FUZZY'])
         self.trycompletions("SELECT * FROM empty_table WHERE NOT (lonelycol REGEX 'a.*') LI", immediate='MIT ')
+        self.trycompletions("SELECT * FROM empty_table WHERE NOT (lonelycol TOKEN_REGEX 'a.*') LI", immediate='MIT ')
+        self.trycompletions("SELECT * FROM empty_table WHERE NOT (lonelycol TOKEN_RLIKE 'a.*') LI", immediate='MIT ')
+        self.trycompletions("SELECT * FROM empty_table WHERE NOT (lonelycol TOKEN_FUZZY 'abc'~1) LI", immediate='MIT ')
 
     def test_complete_in_select_limit_clause(self):
         self.trycompletions('SELECT * FROM system.peers LI', immediate='MIT ')

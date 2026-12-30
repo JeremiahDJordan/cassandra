@@ -26,6 +26,7 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.cql3.Relation;
 import org.apache.cassandra.cql3.WhereClause;
+import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.index.sai.SAIUtil;
 import org.apache.cassandra.index.sai.disk.format.Version;
@@ -496,12 +497,44 @@ public class BetweenRegexFuzzyTest extends SAITester
         assertInvalidMessage("BETWEEN is not supported on analyzed column a", "SELECT * FROM %s WHERE a BETWEEN 'a' AND 'z' ALLOW FILTERING");
         assertInvalidMessage("BETWEEN is not supported on list<text> columns", "SELECT * FROM %s WHERE l BETWEEN ['a'] AND ['b'] ALLOW FILTERING");
         assertInvalidMessage("REGEX is not supported on column a", "SELECT * FROM %s WHERE a REGEX 'abc' ALLOW FILTERING");
+        assertInvalidMessage("TOKEN_REGEX requires an analyzed text index on v. Use REGEX to match whole values.",
+                             "SELECT * FROM %s WHERE v TOKEN_REGEX 'abc' ALLOW FILTERING");
+        assertInvalidMessage("TOKEN_REGEX requires an analyzed text index on raw. Use REGEX to match whole values.",
+                             "SELECT * FROM %s WHERE raw TOKEN_RLIKE 'abc' ALLOW FILTERING");
+        assertInvalidMessage("TOKEN_FUZZY requires an analyzed text index on v. Use FUZZY to match whole values.",
+                             "SELECT * FROM %s WHERE v TOKEN_FUZZY 'abc'~1 ALLOW FILTERING");
+        assertInvalidMessage("TOKEN_FUZZY requires an analyzed text index on raw. Use FUZZY to match whole values.",
+                             "SELECT * FROM %s WHERE raw TOKEN_FUZZY 'abc'~1 ALLOW FILTERING");
         assertInvalidMessage("single analyzed term", "SELECT * FROM %s WHERE a FUZZY 'red shoe'");
         assertInvalidMessage("single analyzed term", "SELECT * FROM %s WHERE a FUZZY '!'");
+        assertInvalidMessage("TOKEN_FUZZY requires a single analyzed term", "SELECT * FROM %s WHERE a TOKEN_FUZZY 'red shoe'");
+        assertInvalidMessage("TOKEN_FUZZY requires a single analyzed term", "SELECT * FROM %s WHERE a TOKEN_FUZZY '!'");
         assertInvalidMessage("on column v: The edit limit must be between 0 and 2", "SELECT * FROM %s WHERE v FUZZY 'abc'~-1");
         assertInvalidMessage("on column v: The edit limit must be between 0 and 2", "SELECT * FROM %s WHERE v FUZZY ?~?", "abc", 3);
+        assertInvalidMessage("on column a: The edit limit must be between 0 and 2", "SELECT * FROM %s WHERE a TOKEN_FUZZY 'abc'~-1");
+        assertInvalidMessage("on column a: The edit limit must be between 0 and 2", "SELECT * FROM %s WHERE a TOKEN_FUZZY ?~?", "abc", 3);
         assertInvalidMessage("Invalid null, empty or unset edit limit for FUZZY on column v",
                              "SELECT * FROM %s WHERE v FUZZY ?~?", "abc", unset());
+        assertInvalidMessage("Invalid null, empty or unset edit limit for TOKEN_FUZZY on column a",
+                             "SELECT * FROM %s WHERE a TOKEN_FUZZY ?~?", "abc", unset());
+        for (String op : new String[]{ "TOKEN_REGEX", "TOKEN_FUZZY" })
+        {
+            assertInvalidMessage(op + " requires a text or ascii column", "SELECT * FROM %s WHERE n " + op + " 1 ALLOW FILTERING");
+            assertInvalidMessage(op + " requires a text or ascii column", "SELECT * FROM %s WHERE l " + op + " 'a' ALLOW FILTERING");
+            assertInvalidMessage("Invalid null or unset value for " + op + " on column a",
+                                 "SELECT * FROM %s WHERE a " + op + " ?", (Object) null);
+            assertInvalidExactMessage(op + " requires an analyzed text index on a",
+                                      "UPDATE %s SET n = 1 WHERE k = 1 AND a " + op + " 'a'");
+            assertInvalidExactMessage(op + " requires an analyzed text index on a",
+                                      "DELETE FROM %s WHERE k = 1 AND a " + op + " 'a'");
+            assertInvalidExactMessage(op + " requires an analyzed text index on a",
+                                      "CREATE MATERIALIZED VIEW " + KEYSPACE + ".token_pattern_view AS SELECT * FROM %s " +
+                                      "WHERE k IS NOT NULL AND a " + op + " 'a' PRIMARY KEY (k)");
+        }
+        assertInvalidMessage("TOKEN_REGEX is not supported on primary key column k",
+                             "SELECT * FROM %s WHERE k TOKEN_REGEX 'a' ALLOW FILTERING");
+        assertInvalidMessage("TOKEN_FUZZY is not supported on primary key column k",
+                             "SELECT * FROM %s WHERE k TOKEN_FUZZY 'a' ALLOW FILTERING");
         for (String op : new String[]{ "REGEX", "FUZZY" })
         {
             assertInvalidMessage(op + " requires a text or ascii column", "SELECT * FROM %s WHERE n " + op + " 1 ALLOW FILTERING");
@@ -516,6 +549,125 @@ public class BetweenRegexFuzzyTest extends SAITester
             assertInvalidMessage(op + " is not supported on column v",
                                  "CREATE MATERIALIZED VIEW " + KEYSPACE + ".pattern_view AS SELECT * FROM %s " +
                                  "WHERE k IS NOT NULL AND v " + op + " 'a' PRIMARY KEY (k)");
+        }
+    }
+
+    @Test
+    public void testTokenRegexAndTokenFuzzy() throws Throwable
+    {
+        for (Version version : new Version[]{ Version.GA, Version.JA })
+        {
+            SAIUtil.setCurrentVersion(version);
+            createTable("CREATE TABLE %s (k int PRIMARY KEY, body text, folded text, a ascii)");
+            createIndex("CREATE INDEX ON %s(body) USING 'sai' WITH OPTIONS = {'index_analyzer': 'standard'}");
+            createIndex("CREATE INDEX ON %s(folded) USING 'sai' WITH OPTIONS = {'case_sensitive': 'false'}");
+            createIndex("CREATE INDEX ON %s(a) USING 'sai' WITH OPTIONS = {'case_sensitive': 'false'}");
+
+            execute("INSERT INTO %s (k, body, folded, a) VALUES (1, 'Error err101 and error202', 'Error', 'Alpha')");
+            execute("INSERT INTO %s (k, body, folded, a) VALUES (2, 'warning a', 'a', 'Beta')");
+            execute("INSERT INTO %s (k, body, folded, a) VALUES (3, '!!!', '', '')");
+            execute("INSERT INTO %s (k, body, folded, a) VALUES (4, '', 'emptyish', 'Gamma')");
+            execute("INSERT INTO %s (k) VALUES (5)");
+
+            beforeAndAfterFlush(() -> {
+                // TOKEN_REGEX compares the expression as written against stored tokens with no case folding.
+                assertRows(execute("SELECT k FROM %s WHERE body TOKEN_REGEX 'err.*'"), row(1));
+                assertRows(execute("SELECT k FROM %s WHERE body TOKEN_RLIKE 'err(or)?[0-9]{3}'"), row(1));
+                assertEmpty(execute("SELECT k FROM %s WHERE body TOKEN_REGEX 'Err.*'"));
+                assertEmpty(execute("SELECT k FROM %s WHERE body TOKEN_RLIKE 'ERR.*'"));
+                assertRows(execute("SELECT k FROM %s WHERE folded TOKEN_REGEX 'err.*'"), row(1));
+                assertEmpty(execute("SELECT k FROM %s WHERE folded TOKEN_REGEX 'Err.*'"));
+                assertRows(execute("SELECT k FROM %s WHERE a TOKEN_REGEX 'alp.*'"), row(1));
+                assertEmpty(execute("SELECT k FROM %s WHERE a TOKEN_REGEX 'Alp.*'"));
+
+                // Empty string never counts as a token, even when the regex accepts "".
+                for (String col : new String[]{ "body", "folded", "a" })
+                {
+                    assertEmpty(execute("SELECT k FROM %s WHERE " + col + " TOKEN_REGEX ''"));
+                    assertEmpty(execute("SELECT k FROM %s WHERE " + col + " TOKEN_REGEX '[^\\w\\W]'"));
+                }
+                assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE body TOKEN_REGEX '.*'"), row(1), row(2));
+                assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE NOT (body TOKEN_REGEX '.*')"), row(3), row(4), row(5));
+                assertRows(execute("SELECT k FROM %s WHERE body TOKEN_REGEX 'a?'"), row(2));
+                assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE NOT (body TOKEN_REGEX 'a?')"), row(1), row(3), row(4), row(5));
+                assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE NOT (body TOKEN_REGEX '')"), row(1), row(2), row(3), row(4), row(5));
+
+                // Non-tokenizing index stores '' for row 3, which must not match TOKEN_REGEX.
+                assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE folded TOKEN_REGEX '.*'"), row(1), row(2), row(4));
+                assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE NOT (folded TOKEN_REGEX '.*')"), row(3), row(5));
+                assertRows(execute("SELECT k FROM %s WHERE folded TOKEN_REGEX 'a?'"), row(2));
+                assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE NOT (folded TOKEN_REGEX 'a?')"), row(1), row(3), row(4), row(5));
+                assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE a TOKEN_REGEX '.*'"), row(1), row(2), row(4));
+                assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE NOT (a TOKEN_REGEX '.*')"), row(3), row(5));
+
+                // TOKEN_FUZZY normalizes the query term and matches any indexed token within the edit limit.
+                assertRows(execute("SELECT k FROM %s WHERE body TOKEN_FUZZY 'EROR'~1"), row(1));
+                assertRows(execute("SELECT k FROM %s WHERE body TOKEN_FUZZY ?~?", "wrnaing", 2), row(2));
+                assertRows(execute("SELECT k FROM %s WHERE body TOKEN_FUZZY 'err102'~1"), row(1));
+                assertEmpty(execute("SELECT k FROM %s WHERE body TOKEN_FUZZY 'eror'~0"));
+                assertRows(execute("SELECT k FROM %s WHERE folded TOKEN_FUZZY 'eror'~1"), row(1));
+                assertRows(execute("SELECT k FROM %s WHERE a TOKEN_FUZZY 'alpa'~1"), row(1));
+
+                // Multiple predicates on the same column and BM25 composition.
+                assertRows(execute("SELECT k FROM %s WHERE body TOKEN_REGEX 'err[0-9]+' AND body TOKEN_FUZZY 'eror'~1"), row(1));
+                assertRows(execute("SELECT k FROM %s WHERE body TOKEN_REGEX 'err.*' AND body TOKEN_LIKE 'and'"), row(1));
+                assertRows(execute("SELECT k FROM %s WHERE body TOKEN_REGEX 'err.*' ORDER BY body BM25 OF 'error' LIMIT 5"), row(1));
+                assertRows(execute("SELECT k FROM %s WHERE body TOKEN_FUZZY 'eror'~1 ORDER BY body BM25 OF 'error' LIMIT 5"), row(1));
+            });
+
+            // Updates and deletes remove stale tokens.
+            execute("UPDATE %s SET body = 'clean' WHERE k = 1");
+            execute("DELETE FROM %s WHERE k = 2");
+            beforeAndAfterFlush(() -> {
+                assertEmpty(execute("SELECT k FROM %s WHERE body TOKEN_REGEX 'err.*'"));
+                assertEmpty(execute("SELECT k FROM %s WHERE body TOKEN_FUZZY 'eror'~1"));
+                assertRows(execute("SELECT k FROM %s WHERE body TOKEN_REGEX 'cle.*'"), row(1));
+                assertRows(execute("SELECT k FROM %s WHERE body TOKEN_FUZZY 'clena'~1"), row(1));
+                assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE NOT (body TOKEN_REGEX '.*')"), row(3), row(4), row(5));
+            });
+        }
+    }
+
+    @Test
+    public void testDualIndexTokenOrdering() throws Throwable
+    {
+        for (Version version : new Version[]{ Version.GA, Version.JA })
+        {
+            SAIUtil.setCurrentVersion(version);
+            createTable("CREATE TABLE %s (k int PRIMARY KEY, v text)");
+            createIndex("CREATE INDEX ON %s(v) USING 'sai'");
+            createIndex("CREATE INDEX ON %s(v) USING 'sai' WITH OPTIONS = {'index_analyzer': 'standard'}");
+
+            execute("INSERT INTO %s (k, v) VALUES (1, 'zebra err101')");
+            execute("INSERT INTO %s (k, v) VALUES (2, 'alpha err202')");
+            execute("INSERT INTO %s (k, v) VALUES (3, 'middle error')");
+            execute("INSERT INTO %s (k, v) VALUES (4, 'beta warning')");
+
+            beforeAndAfterFlush(() -> {
+                assertRows(execute("SELECT k FROM %s WHERE v TOKEN_LIKE 'err%%' ORDER BY v ASC LIMIT 5"), row(2), row(3), row(1));
+                assertRows(execute("SELECT k FROM %s WHERE v TOKEN_REGEX 'err.*' ORDER BY v ASC LIMIT 5"), row(2), row(3), row(1));
+                assertRows(execute("SELECT k FROM %s WHERE v TOKEN_RLIKE 'err[0-9]+' ORDER BY v ASC LIMIT 5"), row(2), row(1));
+                assertRows(execute("SELECT k FROM %s WHERE v TOKEN_FUZZY 'eror'~1 ORDER BY v ASC LIMIT 5"), row(3));
+                assertRows(execute("SELECT k FROM %s WHERE v TOKEN_REGEX 'err.*' ORDER BY v DESC LIMIT 2"), row(1), row(3));
+                assertRows(execute("SELECT k FROM %s WHERE v TOKEN_REGEX 'err.*' AND v TOKEN_FUZZY 'alpha'~0 ORDER BY v ASC LIMIT 5"), row(2));
+                assertInvalidMessage("v cannot be restricted by more than one relation",
+                                     "SELECT k FROM %s WHERE v TOKEN_REGEX 'err.*' AND v > 'a' ORDER BY v ASC LIMIT 5");
+                assertInvalidMessage("cannot be restricted by both an equality and an inequality relation",
+                                     "SELECT k FROM %s WHERE v > 'a' AND v TOKEN_REGEX 'err.*' ORDER BY v ASC LIMIT 5");
+            });
+        }
+    }
+
+    private void assertInvalidExactMessage(String expected, String query) throws Throwable
+    {
+        try
+        {
+            execute(query);
+            throw new AssertionError("Expected InvalidRequestException for: " + query);
+        }
+        catch (InvalidRequestException e)
+        {
+            assertEquals(expected, e.getMessage());
         }
     }
 }

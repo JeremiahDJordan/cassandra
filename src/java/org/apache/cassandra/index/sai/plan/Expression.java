@@ -243,7 +243,7 @@ public class Expression
         return result;
     }
 
-    // The pattern that a NOT_MATCH of LIKE, TOKEN_LIKE, REGEX or FUZZY negates
+    // The pattern that a NOT_MATCH of LIKE, TOKEN_LIKE, REGEX, TOKEN_REGEX, FUZZY or TOKEN_FUZZY negates
     private Expression negatedPattern;
 
     /**
@@ -417,7 +417,9 @@ public class Expression
             case LIKE_CONTAINS:
             case LIKE_MATCHES:
             case REGEX:
+            case TOKEN_REGEX:
             case FUZZY:
+            case TOKEN_FUZZY:
             case ANALYZER_MATCHES:
             case NOT_ANALYZER_MATCHES:
             case EQ:

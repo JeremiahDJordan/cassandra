@@ -370,6 +370,8 @@ public class TermsReader implements Closeable
                                  LazyMergePostingList.Rows rows)
     {
         perQueryEventListener.onSegmentHit();
+        if (automaton.type == CompiledAutomaton.AUTOMATON_TYPE.NONE)
+            return PostingList.EMPTY;
         ByteComparable lower = commonPrefix.length == 0
                                ? null
                                : ByteComparable.preencoded(termDictionaryFileEncodingVersion, commonPrefix);

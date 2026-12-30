@@ -1446,6 +1446,8 @@ public class IndexContext implements ComponentsContext
 
         if (op == Operator.TOKEN_LIKE)
             return isAnalyzed && column.type == UTF8Type.instance && !column.isPrimaryKeyColumn();
+        if (op == Operator.TOKEN_REGEX || op == Operator.TOKEN_FUZZY)
+            return isAnalyzed && TypeUtil.isUTF8OrAscii(column.type) && !column.isPrimaryKeyColumn();
         if (op.isNormalized())
             return isAnalyzed && TypeUtil.isUTF8OrAscii(column.type) && !column.isPrimaryKeyColumn()
                    && !config.options.containsKey(LuceneAnalyzer.INDEX_ANALYZER)

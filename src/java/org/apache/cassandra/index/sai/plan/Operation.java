@@ -122,12 +122,6 @@ public class Operation
                 continue;
             }
 
-            // The row filter has normalized these terms with the indexing analyzer. The query analyzer may split them.
-            if (e.operator() == Operator.TOKEN_LIKE)
-            {
-                perColumn.add(patternExpression(indexContext, e));
-                continue;
-            }
             if (e.operator().isNormalized())
             {
                 Expression previous = perColumn.isEmpty() ? null : Iterables.getLast(perColumn);
@@ -141,7 +135,8 @@ public class Operation
                 continue;
             }
 
-            if (e.operator() == Operator.FUZZY || e.operator() == Operator.REGEX || e.operator().isNegatedPattern())
+            // The row filter has already prepared these patterns. Never tokenize them, nor the edit limit of a fuzzy term.
+            if (e.operator().isTokenPattern() || e.operator() == Operator.FUZZY || e.operator() == Operator.REGEX || e.operator().isNegatedPattern())
             {
                 Expression pattern = patternExpression(indexContext, e);
                 perColumn.add(e.operator().isNegatedPattern() ? Expression.notMatching(pattern) : pattern);

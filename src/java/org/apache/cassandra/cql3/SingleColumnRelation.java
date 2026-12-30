@@ -144,8 +144,14 @@ public final class SingleColumnRelation extends Relation
         return new SingleColumnRelation(entity, null, Operator.FUZZY, term, null, edits, false);
     }
 
+    public static SingleColumnRelation createTokenFuzzyRelation(ColumnIdentifier entity, Term.Raw term, Term.Raw edits)
+    {
+        return new SingleColumnRelation(entity, null, Operator.TOKEN_FUZZY, term, null, edits, false);
+    }
+
     /**
-     * Returns the negation of this {@code LIKE}, {@code TOKEN_LIKE}, {@code REGEX} or {@code FUZZY} relation.
+     * Returns the negation of this {@code LIKE}, {@code TOKEN_LIKE}, {@code REGEX}, {@code TOKEN_REGEX},
+     * {@code FUZZY} or {@code TOKEN_FUZZY} relation.
      */
     public SingleColumnRelation negatedPattern()
     {
@@ -247,7 +253,8 @@ public final class SingleColumnRelation extends Relation
                                                                       inValues, modifier, betweenStart).toCQLString());
 
         if (modifier != null)
-            return String.format(relationType == Operator.FUZZY ? "%s %s %s~%s" : "%s %s %s ESCAPE %s",
+            return String.format(relationType == Operator.FUZZY || relationType == Operator.TOKEN_FUZZY
+                                 ? "%s %s %s~%s" : "%s %s %s ESCAPE %s",
                                  entityAsString, relationType, value, modifier);
 
         return String.format("%s %s %s", entityAsString, relationType, value);
@@ -477,10 +484,10 @@ public final class SingleColumnRelation extends Relation
             throw invalidRequest("%s can't be used with collections.", operator());
 
         ColumnMetadata columnDef = table.getExistingColumn(entity);
-        checkFalse(operator.isNegatedPattern() && columnDef.isPrimaryKeyColumn(),
-                   "%s is not supported on primary key column %s", operator, columnDef.name);
         Operator pattern = operator.withoutNegation();
-        if (pattern == Operator.REGEX || pattern == Operator.FUZZY)
+        checkFalse((operator.isNegatedPattern() || pattern.isTokenPattern()) && columnDef.isPrimaryKeyColumn(),
+                   "%s is not supported on primary key column %s", operator, columnDef.name);
+        if (pattern == Operator.REGEX || pattern == Operator.FUZZY || pattern == Operator.TOKEN_REGEX || pattern == Operator.TOKEN_FUZZY)
             checkTrue(columnDef.type.unwrap() instanceof StringType, "%s requires a text or ascii column", operator);
 
         Term term = toTerm(toReceivers(columnDef), value, table.keyspace, boundNames);
@@ -492,7 +499,8 @@ public final class SingleColumnRelation extends Relation
         if (modifier == null)
             return null;
 
-        ColumnSpecification receiver = relationType.withoutNegation() == Operator.FUZZY
+        Operator pattern = relationType.withoutNegation();
+        ColumnSpecification receiver = pattern == Operator.FUZZY || pattern == Operator.TOKEN_FUZZY
                                        ? new ColumnSpecification(columnDef.ksName, columnDef.cfName,
                                                                  new ColumnIdentifier("max_edits(" + columnDef.name + ')', true),
                                                                  Int32Type.instance)

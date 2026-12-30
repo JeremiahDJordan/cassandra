@@ -195,7 +195,11 @@ public class QueryEnhancementsCombinedTest extends SAITester
         assertSelects("category = 'b' AND dept IS NULL AND body : '\"red shoe\"'", 8);
         assertSelects("body TOKEN_LIKE 'sh%%' AND NOT (body : 'red')", 4);
         assertSelects("body : '\"red shoe\"' AND body TOKEN_LIKE 'sal_'", 6);
+        assertSelects("body : '\"red shoe\"' AND body TOKEN_REGEX 'sal.'", 6);
+        assertSelects("body : '\"red shoe\"' AND body TOKEN_FUZZY 'sael'~1", 6);
         assertSelects("body : '\"red shoe\"' AND NOT (body TOKEN_LIKE 'sal_')", 1, 8);
+        assertSelects("body : '\"red shoe\"' AND NOT (body TOKEN_REGEX 'sal.')", 1, 8);
+        assertSelects("body : '\"red shoe\"' AND NOT (body TOKEN_FUZZY 'sael'~1)", 1, 8);
         assertSelects("category = 'b' AND NOT (body TOKEN_LIKE 'sh%%')", 7);
         assertSelects("dept NOT LIKE 'sp%%' AND category IS NOT NULL", 2, 3, 4, 8);
         assertSelects("name IS NOT NULL AND NORMALIZED(name) >= 'C'", 3, 4, 6, 8);
@@ -277,7 +281,8 @@ public class QueryEnhancementsCombinedTest extends SAITester
         Counter rowsFetched = StorageAttachedIndexGroup.getIndexGroup(getCurrentColumnFamilyStore()).queryMetrics()
                                                        .perTableMetrics.get(TableQueryMetrics.QueryKind.ALL).totalRowsFetched;
         beforeAndAfterFlush(() -> {
-            for (String restriction : List.of("NORMALIZED(name) >= 'a'", "name : 'BEE'", "name TOKEN_LIKE 'b%%'", "name FUZZY 'bea'~1", "name IS NOT NULL"))
+            for (String restriction : List.of("NORMALIZED(name) >= 'a'", "name : 'BEE'", "name TOKEN_LIKE 'b%%'",
+                                              "name TOKEN_REGEX 'b.*'", "name TOKEN_FUZZY 'bea'~1", "name FUZZY 'bea'~1", "name IS NOT NULL"))
             {
                 long fetched = rowsFetched.getCount();
                 assertOrdered(restriction + " ORDER BY NORMALIZED(name) NULLS FIRST", 0);
@@ -305,7 +310,11 @@ public class QueryEnhancementsCombinedTest extends SAITester
             assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE NOT (body : 'hat')" + order + or), rows(1, 3));
             assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE dept IS NULL" + order + or), rows(2));
             assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE body TOKEN_LIKE 'h%%'" + order + or), rows(2));
+            assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE body TOKEN_REGEX 'h.*'" + order + or), rows(2));
+            assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE body TOKEN_FUZZY 'hta'~1" + order + or), rows(2));
             assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE NOT (body TOKEN_LIKE 'h%%')" + order + or), rows(1, 3));
+            assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE NOT (body TOKEN_REGEX 'h.*')" + order + or), rows(1, 3));
+            assertRowsIgnoringOrder(execute("SELECT k FROM %s WHERE NOT (body TOKEN_FUZZY 'hta'~1)" + order + or), rows(1, 3));
             assertFacets("SELECT k FROM %s" + order + " FACET BY dept WITH bm25_options = {'operator': 'AND'}",
                          1, "{\"dept\": [{\"value\": \"sport\", \"count\": 1}]}");
         });
@@ -582,9 +591,14 @@ public class QueryEnhancementsCombinedTest extends SAITester
 
             // each condition can hold for another token
             assertSelects("body : 'red' AND body FUZZY 'sheo'~1", 1);
+            assertSelects("body : 'red' AND body TOKEN_FUZZY 'sheo'~1", 1);
             assertSelects("body FUZZY 'sheo' AND body TOKEN_LIKE 'blu%%'", 2);
+            assertSelects("body TOKEN_FUZZY 'sheo' AND body TOKEN_REGEX 'blu.*'", 2);
             assertSelects("body FUZZY 'rde'~1 AND body FUZZY 'hta'~1", 3);
+            assertSelects("body TOKEN_FUZZY 'rde'~1 AND body TOKEN_REGEX 'ha.'", 3);
             assertRows(execute("SELECT k FROM %s WHERE body FUZZY 'hta'~1 ORDER BY body BM25 OF 'red' LIMIT 10"), row(3));
+            assertRows(execute("SELECT k FROM %s WHERE body TOKEN_FUZZY 'hta'~1 ORDER BY body BM25 OF 'red' LIMIT 10"), row(3));
+            assertRows(execute("SELECT k FROM %s WHERE body TOKEN_REGEX 'h.*' ORDER BY body BM25 OF 'red' LIMIT 10"), row(3));
 
             assertOrdered("label REGEX 'ab.*' ORDER BY label DESC NULLS LAST", 2, 4, 1);
             assertOrdered("label REGEX 'ab.*' ORDER BY NORMALIZED(name) NULLS LAST", 2, 1, 4);
@@ -594,8 +608,10 @@ public class QueryEnhancementsCombinedTest extends SAITester
             assertFacets("SELECT k FROM %s WHERE label REGEX 'ab.*' LIMIT 1 FACET BY dept",
                          1, "{\"dept\": [{\"value\": \"sport\", \"count\": 1}, {\"value\": null, \"count\": 2}]}");
             assertRows(execute("SELECT FACET(dept) FROM %s WHERE price BETWEEN 5 AND 10"), row("dept", "sport", 1L), row("dept", null, 2L));
-            assertRows(execute("SELECT FACET(QUERIES (price BETWEEN 5 AND 10, label REGEX 'ab.' AS ab, body FUZZY 'hta'~1 AS hat)) FROM %s"),
-                       row("queries", "price >= 5 AND price <= 10", 3L), row("queries", "ab", 2L), row("queries", "hat", 1L));
+            assertRows(execute("SELECT FACET(QUERIES (price BETWEEN 5 AND 10, label REGEX 'ab.' AS ab, body FUZZY 'hta'~1 AS hat, " +
+                               "body TOKEN_REGEX 'sh.*' AS sh, body TOKEN_FUZZY 'hta'~1 AS that)) FROM %s"),
+                       row("queries", "price >= 5 AND price <= 10", 3L), row("queries", "sh", 3L), row("queries", "ab", 2L),
+                       row("queries", "hat", 1L), row("queries", "that", 1L));
         });
         assertInvalidMessage("REGEX is not supported on column body", "SELECT FACET(QUERIES (body REGEX 'red.*')) FROM %s");
         assertInvalidMessage("FUZZY is not supported on column body", "SELECT FACET(QUERIES (body FUZZY 'red')) FROM %s WITH excluded_indexes = {*}");

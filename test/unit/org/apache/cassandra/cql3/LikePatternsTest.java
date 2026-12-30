@@ -384,6 +384,41 @@ public class LikePatternsTest
         }
     }
 
+    @Test
+    public void tokenRegexAndTokenFuzzyExcludeEmptyString()
+    {
+        // REGEX accepts "" when the pattern matches it, whereas TOKEN_REGEX never accepts ""
+        CompiledAutomaton wholeAny = LikePatterns.forPatternOperator(Operator.REGEX, utf8Buffer(".*"), "v");
+        CompiledAutomaton tokenAny = LikePatterns.forPatternOperator(Operator.TOKEN_REGEX, utf8Buffer(".*"), "v");
+        assertAccepts(wholeAny, "", "a", "abc", "é");
+        assertRejects(tokenAny, "");
+        assertAccepts(tokenAny, "a", "abc", "é");
+        assertTrue(LikePatterns.acceptsAll(LikePatterns.regexAutomaton(".*")));
+        assertTrue(LikePatterns.acceptsAll(LikePatterns.regexAutomaton(".+")));
+
+        CompiledAutomaton wholeOpt = LikePatterns.forPatternOperator(Operator.REGEX, utf8Buffer("a?"), "v");
+        CompiledAutomaton tokenOpt = LikePatterns.forPatternOperator(Operator.TOKEN_REGEX, utf8Buffer("a?"), "v");
+        assertAccepts(wholeOpt, "", "a");
+        assertRejects(tokenOpt, "", "b");
+        assertAccepts(tokenOpt, "a");
+        assertEquals(CompiledAutomaton.AUTOMATON_TYPE.SINGLE, tokenOpt.type);
+
+        CompiledAutomaton tokenEmpty = LikePatterns.forPatternOperator(Operator.TOKEN_REGEX, utf8Buffer(""), "v");
+        assertEquals(CompiledAutomaton.AUTOMATON_TYPE.NONE, tokenEmpty.type);
+        assertRejects(tokenEmpty, "", "a");
+
+        CompiledAutomaton tokenUnsat = LikePatterns.forPatternOperator(Operator.TOKEN_REGEX, utf8Buffer("[^\\w\\W]"), "v");
+        assertEquals(CompiledAutomaton.AUTOMATON_TYPE.NONE, tokenUnsat.type);
+
+        // Whole-value FUZZY 'a'~1 accepts "", whereas TOKEN_FUZZY 'a'~1 excludes ""
+        ByteBuffer fuzzyA1 = LikePatterns.fuzzyValue(Operator.FUZZY, utf8Buffer("a"), 1, "v");
+        CompiledAutomaton wholeFuzzy = LikePatterns.forPatternOperator(Operator.FUZZY, fuzzyA1, "v");
+        CompiledAutomaton tokenFuzzy = LikePatterns.forPatternOperator(Operator.TOKEN_FUZZY, fuzzyA1, "v");
+        assertAccepts(wholeFuzzy, "", "a", "b", "ab");
+        assertRejects(tokenFuzzy, "");
+        assertAccepts(tokenFuzzy, "a", "b", "ab");
+    }
+
     private static String unescape(String pattern)
     {
         return UTF8Type.instance.compose(LikePatterns.unescape(utf8Buffer(pattern)));

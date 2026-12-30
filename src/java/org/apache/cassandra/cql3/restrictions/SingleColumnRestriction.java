@@ -1262,7 +1262,7 @@ public abstract class SingleColumnRestriction implements SingleRestriction
         @Override
         public boolean isLIKE()
         {
-            return operator.withoutNegation() != Operator.TOKEN_LIKE;
+            return !operator.withoutNegation().isTokenPattern();
         }
 
         boolean isNegated()
@@ -1293,21 +1293,40 @@ public abstract class SingleColumnRestriction implements SingleRestriction
             if (patternOperator == Operator.TOKEN_LIKE)
             {
                 RowFilter.SimpleExpression expression = filter.add(columnDef, operator, bindPattern(columnDef, operator, value, modifier, options));
-                checkTrue(expression.analyzer() != null, "%s requires an analyzed index on %s", operator, columnDef.name);
+                checkTrue(expression.analyzer() != null,
+                          "%s requires an analyzed text index on %s.%s", operator, columnDef.name, counterpartHint(operator, columnDef));
                 ByteBuffer normalized = expression.analyzer().queriedTokens().get(0);
                 checkNotAnyString(operator, normalized);
                 LikePatterns.forPatternOperator(patternOperator, normalized, columnDef.name);
                 return;
             }
 
+            if (patternOperator == Operator.TOKEN_REGEX || patternOperator == Operator.TOKEN_FUZZY)
+            {
+                ByteBuffer pattern = bindValue(columnDef, operator, value, options);
+                if (patternOperator == Operator.TOKEN_FUZZY)
+                    pattern = LikePatterns.fuzzyValue(patternOperator, pattern, bindMaxEdits(options), columnDef.name);
+
+                RowFilter.SimpleExpression expression = filter.add(columnDef, operator, pattern);
+                checkTrue(expression.analyzer() != null,
+                          "%s requires an analyzed text index on %s.%s", operator, columnDef.name, counterpartHint(operator, columnDef));
+                if (patternOperator == Operator.TOKEN_FUZZY)
+                    pattern = expression.analyzer().queriedTokens().get(0);
+                LikePatterns.forPatternOperator(patternOperator, pattern, columnDef.name);
+                return;
+            }
+
             if (patternOperator == Operator.REGEX || patternOperator == Operator.FUZZY)
             {
                 if (!indexRegistry.getBestIndexFor(columnDef, operator, indexHints).isPresent() && !supportsFiltering(columnDef, indexRegistry))
-                    throw invalidRequest("%s is not supported on column %s", operator, columnDef);
+                {
+                    String hint = hasAnalyzedIndex(columnDef, indexRegistry) ? counterpartHint(operator, columnDef) : "";
+                    throw invalidRequest("%s is not supported on column %s%s", operator, columnDef, hint.isEmpty() ? "" : "." + hint);
+                }
 
                 ByteBuffer pattern = bindValue(columnDef, operator, value, options);
                 if (patternOperator == Operator.FUZZY)
-                    pattern = LikePatterns.fuzzyValue(pattern, bindMaxEdits(options), columnDef.name);
+                    pattern = LikePatterns.fuzzyValue(patternOperator, pattern, bindMaxEdits(options), columnDef.name);
 
                 RowFilter.SimpleExpression expression = filter.add(columnDef, operator, pattern);
                 if (expression.analyzer() != null)
@@ -1325,8 +1344,12 @@ public abstract class SingleColumnRestriction implements SingleRestriction
 
             // Without a suitable index, the rows are filtered with the pattern (CASSANDRA-17198). StatementRestrictions
             // only lets that happen with ALLOW FILTERING, on string columns.
-            if (!indexRegistry.getBestIndexFor(expression, indexHints).isPresent())
-                checkTrue(supportsFiltering(columnDef, indexRegistry), "%s is only supported on properly indexed columns", expression);
+            if (!indexRegistry.getBestIndexFor(expression, indexHints).isPresent() && !supportsFiltering(columnDef, indexRegistry))
+            {
+                if (hasAnalyzedIndex(columnDef, indexRegistry))
+                    throw invalidRequest(StatementRestrictions.INDEX_DOES_NOT_SUPPORT_LIKE_MESSAGE + counterpartHint(operator, columnDef), columnDef);
+                throw invalidRequest("%s is only supported on properly indexed columns", expression);
+            }
 
             // whether an index serves it or not, the replicas filter the rows with the pattern; the nodes that don't
             // support a negation are checked with the whole filter (see RowFilter#validateForPeers)
@@ -1346,14 +1369,42 @@ public abstract class SingleColumnRestriction implements SingleRestriction
          */
         public static boolean supportsFiltering(ColumnMetadata columnDef, IndexRegistry indexRegistry)
         {
-            if (!(columnDef.type.unwrap() instanceof StringType))
+            return columnDef.type.unwrap() instanceof StringType && !hasAnalyzedIndex(columnDef, indexRegistry);
+        }
+
+        public static boolean hasAnalyzedIndex(ColumnMetadata columnDef, @Nullable IndexRegistry indexRegistry)
+        {
+            if (indexRegistry == null)
                 return false;
             for (Index index : indexRegistry.listIndexes())
             {
                 if (index.isAnalyzed() && index.dependsOn(columnDef))
-                    return false;
+                    return true;
             }
-            return true;
+            return false;
+        }
+
+        /**
+         * Returns the counterpart operator guidance for a pattern operator rejected on the wrong index kind,
+         * or an empty string when no counterpart applies (such as primary key columns or non-pattern operators).
+         */
+        public static String counterpartHint(Operator operator, ColumnMetadata columnDef)
+        {
+            if (columnDef.isPrimaryKeyColumn())
+                return "";
+
+            Operator pattern = operator.withoutNegation();
+            if (pattern == Operator.TOKEN_LIKE)
+                return " Use LIKE to match whole values.";
+            if (pattern == Operator.TOKEN_REGEX)
+                return " Use REGEX to match whole values.";
+            if (pattern == Operator.TOKEN_FUZZY)
+                return " Use FUZZY to match whole values.";
+            if (pattern.isLike())
+                return " Use TOKEN_LIKE to match analyzed tokens.";
+            if (pattern == Operator.REGEX)
+                return " Use TOKEN_REGEX to match analyzed tokens.";
+            return "";
         }
 
         /**
@@ -1432,7 +1483,7 @@ public abstract class SingleColumnRestriction implements SingleRestriction
 
             ByteBuffer bound = modifier.bindAndGet(options);
             if (bound == null || bound == ByteBufferUtil.UNSET_BYTE_BUFFER || !bound.hasRemaining())
-                throw invalidRequest("Invalid null, empty or unset edit limit for FUZZY on column %s", columnDef.name);
+                throw invalidRequest("Invalid null, empty or unset edit limit for %s on column %s", operator, columnDef.name);
             return Int32Type.instance.compose(bound);
         }
 
@@ -1493,7 +1544,7 @@ public abstract class SingleColumnRestriction implements SingleRestriction
 
         private boolean isTermPattern()
         {
-            return operator == Operator.TOKEN_LIKE || operator == Operator.FUZZY;
+            return operator.isTokenPattern() || operator == Operator.FUZZY;
         }
 
         @Override
@@ -1789,7 +1840,9 @@ public abstract class SingleColumnRestriction implements SingleRestriction
         @Override
         public boolean shouldMerge(SingleRestriction other)
         {
-            return otherRestriction == null || otherRestriction.shouldMerge(other);
+            return otherRestriction == null
+                   ? !LikeRestriction.isTermPattern(other)
+                   : otherRestriction.shouldMerge(other);
         }
 
         @Override
@@ -1978,7 +2031,8 @@ public abstract class SingleColumnRestriction implements SingleRestriction
         @Override
         public boolean shouldMerge(SingleRestriction other)
         {
-            // we don't want to merge MATCH restrictions, nor an IN of them, nor TOKEN_LIKE and FUZZY, with ORDER BY BM25
+            // we don't want to merge MATCH restrictions, nor an IN of them, nor TOKEN_LIKE, TOKEN_REGEX,
+            // TOKEN_FUZZY and FUZZY, with ORDER BY BM25
             // so shouldMerge = false for that scenario, and true for others
             // (because even though we can't meaningfully merge with others, we want doMergeWith to be called to throw)
             //

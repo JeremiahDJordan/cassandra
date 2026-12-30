@@ -451,6 +451,8 @@ public final class CompactTextMemtableIndex extends AbstractMemtableIndex
 
             case AUTOMATON:
                 CompiledAutomaton automaton = expression.getAutomaton();
+                if (automaton.type == CompiledAutomaton.AUTOMATON_TYPE.NONE)
+                    return KeyRangeIterator.empty();
                 byte[] commonPrefix = expression.getAutomatonCommonPrefix();
                 byte[] upper = commonPrefix.length == 0 ? null : AutomatonQueries.prefixUpperBound(commonPrefix);
                 return shard.searchWords(queryContext, commonPrefix, upper, automaton, keyRange);
@@ -608,6 +610,8 @@ public final class CompactTextMemtableIndex extends AbstractMemtableIndex
                 byte[] prefix = ByteBufferUtil.getArray(expression.lower.value.encoded);
                 return estimatePrefixAcrossShards(prefix, AutomatonQueries.prefixUpperBound(prefix));
             case AUTOMATON:
+                if (expression.getAutomaton().type == CompiledAutomaton.AUTOMATON_TYPE.NONE)
+                    return 0L;
                 byte[] commonPrefix = expression.getAutomatonCommonPrefix();
                 if (commonPrefix.length == 0)
                     return getRowCount();

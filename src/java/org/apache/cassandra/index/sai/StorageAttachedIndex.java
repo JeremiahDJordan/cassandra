@@ -1895,11 +1895,14 @@ public class StorageAttachedIndex implements AttachedIndex
             return analyzerOf(Collections.singletonList(LikePatterns.normalize(queriedValue, analyzer::normalize)));
         }
 
+        if (operator == Operator.TOKEN_REGEX)
+            return analyzerOf(Collections.singletonList(queriedValue));
+
         if (operator.isNormalized())
             return analyzerOf(analyze(indexContext.getAnalyzerFactory(), queriedValue));
 
-        if (operator == Operator.FUZZY)
-            return analyzerOf(Collections.singletonList(normalizeFuzzyTerm(queriedValue)));
+        if (operator == Operator.FUZZY || operator == Operator.TOKEN_FUZZY)
+            return analyzerOf(Collections.singletonList(normalizeFuzzyTerm(operator, queriedValue)));
 
         if (operator.isAnalyzerMatch() && PhraseQuery.isPhrase(indexContext, queriedValue))
             return Optional.of(new PhraseQuery(indexContext, queriedValue));
@@ -1928,7 +1931,7 @@ public class StorageAttachedIndex implements AttachedIndex
         });
     }
 
-    private ByteBuffer normalizeFuzzyTerm(ByteBuffer value)
+    private ByteBuffer normalizeFuzzyTerm(Operator operator, ByteBuffer value)
     {
         AbstractAnalyzer analyzer = indexContext.getQueryAnalyzerFactory().create();
         ByteBuffer term = null;
@@ -1937,14 +1940,14 @@ public class StorageAttachedIndex implements AttachedIndex
             analyzer.reset(LikePatterns.fuzzyTerm(value));
             if (analyzer.hasNext())
                 term = analyzer.nextNormalized();
-            if (term == null || analyzer.hasNext())
-                throw new InvalidRequestException("FUZZY requires a single analyzed term");
+            if (term == null || (operator == Operator.TOKEN_FUZZY && !term.hasRemaining()) || analyzer.hasNext())
+                throw new InvalidRequestException(operator + " requires a single analyzed term");
         }
         finally
         {
             analyzer.end();
         }
-        return LikePatterns.fuzzyValue(term, LikePatterns.maxEdits(value), indexContext.getColumnName());
+        return LikePatterns.fuzzyValue(operator, term, LikePatterns.maxEdits(value), indexContext.getColumnName());
     }
 
     private static List<ByteBuffer> analyze(AbstractAnalyzer.AnalyzerFactory factory, ByteBuffer value)

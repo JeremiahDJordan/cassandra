@@ -113,7 +113,8 @@ public class RoleSyntaxTest extends CQLTester
     @Test
     public void unreservedKeywordNamesSyntaxTest() throws Throwable
     {
-        for (String name : Arrays.asList("normalized", "token_like", "NORMALIZED", "Token_Like"))
+        for (String name : Arrays.asList("normalized", "token_like", "token_regex", "token_rlike", "token_fuzzy",
+                                         "NORMALIZED", "Token_Like", "Token_Regex", "Token_Rlike", "Token_Fuzzy"))
         {
             assertValidSyntax(String.format("CREATE USER %s", name));
             assertValidSyntax(String.format("CREATE USER IF NOT EXISTS %s WITH PASSWORD 'password' SUPERUSER", name));

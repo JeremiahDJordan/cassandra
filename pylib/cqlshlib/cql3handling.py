@@ -751,8 +751,8 @@ syntax_rules += r'''
                    | "NOT" "(" [negated_lhs]=<cident> <patternCondition> ")"
                    ;
 <patternCondition> ::= ( "LIKE" | "TOKEN_LIKE" ) <term> ( "ESCAPE" <stringLiteral> )?
-                     | ( "REGEX" | "RLIKE" ) <term>
-                     | "FUZZY" <term> ( "~" <integer> )?
+                     | ( "REGEX" | "RLIKE" | "TOKEN_REGEX" | "TOKEN_RLIKE" ) <term>
+                     | ( "FUZZY" | "TOKEN_FUZZY" ) <term> ( "~" <integer> )?
                      ;
 <whereClause> ::= <relation> ( "AND" <relation> )*
                 ;

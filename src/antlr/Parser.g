@@ -2010,7 +2010,9 @@ patternRelation[ColumnIdentifier name] returns [SingleColumnRelation r]
     : K_LIKE t=term (K_ESCAPE e=likeEscape)? { $r = SingleColumnRelation.createLikeRelation(name, t, e); }
     | K_TOKEN_LIKE t=term (K_ESCAPE e=likeEscape)? { $r = SingleColumnRelation.createTokenLikeRelation(name, t, e); }
     | (K_REGEX | K_RLIKE) t=term { $r = new SingleColumnRelation(name, Operator.REGEX, t); }
+    | (K_TOKEN_REGEX | K_TOKEN_RLIKE) t=term { $r = new SingleColumnRelation(name, Operator.TOKEN_REGEX, t); }
     | K_FUZZY t=term (TILDE edits=intValue)? { $r = SingleColumnRelation.createFuzzyRelation(name, t, edits); }
+    | K_TOKEN_FUZZY t=term (TILDE edits=intValue)? { $r = SingleColumnRelation.createTokenFuzzyRelation(name, t, edits); }
     ;
 
 containsOperator returns [Operator o]
@@ -2270,6 +2272,9 @@ name_keyword returns [String str]
         | K_QUERIES
         | K_TOP
         | K_TOKEN_LIKE
+        | K_TOKEN_REGEX
+        | K_TOKEN_RLIKE
+        | K_TOKEN_FUZZY
         | K_NORMALIZED
         | K_NULLS
         | K_FIRST
