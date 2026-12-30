@@ -846,6 +846,41 @@ public class RowIndexTest extends JsonIndexTester
         });
     }
 
+    @Test
+    public void testPlaceOfRowThatIsNotWhole() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, m map<text, int>, list list<int>)");
+        disableCompaction();
+        String longKey = "x".repeat(1050);
+        execute("INSERT INTO %s (id, m) VALUES (1, {'" + longKey + "': 1}) USING TIMESTAMP 100");
+        execute("UPDATE %s USING TIMESTAMP 10 SET list = [10, 30] WHERE id = 1");
+        execute("INSERT INTO %s (id, list) VALUES (2, [20]) USING TIMESTAMP 10");
+        flush();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        assertRows(search("{\"sort\": {\"list.0\": 1}}"), row(1), row(2));
+        execute("DELETE list[0] FROM %s USING TIMESTAMP 50 WHERE id = 1");
+        flush();
+        assertRows(search("{\"sort\": {\"list.0\": 1}}"), row(2), row(1));
+    }
+
+    @Test
+    public void testVectorSearchInSeveralSSTables() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int, v vector<float, 2>)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        createIndex("CREATE CUSTOM INDEX ON %s (v) USING 'StorageAttachedIndex'");
+        for (int id = 0; id < 20; id++)
+            execute("INSERT INTO %s (id, a, v) VALUES (" + id + ", " + (id % 2) + ", [" + id + ".0, 1.0])");
+        flush();
+        for (int id = 0; id < 20; id++)
+            execute("UPDATE %s SET b = ? WHERE id = ?", id % 3, id);
+        beforeAndAfterFlush(() -> {
+            assertRows(search("{\"filter\": {\"a\": 1, \"b\": 2}, \"sort\": {\"$vector\": [5.0, 1.0]}}"), row(5), row(11), row(17));
+            assertRows(search("{\"filter\": {\"a\": 1, \"b\": {\"$ne\": 2}}, \"sort\": {\"$vector\": [1.0, 1.0]}}"), row(1), row(3), row(7), row(9), row(13), row(15), row(19));
+        });
+    }
+
     /**
      * What a restart does with a damaged list, and what is left of them after a drop.
      */
