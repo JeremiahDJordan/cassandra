@@ -26,6 +26,8 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 
+import javax.annotation.Nullable;
+
 import com.google.common.collect.ImmutableList;
 
 import org.apache.commons.lang3.StringUtils;
@@ -41,6 +43,7 @@ import org.apache.cassandra.cql3.functions.Function;
 import org.apache.cassandra.cql3.functions.FunctionName;
 import org.apache.cassandra.cql3.functions.FunctionResolver;
 import org.apache.cassandra.cql3.functions.ScalarFunction;
+import org.apache.cassandra.cql3.functions.UserFunction;
 import org.apache.cassandra.cql3.terms.Term;
 import org.apache.cassandra.db.TypeSizes;
 import org.apache.cassandra.db.marshal.AbstractType;
@@ -114,6 +117,48 @@ public class ColumnMask
     public List<ByteBuffer> partialArgumentValues()
     {
         return Collections.unmodifiableList(Arrays.asList(partialArgumentValues));
+    }
+
+    /**
+     * Finds the function of a stored mask, of which only the types of the arguments are known.
+     *
+     * @param argTypes the types of the arguments, beginning with the type of the masked column
+     * @return the function, or null if there is none
+     */
+    @Nullable
+    public static Function findFunction(String keyspace, FunctionName name, List<AbstractType<?>> argTypes, UserFunctions functions)
+    {
+        AbstractType<?> columnType = argTypes.get(0).unwrap();
+        UserFunctions candidates = functions.filter(f -> !f.isAggregate() && hasPartialArguments(f, argTypes));
+        try
+        {
+            // a function has to return the type of the column when it's attached, other overloads can accept it too
+            Function function = FunctionResolver.get(keyspace, name, argTypes, null, null, null, candidates.filter(f -> f.returnType().asCQL3Type().equals(columnType.asCQL3Type())));
+            if (function != null)
+                return function;
+        }
+        catch (InvalidRequestException e)
+        {
+            // looked for among more functions below
+        }
+        // CREATE OR REPLACE FUNCTION can have changed the returned type to a compatible one since then
+        return FunctionResolver.get(keyspace, name, argTypes, null, null, null, candidates.filter(f -> f.returnType().isCompatibleWith(columnType)));
+    }
+
+    /**
+     * Only the argument for the column can be of another type than the stored one.
+     */
+    private static boolean hasPartialArguments(UserFunction function, List<AbstractType<?>> argTypes)
+    {
+        if (function.argTypes().size() != argTypes.size())
+            return false;
+
+        for (int i = 1; i < argTypes.size(); i++)
+        {
+            if (!function.argTypes().get(i).asCQL3Type().equals(argTypes.get(i).asCQL3Type()))
+                return false;
+        }
+        return true;
     }
 
     /**
@@ -324,7 +369,7 @@ public class ColumnMask
                 partialArgValues[i] = valuePresent ? ByteBufferUtil.readWithVIntLength(in) : null;
             }
 
-            Function function = FunctionResolver.get(keyspace, functionName, argTypes, null, null, null, functions);
+            Function function = findFunction(keyspace, functionName, argTypes, functions);
             if (function == null)
             {
                 throw new AssertionError(format("Unable to find masking function %s(%s)", functionName, argTypes));
