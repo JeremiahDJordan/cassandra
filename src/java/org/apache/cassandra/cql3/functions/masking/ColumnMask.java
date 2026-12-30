@@ -162,9 +162,10 @@ public class ColumnMask
     }
 
     /**
+     * @param functions the user functions of the keyspace in the metadata that the masked column belongs to
      * @return A copy of this mask for a version of its masked column that has its type reversed.
      */
-    public ColumnMask withReversedType()
+    public ColumnMask withReversedType(UserFunctions functions)
     {
         AbstractType<?> reversed = ReversedType.getInstance(function.argTypes().get(0));
         List<AbstractType<?>> args = ImmutableList.<AbstractType<?>>builder()
@@ -172,7 +173,7 @@ public class ColumnMask
                                                   .addAll(partialArgumentTypes())
                                                   .build();
 
-        Function newFunction = FunctionResolver.get(function.name().keyspace, function.name(), args, null, null, null, UserFunctions.getCurrentUserFunctions(function.name()));
+        Function newFunction = FunctionResolver.get(function.name().keyspace, function.name(), args, null, null, null, functions);
         assert newFunction != null;
         return new ColumnMask((ScalarFunction) newFunction, partialArgumentValues);
     }

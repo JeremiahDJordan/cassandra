@@ -24,16 +24,22 @@ import com.datastax.driver.core.Session;
 import org.assertj.core.api.Assertions;
 import org.junit.Test;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.ColumnIdentifier;
+import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.cql3.functions.UserFunction;
+import org.apache.cassandra.cql3.statements.schema.AlterSchemaStatement;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.schema.Schema;
+import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.tcm.ClusterMetadata;
 import org.apache.cassandra.tcm.membership.NodeVersion;
+import org.apache.cassandra.tcm.transformations.AlterSchema;
 
 import static java.lang.String.format;
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
@@ -332,5 +338,23 @@ public class ColumnMaskWithUDFTest extends ColumnMaskTester
                               "RETURNS int " +
                               "LANGUAGE java " +
                               "AS 'return a;'");
+    }
+
+    /**
+     * A restarting node executes the statements of its log on metadata that isn't the current one yet.
+     */
+    @Test
+    public void testReversedColumnInOtherMetadata()
+    {
+        ClusterMetadata metadata = new ClusterMetadata(DatabaseDescriptor.getPartitioner());
+        for (String statement : new String[]{ "CREATE KEYSPACE replayed WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}",
+                                              "CREATE FUNCTION replayed.m (v int) CALLED ON NULL INPUT RETURNS int LANGUAGE java AS 'return 0;'",
+                                              "CREATE TABLE replayed.t (k int, c int MASKED WITH m(), PRIMARY KEY (k, c)) WITH CLUSTERING ORDER BY (c DESC)" })
+        {
+            AlterSchemaStatement transformation = (AlterSchemaStatement) QueryProcessor.parseStatement(statement, ClientState.forInternalCalls());
+            metadata = new AlterSchema(transformation).execute(metadata).success().metadata;
+        }
+        ColumnMask mask = metadata.schema.getTableMetadata("replayed", "t").getColumn(ColumnIdentifier.getInterned("c", false)).getMask();
+        assertEquals("replayed.m()", mask.toString());
     }
 }

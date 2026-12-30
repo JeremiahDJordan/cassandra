@@ -332,7 +332,7 @@ public final class CreateTableStatement extends AlterSchemaStatement
         {
             ColumnProperties columnProperties = columns.remove(column);
             boolean reverse = !clusteringOrder.getOrDefault(column, true);
-            clusteringColumnProperties.add(reverse ? columnProperties.withReversedType() : columnProperties);
+            clusteringColumnProperties.add(reverse ? columnProperties.withReversedType(functions) : columnProperties);
         });
 
         List<ColumnIdentifier> nonClusterColumn = clusteringOrder.keySet().stream()
@@ -698,11 +698,11 @@ public final class CreateTableStatement extends AlterSchemaStatement
             this.mask = mask;
         }
 
-        public ColumnProperties withReversedType()
+        public ColumnProperties withReversedType(UserFunctions functions)
         {
             return new ColumnProperties(ReversedType.getInstance(type),
                                         cqlType,
-                                        mask == null ? null : mask.withReversedType());
+                                        mask == null ? null : mask.withReversedType(functions));
         }
 
         public final static class Raw
