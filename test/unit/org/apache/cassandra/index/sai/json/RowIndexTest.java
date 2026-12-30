@@ -1896,6 +1896,41 @@ public class RowIndexTest extends JsonIndexTester
     }
 
     /**
+     * A read doesn't return what is older than the drop of its column, which was added again before the index was created.
+     */
+    @Test
+    public void testCellsOlderThanDropOfTheirColumn() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int, m map<text, int>)");
+        disableCompaction();
+        alterTable("ALTER TABLE %s DROP a");
+        alterTable("ALTER TABLE %s DROP m");
+        alterTable("ALTER TABLE %s ADD a int");
+        alterTable("ALTER TABLE %s ADD m map<text, int>");
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        execute("INSERT INTO %s (id, a, b) VALUES (1, 5, 1) USING TIMESTAMP 1");
+        execute("UPDATE %s USING TIMESTAMP 1 SET m['x'] = 5 WHERE id = 1");
+        execute("INSERT INTO %s (id, a, b) VALUES (2, 5, 2)");
+        execute("UPDATE %s SET m['x'] = 5 WHERE id = 2");
+        CheckedFunction check = () -> {
+            assertRowsIgnoringOrder(execute("SELECT id, a, b, m FROM %s"), row(1, null, 1, null), row(2, 5, 2, map("x", 5)));
+            for (String path : new String[]{ "a", "m", "m.x" })
+            {
+                assertRows(search("{\"filter\": {\"" + path + "\": {\"$exists\": false}}}"), row(1));
+                assertRows(search("{\"filter\": {\"" + path + "\": {\"$exists\": true}}}"), row(2));
+            }
+            assertRows(search("{\"filter\": {\"a\": 5}}"), row(2));
+            assertRows(search("{\"sort\": {\"a\": 1}}"), row(1), row(2));
+            assertRows(search("{\"sort\": {\"a\": -1}}"), row(2), row(1));
+        };
+        beforeAndAfterFlush(check);
+        execute("UPDATE %s USING TIMESTAMP 1 SET a = 6 WHERE id = 3");
+        beforeAndAfterFlush(check);
+        compact();
+        check.apply();
+    }
+
+    /**
      * What a restart does with a damaged list, and what is left of them after a drop.
      */
     @Test

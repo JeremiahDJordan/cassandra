@@ -63,6 +63,7 @@ import org.apache.cassandra.index.json.text.KeyCount;
 import org.apache.cassandra.index.json.text.TextPaths;
 import org.apache.cassandra.index.sai.disk.json.PreparedDocument;
 import org.apache.cassandra.schema.ColumnMetadata;
+import org.apache.cassandra.schema.DroppedColumn;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.MurmurHash;
 
@@ -187,8 +188,16 @@ final class RowDocuments implements DocumentSource
     {
         // a row of a trie is made anew each time that it is gone through
         List<ColumnData> data = new ArrayList<>();
+        Map<ByteBuffer, DroppedColumn> droppedColumns = columns().table.droppedColumns;
         for (ColumnData ofColumn : row)
-            data.add(ofColumn);
+        {
+            // a column that was added again: reads leave out what was written before the drop, and so do those of sstables
+            DroppedColumn dropped = droppedColumns.get(ofColumn.column().name.bytes);
+            ColumnData left = dropped == null ? ofColumn : ofColumn.purgeDataOlderThan(dropped.droppedTime + 1);
+            boolean isEmpty = left == null || left instanceof ComplexColumnData && !((ComplexColumnData) left).hasCells() && ((ComplexColumnData) left).complexDeletion().isLive();
+            if (!isEmpty)
+                data.add(left);
+        }
         return data.isEmpty() && row.primaryKeyLivenessInfo().isEmpty() ? null : new Document(key, row, data, !row.deletion().isLive() || !ofPartition.isLive());
     }
 
