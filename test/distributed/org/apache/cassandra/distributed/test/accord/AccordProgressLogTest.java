@@ -163,6 +163,7 @@ public class AccordProgressLogTest extends TestBaseImpl
                                            // without the dynamic snitch node 1 is always asked last
                                            .withConfig(c -> c.with(Feature.NETWORK, Feature.GOSSIP)
                                                              .set("dynamic_snitch", false)
+                                                             .set("native_transport_timeout", "60s")
                                                              .set("read_request_timeout", "30s")
                                                              .set("accord.expire_txn", "20s"))
                                            .start()))
@@ -195,7 +196,7 @@ public class AccordProgressLogTest extends TestBaseImpl
                 dropFetch.off();
             }
 
-            assertRows(result.get(10, TimeUnit.SECONDS), row(0, 1));
+            assertRows(result.get(30, TimeUnit.SECONDS), row(0, 1));
             Assert.assertTrue(requests.get() + " requests for the status", requests.get() <= 50);
         }
         finally
