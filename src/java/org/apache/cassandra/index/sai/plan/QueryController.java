@@ -654,7 +654,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
             if (canFallBackToFilterThenSort()
                 && optimizerOptions.hybridSortOrder() == OptimizerOptions.HybridSortOrder.AUTO
                 && !hasPartitionKeys(origPlan)
-                && hasCompleteOrderIndex(orderer)
+                && hasCompleteLiteralIndex(orderer.context)
                 && !(command instanceof SinglePartitionReadCommand))
             {
                 Plan.RowsIteration sortThenFilter = origPlan.withSortThenFilter();
@@ -1054,6 +1054,55 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
             }
         }
         return true;
+    }
+
+    /**
+     * Whether a literal index is known to have omitted rows (oversized/unindexed memtable terms, failed writes,
+     * unindexed empty values, or post-ED SSTable segments whose term count does not match their row count).
+     * Unlike {@link #hasCompleteLiteralIndex(IndexContext)}, legacy pre-ED SSTables without term-count metadata
+     * and empty indexes are not treated as incomplete so automatic leaf removal preserves ordered text scans there.
+     */
+    private boolean hasKnownIncompleteLiteralIndex(IndexContext context)
+    {
+        if (!context.isLiteral())
+            return false;
+        if (TypeUtil.skipsEmptyValue(context.getValidator()))
+            return true;
+
+        QueryView view = orderer != null && context.equals(orderer.context)
+                         ? getOrderingQueryView()
+                         : getQueryView(context);
+        for (MemtableIndex index : view.memtableIndexes)
+        {
+            if (index instanceof TrieMemtableIndex)
+            {
+                TrieMemtableIndex trie = (TrieMemtableIndex) index;
+                if (trie.hasSkippedTerms() || trie.hasUnindexedValues())
+                    return true;
+            }
+            else if (index instanceof CompactTextMemtableIndex)
+            {
+                CompactTextMemtableIndex compact = (CompactTextMemtableIndex) index;
+                if (compact.hasSkippedTerms() || compact.hasFailedWrite())
+                    return true;
+            }
+        }
+        for (SSTableIndex index : view.sstableIndexes)
+        {
+            if (!index.getVersion().onOrAfter(Version.ED) || index.isEmpty())
+                continue;
+            List<Segment> segments = index.getSegments();
+            for (int i = 0; i < segments.size(); i++)
+            {
+                Segment segment = segments.get(i);
+                if (!V10LiteralIndexSearcher.hasCompletePostings(context, segment.metadata))
+                    return true;
+                IndexSearcher searcher = segment.getIndexSearcher();
+                if (searcher instanceof V10LiteralIndexSearcher && !((V10LiteralIndexSearcher) searcher).hasCompletePostings())
+                    return true;
+            }
+        }
+        return false;
     }
 
     private boolean hasCompleteWhereIndexes(Plan.KeysSort keysSort)
@@ -2665,7 +2714,9 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
             case PREFIX:
             case AUTOMATON:
             case GEO:
-                if (indexFeatureSet.hasTermsHistogram() && optimizerOptions.useTermStatistics())
+                if (optimizerOptions.useTermStatistics()
+                    && (indexFeatureSet.hasTermsHistogram()
+                        || getQueryView(predicate.context).forScope(scope).sstableIndexes.isEmpty()))
                     return estimateMatchingRowCountUsingHistograms(predicate, scope);
                 if (isPrefixlessAutomaton(predicate))
                 {
@@ -2798,8 +2849,8 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
      */
     private long estimateMatchingRowCountUsingHistograms(Expression predicate, Plan.DataScope scope)
     {
-        assert indexFeatureSet.hasTermsHistogram();
         QueryView queryView = getQueryView(predicate.context).forScope(scope);
+        assert indexFeatureSet.hasTermsHistogram() || queryView.sstableIndexes.isEmpty();
 
         long rowCount = 0;
         for (Expression range : predicate.searchedRanges())
@@ -3036,7 +3087,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
             return true;
         if (ordering == orderer && cachedCompleteOrderIndex != null)
             return cachedCompleteOrderIndex;
-        boolean complete = !queryViewsClosed && hasCompleteLiteralIndex(ordering.context);
+        boolean complete = !queryViewsClosed && !hasKnownIncompleteLiteralIndex(ordering.context);
         if (ordering == orderer)
             cachedCompleteOrderIndex = complete;
         return complete;

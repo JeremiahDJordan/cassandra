@@ -1415,7 +1415,7 @@ public class BM25Test extends SAITester
         // Verify hybrid queries
 
         assertThatPlanFor("SELECT c FROM %s WHERE n = 1 ORDER BY s BM25 OF 'apple' LIMIT 5", row(0), row(1), row(2))
-                .uses(Plan.NumericIndexScan.class, Plan.LiteralIndexScan.class);
+                .uses(Plan.Bm25IndexScan.class);
         assertThatPlanFor("SELECT c FROM %s WHERE n = 1 ORDER BY s BM25 OF 'orange' LIMIT 5", row(3), row(4), row(5), row(6), row(7))
                 .uses(Plan.Bm25IndexScan.class);
         assertThatPlanFor("SELECT c FROM %s WHERE n = 1 ORDER BY s BM25 OF 'banana' LIMIT 5")
@@ -1433,7 +1433,7 @@ public class BM25Test extends SAITester
         assertThatPlanFor("SELECT c FROM %s WHERE n = -1 ORDER BY s BM25 OF 'banana' LIMIT 5")
                 .uses(Plan.NumericIndexScan.class);
 
-        // Verify index hints with a hybrid query that would use filter-then-sort with the BM25 term scan without hints
+        // Verify index hints with a hybrid query that would use the sort-then-filter index without hints
 
         assertThatPlanFor("SELECT c FROM %s WHERE n = 1 ORDER BY s BM25 OF 'apple' LIMIT 5 WITH included_indexes = {" + numericIndex + '}',
                           row(0), row(1), row(2))
@@ -1489,10 +1489,9 @@ public class BM25Test extends SAITester
         for (int c = 10; c < 2000; c++)
             execute("INSERT INTO %s (k, c, a, b, s) VALUES (0, ?, 1, 1, 'orange')", c);
 
-        // The BM25 term scan narrows a WHERE intersection that doesn't match every row, so filter-then-sort is chosen even
-        // when the BM25 orderer is more selective
+        // When the BM25 orderer is more selective than the WHERE intersection, sort-then-filter (Bm25IndexScan) is chosen
         assertThatPlanFor("SELECT c FROM %s WHERE a = 1 AND b = 1 ORDER BY s BM25 OF 'apple' LIMIT 1")
-                .uses(Plan.NumericIndexScan.class, Plan.LiteralIndexScan.class);
+                .uses(Plan.Bm25IndexScan.class);
 
         // When the WHERE filters combined with the BM25 term are more selective than the BM25 orderer alone,
         // filter-then-sort is chosen and the BM25 term scan is included in the intersection.

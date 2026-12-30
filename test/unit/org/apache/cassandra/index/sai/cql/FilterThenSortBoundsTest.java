@@ -617,6 +617,23 @@ public class FilterThenSortBoundsTest extends SAITester
     @Test
     public void testNoSinglePredicateOrderedScanWithOversizedLiteral() throws Throwable
     {
+        String query = "SELECT pk, ck FROM %s WHERE tag = 'x' ORDER BY title LIMIT 1";
+
+        // When the literal ordering index is complete (including legacy pre-ED SSTables without known skipped terms),
+        // the query chooses the ordered scan both before and after flush.
+        createTable("CREATE TABLE %s (pk int, ck int, tag text, title text, PRIMARY KEY (pk, ck))");
+        createIndex("CREATE CUSTOM INDEX ON %s(tag) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex'");
+        for (int i = 0; i < 3000; i++)
+            execute("INSERT INTO %s (pk, ck, tag, title) VALUES (?, ?, ?, ?)",
+                    i / 1500, i % 1500, i < 1500 ? "x" : "y", String.format("b_%04d", i));
+
+        beforeAndAfterFlush(() -> assertSwitch(true, query, row(0, 0)));
+
+        // When an oversized literal value is skipped, automatic leaf removal keeps KeysSort (both in memtable and
+        // on format >= ED SSTables which record exact term counts) so the oversized row is still returned.
+        if (!Version.current(KEYSPACE).onOrAfter(Version.ED))
+            SAIUtil.setCurrentVersion(Version.ED);
         createTable("CREATE TABLE %s (pk int, ck int, tag text, title text, PRIMARY KEY (pk, ck))");
         createIndex("CREATE CUSTOM INDEX ON %s(tag) USING 'StorageAttachedIndex'");
         createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex'");
@@ -630,21 +647,7 @@ public class FilterThenSortBoundsTest extends SAITester
                     i / 1500, i % 1500, tag, title);
         }
 
-        String query = "SELECT pk, ck FROM %s WHERE tag = 'x' ORDER BY title LIMIT 1";
         beforeAndAfterFlush(() -> assertSwitch(false, query, row(0, 100)));
-
-        // When the literal ordering index is complete (format >= ED records term counts on disk),
-        // the same query still chooses the ordered scan both before and after flush.
-        if (!Version.current(KEYSPACE).onOrAfter(Version.ED))
-            SAIUtil.setCurrentVersion(Version.ED);
-        createTable("CREATE TABLE %s (pk int, ck int, tag text, title text, PRIMARY KEY (pk, ck))");
-        createIndex("CREATE CUSTOM INDEX ON %s(tag) USING 'StorageAttachedIndex'");
-        createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex'");
-        for (int i = 0; i < 3000; i++)
-            execute("INSERT INTO %s (pk, ck, tag, title) VALUES (?, ?, ?, ?)",
-                    i / 1500, i % 1500, i < 1500 ? "x" : "y", String.format("b_%04d", i));
-
-        beforeAndAfterFlush(() -> assertSwitch(true, query, row(0, 0)));
     }
 
     @Test

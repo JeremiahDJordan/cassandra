@@ -1194,10 +1194,10 @@ abstract public class Plan
             // In the future we probably will need to take more index metrics into account
             // (e.g. number of distinct values).
 
-            // there are no sstables when all the data is in memtables, avoid dividing by zero and getting NaN costs
-            double keysPerSSTable = factory.tableMetrics.sstables == 0
-                                    ? 0.0
-                                    : (double) matchingKeysCount / factory.tableMetrics.sstables;
+            // Even when sstables == 0, data lives in at least one memtable index whose skipTo still
+            // traverses its in-memory structure and is not free.
+            int indexUnits = max(1, factory.tableMetrics.sstables);
+            double keysPerUnit = (double) matchingKeysCount / indexUnits;
 
             double skipCostFactor;
             double postingsCountFactor;
@@ -1229,7 +1229,7 @@ abstract public class Plan
 
             // divide by exponent so the derivative at 1.0 equals postingsCountFactor
             double dKeys = postingsCountFactor / postingsCountExponent;
-            double postingsCountPenalty = dKeys * Math.pow(keysPerSSTable, postingsCountExponent);
+            double postingsCountPenalty = dKeys * Math.pow(keysPerUnit, postingsCountExponent);
 
             // divide by exponent so the derivative at 1.0 equals skipDistanceFactor
             double dPostings = skipDistanceFactor / skipDistanceExponent;
@@ -1238,7 +1238,7 @@ abstract public class Plan
             return skipCostFactor
                    * (1.0 + distancePenalty)
                    * (1.0 + postingsCountPenalty)
-                   * factory.tableMetrics.sstables;
+                   * indexUnits;
         }
 
         @Override

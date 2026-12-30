@@ -1503,6 +1503,16 @@ public class PlanTest
         assertTrue(second.costPerKey() > SAI_KEY_COST);
         assertNotEquals(Plan.Access.sequential(100), Plan.Access.sequential(100).forceSkip());
 
+        // Memtable-only tables (sstables == 0) still pay non-zero skip cost so 99.8% common clauses are pruned.
+        Plan.TableMetrics memtable1k = new Plan.TableMetrics(1_000, 3, 64, 0);
+        Plan.Factory memFactory = new Plan.Factory(KEYSPACE, memtable1k, new CostEstimator(memtable1k), IndexHints.NONE);
+        Plan.KeysIteration memInter = memFactory.intersection(Lists.newArrayList(memFactory.indexScan(litA, 2),
+                                                                                 memFactory.indexScan(litB, 998)));
+        Plan.LiteralIndexScan memSecond = (Plan.LiteralIndexScan) memInter.subplans().get(1);
+        assertTrue(memSecond.costPerKey() > SAI_KEY_COST);
+        Plan.RowsIteration memOpt = memFactory.recheckFilter(rowFilter12, memFactory.fetch(memInter)).optimize();
+        assertEquals(1, memOpt.nodesOfType(Plan.IndexScan.class).size());
+
         // Conjunctive BM25 KeysSort preserves BM25 selectivity whether term leaves are present, partially dropped, or absent.
         Plan.TableMetrics table520k = new Plan.TableMetrics(520_000, 10, 300, 13);
         Orderer andOrderer = bm25Orderer("body_idx", 2, 2);
