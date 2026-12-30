@@ -16,6 +16,8 @@
 
 package org.apache.cassandra.index.sai.disk.vector;
 
+import javax.annotation.Nullable;
+
 import com.google.common.annotations.VisibleForTesting;
 
 import io.github.jbellis.jvector.management.GraphIndexBuilderConfig;
@@ -32,7 +34,11 @@ public class JVectorVersionUtil
 
     /** Whether to fuse quantized vectors into the graph when writing indexes, assuming all other conditions are met. */
     public static volatile boolean ENABLE_FUSED = CassandraRelevantProperties.SAI_VECTOR_ENABLE_FUSED.getBoolean();
-    public static volatile boolean ENABLE_NVQ = CassandraRelevantProperties.SAI_VECTOR_ENABLE_NVQ.getBoolean();
+    /** Whether to write NVQ vectors in the versions that support them, or null to write them from JA on. */
+    @Nullable
+    public static volatile Boolean ENABLE_NVQ = CassandraRelevantProperties.SAI_VECTOR_ENABLE_NVQ.isPresent()
+                                                ? CassandraRelevantProperties.SAI_VECTOR_ENABLE_NVQ.getBoolean()
+                                                : null;
     public static volatile boolean FLUSH_ENABLE_NVQ = CassandraRelevantProperties.SAI_VECTOR_FLUSH_ENABLE_NVQ.getBoolean();
     public static final int NUM_SUB_VECTORS = CassandraRelevantProperties.SAI_VECTOR_NVQ_NUM_SUB_VECTORS.getInt();
 
@@ -76,7 +82,10 @@ public class JVectorVersionUtil
      */
     public static boolean shouldWriteNVQ(int dimension, Version version)
     {
-        return ENABLE_NVQ && versionSupportsNVQ(version) && 4 + 28 * NUM_SUB_VECTORS + dimension < 4 * dimension;
+        Boolean enabled = ENABLE_NVQ;
+        if (enabled == null)
+            enabled = version.onOrAfter(Version.JA);
+        return enabled && versionSupportsNVQ(version) && 4 + 28 * NUM_SUB_VECTORS + dimension < 4 * dimension;
     }
 
     public static boolean versionSupportsNVQ(Version version)

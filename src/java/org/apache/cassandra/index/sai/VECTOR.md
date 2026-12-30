@@ -37,8 +37,8 @@ The following options can be specified when creating a SAI vector index:
 size, set `quantized_bytes`.
 
 An ANN query on a compressed segment first finds more candidates than `LIMIT` using the compressed vectors. It then
-reranks the candidates with full vectors and returns the best `LIMIT`. The number of candidates is `LIMIT` × a base
-× the overquery factor:
+reranks the candidates with full vectors, or with the NVQ vectors of a segment that has them, and returns the best
+`LIMIT`. The number of candidates is `LIMIT` × a base × the overquery factor:
 
 - The base depends on `LIMIT`: about 4.3 at `LIMIT` 10 and 2.0 at `LIMIT` 100.
 - If the segment uses the code size that `source_model` sets (the default), the overquery factor is that model's

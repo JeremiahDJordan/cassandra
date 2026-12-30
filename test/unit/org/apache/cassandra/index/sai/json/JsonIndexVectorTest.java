@@ -78,7 +78,6 @@ import static org.assertj.core.api.Assertions.within;
  */
 public class JsonIndexVectorTest extends JsonCQLTester
 {
-    private static final int DIMENSION = 32;
     private static final String TEXT_AND_PATTERNS = " WITH OPTIONS = {'text_paths': 'text', 'index_analyzer': 'standard', 'pattern_paths': 'text'}";
 
     private static final class Chunk
@@ -107,6 +106,7 @@ public class JsonIndexVectorTest extends JsonCQLTester
     private final Map<String, Chunk> model = new TreeMap<>();
     private String index;
     private String vectorIndex;
+    private int dimension = 16;
 
     private void createTableWithIndexes(String similarity)
     {
@@ -115,7 +115,7 @@ public class JsonIndexVectorTest extends JsonCQLTester
 
     private void createTableWithIndexes(String similarity, String options)
     {
-        createTable("CREATE TABLE %s (id text PRIMARY KEY, doc text, embedding vector<float, " + DIMENSION + ">, note text)");
+        createTable("CREATE TABLE %s (id text PRIMARY KEY, doc text, embedding vector<float, " + dimension + ">, note text)");
         disableCompaction();
         createJsonIndex(options);
         vectorIndex = createIndex("CREATE CUSTOM INDEX ON %s (embedding) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function': '" + similarity + "'}");
@@ -129,8 +129,8 @@ public class JsonIndexVectorTest extends JsonCQLTester
 
     private float[] randomVector()
     {
-        float[] vector = new float[DIMENSION];
-        for (int i = 0; i < DIMENSION; i++)
+        float[] vector = new float[dimension];
+        for (int i = 0; i < dimension; i++)
             vector[i] = (float) random.nextGaussian();
         return vector;
     }
@@ -798,16 +798,16 @@ public class JsonIndexVectorTest extends JsonCQLTester
     {
         createTable("CREATE TABLE %s (id text PRIMARY KEY, doc text, note text)");
         createJsonIndex("");
-        String array = randomArray(DIMENSION);
+        String array = randomArray(dimension);
         assertInvalidMessage("needs a column of type vector<float, n>", query("id", null, array, 5));
 
-        execute("ALTER TABLE %s ADD embedding vector<float, " + DIMENSION + '>');
+        execute("ALTER TABLE %s ADD embedding vector<float, " + dimension + '>');
         assertInvalidMessage("needs a StorageAttachedIndex", query("id", null, array, 5));
         createIndex("CREATE CUSTOM INDEX ON %s (embedding) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function': 'cosine'}");
         assertInvalidMessage("SAI based ORDER BY clause requires a LIMIT that is not greater than 1000. LIMIT was NO LIMIT", query("id", null, array, 0));
         assertInvalidMessage("SAI based ORDER BY clause requires a LIMIT that is not greater than 1000. LIMIT was 1001", query("id", null, array, 1001));
         assertInvalidMessage("$vector has 3 numbers, but the vectors in column embedding have 16", query("id", null, "[1, 2, 3]", 5));
-        assertInvalidMessage("near-zero vectors", query("id", null, '[' + String.join(", ", Collections.nCopies(DIMENSION, "0")) + ']', 5));
+        assertInvalidMessage("near-zero vectors", query("id", null, '[' + String.join(", ", Collections.nCopies(dimension, "0")) + ']', 5));
         assertInvalidMessage("Not a number", query("id", null, "[1, \"a\"]", 5));
         assertInvalidMessage("Neither an array of numbers", query("id", null, "1", 5));
         assertInvalidMessage("Neither an array of numbers", query("id", null, "[]", 5));
@@ -867,7 +867,7 @@ public class JsonIndexVectorTest extends JsonCQLTester
     @Test
     public void testNamedColumn()
     {
-        createTable("CREATE TABLE %s (id text PRIMARY KEY, doc text, embedding vector<float, " + DIMENSION + ">, other vector<float, 2>)");
+        createTable("CREATE TABLE %s (id text PRIMARY KEY, doc text, embedding vector<float, " + dimension + ">, other vector<float, 2>)");
         createJsonIndex(" WITH OPTIONS = {'vector_column': 'other'}");
         createIndex("CREATE CUSTOM INDEX ON %s (embedding) USING 'StorageAttachedIndex'");
         createIndex("CREATE CUSTOM INDEX ON %s (other) USING 'StorageAttachedIndex'");
@@ -883,7 +883,7 @@ public class JsonIndexVectorTest extends JsonCQLTester
         execute("UPDATE %s SET doc = '{}' WHERE id = 'c'");
         for (int i = 0; i < 2; i++)
         {
-            assertThat(ids(executeNet(withOrderBy(query("id", null, randomArray(DIMENSION), 5), "embedding")))).containsExactlyInAnyOrder("a", "c");
+            assertThat(ids(executeNet(withOrderBy(query("id", null, randomArray(dimension), 5), "embedding")))).containsExactlyInAnyOrder("a", "c");
             assertThat(ids(executeNet(withOrderBy(statement, "other")))).containsExactly("b", "a");
             flush();
         }
@@ -944,7 +944,7 @@ public class JsonIndexVectorTest extends JsonCQLTester
         assertInvalidMessage("Unsupported null value for column " + index, select + 5, null, cqlVector(query));
         assertInvalidMessage("Unsupported null value for column embedding", select + 5, filter, null);
         assertInvalidMessage("Unsupported unset value for column embedding", select + 5, filter, unset());
-        assertInvalidMessage("near-zero vectors", select + 5, filter, cqlVector(new float[DIMENSION]));
+        assertInvalidMessage("near-zero vectors", select + 5, filter, cqlVector(new float[dimension]));
         assertInvalidMessage("SAI based ORDER BY clause requires a LIMIT that is not greater than 1000. LIMIT was 1001", select + 1001, filter, cqlVector(query));
         assertInvalidMessage("SAI based ORDER BY clause requires a LIMIT that is not greater than 1000. LIMIT was NO LIMIT", select.replace(" LIMIT ", ""), filter, cqlVector(query));
         assertThat(execute(select + 5, " ".repeat(65_499) + "{}", cqlVector(query))).hasSize(5);
@@ -989,19 +989,19 @@ public class JsonIndexVectorTest extends JsonCQLTester
         float[] vector = randomVector();
         double product = 0;
         double ofQuery = 0;
-        for (int i = 0; i < DIMENSION; i++)
+        for (int i = 0; i < dimension; i++)
         {
             product += (double) vector[i] * query[i];
             ofQuery += (double) query[i] * query[i];
         }
         double squares = 0;
-        for (int i = 0; i < DIMENSION; i++)
+        for (int i = 0; i < dimension; i++)
         {
             vector[i] -= (float) (product / ofQuery * query[i]);
             squares += (double) vector[i] * vector[i];
         }
         double part = 1 + 0.00002 * step;
-        for (int i = 0; i < DIMENSION; i++)
+        for (int i = 0; i < dimension; i++)
             vector[i] = (float) (vector[i] / Math.sqrt(squares) + part * query[i] / Math.sqrt(ofQuery));
         return vector;
     }
@@ -1012,6 +1012,8 @@ public class JsonIndexVectorTest extends JsonCQLTester
     @Test
     public void testNarrowFilterWithNVQ()
     {
+        // shorter vectors are written in full
+        dimension = 32;
         SAIUtil.setEnableNVQ(true);
         try
         {
@@ -1047,7 +1049,7 @@ public class JsonIndexVectorTest extends JsonCQLTester
         }
         finally
         {
-            SAIUtil.setEnableNVQ(false);
+            SAIUtil.setEnableNVQ(null);
         }
     }
 
@@ -1061,8 +1063,8 @@ public class JsonIndexVectorTest extends JsonCQLTester
         {
             createTableWithIndexes("cosine");
             float[] query = randomVector();
-            float[] opposite = new float[DIMENSION];
-            for (int i = 0; i < DIMENSION; i++)
+            float[] opposite = new float[dimension];
+            for (int i = 0; i < dimension; i++)
                 opposite[i] = -query[i];
             for (int i = 0; i < replaced; i++)
                 insert("replaced" + i, 1, 1, near(query, 0.01, random));
@@ -1115,7 +1117,7 @@ public class JsonIndexVectorTest extends JsonCQLTester
 
     private void createTableOfPartitions()
     {
-        createTable("CREATE TABLE %s (tenant int, chunk decimal, doc text, embedding vector<float, " + DIMENSION + ">, PRIMARY KEY (tenant, chunk)) WITH CLUSTERING ORDER BY (chunk DESC)");
+        createTable("CREATE TABLE %s (tenant int, chunk decimal, doc text, embedding vector<float, " + dimension + ">, PRIMARY KEY (tenant, chunk)) WITH CLUSTERING ORDER BY (chunk DESC)");
         disableCompaction();
         createJsonIndex("");
         vectorIndex = createIndex("CREATE CUSTOM INDEX ON %s (embedding) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function': 'cosine'}");
@@ -1418,8 +1420,8 @@ public class JsonIndexVectorTest extends JsonCQLTester
     {
         createTableWithIndexes("cosine");
         float[] query = randomVector();
-        float[] opposite = new float[DIMENSION];
-        for (int i = 0; i < DIMENSION; i++)
+        float[] opposite = new float[dimension];
+        for (int i = 0; i < dimension; i++)
             opposite[i] = -query[i];
         for (int i = 0; i < 1000; i++)
             insert("c" + i, i % 2, i, near(i % 200 == 7 ? opposite : query, 0.1, random));
@@ -1556,9 +1558,9 @@ public class JsonIndexVectorTest extends JsonCQLTester
             Random random = new Random(3);
             createTableWithIndexes("euclidean");
             for (int j = 0; j < 3000; j++)
-                insert("c" + j, 1, 1, scaled(near(new float[DIMENSION], 1, random), i == 0 ? 1 : 1000));
+                insert("c" + j, 1, 1, scaled(near(new float[dimension], 1, random), i == 0 ? 1 : 1000));
             flush();
-            float[] query = scaled(near(new float[DIMENSION], 1, random), i == 0 ? 1 : 1000);
+            float[] query = scaled(near(new float[dimension], 1, random), i == 0 ? 1 : 1000);
             comparisons[i] = comparedVectors(query("id", null, binary(query), 50), 50);
         }
         assertThat((double) comparisons[1] / comparisons[0]).isBetween(0.8, 1.25);

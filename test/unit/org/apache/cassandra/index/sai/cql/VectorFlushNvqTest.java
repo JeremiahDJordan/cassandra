@@ -36,6 +36,7 @@ import org.apache.cassandra.index.sai.SAIUtil;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.v2.V2VectorIndexSearcher;
+import org.apache.cassandra.index.sai.disk.vector.JVectorVersionUtil;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -56,7 +57,7 @@ public class VectorFlushNvqTest extends VectorTester
     /** A shared offset, so vectors are far from zero and the NVQ mean matters. */
     private final float[] offset = new float[DIMENSION];
 
-    private boolean previousEnableNvq;
+    private Boolean previousEnableNvq;
     private boolean previousFlushEnableNvq;
 
     private static final class Key
@@ -91,7 +92,7 @@ public class VectorFlushNvqTest extends VectorTester
     @Before
     public void setUpFlushNvq()
     {
-        previousEnableNvq = CassandraRelevantProperties.SAI_VECTOR_ENABLE_NVQ.getBoolean();
+        previousEnableNvq = JVectorVersionUtil.ENABLE_NVQ;
         previousFlushEnableNvq = CassandraRelevantProperties.SAI_VECTOR_FLUSH_ENABLE_NVQ.getBoolean();
         // search the graph, never brute force
         setMaxBruteForceRows(0);
@@ -287,10 +288,11 @@ public class VectorFlushNvqTest extends VectorTester
     public void testFlushedWithoutNvqUnlessEnabledForFlush()
     {
         assertFlushWritesNoNvq(true, false);
+        assertFlushWritesNoNvq(null, false);
         assertFlushWritesNoNvq(false, true);
     }
 
-    private void assertFlushWritesNoNvq(boolean enableNvq, boolean flushEnableNvq)
+    private void assertFlushWritesNoNvq(Boolean enableNvq, boolean flushEnableNvq)
     {
         SAIUtil.setEnableNVQ(enableNvq);
         SAIUtil.setEnableFlushNVQ(flushEnableNvq);

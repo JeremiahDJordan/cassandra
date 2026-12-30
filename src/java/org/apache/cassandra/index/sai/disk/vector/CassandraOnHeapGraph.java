@@ -751,8 +751,8 @@ public class CassandraOnHeapGraph<T> implements Accountable
     }
 
     /**
-     * Whether this graph writes NVQ to components of {@code version}: compaction and index builds when NVQ is enabled,
-     * memtable flushes only when it is enabled for them too, and only in versions that support NVQ.
+     * Whether this graph writes NVQ to components of {@code version}: compaction and index builds as
+     * {@link JVectorVersionUtil#shouldWriteNVQ} says, memtable flushes only when NVQ is enabled for them too.
      */
     private boolean writesNvq(Version version)
     {

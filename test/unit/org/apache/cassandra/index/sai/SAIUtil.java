@@ -21,6 +21,7 @@ package org.apache.cassandra.index.sai;
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
 import java.util.Map;
+import javax.annotation.Nullable;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.cql3.CQLTester;
@@ -121,22 +122,10 @@ public class SAIUtil
         }
     }
 
-    public static void setEnableNVQ(boolean enableNVQ)
+    /** Sets whether to write NVQ vectors, or null for the default of the index format. */
+    public static void setEnableNVQ(@Nullable Boolean enableNVQ)
     {
-        try
-        {
-            CassandraRelevantProperties.SAI_VECTOR_ENABLE_NVQ.setBoolean(enableNVQ);
-            Field field = JVectorVersionUtil.class.getDeclaredField("ENABLE_NVQ");
-            field.setAccessible(true);
-            Field modifiersField = ReflectionUtils.getField(Field.class, "modifiers");
-            modifiersField.setAccessible(true);
-            modifiersField.setInt(field, field.getModifiers() & ~Modifier.FINAL);
-            field.set(null, enableNVQ);
-        }
-        catch (Exception e)
-        {
-            throw new RuntimeException(e);
-        }
+        JVectorVersionUtil.ENABLE_NVQ = enableNVQ;
     }
 
     public static void setEnableFlushNVQ(boolean enableFlushNVQ)
