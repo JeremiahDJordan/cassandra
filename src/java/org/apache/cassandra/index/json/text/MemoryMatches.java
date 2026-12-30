@@ -20,6 +20,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import javax.annotation.Nullable;
 
 /**
  * The rows in memory that match a query, without a score.
@@ -30,6 +31,12 @@ final class MemoryMatches implements RowIterator
     private final boolean isAll;
     private final int minWords;
     private final MemoryWord.Steps steps;
+    /** {@code null} if the rows need only the words. */
+    @Nullable
+    private final TextPhrase.Positions positions;
+    /** Those of the phrase in its order, {@code null} without one. */
+    @Nullable
+    private final List<MemoryWord> places;
     private int row = -1;
 
     MemoryMatches(MemoryText text, TextQuery query, SearchLimit work) throws IOException
@@ -43,11 +50,15 @@ final class MemoryMatches implements RowIterator
         for (int next = 0; next < query.words().size(); )
         {
             MemoryWord rowsOfWord = new MemoryWord(text, rows, null, false, SearchSteps.ENTRY_OF_SEVERAL, steps);
+            if (query.phrase() != null)
+                rowsOfWord.readByRow();
             do
                 addTerms(text, query, query.words().get(next++), rowsOfWord, held);
             while (next < query.words().size() && query.words().get(next).isAlternative());
             words.add(rowsOfWord);
         }
+        positions = query.phrase() == null ? null : query.phrase().new Positions(held);
+        places = positions == null ? null : new ArrayList<>(words);
         words.sort(Comparator.comparingLong(MemoryWord::expectedRows));
     }
 
@@ -62,18 +73,28 @@ final class MemoryMatches implements RowIterator
     }
 
     @Override
-    public int next()
+    public int next() throws IOException
     {
         return advance(row + 1);
     }
 
     @Override
-    public int advance(int target)
+    public int advance(int target) throws IOException
     {
         if (row != END)
             row = MemoryWord.advance(words, isAll, minWords, target);
+        while (positions != null && row != END && !hasPhrase())
+            row = MemoryWord.advance(words, isAll, minWords, row + 1);
         if (row == END)
             steps.spend();
         return row;
+    }
+
+    private boolean hasPhrase() throws IOException
+    {
+        positions.startRow();
+        for (int i = 0; i < places.size(); i++)
+            places.get(i).addPositions(positions, i);
+        return positions.havePhrase();
     }
 }

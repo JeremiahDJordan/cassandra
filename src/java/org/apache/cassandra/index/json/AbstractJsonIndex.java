@@ -111,6 +111,11 @@ public abstract class AbstractJsonIndex implements Index
     public static final String SOURCES_OPTION = "sources";
     /** Those of the text paths that are also searched with what somebody has typed so far. */
     public static final String TYPING_PATHS_OPTION = "typing_paths";
+    /**
+     * Those of the text paths whose words are kept with their positions, so that a search for a phrase reads no documents. All that have the text at their own place if the
+     * option isn't there, and none if it is empty.
+     */
+    public static final String PHRASE_PATHS_OPTION = "phrase_paths";
 
     private static final String DELETED_ROW_IN_UPDATE_ERROR = "A batch can't delete a range or a partition and write a row in it, unless the row has a later timestamp";
 
@@ -175,6 +180,7 @@ public abstract class AbstractJsonIndex implements Index
         unknown.remove(PATTERN_PATHS_OPTION);
         unknown.remove(TEXT_PATHS_OPTION);
         unknown.remove(TYPING_PATHS_OPTION);
+        unknown.remove(PHRASE_PATHS_OPTION);
         unknown.remove(VECTOR_COLUMN_OPTION);
         unknown.remove(LuceneAnalyzer.INDEX_ANALYZER);
         unknown.remove(LuceneAnalyzer.QUERY_ANALYZER);
@@ -351,6 +357,24 @@ public abstract class AbstractJsonIndex implements Index
         return sources;
     }
 
+    /**
+     * @param collecting the paths that have the texts of others, which would be kept with their positions twice
+     */
+    private static List<String> phrasePaths(Map<String, String> options, List<String> textPaths, Set<String> collecting)
+    {
+        String option = options.get(PHRASE_PATHS_OPTION);
+        if (option == null)
+        {
+            List<String> all = new ArrayList<>(textPaths);
+            all.removeAll(collecting);
+            return all;
+        }
+        List<String> paths = option.trim().isEmpty() ? Collections.emptyList() : paths(options, PHRASE_PATHS_OPTION);
+        if (!textPaths.containsAll(paths))
+            throw new InvalidRequestException("The paths in " + PHRASE_PATHS_OPTION + " must be in " + TEXT_PATHS_OPTION + ": " + option);
+        return paths;
+    }
+
     private static TextPaths textPaths(Map<String, String> options)
     {
         List<String> paths = paths(options, TEXT_PATHS_OPTION);
@@ -376,12 +400,14 @@ public abstract class AbstractJsonIndex implements Index
             throw new InvalidRequestException("The paths in " + TYPING_PATHS_OPTION + " must be in " + TEXT_PATHS_OPTION + ": " + options.get(TYPING_PATHS_OPTION));
 
         Map<String, String> sources = optionsOfPaths(options, SOURCES_OPTION, paths);
+        List<String> phrasePaths = phrasePaths(options, paths, sources.keySet());
         List<TextPaths.Definition> definitions = new ArrayList<>(paths.size());
         for (String path : paths)
         {
             // the default for queries goes with the default for documents
             String ofQueries = queryAnalyzers.getOrDefault(path, indexAnalyzers.containsKey(path) ? null : queryAnalyzer);
-            definitions.add(new TextPaths.Definition(path, indexAnalyzers.getOrDefault(path, indexAnalyzer), ofQueries, typingPaths.contains(path), sources(path, sources, typingPaths)));
+            TextPaths.Definition definition = new TextPaths.Definition(path, indexAnalyzers.getOrDefault(path, indexAnalyzer), ofQueries, typingPaths.contains(path), sources(path, sources, typingPaths));
+            definitions.add(phrasePaths.contains(path) ? definition.withPositions() : definition);
         }
         TextPaths textPaths = new TextPaths(definitions);
         if (textPaths.size() > MAX_TEXT_FIELDS)

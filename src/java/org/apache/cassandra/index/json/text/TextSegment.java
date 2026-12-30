@@ -18,6 +18,7 @@ package org.apache.cassandra.index.json.text;
 import java.io.Closeable;
 import java.io.EOFException;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.zip.CRC32;
@@ -41,6 +42,7 @@ public final class TextSegment implements TextSource, RowText, Closeable
     private static final int BYTES_OF_A_STEP = 16;
 
     private final TextFiles files;
+    private final TextPaths paths;
     private final int rows;
     /** By path. */
     private final long[] documents;
@@ -67,6 +69,7 @@ public final class TextSegment implements TextSource, RowText, Closeable
     private TextSegment(TextFiles files, TextPaths paths, IndexInput meta) throws IOException
     {
         this.files = files;
+        this.paths = paths;
         this.documents = new long[paths.size()];
         this.lengthSums = new long[paths.size()];
         this.lengthMetas = new TextLengths.PathMeta[paths.size()];
@@ -99,7 +102,7 @@ public final class TextSegment implements TextSource, RowText, Closeable
         numBlocks = meta.readVInt();
         byte[][] keysOfStarts = StartCounts.readFirstKeys(meta);
 
-        List<String> names = TextFiles.names();
+        List<String> names = TextFiles.names(paths);
         int dataFiles = names.size() - 1;
         fileLengths = new long[dataFiles];
         checksums = new long[dataFiles];
@@ -126,6 +129,7 @@ public final class TextSegment implements TextSource, RowText, Closeable
         IndexInput wordsIn = null;
         IndexInput rowsIn = null;
         IndexInput treeIn = null;
+        IndexInput positionsIn = null;
         IndexInput lengthsIn = null;
         TextWordsReader openedWords = null;
         TextLengths openedLengths = null;
@@ -138,8 +142,10 @@ public final class TextSegment implements TextSource, RowText, Closeable
             wordsIn = files.open(TextFiles.WORDS);
             rowsIn = files.open(TextFiles.ROWS);
             treeIn = files.open(TextFiles.TREE);
-            openedWords = new TextWordsReader(wordsIn, rowsIn, treeIn, blocksEnd, treeRoot, numBlocks);
-            wordsIn = rowsIn = treeIn = null;
+            if (paths.havePositions())
+                positionsIn = files.open(TextFiles.POSITIONS);
+            openedWords = new TextWordsReader(wordsIn, rowsIn, treeIn, positionsIn, blocksEnd, treeRoot, numBlocks);
+            wordsIn = rowsIn = treeIn = positionsIn = null;
 
             lengthsIn = files.open(TextFiles.LENGTHS);
             openedLengths = new TextLengths(lengthsIn, lengthMetas, rows);
@@ -148,13 +154,13 @@ public final class TextSegment implements TextSource, RowText, Closeable
             openedStarts = new StartCounts(files.open(TextFiles.STARTS), keysOfStarts);
             openedStartsAhead = files.openAhead(TextFiles.STARTS);
 
-            openedAhead = TextAhead.open(files, openedLengths, paths.size());
+            openedAhead = TextAhead.open(files, openedLengths, paths);
             isOpen = true;
         }
         finally
         {
             if (!isOpen)
-                IOUtils.closeWhileHandlingException(openedAhead, openedStarts, openedLengths, openedWords, wordsIn, rowsIn, treeIn, lengthsIn);
+                IOUtils.closeWhileHandlingException(openedAhead, openedStarts, openedLengths, openedWords, wordsIn, rowsIn, treeIn, positionsIn, lengthsIn);
         }
         this.words = openedWords;
         this.lengths = openedLengths;
@@ -315,7 +321,7 @@ public final class TextSegment implements TextSource, RowText, Closeable
     @Override
     public void validate(SearchLimit stop) throws IOException
     {
-        List<String> names = TextFiles.names();
+        List<String> names = TextFiles.names(paths);
         for (int i = 0; i < checksums.length; i++)
         {
             String name = names.get(i);
@@ -549,9 +555,26 @@ public final class TextSegment implements TextSource, RowText, Closeable
     public synchronized SourceWords words(int path) throws IOException
     {
         if (wholeWords == null)
-            wholeWords = new TextWordsReader(files.openWhole(TextFiles.WORDS), files.openWhole(TextFiles.ROWS),
-                                             files.openWhole(TextFiles.TREE), blocksEnd, treeRoot, numBlocks);
-        return wholeWords.sourceWords(path);
+            wholeWords = openWholeWords();
+        return wholeWords.sourceWords(path, paths.hasPositions(path));
+    }
+
+    private TextWordsReader openWholeWords() throws IOException
+    {
+        List<IndexInput> opened = new ArrayList<>();
+        try
+        {
+            for (String name : List.of(TextFiles.WORDS, TextFiles.ROWS, TextFiles.TREE))
+                opened.add(files.openWhole(name));
+            if (paths.havePositions())
+                opened.add(files.openWhole(TextFiles.POSITIONS));
+            return new TextWordsReader(opened.get(0), opened.get(1), opened.get(2), paths.havePositions() ? opened.get(3) : null, blocksEnd, treeRoot, numBlocks);
+        }
+        catch (Throwable t)
+        {
+            IOUtils.closeWhileHandlingException(opened);
+            throw t;
+        }
     }
 
     @Override

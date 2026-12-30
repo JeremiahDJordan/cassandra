@@ -31,6 +31,8 @@ public interface TextFiles
     String META = "text.meta";
     /** With the rows of the words. */
     String ROWS = "text.rows";
+    /** With the positions of the words at the paths that keep them, but not of a word that only one text has, and only once. */
+    String POSITIONS = "text.positions";
     /** With the leaf blocks of words. */
     String WORDS = "text.words";
     /** With the separator trie pointing to the leaf blocks of words. */
@@ -83,9 +85,9 @@ public interface TextFiles
     /**
      * @return the names of all files that a segment has, whatever is in it
      */
-    static List<String> names()
+    static List<String> names(TextPaths paths)
     {
-        return List.of(ROWS, WORDS, TREE, LENGTHS, STARTS, META);
+        return paths.havePositions() ? List.of(ROWS, WORDS, TREE, LENGTHS, STARTS, POSITIONS, META) : List.of(ROWS, WORDS, TREE, LENGTHS, STARTS, META);
     }
 
     IndexOutput create(String name) throws IOException;

@@ -16,6 +16,7 @@
 
 package org.apache.cassandra.index.json.text;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -92,6 +93,7 @@ final class MemoryWord
     /** No row with a lower part is wanted. */
     private float needed;
     private boolean hasWeakTerms;
+    private boolean isReadByRow;
     /** By row from the first one of the block, what the word adds to its score, or 0 if it doesn't have the word. */
     @Nullable
     private float[] parts;
@@ -166,13 +168,35 @@ final class MemoryWord
     }
 
     /**
+     * For {@link #addPositions}.
+     */
+    void readByRow()
+    {
+        isReadByRow = true;
+    }
+
+    /**
+     * @param word the place of this one in the phrase, of which the current row has a term
+     */
+    void addPositions(TextPhrase.Positions positions, int word) throws IOException
+    {
+        for (Term term : terms)
+        {
+            if (term.rows.row() != row)
+                continue;
+            steps.add(positions.steps(word, term.rows));
+            positions.add(word, term.rows);
+        }
+    }
+
+    /**
      * @return the first row from the target on, the current one if that is not before it
      */
     int advance(int target)
     {
         if (row >= target)
             return row;
-        if (parts != null || terms.size() >= MIN_TERMS_FOR_BLOCKS)
+        if (!isReadByRow && (parts != null || terms.size() >= MIN_TERMS_FOR_BLOCKS))
             return row = advanceInBlocks(target);
         return row = moveTerms(target);
     }

@@ -17,6 +17,7 @@ package org.apache.cassandra.index.json.text;
 
 import java.io.Closeable;
 import java.io.IOException;
+import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
 
@@ -52,6 +53,9 @@ final class TextAhead implements Closeable
 
     private final File rows;
     private final File lengths;
+    /** {@code null} if no path keeps them. */
+    @Nullable
+    private final File positions;
     /** By path, where its lengths are. */
     private final long[] from;
     private final long[] to;
@@ -86,18 +90,20 @@ final class TextAhead implements Closeable
         }
     }
 
-    private TextAhead(File rows, File lengths, long[] from, long[] to, boolean[] isDense, TextProbe probe)
+    private TextAhead(File rows, File lengths, @Nullable File positions, long[] from, long[] to, boolean[] isDense, TextProbe probe)
     {
         this.probe = probe;
         this.rows = rows;
         this.lengths = lengths;
+        this.positions = positions;
         this.from = from;
         this.to = to;
         this.isDense = isDense;
     }
 
-    static TextAhead open(TextFiles files, TextLengths textLengths, int pathCount) throws IOException
+    static TextAhead open(TextFiles files, TextLengths textLengths, TextPaths paths) throws IOException
     {
+        int pathCount = paths.size();
         long[] from = new long[pathCount];
         long[] to = new long[pathCount];
         boolean[] isDense = new boolean[pathCount];
@@ -110,16 +116,19 @@ final class TextAhead implements Closeable
         }
         File rows = null;
         File lengthsOfTexts = null;
+        File positions = null;
         try
         {
             rows = new File(files, TextFiles.ROWS);
             lengthsOfTexts = new File(files, TextFiles.LENGTHS);
-            return new TextAhead(rows, lengthsOfTexts, from, to, isDense,
+            if (paths.havePositions())
+                positions = new File(files, TextFiles.POSITIONS);
+            return new TextAhead(rows, lengthsOfTexts, positions, from, to, isDense,
                                  new TextProbe(files, files.openAhead(TextProbe.WORDS), rows.ahead, files.openAhead(TextProbe.TREE)));
         }
         catch (Throwable t)
         {
-            IOUtils.closeWhileHandlingException(rows, lengthsOfTexts);
+            IOUtils.closeWhileHandlingException(rows, lengthsOfTexts, positions);
             throw t;
         }
     }
@@ -272,6 +281,29 @@ final class TextAhead implements Closeable
             addPart(entry.footerOffset, Math.min(entry.footerOffset + BYTES_OF_START, entry.listEnd));
         }
 
+        /**
+         * Of one list, whose positions are read in the order of its rows.
+         */
+        final class Positions
+        {
+            private long endOfAsked;
+            private long bytes = FIRST_BYTES_OF_LISTS;
+
+            /**
+             * Asks for more each time while the rows are near each other.
+             */
+            void ask(long start, long end) throws IOException
+            {
+                if (end <= endOfAsked)
+                    return;
+                boolean isNear = endOfAsked > 0 && start <= endOfAsked + bytes;
+                long from = isNear ? Math.max(start, endOfAsked) : start;
+                bytes = isNear ? Math.min(MAX_BYTES_OF_LISTS, 2 * bytes) : FIRST_BYTES_OF_LISTS;
+                endOfAsked = isNear ? Math.max(end, from + bytes) : end;
+                Search.this.ask(positions, from, endOfAsked);
+            }
+        }
+
         private void addPart(long start, long end) throws IOException
         {
             if (start < listsFrom || start > listsTo + BYTES_BETWEEN)
@@ -297,6 +329,6 @@ final class TextAhead implements Closeable
     @Override
     public void close() throws IOException
     {
-        IOUtils.close(rows, lengths);
+        IOUtils.close(rows, lengths, positions);
     }
 }

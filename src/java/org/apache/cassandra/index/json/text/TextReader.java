@@ -22,6 +22,7 @@ import org.apache.cassandra.index.sai.disk.v10.dict.V10PageCursor;
 import org.apache.cassandra.index.sai.disk.v10.dict.V10SectionB;
 import org.apache.cassandra.index.sai.disk.v10.postings.Bp128;
 import org.apache.cassandra.index.sai.disk.v10.postings.V10PostingList;
+import org.apache.lucene.index.CorruptIndexException;
 import org.apache.lucene.util.Bits;
 
 /**
@@ -31,6 +32,9 @@ import org.apache.lucene.util.Bits;
 final class TextReader
 {
     private static final int STEPS_BETWEEN_CHECKS = 4096;
+    /** That are passed over, 8 at a time. */
+    private static final int POSITION_BYTES_OF_A_STEP = 8;
+    private static final int MAX_STEPS_AT_ONCE = 1 << 30;
     private static final int ENTRIES_OF_BLOCK = Bp128.BLOCK_SIZE;
 
     private final TextWordsReader words;
@@ -66,6 +70,11 @@ final class TextReader
         return rows;
     }
 
+    void step(long steps)
+    {
+        step((int) Math.min(MAX_STEPS_AT_ONCE, steps));
+    }
+
     void step(int steps)
     {
         unspent += steps;
@@ -88,13 +97,22 @@ final class TextReader
     @Nullable
     V10SectionB.Entry find(int path, byte[] word) throws IOException
     {
+        return find(path, word, false);
+    }
+
+    /**
+     * @param readPositions whether the entry is for {@link #countedPositions}
+     */
+    @Nullable
+    V10SectionB.Entry find(int path, byte[] word, boolean readPositions) throws IOException
+    {
         if (lookup == null)
         {
             if (held != null)
                 held.addWordReader(words.wordReaderCount());
             lookup = words.newLookup();
         }
-        return lookup.find(path, word);
+        return lookup.find(path, word, readPositions);
     }
 
     /**
@@ -119,6 +137,17 @@ final class TextReader
     }
 
     /**
+     * @return a step-counted row cursor with the positions, capped at {@link #end}
+     */
+    Rows countedPositions(V10SectionB.Entry entry) throws IOException
+    {
+        Rows list = new Rows(words.openPositions(entry));
+        // the texts before a row can have the word millions of times
+        list.in.setPositionCheck(list::addPassedPositions, Long.MAX_VALUE);
+        return list;
+    }
+
+    /**
      * @return a step-counted row cursor sharing a reusable rows cursor, capped at {@link #end}
      */
     Rows countedRows(V10SectionB.Entry entry, V10PageCursor reusableCursor, boolean readFrequencies) throws IOException
@@ -137,11 +166,15 @@ final class TextReader
         return lengths.pathLengths(path);
     }
 
-    final class Rows implements TextSource.WordRows
+    final class Rows implements TextSource.WordRows, TextPhrase.RowsOfWord
     {
         private final V10PostingList in;
         private final int rowsOfBlock;
         private int row = -1;
+        /** Bytes of positions that steps were counted for. */
+        private long passed;
+        /** For {@link #askForPositions} and the check of a frequency. */
+        private final long[] range = new long[2];
 
         private Rows(V10PostingList in)
         {
@@ -156,7 +189,8 @@ final class TextReader
             return row;
         }
 
-        int row()
+        @Override
+        public int row()
         {
             return row;
         }
@@ -183,6 +217,34 @@ final class TextReader
         public int frequency() throws IOException
         {
             return in.frequencyChecked();
+        }
+
+        @Override
+        public void readPositions(int[] to, int from) throws IOException
+        {
+            if (in.readPositions(to, from, in.frequencyChecked()) == 0)
+                throw new IllegalStateException("The positions of the row were read before");
+            addPassedPositions();
+        }
+
+        private void addPassedPositions()
+        {
+            long parts = (in.positionBytesSkipped() - passed) / POSITION_BYTES_OF_A_STEP;
+            passed += parts * POSITION_BYTES_OF_A_STEP;
+            step(parts);
+        }
+
+        /**
+         * Asks for the positions of the current row and of some after it.
+         */
+        void askForPositions(TextAhead.Search.Positions ahead) throws IOException
+        {
+            if (!in.positionBlockRange(range))
+                return;
+            // before there is space for so many
+            if (in.frequencyChecked() > range[1] - range[0])
+                throw new CorruptIndexException("More positions than bytes", words.positionsPath());
+            ahead.ask(range[0], range[1]);
         }
 
         void release()

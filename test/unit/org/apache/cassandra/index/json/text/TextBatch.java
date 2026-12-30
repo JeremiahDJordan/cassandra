@@ -15,9 +15,11 @@
  */
 package org.apache.cassandra.index.json.text;
 
+import java.io.IOException;
 import java.util.Arrays;
 import javax.annotation.Nullable;
 
+import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.lucene.util.ByteBlockPool;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.BytesRefHash;
@@ -94,6 +96,10 @@ public final class TextBatch implements TextSource
         private int[] wordOf = new int[64];
         private int[] rowOf = new int[64];
         private int[] frequencyOf = new int[64];
+        /** By entry, {@code null} for a path without them. */
+        private WordPositions[] positionsOf = new WordPositions[64];
+        /** By entry the place of the word in its text. */
+        private int[] placeOf = new int[64];
         private int entries;
         /** The rows with a text and its length. */
         private int[] textRows = new int[16];
@@ -131,13 +137,17 @@ public final class TextBatch implements TextSource
                 wordOf = Arrays.copyOf(wordOf, capacity);
                 rowOf = Arrays.copyOf(rowOf, capacity);
                 frequencyOf = Arrays.copyOf(frequencyOf, capacity);
+                positionsOf = Arrays.copyOf(positionsOf, capacity);
+                placeOf = Arrays.copyOf(placeOf, capacity);
             }
             for (int i = 0; i < text.size(); i++)
             {
-                int word = words.add(new BytesRef(text.word(i)));
+                int word = words.add(new BytesRef(text.unsorted(i)));
                 wordOf[entries] = word < 0 ? -1 - word : word;
                 rowOf[entries] = row;
-                frequencyOf[entries++] = text.frequency(i);
+                positionsOf[entries] = text.positions();
+                placeOf[entries] = i;
+                frequencyOf[entries++] = text.frequencies()[i];
             }
         }
 
@@ -245,6 +255,15 @@ public final class TextBatch implements TextSource
                     public int frequency()
                     {
                         return frequencyOf[sortedEntries[entry]];
+                    }
+
+                    @Override
+                    public void writePositions(DataOutputBuffer out) throws IOException
+                    {
+                        int number = sortedEntries[entry];
+                        WordPositions positions = positionsOf[number];
+                        int start = positions.offsets[placeOf[number]];
+                        out.write(positions.bytes, start, positions.offsets[placeOf[number] + 1] - start);
                     }
                 };
             }

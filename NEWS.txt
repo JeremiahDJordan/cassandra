@@ -964,9 +964,18 @@ New features
         {"title, body": {"$phrase": {"query": "red running shoes", "slop": 2}}}
       The slop, from 0 to 100, is how far the words can be moved: 1 lets one other word stand between two of them, and
       two neighbours in the other order need 2. A stop word that the analyzer leaves out between two others stands for
-      any word. No phrase goes from one string of an array into the next. The index finds the documents with all words,
-      and these are read, so that a phrase of frequent words can be too expensive without another condition. With "$not"
-      all documents are read that the other conditions let through.
+      any word. No phrase goes from one string of an array into the next. The index keeps the places of the words and
+      compares them, also under "$not", so that no document is read for a phrase. The places have a price. In a test with
+      forum posts and two text_paths, a write of a new document took about 11% more CPU with all flushes and compactions,
+      and the files of the index were about a third larger. The option phrase_paths names the text_paths that keep the
+      places, and an empty one none, for long texts in which nobody searches for phrases:
+        {'text_paths': 'title, body', 'phrase_paths': 'title'}
+      Without the option, all text_paths keep them but those that collect the texts of others, as below, since their words
+      would be there with their places twice. With the option only the paths that it names keep them, so for phrases at such
+      a path name it there together with the others. At a path without the places the index finds the documents with all
+      words, and these are read, so that a phrase of frequent words can be too expensive without another condition. With
+      "$not" all documents are read that the other conditions let through. A phrase whose words are 256 places apart or
+      more, together with its slop, is looked for in the documents too.
       "$match" also takes a pattern for one word instead of a query, as in
         {"body": {"$match": {"like": "%base%"}}}
       which finds the texts with a word such as "database". % stands for any letters and _ for one, and "escape" names a
@@ -1006,10 +1015,11 @@ New features
       or the partitions that it names with = or IN. In such a table it can't have DISTINCT, GROUP BY, PER PARTITION
       LIMIT, a condition on a clustering column or the path _id.
     - SELECT count(*) with only expr(...) can count from a JSON index at ONE and LOCAL_ONE. One replica counts
-      each token range. The index counts equality, ranges, $match (including prefixes and word patterns)
-      and combinations it can decide. Tables with clustering columns, data with TTLs, $like, $regexp, $fuzzy, $phrase,
-      $geoWithin and higher consistency levels still need row reads. The first counts after writes or flushes can
-      read rows while the index compares versions in the memtables and SSTables.
+      each token range. The index counts equality, ranges, $match (including prefixes and word patterns),
+      $phrase and combinations it can decide. Tables with clustering columns, data with TTLs, $like, $regexp, $fuzzy,
+      $phrase at a path without the places of its words or as wide as 256 places with its slop, $geoWithin and higher
+      consistency levels still need row reads. The first counts after writes or flushes can read rows while the index
+      compares versions in the memtables and SSTables.
       One value with a TTL, in any column, makes a replica read the rows of all its matches, not only that row, as long as
       the memtable or SSTable with it is there, also after it has expired.
       The operator $fuzzy reads rows, while $match with "fuzzy" is counted from the index.

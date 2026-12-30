@@ -22,7 +22,9 @@ import java.util.List;
 import javax.annotation.Nullable;
 
 import com.google.common.io.Closer;
+import com.google.common.primitives.Longs;
 
+import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.lucene.store.IndexOutput;
 import org.apache.lucene.util.BytesRef;
 
@@ -155,7 +157,7 @@ public final class TextSegmentWriter
             this.first = first;
             this.end = end;
             encodedLengths = new byte[end - first];
-            words = closer.register(TextWordsWriter.open(files));
+            words = closer.register(TextWordsWriter.open(files, paths.havePositions()));
             lengthsOut = closer.register(files.create(TextFiles.LENGTHS));
             startsOut = closer.register(files.create(TextFiles.STARTS));
             starts = new StartCounts.Writer(startsOut);
@@ -177,6 +179,12 @@ public final class TextSegmentWriter
                 starts.finish();
                 fileLengths = new long[]{ words.rowsLength(), words.wordsLength(), tree.getFilePointer(), lengthsOut.getFilePointer(), startsOut.getFilePointer() };
                 fileChecksums = new long[]{ words.rowsChecksum(), words.wordsChecksum(), tree.getChecksum(), lengthsOut.getChecksum(), startsOut.getChecksum() };
+                IndexOutput positions = words.positionsOutput();
+                if (positions != null)
+                {
+                    fileLengths = Longs.concat(fileLengths, new long[]{ positions.getFilePointer() });
+                    fileChecksums = Longs.concat(fileChecksums, new long[]{ positions.getChecksum() });
+                }
             }
         }
 
@@ -187,6 +195,8 @@ public final class TextSegmentWriter
             files.sync(TextFiles.TREE);
             files.sync(TextFiles.LENGTHS);
             files.sync(TextFiles.STARTS);
+            if (paths.havePositions())
+                files.sync(TextFiles.POSITIONS);
             TextSegmentWriter.this.writeMeta(files, encodedLengths.length, documents, sums, lengthMetas, words.blocksEnd(), words.treeRoot(), words.numBlocks(),
                                              starts, fileLengths, fileChecksums);
         }
@@ -201,7 +211,7 @@ public final class TextSegmentWriter
                 continue;
             TextSource.SourceWords words = sources.get(i).words(path);
             inputs.add(maps.get(i).isAscending() ? new Input(words, maps.get(i), firsts[i], lasts[i])
-                                                 : new UnorderedInput(words, maps.get(i), firsts[i], lasts[i]));
+                                                 : new UnorderedInput(words, maps.get(i), firsts[i], lasts[i], paths.hasPositions(path)));
         }
         if (inputs.isEmpty())
             return;
@@ -221,7 +231,7 @@ public final class TextSegmentWriter
                 rows.first = output.first;
                 rows.end = output.end;
                 rows.given = 0;
-                output.words.add(path, word.bytes, word.offset, word.length, rows);
+                output.words.add(path, word.bytes, word.offset, word.length, rows, paths.hasPositions(path));
                 output.starts.add(path, word.bytes, word.offset, paths.isOfMembers(path) ? MemberWords.startOfWord(word.bytes, word.offset, word.offset + word.length) : word.offset, word.length, rows.given);
             }
         }
@@ -331,6 +341,11 @@ public final class TextSegmentWriter
         {
             return source.frequency();
         }
+
+        void writePositions(DataOutputBuffer out) throws IOException
+        {
+            source.writePositions(out);
+        }
     }
 
     /**
@@ -338,19 +353,34 @@ public final class TextSegmentWriter
      */
     private final class UnorderedInput extends Input
     {
+        /** The row, and in the lower half the frequency or, with positions, the place in {@link #frequencies}. */
         private long[] sorted = new long[64];
         private int size;
         private int current;
+        /** Of the word in the order of the source, {@code null} if its path keeps none. */
+        @Nullable
+        private DataOutputBuffer positions;
+        private int[] frequencies;
+        /** Where the positions of each row begin, and where the last ones end. */
+        private int[] offsets;
 
-        private UnorderedInput(TextSource.SourceWords words, RowMap map, int first, int last)
+        private UnorderedInput(TextSource.SourceWords words, RowMap map, int first, int last, boolean hasPositions)
         {
             super(words, map, first, last);
+            if (hasPositions)
+            {
+                positions = new DataOutputBuffer();
+                frequencies = new int[64];
+                offsets = new int[65];
+            }
         }
 
         @Override
         boolean start() throws IOException
         {
             size = 0;
+            if (positions != null)
+                positions = TextWordsWriter.emptied(positions);
             source = words.rows();
             for (int sourceRow = source.advance(first); sourceRow <= last; sourceRow = source.next())
             {
@@ -360,7 +390,20 @@ public final class TextSegmentWriter
                     continue;
                 if (size == sorted.length)
                     sorted = Arrays.copyOf(sorted, 2 * size);
-                sorted[size++] = (long) outputRow << Integer.SIZE | source.frequency();
+                int inLowerHalf = source.frequency();
+                if (positions != null)
+                {
+                    if (size == frequencies.length)
+                    {
+                        frequencies = Arrays.copyOf(frequencies, 2 * size);
+                        offsets = Arrays.copyOf(offsets, 2 * size + 1);
+                    }
+                    frequencies[size] = inLowerHalf;
+                    source.writePositions(positions);
+                    offsets[size + 1] = positions.getLength();
+                    inLowerHalf = size;
+                }
+                sorted[size++] = (long) outputRow << Integer.SIZE | inLowerHalf;
             }
             Arrays.sort(sorted, 0, size);
             current = -1;
@@ -380,7 +423,15 @@ public final class TextSegmentWriter
         @Override
         int frequency()
         {
-            return (int) sorted[current];
+            int inLowerHalf = (int) sorted[current];
+            return positions == null ? inLowerHalf : frequencies[inLowerHalf];
+        }
+
+        @Override
+        void writePositions(DataOutputBuffer out) throws IOException
+        {
+            int i = (int) sorted[current];
+            out.write(positions.getData(), offsets[i], offsets[i + 1] - offsets[i]);
         }
     }
 
@@ -513,6 +564,12 @@ public final class TextSegmentWriter
         public int frequency() throws IOException
         {
             return inputs[(int) tree[1]].frequency();
+        }
+
+        @Override
+        public void writePositions(DataOutputBuffer out) throws IOException
+        {
+            inputs[(int) tree[1]].writePositions(out);
         }
     }
 }

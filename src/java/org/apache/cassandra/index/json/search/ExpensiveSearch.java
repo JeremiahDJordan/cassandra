@@ -214,6 +214,11 @@ public final class ExpensiveSearch extends InvalidRequestException
             case PHRASE:
                 Filter.PhraseMatch phrase = (Filter.PhraseMatch) filter;
                 String path = EscapedPaths.quote(phrase.path());
+                if (phrase.phrase().exact() != null)
+                {
+                    causes.add("$phrase", "The documents with all words of the $phrase at " + path + " may be too many, as the places of the words are compared in each. Use a rarer word");
+                    break;
+                }
                 causes.add("$phrase", phrase.isNegated() ? "To know that a document doesn't have the $phrase at " + path + ", it has to be read"
                                                          : "The documents with all words of the $phrase at " + path + " may be too many, as each is read to " +
                                                            "find the words in their order. Use a rarer word");

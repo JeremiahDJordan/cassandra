@@ -53,6 +53,14 @@ final class HeldTerms
     }
 
     /**
+     * Besides the list itself.
+     */
+    void addPositions(V10SectionB.Entry entry)
+    {
+        add(SearchLimit.BYTES_OF_AN_OPEN_LIST + (entry.kind == V10SectionB.Entry.KIND_SINGLETON ? 0 : segment.bytesOfReader()));
+    }
+
+    /**
      * @param hasOwnCursors false for a list that is read with the cursor of others, which then reads its skip directory too
      */
     long bytesOfList(V10SectionB.Entry entry, boolean hasOwnCursors)

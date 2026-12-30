@@ -44,7 +44,9 @@ import org.apache.cassandra.index.json.pattern.Expansions;
 import org.apache.cassandra.index.json.pattern.Expansions.Expansion;
 import org.apache.cassandra.index.json.pattern.StringPattern;
 import org.apache.cassandra.index.json.pattern.Words;
+import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.lucene.store.ByteArrayDataInput;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.SmallFloat;
 
@@ -62,10 +64,42 @@ public class MemoryTextTest
     private static final SearchLimit NO_LIMIT = steps -> {};
 
     private final Random random = new Random(42);
-    private final TextPaths paths = new TextPaths(Arrays.stream(PATHS).map(path -> new TextPaths.Definition(path, "whitespace", null)).collect(Collectors.toList()));
+    private final TextPaths paths = new TextPaths(Arrays.stream(PATHS).map(MemoryTextTest::definition).collect(Collectors.toList()));
     private MemoryText text = new MemoryText(paths);
     /** By row and path the words, in the order of the text. */
     private final List<String[][]> texts = new ArrayList<>();
+
+    private static TextPaths.Definition definition(String path)
+    {
+        TextPaths.Definition definition = new TextPaths.Definition(path, "whitespace", null);
+        return path.equals("more.text") ? definition : definition.withPositions();
+    }
+
+    /**
+     * @return where the text of the row has the word
+     */
+    private static List<Integer> positions(MemoryText.Rows rows) throws IOException
+    {
+        DataOutputBuffer bytes = new DataOutputBuffer();
+        rows.writePositions(bytes);
+        ByteArrayDataInput in = new ByteArrayDataInput(bytes.toByteArray());
+        List<Integer> positions = new ArrayList<>();
+        for (int last = 0; !in.eof(); positions.add(last))
+            last += in.readVInt();
+        int[] read = new int[rows.frequency()];
+        rows.readPositions(read, 0);
+        assertArrayEquals(positions.stream().mapToInt(i -> i).toArray(), read);
+        return positions;
+    }
+
+    /**
+     * @return the places of the word, where each word of the body is a string of its own
+     */
+    private List<Integer> expectedPositions(int row, int path, String word)
+    {
+        String[] words = texts.get(row)[path];
+        return IntStream.range(0, words.length).filter(i -> words[i].equals(word)).map(i -> path == 0 ? i : 257 * i).boxed().collect(Collectors.toList());
+    }
 
     private TextDocument document(String[][] words)
     {
@@ -161,6 +195,9 @@ public class MemoryTextTest
                 {
                     assertEquals((int) entry.getKey(), found.next());
                     assertEquals((int) entry.getValue(), found.frequency());
+                    // not for all rows, as a reader can leave some out
+                    if (path < 2 && random.nextInt(3) > 0)
+                        assertEquals(expectedPositions(entry.getKey(), path, word.getKey().utf8ToString()), positions((MemoryText.Rows) found));
                 }
                 assertEquals(RowIterator.END, found.next());
             }
@@ -247,7 +284,7 @@ public class MemoryTextTest
     }
 
     @Test
-    public void testAdvance()
+    public void testAdvance() throws IOException
     {
         addRows(5000);
         for (Map.Entry<BytesRef, TreeMap<Integer, Integer>> word : expectedWords(1, 5000).entrySet())
@@ -267,6 +304,8 @@ public class MemoryTextTest
                     }
                     assertEquals((int) entry.getKey(), row);
                     assertEquals((int) entry.getValue(), found.frequency());
+                    if (random.nextInt(3) == 0)
+                        assertEquals(expectedPositions(row, 1, word.getKey().utf8ToString()), positions(found));
                     target = row + 1 + random.nextInt(step);
                 }
             }
@@ -824,6 +863,9 @@ public class MemoryTextTest
             {
                 assertEquals(row, found.advance(row));
                 assertEquals(1 + row % 20, found.frequency());
+                List<Integer> positions = positions(found);
+                assertEquals(1 + row % 20, positions.size());
+                assertEquals(257 * (row % 20), (int) positions.get(row % 20));
             }
             assertEquals(RowIterator.END, found.next());
         }

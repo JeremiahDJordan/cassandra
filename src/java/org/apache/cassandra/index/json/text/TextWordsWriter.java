@@ -18,9 +18,11 @@ package org.apache.cassandra.index.json.text;
 
 import java.io.Closeable;
 import java.io.IOException;
+import javax.annotation.Nullable;
 import javax.annotation.concurrent.NotThreadSafe;
 
 import org.apache.cassandra.index.sai.disk.v10.dict.V10DictionaryWriter;
+import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.utils.Throwables;
 import org.apache.lucene.store.IndexOutput;
 
@@ -38,38 +40,59 @@ final class TextWordsWriter implements Closeable
     static final int DATA_FOOTER_BYTES = 16;
     /** A longer list has blocks of its own, whose impacts let a ranked search leave some out. */
     static final int MAX_INLINE_ROWS = 128;
+    private static final int MAX_KEPT_BYTES = 1 << 20;
 
     private final IndexOutput wordsOutput;
     private final IndexOutput rowsOutput;
+    @Nullable
+    private final IndexOutput positionsOutput;
     private final V10DictionaryWriter writer;
     private final int[] rowBuffer = new int[MAX_INLINE_ROWS];
     private final int[] frequencyBuffer = new int[MAX_INLINE_ROWS];
     private byte[] keyBuffer = new byte[128];
+    /** Of the rows in the buffer. */
+    private DataOutputBuffer positions;
+    private int[] positionOffsets;
+    private int[] positionLengths;
     private V10DictionaryWriter.StandaloneResult result;
 
-    static TextWordsWriter open(TextFiles files) throws IOException
+    /**
+     * @param hasPositions whether a path keeps the positions of its words
+     */
+    static TextWordsWriter open(TextFiles files, boolean hasPositions) throws IOException
     {
         IndexOutput words = files.create(TextFiles.WORDS);
         IndexOutput rows = null;
+        IndexOutput positions = null;
         try
         {
             rows = files.create(TextFiles.ROWS);
-            return new TextWordsWriter(words, rows);
+            if (hasPositions)
+                positions = files.create(TextFiles.POSITIONS);
+            return new TextWordsWriter(words, rows, positions);
         }
         catch (Throwable t)
         {
-            Throwables.close(t, rows, words);
+            Throwables.close(t, positions, rows, words);
             throw t;
         }
     }
 
-    private TextWordsWriter(IndexOutput wordsOutput, IndexOutput rowsOutput) throws IOException
+    private TextWordsWriter(IndexOutput wordsOutput, IndexOutput rowsOutput, @Nullable IndexOutput positionsOutput) throws IOException
     {
         this.wordsOutput = wordsOutput;
         this.rowsOutput = rowsOutput;
+        this.positionsOutput = positionsOutput;
         writeDataHeader(wordsOutput);
         writeDataHeader(rowsOutput);
-        this.writer = V10DictionaryWriter.forOutputs(wordsOutput, rowsOutput, null, true);
+        if (positionsOutput != null)
+        {
+            writeDataHeader(positionsOutput);
+            positions = new DataOutputBuffer();
+            positionOffsets = new int[MAX_INLINE_ROWS];
+            positionLengths = new int[MAX_INLINE_ROWS];
+        }
+        this.writer = V10DictionaryWriter.forOutputs(wordsOutput, rowsOutput, positionsOutput == null ? null : () -> positionsOutput, true);
         writer.setMaxInlineRows(MAX_INLINE_ROWS);
     }
 
@@ -94,8 +117,10 @@ final class TextWordsWriter implements Closeable
 
     /**
      * Adds one strictly ascending {@code (path, word)} entry with its sorted rows and frequencies.
+     *
+     * @param hasPositions whether the path keeps the positions of its words
      */
-    void add(int path, byte[] wordBytes, int wordOff, int wordLen, TextSource.WordRows rows) throws IOException
+    void add(int path, byte[] wordBytes, int wordOff, int wordLen, TextSource.WordRows rows, boolean hasPositions) throws IOException
     {
         int row = rows.next();
         if (row == RowIterator.END)
@@ -115,21 +140,51 @@ final class TextWordsWriter implements Closeable
             if (size == MAX_INLINE_ROWS)
             {
                 if (!isStarted)
-                    writer.startTerm(keyBuffer, 0, keyLen, false);
+                    writer.startTerm(keyBuffer, 0, keyLen, hasPositions);
                 isStarted = true;
-                writer.addTermRows(rowBuffer, frequencyBuffer, 0, size);
+                addRows(size, hasPositions);
                 size = 0;
+            }
+            if (hasPositions)
+            {
+                positionOffsets[size] = positions.getLength();
+                rows.writePositions(positions);
+                positionLengths[size] = positions.getLength() - positionOffsets[size];
             }
             rowBuffer[size] = row;
             frequencyBuffer[size++] = rows.frequency();
         }
-        if (!isStarted)
+        if (!isStarted && !hasPositions)
         {
             writer.addRaw(keyBuffer, 0, keyLen, rowBuffer, frequencyBuffer, size);
             return;
         }
-        writer.addTermRows(rowBuffer, frequencyBuffer, 0, size);
+        if (!isStarted)
+            writer.startTerm(keyBuffer, 0, keyLen, hasPositions);
+        addRows(size, hasPositions);
         writer.finishTerm();
+    }
+
+    private void addRows(int size, boolean hasPositions) throws IOException
+    {
+        if (!hasPositions)
+        {
+            writer.addTermRows(rowBuffer, frequencyBuffer, 0, size);
+            return;
+        }
+        writer.addTermRowsWithPositions(rowBuffer, frequencyBuffer, 0, size, positions.getData(), positionOffsets, positionLengths);
+        positions = emptied(positions);
+    }
+
+    /**
+     * @return the buffer without its bytes, or a new one after a word with very many positions
+     */
+    static DataOutputBuffer emptied(DataOutputBuffer positions)
+    {
+        if (positions.getLength() > MAX_KEPT_BYTES)
+            return new DataOutputBuffer();
+        positions.clear();
+        return positions;
     }
 
     /**
@@ -140,6 +195,8 @@ final class TextWordsWriter implements Closeable
         result = writer.finishBlocks(treeOutput);
         writeDataFooter(wordsOutput);
         writeDataFooter(rowsOutput);
+        if (positionsOutput != null)
+            writeDataFooter(positionsOutput);
     }
 
     long blocksEnd()
@@ -177,10 +234,19 @@ final class TextWordsWriter implements Closeable
         return rowsOutput.getChecksum();
     }
 
+    /**
+     * @return {@code null} if no path keeps positions
+     */
+    @Nullable
+    IndexOutput positionsOutput()
+    {
+        return positionsOutput;
+    }
+
     @Override
     public void close() throws IOException
     {
-        Throwable fail = Throwables.close(null, writer, wordsOutput, rowsOutput);
+        Throwable fail = Throwables.close(null, writer, positions, wordsOutput, rowsOutput, positionsOutput);
         Throwables.maybeFail(fail, IOException.class);
     }
 }

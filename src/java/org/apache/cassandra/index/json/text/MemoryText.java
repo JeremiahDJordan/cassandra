@@ -28,6 +28,7 @@ import javax.annotation.Nullable;
 import com.google.common.annotations.VisibleForTesting;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.MSBRadixSorter;
@@ -79,6 +80,12 @@ public final class MemoryText implements TextSource, RowText
     /** A slice has the address of the next one at its end, and is twice as long as the one before up to a limit. Its first row isn't a difference. */
     private static final int FIRST_SLICE = 16;
     private static final int LONGEST_SLICE = 2048;
+    /** With positions, of a path whose entries have them. The longest entry has space there. */
+    private static final int FIRST_SLICE_WITH_POSITIONS = 32;
+    /** Longer ones are in a list of their own. A word that a text has many times would have few rows in a slice, and a search couldn't pass over them. */
+    private static final int MAX_POSITION_BYTES = 16;
+    /** Of the only position of a word that is in its entry. */
+    private static final int MAX_BYTES_OF_ONE = 3;
     /** Of a word beside its bytes, the length and the path. */
     private static final int WORD_OVERHEAD = 3;
     /** Of a search that passes over a slice after a look at the first row of the next one. */
@@ -92,6 +99,8 @@ public final class MemoryText implements TextSource, RowText
     private final long maxBytes;
     private final int maxWordBytes;
     private final PathLengths[] lengths;
+    /** By path, whether the rows of a word have its positions in their texts. Those of its first row are beside the word. */
+    private final boolean[] havePositions;
     /** Of the words, 1 more than its number and some bits of its hash, by the hash of its path and bytes. At most half of the places are used. */
     private volatile int[][] table = { new int[FIRST_PAGE] };
     private volatile int[][] records = new int[4][];
@@ -122,6 +131,8 @@ public final class MemoryText implements TextSource, RowText
     MemoryText(TextPaths paths, int maxBytes)
     {
         this(paths.size(), TextPaths.MAX_WORD_BYTES, true, maxBytes);
+        for (int i = 0; i < havePositions.length; i++)
+            havePositions[i] = paths.hasPositions(i);
     }
 
     /**
@@ -154,6 +165,7 @@ public final class MemoryText implements TextSource, RowText
         if (maxWordBytes < 0 || maxWordBytes + WORD_OVERHEAD + LONGEST_SLICE > BLOCK_SIZE)
             throw new IllegalArgumentException("Unsupported maxWordBytes: " + maxWordBytes);
         blocks[0] = new byte[FIRST_BLOCK];
+        havePositions = new boolean[pathCount];
         lengths = trackLengths ? new PathLengths[pathCount] : new PathLengths[0];
         for (int i = 0; i < lengths.length; i++)
             lengths[i] = new PathLengths();
@@ -253,6 +265,8 @@ public final class MemoryText implements TextSource, RowText
             lookUp(places, visible, path, text.bytes(), text.offsets(), text.hashes(), text.size(), numbers[path]);
             wordCount += text.size();
             bytes += text.bytes().length;
+            if (havePositions[path])
+                bytes += spaceOf(text.positions(), text.size());
         }
         return addLocked(wordCount, bytes, beforeVisible, row -> {
             for (int path = 0; path < lengths.length; path++)
@@ -260,7 +274,7 @@ public final class MemoryText implements TextSource, RowText
                 TextDocument.Text text = document.text(path);
                 if (text == null)
                     continue;
-                addWords(numbers[path], text.size(), path, text.bytes(), text.offsets(), text.hashes(), text.frequencies(), row);
+                addWords(numbers[path], text.size(), path, text.bytes(), text.offsets(), text.hashes(), text.frequencies(), text.positions(), row);
                 lengths[path].set(row, text);
             }
         });
@@ -277,7 +291,7 @@ public final class MemoryText implements TextSource, RowText
             return addLocked(0, 0, beforeVisible, null);
         int visible = visibleWords;
         lookUp(table, visible, 0, ofRow.bytes, ofRow.offsets, ofRow.hashes, count, ofRow.numbers);
-        return addLocked(count, ofRow.offsets[count], beforeVisible, row -> addWords(ofRow.numbers, count, 0, ofRow.bytes, ofRow.offsets, ofRow.hashes, ofRow.frequencies, row));
+        return addLocked(count, ofRow.offsets[count], beforeVisible, row -> addWords(ofRow.numbers, count, 0, ofRow.bytes, ofRow.offsets, ofRow.hashes, ofRow.frequencies, null, row));
     }
 
     /**
@@ -295,7 +309,7 @@ public final class MemoryText implements TextSource, RowText
         }
     }
 
-    private void addWords(int[] numbers, int count, int path, byte[] bytes, int[] offsets, int[] hashes, int[] frequencies, int row)
+    private void addWords(int[] numbers, int count, int path, byte[] bytes, int[] offsets, int[] hashes, int[] frequencies, @Nullable WordPositions positions, int row)
     {
         for (int i = 0; i < count; i++)
         {
@@ -305,10 +319,18 @@ public final class MemoryText implements TextSource, RowText
             if (number == NOT_FOUND)
                 number = find(table, words, hashes[i], path, bytes, offsets[i], length);
             if (number != NOT_FOUND)
-                addRow(number, row, frequencies[i]);
+                addRow(number, row, frequencies[i], positions, i);
             else
-                addWord(hashes[i], path, bytes, offsets[i], length, row, frequencies[i]);
+                addWord(hashes[i], path, bytes, offsets[i], length, row, frequencies[i], positions, i);
         }
+    }
+
+    /**
+     * @return at most how many bytes the positions of a text take, besides the free end of a slice. A list has twice its bytes at most, and others have up to two more
+     */
+    private static long spaceOf(WordPositions positions, int words)
+    {
+        return 2L * positions.bytes.length + (2L + FIRST_SLICE_WITH_POSITIONS - FIRST_SLICE) * words;
     }
 
     /**
@@ -356,7 +378,7 @@ public final class MemoryText implements TextSource, RowText
             throw new IllegalStateException("No space for " + wordCount + " more words in a memtable index, which has " + used + " bytes of them");
     }
 
-    private void addWord(int hash, int path, byte[] bytes, int wordOffset, int wordLength, int row, int frequency)
+    private void addWord(int hash, int path, byte[] bytes, int wordOffset, int wordLength, int row, int frequency, @Nullable WordPositions positions, int place)
     {
         int number = words;
         // before the word is there, so that the table never fills up if there is no memory
@@ -364,7 +386,7 @@ public final class MemoryText implements TextSource, RowText
             growTable();
         int[] record = recordForWrite(number);
         int offset = offset(number);
-        record[offset + WORD] = store(path, bytes, wordOffset, wordLength);
+        record[offset + WORD] = store(path, bytes, wordOffset, wordLength, frequency, positions, place);
         record[offset + ROW_COUNT] = 1;
         record[offset + FIRST_ROW] = row;
         record[offset + FIRST_FREQUENCY] = frequency;
@@ -382,22 +404,29 @@ public final class MemoryText implements TextSource, RowText
         places[place >>> PAGE_SHIFT][place & PAGE_MASK] = hash >>> NUMBER_BITS << NUMBER_BITS | number + 1;
     }
 
-    private void addRow(int number, int row, int frequency)
+    /**
+     * @param positions of the text of the row, {@code null} if the path has none
+     * @param place of the word in the text
+     */
+    private void addRow(int number, int row, int frequency, @Nullable WordPositions positions, int place)
     {
         int[] record = records[number >>> PAGE_SHIFT - RECORD_SHIFT];
         int offset = offset(number);
         int end = record[offset + END_OF_ROWS];
         int limit = record[offset + LIMIT];
         // the address of the next slice is written over its length
-        int length = end == 0 ? FIRST_SLICE : Math.min(LONGEST_SLICE, 2 * readInt(limit));
+        int length = end == 0 ? firstSlice(positions != null) : Math.min(LONGEST_SLICE, 2 * readInt(limit));
         int difference = row - record[offset + LAST_ROW];
-        if (end == 0 || limit - end < MAX_ENTRY_BYTES && limit - end < entryBytes(difference, frequency))
+        int ofPositions = positions == null ? 0 : positionSpace(positions, place, frequency);
+        // an entry with positions has one more bit, and can have a frequency of 1
+        int inEntry = positions == null ? difference : 2 * difference;
+        if (end == 0 || limit - end < MAX_ENTRY_BYTES + ofPositions && limit - end < entryBytes(inEntry, frequency) + ofPositions)
         {
             int slice = allocate(length);
             int next = slice + length - Integer.BYTES;
             writeInt(next, length);
             record[offset + LIMIT] = next;
-            int endOfRow = writeEntry(slice, row + 1, frequency);
+            int endOfRow = positions == null ? writeEntry(slice, row + 1, frequency) : writeEntry(slice, row + 1, frequency, positions, place);
             if (end == 0)
                 record[offset + ROWS] = slice;
             else
@@ -405,10 +434,90 @@ public final class MemoryText implements TextSource, RowText
             end = endOfRow;
         }
         else
-            end = writeEntry(end, difference, frequency);
+            end = positions == null ? writeEntry(end, difference, frequency) : writeEntry(end, difference, frequency, positions, place);
         record[offset + LAST_ROW] = row;
         record[offset + ROW_COUNT]++;
         INTS.setRelease(record, offset + END_OF_ROWS, end);
+    }
+
+    private static int firstSlice(boolean hasPositions)
+    {
+        return hasPositions ? FIRST_SLICE_WITH_POSITIONS : FIRST_SLICE;
+    }
+
+    /**
+     * The lowest two bits are the number of the bytes of an only position, or 0 for a word that has several or a long one. The frequency is after that then.
+     */
+    private int writeEntry(int address, int difference, int frequency, WordPositions positions, int place)
+    {
+        int count = positions.offsets[place + 1] - positions.offsets[place];
+        byte[] block = blocks[address >>> BLOCK_SHIFT];
+        int start = address & BLOCK_MASK;
+        if (frequency > 1 || count > MAX_BYTES_OF_ONE)
+        {
+            int to = writeVInt(block, writeVInt(block, start, difference << 2), frequency);
+            return writePositions(address + to - start, positions, place, frequency);
+        }
+        int to = writeVInt(block, start, difference << 2 | count);
+        for (int from = positions.offsets[place]; from < positions.offsets[place + 1]; from++)
+            block[to++] = positions.bytes[from];
+        return address + to - start;
+    }
+
+    /**
+     * @return how many bytes the positions take beside the rest of an entry, at most
+     */
+    private static int positionSpace(WordPositions positions, int place, int frequency)
+    {
+        int count = positions.offsets[place + 1] - positions.offsets[place];
+        return 1 + (count > MAX_POSITION_BYTES ? Integer.BYTES : frequency == 1 && count > MAX_BYTES_OF_ONE ? 1 + count : count);
+    }
+
+    /**
+     * Writes the only position of a word, or the number of bytes of several and then these. If they are too many, writes 0 and the address of a list of them.
+     *
+     * @return the address after it
+     */
+    private int writePositions(int address, WordPositions positions, int place, int frequency)
+    {
+        int from = positions.offsets[place];
+        int count = positions.offsets[place + 1] - from;
+        if (count > MAX_POSITION_BYTES)
+        {
+            int list = writeList(positions.bytes, from, count);
+            blocks[address >>> BLOCK_SHIFT][address & BLOCK_MASK] = 0;
+            writeInt(address + 1, list);
+            return address + 1 + Integer.BYTES;
+        }
+        byte[] block = blocks[address >>> BLOCK_SHIFT];
+        int start = address & BLOCK_MASK;
+        int to = start;
+        if (frequency > 1)
+            block[to++] = (byte) count;
+        for (int i = 0; i < count; i++)
+            block[to++] = positions.bytes[from + i];
+        return address + to - start;
+    }
+
+    /**
+     * @return the address of the number of the bytes, which are after it in pieces, each with the address of the next one at its end
+     */
+    private int writeList(byte[] bytes, int from, int count)
+    {
+        int first = allocate(2 * Integer.BYTES);
+        writeInt(first, count);
+        int link = first + Integer.BYTES;
+        while (count > 0)
+        {
+            int length = Math.min(count, LONGEST_SLICE - Integer.BYTES);
+            int piece = allocate(length + Integer.BYTES);
+            System.arraycopy(bytes, from, blocks[piece >>> BLOCK_SHIFT], piece & BLOCK_MASK, length);
+            writeInt(link, piece);
+            link = piece + length;
+            from += length;
+            count -= length;
+        }
+        return first;
     }
 
     private static int offset(int number)
@@ -476,16 +585,19 @@ public final class MemoryText implements TextSource, RowText
     /**
      * @return the address of the length of the path and the word, which are after it
      */
-    private int store(int path, byte[] bytes, int offset, int wordLength)
+    private int store(int path, byte[] bytes, int offset, int wordLength, int frequency, @Nullable WordPositions positions, int place)
     {
         int length = wordLength + 1;
-        int address = allocate(length + 2);
+        int space = positions == null ? 0 : positionSpace(positions, place, frequency);
+        int address = allocate(length + 2 + space);
         byte[] block = blocks[address >>> BLOCK_SHIFT];
         int start = address & BLOCK_MASK;
         block[start] = (byte) (length >>> 8);
         block[start + 1] = (byte) length;
         block[start + 2] = (byte) path;
         System.arraycopy(bytes, offset, block, start + 3, wordLength);
+        if (positions != null)
+            writePositions(address + 2 + length, positions, place, frequency);
         return address;
     }
 
@@ -669,7 +781,7 @@ public final class MemoryText implements TextSource, RowText
         // before the table, which has the words of later rows, too
         int visible = visibleWords;
         int number = find(table, visible, hash(path, bytes, 0, bytes.length), path, bytes, 0, bytes.length);
-        return number == NOT_FOUND ? null : new Rows(number, rows);
+        return number == NOT_FOUND ? null : new Rows(number, rows, havePositions[path]);
     }
 
     /**
@@ -860,13 +972,19 @@ public final class MemoryText implements TextSource, RowText
     /**
      * The rows of a word in ascending order.
      */
-    public final class Rows implements WordRows
+    public final class Rows implements WordRows, TextPhrase.RowsOfWord
     {
         private final int number;
         private final int rows;
         /** Where the entries end that the reader sees, or 0 if there is only the first row. */
         private final int end;
         private final int expectedRows;
+        private final boolean hasPositions;
+        /** Of the row, in the block or in another one, and the address of a list of them or 0. */
+        private byte[] blockOfPositions;
+        private int positions;
+        private int positionBytes;
+        private int listOfPositions;
         private byte[] block;
         /** The place in the block, the end of the slice, and that of the entries if they end in the slice, else after it. */
         private int place;
@@ -878,8 +996,9 @@ public final class MemoryText implements TextSource, RowText
         /** Of the entries and slices that were passed over, since they were last asked for. */
         private long steps;
 
-        private Rows(int number, int rows)
+        private Rows(int number, int rows, boolean hasPositions)
         {
+            this.hasPositions = hasPositions;
             this.number = number;
             this.rows = rows;
             this.end = (int) INTS.getAcquire(record(number), offset(number) + END_OF_ROWS);
@@ -894,7 +1013,8 @@ public final class MemoryText implements TextSource, RowText
             return expectedRows;
         }
 
-        int row()
+        @Override
+        public int row()
         {
             return row;
         }
@@ -920,13 +1040,15 @@ public final class MemoryText implements TextSource, RowText
                 int[] record = record(number);
                 row = record[offset(number) + FIRST_ROW];
                 frequency = record[offset(number) + FIRST_FREQUENCY];
+                // they are beside the word, which a search doesn't read otherwise
+                positionBytes = -1;
                 return row < rows ? row : end();
             }
             if (end == 0 || row == END)
                 return end();
             if (block == null)
             {
-                length = FIRST_SLICE;
+                length = firstSlice(hasPositions);
                 open(record(number)[offset(number) + ROWS]);
                 return readFirst();
             }
@@ -1000,7 +1122,7 @@ public final class MemoryText implements TextSource, RowText
                 shift += 7;
             }
             while (current < 0);
-            return (value >>> 1) - 1;
+            return (value >>> (hasPositions ? 2 : 1)) - 1;
         }
 
         private int readFirst()
@@ -1010,6 +1132,8 @@ public final class MemoryText implements TextSource, RowText
 
         private int read(int before)
         {
+            if (hasPositions)
+                return readWithPositions(before);
             int entry = readVInt();
             row = before + (entry >>> 1);
             // of a document that came later
@@ -1017,6 +1141,126 @@ public final class MemoryText implements TextSource, RowText
                 return end();
             frequency = (entry & 1) != 0 ? 1 : readVInt();
             return row;
+        }
+
+        private int readWithPositions(int before)
+        {
+            int entry = readVInt();
+            row = before + (entry >>> 2);
+            if (row >= rows)
+                return end();
+            int ofOne = entry & 3;
+            if (ofOne == 0)
+            {
+                frequency = readVInt();
+                place = passPositions(block, place);
+                return row;
+            }
+            frequency = 1;
+            blockOfPositions = block;
+            listOfPositions = 0;
+            positions = place;
+            positionBytes = ofOne;
+            place += ofOne;
+            return row;
+        }
+
+        /**
+         * @param from where those of the row begin
+         * @return the place after them
+         */
+        private int passPositions(byte[] bytes, int from)
+        {
+            blockOfPositions = bytes;
+            listOfPositions = 0;
+            positions = from;
+            if (frequency == 1)
+            {
+                while (bytes[from++] < 0);
+                positionBytes = from - positions;
+                return from;
+            }
+            positionBytes = bytes[from++];
+            if (positionBytes > 0)
+            {
+                positions = from;
+                return from + positionBytes;
+            }
+            listOfPositions = (bytes[from] & 0xFF) << 24 | (bytes[from + 1] & 0xFF) << 16 | (bytes[from + 2] & 0xFF) << 8 | bytes[from + 3] & 0xFF;
+            return from + Integer.BYTES;
+        }
+
+        private int positionBytes()
+        {
+            if (positionBytes < 0)
+            {
+                int word = record(number)[offset(number) + WORD];
+                byte[] ofWord = blocks[word >>> BLOCK_SHIFT];
+                passPositions(ofWord, (word & BLOCK_MASK) + 2 + MemoryText.length(ofWord, word & BLOCK_MASK));
+            }
+            return listOfPositions == 0 ? positionBytes : readInt(listOfPositions);
+        }
+
+        @Override
+        public void writePositions(DataOutputBuffer out) throws IOException
+        {
+            int bytes = positionBytes();
+            if (listOfPositions == 0)
+            {
+                out.write(blockOfPositions, positions, bytes);
+                return;
+            }
+            int link = readInt(listOfPositions + Integer.BYTES);
+            for (int left = bytes; left > 0; )
+            {
+                int length = Math.min(left, LONGEST_SLICE - Integer.BYTES);
+                out.write(blocks[link >>> BLOCK_SHIFT], link & BLOCK_MASK, length);
+                left -= length;
+                if (left > 0)
+                    link = readInt(link + length);
+            }
+        }
+
+        @Override
+        public void readPositions(int[] to, int from)
+        {
+            int next = from;
+            int left = positionBytes();
+            byte[] bytes = blockOfPositions;
+            int place = positions;
+            int inPart = left;
+            int link = 0;
+            if (listOfPositions != 0)
+            {
+                link = readInt(listOfPositions + Integer.BYTES);
+                bytes = blocks[link >>> BLOCK_SHIFT];
+                place = link & BLOCK_MASK;
+                inPart = Math.min(left, LONGEST_SLICE - Integer.BYTES);
+            }
+            int position = 0;
+            int difference = 0;
+            int shift = 0;
+            for (; left > 0; left--)
+            {
+                if (inPart == 0)
+                {
+                    link = readInt(link + LONGEST_SLICE - Integer.BYTES);
+                    bytes = blocks[link >>> BLOCK_SHIFT];
+                    place = link & BLOCK_MASK;
+                    inPart = Math.min(left, LONGEST_SLICE - Integer.BYTES);
+                }
+                inPart--;
+                byte current = bytes[place++];
+                difference |= (current & 0x7F) << shift;
+                shift += 7;
+                if (current >= 0)
+                {
+                    position += difference;
+                    to[next++] = position;
+                    difference = 0;
+                    shift = 0;
+                }
+            }
         }
 
         private int readVInt()
@@ -1169,7 +1413,7 @@ public final class MemoryText implements TextSource, RowText
         @Override
         public Rows rows()
         {
-            return new Rows(number, rows);
+            return new Rows(number, rows, havePositions[path]);
         }
     }
 

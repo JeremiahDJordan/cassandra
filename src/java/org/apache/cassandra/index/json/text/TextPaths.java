@@ -57,6 +57,7 @@ import org.apache.cassandra.index.json.pattern.StringPattern;
 import org.apache.cassandra.index.json.query.Filter;
 import org.apache.cassandra.index.json.query.QueryExpression;
 import org.apache.cassandra.index.sai.analyzer.JSONAnalyzerParser;
+import org.apache.cassandra.index.sai.analyzer.PhraseMatcher;
 import org.apache.cassandra.utils.Hex;
 import org.apache.lucene.analysis.Analyzer;
 import org.apache.lucene.analysis.TokenStream;
@@ -93,6 +94,7 @@ public final class TextPaths implements AutoCloseable
         final String indexAnalyzer;
         final String queryAnalyzer;
         final boolean hasTyping;
+        final boolean hasPositions;
         /** The paths whose values it collects, empty for one that has the text at its own place. */
         final List<String> sources;
 
@@ -112,11 +114,25 @@ public final class TextPaths implements AutoCloseable
          */
         public Definition(String path, @Nullable String indexAnalyzer, @Nullable String queryAnalyzer, boolean hasTyping, List<String> sources)
         {
+            this(path, indexAnalyzer, queryAnalyzer, hasTyping, sources, false);
+        }
+
+        private Definition(String path, @Nullable String indexAnalyzer, @Nullable String queryAnalyzer, boolean hasTyping, List<String> sources, boolean hasPositions)
+        {
             this.path = path;
             this.indexAnalyzer = indexAnalyzer == null ? DEFAULT_ANALYZER : indexAnalyzer;
             this.queryAnalyzer = queryAnalyzer == null ? this.indexAnalyzer : queryAnalyzer;
             this.hasTyping = hasTyping && !this.indexAnalyzer.equals(DEFAULT_ANALYZER);
+            this.hasPositions = hasPositions;
             this.sources = sources;
+        }
+
+        /**
+         * @return the same path in an index that keeps the places of its words, for phrases
+         */
+        public Definition withPositions()
+        {
+            return new Definition(path, indexAnalyzer, queryAnalyzer, hasTyping, sources, true);
         }
     }
 
@@ -468,6 +484,24 @@ public final class TextPaths implements AutoCloseable
     }
 
     /**
+     * @return whether the words of a path are kept with their positions
+     */
+    public boolean havePositions()
+    {
+        for (Field field : fields)
+        {
+            if (field.definition.hasPositions)
+                return true;
+        }
+        return false;
+    }
+
+    boolean hasPositions(int path)
+    {
+        return fields.get(path).definition.hasPositions;
+    }
+
+    /**
      * @return what decides which words a segment has. The analyzer of the queries doesn't
      */
     public byte[] hash()
@@ -477,6 +511,7 @@ public final class TextPaths implements AutoCloseable
         {
             for (String part : new String[]{ field.definition.path, field.definition.indexAnalyzer })
                 hasher.putInt(part.length()).putUnencodedChars(part);
+            hasher.putBoolean(field.definition.hasPositions);
             hasher.putInt(field.definition.sources.size());
             for (String source : field.definition.sources)
                 hasher.putInt(source.length()).putUnencodedChars(source);
@@ -519,7 +554,7 @@ public final class TextPaths implements AutoCloseable
             JsonValue value = field.lookup.find(document);
             if (value == null)
                 continue;
-            words.start(i, path(i), count);
+            words.start(i, path(i), count, field.definition.hasPositions && searched == null);
             if (!field.isOfMembers)
                 analyze(field.indexAnalyzer, value, words);
             else if (value.kind() == Kind.OBJECT)
@@ -546,7 +581,7 @@ public final class TextPaths implements AutoCloseable
             Field field = fields.get(i);
             if (field.sources == null || searched != null && !searched[i])
                 continue;
-            words.start(i, path(i), count);
+            words.start(i, path(i), count, field.definition.hasPositions && searched == null);
             Words ofPath = words;
             for (Source source : field.sources)
             {
@@ -564,7 +599,7 @@ public final class TextPaths implements AutoCloseable
         if (words.hasLongWord)
             onLongWord.run();
         words.hasLongWord = false;
-        words.start(0, null, null);
+        words.start(0, null, null, false);
         if (words.collector.isSmall())
             WORDS.set(words);
         return texts == null ? null : new TextDocument(texts);
@@ -578,6 +613,8 @@ public final class TextPaths implements AutoCloseable
         @Nullable
         private KeyCount count;
         private int length;
+        private boolean hasPositions;
+        private int position = -1;
         private boolean hasLongWord;
         /** The key of a member with the word after it, or {@code null}. */
         @Nullable
@@ -585,8 +622,10 @@ public final class TextPaths implements AutoCloseable
         private int keyLength;
         private boolean hasWordOfMember;
 
-        private void start(int path, @Nullable String name, @Nullable KeyCount count)
+        private void start(int path, @Nullable String name, @Nullable KeyCount count, boolean hasPositions)
         {
+            this.hasPositions = hasPositions;
+            position = -1;
             this.path = path;
             this.name = name;
             this.count = count;
@@ -605,6 +644,15 @@ public final class TextPaths implements AutoCloseable
             if (hasWordOfMember)
                 add(ofMember);
             ofMember = null;
+        }
+
+        /**
+         * No phrase goes from one string into the next.
+         */
+        private void startString()
+        {
+            if (position >= 0)
+                position += PhraseMatcher.MULTI_VALUE_POSITION_GAP;
         }
 
         /**
@@ -636,6 +684,8 @@ public final class TextPaths implements AutoCloseable
         {
             if (collector.add(path, word.bytes, word.offset, word.length) && count != null)
                 count.add(name, word.length);
+            if (hasPositions)
+                collector.addPosition(position);
         }
 
         private TextDocument.Text finish()
@@ -671,8 +721,10 @@ public final class TextPaths implements AutoCloseable
             PositionIncrementAttribute place = tokens.addAttribute(PositionIncrementAttribute.class);
             tokens.reset();
             boolean isFirst = true;
+            words.startString();
             while (tokens.incrementToken())
             {
+                words.position = Math.max(0, words.position + place.getPositionIncrement());
                 BytesRef bytes = word.getBytesRef();
                 if (bytes.length == 0)
                     continue;
@@ -819,7 +871,7 @@ public final class TextPaths implements AutoCloseable
                 throw new InvalidTextQueryException("The analyzer has more than " + TextQuery.MAX_TERMS_OF_WORD + " forms of a word of a phrase");
             ofPlace.add(bytesOf(word));
         });
-        return terms.isEmpty() ? null : new TextPhrase(place, member(path, place), terms, offsets, slop, new TextQuery.Options(true, 0, 0, false, null));
+        return terms.isEmpty() ? null : new TextPhrase(place, member(path, place), hasPositions(place), terms, offsets, slop, new TextQuery.Options(true, 0, 0, false, null));
     }
 
     /**

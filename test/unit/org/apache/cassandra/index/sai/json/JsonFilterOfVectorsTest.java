@@ -229,7 +229,11 @@ public class JsonFilterOfVectorsTest extends JsonCQLTester
         execute("UPDATE %s SET doc = ? WHERE id = 'ordered'", "{\"name\": \"red shoes\"}");
         execute("UPDATE %s SET doc = ? WHERE id = 'reversed'", "{\"name\": \"shoes red\"}");
         String filter = "{\"$not\": {\"name\": {\"$phrase\": \"red shoes\"}}}";
-        beforeAndAfterFlush(() -> assertThat(search(filter, query, 1)).containsExactly("reversed"));
+        beforeAndAfterFlush(() -> {
+            assertThat(search(filter, query, 1)).containsExactly("reversed");
+            assertThat(search("{\"name\": {\"$phrase\": \"shoes red\"}}", query, 2)).containsExactly("reversed");
+            assertThat(search("{\"name\": {\"$phrase\": \"red shoes\"}}", query, 2)).containsExactly("ordered");
+        });
     }
 
     @Test

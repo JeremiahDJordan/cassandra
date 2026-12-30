@@ -73,6 +73,7 @@ public class JsonCountTest extends JsonSAITester
     private static final String NEITHER = "{\"$nor\": [" + RED + ", {\"title\": {\"$match\": \"blue\"}}]}";
     private static final String MIXED = "{\"title, body\": {\"$match\": {\"query\": \"red running\", \"matchCriteria\": \"all\"}}}";
     private static final String PHRASE = "{\"title\": {\"$phrase\": \"red shoes\"}}";
+    private static final String PHRASE_WITHOUT_POSITIONS = "{\"body\": {\"$phrase\": \"red shoes\"}}";
     private static final String ELEMENT = "{\"n\": {\"$elemMatch\": {\"$gt\": 0, \"$lt\": 3}}}";
     private static final String MISSING = "{\"n\": {\"$exists\": false}}";
     private static final String NOT_TWO = "{\"n\": {\"$ne\": 2}}";
@@ -590,11 +591,35 @@ public class JsonCountTest extends JsonSAITester
         assertThat(metric("CountedFromLists")).isOne();
     }
 
+    private static List<String> phrases(String phrase)
+    {
+        return List.of(phrase, "{\"$not\": " + phrase + '}', "{\"$or\": [" + RED + ", " + phrase + "]}",
+                       "{\"$nor\": [" + RED + ", " + phrase + "]}", "{\"$and\": [" + ELEMENT + ", " + phrase + "]}");
+    }
+
+    /**
+     * A path with the texts of others keeps no positions unless it is named.
+     */
+    @Test
+    public void testPhrasesAtPathsWithTheTextsOfOthers()
+    {
+        String atAll = "{\"all\": {\"$phrase\": \"red shoes\"}}";
+        for (boolean isNamed : new boolean[]{ false, true })
+        {
+            createWithOptions("{'text_paths': 'title, all', 'sources.all': 'title, body'" + (isNamed ? ", 'phrase_paths': 'all'}" : "}"));
+            write("title", 10, "{\"title\": \"red shoes\"}");
+            write("body", 10, "{\"body\": \"red shoes\"}");
+            write("split", 10, "{\"title\": \"red\", \"body\": \"shoes\"}");
+            assertTrace(isNamed ? atAll : PHRASE, isNamed ? 2 : 1, "JSON documents from lists");
+            assertRead(isNamed ? PHRASE : atAll, isNamed ? 1 : 2, "the lists cannot decide the filter");
+        }
+    }
+
     @Test
     public void testVersionsAgainstTableReads() throws Exception
     {
         createWithOptions("{'text_paths': 'title, body, attributes.*', 'index_analyzer.title': 'english', 'index_analyzer.body': 'standard', " +
-                          "'index_analyzer.attributes.*': 'standard', 'typing_paths': 'title'}");
+                          "'index_analyzer.attributes.*': 'standard', 'typing_paths': 'title', 'phrase_paths': 'title'}");
         write("body", 10, "{\"title\": \"red\", \"body\": \"running\"}");
         write("stem", 10, "{\"title\": \"run\", \"body\": \"red\"}");
         write("other", 10, "{\"body\": \"red run\"}");
@@ -618,13 +643,13 @@ public class JsonCountTest extends JsonSAITester
         }
         Random random = new Random(8123);
         List<String> documents = List.of("invalid", PARTIAL, "{}", "{\"n\": null}", "{\"n\": 1, \"title\": \"red shoes\"}",
-                                         "{\"title\": \"blue\", \"body\": \"red\"}", "{\"title\": \"red\", \"body\": \"running\"}",
+                                         "{\"title\": \"blue\", \"body\": \"red\"}", "{\"title\": \"shoes red\", \"body\": \"red shoes\"}", "{\"title\": \"red\", \"body\": \"running\"}",
                                          "{\"n\": 2, \"title\": \"reed\"}", "{\"n\": [1, 2, 2], \"title\": \"red\"}");
         List<String> filters = List.of("{}", MISSING, NOT_TWO, RED, ELEMENT, "{\"$not\": " + ELEMENT + '}', "{\"n\": {\"$all\": [1, 2]}}", PREFIX, NOT_RED, NOT_PREFIX, NEITHER, MIXED, "{\"n\": null}", "{\"n\": {\"$size\": 3}}",
                                        "{\"n\": {\"$in\": [1, 2]}}", "{\"n\": {\"$gt\": 0, \"$lte\": 2}}",
                                        "{\"$or\": [" + RED + ", {\"n\": 1}]}", "{\"title\": {\"$like\": \"r%\"}}", "{\"title\": {\"$regexp\": \"r.*\"}}");
-        List<String> phrases = List.of(PHRASE, "{\"$not\": " + PHRASE + '}', "{\"$or\": [" + RED + ", " + PHRASE + "]}",
-                                       "{\"$nor\": [" + RED + ", " + PHRASE + "]}", "{\"$and\": [" + ELEMENT + ", " + PHRASE + "]}");
+        text.addAll(phrases(PHRASE));
+        List<String> phrases = phrases(PHRASE_WITHOUT_POSITIONS);
         for (int step = 0; step < 80; step++)
         {
             String key = "k" + random.nextInt(9);

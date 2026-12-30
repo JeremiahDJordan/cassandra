@@ -561,16 +561,33 @@ public final class TextQuery
     private final boolean isCrossFields;
     private final float shareOfOtherPaths;
     private final boolean isOfOnePath;
+    @Nullable
+    private final TextPhrase phrase;
     /** Of the defaults, so that a client that has given no number gets no error for too many lists. */
     private final double shareOfDefaults;
 
     TextQuery(int[] paths, float[] weights, List<Word> words, boolean isAll, int maxExpansions)
     {
-        this(paths, weights, new int[paths.length], words, isAll, 1, maxExpansions, false, 0, false);
+        this(paths, weights, new int[paths.length], words, isAll, 1, maxExpansions, false, 0, false, null);
+    }
+
+    /**
+     * @param phrase that the rows with all words must have, {@code null} for none
+     */
+    TextQuery(int path, List<Word> words, @Nullable TextPhrase phrase)
+    {
+        this(new int[]{ path }, new float[]{ 1 }, new int[1], words, true, 1, 0, false, 0, false, phrase);
     }
 
     TextQuery(int[] paths, float[] weights, int[] fields, List<Word> words, boolean isAll, int minWords, int maxExpansions, boolean isCrossFields, float shareOfOtherPaths, boolean isOfOnePath)
     {
+        this(paths, weights, fields, words, isAll, minWords, maxExpansions, isCrossFields, shareOfOtherPaths, isOfOnePath, null);
+    }
+
+    private TextQuery(int[] paths, float[] weights, int[] fields, List<Word> words, boolean isAll, int minWords, int maxExpansions, boolean isCrossFields, float shareOfOtherPaths, boolean isOfOnePath,
+                      @Nullable TextPhrase phrase)
+    {
+        this.phrase = phrase;
         this.paths = paths;
         this.weights = weights;
         this.fields = fields;
@@ -655,6 +672,15 @@ public final class TextQuery
                 return null;
         }
         return new TextQuery(paths, weights, fields, words, false, 1, maxExpansions, isCrossFields, shareOfOtherPaths, false);
+    }
+
+    /**
+     * @return the phrase that the rows with all words must have, whose places are the words, or {@code null}. Only for a filter
+     */
+    @Nullable
+    TextPhrase phrase()
+    {
+        return phrase;
     }
 
     /**

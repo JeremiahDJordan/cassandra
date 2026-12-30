@@ -562,11 +562,24 @@ public class JsonTextIndexTest extends JsonTextIndexTester
 
     private static final String MIXED_ANALYZERS = "{'text_paths': 'title, body, tags', 'index_analyzer.title': 'english', " +
                                                   "'index_analyzer.body': 'standard', 'index_analyzer.tags': 'whitespace', 'typing_paths': 'title'}";
+    /** All paths with positions, some and none. */
+    private static final List<String> PHRASE_PATHS = List.of("", ", 'phrase_paths': 'body'", ", 'phrase_paths': ''");
+
+    private static String withOption(String options, String option)
+    {
+        return options.substring(0, options.length() - 1) + option + '}';
+    }
 
     @Test
     public void testPhraseWithDifferentAnalyzers() throws Throwable
     {
-        createTableWithIndex(MIXED_ANALYZERS);
+        for (String option : PHRASE_PATHS)
+            checkPhraseWithDifferentAnalyzers(withOption(MIXED_ANALYZERS, option));
+    }
+
+    private void checkPhraseWithDifferentAnalyzers(String options) throws Throwable
+    {
+        createTableWithIndex(options);
         String title = "{\"title\": \"red shoe\", \"price\": 1, \"sku\": \"old\"}";
         String reversed = "{\"title\": \"shoes red\", \"price\": 1, \"sku\": \"old\"}";
         String body = "{\"body\": \"red shoes\", \"price\": 2, \"sku\": \"old\"}";
@@ -591,6 +604,29 @@ public class JsonTextIndexTest extends JsonTextIndexTester
         assertThat(ids("{\"filter\": {\"$and\": [" + phrase + ", {\"price\": 1}]}}", 0)).containsExactly(title);
         assertThat(ids("{\"filter\": {\"$or\": [" + phrase + ", {\"price\": 4}]}}", 0)).containsExactlyInAnyOrder(title, body, "singular");
         assertThat(ids("{\"filter\": {\"$or\": [" + phrase + ", {\"$not\": {\"sku\": {\"$like\": \"_ld\"}}}]}}", 0)).containsExactlyInAnyOrder(title, body, "split");
+    }
+
+    /**
+     * The words of a wide phrase can be in two strings of an array. Only in the document is it known that they aren't in one.
+     */
+    @Test
+    public void testWidePhrasesInAnArray() throws Throwable
+    {
+        for (String option : List.of("", ", 'phrase_paths': ''"))
+        {
+            createTableWithIndex("{'text_paths': 'title', 'index_analyzer': 'english'" + option + '}');
+            createRows(Map.of("array", "{\"title\": [\"red\", \"shoes\"]}", "string", "{\"title\": \"red" + " the".repeat(255) + " shoes\"}", "near", "{\"title\": [\"x\", \"red the shoes\"]}"));
+            beforeAndAfterFlush(() -> {
+                for (int width : new int[]{ 254, 255, 256, 257 })
+                {
+                    String phrase = "{\"title\": {\"$phrase\": {\"query\": \"red" + " the".repeat(width - 101) + " shoes\", \"slop\": 100}}}";
+                    List<String> expected = width < 256 ? List.of() : List.of("string");
+                    assertThat(ids("{\"filter\": " + phrase + '}', 0)).as("%s", width).isEqualTo(expected);
+                    assertThat(ids("{\"filter\": {\"$not\": " + phrase + "}}", 0)).as("%s", width).containsExactlyInAnyOrder(width < 256 ? new String[]{ "array", "string", "near" } : new String[]{ "array", "near" });
+                    assertThat(execute("SELECT count(*) FROM %s WHERE expr(" + index + ", ?)", "{\"filter\": " + phrase + '}').one().getLong("count")).isEqualTo(expected.size());
+                }
+            });
+        }
     }
 
     @Test
@@ -638,9 +674,9 @@ public class JsonTextIndexTest extends JsonTextIndexTester
     }
 
     @Test
-    public void testLimitOfAPhrase()
+    public void testLimitOfAPhrase() throws Throwable
     {
-        createTableWithIndex("{'text_paths': 'title'}");
+        createTableWithIndex("{'text_paths': 'title', 'phrase_paths': ''}");
         for (int i = 0; i < 40; i++)
             execute("INSERT INTO %s (id, doc) VALUES (?, ?)", "k" + i, "{\"title\": \"shoes red\"}");
         String phrase = "{\"title\": {\"$phrase\": \"red shoes\"}}";
@@ -653,6 +689,34 @@ public class JsonTextIndexTest extends JsonTextIndexTester
             assertThatThrownBy(() -> page(query, 50, null)).isInstanceOf(InvalidQueryException.class).hasMessageContaining("too expensive").hasMessageContaining("all words of the $phrase");
             assertThatThrownBy(() -> page(negated, 50, null)).isInstanceOf(InvalidQueryException.class).hasMessageContaining("too expensive").hasMessageContaining("doesn't have the $phrase");
         }
+
+        createTableWithIndex("{'text_paths': 'title'}");
+        for (int i = 0; i < 40; i++)
+            execute("INSERT INTO %s (id, doc) VALUES (?, ?)", "k" + i, "{\"title\": \"shoes red\"}");
+        String withPositions = select("{\"filter\": " + phrase + '}', 0);
+        try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT, 100_000))
+        {
+            assertThat(page(withPositions, 50, null)).isEmpty();
+        }
+        try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT, 100))
+        {
+            assertThatThrownBy(() -> page(withPositions, 50, null)).isInstanceOf(InvalidQueryException.class).hasMessageContaining("too expensive").hasMessageContaining("places of the words");
+        }
+
+        // the positions of a word are gone through for each time that the phrase has it
+        createTableWithIndex("{'text_paths': 'title'}");
+        for (int i = 0; i < 4; i++)
+            execute("INSERT INTO %s (id, doc) VALUES (?, ?)", "k" + i, "{\"title\": \"" + "x ".repeat(2000) + "z y\"}");
+        String once = select("{\"filter\": {\"title\": {\"$phrase\": \"x y\"}}}", 0);
+        String often = select("{\"filter\": {\"title\": {\"$phrase\": \"" + "x ".repeat(100) + "y\"}}}", 0);
+        beforeAndAfterFlush(() -> {
+            assertThat(page(often, 50, null)).isEmpty();
+            try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT, 100_000))
+            {
+                assertThat(page(once, 50, null)).isEmpty();
+                assertThatThrownBy(() -> page(often, 50, null)).isInstanceOf(InvalidQueryException.class).hasMessageContaining("too expensive");
+            }
+        });
     }
 
     @Test
@@ -660,7 +724,7 @@ public class JsonTextIndexTest extends JsonTextIndexTester
     {
         for (int words : new int[]{ 0, 4096 })
         {
-            createTableWithIndex("{'text_paths': 'title'}");
+            createTableWithIndex("{'text_paths': 'title', 'phrase_paths': ''}");
             String phrase = select("{\"filter\": {\"title\": {\"$phrase\": \"red shoes\"}}}", 0);
             String match = select("{\"filter\": {\"title\": {\"$match\": \"red shoes\"}, \"$not\": {\"sku\": {\"$like\": \"_ld\"}}}}", 0);
             String document = "{\"title\": \"shoes red" + " x".repeat(words) + "\", \"sku\": \"new\"}";
@@ -1309,6 +1373,9 @@ public class JsonTextIndexTest extends JsonTextIndexTester
                                                "{\"filter\": {\"title, *\": {\"$match\": \"red\"}}}" })
             assertThatThrownBy(() -> ids(expression, 10)).as(expression).isInstanceOf(InvalidQueryException.class).hasMessageContaining("wildcard");
         assertOptionsRefused("{'text_paths': 'a', 'typing_paths': 'a.*'}", "must be in");
+        assertOptionsRefused("{'text_paths': 'a', 'phrase_paths': 'a, b'}", "must be in");
+        assertOptionsRefused("{'phrase_paths': 'a'}", "must be in");
+        assertOptionsRefused("{'text_paths': 'a', 'phrase_paths': 'a, a'}", "repeated path");
         // a part of a name
         createTableWithIndex("{'text_paths': 'a*'}");
         execute("INSERT INTO %s (id, doc) VALUES ('k', '{\"a*\": \"red\"}')");

@@ -69,6 +69,8 @@ public final class SegmentFiles
         ROW_KEYS("RowKeys", IndexComponentType.JSON_ROW_KEYS),
         /** Of the words of the analyzed paths: their rows. */
         TEXT_ROWS(TextFiles.ROWS, IndexComponentType.JSON_TEXT_ROWS, true),
+        /** The positions of the words in the texts, if an analyzed path keeps them. */
+        TEXT_POSITIONS(TextFiles.POSITIONS, IndexComponentType.JSON_TEXT_POSITIONS, true),
         /** The words. */
         TEXT_WORDS(TextFiles.WORDS, IndexComponentType.JSON_TEXT_WORDS, true),
         /** How long the texts are. */
@@ -219,23 +221,23 @@ public final class SegmentFiles
     }
 
     /**
-     * @param hasText whether some paths are analyzed
+     * @param textPaths the analyzed paths, {@code null} if there are none
      * @return the types of all files of an sstable
      */
-    public static Set<IndexComponentType> types(boolean hasText)
+    public static Set<IndexComponentType> types(@Nullable TextPaths textPaths)
     {
         Set<IndexComponentType> types = EnumSet.noneOf(IndexComponentType.class);
-        for (Component component : components(hasText))
+        for (Component component : components(textPaths))
             types.add(component.type);
         return types;
     }
 
-    private static List<Component> components(boolean hasText)
+    private static List<Component> components(@Nullable TextPaths textPaths)
     {
         List<Component> components = new ArrayList<>();
         for (Component component : Component.values())
         {
-            if (hasText || !component.isOfText)
+            if (!component.isOfText || textPaths != null && (component != Component.TEXT_POSITIONS || textPaths.havePositions()))
                 components.add(component);
         }
         return components;
@@ -243,7 +245,7 @@ public final class SegmentFiles
 
     List<Component> components()
     {
-        return components(textPaths != null);
+        return components(textPaths);
     }
 
     File file(Component component)

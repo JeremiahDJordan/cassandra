@@ -1087,6 +1087,7 @@ final class TextSearch implements RankedSegment
         HeldTerms held = new HeldTerms(segment, query, work);
         TextReader reader = segment.reader(held, isOneList ? SearchSteps.ENTRY : SearchSteps.ENTRY_OF_SEVERAL);
         TextAhead.Search ahead = segment.ahead().new Search();
+        TextPhrase phrase = query.phrase();
         List<CostedRows> words = new ArrayList<>();
         for (int next = 0; next < query.words().size(); )
         {
@@ -1099,21 +1100,22 @@ final class TextSearch implements RankedSegment
                 continue;
             if (terms.isEmpty())
                 return NO_ROWS;
-            if (terms.size() > MAX_OPEN_TERMS_OF_WORD)
+            if (terms.size() > MAX_OPEN_TERMS_OF_WORD && phrase == null)
             {
                 RowsOfTerms windowed = new RowsOfTerms(reader, terms, held);
                 words.add(new CostedRows(windowed, windowed.cost()));
             }
             else
             {
-                words.add(openLists(reader, terms, held));
+                words.add(openLists(reader, terms, held, phrase != null));
             }
         }
         if (words.isEmpty() || words.size() < query.minWords())
             return NO_ROWS;
 
-        RowIterator matches = words.size() == 1 ? words.get(0).iterator : query.isAll() || words.size() == query.minWords() ? new AllRows(words) : new RowsOfSeveral(words, query.minWords());
-        return segment.checked(matches);
+        List<CostedRows> places = phrase == null ? null : new ArrayList<>(words);
+        RowIterator ofWords = words.size() == 1 ? words.get(0).iterator : query.isAll() || words.size() == query.minWords() ? new AllRows(words) : new RowsOfSeveral(words, query.minWords());
+        return segment.checked(phrase == null ? ofWords : new RowsOfPhrase(ofWords, places, phrase, reader, held, ahead));
     }
 
     private static void addTerms(TextSegment segment, TextQuery query, TextQuery.Word word, TextReader reader,
@@ -1126,7 +1128,7 @@ final class TextSearch implements RankedSegment
                 if (!word.isAt(i))
                     continue;
                 reader.step(SearchSteps.LOOKUP);
-                V10SectionB.Entry entry = reader.find(query.path(i), bytes);
+                V10SectionB.Entry entry = reader.find(query.path(i), bytes, query.phrase() != null);
                 if (entry == null)
                     continue;
                 terms.add(entry);
@@ -1135,14 +1137,14 @@ final class TextSearch implements RankedSegment
         }
     }
 
-    private static CostedRows openLists(TextReader reader, List<V10SectionB.Entry> terms, HeldTerms held) throws IOException
+    private static CostedRows openLists(TextReader reader, List<V10SectionB.Entry> terms, HeldTerms held, boolean hasPositions) throws IOException
     {
         if (terms.size() == 1)
         {
             V10SectionB.Entry only = terms.get(0);
             held.addList(only);
-            TextReader.Rows list = reader.countedRows(only, false);
-            return new CostedRows(list, list.cost());
+            TextReader.Rows list = openList(reader, only, held, hasPositions);
+            return new CostedRows(list, list.cost(), list);
         }
         TextReader.Rows[] lists = new TextReader.Rows[terms.size()];
         long cost = 0;
@@ -1150,21 +1152,109 @@ final class TextSearch implements RankedSegment
         {
             V10SectionB.Entry entry = terms.get(i);
             held.addList(entry);
-            lists[i] = reader.countedRows(entry, false);
+            lists[i] = openList(reader, entry, held, hasPositions);
             cost += entry.docFreq;
         }
-        return new CostedRows(new AnyRows(lists), Math.min(cost, reader.maxDoc()));
+        return new CostedRows(new AnyRows(lists), Math.min(cost, reader.maxDoc()), lists);
+    }
+
+    private static TextReader.Rows openList(TextReader reader, V10SectionB.Entry entry, HeldTerms held, boolean hasPositions) throws IOException
+    {
+        if (!hasPositions)
+            return reader.countedRows(entry, false);
+        held.addPositions(entry);
+        return reader.countedPositions(entry);
     }
 
     private static final class CostedRows
     {
         private final RowIterator iterator;
         private final long cost;
+        /** That the rows are of, none for the lists of many terms. */
+        private final TextReader.Rows[] lists;
 
-        private CostedRows(RowIterator iterator, long cost)
+        private CostedRows(RowIterator iterator, long cost, TextReader.Rows... lists)
         {
             this.iterator = iterator;
             this.cost = cost;
+            this.lists = lists;
+        }
+    }
+
+    /**
+     * Of the rows with all words of a phrase those that have them in its order.
+     */
+    private static final class RowsOfPhrase implements RowIterator
+    {
+        private final RowIterator rows;
+        private final List<CostedRows> places;
+        private final TextReader reader;
+        /** By place that of each of its lists. */
+        private final List<TextAhead.Search.Positions[]> ahead = new ArrayList<>();
+        private final TextPhrase.Positions positions;
+
+        /**
+         * @param rows with a row of each place
+         */
+        private RowsOfPhrase(RowIterator rows, List<CostedRows> places, TextPhrase phrase, TextReader reader, HeldTerms held, TextAhead.Search ahead)
+        {
+            this.reader = reader;
+            this.rows = rows;
+            this.places = places;
+            this.positions = phrase.new Positions(held);
+            for (CostedRows place : places)
+            {
+                TextAhead.Search.Positions[] ofLists = new TextAhead.Search.Positions[place.lists.length];
+                for (int i = 0; i < ofLists.length; i++)
+                    ofLists[i] = ahead.new Positions();
+                this.ahead.add(ofLists);
+            }
+        }
+
+        @Override
+        public int next() throws IOException
+        {
+            return firstWithPhrase(rows.next());
+        }
+
+        @Override
+        public int advance(int target) throws IOException
+        {
+            return firstWithPhrase(rows.advance(target));
+        }
+
+        private int firstWithPhrase(int row) throws IOException
+        {
+            while (row != END && !hasPhrase(row))
+                row = rows.next();
+            if (row == END)
+                reader.spend();
+            return row;
+        }
+
+        private boolean hasPhrase(int row) throws IOException
+        {
+            for (int i = 0; i < places.size(); i++)
+            {
+                TextReader.Rows[] lists = places.get(i).lists;
+                for (int j = 0; j < lists.length; j++)
+                {
+                    if (lists[j].row() == row)
+                        lists[j].askForPositions(ahead.get(i)[j]);
+                }
+            }
+            positions.startRow();
+            for (int i = 0; i < places.size(); i++)
+            {
+                for (TextReader.Rows list : places.get(i).lists)
+                {
+                    if (list.row() != row)
+                        continue;
+                    reader.step(positions.steps(i, list));
+                    positions.add(i, list);
+                }
+            }
+            return positions.havePhrase();
         }
     }
 

@@ -16,8 +16,10 @@
 
 package org.apache.cassandra.index.json.text;
 
+import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -39,19 +41,25 @@ public final class TextPhrase
     @Nullable
     private final String member;
     private final TextQuery words;
+    /** {@code null} if the index can't tell which rows have the phrase. */
+    @Nullable
+    private final TextQuery exact;
     private final PhraseMatcher matcher;
     /** The numbers of the places that have a word. */
     private final Map<ByteBuffer, IntArrayList> places = new HashMap<>();
     private final int placeCount;
+    /** By number, how often the phrase has the place. */
+    private final int[] repetitions;
     private final boolean isOneWord;
 
     /**
      * @param path the place in the {@link TextPaths}
      * @param member the one of the object there that has the text, or {@code null}
+     * @param hasPositions whether the index has the positions of the words there
      * @param terms by place, at least one
      * @param offsets of the places in the phrase, ascending from 0
      */
-    TextPhrase(int path, @Nullable String member, List<TreeSet<byte[]>> terms, IntArrayList offsets, int slop, TextQuery.Options options) throws InvalidTextQueryException
+    TextPhrase(int path, @Nullable String member, boolean hasPositions, List<TreeSet<byte[]>> terms, IntArrayList offsets, int slop, TextQuery.Options options) throws InvalidTextQueryException
     {
         this.path = path;
         this.member = member;
@@ -59,6 +67,7 @@ public final class TextPhrase
         this.matcher = new PhraseMatcher(slop);
         List<TextQuery.Word> different = new ArrayList<>();
         Map<List<ByteBuffer>, Integer> numbers = new HashMap<>();
+        List<Integer> ofPlaces = new ArrayList<>();
         for (int i = 0; i < terms.size(); i++)
         {
             List<ByteBuffer> ofPlace = new ArrayList<>();
@@ -75,10 +84,16 @@ public final class TextPhrase
                     places.computeIfAbsent(term, ofTerm -> new IntArrayList()).addInt(number);
             }
             matcher.add(number, offsets.getInt(i));
+            ofPlaces.add(number);
         }
         this.placeCount = numbers.size();
+        this.repetitions = new int[placeCount];
+        for (int number : ofPlaces)
+            repetitions[number]++;
         this.isOneWord = terms.size() == 1;
-        this.words = new TextQuery(new int[]{ path }, new float[]{ 1 }, different, true, 0);
+        this.words = new TextQuery(path, different, null);
+        // with a wider phrase the words can be of several strings of an array
+        this.exact = hasPositions && !matcher.exceedsMultiValueGap() ? new TextQuery(path, different, this) : null;
     }
 
     /**
@@ -109,6 +124,100 @@ public final class TextPhrase
     public TextQuery words()
     {
         return words;
+    }
+
+    /**
+     * @return a search that finds exactly the documents with the phrase, or {@code null} if they have to be read for that
+     */
+    @Nullable
+    public TextQuery exact()
+    {
+        return exact;
+    }
+
+    /** The rows with a word, whose current one has the positions. */
+    interface RowsOfWord
+    {
+        int row();
+
+        int frequency() throws IOException;
+
+        /**
+         * Once for a row at most, after {@link #frequency}, which is the number of its positions.
+         *
+         * @param from the place in the array for the first one
+         */
+        void readPositions(int[] to, int from) throws IOException;
+    }
+
+    /**
+     * Compares the positions of the words in the rows that have all of them. For one thread.
+     */
+    final class Positions
+    {
+        private static final int FIRST_LENGTH = 16;
+
+        private final int[][] positions = new int[placeCount][FIRST_LENGTH];
+        private final int[] counts = new int[placeCount];
+        /** Of the current row, those with positions of several terms. */
+        private final boolean[] areMixed = new boolean[placeCount];
+        private final HeldTerms held;
+
+        /**
+         * @param held counts the memory
+         */
+        Positions(HeldTerms held)
+        {
+            this.held = held;
+            held.add((long) FIRST_LENGTH * Integer.BYTES * placeCount);
+        }
+
+        void startRow()
+        {
+            Arrays.fill(counts, 0);
+            Arrays.fill(areMixed, false);
+        }
+
+        /**
+         * @param word in {@link #words}
+         * @param rows with one of its terms
+         */
+        void add(int word, RowsOfWord rows) throws IOException
+        {
+            int before = counts[word];
+            int size = Math.addExact(before, rows.frequency());
+            int length = positions[word].length;
+            if (size > length)
+            {
+                int longer = (int) Math.min(Integer.MAX_VALUE - 8, Math.max(2L * length, size));
+                held.add((long) (longer - length) * Integer.BYTES);
+                positions[word] = Arrays.copyOf(positions[word], longer);
+            }
+            rows.readPositions(positions[word], before);
+            areMixed[word] |= before > 0;
+            counts[word] = size;
+        }
+
+        /**
+         * After {@link #add} for all terms that the row has.
+         */
+        boolean havePhrase()
+        {
+            for (int word = 0; word < placeCount; word++)
+            {
+                if (areMixed[word])
+                    Arrays.sort(positions[word], 0, counts[word]);
+            }
+            return matcher.matches(positions, counts);
+        }
+
+        /**
+         * @return for {@link #havePhrase}, which can go over the positions once for each time that the phrase has the word
+         */
+        long steps(int word, RowsOfWord rows) throws IOException
+        {
+            return (long) SearchSteps.ENTRY * rows.frequency() * repetitions[word];
+        }
     }
 
     /** The places of the words of one string. */

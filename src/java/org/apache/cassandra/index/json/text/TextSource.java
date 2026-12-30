@@ -18,6 +18,7 @@ package org.apache.cassandra.index.json.text;
 import java.io.IOException;
 import javax.annotation.Nullable;
 
+import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.lucene.util.BytesRef;
 
 /**
@@ -87,5 +88,13 @@ public interface TextSource
          * @return how often the row has the word
          */
         int frequency() throws IOException;
+
+        /**
+         * Adds the positions of the word in the text of the row, in the form of {@link WordPositions}. At most once for a row, and only for a path that keeps them.
+         */
+        default void writePositions(DataOutputBuffer out) throws IOException
+        {
+            throw new UnsupportedOperationException();
+        }
     }
 }

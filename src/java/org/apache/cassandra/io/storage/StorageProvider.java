@@ -327,6 +327,7 @@ public interface StorageProvider
                     builder = builder.adviseRandom();
                     break;
                 case JSON_TEXT_ROWS:
+                case JSON_TEXT_POSITIONS:
                 case JSON_TEXT_WORDS:
                 case JSON_TEXT_LENGTHS:
                 case JSON_TEXT_STARTS:

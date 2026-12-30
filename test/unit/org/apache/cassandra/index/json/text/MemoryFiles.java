@@ -62,9 +62,7 @@ final class MemoryFiles implements TextFiles
     @Override
     public IndexOutput create(String name) throws IOException
     {
-        if (!TextFiles.names().contains(name))
-            throw new AssertionError(name);
-        if (name.equals(META) && synced.size() != TextFiles.names().size() - 1)
+        if (name.equals(META) && synced.size() != directory.listAll().length)
             throw new AssertionError("Synced are only " + synced);
         return directory.createOutput(name, IOContext.DEFAULT);
     }

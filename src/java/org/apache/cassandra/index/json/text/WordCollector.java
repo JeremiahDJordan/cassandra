@@ -17,6 +17,7 @@
 package org.apache.cassandra.index.json.text;
 
 import java.util.Arrays;
+import javax.annotation.Nullable;
 
 /**
  * Collects the different words of the text at one path, with how often it has each of them.
@@ -39,6 +40,12 @@ public final class WordCollector
     /** 1 more than the place of a word, by its hash, or 0. At most half of the places are used. */
     private int[] table = new int[64];
     private int size;
+    /** The word that was added last. */
+    private int last;
+    /** By occurrence, the word and its position. Empty if the path keeps no positions. */
+    private int[] wordsOfOccurrences = new int[0];
+    private int[] positions = new int[0];
+    private int occurrences;
 
     /**
      * @param path the same one for all words until {@link #clear}
@@ -55,6 +62,7 @@ public final class WordCollector
             if (hashes[i] == hash && Arrays.equals(bytes, offsets[i], offsets[i + 1], word, offset, offset + length))
             {
                 frequencies[i]++;
+                last = i;
                 return false;
             }
             place = place + 1 & table.length - 1;
@@ -70,9 +78,45 @@ public final class WordCollector
         System.arraycopy(word, offset, bytes, start, length);
         hashes[size] = hash;
         frequencies[size] = 1;
+        last = size;
         table[place] = ++size;
         offsets[size] = start + length;
         return true;
+    }
+
+    /**
+     * Called after each {@link #add} for a path that keeps the positions of its words.
+     *
+     * @param position not before that of the word before it
+     */
+    void addPosition(int position)
+    {
+        if (occurrences == positions.length)
+        {
+            int length = Math.max(64, 2 * occurrences);
+            wordsOfOccurrences = Arrays.copyOf(wordsOfOccurrences, length);
+            positions = Arrays.copyOf(positions, length);
+        }
+        wordsOfOccurrences[occurrences] = last;
+        positions[occurrences++] = position;
+    }
+
+    /**
+     * @return the positions by word, or {@code null} if there are none
+     */
+    @Nullable
+    private WordPositions wordPositions()
+    {
+        if (occurrences == 0)
+            return null;
+        int[] ends = new int[size + 1];
+        for (int i = 0; i < size; i++)
+            ends[i + 1] = ends[i] + frequencies[i];
+        int[] byWord = new int[occurrences];
+        int[] next = Arrays.copyOf(ends, size);
+        for (int i = 0; i < occurrences; i++)
+            byWord[next[wordsOfOccurrences[i]]++] = positions[i];
+        return WordPositions.of(byWord, ends);
     }
 
     private int place(int hash)
@@ -113,7 +157,7 @@ public final class WordCollector
      */
     TextDocument.Text text(int length)
     {
-        return new TextDocument.Text(Arrays.copyOf(bytes, offsets[size]), Arrays.copyOf(offsets, size + 1), Arrays.copyOf(hashes, size), Arrays.copyOf(frequencies, size), length);
+        return new TextDocument.Text(Arrays.copyOf(bytes, offsets[size]), Arrays.copyOf(offsets, size + 1), Arrays.copyOf(hashes, size), Arrays.copyOf(frequencies, size), wordPositions(), length);
     }
 
     public void clear()
@@ -127,6 +171,7 @@ public final class WordCollector
             table[place] = 0;
         }
         size = 0;
+        occurrences = 0;
     }
 
     /**
@@ -134,6 +179,6 @@ public final class WordCollector
      */
     public boolean isSmall()
     {
-        return hashes.length <= MAX_KEPT_WORDS && bytes.length <= MAX_KEPT_BYTES;
+        return hashes.length <= MAX_KEPT_WORDS && bytes.length <= MAX_KEPT_BYTES && positions.length <= MAX_KEPT_BYTES / Integer.BYTES;
     }
 }

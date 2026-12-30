@@ -527,7 +527,8 @@ public class RandomPartsTest extends JsonIndexTester
             case 9:
                 return of("p", "{\"$geoWithin\": {\"box\": {\"southwest\": {\"lat\": 0, \"lon\": 0}, \"northeast\": {\"lat\": 2, \"lon\": 2}}}}");
             case 10:
-                return of(anyOf(TEXT_PATHS, true), "{\"$phrase\": " + json(word() + ' ' + word()) + '}');
+                String phrase = json(anyOf(word() + ' ' + word(), word() + ' ' + word() + ' ' + word()));
+                return of(anyPaths(), "{\"$phrase\": " + anyOf(phrase, phrase, "{\"query\": " + phrase + ", \"slop\": " + (1 + random.nextInt(2)) + '}') + '}');
             case 11:
                 return of(anyPaths(), "{\"$match\": " + anyOf("{\"like\": \"%e%\"}", "{\"regex\": \"" + word() + "|green\"}", someWords()) + '}');
             default:

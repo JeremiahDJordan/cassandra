@@ -1204,6 +1204,52 @@ public class RowIndexTest extends JsonIndexTester
         });
     }
 
+    /**
+     * An SSTable can have an element with a phrase that a later write takes away, or a text that a later one replaces.
+     */
+    @Test
+    public void testPhrasesInParts() throws Throwable
+    {
+        for (String option : new String[]{ "", ", 'phrase_paths': ''" })
+        {
+            createTable("CREATE TABLE %s (id int PRIMARY KEY, title text, tags set<text>, list list<text>, a int)");
+            disableCompaction();
+            index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "' WITH OPTIONS = {'text_paths': 'title, tags, list'" + option + '}');
+            execute("INSERT INTO %s (id, tags, list) VALUES (1, {'red shoes', 'blue'}, ['red shoes', 'blue'])");
+            execute("INSERT INTO %s (id, tags, list) VALUES (2, {'red', 'shoes'}, ['red', 'shoes'])");
+            execute("INSERT INTO %s (id, title) VALUES (3, 'red shoes')");
+            execute("INSERT INTO %s (id, title) VALUES (4, 'shoes red')");
+            execute("INSERT INTO %s (id, title, tags, list) VALUES (5, 'red shoes', {'red shoes'}, ['red shoes'])");
+            flush();
+            execute("UPDATE %s SET tags = tags - {'red shoes'}, list = list - ['red shoes'] WHERE id = 1");
+            execute("UPDATE %s SET tags = tags + {'red shoes'}, list = list + ['red shoes'] WHERE id = 2");
+            execute("UPDATE %s SET title = 'shoes red' WHERE id = 3");
+            execute("UPDATE %s SET title = 'red shoes' WHERE id = 4");
+            execute("UPDATE %s SET a = 1 WHERE id = 5");
+            beforeAndAfterFlushAndCompaction(() -> {
+                for (String path : new String[]{ "tags", "list" })
+                    assertPhrase(path, new int[]{ 2, 5 }, new int[]{ 1, 3, 4 });
+                assertPhrase("title", new int[]{ 4, 5 }, new int[]{ 1, 2, 3 });
+                assertPhrase("title, tags", new int[]{ 2, 4, 5 }, new int[]{ 1, 3 });
+            });
+        }
+    }
+
+    private void assertPhrase(String paths, int[] ids, int[] others) throws Throwable
+    {
+        String phrase = "{\"" + paths + "\": {\"$phrase\": \"red shoes\"}}";
+        for (boolean isNegated : new boolean[]{ false, true })
+        {
+            int[] expected = isNegated ? others : ids;
+            Object[][] rows = new Object[expected.length][];
+            for (int i = 0; i < expected.length; i++)
+                rows[i] = row(expected[i]);
+            String filter = "{\"filter\": " + (isNegated ? "{\"$not\": " + phrase + '}' : phrase) + '}';
+            assertRowsIgnoringOrder(search(filter), rows);
+            assertRows(execute("SELECT count(*) FROM %s WHERE expr(" + index + ", ?)", filter), row((long) expected.length));
+        }
+    }
+
     private void assertNumberOfWords(String paths, int least, Integer... ids) throws Throwable
     {
         Object[][] rows = new Object[ids.length][];

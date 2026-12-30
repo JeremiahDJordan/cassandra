@@ -32,6 +32,7 @@ import org.apache.cassandra.index.sai.disk.v10.dict.V10SectionB;
 import org.apache.cassandra.index.sai.disk.v10.dict.V10StringLeafBlock;
 import org.apache.cassandra.index.sai.disk.v10.dict.V10UpperTrie;
 import org.apache.cassandra.index.sai.disk.v10.postings.V10PostingList;
+import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.io.util.Prefetches;
 import org.apache.lucene.index.CorruptIndexException;
 import org.apache.lucene.store.IndexInput;
@@ -51,6 +52,8 @@ final class TextWordsReader implements Closeable
     private final IndexInput wordsInput;
     private final IndexInput rowsInput;
     private final IndexInput treeInput;
+    @Nullable
+    private final IndexInput positionsInput;
     private final V10PageSource wordsSource;
     private final V10PageSource rowsSource;
     private final V10PageSource treeSource;
@@ -58,12 +61,16 @@ final class TextWordsReader implements Closeable
     private final long treeRoot;
     private final int numBlocks;
 
-    TextWordsReader(IndexInput wordsInput, IndexInput rowsInput, IndexInput treeInput,
+    /**
+     * @param positionsInput {@code null} if no path keeps positions
+     */
+    TextWordsReader(IndexInput wordsInput, IndexInput rowsInput, IndexInput treeInput, @Nullable IndexInput positionsInput,
                     long blocksEnd, long treeRoot, int numBlocks) throws IOException
     {
         this.wordsInput = wordsInput;
         this.rowsInput = rowsInput;
         this.treeInput = treeInput;
+        this.positionsInput = positionsInput;
         this.wordsSource = (V10PageSource) wordsInput;
         this.rowsSource = (V10PageSource) rowsInput;
         this.treeSource = (V10PageSource) treeInput;
@@ -127,6 +134,28 @@ final class TextWordsReader implements Closeable
         return V10PostingList.open(entry, rowsSource, null, null, readFrequencies, TextWordsWriter.MAX_INLINE_ROWS);
     }
 
+    /**
+     * @return with frequencies and positions
+     */
+    V10PostingList openPositions(V10SectionB.Entry entry) throws IOException
+    {
+        return V10PostingList.open(checkPositions(entry), rowsSource, (V10PageSource) positionsInput, null, true, TextWordsWriter.MAX_INLINE_ROWS);
+    }
+
+    String positionsPath()
+    {
+        return ((V10PageSource) positionsInput).filePath();
+    }
+
+    private V10SectionB.Entry checkPositions(V10SectionB.Entry entry) throws CorruptIndexException
+    {
+        if (positionsInput == null)
+            throw new IllegalStateException("No path has positions");
+        if (!entry.hasPositions)
+            throw new CorruptIndexException("A word without positions", wordsSource.filePath());
+        return entry;
+    }
+
     static TextSource.WordRows asWordRows(V10PostingList list)
     {
         return new WordRowsAdapter(list);
@@ -157,6 +186,12 @@ final class TextWordsReader implements Closeable
         public int frequency() throws IOException
         {
             return list.frequencyChecked();
+        }
+
+        @Override
+        public void writePositions(DataOutputBuffer out) throws IOException
+        {
+            list.copyPositions(out);
         }
 
         @Override
@@ -284,6 +319,15 @@ final class TextWordsReader implements Closeable
         @Nullable
         V10SectionB.Entry find(int path, byte[] word) throws IOException
         {
+            return find(path, word, false);
+        }
+
+        /**
+         * @param readPositions whether the entry is for {@link #openPositions}
+         */
+        @Nullable
+        V10SectionB.Entry find(int path, byte[] word, boolean readPositions) throws IOException
+        {
             if (numBlocks == 0)
                 return null;
             int keyLen = buildKey(path, word, 0, word.length);
@@ -299,7 +343,9 @@ final class TextWordsReader implements Closeable
                 if (idx < 0)
                     return null;
                 V10BlockCodec.ensureSectionBLoaded(wordsCursor, blockStart, view);
-                return validateEntry(V10SectionB.readEntry(view.secBBuf, view.secBOff, view.secBLen, view.entryCount, view.flags, idx, TextWordsWriter.MAX_INLINE_ROWS, wordsCursor.filePath()));
+                if (readPositions)
+                    return validateEntry(V10SectionB.readEntry(view.secBBuf, view.secBOff, view.secBLen, view.entryCount, view.flags, idx, TextWordsWriter.MAX_INLINE_ROWS, wordsCursor.filePath()));
+                return validateEntry(V10SectionB.readEntryWithoutPositions(view.secBBuf, view.secBOff, view.secBLen, view.entryCount, view.flags, idx, TextWordsWriter.MAX_INLINE_ROWS, wordsCursor.filePath()));
             }
             finally
             {
@@ -370,9 +416,9 @@ final class TextWordsReader implements Closeable
     /**
      * Sequential streaming source of all words of one path for merges (reads through {@code openWhole} inputs).
      */
-    TextSource.SourceWords sourceWords(int path)
+    TextSource.SourceWords sourceWords(int path, boolean hasPositions)
     {
-        return new PathSourceWords(path);
+        return new PathSourceWords(path, hasPositions);
     }
 
     private class PathBlockWalk
@@ -382,7 +428,7 @@ final class TextWordsReader implements Closeable
         final byte pathLo;
         final V10PageCursor wordsCursor = new V10PageCursor(wordsSource.clone());
         @Nullable
-        private V10PageCursor rowsCursor;
+        V10PageCursor rowsCursor;
         final V10BlockCodec.BlockView view = new V10BlockCodec.BlockView();
         final V10StringLeafBlock.TermCursor termCursor = new V10StringLeafBlock.TermCursor();
         @Nullable
@@ -489,8 +535,8 @@ final class TextWordsReader implements Closeable
         V10SectionB.Entry currentEntry() throws IOException
         {
             V10BlockCodec.ensureSectionBLoaded(wordsCursor, currentBlockStart, view);
-            return validateEntry(V10SectionB.readEntry(view.secBBuf, view.secBOff, view.secBLen, view.entryCount, view.flags,
-                                                       termCursor.currentEntryIdx(), TextWordsWriter.MAX_INLINE_ROWS, wordsCursor.filePath()));
+            return validateEntry(V10SectionB.readEntryWithoutPositions(view.secBBuf, view.secBOff, view.secBLen, view.entryCount, view.flags,
+                                                                        termCursor.currentEntryIdx(), TextWordsWriter.MAX_INLINE_ROWS, wordsCursor.filePath()));
         }
 
         TextSource.WordRows openCurrentRows(boolean readFrequencies) throws IOException
@@ -557,8 +603,8 @@ final class TextWordsReader implements Closeable
             if (!inPatternWalk)
                 return super.currentEntry();
             V10BlockCodec.ensureSectionBLoaded(wordsCursor, currentBlockStart, view);
-            return validateEntry(V10SectionB.readEntry(view.secBBuf, view.secBOff, view.secBLen, view.entryCount, view.flags,
-                                                       walk.entryIndices[walk.matchPos], TextWordsWriter.MAX_INLINE_ROWS, wordsCursor.filePath()));
+            return validateEntry(V10SectionB.readEntryWithoutPositions(view.secBBuf, view.secBOff, view.secBLen, view.entryCount, view.flags,
+                                                                        walk.entryIndices[walk.matchPos], TextWordsWriter.MAX_INLINE_ROWS, wordsCursor.filePath()));
         }
 
         @Override
@@ -730,11 +776,18 @@ final class TextWordsReader implements Closeable
     private final class PathSourceWords extends PathBlockWalk implements TextSource.SourceWords
     {
         private final BytesRef currentWord = new BytesRef();
+        private final boolean hasPositions;
+        /** Made for the first word if the path has positions. */
+        private V10PageCursor positionsCursor;
+        private V10PageCursor inlinePositionsCursor;
+        private final V10SectionB.BlockCursor entries = new V10SectionB.BlockCursor();
+        private long blockOfEntries = -1;
         private boolean started;
 
-        private PathSourceWords(int path)
+        private PathSourceWords(int path, boolean hasPositions)
         {
             super(path);
+            this.hasPositions = hasPositions;
         }
 
         @Nullable
@@ -762,13 +815,28 @@ final class TextWordsReader implements Closeable
         @Override
         public TextSource.WordRows rows() throws IOException
         {
-            return openCurrentRows(true);
+            if (!hasPositions)
+                return openCurrentRows(true);
+            if (rowsCursor == null)
+            {
+                rowsCursor = new V10PageCursor(rowsSource.clone());
+                positionsCursor = new V10PageCursor(((V10PageSource) positionsInput).clone());
+                inlinePositionsCursor = new V10PageCursor(((V10PageSource) positionsInput).clone());
+            }
+            // goes through the entries of a leaf once, where the place of the positions of each depends on those before it
+            if (blockOfEntries != currentBlockStart)
+            {
+                V10BlockCodec.ensureSectionBLoaded(wordsCursor, currentBlockStart, view);
+                entries.reset(view.secBBuf, view.secBOff, view.secBLen, view.entryCount, view.flags, wordsCursor.filePath());
+                blockOfEntries = currentBlockStart;
+            }
+            return asWordRows((V10PostingList) entries.openPostingAt(termCursor.currentEntryIdx(), true, true, null, rowsCursor, null, inlinePositionsCursor, positionsCursor, null, null, true));
         }
     }
 
     @Override
     public void close() throws IOException
     {
-        IOUtils.close(wordsInput, rowsInput, treeInput);
+        IOUtils.close(wordsInput, rowsInput, treeInput, positionsInput);
     }
 }

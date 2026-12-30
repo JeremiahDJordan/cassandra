@@ -220,6 +220,10 @@ public enum IndexComponentType
      * Of the words of the analyzed paths: their rows.
      */
     JSON_TEXT_ROWS("TextRows"),
+    /**
+     * The positions of the words in the texts, if an analyzed path keeps them.
+     */
+    JSON_TEXT_POSITIONS("TextPositions"),
     JSON_TEXT_WORDS("TextWords"),
     JSON_TEXT_LENGTHS("TextLengths"),
     JSON_TEXT_STARTS("TextStarts"),

@@ -126,9 +126,16 @@ final class FilterConditions
                 conditions.add(match.isNegated() ? SegmentCondition.not(words) : words);
                 break;
             case PHRASE:
+                Filter.PhraseMatch phrase = (Filter.PhraseMatch) filter;
+                TextQuery exact = phrase.phrase().exact();
+                if (exact != null)
+                {
+                    SegmentCondition ofPhrase = words(exact, merged, work);
+                    conditions.add(phrase.isNegated() ? SegmentCondition.not(ofPhrase) : ofPhrase);
+                    break;
+                }
                 // the index knows only which documents have all words
                 isComplete = false;
-                Filter.PhraseMatch phrase = (Filter.PhraseMatch) filter;
                 if (!phrase.isNegated())
                     conditions.add(words(phrase.phrase().words(), merged, work));
                 break;

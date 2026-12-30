@@ -41,6 +41,8 @@ public final class TextDocument
         private final int[] offsets;
         private final int[] hashes;
         private final int[] frequencies;
+        @Nullable
+        private final WordPositions positions;
         private final byte encodedLength;
         /** The places of the words in the order of their bytes. */
         private volatile int[] sorted;
@@ -50,14 +52,16 @@ public final class TextDocument
          * @param bytes of the different words of the text in any order, at least one; the arrays are kept
          * @param offsets where each word begins, and where the last one ends
          * @param hashes as {@link MemoryText#hash} gives them for the path
+         * @param positions {@code null} if the path keeps none
          * @param length without the words that share the place of another one
          */
-        Text(byte[] bytes, int[] offsets, int[] hashes, int[] frequencies, int length)
+        Text(byte[] bytes, int[] offsets, int[] hashes, int[] frequencies, @Nullable WordPositions positions, int length)
         {
             this.bytes = bytes;
             this.offsets = offsets;
             this.hashes = hashes;
             this.frequencies = frequencies;
+            this.positions = positions;
             this.encodedLength = SmallFloat.intToByte4(length);
         }
 
@@ -95,6 +99,12 @@ public final class TextDocument
             return frequencies;
         }
 
+        @Nullable
+        WordPositions positions()
+        {
+            return positions;
+        }
+
         /**
          * @param i the place of the word in {@link #hashes} and {@link #frequencies}
          */
@@ -113,7 +123,7 @@ public final class TextDocument
 
         private long memory()
         {
-            return ObjectSizes.sizeOfArray(bytes) + ObjectSizes.sizeOfArray(offsets) + ObjectSizes.sizeOfArray(hashes) + ObjectSizes.sizeOfArray(frequencies);
+            return ObjectSizes.sizeOfArray(bytes) + ObjectSizes.sizeOfArray(offsets) + ObjectSizes.sizeOfArray(hashes) + ObjectSizes.sizeOfArray(frequencies) + (positions == null ? 0 : positions.memory());
         }
 
         /**

@@ -48,6 +48,7 @@ import org.apache.cassandra.index.json.search.SearchTooExpensiveException;
 import org.apache.cassandra.index.sai.disk.v10.dict.V10SectionB;
 import org.apache.cassandra.index.sai.disk.v10.postings.V10Bm25Impacts;
 import org.apache.cassandra.index.sai.disk.v10.postings.V10PostingList;
+import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.Pair;
 import org.apache.lucene.util.BytesRef;
@@ -169,8 +170,8 @@ public class TextSegmentTest
                         }
                         MemoryFiles alone = new MemoryFiles();
                         TextSegmentWriter.write(alone, paths, to - from, checked, local, UNLIMITED);
-                        assertThat(together[i].synced()).isEqualTo(TextFiles.names());
-                        for (String name : TextFiles.names())
+                        assertThat(together[i].synced()).isEqualTo(TextFiles.names(paths));
+                        for (String name : TextFiles.names(paths))
                             assertThat(together[i].bytes(name)).as("ascending %s, output %d of %d, %s", ascending, i, count, name).isEqualTo(alone.bytes(name));
                     }
                 }
@@ -2137,7 +2138,7 @@ public class TextSegmentTest
         try (TextSegment segment = TextSegment.open(files, paths))
         {
             assertContents(segment, 0, new TextDocument[]{ document });
-            for (String name : TextFiles.names())
+            for (String name : TextFiles.names(paths))
                 files.delete(name);
             assertContents(segment, 1, new TextDocument[]{ document });
         }
@@ -2150,7 +2151,7 @@ public class TextSegmentTest
         MemoryFiles files = new MemoryFiles();
         TextSegmentWriter.write(files, paths, batch.rows(), CheckedSources.of(List.of(batch), UNLIMITED), List.of(row -> row), UNLIMITED);
         Random random = new Random(1);
-        for (String name : TextFiles.names())
+        for (String name : TextFiles.names(paths))
         {
             byte[] bytes = files.bytes(name);
             for (int i = 0; i < 40; i++)
@@ -2196,35 +2197,41 @@ public class TextSegmentTest
         TextBatch batch = batch(IntStream.range(0, 3000).mapToObj(row -> "x" + Strings.repeat(" y", random.nextInt(5))));
         MemoryFiles files = new MemoryFiles();
         TextSegmentWriter.write(files, paths, batch.rows(), CheckedSources.of(List.of(batch), UNLIMITED), List.of(row -> row), UNLIMITED);
-        byte[] bytes = files.bytes(TextFiles.ROWS);
         TextQuery query = query("x y", false, false);
+        TextQuery phrase = paths.phrase("x y y", PATHS[0], 0).exact();
         RankedText ranked;
         try (TextSegment segment = TextSegment.open(files, paths))
         {
             ranked = ranked(query, false, segment);
         }
-        int payloadLen = bytes.length - TextWordsWriter.DATA_HEADER_BYTES - TextWordsWriter.DATA_FOOTER_BYTES;
-        int failures = 0;
-        for (int i = 0; i < 500; i++)
+        for (String name : List.of(TextFiles.ROWS, TextFiles.POSITIONS))
         {
-            byte[] damaged = bytes.clone();
-            for (int j = 0; j < 20; j++)
-                damaged[TextWordsWriter.DATA_HEADER_BYTES + random.nextInt(payloadLen)] = (byte) random.nextInt(256);
-            files.replace(TextFiles.ROWS, damaged);
-            try (TextSegment segment = TextSegment.open(files, paths))
+            byte[] bytes = files.bytes(name);
+            int payloadLen = bytes.length - TextWordsWriter.DATA_HEADER_BYTES - TextWordsWriter.DATA_FOOTER_BYTES;
+            int failures = 0;
+            for (int i = 0; i < 500; i++)
             {
-                try
+                byte[] damaged = bytes.clone();
+                for (int j = 0; j < 20; j++)
+                    damaged[TextWordsWriter.DATA_HEADER_BYTES + random.nextInt(payloadLen)] = (byte) random.nextInt(256);
+                files.replace(name, damaged);
+                try (TextSegment segment = TextSegment.open(files, paths))
                 {
-                    segment.ranked(ranked, null, arrays).best(10, null, null, new WorstScore(), UNLIMITED);
-                    allRows(segment.rows(query, UNLIMITED));
-                }
-                catch (CorruptTextException e)
-                {
-                    failures++;
+                    try
+                    {
+                        segment.ranked(ranked, null, arrays).best(10, null, null, new WorstScore(), UNLIMITED);
+                        allRows(segment.rows(query, UNLIMITED));
+                        allRows(segment.rows(phrase, UNLIMITED));
+                    }
+                    catch (CorruptTextException e)
+                    {
+                        failures++;
+                    }
                 }
             }
+            assertThat(failures).as(name).isPositive();
+            files.replace(name, bytes);
         }
-        assertThat(failures).isPositive();
     }
 
     @Test
@@ -2264,7 +2271,7 @@ public class TextSegmentTest
             files.forgetPages();
             segment.validate(UNLIMITED);
             write(batch.rows(), List.of(segment), List.of(row -> row)).close();
-            for (String name : TextFiles.names())
+            for (String name : TextFiles.names(paths))
                 assertThat(files.readBefore(name)).as(name).isZero();
         }
     }
@@ -2292,7 +2299,7 @@ public class TextSegmentTest
     {
         MemoryFiles files = new MemoryFiles();
         TextSegmentWriter.write(files, paths, rows, CheckedSources.of(sources, UNLIMITED), maps, UNLIMITED);
-        assertThat(files.synced()).isEqualTo(TextFiles.names());
+        assertThat(files.synced()).isEqualTo(TextFiles.names(paths));
         return TextSegment.open(files, paths);
     }
 
@@ -2327,7 +2334,16 @@ public class TextSegmentTest
             SortedMap<Integer, Integer> found = new TreeMap<>();
             TextSource.WordRows ofWord = words.rows();
             for (int row = ofWord.next(); row != RowIterator.END; row = ofWord.next())
+            {
                 found.put(row, ofWord.frequency());
+                WordPositions positions = rows[row].text(path).positions();
+                if (positions == null || row % 3 == 0)
+                    continue;
+                DataOutputBuffer bytes = new DataOutputBuffer();
+                ofWord.writePositions(bytes);
+                int word = indexOf(rows[row].text(path), entry.getKey());
+                assertThat(bytes.toByteArray()).isEqualTo(Arrays.copyOfRange(positions.bytes, positions.offsets[word], positions.offsets[word + 1]));
+            }
             assertThat(found).isEqualTo(entry.getValue());
             assertThat(segment.documents(path, entry.getKey())).isEqualTo(found.size());
             assertThat(ByteBufferUtil.getArray(list.word())).isEqualTo(entry.getKey());
@@ -2336,6 +2352,11 @@ public class TextSegmentTest
         }
         assertThat(words.next()).isNull();
         assertThat(segment.documents(path, "x".getBytes(StandardCharsets.UTF_8))).isZero();
+    }
+
+    private static int indexOf(TextDocument.Text text, byte[] word)
+    {
+        return IntStream.range(0, text.size()).filter(i -> Arrays.equals(text.unsorted(i), word)).findFirst().orElseThrow();
     }
 
     private static List<Integer> boxed(int[] rows)

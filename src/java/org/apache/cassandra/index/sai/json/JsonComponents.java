@@ -106,7 +106,7 @@ final class JsonComponents implements ComponentsContext
     @Override
     public Set<IndexComponentType> perIndexComponentTypes(Version version)
     {
-        Set<IndexComponentType> types = SegmentFiles.types(index.textPaths() != null);
+        Set<IndexComponentType> types = SegmentFiles.types(index.textPaths());
         types.add(IndexComponentType.COLUMN_COMPLETION_MARKER);
         return types;
     }

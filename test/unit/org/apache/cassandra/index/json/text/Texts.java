@@ -50,7 +50,7 @@ public final class Texts
 
     public static TextPaths paths(String analyzer, String... paths)
     {
-        return new TextPaths(Stream.of(paths).map(path -> new Definition(path, analyzer, null)).collect(Collectors.toList()));
+        return new TextPaths(Stream.of(paths).map(path -> new Definition(path, analyzer, null).withPositions()).collect(Collectors.toList()));
     }
 
     /**
@@ -58,7 +58,7 @@ public final class Texts
      */
     static TextPaths typingPaths(String analyzer, List<String> typing, String... paths)
     {
-        return new TextPaths(Stream.of(paths).map(path -> new Definition(path, analyzer, null, typing.contains(path), List.of())).collect(Collectors.toList()));
+        return new TextPaths(Stream.of(paths).map(path -> new Definition(path, analyzer, null, typing.contains(path), List.of()).withPositions()).collect(Collectors.toList()));
     }
 
     public static TextDocument document(TextPaths paths, String json)
