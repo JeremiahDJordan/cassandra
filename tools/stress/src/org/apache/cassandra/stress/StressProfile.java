@@ -44,6 +44,12 @@ import org.apache.cassandra.cql3.statements.ModificationStatement;
 import org.apache.cassandra.cql3.statements.schema.CreateTableStatement;
 import org.apache.cassandra.exceptions.RequestValidationException;
 import org.apache.cassandra.exceptions.SyntaxException;
+import org.apache.cassandra.db.marshal.AbstractType;
+import org.apache.cassandra.db.marshal.FloatType;
+import org.apache.cassandra.db.marshal.ListType;
+import org.apache.cassandra.db.marshal.MapType;
+import org.apache.cassandra.db.marshal.SetType;
+import org.apache.cassandra.db.marshal.VectorType;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.stress.generate.*;
 import org.apache.cassandra.stress.generate.values.*;
@@ -205,13 +211,16 @@ public class StressProfile implements Serializable
                 DistributionFactory population = !spec.containsKey("population") ? null : OptionDistribution.get((String) spec.remove("population"));
                 DistributionFactory size = !spec.containsKey("size") ? null : OptionDistribution.get((String) spec.remove("size"));
                 DistributionFactory clustering = !spec.containsKey("cluster") ? null : OptionDistribution.get((String) spec.remove("cluster"));
+                int vocabulary = !spec.containsKey("vocabulary") ? 0 : ((Number) spec.remove("vocabulary")).intValue();
+
+                String file = (String) spec.remove("file");
 
                 if (!spec.isEmpty())
                     throw new IllegalArgumentException("Unrecognised option(s) in column spec: " + spec);
                 if (name == null)
                     throw new IllegalArgumentException("Missing name argument in column spec");
 
-                GeneratorConfig config = new GeneratorConfig(seedStr + name, clustering, size, population);
+                GeneratorConfig config = new GeneratorConfig(seedStr + name, clustering, size, population, vocabulary, file);
                 columnConfigs.put(name, config);
             }
         }
@@ -443,21 +452,73 @@ public class StressProfile implements Serializable
         }
 
         List<Generator> partitionColumns = metadata.partitionKeyColumns().stream()
-                                                   .map(c -> new ColumnInfo(c.name.toString(), c.type.asCQL3Type().toString(), "", columnConfigs.get(c.name.toString())))
-                                                   .map(c -> c.getGenerator())
+                                                   .map(c -> offlineGenerator(c.name.toString(), c.type.unwrap()))
                                                    .collect(Collectors.toList());
 
         List<Generator> clusteringColumns = metadata.clusteringColumns().stream()
-                                                    .map(c -> new ColumnInfo(c.name.toString(), c.type.asCQL3Type().toString(), "", columnConfigs.get(c.name.toString())))
-                                                    .map(c -> c.getGenerator())
+                                                    .map(c -> offlineGenerator(c.name.toString(), c.type.unwrap()))
                                                     .collect(Collectors.toList());
 
         List<Generator> regularColumns = com.google.common.collect.Lists.newArrayList(metadata.regularAndStaticColumns().selectOrderIterator()).stream()
-                                                                        .map(c -> new ColumnInfo(c.name.toString(), c.type.asCQL3Type().toString(), "", columnConfigs.get(c.name.toString())))
-                                                                        .map(c -> c.getGenerator())
+                                                                        .map(c -> offlineGenerator(c.name.toString(), c.type.unwrap()))
                                                                         .collect(Collectors.toList());
 
         return new PartitionGenerator(partitionColumns, clusteringColumns, regularColumns, PartitionGenerator.Order.ARBITRARY);
+    }
+
+    /**
+     * The generator of a column, or of the elements of a collection. The column spec of the elements of a set or list
+     * column c is named c.element, and those of a map column c.key and c.value; without one they have the spec of c.
+     */
+    private Generator<?> offlineGenerator(String name, AbstractType<?> type)
+    {
+        GeneratorConfig config = columnConfigs.get(name);
+        if (config == null)
+        {
+            int dot = name.lastIndexOf('.');
+            if (dot > 0)
+                config = columnConfigs.get(name.substring(0, dot));
+        }
+        if (config == null)
+            config = new GeneratorConfig(seedStr + name, null, null, null);
+        if (type instanceof SetType)
+            return new Sets<>(name, offlineGenerator(name + ".element", ((SetType<?>) type).getElementsType()), config);
+        if (type instanceof ListType)
+            return new Lists<>(name, offlineGenerator(name + ".element", ((ListType<?>) type).getElementsType()), config);
+        if (type instanceof MapType)
+            return new Maps<>(name,
+                              offlineGenerator(name + ".key", ((MapType<?, ?>) type).getKeysType()),
+                              offlineGenerator(name + ".value", ((MapType<?, ?>) type).getValuesType()),
+                              config);
+        if (type instanceof VectorType)
+        {
+            VectorType<?> vectorType = (VectorType<?>) type;
+            if (vectorType.elementType != FloatType.instance)
+                throw new UnsupportedOperationException("Only vectors of floats are supported: " + name);
+            return config.file != null ? new FileVectors(name, vectorType.dimension, config)
+                                       : new Vectors(name, vectorType.dimension, config);
+        }
+        return ColumnInfo.getGenerator(name, type.asCQL3Type().toString(), null, config);
+    }
+
+    /** The CREATE INDEX statements of the extra definitions. */
+    public List<String> getIndexStatements()
+    {
+        List<String> indexes = new ArrayList<>();
+        if (extraSchemaDefinitions != null)
+            for (String definition : extraSchemaDefinitions)
+                if (definition.trim().toUpperCase().matches("CREATE\\s+(CUSTOM\\s+)?INDEX\\s(?s:.*)"))
+                    indexes.add(definition);
+        return indexes;
+    }
+
+    /** The CQL of the query with the given name. */
+    public String getQueryCql(String name)
+    {
+        StressYaml.QueryDef query = queries.get(name);
+        if (query == null)
+            throw new IllegalArgumentException("No query defined with name " + name);
+        return query.cql;
     }
 
     public CreateTableStatement.Raw getCreateStatement()
@@ -762,7 +823,9 @@ public class StressProfile implements Serializable
                 case "ASCII":
                 case "TEXT":
                 case "VARCHAR":
-                    return new Strings(name, config);
+                    if (config.file != null)
+                        return new FileTexts(name, config);
+                    return config.vocabulary > 0 ? new Words(name, config) : new Strings(name, config);
                 case "BIGINT":
                 case "COUNTER":
                     return new Longs(name, config);

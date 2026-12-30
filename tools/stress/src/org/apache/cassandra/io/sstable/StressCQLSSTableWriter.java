@@ -42,21 +42,30 @@ import org.apache.cassandra.cql3.CqlParser;
 import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.cql3.UpdateParameters;
 import org.apache.cassandra.cql3.functions.types.TypeCodec;
-import org.apache.cassandra.cql3.statements.UpdateStatement;
+import org.apache.cassandra.cql3.statements.ModificationStatement;
+import org.apache.cassandra.cql3.statements.schema.CreateIndexStatement;
 import org.apache.cassandra.cql3.statements.schema.CreateTableStatement;
 import org.apache.cassandra.cql3.statements.schema.CreateTypeStatement;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Directories;
 import org.apache.cassandra.db.Keyspace;
+import org.apache.cassandra.db.RegularAndStaticColumns;
+import org.apache.cassandra.db.Slice;
+import org.apache.cassandra.db.Slices;
 import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.exceptions.RequestValidationException;
 import org.apache.cassandra.exceptions.SyntaxException;
+import org.apache.cassandra.index.sai.StorageAttachedIndex;
+import org.apache.cassandra.index.sai.StorageAttachedIndexGroup;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
+import org.apache.cassandra.schema.ColumnMetadata;
+import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.KeyspaceMetadata;
 import org.apache.cassandra.schema.KeyspaceParams;
+import org.apache.cassandra.schema.Keyspaces;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaTransformations;
 import org.apache.cassandra.schema.TableId;
@@ -121,17 +130,17 @@ public class StressCQLSSTableWriter implements Closeable
     }
 
     private final AbstractSSTableSimpleWriter writer;
-    private final UpdateStatement insert;
+    private final List<ModificationStatement> statements;
     private final List<ColumnSpecification> boundNames;
     private final List<TypeCodec> typeCodecs;
     private final ColumnFamilyStore cfs;
 
-    private StressCQLSSTableWriter(ColumnFamilyStore cfs, AbstractSSTableSimpleWriter writer, UpdateStatement insert, List<ColumnSpecification> boundNames)
+    private StressCQLSSTableWriter(ColumnFamilyStore cfs, AbstractSSTableSimpleWriter writer, List<ModificationStatement> statements)
     {
         this.cfs = cfs;
         this.writer = writer;
-        this.insert = insert;
-        this.boundNames = boundNames;
+        this.statements = statements;
+        this.boundNames = statements.get(0).getBindVariables();
         this.typeCodecs = boundNames.stream().map(bn ->  JavaDriverUtils.codecFor(JavaDriverUtils.driverType(bn.type)))
                                              .collect(Collectors.toList());
     }
@@ -250,31 +259,63 @@ public class StressCQLSSTableWriter implements Closeable
     public StressCQLSSTableWriter rawAddRow(List<ByteBuffer> values)
     throws InvalidRequestException, IOException
     {
-        if (values.size() != boundNames.size())
-            throw new InvalidRequestException(String.format("Invalid number of arguments, expecting %d values but got %d", boundNames.size(), values.size()));
+        return rawApply(0, values);
+    }
+
+    /** The bind variables of a statement: 0 is the one of using(), and the others are the ones of withStatements(). */
+    public List<ColumnSpecification> boundNames(int statement)
+    {
+        return statements.get(statement).getBindVariables();
+    }
+
+    public boolean isClusteringColumn(String name)
+    {
+        ColumnMetadata column = cfs.metadata().getColumn(ByteBufferUtil.bytes(name));
+        return column != null && column.isClusteringColumn();
+    }
+
+    /** Applies a statement, see {@link #boundNames(int)}, with the given serialized values for its bind variables. */
+    public StressCQLSSTableWriter rawApply(int statementIndex, List<ByteBuffer> values)
+    throws InvalidRequestException, IOException
+    {
+        ModificationStatement statement = statements.get(statementIndex);
+        int expected = statement.getBindVariables().size();
+        if (values.size() != expected)
+            throw new InvalidRequestException(String.format("Invalid number of arguments, expecting %d values but got %d", expected, values.size()));
 
         QueryOptions options = QueryOptions.forInternalCalls(null, values);
         ClientState state = ClientState.forInternalCalls();
-        List<ByteBuffer> keys = insert.buildPartitionKeyNames(options, state);
-        SortedSet<Clustering<?>> clusterings = insert.createClustering(options, state);
+        List<ByteBuffer> keys = statement.buildPartitionKeyNames(options, state);
 
         long now = currentTimeMillis();
         // Note that we asks indexes to not validate values (the last 'false' arg below) because that triggers a 'Keyspace.open'
         // and that forces a lot of initialization that we don't want.
-        UpdateParameters params = new UpdateParameters(insert.metadata(),
-                                                       insert.updatedColumns(),
+        UpdateParameters params = new UpdateParameters(statement.metadata(),
+                                                       statement.updatedColumns(),
                                                        ClientState.forInternalCalls(),
                                                        options,
-                                                       insert.getTimestamp(TimeUnit.MILLISECONDS.toMicros(now), options),
+                                                       statement.getTimestamp(TimeUnit.MILLISECONDS.toMicros(now), options),
                                                        (int) TimeUnit.MILLISECONDS.toSeconds(now),
-                                                       insert.getTimeToLive(options), Collections.emptyMap());
+                                                       statement.getTimeToLive(options), Collections.emptyMap());
 
         try
         {
+            if (statement.hasSlices())
+            {
+                Slices slices = statement.createSlices(options);
+                for (ByteBuffer key : keys)
+                {
+                    for (Slice slice : slices)
+                        statement.addUpdateForKey(writer.getUpdateFor(key), slice, params);
+                }
+                return this;
+            }
+
+            SortedSet<Clustering<?>> clusterings = statement.createClustering(options, state);
             for (ByteBuffer key : keys)
             {
                 for (Clustering<?> clustering : clusterings)
-                    insert.addUpdateForKey(writer.getUpdateFor(key), clustering, params);
+                    statement.addUpdateForKey(writer.getUpdateFor(key), clustering, params);
             }
             return this;
         }
@@ -359,7 +400,8 @@ public class StressCQLSSTableWriter implements Closeable
 
         private CreateTableStatement.Raw schemaStatement;
         private final List<CreateTypeStatement.Raw> typeStatements;
-        private UpdateStatement.ParsedInsert insertStatement;
+        private ModificationStatement.Parsed insertStatement;
+        private final List<ModificationStatement.Parsed> otherStatements = new ArrayList<>();
         private IPartitioner partitioner;
 
         private boolean sorted = false;
@@ -501,7 +543,15 @@ public class StressCQLSSTableWriter implements Closeable
          */
         public Builder using(String insert)
         {
-            this.insertStatement = parseStatement(insert, UpdateStatement.ParsedInsert.class, "INSERT");
+            this.insertStatement = parseStatement(insert, ModificationStatement.Parsed.class, "INSERT/UPDATE/DELETE");
+            return this;
+        }
+
+        /** Other INSERT, UPDATE and DELETE statements that the writer can apply, see {@link StressCQLSSTableWriter#rawApply}. */
+        public Builder withStatements(List<String> statements)
+        {
+            for (String statement : statements)
+                otherStatements.add(parseStatement(statement, ModificationStatement.Parsed.class, "INSERT/UPDATE/DELETE"));
             return this;
         }
 
@@ -583,17 +633,25 @@ public class StressCQLSSTableWriter implements Closeable
                 if (partitioner == null)
                     partitioner = cfs.getPartitioner();
 
-                UpdateStatement preparedInsert = prepareInsert();
+                List<ModificationStatement> statements = new ArrayList<>();
+                statements.add(prepare(insertStatement));
+                for (ModificationStatement.Parsed statement : otherStatements)
+                    statements.add(prepare(statement));
+                RegularAndStaticColumns columns = cfs.metadata().regularAndStaticColumns();
                 AbstractSSTableSimpleWriter writer = sorted
-                                                     ? new SSTableSimpleWriter(cfs.getDirectories().getDirectoryForNewSSTables(), cfs.metadata, preparedInsert.updatedColumns(), -1)
-                                                     : new SSTableSimpleUnsortedWriter(cfs.getDirectories().getDirectoryForNewSSTables(), cfs.metadata, preparedInsert.updatedColumns(), bufferSizeInMiB);
+                                                     ? new SSTableSimpleWriter(cfs.getDirectories().getDirectoryForNewSSTables(), cfs.metadata, columns, -1)
+                                                     : new SSTableSimpleUnsortedWriter(cfs.getDirectories().getDirectoryForNewSSTables(), cfs.metadata, columns, bufferSizeInMiB);
 
                 if (format != null)
                     writer.setSSTableFormatType(format);
 
                 writer.setRangeAwareWriting(makeRangeAware);
 
-                return new StressCQLSSTableWriter(cfs, writer, preparedInsert, preparedInsert.getBindVariables());
+                StorageAttachedIndexGroup saiGroup = StorageAttachedIndexGroup.getIndexGroup(cfs);
+                if (saiGroup != null)
+                    writer.addIndexGroup(saiGroup);
+
+                return new StressCQLSSTableWriter(cfs, writer, statements);
             }
         }
 
@@ -618,6 +676,18 @@ public class StressCQLSSTableWriter implements Closeable
          */
         public static ColumnFamilyStore createOfflineTable(CreateTableStatement.Raw schemaStatement, List<CreateTypeStatement.Raw> typeStatements, List<File> directoryList)
         {
+            return createOfflineTable(schemaStatement, typeStatements, Collections.emptyList(), directoryList);
+        }
+
+        /**
+         * Creates the table according to schema statement, with the given indexes and data directories. Only SAI indexes
+         * are supported.
+         */
+        public static ColumnFamilyStore createOfflineTable(CreateTableStatement.Raw schemaStatement,
+                                                           List<CreateTypeStatement.Raw> typeStatements,
+                                                           List<CreateIndexStatement.Raw> indexStatements,
+                                                           List<File> directoryList)
+        {
             String keyspace = schemaStatement.keyspace();
 
             Schema.instance.transform(SchemaTransformations.addKeyspace(KeyspaceMetadata.create(keyspace, KeyspaceParams.simple(1)), true));
@@ -639,8 +709,20 @@ public class StressCQLSSTableWriter implements Closeable
             tableMetadata = statement.builder(ksm.types)
                                      .id(deterministicId(schemaStatement.keyspace(), schemaStatement.table()))
                                      .build();
-
             Keyspace.setInitialized();
+            if (!indexStatements.isEmpty())
+            {
+                Keyspaces keyspaces = Keyspaces.of(ksm.withSwapped(ksm.tables.with(tableMetadata)));
+                for (CreateIndexStatement.Raw index : indexStatements)
+                    keyspaces = index.prepare(state).apply(keyspaces);
+                tableMetadata = keyspaces.get(keyspace).get().tables.getNullable(tableMetadata.name);
+                for (IndexMetadata index : tableMetadata.indexes)
+                {
+                    if (!index.isCustom() || !StorageAttachedIndex.class.getName().equals(index.getIndexClassName()))
+                        throw new IllegalArgumentException("Only storage-attached indexes are supported: " + index.name);
+                }
+            }
+
             Directories directories = new Directories(tableMetadata, directoryList.stream().map(f -> new Directories.DataDirectory(new org.apache.cassandra.io.util.File(f.toPath()))).collect(Collectors.toList()));
 
             Keyspace ks = Keyspace.openWithoutSSTables(keyspace);
@@ -658,25 +740,22 @@ public class StressCQLSSTableWriter implements Closeable
         }
 
         /**
-         * Prepares insert statement for writing data to SSTable
-         *
-         * @return prepared Insert statement and it's bound names
+         * Prepares a statement for writing data to SSTable
          */
-        private UpdateStatement prepareInsert()
+        private static ModificationStatement prepare(ModificationStatement.Parsed parsed)
         {
             ClientState state = ClientState.forInternalCalls();
-            CQLStatement cqlStatement = insertStatement.prepare(state);
-            UpdateStatement insert = (UpdateStatement) cqlStatement;
-            insert.validate(state);
+            ModificationStatement statement = parsed.prepare(state);
+            statement.validate(state);
 
-            if (insert.hasConditions())
+            if (statement.hasConditions())
                 throw new IllegalArgumentException("Conditional statements are not supported");
-            if (insert.isCounter())
+            if (statement.isCounter())
                 throw new IllegalArgumentException("Counter update statements are not supported");
-            if (insert.getBindVariables().isEmpty())
-                throw new IllegalArgumentException("Provided insert statement has no bind variables");
+            if (statement.getBindVariables().isEmpty())
+                throw new IllegalArgumentException("Provided statement has no bind variables");
 
-            return insert;
+            return statement;
         }
     }
 
@@ -686,7 +765,7 @@ public class StressCQLSSTableWriter implements Closeable
         {
             CQLStatement.Raw stmt = CQLFragmentParser.parseAnyUnhandled(CqlParser::query, query);
 
-            if (!stmt.getClass().equals(klass))
+            if (!klass.isInstance(stmt))
                 throw new IllegalArgumentException("Invalid query, must be a " + type + " statement but was: " + stmt.getClass());
 
             return klass.cast(stmt);

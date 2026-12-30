@@ -31,6 +31,10 @@ import org.apache.cassandra.utils.MurmurHash;
 public class GeneratorConfig implements Serializable
 {
     public final long salt;
+    /** The number of words that texts are made of, or 0 for texts of random characters. */
+    public final int vocabulary;
+    /** The file to take the values from, or null to make them up. */
+    public final String file;
 
     private final DistributionFactory clusteringDistributions;
     private final DistributionFactory sizeDistributions;
@@ -38,6 +42,13 @@ public class GeneratorConfig implements Serializable
 
     public GeneratorConfig(String seedStr, DistributionFactory clusteringDistributions, DistributionFactory sizeDistributions, DistributionFactory identityDistributions)
     {
+        this(seedStr, clusteringDistributions, sizeDistributions, identityDistributions, 0, null);
+    }
+
+    public GeneratorConfig(String seedStr, DistributionFactory clusteringDistributions, DistributionFactory sizeDistributions, DistributionFactory identityDistributions, int vocabulary, String file)
+    {
+        this.vocabulary = vocabulary;
+        this.file = file;
         this.clusteringDistributions = clusteringDistributions;
         this.sizeDistributions = sizeDistributions;
         this.identityDistributions = identityDistributions;
