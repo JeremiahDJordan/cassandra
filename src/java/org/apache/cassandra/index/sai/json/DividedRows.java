@@ -850,9 +850,11 @@ final class DividedRows
         private int source = NONE;
         /**
          * Whether the row has the value for sure. Two parts that delete something can each take away what the other one has, so only a read tells what is left. The same goes
-         * for a path in a value that is written as a whole, if another part has something of the column.
+         * for a path in a value that is written as a whole, if another part has a value without it.
          */
         private boolean isSure;
+        /** Whether the part that is asked about has one itself. */
+        private boolean isInPart;
     }
 
     /**
@@ -866,14 +868,12 @@ final class DividedRows
     BitSet havePlaceElsewhere(List<RowKey> keys, List<JsonIndexView.Source> sourceOfKey, List<String> paths, boolean isDivisible) throws IOException
     {
         BitSet elsewhere = new BitSet();
-        Values[] values = values(keys, paths);
+        Values[] values = values(keys, paths, sourceOfKey);
         for (int i = 0; i < values.length; i++)
         {
             boolean isGiven = given.contains(keys.get(i));
-            boolean hasPlace = values[i].isSure;
-            // Several parts of a divisible place would have to be read together. A part never tells of itself that it isn't at its place, as it can have a null there.
-            if (hasPlace)
-                hasPlace = values[i].source == Values.SEVERAL ? !isDivisible : sources.get(values[i].source) != sourceOfKey.get(i);
+            // Several parts of a divisible place would have to be read together. A part with a value never tells of itself that it isn't at its place, as it can be a null.
+            boolean hasPlace = values[i].isSure && !values[i].isInPart && !(values[i].source == Values.SEVERAL && isDivisible);
             elsewhere.set(i, isGiven || hasPlace);
         }
         return elsewhere;
@@ -896,6 +896,14 @@ final class DividedRows
      */
     private Values[] values(List<RowKey> keys, List<String> paths) throws IOException
     {
+        return values(keys, paths, null);
+    }
+
+    /**
+     * @param sourceOfKey the source of a part of each row, {@code null} if it doesn't matter
+     */
+    private Values[] values(List<RowKey> keys, List<String> paths, @Nullable List<JsonIndexView.Source> sourceOfKey) throws IOException
+    {
         BitSet deleted = new BitSet();
         BitSet[][] parts = matchingParts(keys, conditionsOfValues.computeIfAbsent(paths, key -> List.of(hasValue(key), canTakeAway(key))), deleted);
         Values[] values = new Values[keys.size()];
@@ -906,7 +914,10 @@ final class DividedRows
             for (int source = 0; source < sources.size(); source++)
             {
                 if (parts[0][source].get(i))
+                {
                     values[i].source = values[i].source == Values.NONE ? source : Values.SEVERAL;
+                    values[i].isInPart |= sourceOfKey != null && sources.get(source) == sourceOfKey.get(i);
+                }
                 if (parts[1][source].get(i))
                     deleting = deleting == Values.NONE ? source : Values.SEVERAL;
             }
@@ -965,15 +976,21 @@ final class DividedRows
      */
     private SegmentCondition canTakeAway(List<String> paths)
     {
-        boolean areWrittenAlone = true;
         Set<String> columns = new LinkedHashSet<>();
+        List<SegmentCondition> any = new ArrayList<>();
         for (String path : paths)
         {
             List<String> segments = EscapedPaths.split(path);
-            areWrittenAlone &= view.documents().isWrittenAlone(segments);
-            columns.add(EscapedPaths.join(segments.subList(0, 1)));
+            String column = EscapedPaths.join(segments.subList(0, 1));
+            columns.add(column);
+            List<String> whole = view.documents().writtenWhole(segments);
+            if (whole == null)
+                any.add(SegmentCondition.exists(column));
+            else if (whole.size() < segments.size())
+                any.add(SegmentCondition.intersection(List.of(SegmentCondition.exists(EscapedPaths.join(whole)), SegmentCondition.not(SegmentCondition.exists(path))), work));
         }
-        return areWrittenAlone ? SegmentCondition.hasDeletion(columns) : hasPart(columns);
+        any.add(SegmentCondition.hasDeletion(columns));
+        return SegmentCondition.union(any);
     }
 
     /**

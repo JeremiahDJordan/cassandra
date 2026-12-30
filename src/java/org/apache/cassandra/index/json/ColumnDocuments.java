@@ -17,6 +17,7 @@
 package org.apache.cassandra.index.json;
 
 import java.nio.ByteBuffer;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -118,9 +119,9 @@ final class ColumnDocuments implements DocumentSource
     }
 
     @Override
-    public boolean isWrittenAlone(List<String> path)
+    public List<String> writtenWhole(List<String> path)
     {
-        return false;
+        return Collections.emptyList();
     }
 
     @Override

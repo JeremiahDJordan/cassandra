@@ -293,10 +293,13 @@ final class RowDocuments implements DocumentSource
     }
 
     @Override
-    public boolean isWrittenAlone(List<String> path)
+    @Nullable
+    public List<String> writtenWhole(List<String> path)
     {
         AbstractType<?> type = columns().types.get(path.get(0));
-        return path.size() == 1 || path.size() == 2 && type != null && type.isMultiCell() && (type instanceof MapType || type instanceof UserType);
+        if (path.size() == 1 || type != null && !type.isMultiCell())
+            return path.subList(0, 1);
+        return type instanceof MapType || type instanceof UserType ? path.subList(0, 2) : null;
     }
 
     @Override
