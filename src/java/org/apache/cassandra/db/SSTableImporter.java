@@ -463,7 +463,8 @@ public class SSTableImporter
     }
 
     /**
-     * Verify an sstable for import, throws exception if there is a failure verifying.
+     * Verify an sstable for import, throws exception if there is a failure verifying. The storage-attached indexes that the
+     * sstable does not have are built when it is added.
      *
      * @param verifyTokens to verify that the tokens are owned by the current node
      * @param verifySSTables to verify the sstables given. If this is false a "quick" verification will be run, just deserializing metadata
@@ -479,6 +480,7 @@ public class SSTableImporter
                                                          .extendedVerification(extendedVerify)
                                                          .checkOwnsTokens(verifyTokens)
                                                          .quick(!verifySSTables)
+                                                         .requireIndexes(false)
                                                          .invokeDiskFailurePolicy(false)
                                                          .mutateRepairStatus(false).build();
 
