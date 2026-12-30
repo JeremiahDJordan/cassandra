@@ -143,6 +143,7 @@ public class IndexContext implements ComponentsContext
     public static final int MAX_FROZEN_TERM_SIZE = SAI_MAX_FROZEN_TERM_SIZE.getInt() * 1024;
     public static final int MAX_VECTOR_TERM_SIZE = SAI_MAX_VECTOR_TERM_SIZE.getInt() * 1024;
     public static final int MAX_ANALYZED_SIZE = SAI_MAX_ANALYZED_SIZE.getInt() * 1024;
+    public static final int DEFAULT_JA_MAX_ANALYZED_SIZE = 1024 * 1024;
     // The largest term RAMStringIndexer's BytesRefHash holds; larger ones would fail flushes and compactions.
     public static final long MAX_ON_DISK_TERM_SIZE = ByteBlockPool.BYTE_BLOCK_SIZE - 2;
     private static final String INVALID_PLACE_MESSAGE =
@@ -495,6 +496,16 @@ public class IndexContext implements ComponentsContext
     }
 
     /**
+     * Maximum cumulative size in bytes of analyzed tokens indexed for a single value in the given version.
+     */
+    public static long maxAnalyzedSize(Version version)
+    {
+        if (SAI_MAX_ANALYZED_SIZE.isPresent())
+            return SAI_MAX_ANALYZED_SIZE.getInt() * 1024L;
+        return version.onOrAfter(Version.JA) ? DEFAULT_JA_MAX_ANALYZED_SIZE : MAX_ANALYZED_SIZE;
+    }
+
+    /**
      * Returns the maximum size of the terms of a vector index, see {@link #maxTermSize()}.
      */
     public static long maxVectorTermSize()
@@ -577,7 +588,9 @@ public class IndexContext implements ComponentsContext
 
         // Only literal and vector terms have a max term size: the others are indexed with a fixed size (see
         // TypeUtil#asIndexBytes), whatever the size of the value, so only the guardrail applies to them.
+        Version version = version();
         long maxTermSize = maxTermSize();
+        long maxAnalyzedSize = maxAnalyzedSize(version);
         boolean hasMaxTermSize = (isLiteral() || isVector()) && (state == null || state.isOrdinaryUser());
         if (isAnalyzed)
         {
@@ -586,14 +599,14 @@ public class IndexContext implements ComponentsContext
             // its size.
             long maxTermsBound = analyzerFactory.maxTermsSize(cellBuffer.remaining());
             long maxTermBound = analyzerFactory.maxTermSize(cellBuffer.remaining());
-            if (maxTermsBound >= 0 && maxTermsBound < MAX_ANALYZED_SIZE
+            if (maxTermsBound >= 0 && maxTermsBound < maxAnalyzedSize
                 && (!hasMaxTermSize || maxTermBound <= maxTermSize)
                 && !termSizeGuardrail.triggersOn(maxTermBound, state))
                 return;
         }
         else
         {
-            boolean overMaxTermSize = hasMaxTermSize && !fitsMaxTermSize(cellBuffer, maxTermSize, version());
+            boolean overMaxTermSize = hasMaxTermSize && !fitsMaxTermSize(cellBuffer, maxTermSize, version);
             if (!overMaxTermSize && !termSizeGuardrail.triggersOn(cellBuffer.remaining(), state))
                 return;
         }
@@ -615,11 +628,11 @@ public class IndexContext implements ComponentsContext
                 // lowers it, if the guardrail is disabled, or if it's more than the sstable index writers can hold:
                 // reject it too, rather than not index it. The term may be larger than the value (lower-casing or
                 // normalizing can add bytes), so this doesn't depend on the size of the value.
-                if (hasMaxTermSize && !fitsMaxTermSize(term, maxTermSize, version()) && !termSizeGuardrail.failsOn(size, state))
+                if (hasMaxTermSize && !fitsMaxTermSize(term, maxTermSize, version) && !termSizeGuardrail.failsOn(size, state))
                     throw new InvalidRequestException(
                         String.format(TERM_OVERSIZE_ERROR_MESSAGE,
                                       column.name,
-                                      FBUtilities.prettyPrintMemory(Math.max(size, onDiskTermSize(term, version()))),
+                                      FBUtilities.prettyPrintMemory(Math.max(size, onDiskTermSize(term, version))),
                                       FBUtilities.prettyPrintMemory(maxTermSize)));
 
                 termSizeGuardrail.guard(size, getColumnName(), false, state);
@@ -627,7 +640,7 @@ public class IndexContext implements ComponentsContext
 
             // A value whose analyzed terms add up to the max analyzed size is accepted, but not indexed (see
             // ByteLimitedMaterializer): tell the client, since we've analyzed the value anyway.
-            if (ByteLimitedMaterializer.exceedsMaxAnalyzedSize(termCount, termsSize))
+            if (ByteLimitedMaterializer.exceedsMaxAnalyzedSize(termCount, termsSize, maxAnalyzedSize))
                 warnNotIndexed(ANALYZED_VALUE_NOT_INDEXED_WARNING);
         }
         finally
@@ -705,6 +718,8 @@ public class IndexContext implements ComponentsContext
         if (cellBuffer == null || cellBuffer.remaining() == 0)
             return;
 
+        Version version = version();
+        long maxAnalyzedSize = maxAnalyzedSize(version);
         analyzer.reset(cellBuffer);
         try
         {
@@ -716,21 +731,21 @@ public class IndexContext implements ComponentsContext
             {
                 ByteBuffer term = analyzer.next();
                 int size = term.remaining();
-                if (!validateMaxTermSize(key, term, version()))
+                if (!validateMaxTermSize(key, term, version))
                 {
                     String error = String.format(TERM_OVERSIZE_ERROR_MESSAGE,
                                                  column.name,
-                                                 FBUtilities.prettyPrintMemory(Math.max(size, onDiskTermSize(term, version()))),
+                                                 FBUtilities.prettyPrintMemory(Math.max(size, onDiskTermSize(term, version))),
                                                  FBUtilities.prettyPrintMemory(maxTermSize()));
                     throw new InvalidRequestException(error);
                 }
 
                 tokenCount++;
                 bytesCount += size;
-                if (ByteLimitedMaterializer.exceedsMaxAnalyzedSize(tokenCount, bytesCount))
+                if (ByteLimitedMaterializer.exceedsMaxAnalyzedSize(tokenCount, bytesCount, maxAnalyzedSize))
                 {
                     String error = String.format(ANALYZED_TERM_OVERSIZE_ERROR_MESSAGE,
-                                                 column.name, FBUtilities.prettyPrintMemory(MAX_ANALYZED_SIZE));
+                                                 column.name, FBUtilities.prettyPrintMemory(maxAnalyzedSize));
                     throw new InvalidRequestException(error);
                 }
             }

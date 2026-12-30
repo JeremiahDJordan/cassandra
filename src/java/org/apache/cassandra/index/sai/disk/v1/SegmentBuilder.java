@@ -723,7 +723,7 @@ public abstract class SegmentBuilder
             IndexContext context = components.context();
             if (positions != null)
                 positions.clear();
-            List<ByteBuffer> terms = new ArrayList<>(ByteLimitedMaterializer.materializeTokens(analyzer, rawTerm, context, key, positions));
+            List<ByteBuffer> terms = new ArrayList<>(ByteLimitedMaterializer.materializeTokens(analyzer, rawTerm, context, key, positions, components.version()));
             terms.removeIf(term -> !context.validateMaxTermSize(key.partitionKey(), term, components.version()));
             totalSize += add(terms, key, sstableRowId);
             totalTermCount += terms.size();

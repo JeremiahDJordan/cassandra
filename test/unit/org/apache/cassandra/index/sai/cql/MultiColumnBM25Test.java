@@ -893,12 +893,14 @@ public class MultiColumnBM25Test extends SAITester
 
         execute("INSERT INTO %s (k, title, body, cat) VALUES (1, 'alpha', 'beta', 1)");
 
-        // Build a body cell whose analyzed token bytes cleanly exceed IndexContext.MAX_ANALYZED_SIZE
+        // Build a body cell whose analyzed token bytes cleanly exceed IndexContext.maxAnalyzedSize(Version.JA)
         // (even after excluding whitespace separators) so indexing skips its analyzed tokens.
-        StringBuilder oversizedBody = new StringBuilder(IndexContext.MAX_ANALYZED_SIZE * 2 + 1024);
+        long maxAnalyzedSize = IndexContext.maxAnalyzedSize(Version.JA);
+        String chunk = "fillerword ".repeat(64);
+        StringBuilder oversizedBody = new StringBuilder((int) maxAnalyzedSize + (int) (maxAnalyzedSize / 4) + 4096);
         oversizedBody.append("beta ");
-        while (oversizedBody.length() <= IndexContext.MAX_ANALYZED_SIZE * 2)
-            oversizedBody.append("fillerword ");
+        while (oversizedBody.length() <= maxAnalyzedSize + (maxAnalyzedSize / 5) + 4096)
+            oversizedBody.append(chunk);
         new RowUpdateBuilder(currentTableMetadata(), FBUtilities.timestampMicros(), 2)
             .add("title", "alpha")
             .add("body", oversizedBody.toString())

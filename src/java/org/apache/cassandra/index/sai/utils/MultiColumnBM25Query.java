@@ -490,6 +490,7 @@ public final class MultiColumnBM25Query
 
                 AbstractAnalyzer analyzer = docAnalyzers[f];
                 Version version = ctx.version();
+                long maxAnalyzedSize = IndexContext.maxAnalyzedSize(version);
                 int rawTokenCount = 0;
                 long bytesCount = 0L;
                 int indexedTokenCount = 0;
@@ -503,7 +504,7 @@ public final class MultiColumnBM25Query
                         ByteBuffer token = analyzer.next();
                         rawTokenCount++;
                         bytesCount += token.remaining();
-                        if (ByteLimitedMaterializer.exceedsMaxAnalyzedSize(rawTokenCount, bytesCount))
+                        if (ByteLimitedMaterializer.exceedsMaxAnalyzedSize(rawTokenCount, bytesCount, maxAnalyzedSize))
                         {
                             dropped = true;
                             break;

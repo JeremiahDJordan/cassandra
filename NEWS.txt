@@ -357,6 +357,10 @@ cluster that mixes it with this version. All but the last affect which schemas a
 
 New features
 ------------
+    - On SAI format JA, the default limit on the cumulative size of analyzed tokens for a single value is raised
+      from 8 KiB to 1024 KiB (1 MiB) when cassandra.sai.max_analyzed_size_kb is not set. Setting
+      -Dcassandra.sai.max_analyzed_size_kb overrides this limit for all formats, and formats before JA keep the
+      8 KiB default.
     - On SAI format JA, analyzed text indexes on regular text and ASCII columns without positions now use
       a compact integer-row-ID memtable index that shares memory structures with the JSON text index and
       maps live rows once per row on flush. Under concurrent writes this increases write throughput by
@@ -1373,7 +1377,8 @@ Upgrading
       internal writes or, with authentication disabled, any client: their oversized terms are written but not indexed.
       -Dcassandra.sai.validate_max_term_size_at_coordinator=true checks every write against the largest indexed size
       instead of the guardrails, and =false accepts oversized writes unindexed. An analyzed value whose terms add up
-      to cassandra.sai.max_analyzed_size_kb (8KiB) is accepted unindexed. String, frozen and analyzed terms over 32766
+      to cassandra.sai.max_analyzed_size_kb (1024KiB by default on format JA and later, 8KiB on earlier formats) is
+      accepted unindexed. String, frozen and analyzed terms over 32766
       bytes are never indexed, and client writes of them are rejected; such terms already on disk (e.g. from Apache
       Cassandra 5.0) are left out of the index, with a warning, on compaction or index rebuild.
     - The completion marker of the files of a storage-attached index (SAI) on an sstable now holds a digest of the index

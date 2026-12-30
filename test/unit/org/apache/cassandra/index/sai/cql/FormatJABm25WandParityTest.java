@@ -369,16 +369,9 @@ public class FormatJABm25WandParityTest extends SAITester
         }
 
         // Before compaction, flushed SSTables retain tombstoned/overwritten entries in segment df/avgdl,
-        // so verify identical ranking order against the memtable and bit-identical scores across SSTables.
-        String[] refillOrderQueries = new String[]
-        {
-            "SELECT pk FROM %s ORDER BY body BM25 OF 'alpha' LIMIT 10",
-            "SELECT pk FROM %s ORDER BY body BM25 OF 'alpha' LIMIT 25",
-            "SELECT pk FROM %s ORDER BY body BM25 OF 'alpha beta' LIMIT 10",
-            "SELECT pk FROM %s ORDER BY body BM25 OF 'alpha beta' LIMIT 25",
-            "SELECT pk FROM %s WHERE cat = 'rare' ORDER BY body BM25 OF 'alpha' LIMIT 10",
-            "SELECT pk FROM %s WHERE cat = 'rare' ORDER BY body BM25 OF 'alpha beta' LIMIT 10"
-        };
+        // which can reorder docs with different (tf, dl) ratios relative to the live-only memtable.
+        // Verify refill excludes all deleted/overwritten rows, matches non-WAND / wider-limit evaluation
+        // on the same uncompacted stats, and yields bit-identical scores across SSTables.
         String[] refillScoreQueries = new String[]
         {
             "SELECT pk, score() FROM %s ORDER BY body BM25 OF 'alpha' LIMIT 10",
@@ -389,20 +382,44 @@ public class FormatJABm25WandParityTest extends SAITester
             "SELECT pk, score() FROM %s WHERE cat = 'rare' ORDER BY body BM25 OF 'alpha beta' LIMIT 10"
         };
 
-        for (int i = 0; i < refillOrderQueries.length; i++)
+        for (String qScore : refillScoreQueries)
         {
-            String qOrder = refillOrderQueries[i];
-            Object[][] expectedOrder = getRows(execute(qOrder.replace("%s", KEYSPACE + '.' + jaMemtable)));
-            assertThat(expectedOrder.length).as("Non-empty refill hit for %s", qOrder).isGreaterThan(0);
-            assertRows(execute(qOrder.replace("%s", KEYSPACE + '.' + jaUncomp)), expectedOrder);
-            assertRows(execute(qOrder.replace("%s", KEYSPACE + '.' + jaLz4)), expectedOrder);
+            Object[][] memScores = getRows(execute(qScore.replace("%s", KEYSPACE + '.' + jaMemtable)));
+            assertThat(memScores.length).as("Non-empty refill hit for %s", qScore).isGreaterThan(0);
 
-            String qScore = refillScoreQueries[i];
             Object[][] uncompScores = getRows(execute(qScore.replace("%s", KEYSPACE + '.' + jaUncomp)));
+            assertThat(uncompScores.length).isEqualTo(memScores.length);
             assertRows(execute(qScore.replace("%s", KEYSPACE + '.' + jaLz4)), uncompScores);
+
+            float prevScore = Float.POSITIVE_INFINITY;
+            for (Object[] row : uncompScores)
+            {
+                int pk = (Integer) row[0];
+                float score = (Float) row[1];
+                assertThat(toDelete).doesNotContain(pk);
+                assertThat(toOverwriteSstable).doesNotContain(pk);
+                assertThat(toOverwriteMemtable).doesNotContain(pk);
+                assertThat(score).isLessThanOrEqualTo(prevScore);
+                prevScore = score;
+            }
+
+            String qWide = qScore.replaceAll("LIMIT \\d+$", "LIMIT 200");
+            if (qScore.contains("WHERE cat = 'rare'"))
+            {
+                Object[][] filterThenSort = getRows(execute((qWide + FILTER_THEN_SORT).replace("%s", KEYSPACE + '.' + jaUncomp)));
+                assertBm25TopKParity(uncompScores, filterThenSort, uncompScores.length);
+            }
+            else
+            {
+                Object[][] wideScores = getRows(execute(qWide.replace("%s", KEYSPACE + '.' + jaUncomp)));
+                assertBm25TopKParity(uncompScores, wideScores, uncompScores.length);
+            }
         }
 
-        // Compact and verify bit-identical scores against the memtable once tombstones/overwrites are purged
+        // Compact and verify bit-identical scores against the memtable once tombstones/overwrites are purged.
+        // Ties with identical BM25 scores across the LIMIT boundary may break differently between memtable shards
+        // and SSTable row order, so verify bit-identical score vectors, exact PK sets above the cutoff, and
+        // valid tie-group membership at the cutoff while checking bit-identical rows across SSTables.
         for (String table : new String[]{ jaUncomp, jaLz4 })
         {
             flush(KEYSPACE, table);
@@ -411,10 +428,61 @@ public class FormatJABm25WandParityTest extends SAITester
         }
         for (String q : refillScoreQueries)
         {
-            Object[][] expected = getRows(execute(q.replace("%s", KEYSPACE + '.' + jaMemtable)));
-            assertThat(expected.length).isGreaterThan(0);
-            assertRows(execute(q.replace("%s", KEYSPACE + '.' + jaUncomp)), expected);
-            assertRows(execute(q.replace("%s", KEYSPACE + '.' + jaLz4)), expected);
+            Object[][] memExpected = getRows(execute(q.replace("%s", KEYSPACE + '.' + jaMemtable)));
+            assertThat(memExpected.length).isGreaterThan(0);
+            String qWide = q.replaceAll("LIMIT \\d+$", "LIMIT 200");
+            Object[][] memWide = getRows(execute(qWide.replace("%s", KEYSPACE + '.' + jaMemtable)));
+            Object[][] uncompScores = getRows(execute(q.replace("%s", KEYSPACE + '.' + jaUncomp)));
+            Object[][] lz4Scores = getRows(execute(q.replace("%s", KEYSPACE + '.' + jaLz4)));
+            assertBm25TopKParity(uncompScores, memWide, memExpected.length);
+            assertBm25TopKParity(lz4Scores, memWide, memExpected.length);
+            assertRows(execute(q.replace("%s", KEYSPACE + '.' + jaLz4)), uncompScores);
+        }
+    }
+
+    /**
+     * Verifies that {@code actual} has {@code expectedCount} distinct rows whose BM25 scores match the first
+     * {@code expectedCount} entries of {@code referenceFull} bit-for-bit, with identical PK sets for every
+     * score strictly above the cutoff score and valid tie-group membership at the cutoff score.
+     */
+    private static void assertBm25TopKParity(Object[][] actual, Object[][] referenceFull, int expectedCount)
+    {
+        assertThat(actual.length).isEqualTo(expectedCount);
+        assertThat(referenceFull.length).isGreaterThanOrEqualTo(expectedCount);
+        if (expectedCount == 0)
+            return;
+
+        int cutoffBits = Float.floatToRawIntBits((Float) referenceFull[expectedCount - 1][1]);
+        Map<Integer, Set<Integer>> expectedByScore = new HashMap<>();
+        for (Object[] row : referenceFull)
+        {
+            int pk = (Integer) row[0];
+            int scoreBits = Float.floatToRawIntBits((Float) row[1]);
+            expectedByScore.computeIfAbsent(scoreBits, ignored -> new HashSet<>()).add(pk);
+        }
+
+        Set<Integer> seenPks = new HashSet<>(expectedCount * 2);
+        Map<Integer, Set<Integer>> actualByScore = new HashMap<>();
+        for (int i = 0; i < expectedCount; i++)
+        {
+            int pk = (Integer) actual[i][0];
+            int actualBits = Float.floatToRawIntBits((Float) actual[i][1]);
+            int refBits = Float.floatToRawIntBits((Float) referenceFull[i][1]);
+            assertThat(actualBits).as("Bit-identical BM25 score at rank %d", i).isEqualTo(refBits);
+            assertThat(seenPks.add(pk)).as("Duplicate PK %d at rank %d", pk, i).isTrue();
+            actualByScore.computeIfAbsent(actualBits, ignored -> new HashSet<>()).add(pk);
+        }
+
+        for (Map.Entry<Integer, Set<Integer>> entry : actualByScore.entrySet())
+        {
+            int scoreBits = entry.getKey();
+            Set<Integer> actualPks = entry.getValue();
+            Set<Integer> refPks = expectedByScore.get(scoreBits);
+            assertThat(refPks).isNotNull();
+            if (scoreBits == cutoffBits)
+                assertThat(refPks).containsAll(actualPks);
+            else
+                assertThat(actualPks).isEqualTo(refPks);
         }
     }
 

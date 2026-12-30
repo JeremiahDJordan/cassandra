@@ -559,7 +559,7 @@ public class FilterThenSortBoundsTest extends SAITester
                                        "WITH OPTIONS = {'index_analyzer': 'standard'}");
         createIndex("CREATE CUSTOM INDEX ON %s(n) USING 'StorageAttachedIndex'");
 
-        String oversizedDoc = "needle " + "word ".repeat((IndexContext.MAX_ANALYZED_SIZE / 4) + 100);
+        String oversizedDoc = "needle " + "word ".repeat((int) (IndexContext.maxAnalyzedSize(Version.JA) / 4) + 100);
         execute("INSERT INTO %s (pk, ck, body, n) VALUES (0, 0, ?, 0)", oversizedDoc);
         for (int i = 1; i < 3000; i++)
         {

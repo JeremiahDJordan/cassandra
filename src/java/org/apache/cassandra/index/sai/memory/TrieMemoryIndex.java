@@ -323,7 +323,7 @@ public class TrieMemoryIndex extends MemoryIndex
         Map<ByteBuffer, IntArrayList> positions = indexContext.hasPositions() && isAdd ? new HashMap<>() : null;
         List<ByteBuffer> terms = TypeUtil.isLineOrPolygon(indexContext.getValidator())
                                  ? GeoBoxes.split(value)
-                                 : ByteLimitedMaterializer.materializeTokens(indexContext.getAnalyzerFactory().create(), value, indexContext, primaryKey, positions);
+                                 : ByteLimitedMaterializer.materializeTokens(indexContext.getAnalyzerFactory().create(), value, indexContext, primaryKey, positions, version);
         boolean warn = row != null && isAdd;
         if (warn && terms == ByteLimitedMaterializer.NOT_INDEXED && indexContext.isLiveValue(row, rowValue))
             indexContext.warnNotIndexed(IndexContext.ANALYZED_VALUE_NOT_INDEXED_WARNING);

@@ -30,6 +30,7 @@ import org.slf4j.LoggerFactory;
 
 import org.agrona.collections.IntArrayList;
 import org.apache.cassandra.index.sai.IndexContext;
+import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.NoSpamLogger;
@@ -54,36 +55,34 @@ public class ByteLimitedMaterializer
 
     /**
      * Whether the analyzed tokens of a value, given their number and total size, are too large to index the value:
-     * when there are several of them and they add up to {@link IndexContext#MAX_ANALYZED_SIZE}. A single token is not
-     * concerned, as it is already bounded by the max term size of the index (see {@link IndexContext#maxTermSize()}),
+     * when there are several of them and they add up to {@link IndexContext#maxAnalyzedSize(Version)}. A single token
+     * is not concerned, as it is already bounded by the max term size of the index (see {@link IndexContext#maxTermSize()}),
      * like the term of an index without analyzer.
      */
-    public static boolean exceedsMaxAnalyzedSize(int tokenCount, long bytesCount)
+    public static boolean exceedsMaxAnalyzedSize(int tokenCount, long bytesCount, long maxAnalyzedSize)
     {
-        return tokenCount > 1 && bytesCount >= IndexContext.MAX_ANALYZED_SIZE;
+        return tokenCount > 1 && bytesCount >= maxAnalyzedSize;
     }
 
     /**
      * Using the configured analyzer, materialize the tokens for the given term. If the cumulative size of the analyzed
      * term exceeds the configured maximum (see {@link #exceedsMaxAnalyzedSize}), an empty list is returned to prevent
-     * excessive memory/disk usage for a
-     * single term. If the analyzer does not transform the value, the analyzer's byte limit is ignored because indexes
-     * already have a limit on the size of a single term.
+     * excessive memory/disk usage for a single term. If the analyzer does not transform the value, the analyzer's byte
+     * limit is ignored because indexes already have a limit on the size of a single term.
      * @param analyzer the analyzer to use
      * @param term the term to analyze
      * @param indexContext the index context used for logging
      * @param primaryKey the primary key of the row being indexed
+     * @param positions optional map to populate with token positions
+     * @param version the SAI on-disk version whose default analyzed size limit applies
      * @return all the terms produced by the analyzer, or {@link #NOT_INDEXED} if the cumulative size of the analyzed
      * term exceeds the configured maximum
      */
-    public static List<ByteBuffer> materializeTokens(AbstractAnalyzer analyzer, ByteBuffer term, IndexContext indexContext, PrimaryKey primaryKey)
-    {
-        return materializeTokens(analyzer, term, indexContext, primaryKey, null);
-    }
-
     public static List<ByteBuffer> materializeTokens(AbstractAnalyzer analyzer, ByteBuffer term, IndexContext indexContext,
-                                                      PrimaryKey primaryKey, Map<ByteBuffer, IntArrayList> positions)
+                                                     PrimaryKey primaryKey, Map<ByteBuffer, IntArrayList> positions,
+                                                     Version version)
     {
+        long maxAnalyzedSize = IndexContext.maxAnalyzedSize(version);
         try
         {
             analyzer.reset(term);
@@ -92,7 +91,7 @@ public class ByteLimitedMaterializer
 
             List<ByteBuffer> tokens = new ArrayList<>();
             int position = 0;
-            int bytesCount = 0;
+            long bytesCount = 0;
             while (analyzer.hasNext())
             {
                 final ByteBuffer token = analyzer.next();
@@ -103,13 +102,15 @@ public class ByteLimitedMaterializer
                     positions.computeIfAbsent(token, ignored -> new IntArrayList()).addInt(position);
                 }
                 bytesCount += token.remaining();
-                if (exceedsMaxAnalyzedSize(tokens.size(), bytesCount))
+                if (exceedsMaxAnalyzedSize(tokens.size(), bytesCount, maxAnalyzedSize))
                 {
+                    if (positions != null)
+                        positions.clear();
                     noSpamLogger.warn(indexContext.logMessage(ANALYZED_TERM_OVERSIZE_MESSAGE),
                                       indexContext.getColumnName(),
                                       indexContext.keyValidator().getString(primaryKey.partitionKey().getKey()),
                                       FBUtilities.prettyPrintMemory(bytesCount),
-                                      FBUtilities.prettyPrintMemory(IndexContext.MAX_ANALYZED_SIZE));
+                                      FBUtilities.prettyPrintMemory(maxAnalyzedSize));
                     return NOT_INDEXED;
                 }
             }

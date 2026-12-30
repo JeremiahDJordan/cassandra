@@ -496,6 +496,7 @@ final class CompactTextShard
                                      WordCollector collector)
     {
         long maxTermSize = indexContext.maxTermSize();
+        long maxAnalyzedSize = IndexContext.maxAnalyzedSize(version);
         LuceneAnalyzer analyzer = (LuceneAnalyzer) indexContext.getAnalyzerFactory().create();
         int docLength = 0;
         int rawTokenCount = 0;
@@ -512,13 +513,13 @@ final class CompactTextShard
                 rawTokenCount++;
                 rawBytesCount += tokenLen;
 
-                if (ByteLimitedMaterializer.exceedsMaxAnalyzedSize(rawTokenCount, rawBytesCount))
+                if (ByteLimitedMaterializer.exceedsMaxAnalyzedSize(rawTokenCount, rawBytesCount, maxAnalyzedSize))
                 {
                     noSpamLogger.warn(indexContext.logMessage(ByteLimitedMaterializer.ANALYZED_TERM_OVERSIZE_MESSAGE),
                                       indexContext.getColumnName(),
                                       indexContext.keyValidator().getString(key.getKey()),
                                       FBUtilities.prettyPrintMemory(rawBytesCount),
-                                      FBUtilities.prettyPrintMemory(IndexContext.MAX_ANALYZED_SIZE));
+                                      FBUtilities.prettyPrintMemory(maxAnalyzedSize));
                     exceededMaxAnalyzed = true;
                     break;
                 }

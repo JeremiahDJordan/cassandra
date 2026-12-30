@@ -959,6 +959,10 @@ public enum CassandraRelevantProperties
     /** Latest version to be used for SAI index writing */
     SAI_LATEST_VERSION("cassandra.sai.latest_version", "dc"),
 
+    /**
+     * Maximum cumulative size in KiB of analyzed tokens indexed for a single value.
+     * Defaults to 8 KiB on formats before JA and 1024 KiB on format JA when unset.
+     */
     SAI_MAX_ANALYZED_SIZE("cassandra.sai.max_analyzed_size_kb", "8"),
     /**
      * Maximum number of primary keys that a replica collects for an SAI ORDER BY query executed as filter-then-sort.

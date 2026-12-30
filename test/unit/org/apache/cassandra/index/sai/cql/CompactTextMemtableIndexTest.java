@@ -41,6 +41,7 @@ import org.junit.Test;
 import org.github.jamm.MemoryMeter;
 import org.github.jamm.MemoryMeter.Guess;
 import org.apache.cassandra.cache.ChunksInUse;
+import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.BufferDecoratedKey;
@@ -54,6 +55,7 @@ import org.apache.cassandra.db.guardrails.Guardrails;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.memtable.AbstractShardedMemtable;
 import org.apache.cassandra.db.memtable.Memtable;
+import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.dht.Bounds;
 import org.apache.cassandra.dht.IncludingExcludingBounds;
@@ -77,6 +79,7 @@ import org.apache.cassandra.index.sai.memory.MemtableIndex;
 import org.apache.cassandra.index.sai.memory.TrieMemtableIndex;
 import org.apache.cassandra.index.sai.utils.AbortedOperationException;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
+import org.apache.cassandra.service.ClientWarn;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.concurrent.OpOrder;
@@ -296,8 +299,13 @@ public class CompactTextMemtableIndexTest extends SAITester
         String whitespaceAnalyzer = "{\"tokenizer\": {\"name\": \"whitespace\", \"args\": {\"maxTokenLen\": \"2048\"}}}";
 
         StringBuilder huge = new StringBuilder();
-        for (int i = 0; i < 2000; i++)
-            huge.append("longword").append(i).append(' ');
+        long hugeTokenBytes = 0;
+        for (int i = 0; hugeTokenBytes <= IndexContext.maxAnalyzedSize(Version.JA); i++)
+        {
+            String word = "longword" + i;
+            huge.append(word).append(' ');
+            hugeTokenBytes += word.length();
+        }
         String oversizedDoc = huge.toString();
         String singleOversizedTerm = "alpha " + "z".repeat(1500) + " beta";
 
@@ -1652,6 +1660,131 @@ public class CompactTextMemtableIndexTest extends SAITester
         IndexContext ctx = indexContextFor(tableName, columnName);
         assertEquals(1, ctx.getLiveMemtables().size());
         return ctx.getLiveMemtables().values().iterator().next();
+    }
+
+    @Test
+    public void testFormatJAMaxAnalyzedSizeDefaultAndOverride() throws Throwable
+    {
+        int expectedDefaultBytes = 1024 * 1024;
+        String doc32k = repeatedWords("needle32k", 32 * 1024);
+        String doc100k = repeatedWords("needle100k", 100 * 1024);
+        // Exceeds WordCollector's 128 KiB per-thread retention cap.
+        String doc160k = repeatedWords("needle160k", 160 * 1024);
+        // Independent exact token-byte counts just below and at 1 MiB.
+        String docJustUnder1m = exactTokenBytes("needleundermib", expectedDefaultBytes - 1);
+        String docAt1m = exactTokenBytes("needleatmib", expectedDefaultBytes);
+
+        // Format JA defaults to 1024 KiB on both compact text memtable and position-enabled trie memtable.
+        for (boolean withPositions : new boolean[]{ false, true })
+        {
+            SAIUtil.setCurrentVersion(Version.JA);
+            String table = createTable("CREATE TABLE %s (pk int PRIMARY KEY, body text)");
+            disableCompaction();
+            String opts = withPositions
+                          ? "{'index_analyzer': 'standard', 'positions': 'true'}"
+                          : "{'index_analyzer': 'standard'}";
+            String indexName = createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = " + opts);
+
+            execute("INSERT INTO %s (pk, body) VALUES (1, ?)", doc32k);
+            execute("INSERT INTO %s (pk, body) VALUES (2, ?)", doc100k);
+            execute("INSERT INTO %s (pk, body) VALUES (3, ?)", doc160k);
+            execute("INSERT INTO %s (pk, body) VALUES (4, ?)", docJustUnder1m);
+            ClientWarn.instance.captureWarnings();
+            try
+            {
+                execute("INSERT INTO %s (pk, body) VALUES (5, ?)", docAt1m);
+                assertThat(ClientWarn.instance.getWarnings())
+                    .contains(String.format(IndexContext.ANALYZED_VALUE_NOT_INDEXED_WARNING, "body", KEYSPACE, indexName));
+            }
+            finally
+            {
+                ClientWarn.instance.resetWarnings();
+            }
+
+            assertMemtableIndexType(table, "body", withPositions ? TrieMemtableIndex.class : CompactTextMemtableIndex.class);
+
+            for (String phase : new String[]{ "memtable", "flushed", "compacted" })
+            {
+                if (phase.equals("flushed"))
+                {
+                    flush(KEYSPACE, table);
+                }
+                else if (phase.equals("compacted"))
+                {
+                    execute("INSERT INTO %s (pk, body) VALUES (6, 'otherword')");
+                    flush(KEYSPACE, table);
+                    FormatJAParityTest.compactWithMode(this, savedMode);
+                }
+
+                assertRows(execute("SELECT pk FROM %s WHERE body : 'needle32k'"), row(1));
+                assertRows(execute("SELECT pk FROM %s WHERE body : 'needle100k'"), row(2));
+                assertRows(execute("SELECT pk FROM %s WHERE body : 'needle160k'"), row(3));
+                assertRows(execute("SELECT pk FROM %s WHERE body : 'needleundermib'"), row(4));
+                assertEmpty(execute("SELECT pk FROM %s WHERE body : 'needleatmib'"));
+                assertRows(execute("SELECT pk FROM %s ORDER BY body BM25 OF 'needle100k' LIMIT 5"), row(2));
+                assertRows(execute("SELECT pk FROM %s ORDER BY body BM25 OF 'needle160k' LIMIT 5"), row(3));
+                assertRows(execute("SELECT pk FROM %s ORDER BY body BM25 OF 'needleundermib' LIMIT 5"), row(4));
+            }
+        }
+
+        // Explicit -Dcassandra.sai.max_analyzed_size_kb overrides the JA default.
+        try (WithProperties props = new WithProperties().set(CassandraRelevantProperties.SAI_MAX_ANALYZED_SIZE, 16))
+        {
+            SAIUtil.setCurrentVersion(Version.JA);
+            String table = createTable("CREATE TABLE %s (pk int PRIMARY KEY, body text)");
+            createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+
+            execute("INSERT INTO %s (pk, body) VALUES (1, ?)", repeatedWords("under16k", 10 * 1024));
+            execute("INSERT INTO %s (pk, body) VALUES (2, ?)", repeatedWords("over16k", 20 * 1024));
+
+            assertRows(execute("SELECT pk FROM %s WHERE body : 'under16k'"), row(1));
+            assertEmpty(execute("SELECT pk FROM %s WHERE body : 'over16k'"));
+            flush(KEYSPACE, table);
+            assertRows(execute("SELECT pk FROM %s WHERE body : 'under16k'"), row(1));
+            assertEmpty(execute("SELECT pk FROM %s WHERE body : 'over16k'"));
+        }
+
+        // Pre-JA formats keep the 8 KiB default when unset.
+        SAIUtil.setCurrentVersion(Version.GA);
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, body text)");
+        createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+        execute("INSERT INTO %s (pk, body) VALUES (1, ?)", repeatedWords("under8k", 4 * 1024));
+        execute("INSERT INTO %s (pk, body) VALUES (2, ?)", repeatedWords("over8k", 12 * 1024));
+        assertRows(execute("SELECT pk FROM %s WHERE body : 'under8k'"), row(1));
+        assertEmpty(execute("SELECT pk FROM %s WHERE body : 'over8k'"));
+    }
+
+    private static String exactTokenBytes(String needle, int targetTokenBytes)
+    {
+        StringBuilder sb = new StringBuilder(targetTokenBytes + targetTokenBytes / 64 + 64);
+        sb.append(needle);
+        int remaining = targetTokenBytes - needle.length();
+        String chunk64 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        while (remaining > 0)
+        {
+            sb.append(' ');
+            int chunk = Math.min(64, remaining);
+            if (chunk == 64)
+                sb.append(chunk64);
+            else
+                sb.append(chunk64, 0, chunk);
+            remaining -= chunk;
+        }
+        return sb.toString();
+    }
+
+    private static String repeatedWords(String needle, int targetTokenBytes)
+    {
+        StringBuilder sb = new StringBuilder(targetTokenBytes + targetTokenBytes / 4 + 64);
+        sb.append(needle).append(' ');
+        int tokenBytes = needle.length();
+        for (int i = 0; tokenBytes < targetTokenBytes; i++)
+        {
+            String word = "w" + i;
+            sb.append(word).append(' ');
+            tokenBytes += word.length();
+        }
+        return sb.toString();
     }
 
     private void assertMemtableIndexType(String tableName, String columnName, Class<? extends MemtableIndex> expectedClass)
