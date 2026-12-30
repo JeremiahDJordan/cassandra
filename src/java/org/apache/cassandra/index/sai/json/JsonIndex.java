@@ -69,6 +69,7 @@ import org.apache.cassandra.index.json.SortedEntries;
 import org.apache.cassandra.index.json.SortedPlace;
 import org.apache.cassandra.index.json.model.EscapedPaths;
 import org.apache.cassandra.index.json.query.Filter;
+import org.apache.cassandra.index.json.query.SortOrder;
 import org.apache.cassandra.index.json.search.ExpensiveSearch;
 import org.apache.cassandra.index.json.search.PageLimit;
 import org.apache.cassandra.index.json.search.SearchCounts;
@@ -237,6 +238,17 @@ public class JsonIndex extends AbstractJsonIndex implements AttachedIndex, KeyFi
     }
 
     /**
+     * @return the path of a sort by one value that one write has as a whole, {@code null} for others
+     */
+    @Nullable
+    String pathOfPlace(SortOrder sort)
+    {
+        if (!documents.areMerged() || !sort.isByPath() || sort.fields().size() > 1 || documents.isDivisible(EscapedPaths.split(sort.path())))
+            return null;
+        return sort.path();
+    }
+
+    /**
      * @return the columns with the texts of the search, {@code null} if all texts of a row are in one document
      */
     @Nullable
@@ -262,13 +274,14 @@ public class JsonIndex extends AbstractJsonIndex implements AttachedIndex, KeyFi
     }
 
     /**
+     * @param place as {@link FilterConditions#addDividedRows}
      * @return the conditions of a search in the segments, with the divided rows of the view if there are some
      */
-    FilterConditions conditions(Filter filter, JsonIndexView view, SearchLimit work) throws IOException
+    FilterConditions conditions(Filter filter, JsonIndexView view, @Nullable String place, SearchLimit work) throws IOException
     {
         FilterConditions conditions = new FilterConditions(filter, setOfPatternPaths, documents.areMerged() ? this : null, work);
         if (view.dividedRows() != null)
-            conditions.addDividedRows(new DividedRows(view, conditions.conditions, work));
+            conditions.addDividedRows(new DividedRows(view, conditions.conditions, work), place);
         return conditions;
     }
 

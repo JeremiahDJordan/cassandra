@@ -44,6 +44,7 @@ import org.apache.cassandra.index.json.SortedPlace;
 import org.apache.cassandra.index.json.query.Filter;
 import org.apache.cassandra.index.json.RowKey;
 import org.apache.cassandra.index.json.text.SearchLimit;
+import org.apache.cassandra.index.sai.disk.json.SegmentCondition;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.concurrent.OpOrder;
 
@@ -69,7 +70,7 @@ abstract class BatchedEntries implements SortedEntries
     private final OpOrder.Group reading;
     final JsonIndexView view;
     final ConditionChoice conditions;
-    private final FilterConditions filter;
+    final FilterConditions filter;
 
     Queue<Found> found = new ArrayDeque<>();
     /** The documents that aren't indexed whole, by the places that their rows have. */
@@ -131,7 +132,7 @@ abstract class BatchedEntries implements SortedEntries
         }
         try
         {
-            filter = group.index.conditions(expression.query().filter(), view, work);
+            filter = group.index.conditions(expression.query().filter(), view, group.index.pathOfPlace(expression.query().sort()), work);
             conditions = new ConditionChoice(view, filter.conditions, limit, read, work);
         }
         catch (IOException e)
@@ -171,7 +172,7 @@ abstract class BatchedEntries implements SortedEntries
         {
             List<Found> all = isOver ? new ArrayList<>() : readNotWhole();
             if (!isOver && filter.divided() != null)
-                filter.divided().forEachWithoutPlace(columnsOfPlace(), (source, row) -> addByRead(source, row, all));
+                filter.divided().forEachWithoutPlace(columnsOfPlace(), hasPlace(), (source, row) -> addByRead(source, row, all));
             all.sort((left, right) -> order.compare(left.place, right.place));
             notWhole = new ArrayDeque<>(all);
         }
@@ -208,6 +209,15 @@ abstract class BatchedEntries implements SortedEntries
      */
     @Nullable
     abstract List<String> columnsOfPlace();
+
+    /**
+     * @return a condition that one of the parts of each row with a place matches, or {@code null}
+     */
+    @Nullable
+    SegmentCondition hasPlace()
+    {
+        return null;
+    }
 
     /**
      * Adds a row at the place that it has as a whole, if it matches the filter.

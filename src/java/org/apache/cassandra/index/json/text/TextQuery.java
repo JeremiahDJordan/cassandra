@@ -644,6 +644,20 @@ public final class TextQuery
     }
 
     /**
+     * @return a query that finds each text with one of the words, {@code null} if some of them stand for others
+     */
+    @Nullable
+    public TextQuery ofAnyWord()
+    {
+        for (Word word : words)
+        {
+            if (word.kind != Kind.EXACT)
+                return null;
+        }
+        return new TextQuery(paths, weights, fields, words, false, 1, maxExpansions, isCrossFields, shareOfOtherPaths, false);
+    }
+
+    /**
      * @return whether a word is equally rare at all paths, by the largest of its counts there. Otherwise its count at each path has to be known
      */
     public boolean isCrossFields()

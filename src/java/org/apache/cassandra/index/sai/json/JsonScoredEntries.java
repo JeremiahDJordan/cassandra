@@ -44,9 +44,11 @@ import org.apache.cassandra.index.json.text.RowFilter;
 import org.apache.cassandra.index.json.text.ScoredRows;
 import org.apache.cassandra.index.json.text.SearchArrays;
 import org.apache.cassandra.index.json.text.SearchLimit;
+import org.apache.cassandra.index.json.text.TextQuery;
 import org.apache.cassandra.index.json.text.WordsAhead;
 import org.apache.cassandra.index.json.text.WorstScore;
 import org.apache.cassandra.index.sai.disk.json.KeyLookups;
+import org.apache.cassandra.index.sai.disk.json.SegmentCondition;
 import org.apache.cassandra.index.sai.disk.json.SegmentFilter;
 import org.apache.cassandra.index.sai.disk.json.SegmentReader;
 import org.apache.cassandra.tracing.Tracing;
@@ -94,6 +96,14 @@ final class JsonScoredEntries extends BatchedEntries
     List<String> columnsOfPlace()
     {
         return columnsOfPlace;
+    }
+
+    @Override
+    @Nullable
+    SegmentCondition hasPlace()
+    {
+        TextQuery words = expression.query().sort().search().ofAnyWord();
+        return words == null ? null : SegmentCondition.text(words, work);
     }
 
     @Override

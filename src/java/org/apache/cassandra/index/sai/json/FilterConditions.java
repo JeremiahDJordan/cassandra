@@ -159,8 +159,11 @@ final class FilterConditions
 
     /**
      * Lets the rows be found whose parts are in several sources of the view.
+     *
+     * @param place the path of a sort that has the place of a row from one of its parts, or {@code null}. A part whose value there doesn't match hasn't the place of a row that
+     * does, so a condition on it holds for each part
      */
-    void addDividedRows(DividedRows divided) throws IOException
+    void addDividedRows(DividedRows divided, @Nullable String place) throws IOException
     {
         if (divided.isEmpty())
             return;
@@ -169,7 +172,7 @@ final class FilterConditions
         if (conditions.isEmpty())
             return;
         SegmentCondition candidates = divided.asCondition();
-        conditions.replaceAll(condition -> SegmentCondition.union(List.of(condition, candidates)));
+        conditions.replaceAll(condition -> place != null && condition.isAt(place) ? condition : SegmentCondition.union(List.of(condition, candidates)));
     }
 
     private void addUnion(List<Filter> filters, Set<String> patternPaths, @Nullable JsonIndex merged, SearchLimit work, List<SegmentCondition> conditions)

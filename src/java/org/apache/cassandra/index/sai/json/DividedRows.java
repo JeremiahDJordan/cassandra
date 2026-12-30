@@ -27,11 +27,13 @@ import java.util.function.Supplier;
 import javax.annotation.Nullable;
 
 import com.carrotsearch.hppc.IntArrayList;
+import com.carrotsearch.hppc.IntIntHashMap;
 import com.carrotsearch.hppc.LongArrayList;
 import com.carrotsearch.hppc.LongHashSet;
 import com.carrotsearch.hppc.LongIntHashMap;
 
 import org.apache.cassandra.index.json.RowKey;
+import org.apache.cassandra.index.json.model.EscapedPaths;
 import org.apache.cassandra.index.json.text.RowIterator;
 import org.apache.cassandra.index.json.text.SearchLimit;
 import org.apache.cassandra.index.json.text.SearchSteps;
@@ -467,12 +469,13 @@ final class DividedRows
      * Gives one document of each row that may match and whose place none of its documents has.
      *
      * @param columns those with the values that give the place, {@code null} if it is one value, which one part has
+     * @param hasPlace a condition that one of the parts of each row with a place matches, or {@code null}
      */
-    void forEachWithoutPlace(@Nullable List<String> columns, RowConsumer consumer) throws IOException
+    void forEachWithoutPlace(@Nullable List<String> columns, @Nullable SegmentCondition hasPlace, RowConsumer consumer) throws IOException
     {
         try
         {
-            findWithoutPlace(columns, consumer);
+            findWithoutPlace(columns, hasPlace, consumer);
         }
         finally
         {
@@ -480,15 +483,30 @@ final class DividedRows
         }
     }
 
-    private void findWithoutPlace(@Nullable List<String> columns, RowConsumer consumer) throws IOException
+    private void findWithoutPlace(@Nullable List<String> columns, @Nullable SegmentCondition hasPlace, RowConsumer consumer) throws IOException
     {
+        Matches withPlace = hasPlace == null ? null : new Matches();
+        for (int source = 0; source < sources.size() && withPlace != null; source++)
+        {
+            if (!addMatches(source, hasPlace, withPlace))
+                withPlace = null;
+        }
         Matches wanted = new Matches();
         if (columns != null && (!addInSeveral(columns, wanted) || !addWithDeletions(columns, wanted)))
         {
-            forEachCandidate(consumer);
-            return;
+            if (withPlace == null)
+            {
+                forEachCandidate(consumer);
+                return;
+            }
+            wanted = withPlace;
         }
-        addDeleted(wanted);
+        else
+        {
+            addDeleted(wanted);
+            if (withPlace != null)
+                wanted.retain(LongHashSet.from(withPlace.tokens.toArray()));
+        }
         if (wanted.tokens.isEmpty())
             return;
         int[][] rows = inAllSources(wanted);
@@ -497,6 +515,46 @@ final class DividedRows
             for (int row : rows[source])
                 acceptOnce(source, row, consumer);
         }
+    }
+
+    /**
+     * @param path of one value
+     * @return which of the rows have the value in one of their parts and nothing that deletes it
+     */
+    java.util.BitSet haveValue(List<RowKey> keys, String path) throws IOException
+    {
+        java.util.BitSet withValue = new java.util.BitSet();
+        java.util.BitSet withDeletion = new java.util.BitSet();
+        SegmentCondition hasValue = SegmentCondition.exists(path);
+        SegmentCondition hasDeletion = SegmentCondition.hasDeletion(List.of(EscapedPaths.join(EscapedPaths.split(path).subList(0, 1))));
+        for (int source = 0; source < sources.size(); source++)
+        {
+            if (!hasRows(source))
+                continue;
+            IntIntHashMap keyOfRow = new IntIntHashMap();
+            for (int i = 0; i < keys.size(); i++)
+            {
+                work.spend(source < view.segments().size() ? SearchSteps.LOOKUP_IN_ORDER : SearchSteps.LOOKUP_IN_MEMORY);
+                int row = sources.get(source).find(keys.get(i));
+                if (row < 0)
+                    continue;
+                keyOfRow.put(row, i);
+                if (sources.get(source).hash(row) == KeyedRows.DELETION)
+                    withDeletion.set(i);
+            }
+            int[] rows = keyOfRow.keys().toArray();
+            Arrays.sort(rows);
+            set(matching(source, hasValue, rows), keyOfRow, withValue);
+            set(matching(source, hasDeletion, rows), keyOfRow, withDeletion);
+        }
+        withValue.andNot(withDeletion);
+        return withValue;
+    }
+
+    private static void set(IntArrayList rows, IntIntHashMap keyOfRow, java.util.BitSet keys)
+    {
+        for (int i = 0; i < rows.size(); i++)
+            keys.set(keyOfRow.get(rows.get(i)));
     }
 
     private void forEachCandidate(RowConsumer consumer) throws IOException
@@ -567,13 +625,20 @@ final class DividedRows
         Matches all = new Matches();
         LongHashSet once = new LongHashSet();
         LongHashSet again = new LongHashSet();
-        boolean isKnown = true;
+        // the only source where too many rows match
+        int wide = -1;
         int withMatches = 0;
         for (int source = 0; source < sources.size(); source++)
         {
             Matches matches = new Matches();
             boolean isKnownHere = addMatches(source, condition, matches);
-            isKnown &= isKnownHere;
+            if (!isKnownHere && wide >= 0)
+                return false;
+            if (!isKnownHere)
+            {
+                wide = source;
+                matches = new Matches();
+            }
             if (!isKnownHere || !matches.tokens.isEmpty())
                 withMatches++;
             for (int i = 0; i < matches.tokens.size(); i++)
@@ -588,8 +653,12 @@ final class DividedRows
         // most updates don't touch the columns of a search
         if (withMatches < 2)
             return true;
-        if (!isKnown)
-            return false;
+        if (wide >= 0)
+        {
+            IntArrayList inWide = matching(wide, condition, inAllSources(all)[wide]);
+            for (int i = 0; i < inWide.size(); i++)
+                again.add(token(wide, inWide.get(i)));
+        }
         all.retain(again);
         several.addAll(all);
         return true;

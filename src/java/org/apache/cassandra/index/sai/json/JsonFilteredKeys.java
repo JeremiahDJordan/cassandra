@@ -112,7 +112,7 @@ final class JsonFilteredKeys implements FilteredKeys
         }
         try
         {
-            conditions = FilterConditions.orAnyDocument(group.index.conditions(expression.query().filter(), view, work).conditions);
+            conditions = FilterConditions.orAnyDocument(group.index.conditions(expression.query().filter(), view, null, work).conditions);
         }
         catch (IOException e)
         {

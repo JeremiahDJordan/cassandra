@@ -20,7 +20,11 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.BitSet;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Set;
 
 import javax.annotation.Nullable;
 
@@ -274,9 +278,10 @@ final class JsonSortedEntries extends BatchedEntries
             return;
         }
 
+        Set<Hit> withoutPlace = withoutPlace(hits.subList(0, size));
         for (Hit hit : hits.subList(0, size))
         {
-            if (JsonIndexView.isIn(ranges, hit.key.partitionKey))
+            if (JsonIndexView.isIn(ranges, hit.key.partitionKey) && !withoutPlace.contains(hit))
                 found.add(hit.found(hit.value == null ? MISSING : hit.value));
         }
         if (size < hits.size())
@@ -286,6 +291,32 @@ final class JsonSortedEntries extends BatchedEntries
         else
             start = hits.get(size - 1).start();
         batch = Math.min(2 * batch, MAX_BATCH);
+    }
+
+    /**
+     * @return the hits without a value in rows that have one from another part, so that a read would only show that they aren't there
+     */
+    private Set<Hit> withoutPlace(List<Hit> hits) throws IOException
+    {
+        String place = group.index.pathOfPlace(expression.query().sort());
+        if (place == null || filter.divided() == null)
+            return Collections.emptySet();
+        List<Hit> missing = new ArrayList<>();
+        for (Hit hit : hits)
+        {
+            if (hit.value == null)
+                missing.add(hit);
+        }
+        if (missing.isEmpty())
+            return Collections.emptySet();
+        List<RowKey> keys = new ArrayList<>(missing.size());
+        for (Hit hit : missing)
+            keys.add(hit.key);
+        BitSet withValue = filter.divided().haveValue(keys, place);
+        Set<Hit> withoutPlace = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (int i = withValue.nextSetBit(0); i >= 0; i = withValue.nextSetBit(i + 1))
+            withoutPlace.add(missing.get(i));
+        return withoutPlace;
     }
 
     /**

@@ -267,6 +267,21 @@ public final class SegmentCondition
     }
 
     /**
+     * @return whether it is only about the value at the path
+     */
+    public boolean isAt(String path)
+    {
+        if (members.isEmpty())
+            return prefix != null && Arrays.equals(prefix, SegmentKeys.prefix(path, SegmentKeys.VALUE));
+        for (SegmentCondition member : members)
+        {
+            if (!member.isAt(path))
+                return false;
+        }
+        return true;
+    }
+
+    /**
      * @param prefix of the values of a path
      */
     boolean isRangeAt(byte[] prefix)

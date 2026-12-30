@@ -882,6 +882,44 @@ public class RowIndexTest extends JsonIndexTester
     }
 
     /**
+     * An update of other columns doesn't change the place of a row, so it isn't read for it.
+     */
+    @Test
+    public void testReadsAfterUpdatesOfOtherColumns() throws Throwable
+    {
+        for (String update : new String[]{ "votes = 7", "v = [1, 2]" })
+        {
+            createTable("CREATE TABLE %s (id int PRIMARY KEY, price int, votes int, title text, body text, v vector<float, 2>)");
+            disableCompaction();
+            index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "' WITH OPTIONS = {'text_paths': 'title, body'}");
+            for (int id = 0; id < 2000; id++)
+                execute("INSERT INTO %s (id, price, votes, title, body) VALUES (?, ?, 1, ?, 'fox')", id, id, id % 100 == 0 ? "red" : "blue");
+            flush();
+            for (int id = 0; id < 1000; id++)
+                execute("UPDATE %s SET " + update + " WHERE id = ?", id);
+            // one that has to be read
+            execute("DELETE price FROM %s WHERE id = 1999");
+            beforeAndAfterFlush(() -> {
+                assertReads(30, "{\"sort\": {\"price\": 1}}", 1999, 0, 1);
+                assertReads(30, "{\"sort\": {\"price\": -1}}", 1998, 1997, 1996);
+                assertReads(30, "{\"filter\": {\"price\": {\"$exists\": true}}, \"sort\": {\"price\": 1}}", 0, 1, 2);
+                assertReads(30, "{\"filter\": {\"price\": {\"$gt\": 1500}}, \"sort\": {\"price\": 1}}", 1501, 1502, 1503);
+                assertReads(60, "{\"filter\": {\"price\": {\"$lt\": 250}}, \"sort\": {\"$search\": {\"query\": \"red\", \"path\": [\"title\", \"body\"]}}}", (Integer[]) null);
+            });
+        }
+    }
+
+    private void assertReads(int most, String expression, Integer... first) throws Throwable
+    {
+        long before = getCurrentColumnFamilyStore().metric.sstablesPerReadHistogram.tableOrKeyspaceHistogram().getCount();
+        UntypedResultSet found = search(expression);
+        long reads = getCurrentColumnFamilyStore().metric.sstablesPerReadHistogram.tableOrKeyspaceHistogram().getCount() - before;
+        if (first != null)
+            assertThat(found.stream().map(row -> row.getInt("id"))).as(expression).startsWith(first);
+        assertThat(reads).as(expression).isLessThan(most);
+    }
+
+    /**
      * What a restart does with a damaged list, and what is left of them after a drop.
      */
     @Test
