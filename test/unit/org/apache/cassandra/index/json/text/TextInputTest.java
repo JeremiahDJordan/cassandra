@@ -356,6 +356,57 @@ public class TextInputTest
     }
 
     /**
+     * The rows of a phrase take more memory while they are read, for the places of a frequent word, and can be closed for that.
+     */
+    @Test
+    public void testListClosedDuringItsRead() throws Exception
+    {
+        int rows = 20_000;
+        TextPaths paths = Texts.paths("whitespace", "a");
+        TextBatch batch = new TextBatch(paths);
+        for (int row = 0; row < rows; row++)
+            batch.add(row, Texts.document(paths, "{\"a\": \"" + (row == rows / 2 ? "x y ".repeat(100) : "y x y") + "\"}"));
+        SearchLimit unlimited = steps -> {};
+        SegmentFiles files = new SegmentFiles();
+        TextSegmentWriter.write(files, paths, rows, CheckedSources.of(List.of(batch), unlimited), List.of(row -> row), unlimited);
+        try (TextSegment segment = TextSegment.open(files, paths))
+        {
+            TextQuery phrase = paths.phrase("x y", "a", 0).exact();
+            RowIterator[] open = new RowIterator[1];
+            SearchLimit limit = new SearchLimit()
+            {
+                @Override
+                public void spend(int steps)
+                {
+                }
+
+                @Override
+                public void hold(Object of, Object part, long bytes)
+                {
+                    if (open[0] != null)
+                        open[0].close();
+                    open[0] = null;
+                }
+            };
+            cache.clear();
+            long before = BufferPools.forChunkCache().usedSizeInBytes();
+            try (TextInput.Chunks chunks = TextInput.chunksOfSearch())
+            {
+                RowIterator found = segment.rows(phrase, limit);
+                open[0] = found;
+                int row = 0;
+                while (open[0] != null && row != RowIterator.END)
+                    row = found.next();
+                assertThat(row).isEqualTo(rows / 2);
+                cache.clear();
+                assertThat(BufferPools.forChunkCache().usedSizeInBytes()).isEqualTo(before);
+            }
+            cache.clear();
+            assertThat(BufferPools.forChunkCache().usedSizeInBytes()).isEqualTo(before);
+        }
+    }
+
+    /**
      * A filter that can't have all of its lists open at the same time closes one for the next one.
      */
     @Test

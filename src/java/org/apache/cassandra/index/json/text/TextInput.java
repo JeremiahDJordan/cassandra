@@ -103,6 +103,8 @@ public final class TextInput extends IndexInput implements RandomAccessInput, V1
         private List<TextInput> readers = new ArrayList<>();
         /** Whether the search that is open gives them back at its end. */
         private boolean isInSearch;
+        private boolean isReading;
+        private boolean isClosed;
 
         /**
          * What this thread reads for the first time from now on belongs to the list, until {@link #endRead}.
@@ -116,11 +118,15 @@ public final class TextInput extends IndexInput implements RandomAccessInput, V1
                 ofThread.ofLists.add(this);
             }
             swapReaders(ofThread);
+            isReading = true;
         }
 
         void endRead()
         {
+            isReading = false;
             swapReaders(chunks.get());
+            if (isClosed)
+                close();
         }
 
         private void swapReaders(Chunks ofThread)
@@ -136,8 +142,14 @@ public final class TextInput extends IndexInput implements RandomAccessInput, V1
             isInSearch = false;
         }
 
+        /**
+         * A list that needs more memory while it is read can be closed for that. Its chunks are given back at the end of the read then.
+         */
         void close()
         {
+            isClosed = true;
+            if (isReading)
+                return;
             if (isInSearch)
                 chunks.get().ofLists.remove(this);
             giveBack();
