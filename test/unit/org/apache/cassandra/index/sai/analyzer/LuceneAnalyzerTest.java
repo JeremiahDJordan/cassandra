@@ -29,6 +29,7 @@ package org.apache.cassandra.index.sai.analyzer;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.stream.Collectors;
@@ -129,6 +130,36 @@ public class LuceneAnalyzerTest
         String[] expected = new String[]{ "appl", "orchard"};
         List<String> list = tokenize(testString, json);
         assertArrayEquals(expected, list.toArray(new String[0]));
+    }
+
+    @Test
+    public void testAnalyzersWithBoundedTerms()
+    {
+        assertBoundedTerms(true, "standard");
+        assertBoundedTerms(true, "english");
+        assertBoundedTerms(true, "simple");
+        assertBoundedTerms(true, "stop");
+        assertBoundedTerms(true, "whitespace");
+        assertBoundedTerms(true, "{\"charFilters\": [{\"name\": \"htmlStrip\"}], " +
+                                 "\"tokenizer\": {\"name\": \"standard\"}, " +
+                                 "\"filters\": [{\"name\": \"lowercase\"}, {\"name\": \"englishPossessive\"}, {\"name\": \"porterStem\"}]}");
+        assertBoundedTerms(true, "{\"tokenizer\": {\"name\": \"whitespace\", \"args\": {\"maxTokenLen\": \"5000\"}}}");
+
+        // the terms can add up to more than the value
+        String replaceArgs = "\"args\": {\"pattern\": \"a\", \"replacement\": \"aa\"}";
+        assertBoundedTerms(false, "{\"charFilters\": [{\"name\": \"patternReplace\", " + replaceArgs + "}], " +
+                                  "\"tokenizer\": {\"name\": \"standard\"}}");
+        assertBoundedTerms(false, "{\"tokenizer\": {\"name\": \"whitespace\"}, " +
+                                  "\"filters\": [{\"name\": \"patternReplace\", " + replaceArgs + "}]}");
+        assertBoundedTerms(false, "{\"tokenizer\": {\"name\": \"ngram\", \"args\": {\"minGramSize\": \"2\", \"maxGramSize\": \"3\"}}}");
+    }
+
+    private static void assertBoundedTerms(boolean bounded, String options)
+    {
+        AbstractAnalyzer.AnalyzerFactory factory =
+            AbstractAnalyzer.fromOptions("v", UTF8Type.instance, Collections.singletonMap(LuceneAnalyzer.INDEX_ANALYZER, options));
+        assertEquals(options, bounded, factory.maxTermSize(100) >= 0);
+        assertEquals(options, bounded, factory.maxTermsSize(100) >= 0);
     }
 
     @Test

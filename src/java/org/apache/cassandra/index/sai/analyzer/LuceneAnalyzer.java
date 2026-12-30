@@ -27,15 +27,26 @@ import java.util.NoSuchElementException;
 import com.google.common.base.MoreObjects;
 
 import org.apache.lucene.analysis.Analyzer;
+import org.apache.lucene.analysis.CharFilterFactory;
 import org.apache.lucene.analysis.TokenFilterFactory;
 import org.apache.lucene.analysis.TokenStream;
+import org.apache.lucene.analysis.TokenizerFactory;
+import org.apache.lucene.analysis.charfilter.HTMLStripCharFilterFactory;
 import org.apache.lucene.analysis.core.LowerCaseFilterFactory;
+import org.apache.lucene.analysis.core.SimpleAnalyzer;
+import org.apache.lucene.analysis.core.StopAnalyzer;
 import org.apache.lucene.analysis.core.StopFilterFactory;
+import org.apache.lucene.analysis.core.WhitespaceAnalyzer;
+import org.apache.lucene.analysis.core.WhitespaceTokenizerFactory;
 import org.apache.lucene.analysis.custom.CustomAnalyzer;
+import org.apache.lucene.analysis.en.EnglishAnalyzer;
+import org.apache.lucene.analysis.en.EnglishPossessiveFilterFactory;
+import org.apache.lucene.analysis.en.PorterStemFilterFactory;
 import org.apache.lucene.analysis.standard.StandardAnalyzer;
 import org.apache.lucene.analysis.standard.StandardTokenizer;
 import org.apache.lucene.analysis.standard.StandardTokenizerFactory;
 import org.apache.lucene.analysis.tokenattributes.TermToBytesRefAttribute;
+import org.apache.lucene.analysis.util.CharTokenizer;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.BytesRefBuilder;
 import org.apache.lucene.util.CharsRef;
@@ -157,30 +168,60 @@ public class LuceneAnalyzer extends AbstractAnalyzer
     }
 
     /**
-     * The maximum length in chars of the tokens of the given analyzer if they are disjoint parts of the value, whose
-     * case changing keeps their length: a standard tokenizer followed by lower-case and stop filters only, as in the
-     * built-in standard analyzer. -1 for any other analyzer.
+     * The maximum length in chars of the tokens of the given analyzer if they are disjoint parts of the value, which
+     * the filters don't lengthen. -1 for any other analyzer.
      */
     static int maxTokenLength(Analyzer analyzer)
     {
-        if (analyzer.getClass() == StandardAnalyzer.class)
+        Class<? extends Analyzer> analyzerClass = analyzer.getClass();
+        if (analyzerClass == StandardAnalyzer.class)
             return ((StandardAnalyzer) analyzer).getMaxTokenLength();
+        if (analyzerClass == EnglishAnalyzer.class)
+            return StandardAnalyzer.DEFAULT_MAX_TOKEN_LENGTH;
+        if (analyzerClass == SimpleAnalyzer.class
+            || analyzerClass == StopAnalyzer.class
+            || analyzerClass == WhitespaceAnalyzer.class)
+            return CharTokenizer.DEFAULT_MAX_WORD_LEN + 1;
 
         if (!(analyzer instanceof CustomAnalyzer))
             return -1;
 
         CustomAnalyzer customAnalyzer = (CustomAnalyzer) analyzer;
-        if (!customAnalyzer.getCharFilterFactories().isEmpty()
-            || customAnalyzer.getTokenizerFactory().getClass() != StandardTokenizerFactory.class)
-            return -1;
-
-        for (TokenFilterFactory filter : customAnalyzer.getTokenFilterFactories())
+        for (CharFilterFactory charFilter : customAnalyzer.getCharFilterFactories())
         {
-            if (filter.getClass() != LowerCaseFilterFactory.class && filter.getClass() != StopFilterFactory.class)
+            if (charFilter.getClass() != HTMLStripCharFilterFactory.class)
                 return -1;
         }
 
-        return ((StandardTokenizer) customAnalyzer.getTokenizerFactory().create()).getMaxTokenLength();
+        TokenizerFactory tokenizerFactory = customAnalyzer.getTokenizerFactory();
+        int maxTokenLength;
+        if (tokenizerFactory.getClass() == StandardTokenizerFactory.class)
+        {
+            maxTokenLength = ((StandardTokenizer) tokenizerFactory.create()).getMaxTokenLength();
+        }
+        else if (tokenizerFactory.getClass() == WhitespaceTokenizerFactory.class)
+        {
+            // a surrogate pair can end one char over the limit
+            String configured = tokenizerFactory.getOriginalArgs().get("maxTokenLen");
+            maxTokenLength = 1 + (configured == null ? CharTokenizer.DEFAULT_MAX_WORD_LEN
+                                                     : Integer.parseInt(configured));
+        }
+        else
+        {
+            return -1;
+        }
+
+        for (TokenFilterFactory filter : customAnalyzer.getTokenFilterFactories())
+        {
+            Class<? extends TokenFilterFactory> filterClass = filter.getClass();
+            if (filterClass != LowerCaseFilterFactory.class
+                && filterClass != StopFilterFactory.class
+                && filterClass != EnglishPossessiveFilterFactory.class
+                && filterClass != PorterStemFilterFactory.class)
+                return -1;
+        }
+
+        return maxTokenLength;
     }
 
     @Override
