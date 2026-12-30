@@ -345,7 +345,8 @@ public class JsonComponentsTest extends JsonSAITester
                     damage(sstable.descriptor.fileFor(component));
             }
             assertThatThrownBy(() -> found(index)).isInstanceOf(DriverException.class);
-            waitForAssert(() -> assertThat(found(index)).isEqualTo(500));
+            // the index can't be queried while the segment is built
+            waitForAssert(() -> assertThatCode(() -> assertThat(found(index)).isEqualTo(500)).doesNotThrowAnyException());
             assertThat(state(index, sstable).generation()).isEqualTo(2);
             assertThat(onDisk(index, sstable)).isEqualTo(Map.of(before, FILES, state(index, sstable), FILES));
         }
