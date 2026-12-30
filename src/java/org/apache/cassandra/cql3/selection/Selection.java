@@ -19,6 +19,7 @@ package org.apache.cassandra.cql3.selection;
 
 import java.nio.ByteBuffer;
 import java.util.*;
+import javax.annotation.Nullable;
 
 import com.google.common.base.MoreObjects;
 import com.google.common.base.Predicate;
@@ -27,13 +28,16 @@ import com.google.common.collect.Iterators;
 import com.google.common.collect.Lists;
 
 import org.apache.cassandra.cql3.*;
+import org.apache.cassandra.cql3.functions.AggregateFcts;
 import org.apache.cassandra.cql3.functions.Function;
 import org.apache.cassandra.cql3.selection.Selector.InputRow;
 import org.apache.cassandra.db.filter.ColumnFilter;
+import org.apache.cassandra.db.marshal.LongType;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.service.reads.trie.TrieProjection;
 import org.apache.cassandra.transport.ProtocolVersion;
 import org.apache.cassandra.utils.JsonUtils;
 
@@ -68,6 +72,9 @@ public abstract class Selection
     // Columns used to order the result set for JSON queries with post ordering.
     protected final List<ColumnMetadata> orderingColumns;
 
+    // Null until first needed.
+    private volatile Optional<TrieProjection> trieProjection;
+
     protected Selection(TableMetadata table,
                         List<ColumnMetadata> selectedColumns,
                         Set<ColumnMetadata> orderingColumns,
@@ -94,6 +101,11 @@ public abstract class Selection
     public boolean isWildcard()
     {
         return false;
+    }
+
+    public boolean isJson()
+    {
+        return isJson;
     }
 
     /**
@@ -317,6 +329,35 @@ public abstract class Selection
 
     public abstract boolean isAggregate();
 
+    /// Whether this selects nothing but `count(*)`.
+    public boolean isRowCount()
+    {
+        if (isJson || !columns.isEmpty() || metadata.names.size() != 1 || metadata.names.get(0).type != LongType.instance)
+            return false;
+        List<Function> functions = new ArrayList<>(1);
+        addFunctionsTo(functions);
+        return functions.size() == 1 && functions.get(0) instanceof AggregateFcts.CountRowsFunction;
+    }
+
+    /// Returns the per-output-slot [ColumnMetadata] list if every selector in this selection is a plain column
+    /// reference (including duplicates and aliases), or `null` if any selector performs function/literal/element
+    /// processing, JSON encoding, or aggregation.
+    @Nullable
+    public List<ColumnMetadata> tryExtractPlainProjectedColumns()
+    {
+        return null;
+    }
+
+    /// What native trie reads need to return this selection, or `null` if it is not one of plain columns.
+    @Nullable
+    public TrieProjection trieProjection()
+    {
+        Optional<TrieProjection> projection = trieProjection;
+        if (projection == null)
+            trieProjection = projection = Optional.ofNullable(TrieProjection.of(table, this));
+        return projection.orElse(null);
+    }
+
     @Override
     public String toString()
     {
@@ -487,6 +528,21 @@ public abstract class Selection
             return false;
         }
 
+        @Override
+        public List<ColumnMetadata> tryExtractPlainProjectedColumns()
+        {
+            if (isJson())
+                return null;
+            // Hidden ordering columns follow the projected ones and are not sent to the client.
+            List<ColumnMetadata> projected = getColumns().subList(0, getResultMetadata().getColumnCount());
+            for (int i = 0; i < projected.size(); i++)
+            {
+                if (projected.get(i).isSynthetic())
+                    return null;
+            }
+            return projected;
+        }
+
         public Selectors newSelectors(QueryOptions options)
         {
             return new Selectors()
@@ -598,6 +654,34 @@ public abstract class Selection
         public boolean isAggregate()
         {
             return factories.doesAggregation();
+        }
+
+        @Override
+        public List<ColumnMetadata> tryExtractPlainProjectedColumns()
+        {
+            if (isJson() || isAggregate())
+                return null;
+            int outCount = getResultMetadata().getColumnCount();
+            if (outCount == 0 || factories.size() < outCount)
+                return null;
+            List<ColumnMetadata> projected = new ArrayList<>(outCount);
+            int i = 0;
+            for (Selector.Factory factory : factories)
+            {
+                if (i >= outCount)
+                    break;
+                Selector.Factory unwrapped = factory;
+                while (unwrapped instanceof ForwardingFactory)
+                    unwrapped = ((ForwardingFactory) unwrapped).delegate();
+                if (!(unwrapped instanceof SimpleSelector.SimpleSelectorFactory))
+                    return null;
+                ColumnMetadata col = ((SimpleSelector.SimpleSelectorFactory) unwrapped).getColumn();
+                if (col.isSynthetic() || !col.type.equals(factory.getReturnType()))
+                    return null;
+                projected.add(col);
+                i++;
+            }
+            return projected.size() == outCount ? projected : null;
         }
 
         public Selectors newSelectors(final QueryOptions options) throws InvalidRequestException

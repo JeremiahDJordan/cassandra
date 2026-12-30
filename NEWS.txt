@@ -464,6 +464,17 @@ New features
       and `ORDER BY column` queries with a `LIMIT`, and filtering queries read from a single replica (for example at
       `ONE` or `LOCAL_ONE`). `ORDER BY` queries over several partitions selected with `IN`, and filtering queries read
       from several replicas or in the reverse of the clustering order, keep using the existing path.
+    - An opt-in trie native protocol extension (`trie_native_protocol_enabled`, default `false`) is available on native
+      protocol V5+ connections when clients negotiate `TRIE_FORMAT=1` in `STARTUP` (when enabled, other `TRIE_FORMAT`
+      versions are rejected with a `ProtocolException`). When enabled alongside `trie_read_path_enabled: true`, eligible
+      `SELECT` responses are returned as `ResultMessage.Kind.TRIE_ROWS` (kind `0x40`) carrying live trie segments
+      directly without coordinator row reserialization. `TRIE_ROWS` includes a `TrieLayoutDescriptor` whenever column
+      metadata is present and omits both when `SKIP_METADATA` matches a layout-inclusive `result_metadata_id` on
+      prepared `EXECUTE` requests. Clients that do not negotiate `TRIE_FORMAT=1` or run older protocol versions continue
+      to use standard `ROWS` framing unchanged.
+      Clients that negotiate `TRIE_FORMAT=1` receive SAI `ORDER BY` results as `TRIE_ROWS`. Such a response is not paged
+      and has a single segment with flag `0x08` set, followed after its trie bytes by one unsigned vint per row giving
+      the row order.
 
 Upgrading
 ---------

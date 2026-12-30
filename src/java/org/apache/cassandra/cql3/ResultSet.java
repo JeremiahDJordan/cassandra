@@ -172,6 +172,11 @@ public class ResultSet
         {
             ResultMetadata.codec.encode(rs.metadata, dest, version);
             dest.writeInt(rs.rows.size());
+            if (rs.rows instanceof EncodedRows)
+            {
+                ((EncodedRows) rs.rows).writeTo(dest);
+                return;
+            }
             for (List<ByteBuffer> row : rs.rows)
             {
                 // Note that we do only want to serialize only the first columnCount values, even if the row
@@ -184,6 +189,8 @@ public class ResultSet
         public int encodedSize(ResultSet rs, ProtocolVersion version)
         {
             int size = ResultMetadata.codec.encodedSize(rs.metadata, version) + 4;
+            if (rs.rows instanceof EncodedRows)
+                return size + ((EncodedRows) rs.rows).encodedSize();
             for (List<ByteBuffer> row : rs.rows)
             {
                 for (int i = 0; i < rs.metadata.columnCount; i++)
@@ -257,6 +264,11 @@ public class ResultSet
             return new ResultMetadata(resultMetadataId, EnumSet.copyOf(flags), names, columnCount, pagingState);
         }
 
+        public ResultMetadata copyWithResultMetadataId(MD5Digest resultMetadataId)
+        {
+            return new ResultMetadata(resultMetadataId, EnumSet.copyOf(flags), names, columnCount, pagingState);
+        }
+
         /**
          * Return only the column names requested by the user, excluding those added for post-query re-orderings,
          * see definition of names and columnCount.
@@ -278,7 +290,6 @@ public class ResultSet
             return flags;
         }
 
-        @VisibleForTesting
         public int getColumnCount()
         {
             return columnCount;

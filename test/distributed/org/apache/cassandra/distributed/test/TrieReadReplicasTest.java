@@ -35,6 +35,7 @@ import org.apache.cassandra.cql3.QueryHandler;
 import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.cql3.statements.SelectStatement;
+import org.apache.cassandra.db.marshal.LongType;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.Feature;
@@ -95,6 +96,13 @@ public class TrieReadReplicasTest extends TestBaseImpl
 
         assertRows(cluster.coordinator(1).execute(withKeyspace("SELECT pk, ck FROM %s.t_keys WHERE pk = 1"), ConsistencyLevel.ALL), row(1, 1));
         assertRows(cluster.get(1).executeInternal(withKeyspace("SELECT pk, ck, v FROM %s.t_keys WHERE pk = 1")), row(1, 1, 1));
+        String ofClient = withKeyspace("SELECT pk, ck FROM %s.t_keys WHERE pk = 2");
+        cluster.get(1).runOnInstance(() -> execute(ofClient, "ALL", true));
+        assertRows(cluster.get(1).executeInternal(withKeyspace("SELECT pk, ck, v FROM %s.t_keys WHERE pk = 2")), row(2, 1, 1));
+
+        String rangeOfClient = withKeyspace("SELECT pk, ck FROM %s.t_keys WHERE token(pk) = token(3)");
+        cluster.get(1).runOnInstance(() -> execute(rangeOfClient, "ALL", true));
+        assertRows(cluster.get(1).executeInternal(withKeyspace("SELECT pk, ck, v FROM %s.t_keys WHERE pk = 3")), row(3, 1, 1));
         assertEquals(4, cluster.coordinator(1).execute(withKeyspace("SELECT pk, ck FROM %s.t_keys"), ConsistencyLevel.ALL).length);
         assertRows(cluster.get(1).executeInternal(withKeyspace("SELECT pk, ck, v FROM %s.t_keys WHERE pk = 4")), row(4, 1, 1));
     }
@@ -191,7 +199,7 @@ public class TrieReadReplicasTest extends TestBaseImpl
             assertEquals(4, countReadRequests(() -> assertRows(cluster.coordinator(1).execute(query.replace("m[1]", "m[1], m[2]") + " AND ck = 3", ConsistencyLevel.ALL), row(3, 1, null))));
             assertEquals(2, countReadRequests(() -> assertRows(cluster.coordinator(1).execute(query.replace("m[1]", "m[1], m[2]") + " AND ck = 3", ConsistencyLevel.ALL), row(3, 1, null))));
             // What is not queried counts towards the size of a page. In partition 2, that is more than the page in each row.
-            int rowsInPage = cluster.get(1).callOnInstance(() -> ((ResultMessage.Rows) execute(query, "ALL", PageSize.inBytes(2048))).result.rows.size());
+            int rowsInPage = cluster.get(1).callOnInstance(() -> ((ResultMessage.Rows) execute(query, "ALL", false, PageSize.inBytes(2048))).result.rows.size());
             assertEquals(pk == 1 ? 3 : 1, rowsInPage);
         }
     }
@@ -474,6 +482,11 @@ public class TrieReadReplicasTest extends TestBaseImpl
 
         assertRows(cluster.coordinator(1).execute(withKeyspace("SELECT count(*), sum(v) FROM %s.t_aggregation WHERE pk = 1"), ConsistencyLevel.ALL),
                    row((long) rows, rows));
+        String count = withKeyspace("SELECT count(*) FROM %s.t_aggregation WHERE pk = 2");
+        assertEquals(rows, (long) cluster.get(1).callOnInstance(() -> {
+            ResultMessage.Rows result = (ResultMessage.Rows) execute(count, "ALL", true);
+            return LongType.instance.compose(result.result.rows.get(0).get(0));
+        }));
     }
 
     @Test
@@ -499,6 +512,13 @@ public class TrieReadReplicasTest extends TestBaseImpl
         try
         {
             for (int pk = 0; pk < 10; pk++)
+            {
+                String count = "SELECT count(*) FROM single_replica.t WHERE pk = " + pk;
+                assertEquals(51L, (long) cluster.get(1).callOnInstance(() -> LongType.instance.compose(((ResultMessage.Rows) execute(count, "ONE", true)).result.rows.get(0).get(0))));
+            }
+            assertTrue(largest.toString(), largest.get() > 0 && largest.get() < 1000);
+            largest.set(0);
+            for (int pk = 0; pk < 10; pk++)
                 assertRows(cluster.coordinator(1).execute("SELECT ck FROM single_replica.t WHERE pk = ? AND ck < 50", ConsistencyLevel.ONE, pk), row(0));
             assertTrue(largest.toString(), largest.get() > 0 && largest.get() < 500);
         }
@@ -520,27 +540,30 @@ public class TrieReadReplicasTest extends TestBaseImpl
                                      "SELECT count(*) FROM %s.t_sensors WHERE pk = 1"))
         {
             String query = withKeyspace(select);
-            double bytes = readSensor(query, "ONE", "READ_BYTES");
-            assertTrue(query, bytes > 0);
-            assertEquals(query, 3 * bytes, readSensor(query, "ALL", "READ_BYTES"), 0);
-            assertTrue(query, readSensor(query, "ALL", "READ_EXECUTION_TIME") > 0);
+            for (boolean forClient : new boolean[]{ false, true })
+            {
+                double bytes = readSensor(query, "ONE", forClient, "READ_BYTES");
+                assertTrue(query, bytes > 0);
+                assertEquals(query, 3 * bytes, readSensor(query, "ALL", forClient, "READ_BYTES"), 0);
+                assertTrue(query, readSensor(query, "ALL", forClient, "READ_EXECUTION_TIME") > 0);
+            }
         }
     }
 
-    private static double readSensor(String query, String consistency, String type)
+    private static double readSensor(String query, String consistency, boolean forClient, String type)
     {
         return cluster.get(1).callOnInstance(() -> {
-            ByteBuffer value = execute(query, consistency).getCustomPayload().get(type + "_REQUEST." + KEYSPACE + ".t_sensors");
+            ByteBuffer value = execute(query, consistency, forClient).getCustomPayload().get(type + "_REQUEST." + KEYSPACE + ".t_sensors");
             return value == null ? 0 : ByteBufferUtil.toDouble(value);
         });
     }
 
-    private static ResultMessage<?> execute(String query, String consistency)
+    private static ResultMessage<?> execute(String query, String consistency, boolean forClient)
     {
-        return execute(query, consistency, PageSize.inRows(100));
+        return execute(query, consistency, forClient, PageSize.inRows(100));
     }
 
-    private static ResultMessage<?> execute(String query, String consistency, PageSize pageSize)
+    private static ResultMessage<?> execute(String query, String consistency, boolean forClient, PageSize pageSize)
     {
         QueryHandler.Prepared prepared = QueryProcessor.prepareInternal(query);
         SelectStatement select = (SelectStatement) prepared.statement;
@@ -548,6 +571,7 @@ public class TrieReadReplicasTest extends TestBaseImpl
                                                    null, false, pageSize, null, null,
                                                    ProtocolVersion.CURRENT, prepared.keyspace);
         Dispatcher.RequestTime requestTime = Dispatcher.RequestTime.forImmediateExecution();
-        return select.execute(QueryProcessor.internalQueryState(), options, requestTime);
+        return forClient ? select.executeForClient(QueryProcessor.internalQueryState(), options, requestTime)
+                         : select.execute(QueryProcessor.internalQueryState(), options, requestTime);
     }
 }

@@ -17,7 +17,9 @@
  */
 package org.apache.cassandra.transport.messages;
 
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 import com.google.common.annotations.VisibleForTesting;
@@ -54,6 +56,11 @@ public class StartupMessage extends Message.Request
     public static final String PAGE_UNIT = "PAGE_UNIT";
     public static final String SERVER_VERSION = "SERVER_VERSION";
     public static final String PRODUCT_TYPE = "PRODUCT_TYPE";
+    /// Negotiated `TRIE_FORMAT` version `"1"` covers the compact `OnDiskTrie` node layout, `OSS50` byte-comparable key
+    /// encoding, `TrieCellCodec` payload tags with the payloads of [org.apache.cassandra.db.rows.PackedCells],
+    /// [TrieLayoutDescriptor], and `TRIE_ROWS` segments including optional per-segment row ordering and column remapping.
+    public static final String TRIE_FORMAT = "TRIE_FORMAT";
+    public static final List<String> SUPPORTED_TRIE_FORMATS = Collections.singletonList("1");
 
     public static final Message.Codec<StartupMessage> codec = new Message.Codec<StartupMessage>()
     {
@@ -151,6 +158,17 @@ public class StartupMessage extends Message.Request
         connection.setThrowOnOverload("1".equals(options.get(THROW_ON_OVERLOAD)));
 
         ClientState clientState = state.getClientState();
+        if (options.containsKey(TRIE_FORMAT) && DatabaseDescriptor.isTrieNativeProtocolEnabled())
+        {
+            String trieFormat = options.get(TRIE_FORMAT);
+            ProtocolVersion negotiatedVersion = getSource() != null ? getSource().header.version : connection.getVersion();
+            if (negotiatedVersion != null && !negotiatedVersion.isGreaterOrEqualTo(ProtocolVersion.V5))
+                throw new ProtocolException("TRIE_FORMAT requires native protocol version V5 or higher");
+            if ("1".equals(trieFormat))
+                clientState.setTrieFormatEnabled(true);
+            else
+                throw new ProtocolException(String.format("Unsupported TRIE_FORMAT value: %s (expected 1)", trieFormat));
+        }
         clientState.setClientOptions(options);
         String driverName = options.get(DRIVER_NAME);
         if (null != driverName)

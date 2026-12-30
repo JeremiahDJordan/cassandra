@@ -21,6 +21,7 @@ package org.apache.cassandra.service.reads.range;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -92,6 +93,17 @@ public class RangeCommands
                                        command.nowInSec(),
                                        command.selectsFullPartition(),
                                        command.metadata().enforceStrictLiveness());
+    }
+
+    public static Iterator<ReplicaPlan.ForRangeRead> rangePlans(PartitionRangeReadCommand command,
+                                                              ConsistencyLevel consistencyLevel)
+    {
+        Keyspace keyspace = Keyspace.open(command.metadata().keyspace);
+        ReplicaPlanIterator replicaPlans = new ReplicaPlanIterator(command.dataRange().keyRange(),
+                                                                   command.indexQueryPlan(),
+                                                                   keyspace,
+                                                                   consistencyLevel);
+        return new ReplicaPlanMerger(replicaPlans, keyspace, consistencyLevel);
     }
 
     /// Returns the plan of a top-k read of the whole `command` range from the union of the replicas each of its
@@ -196,6 +208,22 @@ public class RangeCommands
     public static int maxConcurrencyFactor(int totalRanges)
     {
         return Math.max(1, Math.min(totalRanges, MAX_CONCURRENT_RANGE_REQUESTS));
+    }
+
+    public static int initialConcurrencyFactor(PartitionRangeReadCommand command, Keyspace keyspace, int totalRanges)
+    {
+        int maxConcurrency = maxConcurrencyFactor(totalRanges);
+        Index.QueryPlan queryPlan = command.indexQueryPlan();
+        if (queryPlan != null && !queryPlan.shouldEstimateInitialConcurrency())
+            return maxConcurrency;
+        float resultsPerRange = estimateResultsPerRange(command, keyspace);
+        resultsPerRange -= resultsPerRange * CONCURRENT_SUBREQUESTS_MARGIN;
+        int concurrency = resultsPerRange == 0.0
+                          ? 1
+                          : Math.max(1, Math.min(maxConcurrency, (int) Math.ceil(command.limits().count() / resultsPerRange)));
+        logger.trace("Estimated result rows per range: {}; requested rows: {}, ranges.size(): {}; concurrent range requests: {}",
+                     resultsPerRange, command.limits().count(), totalRanges, concurrency);
+        return concurrency;
     }
 
     /**

@@ -546,6 +546,7 @@ public class Dispatcher implements CQLMessageHandler.MessageConsumer<Message.Req
         {
             JVMStabilityInspector.inspectThrowable(t);
             NoSpamLogger.log(logger, NoSpamLogger.Level.ERROR, 1, TimeUnit.MINUTES, "Failed to encode the response to a {} request", request.type, t);
+            response.release();
             ErrorMessage error = ErrorMessage.fromTransportException(new ServerError("Failed to encode the response"));
             error.attach(request.connection());
             return forFlusher.toFlushItem(param, channel, request, error);

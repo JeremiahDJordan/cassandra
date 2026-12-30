@@ -36,6 +36,7 @@ import io.netty.channel.ChannelPromise;
 import io.netty.channel.VoidChannelPromise;
 import io.netty.handler.codec.ByteToMessageDecoder;
 import io.netty.util.Attribute;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.net.AsyncChannelPromise;
 import org.apache.cassandra.transport.messages.ErrorMessage;
@@ -91,6 +92,11 @@ public class InitialConnectionHandler extends ByteToMessageDecoder
                     supportedOptions.put(StartupMessage.CQL_VERSION, cqlVersions);
                     supportedOptions.put(StartupMessage.COMPRESSION, compressions);
                     supportedOptions.put(StartupMessage.PROTOCOL_VERSIONS, ProtocolVersion.supportedVersions());
+                    if (DatabaseDescriptor.isTrieNativeProtocolEnabled()
+                        && inbound.header.version.isGreaterOrEqualTo(ProtocolVersion.V5))
+                    {
+                        supportedOptions.put(StartupMessage.TRIE_FORMAT, StartupMessage.SUPPORTED_TRIE_FORMATS);
+                    }
                     SupportedMessage supported = new SupportedMessage(supportedOptions);
                     outbound = supported.encode(inbound.header.version, inbound.header.streamId);
                     ctx.writeAndFlush(outbound);

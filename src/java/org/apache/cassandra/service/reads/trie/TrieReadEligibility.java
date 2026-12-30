@@ -26,6 +26,22 @@ import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.filter.DataLimits;
 import org.apache.cassandra.db.filter.RowFilter;
+import org.apache.cassandra.db.marshal.AbstractType;
+import org.apache.cassandra.db.marshal.AsciiType;
+import org.apache.cassandra.db.marshal.ByteType;
+import org.apache.cassandra.db.marshal.BytesType;
+import org.apache.cassandra.db.marshal.InetAddressType;
+import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.db.marshal.LongType;
+import org.apache.cassandra.db.marshal.MultiCellCapableType;
+import org.apache.cassandra.db.marshal.ReversedType;
+import org.apache.cassandra.db.marshal.ShortType;
+import org.apache.cassandra.db.marshal.SimpleDateType;
+import org.apache.cassandra.db.marshal.TimeType;
+import org.apache.cassandra.db.marshal.TimeUUIDType;
+import org.apache.cassandra.db.marshal.TimestampType;
+import org.apache.cassandra.db.marshal.UTF8Type;
+import org.apache.cassandra.db.marshal.UUIDType;
 import org.apache.cassandra.db.memtable.TrieMemtable;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.sai.plan.Orderer;
@@ -201,5 +217,46 @@ public final class TrieReadEligibility
             }
         }
         return false;
+    }
+
+    public static boolean hasExactOss50KeyTypes(TableMetadata metadata)
+    {
+        for (ColumnMetadata pk : metadata.partitionKeyColumns())
+        {
+            if (!isExactOss50KeyType(pk.type))
+                return false;
+        }
+        for (ColumnMetadata ck : metadata.clusteringColumns())
+        {
+            if (!isExactOss50KeyType(ck.type))
+                return false;
+        }
+        for (ColumnMetadata col : metadata.regularAndStaticColumns())
+        {
+            if (col.isComplex() && col.type instanceof MultiCellCapableType)
+            {
+                if (!isExactOss50KeyType(((MultiCellCapableType<?>) col.type).nameComparator()))
+                    return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean isExactOss50KeyType(AbstractType<?> type)
+    {
+        AbstractType<?> t = type instanceof ReversedType ? ((ReversedType<?>) type).baseType : type;
+        return t instanceof AsciiType
+               || t instanceof UTF8Type
+               || t instanceof BytesType
+               || t instanceof Int32Type
+               || t instanceof LongType
+               || t instanceof ShortType
+               || t instanceof ByteType
+               || t instanceof TimestampType
+               || t instanceof SimpleDateType
+               || t instanceof TimeType
+               || t instanceof UUIDType
+               || t instanceof TimeUUIDType
+               || t instanceof InetAddressType;
     }
 }

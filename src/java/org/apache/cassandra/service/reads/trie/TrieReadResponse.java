@@ -884,6 +884,12 @@ public abstract class TrieReadResponse implements SharedMessagePayload
             return liveTrieBuffer.copyToByteArray();
         }
 
+        /// Retains and returns the underlying [RefCountedTrieBuffer] for shared zero-copy handoff.
+        public RefCountedTrieBuffer retainLiveTrieBuffer()
+        {
+            return liveTrieBuffer.retain();
+        }
+
         @Override
         public void retain()
         {

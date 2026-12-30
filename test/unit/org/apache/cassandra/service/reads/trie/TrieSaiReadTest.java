@@ -17,8 +17,11 @@
 package org.apache.cassandra.service.reads.trie;
 
 import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -34,10 +37,15 @@ import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
+import io.netty.buffer.ByteBuf;
+import io.netty.buffer.Unpooled;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.cql3.CQLStatement;
+import org.apache.cassandra.cql3.PageSize;
 import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.cql3.QueryProcessor;
+import org.apache.cassandra.cql3.ResultSet;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.cql3.statements.SelectStatement;
 import org.apache.cassandra.db.ConsistencyLevel;
@@ -46,26 +54,54 @@ import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReadQuery;
 import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.db.filter.RowFilter;
+import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.db.partitions.PartitionIterator;
+import org.apache.cassandra.db.partitions.TrieBackedPartition;
+import org.apache.cassandra.db.rows.CellData;
+import org.apache.cassandra.db.rows.DeserializationHelper;
+import org.apache.cassandra.db.rows.EncodingStats;
+import org.apache.cassandra.db.rows.Row;
+import org.apache.cassandra.db.rows.RowIterator;
+import org.apache.cassandra.db.tries.BasicCursor;
+import org.apache.cassandra.db.tries.Cursor;
+import org.apache.cassandra.db.tries.Direction;
+import org.apache.cassandra.db.tries.OnDiskTrie;
+import org.apache.cassandra.db.tries.Trie;
+import org.apache.cassandra.db.tries.TriePathReconstructor;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.sstable.format.trie.TrieSchemaNormalizer;
 import org.apache.cassandra.io.sstable.format.trie.TrieTableFormat;
 import org.apache.cassandra.io.sstable.format.trie.TrieTableReader;
+import org.apache.cassandra.io.sstable.format.trie.TrieTableSerDe;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.net.MessagingService;
+import org.apache.cassandra.schema.ColumnMetadata;
+import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.ClientState;
+import org.apache.cassandra.service.QueryState;
+import org.apache.cassandra.service.pager.PagingState;
 import org.apache.cassandra.transport.Dispatcher;
+import org.apache.cassandra.transport.Message;
+import org.apache.cassandra.transport.ProtocolException;
+import org.apache.cassandra.transport.ProtocolVersion;
+import org.apache.cassandra.transport.messages.ResultMessage;
+import org.apache.cassandra.transport.messages.TrieLayoutDescriptor;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
+import org.apache.cassandra.utils.bytecomparable.ByteComparable;
+import org.apache.cassandra.utils.bytecomparable.ByteSource;
 import org.apache.cassandra.utils.memory.BufferPools;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
@@ -80,6 +116,8 @@ public class TrieSaiReadTest extends SAITester
     private static final String ANN_WITH_VECTOR = "SELECT pk, ck, v FROM %s ORDER BY v ANN OF [1.0, 0.0] LIMIT 5";
 
     private boolean savedTrieReadPath;
+    private boolean savedTrieNativeProtocol;
+    private final List<Message.Response> responsesToRelease = new ArrayList<>();
 
     @BeforeClass
     public static void setupNetwork() throws Exception
@@ -99,12 +137,22 @@ public class TrieSaiReadTest extends SAITester
     public void saveFlags()
     {
         savedTrieReadPath = DatabaseDescriptor.isTrieReadPathEnabled();
+        savedTrieNativeProtocol = DatabaseDescriptor.isTrieNativeProtocolEnabled();
     }
 
     @After
     public void restoreFlags()
     {
+        releaseTrackedResponses();
         DatabaseDescriptor.setTrieReadPathEnabled(savedTrieReadPath);
+        DatabaseDescriptor.setTrieNativeProtocolEnabled(savedTrieNativeProtocol);
+    }
+
+    private void releaseTrackedResponses()
+    {
+        for (int i = 0; i < responsesToRelease.size(); i++)
+            responsesToRelease.get(i).release();
+        responsesToRelease.clear();
     }
 
     @Test
@@ -124,7 +172,7 @@ public class TrieSaiReadTest extends SAITester
     }
 
     @Test
-    public void testVectorTopKOnTrieTable() throws Throwable
+    public void testVectorTopKOmitsUnprojectedVectorOnTrieTable() throws Throwable
     {
         SSTableFormat<?, ?> previousFormat = DatabaseDescriptor.getSelectedSSTableFormat();
         DatabaseDescriptor.setSelectedSSTableFormat(TrieTableFormat.getInstance());
@@ -157,6 +205,21 @@ public class TrieSaiReadTest extends SAITester
             String withVecQuery = "SELECT pk, ck, v FROM %s ORDER BY v ANN OF " + qVec + " LIMIT 5";
             assertTopKParity(noVecQuery, 5);
             assertTopKParity(withVecQuery, 5);
+
+            DatabaseDescriptor.setTrieReadPathEnabled(true);
+            DatabaseDescriptor.setTrieNativeProtocolEnabled(true);
+            releaseTrackedResponses();
+            long usedBefore = BufferPools.forNetworking().usedSizeInBytes();
+            ResultMessage.TrieRows noVecRes = (ResultMessage.TrieRows) executeCql(trieState(), noVecQuery, PageSize.NONE, null);
+            ResultMessage.TrieRows withVecRes = (ResultMessage.TrieRows) executeCql(trieState(), withVecQuery, PageSize.NONE, null);
+            assertTrue("Expected pooled direct buffer for ANN TRIE_ROWS", withVecRes.segments.get(0).liveTrieBuffer().isDirect());
+            int noVecBytes = noVecRes.segments.get(0).liveTrieLength();
+            int withVecBytes = withVecRes.segments.get(0).liveTrieLength();
+            // 5 projected 128-dim float vectors add >= 2560 bytes; unprojected query must omit those vector bytes.
+            assertTrue("Expected unprojected ANN trie bytes (" + noVecBytes + ") << projected (" + withVecBytes + ")",
+                       withVecBytes >= 2560 && noVecBytes < 1024);
+            releaseTrackedResponses();
+            assertEquals(usedBefore, BufferPools.forNetworking().usedSizeInBytes());
         }
         finally
         {
@@ -270,7 +333,23 @@ public class TrieSaiReadTest extends SAITester
             assertTrue(query, !expected.isEmpty());
 
             DatabaseDescriptor.setTrieReadPathEnabled(true);
+            DatabaseDescriptor.setTrieNativeProtocolEnabled(true);
             assertEquals(query, expected, netKeys(query));
+            ResultMessage<?> result = executeCql(trieState(), query, PageSize.NONE, null);
+            assertTrue(query, result instanceof ResultMessage.TrieRows);
+            assertEquals(query, expected, trieRowsKeys((ResultMessage.TrieRows) result, query));
+
+            List<List<Integer>> paged = new ArrayList<>();
+            PagingState pagingState = null;
+            do
+            {
+                ResultMessage<?> page = executeCql(trieState(), query, PageSize.inRows(2), pagingState);
+                assertTrue(query, page instanceof ResultMessage.TrieRows);
+                paged.addAll(trieRowsKeys((ResultMessage.TrieRows) page, query));
+                pagingState = ((ResultMessage.TrieRows) page).metadata.getPagingState();
+            }
+            while (pagingState != null && paged.size() < 100);
+            assertEquals(query, expected, paged);
             DatabaseDescriptor.setTrieReadPathEnabled(false);
         }
 
@@ -286,7 +365,10 @@ public class TrieSaiReadTest extends SAITester
         List<List<Integer>> expectedDesc = legacyKeys(descQuery);
         assertEquals(Arrays.asList(Arrays.asList(1, 25), Arrays.asList(1, 19)), expectedDesc);
         DatabaseDescriptor.setTrieReadPathEnabled(true);
-        assertEquals(expectedDesc, netKeys(descQuery));
+        DatabaseDescriptor.setTrieNativeProtocolEnabled(true);
+        ResultMessage<?> descResult = executeCql(trieState(), descQuery, PageSize.NONE, null);
+        assertTrue(descResult instanceof ResultMessage.TrieRows);
+        assertEquals(expectedDesc, trieRowsKeys((ResultMessage.TrieRows) descResult, descQuery));
         DatabaseDescriptor.setTrieReadPathEnabled(false);
     }
 
@@ -560,20 +642,59 @@ public class TrieSaiReadTest extends SAITester
         TrieReadVerbHandlers.validateRowFilter(plainCmd, getCurrentColumnFamilyStore());
     }
 
+    @Test
+    public void testTrieRowsRowOrderCodec()
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, v int)");
+        TableMetadata table = currentTableMetadata();
+        List<ColumnMetadata> projected = Collections.singletonList(table.getColumn(ByteBufferUtil.bytes("pk")));
+        TrieLayoutDescriptor layout = TrieLayoutDescriptor.from(table, projected);
+        ResultSet.ResultMetadata metadata = new ResultSet.ResultMetadata(new ArrayList<>(projected));
+
+        ResultMessage.TrieRows decoded = roundTrip(new ResultMessage.TrieRows(metadata, layout, Collections.singletonList(segment(3, new int[]{ 2, 0, 1 }))));
+        assertEquals(1, decoded.segments.size());
+        assertTrue(decoded.segments.get(0).hasRowOrder());
+        assertArrayEquals(new int[]{ 2, 0, 1 }, decoded.segments.get(0).rowOrder);
+
+        assertRejected(new ResultMessage.TrieRows(metadata, layout, Collections.singletonList(segment(3, new int[]{ 0, 0, 1 }))));
+        assertRejected(new ResultMessage.TrieRows(metadata, layout, Collections.singletonList(segment(3, new int[]{ 0, 1, 3 }))));
+        assertRejected(new ResultMessage.TrieRows(metadata, layout, Arrays.asList(segment(2, new int[]{ 1, 0 }), segment(1, null))));
+        assertRejected(new ResultMessage.TrieRows(metadata, layout, Collections.singletonList(
+            new ResultMessage.TrieRows.Segment((byte) 0x20, 1, null, null, null, RefCountedTrieBuffer.wrapHeap(new byte[]{ 0 }), null))));
+
+        ByteBuf truncated = Unpooled.buffer();
+        try
+        {
+            ResultMessage.codec.encode(new ResultMessage.TrieRows(metadata, layout, Collections.singletonList(segment(3, new int[]{ 2, 0, 1 }))), truncated, ProtocolVersion.V5);
+            truncated.writerIndex(truncated.writerIndex() - 1);
+            ResultMessage.codec.decode(truncated, ProtocolVersion.V5);
+            fail("A truncated row order must be rejected");
+        }
+        catch (ProtocolException expected)
+        {
+            // expected
+        }
+        finally
+        {
+            truncated.release();
+        }
+    }
+
     private void createVectorTable()
     {
         createTable("CREATE TABLE %s (pk int, ck int, v vector<float, 2>, meta text, PRIMARY KEY (pk, ck))");
         createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex'");
     }
 
-    /// Runs `query` on the legacy path and checks that clients get the same rows in the same order with the trie read
-    /// path enabled.
+    /// Runs `query` on the legacy path and checks that legacy clients and `TRIE_FORMAT=1` clients get the same rows
+    /// in the same order with the trie read path enabled.
     private void assertTopKParity(String query, int limit) throws Throwable
     {
         List<List<Integer>> expected = legacyKeys(query);
         assertEquals(query, limit, expected.size());
 
         DatabaseDescriptor.setTrieReadPathEnabled(true);
+        DatabaseDescriptor.setTrieNativeProtocolEnabled(true);
         try
         {
             ReadCommand command = readCommand(query);
@@ -586,9 +707,24 @@ public class TrieSaiReadTest extends SAITester
             }
 
             assertEquals(query, expected, netKeys(query));
+
+            ResultMessage<?> ordered = executeCql(trieState(), query, PageSize.NONE, null);
+            assertTrue(query, ordered instanceof ResultMessage.TrieRows);
+            ResultMessage.TrieRows trieRows = (ResultMessage.TrieRows) ordered;
+            assertEquals(1, trieRows.segments.size());
+            assertTrue(trieRows.segments.get(0).hasRowOrder());
+            assertEquals(query, expected, trieRowsKeys(trieRows, query));
+            assertWireProjectedRowsMatchLegacy(trieRows, query);
+
+            // Top-k reads are not paged, whatever the page size.
+            ResultMessage<?> smallPages = executeCql(trieState(), query, PageSize.inRows(2), null);
+            assertTrue(query, smallPages instanceof ResultMessage.TrieRows);
+            assertEquals(query, expected, trieRowsKeys((ResultMessage.TrieRows) smallPages, query));
+            assertNull(((ResultMessage.TrieRows) smallPages).metadata.getPagingState());
         }
         finally
         {
+            releaseTrackedResponses();
             DatabaseDescriptor.setTrieReadPathEnabled(false);
         }
     }
@@ -610,6 +746,222 @@ public class TrieSaiReadTest extends SAITester
         return keys;
     }
 
+    /// Decodes the rows of a `TRIE_ROWS` response as a client would, in their row order if they have one.
+    private List<List<Integer>> trieRowsKeys(ResultMessage.TrieRows rows, String query)
+    {
+        ReadCommand command = readCommand(query);
+        TableMetadata table = command.metadata();
+        ColumnMetadata[] statics = table.regularAndStaticColumns().statics.toArray(new ColumnMetadata[0]);
+        ColumnMetadata[] regulars = table.regularAndStaticColumns().regulars.toArray(new ColumnMetadata[0]);
+        List<List<Integer>> keys = new ArrayList<>();
+        for (ResultMessage.TrieRows.Segment segment : rows.segments)
+        {
+            int[] staticIds = new int[statics.length];
+            for (int i = 0; i < statics.length; i++)
+                staticIds[i] = i;
+            int[] regularIds = new int[regulars.length];
+            for (int i = 0; i < regulars.length; i++)
+                regularIds[i] = i;
+            TrieReadResponse.TrieDataResponse response = TrieReadResponse.TrieDataResponse.builder()
+                .flags(segment.isSinglePartition() ? TrieReadResponse.FLAG_SINGLE_PARTITION : 0)
+                .tableSchemaVersion(UUID.randomUUID())
+                .rowCount(segment.segmentRowCount)
+                .singlePartitionKey(segment.singlePartitionKey)
+                .liveEncodingStats(EncodingStats.NO_STATS)
+                .staticColumns(names(statics, staticIds), staticIds)
+                .regularColumns(names(regulars, regularIds), regularIds)
+                .liveTrie(segment.liveTrieBytesCopy(), segment.liveTrieRootPos())
+                .build();
+            TrieReadResult result = new TrieReadResult(command, table, Collections.singletonList(response), segment.rowOrder);
+            try (PartitionIterator partitions = result.toPartitionIterator())
+            {
+                while (partitions.hasNext())
+                {
+                    try (RowIterator partition = partitions.next())
+                    {
+                        int pk = Int32Type.instance.compose(partition.partitionKey().getKey());
+                        while (partition.hasNext())
+                        {
+                            Row row = partition.next();
+                            keys.add(Arrays.asList(pk, Int32Type.instance.compose(row.clustering().bufferAt(0))));
+                        }
+                    }
+                }
+            }
+        }
+        return keys;
+    }
+
+    /// Independently decodes projected row values directly from the wire `TrieLayoutDescriptor`, segment column-ID
+    /// tables, `liveTrieBytes`, and `rowOrder`, and compares every projected column against legacy `ROWS` output.
+    private void assertWireProjectedRowsMatchLegacy(ResultMessage.TrieRows trieRows, String query)
+    {
+        boolean saved = DatabaseDescriptor.isTrieReadPathEnabled();
+        ResultMessage.Rows legacy;
+        DatabaseDescriptor.setTrieReadPathEnabled(false);
+        try
+        {
+            ClientState plain = ClientState.forExternalCalls(new InetSocketAddress("127.0.0.1", 9042));
+            legacy = (ResultMessage.Rows) executeCql(new QueryState(plain), query, PageSize.NONE, null);
+        }
+        finally
+        {
+            DatabaseDescriptor.setTrieReadPathEnabled(saved);
+        }
+
+        ReadCommand cmd = readCommand(query);
+        TableMetadata table = cmd.metadata();
+        TrieLayoutDescriptor layout = trieRows.layout;
+        List<List<ByteBuffer>> decoded = new ArrayList<>();
+        for (ResultMessage.TrieRows.Segment seg : trieRows.segments)
+        {
+            if (seg.segmentRowCount == 0)
+                continue;
+            org.apache.cassandra.db.SerializationHeader hdr =
+                new org.apache.cassandra.db.SerializationHeader(false, table, table.regularAndStaticColumns(), EncodingStats.NO_STATS);
+            DeserializationHelper des = new DeserializationHelper(table, MessagingService.VERSION_DS_23, DeserializationHelper.Flag.LOCAL);
+            Trie<Object> trie = OnDiskTrie.open(seg.liveTrieBuffer(),
+                                                new TrieTableSerDe.ContentSerDe(hdr, des, false),
+                                                TrieBackedPartition.BYTE_COMPARABLE_VERSION,
+                                                false,
+                                                seg.liveTrieRootPos());
+            List<Integer> identityRegularSlots = new ArrayList<>();
+            for (int s = 0; s < layout.projectionSlots.size(); s++)
+            {
+                byte sk = layout.projectionSlots.get(s).sourceKind;
+                if (sk == TrieLayoutDescriptor.SOURCE_REGULAR_SIMPLE || sk == TrieLayoutDescriptor.SOURCE_REGULAR_COMPLEX)
+                    identityRegularSlots.add(s);
+            }
+            List<List<ByteBuffer>> segRows = new ArrayList<>(seg.segmentRowCount);
+            int[] colEnd = new int[1];
+            try (Cursor<Object> cursor = trie.cursor(Direction.FORWARD))
+            {
+                TriePathReconstructor path = new TriePathReconstructor();
+                long pos = cursor.getPositionAndAssertFresh();
+                int pkDepth = seg.isSinglePartition() ? 0 : -1;
+                ByteBuffer[] curPk = seg.isSinglePartition() ? new ByteBuffer[]{ seg.singlePartitionKey } : null;
+                int rowDepth = -1;
+                ByteBuffer[] curCk = null;
+                ByteBuffer[] curSlotValues = null;
+                boolean rowLive = false;
+                while (true)
+                {
+                    int depth = path.keyPos;
+                    if (rowDepth >= 0 && depth <= rowDepth)
+                    {
+                        if (rowLive)
+                            segRows.add(projectWireRow(layout, curPk, curCk, curSlotValues));
+                        rowDepth = -1;
+                        rowLive = false;
+                    }
+                    Object content = BasicCursor.content(cursor, pos);
+                    if (content != null)
+                    {
+                        if (TrieBackedPartition.isPartitionBoundary(content))
+                        {
+                            pkDepth = depth;
+                            if (!seg.isSinglePartition())
+                            {
+                                ByteBuffer pkBuf = org.apache.cassandra.db.BufferDecoratedKey.fromByteComparable(
+                                    ByteComparable.preencoded(TrieBackedPartition.BYTE_COMPARABLE_VERSION, Arrays.copyOf(path.keyBytes, depth)),
+                                    TrieBackedPartition.BYTE_COMPARABLE_VERSION,
+                                    table.partitioner).getKey();
+                                curPk = new ByteBuffer[]{ pkBuf };
+                            }
+                        }
+                        else if (content instanceof org.apache.cassandra.db.LivenessInfo && rowDepth < 0 && depth > pkDepth)
+                        {
+                            if (!TrieBackedPartition.isStaticClusteringPath(path.keyBytes, pkDepth, depth - pkDepth))
+                            {
+                                rowDepth = depth;
+                                int ckOff = pkDepth;
+                                int ckLen = depth - pkDepth;
+                                org.apache.cassandra.db.Clustering<?> ck = table.comparator.clusteringFromByteComparable(
+                                    org.apache.cassandra.db.marshal.ByteBufferAccessor.instance,
+                                    v -> ByteSource.preencoded(path.keyBytes, ckOff, ckLen),
+                                    TrieBackedPartition.BYTE_COMPARABLE_VERSION);
+                                curCk = new ByteBuffer[ck.size()];
+                                for (int c = 0; c < ck.size(); c++)
+                                    curCk[c] = ck.bufferAt(c);
+                                curSlotValues = new ByteBuffer[layout.projectionSlots.size()];
+                                rowLive = !((org.apache.cassandra.db.LivenessInfo) content).isEmpty();
+                            }
+                        }
+                        else if (content instanceof CellData && rowDepth >= 0 && curSlotValues != null)
+                        {
+                            rowLive = true;
+                            int trieColId = TrieSchemaNormalizer.decodeColumnIndexAndEnd(path.keyBytes, rowDepth, depth, colEnd);
+                            if (seg.hasColumnRemap())
+                            {
+                                for (int m = 0; m < seg.regularTrieColIds.length; m++)
+                                {
+                                    if (seg.regularTrieColIds[m] == trieColId)
+                                        curSlotValues[seg.regularResultSlots[m]] = ((CellData<?, ?>) content).buffer();
+                                }
+                            }
+                            else if (trieColId >= 0 && trieColId < identityRegularSlots.size())
+                            {
+                                curSlotValues[identityRegularSlots.get(trieColId)] = ((CellData<?, ?>) content).buffer();
+                            }
+                        }
+                    }
+                    long next = cursor.advanceMultiple(path);
+                    if (Cursor.isExhausted(next))
+                        break;
+                    path.advanceTo(pos, next);
+                    pos = next;
+                }
+                if (rowDepth >= 0 && rowLive)
+                    segRows.add(projectWireRow(layout, curPk, curCk, curSlotValues));
+            }
+            assertEquals("Wire segment row count mismatch", seg.segmentRowCount, segRows.size());
+            if (seg.hasRowOrder())
+            {
+                for (int idx : seg.rowOrder)
+                    decoded.add(segRows.get(idx));
+            }
+            else
+            {
+                decoded.addAll(segRows);
+            }
+        }
+        assertEquals("Projected wire row count mismatch for " + query, legacy.result.rows.size(), decoded.size());
+        int projectedCount = legacy.result.metadata.getColumnCount();
+        for (int r = 0; r < legacy.result.rows.size(); r++)
+            assertEquals("Projected row " + r + " mismatch for " + query,
+                         legacy.result.rows.get(r).subList(0, projectedCount),
+                         decoded.get(r));
+    }
+
+    private static List<ByteBuffer> projectWireRow(TrieLayoutDescriptor layout,
+                                                   ByteBuffer[] pk,
+                                                   ByteBuffer[] ck,
+                                                   ByteBuffer[] slotValues)
+    {
+        List<ByteBuffer> row = new ArrayList<>(layout.projectionSlots.size());
+        for (int i = 0; i < layout.projectionSlots.size(); i++)
+        {
+            TrieLayoutDescriptor.ProjectionSlot slot = layout.projectionSlots.get(i);
+            if (slot.sourceKind == TrieLayoutDescriptor.SOURCE_PK_COMP)
+                row.add(pk[slot.index]);
+            else if (slot.sourceKind == TrieLayoutDescriptor.SOURCE_CK_COMP)
+                row.add(ck[slot.index]);
+            else if (slot.sourceKind == TrieLayoutDescriptor.SOURCE_REGULAR_SIMPLE)
+                row.add(slotValues[i]);
+            else
+                row.add(null);
+        }
+        return row;
+    }
+
+    private static ByteBuffer[] names(ColumnMetadata[] columns, int[] ids)
+    {
+        ByteBuffer[] names = new ByteBuffer[ids.length];
+        for (int i = 0; i < ids.length; i++)
+            names[i] = columns[ids[i]].name.bytes;
+        return names;
+    }
+
     private ReadCommand readCommand(String query)
     {
         SelectStatement statement = (SelectStatement) QueryProcessor.parseStatement(formatQuery(query), ClientState.forInternalCalls());
@@ -617,6 +969,64 @@ public class TrieSaiReadTest extends SAITester
         if (readQuery instanceof SinglePartitionReadCommand.Group)
             return ((SinglePartitionReadCommand.Group) readQuery).queries.get(0);
         return (ReadCommand) readQuery;
+    }
+
+    private static QueryState trieState()
+    {
+        ClientState state = ClientState.forExternalCalls(new InetSocketAddress("127.0.0.1", 9042));
+        state.setTrieFormatEnabled(true);
+        return new QueryState(state);
+    }
+
+    private ResultMessage<?> executeCql(QueryState state, String query, PageSize pageSize, PagingState pagingState)
+    {
+        CQLStatement statement = QueryProcessor.parseStatement(formatQuery(query), state.getClientState());
+        QueryOptions options = QueryOptions.create(ConsistencyLevel.ONE,
+                                                   Collections.emptyList(),
+                                                   false,
+                                                   pageSize,
+                                                   pagingState,
+                                                   null,
+                                                   ProtocolVersion.V5,
+                                                   null);
+        ResultMessage<?> res = QueryProcessor.instance.processStatement(statement, state, options, Dispatcher.RequestTime.forImmediateExecution());
+        if (res != null)
+            responsesToRelease.add(res);
+        return res;
+    }
+
+    private static ResultMessage.TrieRows.Segment segment(int rowCount, int[] rowOrder)
+    {
+        byte flags = rowOrder == null ? 0 : ResultMessage.TrieRows.SEGMENT_FLAG_HAS_ROW_ORDER;
+        return new ResultMessage.TrieRows.Segment(flags, rowCount, null, null, null, RefCountedTrieBuffer.wrapHeap(new byte[]{ 0 }), rowOrder);
+    }
+
+    private static ResultMessage.TrieRows roundTrip(ResultMessage.TrieRows message)
+    {
+        ByteBuf buffer = Unpooled.buffer();
+        try
+        {
+            ResultMessage.codec.encode(message, buffer, ProtocolVersion.V5);
+            assertEquals(ResultMessage.codec.encodedSize(message, ProtocolVersion.V5), buffer.readableBytes());
+            return (ResultMessage.TrieRows) ResultMessage.codec.decode(buffer, ProtocolVersion.V5);
+        }
+        finally
+        {
+            buffer.release();
+        }
+    }
+
+    private static void assertRejected(ResultMessage.TrieRows message)
+    {
+        try
+        {
+            roundTrip(message);
+            fail("Malformed TRIE_ROWS segment must be rejected");
+        }
+        catch (ProtocolException expected)
+        {
+            // expected
+        }
     }
 
     @Test
@@ -660,15 +1070,27 @@ public class TrieSaiReadTest extends SAITester
         assertEquals(query, limit, expected.size());
 
         DatabaseDescriptor.setTrieReadPathEnabled(true);
+        DatabaseDescriptor.setTrieNativeProtocolEnabled(true);
         try
         {
             List<List<Object>> actual = new ArrayList<>();
             for (com.datastax.driver.core.Row r : executeNet(query))
                 actual.add(Arrays.asList(r.getInt("pk"), r.getInt("ck"), r.getString("meta"), r.getMap("tags", String.class, Integer.class)));
             assertEquals(query, expected, actual);
+
+            ResultMessage<?> ordered = executeCql(trieState(), query, PageSize.NONE, null);
+            assertTrue(query, ordered instanceof ResultMessage.TrieRows);
+            ResultMessage.TrieRows trieRows = (ResultMessage.TrieRows) ordered;
+            assertEquals(1, trieRows.segments.size());
+            assertTrue(trieRows.segments.get(0).hasRowOrder());
+            List<List<Integer>> expectedKeys = new ArrayList<>(expected.size());
+            for (List<Object> r : expected)
+                expectedKeys.add(Arrays.asList((Integer) r.get(0), (Integer) r.get(1)));
+            assertEquals(query, expectedKeys, trieRowsKeys(trieRows, query));
         }
         finally
         {
+            releaseTrackedResponses();
             DatabaseDescriptor.setTrieReadPathEnabled(false);
         }
     }

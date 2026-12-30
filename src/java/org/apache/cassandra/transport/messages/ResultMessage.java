@@ -18,7 +18,12 @@
 package org.apache.cassandra.transport.messages;
 
 
+import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
 import java.util.function.UnaryOperator;
+import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
 
@@ -26,12 +31,14 @@ import io.netty.buffer.ByteBuf;
 import org.apache.cassandra.cql3.Constants;
 import org.apache.cassandra.cql3.ResultSet;
 import org.apache.cassandra.db.marshal.Redaction;
+import org.apache.cassandra.service.reads.trie.RefCountedTrieBuffer;
 import org.apache.cassandra.transport.CBUtil;
 import org.apache.cassandra.transport.Event;
 import org.apache.cassandra.transport.Message;
 import org.apache.cassandra.transport.ProtocolException;
 import org.apache.cassandra.transport.ProtocolVersion;
 import org.apache.cassandra.utils.MD5Digest;
+import org.apache.cassandra.utils.vint.VIntCoding;
 
 public abstract class ResultMessage<T extends ResultMessage<T>> extends Message.Response
 {
@@ -57,12 +64,13 @@ public abstract class ResultMessage<T extends ResultMessage<T>> extends Message.
 
     public enum Kind
     {
-
         VOID               (1, Void.subcodec),
         ROWS               (2, Rows.subcodec),
         SET_KEYSPACE       (3, SetKeyspace.subcodec),
         PREPARED           (4, Prepared.subcodec),
-        SCHEMA_CHANGE      (5, SchemaChange.subcodec);
+        SCHEMA_CHANGE      (5, SchemaChange.subcodec),
+        TRIE_ROWS          (0x40, TrieRows.subcodec);
+
         public final int id;
         public final Message.Codec<ResultMessage> subcodec;
 
@@ -89,10 +97,9 @@ public abstract class ResultMessage<T extends ResultMessage<T>> extends Message.
 
         public static Kind fromId(int id)
         {
-            Kind k = ids[id];
-            if (k == null)
+            if (id < 0 || id >= ids.length || ids[id] == null)
                 throw new ProtocolException(String.format("Unknown kind id %d in RESULT message", id));
-            return k;
+            return ids[id];
         }
     }
 
@@ -415,6 +422,363 @@ public abstract class ResultMessage<T extends ResultMessage<T>> extends Message.
         public String toString(Redaction redaction)
         {
             return "RESULT schema change " + change;
+        }
+    }
+
+    /// Native-protocol result message carrying one or more canonical live trie segments directly from coordinator
+    /// execution without row-by-row reserialization.
+    public static class TrieRows extends ResultMessage<TrieRows>
+    {
+        public static final byte SEGMENT_FLAG_SINGLE_PARTITION = 1 << 0;
+        public static final byte SEGMENT_FLAG_REVERSED = 1 << 1;
+        public static final byte SEGMENT_FLAG_HAS_STATIC_ROW = 1 << 2;
+        /// Set on the only segment of a response whose rows are returned in `rowOrder` order.
+        public static final byte SEGMENT_FLAG_HAS_ROW_ORDER = 1 << 3;
+        /// Set when the segment carries explicit `trieColId -> resultSlot` maps instead of identity slot mapping.
+        public static final byte SEGMENT_FLAG_HAS_COLUMN_REMAP = 1 << 4;
+        private static final int KNOWN_SEGMENT_FLAGS = 0x1F;
+
+        public static final class Segment
+        {
+            private static final int[] EMPTY_INTS = new int[0];
+
+            public final byte segmentFlags;
+            public final int segmentRowCount;
+            @Nullable
+            public final ByteBuffer singlePartitionKey;
+            public final int[] staticTrieColIds;
+            public final int[] staticResultSlots;
+            public final int[] regularTrieColIds;
+            public final int[] regularResultSlots;
+            private static final AtomicReferenceFieldUpdater<Segment, RefCountedTrieBuffer> LIVE_BUFFER_UPDATER =
+                AtomicReferenceFieldUpdater.newUpdater(Segment.class, RefCountedTrieBuffer.class, "liveTrieBuffer");
+
+            private volatile RefCountedTrieBuffer liveTrieBuffer;
+            /// Result position `i` holds the segment row at trie order `rowOrder[i]`; set iff
+            /// [#SEGMENT_FLAG_HAS_ROW_ORDER] is set.
+            @Nullable
+            public final int[] rowOrder;
+
+            /// @param staticColumns  the indexes in the trie and the result slots of the static columns, or null if the segment has no
+            ///                       column maps
+            /// @param regularColumns like `staticColumns`, for the regular ones
+            /// @param liveTrie       is released with this segment
+            public Segment(byte flags,
+                           int rowCount,
+                           @Nullable ByteBuffer singlePartitionKey,
+                           @Nullable int[][] staticColumns,
+                           @Nullable int[][] regularColumns,
+                           RefCountedTrieBuffer liveTrie,
+                           @Nullable int[] rowOrder)
+            {
+                assert ((flags & SEGMENT_FLAG_HAS_ROW_ORDER) != 0) == (rowOrder != null);
+                assert rowOrder == null || rowOrder.length == rowCount;
+                assert ((flags & SEGMENT_FLAG_HAS_COLUMN_REMAP) != 0) == (staticColumns != null && regularColumns != null);
+                this.segmentFlags = flags;
+                this.segmentRowCount = rowCount;
+                this.singlePartitionKey = singlePartitionKey;
+                this.staticTrieColIds = staticColumns == null ? EMPTY_INTS : staticColumns[0];
+                this.staticResultSlots = staticColumns == null ? EMPTY_INTS : staticColumns[1];
+                this.regularTrieColIds = regularColumns == null ? EMPTY_INTS : regularColumns[0];
+                this.regularResultSlots = regularColumns == null ? EMPTY_INTS : regularColumns[1];
+                this.liveTrieBuffer = liveTrie;
+                this.rowOrder = rowOrder;
+            }
+
+            private RefCountedTrieBuffer requireLiveTrieBuffer()
+            {
+                RefCountedTrieBuffer buf = liveTrieBuffer;
+                if (buf == null)
+                    throw new IllegalStateException("TrieRows.Segment liveTrieBuffer has already been released");
+                return buf;
+            }
+
+            public ByteBuffer liveTrieBuffer()
+            {
+                return requireLiveTrieBuffer().buffer();
+            }
+
+            public int liveTrieLength()
+            {
+                return requireLiveTrieBuffer().length();
+            }
+
+            /// Both [org.apache.cassandra.db.tries.OnDiskTrieWriter] and
+            /// [org.apache.cassandra.db.tries.ForwardOnDiskTrieWriter] always finish at `rootPos == liveTrieLength`.
+            public long liveTrieRootPos()
+            {
+                return liveTrieLength();
+            }
+
+            public byte[] liveTrieBytesCopy()
+            {
+                return requireLiveTrieBuffer().copyToByteArray();
+            }
+
+            /// Releases the reference held on the underlying [RefCountedTrieBuffer]. Idempotent.
+            public void release()
+            {
+                RefCountedTrieBuffer buf = LIVE_BUFFER_UPDATER.getAndSet(this, null);
+                if (buf != null)
+                    buf.release();
+            }
+
+            public boolean isSinglePartition()
+            {
+                return (segmentFlags & SEGMENT_FLAG_SINGLE_PARTITION) != 0;
+            }
+
+            public boolean isReversed()
+            {
+                return (segmentFlags & SEGMENT_FLAG_REVERSED) != 0;
+            }
+
+            public boolean hasStaticRow()
+            {
+                return (segmentFlags & SEGMENT_FLAG_HAS_STATIC_ROW) != 0;
+            }
+
+            public boolean hasRowOrder()
+            {
+                return (segmentFlags & SEGMENT_FLAG_HAS_ROW_ORDER) != 0;
+            }
+
+            public boolean hasColumnRemap()
+            {
+                return (segmentFlags & SEGMENT_FLAG_HAS_COLUMN_REMAP) != 0;
+            }
+        }
+
+        /// Reads `rowCount` unsigned vints and checks that they form a permutation of `[0, rowCount)`.
+        private static int[] readRowOrder(ByteBuf body, int rowCount)
+        {
+            // Every vint takes at least one byte, so this bounds the allocation by the frame size.
+            if (body.readableBytes() < rowCount)
+                throw new ProtocolException("Truncated rowOrder in TRIE_ROWS segment");
+            int[] rowOrder = new int[rowCount];
+            boolean[] seen = new boolean[rowCount];
+            for (int i = 0; i < rowCount; i++)
+            {
+                long idx = CBUtil.readUnsignedVInt(body);
+                if (idx < 0 || idx >= rowCount || seen[(int) idx])
+                    throw new ProtocolException(String.format("Invalid rowOrder entry %d in TRIE_ROWS segment of %d rows", idx, rowCount));
+                seen[(int) idx] = true;
+                rowOrder[i] = (int) idx;
+            }
+            return rowOrder;
+        }
+
+        public static final Message.Codec<ResultMessage> subcodec = new Message.Codec<ResultMessage>()
+        {
+            public ResultMessage decode(ByteBuf body, ProtocolVersion version)
+            {
+                ResultSet.ResultMetadata metadata = ResultSet.ResultMetadata.codec.decode(body, version);
+                TrieLayoutDescriptor layout = metadata.getFlags().contains(ResultSet.Flag.NO_METADATA)
+                                              ? null
+                                              : TrieLayoutDescriptor.codec.decode(body, version);
+                int segmentCount = CBUtil.readUnsignedVInt32(body);
+                List<Segment> segments = new ArrayList<>(Math.min(segmentCount, body.readableBytes()));
+                for (int i = 0; i < segmentCount; i++)
+                {
+                    byte flags = body.readByte();
+                    if ((flags & ~KNOWN_SEGMENT_FLAGS) != 0)
+                        throw new ProtocolException(String.format("Unknown TRIE_ROWS segment flags 0x%02x", flags & 0xFF));
+                    if ((flags & SEGMENT_FLAG_HAS_ROW_ORDER) != 0 && segmentCount != 1)
+                        throw new ProtocolException("TRIE_ROWS rowOrder requires a single segment, got " + segmentCount);
+                    int rowCount = CBUtil.readUnsignedVInt32(body);
+                    ByteBuffer singlePk = null;
+                    if ((flags & SEGMENT_FLAG_SINGLE_PARTITION) != 0)
+                    {
+                        int pkLen = CBUtil.readUnsignedVInt32(body);
+                        if (body.readableBytes() < pkLen)
+                            throw new ProtocolException("Truncated singlePartitionKey in TRIE_ROWS segment");
+                        byte[] pkBytes = new byte[pkLen];
+                        body.readBytes(pkBytes);
+                        singlePk = ByteBuffer.wrap(pkBytes);
+                    }
+
+                    int[][] statics = null;
+                    int[][] regulars = null;
+                    if ((flags & SEGMENT_FLAG_HAS_COLUMN_REMAP) != 0)
+                    {
+                        int staticCount = CBUtil.readUnsignedVInt32(body);
+                        if (body.readableBytes() < staticCount * 2L)
+                            throw new ProtocolException("Truncated static column remap in TRIE_ROWS segment");
+                        statics = new int[2][staticCount];
+                        for (int s = 0; s < staticCount; s++)
+                        {
+                            statics[0][s] = CBUtil.readUnsignedVInt32(body);
+                            statics[1][s] = CBUtil.readUnsignedVInt32(body);
+                        }
+
+                        int regularCount = CBUtil.readUnsignedVInt32(body);
+                        if (body.readableBytes() < regularCount * 2L)
+                            throw new ProtocolException("Truncated regular column remap in TRIE_ROWS segment");
+                        regulars = new int[2][regularCount];
+                        for (int r = 0; r < regularCount; r++)
+                        {
+                            regulars[0][r] = CBUtil.readUnsignedVInt32(body);
+                            regulars[1][r] = CBUtil.readUnsignedVInt32(body);
+                        }
+                    }
+
+                    int trieLen = CBUtil.readUnsignedVInt32(body);
+                    if (body.readableBytes() < trieLen)
+                        throw new ProtocolException("Truncated liveTrieBytes in TRIE_ROWS segment");
+                    byte[] trieBytes = new byte[trieLen];
+                    body.readBytes(trieBytes);
+                    int[] rowOrder = (flags & SEGMENT_FLAG_HAS_ROW_ORDER) != 0 ? readRowOrder(body, rowCount) : null;
+                    segments.add(new Segment(flags, rowCount, singlePk, statics, regulars, RefCountedTrieBuffer.wrapHeap(trieBytes), rowOrder));
+                }
+                return new TrieRows(metadata, layout, segments);
+            }
+
+            public void encode(ResultMessage msg, ByteBuf dest, ProtocolVersion version)
+            {
+                if (!version.isGreaterOrEqualTo(ProtocolVersion.V5))
+                    throw new ProtocolException("TRIE_ROWS requires protocol version V5 or higher");
+                assert msg instanceof TrieRows;
+                TrieRows trieRows = (TrieRows) msg;
+                ResultSet.ResultMetadata.codec.encode(trieRows.metadata, dest, version);
+                if (!trieRows.metadata.getFlags().contains(ResultSet.Flag.NO_METADATA))
+                    TrieLayoutDescriptor.codec.encode(trieRows.layout, dest, version);
+                CBUtil.writeUnsignedVInt32(trieRows.segments.size(), dest);
+                for (int i = 0; i < trieRows.segments.size(); i++)
+                {
+                    Segment seg = trieRows.segments.get(i);
+                    dest.writeByte(seg.segmentFlags);
+                    CBUtil.writeUnsignedVInt32(seg.segmentRowCount, dest);
+                    if (seg.isSinglePartition())
+                    {
+                        int pkLen = seg.singlePartitionKey == null ? 0 : seg.singlePartitionKey.remaining();
+                        CBUtil.writeUnsignedVInt32(pkLen, dest);
+                        if (pkLen > 0)
+                            CBUtil.addBytes(seg.singlePartitionKey, dest);
+                    }
+                    if (seg.hasColumnRemap())
+                    {
+                        CBUtil.writeUnsignedVInt32(seg.staticTrieColIds.length, dest);
+                        for (int s = 0; s < seg.staticTrieColIds.length; s++)
+                        {
+                            CBUtil.writeUnsignedVInt32(seg.staticTrieColIds[s], dest);
+                            CBUtil.writeUnsignedVInt32(seg.staticResultSlots[s], dest);
+                        }
+
+                        CBUtil.writeUnsignedVInt32(seg.regularTrieColIds.length, dest);
+                        for (int r = 0; r < seg.regularTrieColIds.length; r++)
+                        {
+                            CBUtil.writeUnsignedVInt32(seg.regularTrieColIds[r], dest);
+                            CBUtil.writeUnsignedVInt32(seg.regularResultSlots[r], dest);
+                        }
+                    }
+
+                    int trieLen = seg.liveTrieLength();
+                    CBUtil.writeUnsignedVInt32(trieLen, dest);
+                    if (trieLen > 0)
+                        seg.requireLiveTrieBuffer().writeTo(dest);
+                    if (seg.rowOrder != null)
+                    {
+                        for (int r = 0; r < seg.rowOrder.length; r++)
+                            CBUtil.writeUnsignedVInt32(seg.rowOrder[r], dest);
+                    }
+                }
+            }
+
+            public int encodedSize(ResultMessage msg, ProtocolVersion version)
+            {
+                assert msg instanceof TrieRows;
+                TrieRows trieRows = (TrieRows) msg;
+                int size = ResultSet.ResultMetadata.codec.encodedSize(trieRows.metadata, version);
+                if (!trieRows.metadata.getFlags().contains(ResultSet.Flag.NO_METADATA))
+                    size += TrieLayoutDescriptor.codec.encodedSize(trieRows.layout, version);
+                size += VIntCoding.computeUnsignedVIntSize(trieRows.segments.size());
+                for (int i = 0; i < trieRows.segments.size(); i++)
+                {
+                    Segment seg = trieRows.segments.get(i);
+                    size += 1 + VIntCoding.computeUnsignedVIntSize(seg.segmentRowCount);
+                    if (seg.isSinglePartition())
+                    {
+                        int pkLen = seg.singlePartitionKey == null ? 0 : seg.singlePartitionKey.remaining();
+                        size += VIntCoding.computeUnsignedVIntSize(pkLen) + pkLen;
+                    }
+                    if (seg.hasColumnRemap())
+                    {
+                        size += VIntCoding.computeUnsignedVIntSize(seg.staticTrieColIds.length);
+                        for (int s = 0; s < seg.staticTrieColIds.length; s++)
+                        {
+                            size += VIntCoding.computeUnsignedVIntSize(seg.staticTrieColIds[s]);
+                            size += VIntCoding.computeUnsignedVIntSize(seg.staticResultSlots[s]);
+                        }
+
+                        size += VIntCoding.computeUnsignedVIntSize(seg.regularTrieColIds.length);
+                        for (int r = 0; r < seg.regularTrieColIds.length; r++)
+                        {
+                            size += VIntCoding.computeUnsignedVIntSize(seg.regularTrieColIds[r]);
+                            size += VIntCoding.computeUnsignedVIntSize(seg.regularResultSlots[r]);
+                        }
+                    }
+
+                    int trieLen = seg.liveTrieLength();
+                    size += VIntCoding.computeUnsignedVIntSize(trieLen) + trieLen;
+                    if (seg.rowOrder != null)
+                    {
+                        for (int r = 0; r < seg.rowOrder.length; r++)
+                            size += VIntCoding.computeUnsignedVIntSize(seg.rowOrder[r]);
+                    }
+                }
+                return size;
+            }
+        };
+
+        public final ResultSet.ResultMetadata metadata;
+        @Nullable
+        public final TrieLayoutDescriptor layout;
+        public final List<Segment> segments;
+
+        public TrieRows(ResultSet.ResultMetadata metadata, @Nullable TrieLayoutDescriptor layout, List<Segment> segments)
+        {
+            super(Kind.TRIE_ROWS);
+            this.metadata = metadata;
+            this.layout = layout;
+            this.segments = segments;
+        }
+
+        @Override
+        public void release()
+        {
+            for (int i = 0; i < segments.size(); i++)
+                segments.get(i).release();
+        }
+
+        public int totalRowCount()
+        {
+            int total = 0;
+            for (int i = 0; i < segments.size(); i++)
+                total += segments.get(i).segmentRowCount;
+            return total;
+        }
+
+        @Override
+        public TrieRows withOverriddenKeyspace(UnaryOperator<String> keyspaceMapper)
+        {
+            if (keyspaceMapper == Constants.IDENTITY_STRING_MAPPER)
+                return this;
+            ResultSet.ResultMetadata newMeta = metadata.withOverriddenKeyspace(keyspaceMapper);
+            if (newMeta == metadata)
+                return this;
+            if (layout != null)
+                newMeta = newMeta.copyWithResultMetadataId(layout.computeResultMetadataId(newMeta.getResultMetadataId()));
+            TrieRows r = new TrieRows(newMeta, layout, segments);
+            r.setWarnings(getWarnings());
+            r.setCustomPayload(getCustomPayload());
+            r.setSource(getSource());
+            return r;
+        }
+
+        @Override
+        public String toString(Redaction redaction)
+        {
+            return "TRIE_ROWS " + metadata + " (" + totalRowCount() + " rows, " + segments.size() + " segments)";
         }
     }
 }

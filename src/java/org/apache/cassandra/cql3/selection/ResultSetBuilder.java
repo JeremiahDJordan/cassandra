@@ -58,10 +58,8 @@ public final class ResultSetBuilder
     private Selector.InputRow inputRow;
 
     private boolean hasResults = false;
-    private int readRowsSize = 0;
 
     private long size = 0;
-    private boolean sizeWarningEmitted = false;
 
     public ResultSetBuilder(ResultMetadata metadata, Selectors selectors, boolean unmask)
     {
@@ -84,21 +82,6 @@ public final class ResultSetBuilder
             ByteBuffer value = row.get(i);
             size += value != null ? value.remaining() : 0;
         }
-    }
-
-    public boolean shouldWarn(long thresholdBytes)
-    {
-        if (thresholdBytes != -1 &&!sizeWarningEmitted && size > thresholdBytes)
-        {
-            sizeWarningEmitted = true;
-            return true;
-        }
-        return false;
-    }
-
-    public boolean shouldReject(long thresholdBytes)
-    {
-        return thresholdBytes != -1 && size > thresholdBytes;
     }
 
     public long getSize()
@@ -171,11 +154,6 @@ public final class ResultSetBuilder
         return new ResultSet(metadata, rows.build());
     }
 
-    public int readRowsSize()
-    {
-        return readRowsSize;
-    }
-
     private List<ByteBuffer> getOutputRow()
     {
         List<ByteBuffer> row = selectors.getOutputRow();
@@ -189,12 +167,6 @@ public final class ResultSetBuilder
         selectors.reset();
 
         hasResults = true;
-        for (int i = 0, isize = row.size(); i < isize; i++)
-        {
-            ByteBuffer value = row.get(i);
-            readRowsSize += value != null ? value.remaining() : 0;
-        }
-
         rows.add(row);
     }
 }

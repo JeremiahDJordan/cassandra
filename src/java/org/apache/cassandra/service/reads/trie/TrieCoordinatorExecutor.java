@@ -338,6 +338,14 @@ public final class TrieCoordinatorExecutor
         return new AsyncRangeRead(plan, requestTime, deadlineNanos, req);
     }
 
+    /// Executes a pre-planned sub-range read synchronously.
+    @Nullable
+    public static TrieReadResult executeRangeSubQuery(TrieReadPlan.RangeSubQueryPlan plan,
+                                                      Dispatcher.RequestTime requestTime)
+    {
+        return startRangeSubQuery(plan, requestTime, true).awaitResult();
+    }
+
     /// Executes a pre-planned top-k range read over all sub-ranges' replica union.
     @Nullable
     public static TrieReadResult executeTopKRange(TrieReadPlan.TopKRangePlan plan,

@@ -60,6 +60,7 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLStatement;
 import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.cql3.ColumnSpecification;
+import org.apache.cassandra.cql3.EncodedRows;
 import org.apache.cassandra.cql3.PageSize;
 import org.apache.cassandra.cql3.QualifiedName;
 import org.apache.cassandra.cql3.QueryOptions;
@@ -151,6 +152,8 @@ import org.apache.cassandra.service.pager.AggregationQueryPager;
 import org.apache.cassandra.service.pager.PagingState;
 import org.apache.cassandra.service.pager.QueryPager;
 import org.apache.cassandra.service.reads.thresholds.CoordinatorWarnings;
+import org.apache.cassandra.service.reads.trie.TrieNativeReadExecutor;
+import org.apache.cassandra.service.reads.trie.TrieReadPlan;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.transport.ProtocolVersion;
@@ -451,7 +454,14 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
     @Override
     public ResultMessage.Rows execute(QueryState state, QueryOptions options, Dispatcher.RequestTime requestTime)
     {
-        return execute(state, options, null, requestTime);
+        return (ResultMessage.Rows) executeInternal(state, options, null, requestTime, false);
+    }
+
+    /// Executes this `SELECT` for a native protocol client. If an upfront [TrieReadPlan.NativePlan] is eligible, the result
+    /// is encoded directly from the read responses, as [ResultMessage.TrieRows] when the connection negotiated trie format.
+    public ResultMessage<?> executeForClient(QueryState state, QueryOptions options, Dispatcher.RequestTime requestTime)
+    {
+        return executeInternal(state, options, null, requestTime, true);
     }
 
     /**
@@ -466,6 +476,15 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                                        QueryOptions options,
                                        @Nullable ReadQuery externalQuery,
                                        Dispatcher.RequestTime requestTime)
+    {
+        return (ResultMessage.Rows) executeInternal(state, options, externalQuery, requestTime, false);
+    }
+
+    private ResultMessage<?> executeInternal(QueryState state,
+                                             QueryOptions options,
+                                             @Nullable ReadQuery externalQuery,
+                                             Dispatcher.RequestTime requestTime,
+                                             boolean forClient)
     {
         ConsistencyLevel cl = options.getConsistency();
         checkNotNull(cl, "Invalid empty consistency level");
@@ -500,6 +519,46 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
 
         if (options.isReadThresholdsEnabled())
             query.trackWarnings();
+
+        if (forClient && externalQuery == null && aggregationSpec == null)
+        {
+            TrieReadPlan.NativePlan nativePlan = TrieReadPlan.planNativeRead(table,
+                                                                             selection,
+                                                                             selectors,
+                                                                             restrictions,
+                                                                             query,
+                                                                             needsPostQueryOrdering(),
+                                                                             state,
+                                                                             options,
+                                                                             userLimit,
+                                                                             userPerPartitionLimit,
+                                                                             userOffset != NO_OFFSET);
+            if (nativePlan != null)
+            {
+                ResultMessage<?> result = TrieNativeReadExecutor.execute(nativePlan, requestTime);
+                if (result instanceof ResultMessage.Rows)
+                    checkReadSize(((ResultMessage.Rows) result).result, options);
+                if (result != null)
+                {
+                    addSensors(result, options);
+                    return result;
+                }
+            }
+        }
+
+        if (forClient && externalQuery == null && aggregationSpec == AggregationSpecification.AGGREGATE_EVERYTHING
+            && userOffset == NO_OFFSET && selection.isRowCount())
+        {
+            TrieReadPlan.NativePlan countPlan = TrieReadPlan.planCount(table, selection, restrictions, query, state, options);
+            ResultMessage.Rows count = countPlan == null ? null : (ResultMessage.Rows) TrieNativeReadExecutor.execute(countPlan, requestTime);
+            if (count != null)
+            {
+                addSensors(count, options);
+                ClientRequestSizeMetrics.recordReadResponseMetrics(count, restrictions, selection);
+                return count;
+            }
+        }
+
         ResultMessage.Rows rows;
 
         if (query.limits().isGroupByLimit() && pageSize != null && pageSize.isDefined() && pageSize.getUnit() == PageSize.PageUnit.BYTES)
@@ -840,25 +899,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
         }
         // The iterator is now closed: any doOnClose callbacks (e.g. StorageProxy.getRangeSlice's populateCostSensors)
         // have fired and sensor values are fully populated before we read them below.
-        RequestSensors sensors = RequestTracker.instance.get();
-        if (sensors != null)
-        {
-            sensors.syncAllSensors();
-
-            Context context = Context.from(this.table);
-            SensorsCustomParams.addSensorToCQLResponse(msg, options.getProtocolVersion(), sensors, context, Type.READ_BYTES);
-            SensorsCustomParams.addSensorToCQLResponse(msg, options.getProtocolVersion(), sensors, context, Type.READ_EXECUTION_TIME);
-            Context requestContext = Context.from(sensors);
-            SensorsCustomParams.addSensorToCQLResponse(msg, options.getProtocolVersion(), sensors, requestContext, Type.READ_COST);
-            // Registered only for SERIAL/LOCAL_SERIAL reads (to cover the Paxos write work); absent for regular reads
-            // and silently skipped by addSensorToCQLResponse in that case.
-            SensorsCustomParams.addSensorToCQLResponse(msg, options.getProtocolVersion(), sensors, requestContext, Type.WRITE_COST);
-            SensorsCustomParams.addSensorToCQLResponse(msg, options.getProtocolVersion(), sensors, requestContext, Type.TOTAL_COST);
-            // Non-zero only for SERIAL/LOCAL_SERIAL reads (Paxos Prepare+Propose+optional replay Commit); zero
-            // for regular reads and silently skipped by addSensorToCQLResponse's zero-value guard in that case.
-            SensorsCustomParams.addSensorToCQLResponse(msg, options.getProtocolVersion(), sensors, context, Type.WRITE_EXECUTION_TIME);
-            SensorsCustomParams.addSensorToCQLResponse(msg, options.getProtocolVersion(), sensors, context, Type.WRITE_BYTES);
-        }
+        addSensors(msg, options);
         return msg;
     }
 
@@ -1001,25 +1042,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
         }
         // The iterator is now closed: any doOnClose callbacks (e.g. StorageProxy.getRangeSlice's populateCostSensors)
         // have fired and sensor values are fully populated before we read them below.
-        RequestSensors sensors = RequestTracker.instance.get();
-        if (sensors != null)
-        {
-            sensors.syncAllSensors();
-
-            Context context = Context.from(this.table);
-            SensorsCustomParams.addSensorToCQLResponse(msg, options.getProtocolVersion(), sensors, context, Type.READ_BYTES);
-            SensorsCustomParams.addSensorToCQLResponse(msg, options.getProtocolVersion(), sensors, context, Type.READ_EXECUTION_TIME);
-            Context requestContext = Context.from(sensors);
-            SensorsCustomParams.addSensorToCQLResponse(msg, options.getProtocolVersion(), sensors, requestContext, Type.READ_COST);
-            // Registered only for SERIAL/LOCAL_SERIAL reads (to cover the Paxos write work); absent for regular reads
-            // and silently skipped by addSensorToCQLResponse in that case.
-            SensorsCustomParams.addSensorToCQLResponse(msg, options.getProtocolVersion(), sensors, requestContext, Type.WRITE_COST);
-            SensorsCustomParams.addSensorToCQLResponse(msg, options.getProtocolVersion(), sensors, requestContext, Type.TOTAL_COST);
-            // Non-zero only for SERIAL/LOCAL_SERIAL reads (Paxos Prepare+Propose+optional replay Commit); zero
-            // for regular reads and silently skipped by addSensorToCQLResponse's zero-value guard in that case.
-            SensorsCustomParams.addSensorToCQLResponse(msg, options.getProtocolVersion(), sensors, context, Type.WRITE_EXECUTION_TIME);
-            SensorsCustomParams.addSensorToCQLResponse(msg, options.getProtocolVersion(), sensors, context, Type.WRITE_BYTES);
-        }
+        addSensors(msg, options);
 
         // Please note that the isExhausted state of the pager only gets updated when we've closed the page, so this
         // shouldn't be moved inside the 'try' above.
@@ -1048,6 +1071,30 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
     {
         ResultSet rset = process(partitions, options, selectors, nowInSec, userLimit, userOffset, aggregationSpec, unmask, state);
         return new ResultMessage.Rows(rset);
+    }
+
+    /// Adds the sensors of the request to its response.
+    private void addSensors(ResultMessage<?> msg, QueryOptions options)
+    {
+        RequestSensors sensors = RequestTracker.instance.get();
+        if (sensors != null)
+        {
+            sensors.syncAllSensors();
+
+            Context context = Context.from(this.table);
+            SensorsCustomParams.addSensorToCQLResponse(msg, options.getProtocolVersion(), sensors, context, Type.READ_BYTES);
+            SensorsCustomParams.addSensorToCQLResponse(msg, options.getProtocolVersion(), sensors, context, Type.READ_EXECUTION_TIME);
+            Context requestContext = Context.from(sensors);
+            SensorsCustomParams.addSensorToCQLResponse(msg, options.getProtocolVersion(), sensors, requestContext, Type.READ_COST);
+            // Registered only for SERIAL/LOCAL_SERIAL reads (to cover the Paxos write work); absent for regular reads
+            // and silently skipped by addSensorToCQLResponse in that case.
+            SensorsCustomParams.addSensorToCQLResponse(msg, options.getProtocolVersion(), sensors, requestContext, Type.WRITE_COST);
+            SensorsCustomParams.addSensorToCQLResponse(msg, options.getProtocolVersion(), sensors, requestContext, Type.TOTAL_COST);
+            // Non-zero only for SERIAL/LOCAL_SERIAL reads (Paxos Prepare+Propose+optional replay Commit); zero
+            // for regular reads and silently skipped by addSensorToCQLResponse's zero-value guard in that case.
+            SensorsCustomParams.addSensorToCQLResponse(msg, options.getProtocolVersion(), sensors, context, Type.WRITE_EXECUTION_TIME);
+            SensorsCustomParams.addSensorToCQLResponse(msg, options.getProtocolVersion(), sensors, context, Type.WRITE_BYTES);
+        }
     }
 
     @Override
@@ -1635,14 +1682,18 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
 
         // maybeWarn requires the result set to be built
         ResultSet cqlRows = result.build();
-        maybeWarn(result, options);
+        maybeWarn(result.getSize(), options);
 
         return cqlRows;
     }
 
     public static ByteBuffer[] getComponents(TableMetadata metadata, DecoratedKey dk)
     {
-        ByteBuffer key = dk.getKey();
+        return getComponents(metadata, dk.getKey());
+    }
+
+    public static ByteBuffer[] getComponents(TableMetadata metadata, ByteBuffer key)
+    {
         if (metadata.partitionKeyColumns().size() == 1)
             return new ByteBuffer[]{ key };
         if (metadata.partitionKeyType instanceof CompositeType)
@@ -1655,18 +1706,32 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
         }
     }
 
-    private void maybeWarn(ResultSetBuilder result, QueryOptions options)
+    private void checkReadSize(ResultSet result, QueryOptions options)
+    {
+        long size = 0;
+        if (result.rows instanceof EncodedRows)
+        {
+            EncodedRows rows = (EncodedRows) result.rows;
+            size = rows.dataSize();
+            // As in processPartition, a read only fails if there are more rows after it exceeded the threshold.
+            maybeFail(rows.dataSizeBeforeLastRow(), options);
+        }
+        maybeWarn(size, options);
+    }
+
+    private void maybeWarn(long size, QueryOptions options)
     {
         if (!options.isReadThresholdsEnabled())
             return;
         ColumnFamilyStore store = cfs();
         if (store != null)
         {
-            updatedMetrics(store.metric, restrictions, result.readRowsSize());
+            updatedMetrics(store.metric, restrictions, size);
         }
-        if (result.shouldWarn(options.getCoordinatorReadSizeWarnThresholdBytes()))
+        long threshold = options.getCoordinatorReadSizeWarnThresholdBytes();
+        if (threshold != -1 && size > threshold)
         {
-            String msg = String.format("Read on table %s has exceeded the size warning threshold of %,d bytes", table, options.getCoordinatorReadSizeWarnThresholdBytes());
+            String msg = String.format("Read on table %s has exceeded the size warning threshold of %,d bytes", table, threshold);
             ClientState state = ClientState.forInternalCalls();
             ClientWarn.instance.warn(msg + " with " + loggableTokens(options, state));
             logger.warn("{} with query {}", msg, asRedactedCQL(options, state));
@@ -1700,13 +1765,14 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
         }
     }
 
-    private void maybeFail(ResultSetBuilder result, QueryOptions options)
+    private void maybeFail(long size, QueryOptions options)
     {
         if (!options.isReadThresholdsEnabled())
             return;
-        if (result.shouldReject(options.getCoordinatorReadSizeAbortThresholdBytes()))
+        long threshold = options.getCoordinatorReadSizeAbortThresholdBytes();
+        if (threshold != -1 && size > threshold)
         {
-            String msg = String.format("Read on table %s has exceeded the size failure threshold of %,d bytes", table, options.getCoordinatorReadSizeAbortThresholdBytes());
+            String msg = String.format("Read on table %s has exceeded the size failure threshold of %,d bytes", table, threshold);
             ClientState state = ClientState.forInternalCalls();
             String clientMsg = msg + " with " + loggableTokens(options, state);
             ClientWarn.instance.warn(clientMsg);
@@ -1715,7 +1781,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
             if (store != null)
             {
                 store.metric.coordinatorReadSizeAborts.mark();
-                store.metric.coordinatorReadSize.update(result.getSize());
+                store.metric.coordinatorReadSize.update(size);
             }
             // read errors require blockFor and recieved (its in the protocol message), but this isn't known;
             // to work around this, treat the coordinator as the only response we care about and mark it failed
@@ -1736,7 +1802,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
     public void processPartition(RowIterator partition, QueryOptions options, ResultSetBuilder result, long nowInSec)
     throws InvalidRequestException
     {
-        maybeFail(result, options);
+        maybeFail(result.getSize(), options);
         ProtocolVersion protocolVersion = options.getProtocolVersion();
 
         ByteBuffer[] keyComponents = getComponents(table, partition.partitionKey());
@@ -1748,7 +1814,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
             if (!staticRow.isEmpty() && restrictions.returnStaticContentOnPartitionWithNoRows())
             {
                 result.newRow(protocolVersion, partition.partitionKey(), staticRow.clustering(), selection.getColumns());
-                maybeFail(result, options);
+                maybeFail(result.getSize(), options);
                 for (ColumnMetadata def : selection.getColumns())
                 {
                     switch (def.kind)
@@ -1776,7 +1842,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
             // threshold has been exceeded and we start adding more data. We're slightly more permissive to avoid
             // cases where a row can never be read. Since we only warn/fail after entire rows are read, this will
             // still allow the entire dataset to be read with LIMIT 1 queries, even if every row is oversized
-            maybeFail(result, options);
+            maybeFail(result.getSize(), options);
 
             // Respect selection order
             for (ColumnMetadata def : selection.getColumns())
