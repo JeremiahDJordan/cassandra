@@ -37,6 +37,7 @@ import java.util.function.Supplier;
 import com.google.common.net.InetAddresses;
 
 import org.apache.cassandra.Util;
+import org.apache.cassandra.index.json.JsonExpression;
 import org.apache.cassandra.index.json.search.ExpensiveSearch;
 import org.apache.cassandra.index.json.search.SearchTooExpensiveException;
 import org.apache.cassandra.index.sai.disk.json.SegmentReader;
@@ -2364,5 +2365,28 @@ public class RowIndexTest extends JsonIndexTester
     private void insertRow(String id, String title, String body, long created, int votes, String... tags) throws Throwable
     {
         execute("INSERT INTO %s (id, title, body, tags, created, votes) VALUES (?, ?, ?, ?, ?, ?)", id, title, body, set((Object[]) tags), new Date(created), votes);
+    }
+
+    @Test
+    public void testRowsReadForTwoConditions() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int, c int)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        for (int id = 0; id < 2000; id++)
+            execute("INSERT INTO %s (id, a, b) VALUES (?, ?, ?)", id, id % 50, id / 50);
+        flush();
+        for (int id = 0; id < 2000; id++)
+            execute("UPDATE %s SET c = 1 WHERE id = ?", id);
+        Injections.Counter reads = Injections.newCounter("rows_read")
+                                             .add(InvokePointBuilder.newInvokePoint().onClass(JsonExpression.class).onMethod("isSatisfiedBy").atEntry())
+                                             .build();
+        Injections.inject(reads);
+        beforeAndAfterFlush(() -> {
+            // 40 and 50 rows match one of the conditions
+            long before = reads.get();
+            assertRows(search("{\"filter\": {\"a\": 5, \"b\": 7}}"), row(355));
+            assertThat(reads.get() - before).isBetween(1L, 5L);
+        });
     }
 }

@@ -24,6 +24,7 @@ import java.util.Arrays;
 import java.util.BitSet;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
@@ -43,11 +44,15 @@ import com.carrotsearch.hppc.LongHashSet;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.primitives.Ints;
 
+import org.apache.cassandra.db.PartitionPosition;
+import org.apache.cassandra.db.memtable.Memtable;
+import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.index.json.RowKey;
 import org.apache.cassandra.index.json.model.EscapedPaths;
 import org.apache.cassandra.index.json.text.RowIterator;
 import org.apache.cassandra.index.json.text.SearchLimit;
 import org.apache.cassandra.index.json.text.SearchSteps;
+import org.apache.cassandra.index.sai.disk.json.ConditionEstimate;
 import org.apache.cassandra.index.sai.disk.json.KeyedRows;
 import org.apache.cassandra.index.sai.disk.json.ListedRows;
 import org.apache.cassandra.index.sai.disk.json.MemorySearch;
@@ -71,6 +76,8 @@ final class DividedRows
     private static final int ROWS_FOR_A_MATCH = 64;
     @VisibleForTesting
     static volatile int minMatches = 4096;
+    /** To go through more of them for each row that is left costs more than to read it. */
+    private static final long MATCHES_FOR_A_ROW = SearchSteps.ROW_READ / SearchSteps.ROW_TESTED;
     private static final int ROWS_BETWEEN_CHECKS = 1024;
     private static final int MAX_LOOKUPS_IN_MEMORY = 1000;
     private static final int LOOKUPS_AT_ONCE = 1024;
@@ -179,7 +186,7 @@ final class DividedRows
             hasRows |= hasRows(i);
         }
         isEmpty = !hasRows;
-        Matches matches = isEmpty ? null : matchAll(conditions);
+        Matches matches = isEmpty ? null : matchAll(conditions, Long.MAX_VALUE);
         candidates = matches == null ? null : inAllSources(matches);
         work.release(temporary);
         long rows = 0;
@@ -580,15 +587,16 @@ final class DividedRows
     }
 
     /**
+     * @param most how many matches it is worth to go through, a condition with more is left out
      * @return the parts of the rows that may match, {@code null} for all
      */
     @Nullable
-    private Matches matchAll(List<SegmentCondition> conditions) throws IOException
+    private Matches matchAll(List<SegmentCondition> conditions, long most) throws IOException
     {
         Matches all = null;
-        for (SegmentCondition condition : conditions)
+        for (SegmentCondition condition : fewestFirst(conditions))
         {
-            Matches matches = matches(condition);
+            Matches matches = matches(condition, all == null ? most : Math.min(most, MATCHES_FOR_A_ROW * all.tokens.size()));
             if (all != null && matches != null)
                 all.retain(LongHashSet.from(matches.tokens.toArray()));
             else if (matches != null)
@@ -599,19 +607,52 @@ final class DividedRows
         return all;
     }
 
+    private List<SegmentCondition> fewestFirst(List<SegmentCondition> conditions) throws IOException
+    {
+        if (conditions.size() <= 1)
+            return conditions;
+        SegmentReader segment = null;
+        for (JsonIndexView.Segment other : view.segments())
+        {
+            if (segment == null || other.rowCount() > segment.rowCount())
+                segment = other.reader;
+        }
+        MemorySearch.Shard shard = null;
+        for (int i = 0; i < view.shards().size(); i++)
+        {
+            if (shard == null || view.searchedShard(i).rowCount() > shard.rowCount())
+                shard = view.searchedShard(i);
+        }
+        boolean isOnDisk = shard == null || segment != null && segment.rowCount() >= shard.rowCount();
+        Map<SegmentCondition, Double> shares = new IdentityHashMap<>();
+        for (SegmentCondition condition : conditions)
+        {
+            if (!condition.isKnownFromParts())
+            {
+                shares.put(condition, 1.0);
+                continue;
+            }
+            work.spend(SearchSteps.lookedUp(condition.lookups()));
+            shares.put(condition, (isOnDisk ? ConditionEstimate.of(segment, condition) : ConditionEstimate.of(shard, condition)).share);
+        }
+        List<SegmentCondition> sorted = new ArrayList<>(conditions);
+        sorted.sort(Comparator.comparingDouble(shares::get));
+        return sorted;
+    }
+
     @Nullable
-    private Matches matches(SegmentCondition condition) throws IOException
+    private Matches matches(SegmentCondition condition, long most) throws IOException
     {
         if (!condition.isKnownFromParts())
             return null;
         if (condition.isIntersection())
-            return matchAll(condition.members());
+            return matchAll(condition.members(), most);
         Matches any = new Matches();
         if (condition.isUnion())
         {
             for (SegmentCondition member : condition.members())
             {
-                Matches matches = matches(member);
+                Matches matches = matches(member, most);
                 if (matches == null)
                     return null;
                 any.addAll(matches);
@@ -620,7 +661,7 @@ final class DividedRows
         }
         for (int i = 0; i < sources.size(); i++)
         {
-            if (!addMatches(i, condition, any))
+            if (!addMatches(i, condition, any, most))
                 return null;
         }
         return any;
@@ -631,17 +672,20 @@ final class DividedRows
      *
      * @return false if too many rows match
      */
-    private boolean addMatches(int source, SegmentCondition condition, Matches matches) throws IOException
+    private boolean addMatches(int source, SegmentCondition condition, Matches matches, long most) throws IOException
     {
         if (!hasRows(source))
             return true;
         if (sources.get(source) instanceof JsonIndexView.Shard)
         {
             RowIterator found = view.searchedShard(source - view.segments().size()).rows(List.of(condition), true, work).iterator();
+            long passed = matches.tokens.size();
             try (Walk divided = new Walk(source))
             {
                 for (int row = found.next(); row != RowIterator.END; row = found.next())
                 {
+                    if (++passed > most)
+                        return false;
                     if (!divided.contains(row))
                         continue;
                     matches.add(token(source, row), place(source, row));
@@ -656,7 +700,7 @@ final class DividedRows
         int[] ranges = segment.rowsIn(work);
         if (ranges.length == 0)
             return true;
-        int limit = Math.max(minMatches, segment.rowCount() / ROWS_FOR_A_MATCH);
+        long limit = Math.min(most, Math.max(minMatches, segment.rowCount() / ROWS_FOR_A_MATCH));
         int[] batch = new int[1024];
         IntArrayList rows = new IntArrayList();
         try (ListedRows divided = listed(source); RowSearch search = search(segment, divided, condition, ranges))
@@ -698,6 +742,57 @@ final class DividedRows
     }
 
     /**
+     * The shards of a memtable with divided rows, which is asked for ascending keys. Only one of them can have a key.
+     */
+    private final class ShardOfKey
+    {
+        private final Memtable memtable;
+        private final List<Integer> ascending = new ArrayList<>();
+        private int place;
+
+        private ShardOfKey(Memtable memtable)
+        {
+            this.memtable = memtable;
+        }
+
+        private AbstractBounds<PartitionPosition> bounds(int source)
+        {
+            return ((JsonIndexView.Shard) sources.get(source)).documents.bounds;
+        }
+
+        /**
+         * @return -1 if none can have it
+         */
+        private int of(RowKey key)
+        {
+            while (place < ascending.size() && isBefore(bounds(ascending.get(place)).right, key.partitionKey))
+                place++;
+            return place < ascending.size() && bounds(ascending.get(place)).contains(key.partitionKey) ? ascending.get(place) : -1;
+        }
+
+        private boolean isBefore(PartitionPosition end, PartitionPosition key)
+        {
+            return !end.isMinimum() && end.compareTo(key) < 0;
+        }
+    }
+
+    private List<ShardOfKey> shardsOfKeys()
+    {
+        List<ShardOfKey> all = new ArrayList<>();
+        for (int source = view.segments().size(); source < sources.size(); source++)
+        {
+            if (!hasRows(source))
+                continue;
+            Memtable memtable = ((JsonIndexView.Shard) sources.get(source)).memtable;
+            // those of a memtable follow each other
+            if (all.isEmpty() || all.get(all.size() - 1).memtable != memtable)
+                all.add(new ShardOfKey(memtable));
+            all.get(all.size() - 1).ascending.add(source);
+        }
+        return all;
+    }
+
+    /**
      * @return the rows of each source with the keys of the parts
      */
     private int[][] inAllSources(Matches matches) throws IOException
@@ -707,6 +802,13 @@ final class DividedRows
         for (int i = 0; i < byToken.length; i++)
             byToken[i] = new long[]{ matches.tokens.get(i), matches.places.get(i) };
         Arrays.sort(byToken, (left, right) -> Long.compare(left[0], right[0]));
+        List<Integer> segments = new ArrayList<>();
+        for (int source = 0; source < view.segments().size(); source++)
+        {
+            if (hasRows(source))
+                segments.add(source);
+        }
+        List<ShardOfKey> shards = shardsOfKeys();
         IntArrayList[] rows = new IntArrayList[sources.size()];
         List<RowKey> ofToken = new ArrayList<>();
         int size = 0;
@@ -718,9 +820,10 @@ final class DividedRows
             if (ofToken.contains(key))
                 continue;
             ofToken.add(key);
-            for (int source = 0; source < sources.size(); source++)
+            for (int s = 0; s < segments.size() + shards.size(); s++)
             {
-                if (!hasRows(source))
+                int source = s < segments.size() ? segments.get(s) : shards.get(s - segments.size()).of(key);
+                if (source < 0)
                     continue;
                 work.spend(source < view.segments().size() ? SearchSteps.LOOKUP_IN_ORDER : SearchSteps.LOOKUP_IN_MEMORY);
                 int row = sources.get(source).find(key);
@@ -823,7 +926,7 @@ final class DividedRows
         Matches withPlace = hasPlace == null ? null : new Matches();
         for (int source = 0; source < sources.size() && withPlace != null; source++)
         {
-            if (!addMatches(source, hasPlace, withPlace))
+            if (!addMatches(source, hasPlace, withPlace, Long.MAX_VALUE))
                 withPlace = null;
         }
         Matches wanted = new Matches();
@@ -1888,7 +1991,7 @@ final class DividedRows
         for (int source = 0; source < sources.size(); source++)
         {
             Matches matches = new Matches();
-            if (!addMatches(source, condition, matches))
+            if (!addMatches(source, condition, matches, Long.MAX_VALUE))
             {
                 if (source >= view.segments().size())
                     return false;
