@@ -953,6 +953,53 @@ public class RowIndexTest extends JsonIndexTester
     }
 
     /**
+     * With "missing" a null has the place of a missing value, but it exists.
+     */
+    @Test
+    public void testSortOfNullsWithMissing() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, b int, t tuple<int, int>, l frozen<list<int>>)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        execute("INSERT INTO %s (id, b, t, l) VALUES (1, 1, (null, 1), [1, 2])");
+        execute("INSERT INTO %s (id, b, t, l) VALUES (2, 1, (null, 1), [1, 2])");
+        execute("INSERT INTO %s (id, b, t, l) VALUES (3, 1, (3, 1), [3, 1])");
+        flush();
+        execute("UPDATE %s SET b = 2 WHERE id = 1");
+        beforeAndAfterFlushAndCompaction(() -> {
+            assertRowsIgnoringOrder(search("{\"filter\": {\"t.0\": {\"$exists\": true}}}"), row(1), row(2), row(3));
+            assertRowsIgnoringOrder(search("{\"filter\": {\"t.0\": null}}"), row(1), row(2));
+            assertRows(search("{\"filter\": {\"b\": 2}, \"sort\": {\"t.0\": {\"order\": \"desc\", \"missing\": \"_first\"}}}"), row(1));
+            assertRows(search("{\"sort\": {\"t.0\": {\"order\": \"asc\", \"missing\": \"_last\"}, \"l.0\": 1}}"), row(3), row(1), row(2));
+            assertRows(search("{\"sort\": {\"t.0\": {\"order\": \"asc\", \"missing\": \"_last\"}}}"), row(3), row(1), row(2));
+        });
+    }
+    @Test
+    public void testSortOfNullsInMapWithMissing() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, p tuple<int, int>, m map<text, frozen<tuple<int, int>>>, a int)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        for (int id = 1; id <= 5; id++)
+            execute("INSERT INTO %s (id, p, m) VALUES (" + id + ", (" + id + ", null), {'k': (" + id + ", null)})");
+        execute("INSERT INTO %s (id, p, m) VALUES (10, (10, 10), {'k': (10, 10)})");
+        flush();
+        for (int id = 1; id <= 5; id++)
+            execute("UPDATE %s SET a = 1 WHERE id = ?", id);
+        beforeAndAfterFlushAndCompaction(() -> {
+            for (String path : new String[]{ "p.1", "m.k.1" })
+            {
+                assertRowsIgnoringOrder(search("{\"sort\": {\"" + path + "\": {\"order\": \"asc\", \"missing\": \"_last\"}}}"), row(1), row(2), row(3), row(4), row(5), row(10));
+                assertRowsIgnoringOrder(search("{\"sort\": {\"" + path + "\": {\"order\": \"asc\", \"missing\": \"_first\"}}}"), row(1), row(2), row(3), row(4), row(5), row(10));
+                assertRowsIgnoringOrder(search("{\"sort\": {\"" + path + "\": {\"order\": \"desc\", \"missing\": \"_last\"}}}"), row(1), row(2), row(3), row(4), row(5), row(10));
+                assertRowsIgnoringOrder(search("{\"sort\": {\"" + path + "\": {\"order\": \"desc\", \"missing\": \"_first\"}}}"), row(1), row(2), row(3), row(4), row(5), row(10));
+                assertRowsIgnoringOrder(search("{\"filter\": {\"" + path + "\": null}, \"sort\": {\"" + path + "\": {\"order\": \"asc\", \"missing\": \"_last\"}}}"), row(1), row(2), row(3), row(4), row(5));
+                assertRows(search("{\"sort\": {\"" + path + "\": {\"order\": \"asc\", \"missing\": \"_last\"}, \"id\": 1}}"), row(10), row(1), row(2), row(3), row(4), row(5));
+            }
+        });
+    }
+
+    /**
      * A type can have a value without bytes, which a document has as a missing one.
      */
     @Test

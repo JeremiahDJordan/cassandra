@@ -727,9 +727,9 @@ final class DividedRows
         {
             boolean isGiven = given.contains(keys.get(i));
             boolean hasPlace = values[i].isSure;
-            // several parts of a divisible place would have to be read together
-            if (hasPlace && isDivisible)
-                hasPlace = values[i].source != Values.SEVERAL && sources.get(values[i].source) != sourceOfKey.get(i);
+            // Several parts of a divisible place would have to be read together. A part never tells of itself that it isn't at its place, as it can have a null there.
+            if (hasPlace)
+                hasPlace = values[i].source == Values.SEVERAL ? !isDivisible : sources.get(values[i].source) != sourceOfKey.get(i);
             elsewhere.set(i, isGiven || hasPlace);
         }
         return elsewhere;
