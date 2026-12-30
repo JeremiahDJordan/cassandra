@@ -478,6 +478,14 @@ public final class ForwardOnDiskTrieWriter<T> implements AutoCloseable
         return root;
     }
 
+    /// Must be called before anything else is written to the output between the last entry and [#finish(Object, long)], like
+    /// the alternate branch of the root. If the node of the last entry is already written, this writes what must follow it.
+    public void completeLastEntry() throws IOException
+    {
+        if (nodeCount > 0 && nodes[nodeCount - 1].written)
+            completeTo(0);
+    }
+
     /// Write the nodes still on the path, giving the root, which is the node of the empty key, the content `rootContent`
     /// and the alternate branch at `alternateBranch` (0 for none), like the root of a deletion-aware trie. No entry
     /// can have been added for the empty key. Returns the position of the root, which is where the output is left.

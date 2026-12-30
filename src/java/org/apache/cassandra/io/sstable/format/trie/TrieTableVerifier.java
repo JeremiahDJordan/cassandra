@@ -1,0 +1,249 @@
+/*
+ * Copyright IBM Corp.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.cassandra.io.sstable.format.trie;
+
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.util.Collection;
+import java.util.Collections;
+
+import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.DecoratedKey;
+import org.apache.cassandra.db.compaction.AbstractTableOperation;
+import org.apache.cassandra.db.compaction.OperationType;
+import org.apache.cassandra.dht.LocalPartitioner;
+import org.apache.cassandra.dht.Range;
+import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.index.SecondaryIndexManager;
+import org.apache.cassandra.io.sstable.CorruptSSTableException;
+import org.apache.cassandra.io.sstable.IVerifier;
+import org.apache.cassandra.io.sstable.KeyReader;
+import org.apache.cassandra.io.sstable.format.FilterComponent;
+import org.apache.cassandra.io.sstable.format.StatsComponent;
+import org.apache.cassandra.io.sstable.metadata.MetadataType;
+import org.apache.cassandra.io.util.DataIntegrityMetadata;
+import org.apache.cassandra.service.ActiveRepairService;
+import org.apache.cassandra.utils.IFilter;
+import org.apache.cassandra.utils.OutputHandler;
+import org.apache.cassandra.utils.TimeUUID;
+
+/// Verifier for [TrieTableFormat] SSTables.
+///
+/// Loads `Statistics.db` and `Filter.db`, checks the [TrieTableFooter] of `Partitions.db`, the storage-attached indexes and,
+/// unless in quick mode, the digest of `Data.db`. Token ownership is checked on request, also in quick mode. Extended
+/// verification, which a missing digest calls for too, also checks the index, and each partition with the
+/// checksums of the data. It only checks what is in the partitions if [IVerifier.Options#validateAllRows] is set, see
+/// [TrieTableStructureVerifier].
+public class TrieTableVerifier implements IVerifier
+{
+    private final ColumnFamilyStore cfs;
+    private final TrieTableReader sstable;
+    private final OutputHandler outputHandler;
+    private final boolean isOffline;
+    private final Options options;
+    private final VerifyInfo verifyInfo;
+    private final TrieTableStructureVerifier structure;
+
+    public TrieTableVerifier(ColumnFamilyStore cfs,
+                             TrieTableReader sstable,
+                             OutputHandler outputHandler,
+                             boolean isOffline,
+                             Options options)
+    {
+        if (cfs == null && options.mutateRepairStatus)
+            throw new IllegalArgumentException("Cannot mutate repair status without a ColumnFamilyStore");
+        this.cfs = cfs;
+        this.sstable = sstable;
+        this.outputHandler = outputHandler;
+        this.isOffline = isOffline;
+        this.options = options;
+        this.structure = new TrieTableStructureVerifier(sstable);
+        this.verifyInfo = new VerifyInfo();
+    }
+
+    @Override
+    public void verify()
+    {
+        outputHandler.output(String.format("Verifying %s (%s)", sstable, sstable.getFilename()));
+        if (options.checkVersion && !sstable.descriptor.version.isLatestVersion())
+            throw new RuntimeException("SSTable " + sstable + " is not the latest version");
+
+        try
+        {
+            if (sstable.unreadableIndexCause() != null)
+                throw sstable.unreadableIndexCause();
+
+            // Validate Stats.db metadata components
+            StatsComponent.load(sstable.descriptor, MetadataType.values());
+
+            // Validate Filter.db when present
+            if (sstable.descriptor.fileFor(TrieTableFormat.Components.FILTER).exists())
+            {
+                try (IFilter loaded = FilterComponent.load(sstable.descriptor))
+                {
+                    if (loaded == null)
+                        throw new IOException("Failed to deserialize bloom filter for " + sstable.descriptor);
+                }
+            }
+
+            // Validate footer magic + CRC32C on Partitions.db
+            TrieTableFooter.read(sstable.partitionsFileHandle());
+
+            verifyStorageAttachedIndexes();
+
+            boolean needExtended = options.extendedVerification;
+            if (!options.quick)
+            {
+                DataIntegrityMetadata.FileDigestValidator validator = sstable.maybeGetDigestValidator();
+                if (validator != null)
+                {
+                    validator.validate();
+                }
+                else
+                {
+                    outputHandler.output("Data digest missing, assuming extended verification of disk values");
+                    needExtended = true;
+                }
+            }
+
+            Collection<Range<Token>> ownedRanges = null;
+            if (options.checkOwnsTokens && !isOffline && !(sstable.getPartitioner() instanceof LocalPartitioner))
+            {
+                Collection<Range<Token>> ranges = Range.normalize(options.tokenLookup.apply(sstable.descriptor.ksname));
+                if (!ranges.isEmpty())
+                    ownedRanges = ranges;
+            }
+
+            if ((needExtended || options.validateAllRows) && !options.quick)
+                structure.verify(options.validateAllRows);
+            if (ownedRanges != null)
+                verifyOwnedTokens(ownedRanges);
+        }
+        catch (Throwable t)
+        {
+            markAndThrow(t);
+        }
+    }
+
+    private void verifyStorageAttachedIndexes() throws IOException
+    {
+        if (cfs == null || isOffline)
+            return;
+
+        SecondaryIndexManager indexManager = cfs.getIndexManager();
+        if (indexManager == null)
+            return;
+
+        outputHandler.debug("Validating storage attached indexes for %s", sstable);
+        boolean complete;
+        try
+        {
+            // Quick verification skips checksum validation
+            complete = indexManager.validateSSTableAttachedIndexes(Collections.singleton(sstable), options.requireIndexes, !options.quick);
+        }
+        catch (IllegalStateException e)
+        {
+            throw new CorruptSSTableException(e, sstable.getFilename());
+        }
+        catch (UncheckedIOException e)
+        {
+            throw new CorruptSSTableException(e.getCause(), sstable.getFilename());
+        }
+        if (!complete && options.requireIndexes)
+            throw new IOException("SAI validation failed for " + sstable.getFilename());
+    }
+
+    private void verifyOwnedTokens(Collection<Range<Token>> ownedRanges) throws IOException
+    {
+        DecoratedKey prevKey = null;
+        try (KeyReader reader = sstable.keyReader())
+        {
+            while (!reader.isExhausted())
+            {
+                DecoratedKey key = sstable.decorateKey(reader.key());
+                if (prevKey != null && prevKey.compareTo(key) >= 0)
+                    throw new CorruptSSTableException(new IllegalStateException("Out-of-order partition key in TrieTable: " + prevKey + " >= " + key),
+                                                      sstable.getFilename());
+                if (!Range.isInRanges(key.getToken(), ownedRanges))
+                    throw new CorruptSSTableException(new IllegalStateException("Key " + key + " outside owned ranges"),
+                                                      sstable.getFilename());
+                prevKey = key;
+                reader.advance();
+            }
+        }
+    }
+
+    private void markAndThrow(Throwable cause)
+    {
+        sstable.markSuspect();
+        if (options.mutateRepairStatus && cfs != null && !isOffline)
+        {
+            try
+            {
+                cfs.mutateRepairedWithLock(Collections.singleton(sstable),
+                                           ActiveRepairService.UNREPAIRED_SSTABLE,
+                                           sstable.getPendingRepair(),
+                                           sstable.isTransient());
+            }
+            catch (IOException ioe)
+            {
+                outputHandler.output("Error mutating repairedAt for SSTable %s, as part of markAndThrow", sstable.getFilename());
+            }
+        }
+        Exception e = new Exception(String.format("Invalid TrieTable SSTable %s, please force %srepair",
+                                                  sstable.getFilename(),
+                                                  options.mutateRepairStatus ? "" : "a full "),
+                                    cause);
+        if (options.invokeDiskFailurePolicy)
+            throw new CorruptSSTableException(e, sstable.getFilename());
+        throw new RuntimeException(e);
+    }
+
+    @Override
+    public AbstractTableOperation getVerifyInfo()
+    {
+        return verifyInfo;
+    }
+
+    @Override
+    public void close()
+    {
+        // All resources are closed within verify().
+    }
+
+    private final class VerifyInfo extends AbstractTableOperation
+    {
+        private final TimeUUID id = TimeUUID.Generator.nextTimeUUID();
+
+        @Override
+        public Progress getProgress()
+        {
+            return new OperationProgress(sstable.metadata(),
+                                         OperationType.VERIFY,
+                                         structure.progressBytes(),
+                                         sstable.uncompressedLength(),
+                                         id,
+                                         Collections.singleton(sstable));
+        }
+
+        @Override
+        public boolean isGlobal()
+        {
+            return false;
+        }
+    }
+}

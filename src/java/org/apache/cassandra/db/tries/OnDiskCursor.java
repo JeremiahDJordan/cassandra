@@ -318,6 +318,13 @@ public class OnDiskCursor<T> implements Cursor<T>
         return ((OnDiskCursor<?>.SharedStream) rdr).isCrcVerified();
     }
 
+    /// Copies `length` bytes that start at `position`, which [#position] gave for `rdr` before.
+    public static ByteBuffer readAt(DataInputPlus rdr, long position, int length) throws IOException
+    {
+        ((OnDiskCursor<?>.SharedStream) rdr).seekTo(position);
+        return ByteBufferUtil.read(rdr, length);
+    }
+
     /// Reads `length` bytes from `rdr`, returning a read-only zero-copy view of the cursor's current direct rebufferer
     /// buffer when all `length` bytes lie within it, or a fresh heap buffer if the buffer is on-heap or the value spans
     /// a chunk boundary. Safe only for leaf values with no nested deletion branch (e.g. cell values), because loading a
@@ -486,6 +493,30 @@ public class OnDiskCursor<T> implements Cursor<T>
         return content;
     }
 
+    /// Repositions this open forward cursor as a depth-0 tail cursor rooted at its current node, reusing its active
+    /// [Rebufferer] and current buffer holder so the current chunk is not re-read.
+    public long resetAsTailInPlace()
+    {
+        assert direction() == Direction.FORWARD;
+        if (Cursor.isRootPosition(currentEncodedPosition) && !rawPayloadMode)
+            return currentEncodedPosition;
+        stackLength = 0;
+        return descendInto(Cursor.rootPosition(Direction.FORWARD), currentFullNodePostCodePos, currentFullNodeCode);
+    }
+
+    /// Like [#resetAsTailInPlace()], but switches payload reading to return raw zero-copy payload slices without
+    /// invoking the typed deserializer. A payload longer than `maxPayloadLength` is refused as corrupt. A slice is only valid
+    /// until the cursor moves on.
+    public long resetAsRawTailInPlace(int maxPayloadLength)
+    {
+        this.rawPayloadMode = true;
+        // The content of the current node was already read as what it is.
+        this.maxRawPayloadLength = Integer.MAX_VALUE;
+        long position = resetAsTailInPlace();
+        this.maxRawPayloadLength = maxPayloadLength;
+        return position;
+    }
+
     /// Moves this forward cursor to `root`, the root of another trie in the same file. The content of that root must say how
     /// what is below it is encoded, if that depends on the trie.
     long moveToTrie(long root)
@@ -625,6 +656,18 @@ public class OnDiskCursor<T> implements Cursor<T>
         return OnDiskReadNodeType.branchStart(this, currentFullNodeCode, currentFullNodePostCodePos);
     }
 
+    /// The position the children of the current node end at, which is also where its content starts, or [#NO_CHILD] if
+    /// it has no children. Only for a node that has content and no alternate branch.
+    public long currentNodeChildrenEnd()
+    {
+        int code = currentFullNodeCode;
+        if (nodeType(code) != OnDiskReadNodeType.PREFIX
+            || (code & OnDiskWriteNodeType.PREFIX_HAS_ASCENT_CONTENT) != 0
+            || (code & OnDiskWriteNodeType.PREFIX_HAS_CHILD) == 0)
+            return NO_CHILD;
+        return OnDiskReadNodeType.PREFIX.getFirstChild(this, Direction.FORWARD, code, currentFullNodePostCodePos);
+    }
+
     /// The position of the alternate branch of the root of the trie, or [#NO_CHILD] if it has none or it's not known. The
     /// alternate branch can be written between the nodes of another branch.
     public long rootAlternateBranch()
@@ -657,6 +700,47 @@ public class OnDiskCursor<T> implements Cursor<T>
     public DataDeserializer<T> contentDeserializer()
     {
         return rdr.deserializer;
+    }
+
+    /// Walks the branch below the current node of this forward cursor, reading its content and that of the position after it
+    /// with `deserializer`, and leaves the cursor at the position after it. If `visitor` stops the walk, the cursor goes back
+    /// to the current node, with the deserializer it had, and this returns false. Only for tries without content on the
+    /// return path.
+    public boolean leaveBranch(DataDeserializer<T> deserializer, BranchVisitor<T> visitor)
+    {
+        long rootPosition = currentEncodedPosition;
+        int rootStackLength = stackLength;
+        long rootPostCodePos = currentFullNodePostCodePos;
+        int rootNodeCode = currentFullNodeCode;
+        DataDeserializer<T> rootDeserializer = rdr.deserializer;
+
+        int rootDepth = Cursor.depth(rootPosition);
+        rdr.deserializer = deserializer;
+        while (true)
+        {
+            int depth = Cursor.depth(advanceMultiple(NO_RECEIVER)) - rootDepth;
+            if (depth <= 0)
+                return true;
+            if (!visitor.visit(content, depth))
+                break;
+        }
+
+        rdr.deserializer = rootDeserializer;
+        stackLength = rootStackLength;
+        descendInto(rootPosition, rootPostCodePos, rootNodeCode);
+        return false;
+    }
+
+    /// The part of the data from `position` on that is in one buffer, up to `end`. Valid until the next call that
+    /// reads from this cursor.
+    public ByteBuffer dataAt(long position, long end)
+    {
+        seekTo(position + 1);
+        ByteBuffer data = currentBuffer.duplicate();
+        int offset = (int) (position - currentBufferOffset);
+        data.limit((int) Math.min(data.limit(), offset + (end - position)));
+        data.position(offset);
+        return data;
     }
 
     /// The position of the alternate branch the current node carries in its ascent-side content slot, or [#NO_CHILD]

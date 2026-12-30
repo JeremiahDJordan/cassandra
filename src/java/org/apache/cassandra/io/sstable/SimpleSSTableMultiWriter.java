@@ -21,14 +21,16 @@ import java.util.Collection;
 import java.util.Collections;
 import javax.annotation.Nullable;
 
+import org.apache.cassandra.db.SerializationHeader;
 import org.apache.cassandra.db.commitlog.CommitLogPosition;
 import org.apache.cassandra.db.commitlog.IntervalSet;
-import org.apache.cassandra.db.SerializationHeader;
 import org.apache.cassandra.db.lifecycle.LifecycleNewTracker;
+import org.apache.cassandra.db.partitions.TrieBackedPartition;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.SSTableWriter;
+import org.apache.cassandra.io.sstable.format.trie.TrieTablePartitionFrame;
 import org.apache.cassandra.io.sstable.metadata.MetadataCollector;
 import org.apache.cassandra.schema.CompressionParams;
 import org.apache.cassandra.schema.TableId;
@@ -50,6 +52,24 @@ public class SimpleSSTableMultiWriter implements SSTableMultiWriter
     public void append(UnfilteredRowIterator partition)
     {
         writer.append(partition);
+    }
+
+    @Override
+    public boolean supportsTrieWrite()
+    {
+        return writer.supportsTrieWrite();
+    }
+
+    @Override
+    public void appendTrie(TrieBackedPartition partition)
+    {
+        writer.appendTrie(partition);
+    }
+
+    @Override
+    public void appendFrame(TrieTablePartitionFrame frame)
+    {
+        writer.appendFrame(frame);
     }
 
     public Collection<SSTableReader> finish(boolean openResult, StorageHandler storageHandler)

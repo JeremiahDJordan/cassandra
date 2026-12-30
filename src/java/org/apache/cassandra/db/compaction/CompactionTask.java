@@ -309,7 +309,8 @@ public class CompactionTask extends AbstractCompactionTask
 
 
         // Cursors currently don't support:
-        boolean compactByIterators = !ALLOW_CURSOR_COMPACTION.getBoolean()
+        boolean compactByIterators = Iterables.any(actuallyCompact, SSTableReader::supportsTrieAccess)  // trie sstables
+                                     || !ALLOW_CURSOR_COMPACTION.getBoolean()
                                      || strategy != null && !strategy.supportsCursorCompaction()  // strategy does not support it
                                      || controller.shouldProvideTombstoneSources()  // garbagecollect
                                      || realm.getIndexManager().hasIndexes()  // indexes

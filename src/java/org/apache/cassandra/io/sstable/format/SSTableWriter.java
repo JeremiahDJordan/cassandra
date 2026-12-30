@@ -42,6 +42,7 @@ import org.apache.cassandra.db.SerializationHeader;
 import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.compaction.writers.SSTableDataSink;
 import org.apache.cassandra.db.lifecycle.LifecycleNewTracker;
+import org.apache.cassandra.db.partitions.TrieBackedPartition;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.dht.Token;
@@ -56,6 +57,7 @@ import org.apache.cassandra.io.sstable.SSTableFlushObserver;
 import org.apache.cassandra.io.sstable.SSTableZeroCopyWriter;
 import org.apache.cassandra.io.sstable.StorageHandler;
 import org.apache.cassandra.io.sstable.format.SSTableFormat.Components;
+import org.apache.cassandra.io.sstable.format.trie.TrieTablePartitionFrame;
 import org.apache.cassandra.io.sstable.metadata.MetadataCollector;
 import org.apache.cassandra.io.sstable.metadata.MetadataComponent;
 import org.apache.cassandra.io.sstable.metadata.MetadataType;
@@ -206,6 +208,33 @@ public abstract class SSTableWriter extends SSTable implements Transactional, SS
     public abstract AbstractRowIndexEntry append(UnfilteredRowIterator iterator);
 
     /**
+     * Whether {@link #appendTrie(TrieBackedPartition)} can write the partitions of a trie memtable without converting them to rows.
+     */
+    public boolean supportsTrieWrite()
+    {
+        return false;
+    }
+
+    /**
+     * Writes a partition that has a trie, without converting it to rows if this can.
+     */
+    public void appendTrie(TrieBackedPartition partition)
+    {
+        try (UnfilteredRowIterator rows = partition.unfilteredIterator())
+        {
+            append(rows);
+        }
+    }
+
+    /**
+     * Writes a partition of a trie sstable of another node, copying it if this can.
+     */
+    public void appendFrame(TrieTablePartitionFrame frame)
+    {
+        appendTrie(frame.partition());
+    }
+
+    /**
      * Returns a position in the uncompressed data - for uncompressed files it is the same as {@link #getOnDiskFilePointer()}
      * but for compressed files it returns a position in the data rather than a position in the file on disk.
      */
@@ -342,7 +371,7 @@ public abstract class SSTableWriter extends SSTable implements Transactional, SS
     }
 
     // notify sstable flush observer about sstable writer switched
-    public final void onSSTableWriterSwitched()
+    public void onSSTableWriterSwitched()
     {
         observers.forEach(SSTableFlushObserver::onSSTableWriterSwitched);
     }

@@ -119,6 +119,7 @@ public final class ColumnMetadata extends ColumnSpecification implements Selecta
     private final Comparator<CellPath> cellPathComparator;
     private final Comparator<Object> asymmetricCellPathComparator;
     private final Comparator<? super Cell<?>> cellComparator;
+    private final boolean hasExactCellPathOrderInTries;
 
     // When the kind is SYNTHETIC, this is the column from which the synthetic column is derived
     public final ColumnIdentifier sythenticSourceColumn;
@@ -302,6 +303,8 @@ public final class ColumnMetadata extends ColumnSpecification implements Selecta
                 return cellPathComparator.compare(((Cell<?>) a).path(), (CellPath) b);
             }
         };
+        this.hasExactCellPathOrderInTries = cellPathComparator != null
+                                            && ((MultiCellCapableType<?>) type).nameComparator().hasExactByteComparableOrder();
         this.comparisonOrder = comparisonOrder(kind, isComplex(), Math.max(0, position), name);
         this.mask = mask;
         this.isDropped = isDropped;
@@ -566,6 +569,15 @@ public final class ColumnMetadata extends ColumnSpecification implements Selecta
     public Comparator<? super Cell<?>> cellComparator()
     {
         return cellComparator;
+    }
+
+    /**
+     * Whether the cells of this complex column have the order of {@link #cellComparator()} in a trie, which then has no two
+     * that are equal for it.
+     */
+    public boolean hasExactCellPathOrderInTries()
+    {
+        return hasExactCellPathOrderInTries;
     }
 
     public boolean isComplex()

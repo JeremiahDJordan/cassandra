@@ -441,8 +441,13 @@ public class StreamReaderTest
 
     public static StreamSession setupStreamingSessionForTest()
     {
-        StreamCoordinator streamCoordinator = new StreamCoordinator(StreamOperation.REPAIR, 1, channelFactory, false, false, null, PreviewKind.NONE);
-        StreamResultFuture future = StreamResultFuture.createInitiator(nextTimeUUID(), StreamOperation.REPAIR, Collections.emptyList(), streamCoordinator);
+        return setupStreamingSessionForTest(StreamOperation.REPAIR);
+    }
+
+    public static StreamSession setupStreamingSessionForTest(StreamOperation operation)
+    {
+        StreamCoordinator streamCoordinator = new StreamCoordinator(operation, 1, channelFactory, false, false, null, PreviewKind.NONE);
+        StreamResultFuture future = StreamResultFuture.createInitiator(nextTimeUUID(), operation, Collections.emptyList(), streamCoordinator);
 
         InetAddressAndPort peer = FBUtilities.getBroadcastAddressAndPort();
         streamCoordinator.addSessionInfo(new SessionInfo(peer, 0, peer, Collections.emptyList(), Collections.emptyList(), StreamSession.State.INITIALIZED, null));

@@ -60,6 +60,8 @@ import org.apache.cassandra.utils.Pair;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.concurrent.Refs;
 
+import static org.apache.cassandra.config.CassandraRelevantProperties.SSTABLE_TRIE_VERIFY_EXTERNAL_PATHS;
+
 public class SSTableImporter
 {
     private static final Logger logger = LoggerFactory.getLogger(ColumnFamilyStore.class);
@@ -476,8 +478,13 @@ public class SSTableImporter
         try
         {
             reader = SSTableReader.open(cfs, descriptor, components, cfs.metadata);
+            // The sstables were written outside of the cluster, and reads trust the structure of the tries of a trie sstable.
+            boolean validateAllRows = verifySSTables
+                                      && descriptor.version.format.supportsTrieAccess()
+                                      && (extendedVerify || SSTABLE_TRIE_VERIFY_EXTERNAL_PATHS.getBoolean());
             IVerifier.Options verifierOptions = IVerifier.options()
-                                                         .extendedVerification(extendedVerify)
+                                                         .extendedVerification(extendedVerify || validateAllRows)
+                                                         .validateAllRows(validateAllRows)
                                                          .checkOwnsTokens(verifyTokens)
                                                          .quick(!verifySSTables)
                                                          .requireIndexes(false)

@@ -52,7 +52,7 @@ public class Import extends NodeToolCmd
 
     @Option(title = "no_verify_sstables",
             name = {"-v", "--no-verify"},
-            description = "Don't verify new sstables")
+            description = "Don't verify new sstables, which also skips the check of the structure of the partitions of trie sstables")
     private boolean noVerify = false;
 
     @Option(title = "no_verify_tokens",
@@ -72,7 +72,7 @@ public class Import extends NodeToolCmd
 
     @Option(title = "extended_verify",
             name = {"-e", "--extended-verify"},
-            description = "Run an extended verify, verifying all values in the new sstables")
+            description = "Run an extended verify, verifying all values in the new sstables. For trie sstables, that is done by default unless -Dcassandra.sstable.trie.verify_external_paths=false is set, which this option overrides")
     private boolean extendedVerify = false;
 
     @Option(title = "copy_data",

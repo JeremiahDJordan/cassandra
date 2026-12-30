@@ -1142,6 +1142,20 @@ public abstract class AbstractType<T> implements Comparator<ByteBuffer>, Assignm
     }
 
     /**
+     * Whether the byte-comparable representations of any two values compare exactly as {@link #compare} does. If not, some
+     * values that are equal for {@code compare} have different representations, whose order can also be another one.
+     */
+    public boolean hasExactByteComparableOrder()
+    {
+        for (AbstractType<?> subType : subTypes())
+        {
+            if (!subType.hasExactByteComparableOrder())
+                return false;
+        }
+        return true;
+    }
+
+    /**
      * Translates the given byte-ordered representation to the common, non-byte-ordered binary representation of a
      * payload for this abstract type (the latter, common binary representation is what we mostly work with in the
      * storage engine internals). If the given bytes don't correspond to the encoding of some payload value for this

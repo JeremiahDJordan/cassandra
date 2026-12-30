@@ -73,21 +73,34 @@ public final class DseStreamTestUtil
      */
     public static void streamToThisNode(ColumnFamilyStore cfs, SSTableReader source, boolean entire) throws Throwable
     {
+        streamToThisNode(cfs, source, entire, StreamOperation.REPAIR);
+    }
+
+    public static void streamToThisNode(ColumnFamilyStore cfs, SSTableReader source, boolean entire, StreamOperation operation) throws Throwable
+    {
+        Token min = source.getPartitioner().getMinimumToken();
+        streamToThisNode(cfs, source, List.of(new Range<>(min, min)), entire, operation);
+    }
+
+    /** As above, with only the partitions in {@code ranges}. */
+    public static void streamToThisNode(ColumnFamilyStore cfs, SSTableReader source, List<Range<Token>> ranges, boolean entire, StreamOperation operation) throws Throwable
+    {
         ByteBuf serialized = Unpooled.buffer();
         try
         {
-            StreamSession session = StreamReaderTest.setupStreamingSessionForTest();
-            session.prepareReceiving(new StreamSummary(cfs.metadata.id, 1, source.bytesOnDisk()));
+            StreamSession session = StreamReaderTest.setupStreamingSessionForTest(operation);
             StorageCompatibilityMode receiverMode = DatabaseDescriptor.getStorageCompatibilityMode();
             DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
             try
             {
-                send(session, source, serialized);
+                send(session, source, Range.normalize(ranges), serialized);
             }
             finally
             {
                 DatabaseDescriptor.setStorageCompatibilityMode(receiverMode);
             }
+            // this starts a transaction, which only the receiver ends
+            session.prepareReceiving(new StreamSummary(cfs.metadata.id, 1, source.bytesOnDisk()));
             receive(cfs, session, serialized, entire);
         }
         finally
@@ -96,11 +109,9 @@ public final class DseStreamTestUtil
         }
     }
 
-    /** Writes the stream of every partition of {@code source} into {@code serialized}. */
-    private static void send(StreamSession session, SSTableReader source, ByteBuf serialized) throws Throwable
+    /** Writes the stream of the partitions of {@code source} in {@code ranges} into {@code serialized}. */
+    private static void send(StreamSession session, SSTableReader source, List<Range<Token>> ranges, ByteBuf serialized) throws Throwable
     {
-        Token min = source.getPartitioner().getMinimumToken();
-        List<Range<Token>> ranges = Range.normalize(List.of(new Range<>(min, min)));
         EmbeddedChannel channel = new EmbeddedChannel(new ChannelOutboundHandlerAdapter()
         {
             @Override
@@ -158,7 +169,14 @@ public final class DseStreamTestUtil
         }
         assertThat(incoming.isEntireSSTable()).isEqualTo(entire);
         receiver.received(incoming);
-        receiver.finished();
+        try
+        {
+            receiver.finished();
+        }
+        finally
+        {
+            receiver.cleanup();
+        }
     }
 
     /**

@@ -32,6 +32,7 @@ import org.apache.cassandra.db.commitlog.IntervalSet;
 import org.apache.cassandra.db.compaction.CompactionRealm;
 import org.apache.cassandra.db.compaction.ShardTracker;
 import org.apache.cassandra.db.lifecycle.LifecycleNewTracker;
+import org.apache.cassandra.db.partitions.TrieBackedPartition;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.io.sstable.Descriptor;
@@ -39,6 +40,7 @@ import org.apache.cassandra.io.sstable.SSTableMultiWriter;
 import org.apache.cassandra.io.sstable.StorageHandler;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.SSTableWriter;
+import org.apache.cassandra.io.sstable.format.trie.TrieTablePartitionFrame;
 import org.apache.cassandra.io.sstable.metadata.MetadataCollector;
 import org.apache.cassandra.schema.CompressionParams;
 import org.apache.cassandra.schema.TableId;
@@ -153,8 +155,23 @@ public class ShardedMultiWriter implements SSTableMultiWriter
     @Override
     public void append(UnfilteredRowIterator partition)
     {
-        DecoratedKey key = partition.partitionKey();
+        writerFor(partition.partitionKey()).append(partition);
+    }
 
+    @Override
+    public void appendTrie(TrieBackedPartition partition)
+    {
+        writerFor(partition.partitionKey()).appendTrie(partition);
+    }
+
+    @Override
+    public void appendFrame(TrieTablePartitionFrame frame)
+    {
+        writerFor(frame.partition().partitionKey()).appendFrame(frame);
+    }
+
+    private SSTableWriter writerFor(DecoratedKey key)
+    {
         // If we have written anything and cross a shard boundary, switch to a new writer.
         final long currentUncompressedSize = writers[currentWriter].getFilePointer();
         if (boundaries.advanceTo(key.getToken()) && currentUncompressedSize > 0)
@@ -167,19 +184,34 @@ public class ShardedMultiWriter implements SSTableMultiWriter
             writers[++currentWriter] = createWriter();
         }
 
-        writers[currentWriter].append(partition);
+        return writers[currentWriter];
+    }
+
+    @Override
+    public boolean supportsTrieWrite()
+    {
+        return writers[0].supportsTrieWrite();
     }
 
     @Override
     public Collection<SSTableReader> finish(boolean openResult, @Nullable StorageHandler storageHandler)
     {
         List<SSTableReader> sstables = new ArrayList<>(writers.length);
-        for (SSTableWriter writer : writers)
-            if (writer != null)
+        for (int i = 0; i < writers.length; i++)
+        {
+            SSTableWriter writer = writers[i];
+            if (writer == null)
+                continue;
+            if (writer.getFilePointer() == 0)
             {
-                boundaries.applyTokenSpaceCoverage(writer);
-                sstables.add(writer.finish(openResult, storageHandler));
+                // It was only given partitions that nothing is written of.
+                writers[i] = null;
+                Throwables.maybeFail(writer.abort(Throwables.perform((Throwable) null, () -> lifecycleNewTracker.untrackNew(writer))));
+                continue;
             }
+            boundaries.applyTokenSpaceCoverage(writer);
+            sstables.add(writer.finish(openResult, storageHandler));
+        }
         return sstables;
     }
 

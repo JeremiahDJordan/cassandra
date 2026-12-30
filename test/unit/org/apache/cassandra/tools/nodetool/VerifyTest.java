@@ -97,7 +97,9 @@ public class VerifyTest extends CQLTester
         "            Invoke the disk failure policy if a corrupt sstable is found\n" +
         "\n" +
         "        -e, --extended-verify\n" +
-        "            Verify each partition data, beyond simply checking sstable checksums\n" +
+        "            Verify each partition data, beyond simply checking sstable\n" +
+        "            checksums. For trie sstables, this checks their index and the\n" +
+        "            checksum of each partition\n" +
         "\n" +
         "        -f, --force\n" +
         "            Override disabling of verify tool - see CASSANDRA-9947 for caveats\n" +
@@ -131,7 +133,8 @@ public class VerifyTest extends CQLTester
         "\n" +
         "        -v, --validate-all-rows\n" +
         "            Verify each row and cell data in the partition, beyond checking\n" +
-        "            partition key. Must be enabled with extended verification\n" +
+        "            partition key. For trie sstables, this also checks the structure of\n" +
+        "            the partitions. Must be enabled with extended verification\n" +
         "\n" +
         "        --\n" +
         "            This option can be used to separate command-line options from the\n" +

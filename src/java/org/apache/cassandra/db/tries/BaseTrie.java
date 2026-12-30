@@ -267,24 +267,6 @@ public interface BaseTrie<T, C extends Cursor<T>, Q extends BaseTrie<T, C, Q>> e
         return new TrieValuesIterator.FilteredByType<>(cursor(direction), clazz);
     }
 
-    /// Whether this trie has any content that passes the given predicate. Unlike asking an iterator whether it has a
-    /// next value, this closes the cursor it takes once it has the answer: over a file, a cursor holds a buffer until
-    /// it is closed.
-    default boolean hasContent(Predicate<? super T> predicate)
-    {
-        try (C cursor = cursor(Direction.FORWARD))
-        {
-            T content = cursor.content();
-            while (content == null || !predicate.test(content))
-            {
-                content = cursor.advanceToContent(null);
-                if (content == null)
-                    return false;
-            }
-            return true;
-        }
-    }
-
     /// Returns a view of the subtrie containing everything in this trie whose keys fall between the given boundaries,
     /// inclusive of both bounds, any prefix of the bounds, as well as any descendant of the bounds (if one bound is a
     /// prefix of the other, only all descendants of the longer bound).

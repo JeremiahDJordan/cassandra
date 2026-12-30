@@ -65,8 +65,9 @@ public interface TrieTombstoneMarker extends RangeState<TrieTombstoneMarker>, IM
         PARTITION,
         RANGE,
         ROW,
-        COLUMN
-        // we don't yet use cell-level tombstones
+        COLUMN,
+        /// On-disk-only cell-level deletion marker used by TrieTable compaction.
+        CELL
     }
 
     /// The deletion that is in effect to the left of the current position (i.e. preceding in the forward direction).
@@ -79,6 +80,12 @@ public interface TrieTombstoneMarker extends RangeState<TrieTombstoneMarker>, IM
     default boolean hasLevelMarker(LevelMarker level)
     {
         return false;
+    }
+
+    @Nullable
+    default LevelMarker levelMarker()
+    {
+        return null;
     }
 
     /// If this is a point deletion, the deletion that is in effect at the specific key (regardless if the current
@@ -205,14 +212,20 @@ public interface TrieTombstoneMarker extends RangeState<TrieTombstoneMarker>, IM
         return cmp < 0 ? right : left;
     }
 
-    /// Returns `value` if it survives (i.e. supersedes) `deletion`.
+    /// Whether `value` is left if `deletion` covers it. The deletion of a cell goes like the cell does, by the timestamp alone.
+    private static boolean survives(Covering value, Covering deletion)
+    {
+        return value.deletionKind == Kind.CELL ? !deletion.deletes(value.markedForDeleteAt()) : value.supersedes(deletion);
+    }
+
+    /// Returns `value` if it survives `deletion`.
     static Covering applyDeletion(Covering value, Covering deletion)
     {
         if (value == null)
             return null;
         if (deletion == null)
             return value;
-        if (value.supersedes(deletion))
+        if (survives(value, deletion))
             return value;
         else
             return null;
@@ -470,6 +483,12 @@ public interface TrieTombstoneMarker extends RangeState<TrieTombstoneMarker>, IM
         public boolean hasLevelMarker(LevelMarker level)
         {
             return levelMarkerIfPresent == level;
+        }
+
+        @Override
+        public LevelMarker levelMarker()
+        {
+            return levelMarkerIfPresent;
         }
 
         @Override
@@ -769,7 +788,9 @@ public interface TrieTombstoneMarker extends RangeState<TrieTombstoneMarker>, IM
 
         private Covering dropIfCoveredByBoth(Covering point, Covering left, Covering right)
         {
-            return (left == null || right == null || point.supersedes(left) || point.supersedes(right))
+            if (point == null)
+                return null;
+            return (left == null || right == null || survives(point, left) || survives(point, right))
                    ? point
                    : null;
         }
@@ -854,13 +875,20 @@ public interface TrieTombstoneMarker extends RangeState<TrieTombstoneMarker>, IM
 
     enum LevelMarker implements TrieTombstoneMarker
     {
-        // We currently only need row level markers.
-        ROW;
+        ROW,
+        /// On-disk-only complex column level marker for complex columns holding only Kind.CELL point tombstones.
+        COLUMN;
 
         @Override
         public boolean hasLevelMarker(LevelMarker level)
         {
             return this == level;
+        }
+
+        @Override
+        public LevelMarker levelMarker()
+        {
+            return this;
         }
 
         @Override

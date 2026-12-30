@@ -72,6 +72,12 @@ public class DoubleType extends NumberType<Double>
     }
 
     @Override
+    public boolean hasExactByteComparableOrder()
+    {
+        return false; // all NaNs are equal and after the other values
+    }
+
+    @Override
     public <V> V fromComparableBytes(ValueAccessor<V> accessor, ByteSource.Peekable comparableBytes, ByteComparable.Version version)
     {
         return ByteSourceInverse.getOptionalSignedFixedLengthFloat(accessor, comparableBytes, 8);

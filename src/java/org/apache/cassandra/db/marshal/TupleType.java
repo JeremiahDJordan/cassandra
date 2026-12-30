@@ -254,6 +254,12 @@ public class TupleType extends MultiCellCapableType<ByteBuffer>
     }
 
     @Override
+    public boolean hasExactByteComparableOrder()
+    {
+        return false; // null and empty components can have different representations that are both read as null
+    }
+
+    @Override
     public <V> V fromComparableBytes(ValueAccessor<V> accessor, ByteSource.Peekable comparableBytes, ByteComparable.Version version)
     {
         assert version != ByteComparable.Version.LEGACY; // Reverse translation is not supported for the legacy version.

@@ -42,6 +42,7 @@ import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.metadata.StatsMetadata;
 import org.apache.cassandra.locator.RangesAtEndpoint;
 import org.apache.cassandra.locator.Replica;
+import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.service.ActiveRepairService;
 import org.apache.cassandra.streaming.IncomingStream;
 import org.apache.cassandra.streaming.OutgoingStream;
@@ -143,6 +144,7 @@ public class CassandraStreamManager implements TableStreamManager
 
             List<Range<Token>> normalizedFullRanges = Range.normalize(replicas.onlyFull().ranges());
             List<Range<Token>> normalizedAllRanges = Range.normalize(replicas.ranges());
+            boolean peerSupportsTrieTables = MessagingService.exchangesTrieReadsWith(session.peer);
             //Create outgoing file streams for ranges possibly skipping repaired ranges in sstables
             CassandraOutgoingFile.BtiDaReceiver receiver = CassandraOutgoingFile.BtiDaReceiver.of(session.peer);
             for (SSTableReader sstable : new ArrayList<>(refs))
@@ -157,7 +159,7 @@ public class CassandraStreamManager implements TableStreamManager
                 }
                 Ref<SSTableReader> ref = refs.get(sstable);
                 streams.add(new CassandraOutgoingFile(session.getStreamOperation(), ref, sections, ranges,
-                                                      sstable.estimatedKeysForRanges(ranges), receiver));
+                                                      sstable.estimatedKeysForRanges(ranges), receiver, peerSupportsTrieTables));
             }
 
             return streams;

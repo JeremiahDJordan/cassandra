@@ -98,6 +98,13 @@ class OnDiskDeletionAwareCursor<T, D extends RangeState<D>> extends OnDiskCursor
         return new OnDiskDeletionAwareCursor<>(this, direction);
     }
 
+    /// Prepares this cursor of a [OnDiskDeletionAwareTrie.RootReader], which must be at the root of a trie, for the walk of it.
+    void startWalk(Predicate<RangeState<?>> deletedBy)
+    {
+        this.deletedBy = deletedBy;
+        rootDeletionBranch = (encodedPosition() & MAY_HAVE_DELETION_BRANCH_BIT) != 0 ? alternateBranch() : NO_CHILD;
+    }
+
     @Override
     public long rootAlternateBranch()
     {

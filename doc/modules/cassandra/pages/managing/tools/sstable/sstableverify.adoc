@@ -66,6 +66,28 @@ Extended Verify requested, proceeding to inspect values
 Verify of BigTableReader(path='/var/lib/cassandra/data/keyspace/eventlog-6365332094dd11e88f324f9c503e4753/mc-37-big-Data.db') succeeded. All 17068 rows read successfully
 ....
 
+== Trie SSTables
+
+What is checked of an SSTable in the `trie` format:
+
+* The basic verification loads `Statistics.db` and `Filter.db`, and checks the
+footer of `Partitions.db` and the digest of `Data.db`. If the SSTable has no
+digest, the extended verification is done instead.
+* The extended verification also checks the index in `Partitions.db`, and each
+partition with its checksum or, if the SSTable is compressed, those of its
+chunks.
+
+Neither looks at what is in the partitions. `nodetool verify -f -e -v`
+(`--force --extended-verify --validate-all-rows`) also checks the structure of
+each partition and all its rows and cells, and that the summary each partition
+has of its content and the statistics of the SSTable are right. Unlike
+`sstableverify`, `nodetool verify` checks the storage-attached indexes of the
+SSTable too.
+
+`sstablescrub` leaves out the partitions whose structure is wrong. If only a
+summary or the statistics are wrong, it keeps the partitions and writes these
+anew.
+
 == Corrupted File
 
 Corrupted files are listed if they are detected by the script.

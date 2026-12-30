@@ -44,12 +44,16 @@ import org.apache.cassandra.db.marshal.ByteBufferAccessor;
 import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.db.rows.RangeTombstoneMarker;
 import org.apache.cassandra.db.rows.Row;
+import org.apache.cassandra.db.rows.RowBuildingFilter;
 import org.apache.cassandra.db.rows.Rows;
 import org.apache.cassandra.db.rows.TrieBackedRow;
 import org.apache.cassandra.db.rows.TrieTombstoneMarker;
 import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.db.rows.UnfilteredRowIterators;
+import org.apache.cassandra.db.tries.BasicCursor;
+import org.apache.cassandra.db.tries.Cursor;
+import org.apache.cassandra.db.tries.DeletionAwareCursor;
 import org.apache.cassandra.db.tries.DeletionAwareTrie;
 import org.apache.cassandra.db.tries.Direction;
 import org.apache.cassandra.db.tries.InMemoryBaseTrie;
@@ -58,6 +62,7 @@ import org.apache.cassandra.db.tries.InMemoryRangeTrie;
 import org.apache.cassandra.db.tries.RangeTrie;
 import org.apache.cassandra.db.tries.TrieSet;
 import org.apache.cassandra.db.tries.TrieSpaceExhaustedException;
+import org.apache.cassandra.db.tries.TriePathReconstructor;
 import org.apache.cassandra.db.tries.TrieTailsIterator;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.DroppedColumn;
@@ -80,14 +85,37 @@ public class TrieBackedPartition implements Partition
 {
     public static final ByteComparable.Version BYTE_COMPARABLE_VERSION = ByteComparable.Version.OSS50;
 
+    /** Leading byte of STATIC_CLUSTERING in BYTE_COMPARABLE_VERSION. */
+    public static final int STATIC_CLUSTERING_BYTE = ClusteringPrefix.Kind.STATIC_CLUSTERING.asByteComparableValue(BYTE_COMPARABLE_VERSION);
+
     /** Pre-made path for STATIC_CLUSTERING, to avoid creating path object when querying static path. */
     public static final ByteComparable STATIC_CLUSTERING_PATH = v -> ByteSource.oneByte(ClusteringPrefix.Kind.STATIC_CLUSTERING.asByteComparableValue(v));
+
+    /// Returns true if the byte-comparable clustering-or-cell path at `pathBytes[offset..offset+length)` starts with
+    /// the static clustering marker byte.
+    public static boolean isStaticClusteringPath(byte[] pathBytes, int offset, int length)
+    {
+        return length >= 1 && (pathBytes[offset] & 0xFF) == STATIC_CLUSTERING_BYTE;
+    }
+
+    /// Returns true if `pathBytes[offset..offset+length)` is exactly the static clustering path.
+    public static boolean isExactStaticClusteringPath(byte[] pathBytes, int offset, int length)
+    {
+        return length == 1 && (pathBytes[offset] & 0xFF) == STATIC_CLUSTERING_BYTE;
+    }
     /** Pre-made path for BOTTOM, to avoid creating path object when iterating rows. */
     public static final ByteComparable BOTTOM_PATH = v -> ByteSource.oneByte(ClusteringPrefix.Kind.INCL_START_BOUND.asByteComparableValue(v));
 
     /// Interface implemented by partition markers, both the singleton below used for standalone [TrieBackedPartition],
     /// and the marker used in tail tries in `TrieMemtable`s.
-    public interface PartitionMarker {}
+    public interface PartitionMarker
+    {
+        /// Whether complex columns have deletions at their nodes, see [org.apache.cassandra.db.rows.PackedCells].
+        default boolean hasColumnDeletions()
+        {
+            return false;
+        }
+    }
 
     /// Singleton partition marker used for standalone [TrieBackedPartition] and [TriePartitionUpdate] objects.
     public static final PartitionMarker PARTITION_MARKER = new PartitionMarker()
@@ -153,8 +181,39 @@ public class TrieBackedPartition implements Partition
         this.tombstoneCount = tombstoneCount;
         // A static row may have no live content, only deletions (e.g. a whole complex column deletion).
         this.partitionLevelDeletion = TrieTombstoneMarker.applicableDeletionOrLiveAtRoot(trie);
-        // There must always be a partition marker.
-        assert trie.get(ByteComparable.EMPTY) != null;
+        assert stats != null;
+    }
+
+    /// Constructor for a [TriePartitionUpdate] whose partition deletion and static-row presence are known, which
+    /// saves probing the trie for them.
+    TrieBackedPartition(DecoratedKey partitionKey,
+                        RegularAndStaticColumns columns,
+                        EncodingStats stats,
+                        int rowCountIncludingStatic,
+                        int tombstoneCount,
+                        DeletionTime partitionLevelDeletion,
+                        boolean hasStaticRow,
+                        DeletionAwareTrie<Object, TrieTombstoneMarker> trie,
+                        TableMetadata metadata)
+    {
+        this.partitionKey = partitionKey;
+        this.trie = trie;
+        this.metadata = metadata;
+        this.columns = columns;
+        this.stats = stats;
+        this.rowCountIncludingStatic = rowCountIncludingStatic;
+        if (hasStaticRow && !columns.statics.isEmpty())
+        {
+            this.staticRowTrie = trie.tailTrie(STATIC_CLUSTERING_PATH, false);
+            this.rowCount = rowCountIncludingStatic - (staticRowTrie != null && staticRowTrie.get(ByteComparable.EMPTY) != null ? 1 : 0);
+        }
+        else
+        {
+            this.staticRowTrie = null;
+            this.rowCount = rowCountIncludingStatic;
+        }
+        this.tombstoneCount = tombstoneCount;
+        this.partitionLevelDeletion = partitionLevelDeletion;
         assert stats != null;
     }
 
@@ -209,6 +268,34 @@ public class TrieBackedPartition implements Partition
                : new WithDroppedColumnsSource(partitionKey, columnMetadata, encodingStats, rowCountIncludingStatic, tombstoneCount, trie, metadata, droppedColumnsSource, materializeRows);
     }
 
+    /// Create a partition whose deletion and static-row presence are known, which saves probing the trie for them.
+    public static TrieBackedPartition create(DecoratedKey partitionKey,
+                                             EncodingStats encodingStats,
+                                             int rowCountIncludingStatic,
+                                             int tombstoneCount,
+                                             DeletionTime partitionLevelDeletion,
+                                             boolean hasDeletions,
+                                             boolean hasStaticRow,
+                                             DeletionAwareTrie<Object, TrieTombstoneMarker> trie,
+                                             TableMetadata metadata)
+    {
+        return new TrieBackedPartition(partitionKey, metadata.regularAndStaticColumns(), encodingStats, rowCountIncludingStatic, tombstoneCount,
+                                       partitionLevelDeletion, hasStaticRow, trie, metadata)
+        {
+            @Override
+            boolean materializeRows()
+            {
+                return true;
+            }
+
+            @Override
+            boolean buildsRowsInOneWalk()
+            {
+                return !hasDeletions;
+            }
+        };
+    }
+
     /// Identifies the root of a row in a partition trie: the row's liveness info, or for a row that only has
     /// deletions, its row level marker in the deletion branch. Null for any other position.
     public static Object rowMarker(Object live, TrieTombstoneMarker marker)
@@ -216,6 +303,93 @@ public class TrieBackedPartition implements Partition
         return live instanceof LivenessInfo ? live
                                             : marker != null && marker.hasLevelMarker(TrieTombstoneMarker.LevelMarker.ROW) ? marker
                                                                                                                            : null;
+    }
+
+    /// Decodes the clustering at `path[start, end)` of a partition trie, as found by [RowWalker].
+    public static Clustering<?> clusteringFromPath(ClusteringComparator comparator, byte[] path, int start, int end)
+    {
+        if (isExactStaticClusteringPath(path, start, end - start))
+            return Clustering.STATIC_CLUSTERING;
+        if (comparator.size() == 0)
+            return Clustering.EMPTY;
+        return comparator.clusteringFromByteComparable(ByteBufferAccessor.instance,
+                                                       ByteComparable.preencoded(BYTE_COMPARABLE_VERSION, path, start, end - start),
+                                                       BYTE_COMPARABLE_VERSION);
+    }
+
+    private static Object partitionOrRowMarker(Object live, TrieTombstoneMarker marker)
+    {
+        return isPartitionBoundary(live) ? live : rowMarker(live, marker);
+    }
+
+    /// Walks the rows of a trie that holds one partition (rooted at its partition marker) or several (e.g. the trie of
+    /// a memtable or sstable), in order. The rows are those [#rowsIncludingStatic] presents: the static row if it has
+    /// any content, and every row with liveness info or a row level deletion marker, including rows that only hold
+    /// deletions. Range tombstone bounds are not rows.
+    ///
+    /// Writers of sstables and index builds use this walk to number the rows of an sstable identically.
+    public static abstract class RowWalker
+    {
+        private DeletionAwareCursor.SwitchableLiveAndDeletionsMergeCursor<Object, TrieTombstoneMarker, Object> cursor;
+
+        /// Called at the start of each partition; `path[0, keyLength)` is its key, empty for a single partition trie.
+        protected abstract void onPartition(byte[] path, int keyLength);
+
+        /// Called for each row of the current partition; `path[rowStart, rowEnd)` is its clustering.
+        protected abstract void onRow(byte[] path, int rowStart, int rowEnd);
+
+        /// The trie of the row given to [#onRow], without covering deletions, as the row iterators present it.
+        protected DeletionAwareTrie<Object, TrieTombstoneMarker> rowTrie()
+        {
+            return cursor.deletionAwareTail(false);
+        }
+
+        public void walk(DeletionAwareTrie<Object, TrieTombstoneMarker> trie)
+        {
+            try (DeletionAwareCursor.SwitchableLiveAndDeletionsMergeCursor<Object, TrieTombstoneMarker, Object> c =
+                     trie.mergedCursorSwitchable(TrieBackedPartition::partitionOrRowMarker, Direction.FORWARD))
+            {
+                cursor = c;
+                TriePathReconstructor path = new TriePathReconstructor();
+                int keyLength = 0;
+                Object content = BasicCursor.content(c, c.encodedPosition());
+                while (true)
+                {
+                    if (content == null)
+                    {
+                        content = c.advanceToContent(path);
+                        if (content == null)
+                            return;
+                    }
+
+                    if (isPartitionBoundary(content))
+                    {
+                        keyLength = path.keyPos;
+                        onPartition(path.keyBytes, keyLength);
+                        content = null;
+                        continue;
+                    }
+
+                    onRow(path.keyBytes, keyLength, path.keyPos);
+                    long pos = c.skipTo(Cursor.positionForSkippingBranch(c.encodedPosition()));
+                    if (Cursor.isExhausted(pos))
+                        return;
+                    int depth = Cursor.depth(pos);
+                    if (depth > 0)
+                    {
+                        path.resetPathLength(depth - 1);
+                        path.addPathByte(Cursor.incomingTransition(pos));
+                    }
+                    else
+                        path.resetPathLength(0);
+                    content = BasicCursor.content(c, pos);
+                }
+            }
+            finally
+            {
+                cursor = null;
+            }
+        }
     }
 
     /// Implementation of an iterator over rows. Note that because the legacy containers store deleted rows as [Row]s
@@ -251,9 +425,26 @@ public class TrieBackedPartition implements Partition
         return TrieBackedRow.toBTreeRow(metadata, clustering, rowContent, cloner());
     }
 
+    /// Like [#toRow], with only the columns selected. Returns null if nothing of the row is left.
+    ///
+    /// @param filter what the selection and the dropped columns leave, or null to filter the row after it is built
+    private Row toFilteredRow(DeletionAwareTrie<Object, TrieTombstoneMarker> rowContent, Clustering<?> clustering, @Nullable ColumnFilter selection, @Nullable RowBuildingFilter filter)
+    {
+        if (filter == null || !materializeRows())
+            return toRow(rowContent, clustering).filter(selection, droppedColumnsSource());
+        Row row = TrieBackedRow.toBTreeRow(metadata, clustering, rowContent, cloner(), filter);
+        return row.isEmpty() ? null : row;
+    }
+
     /// Whether rows are presented as [BTreeRow]s rather than views of the trie. A consumer that walks a row more than
     /// once (e.g. a flush, which collects statistics and serializes) then walks the trie only once.
     boolean materializeRows()
+    {
+        return false;
+    }
+
+    /// Whether iterators can build the rows in one walk of the trie, which has no deletion branch then.
+    boolean buildsRowsInOneWalk()
     {
         return false;
     }
@@ -277,7 +468,9 @@ public class TrieBackedPartition implements Partition
                                        Row untypedRow)
     {
         TrieBackedRow row;
-        if (untypedRow instanceof TrieBackedRow && ((TrieBackedRow) untypedRow).usesColumnIdsOf(metadata))
+        if (untypedRow instanceof TrieBackedRow
+            && ((TrieBackedRow) untypedRow).usesColumnIdsOf(metadata)
+            && !((TrieBackedRow) untypedRow).hasOnDiskCellOrColumnMarkers())
             row = (TrieBackedRow) untypedRow;
         else
             row = TrieBackedRow.from(metadata, untypedRow);
@@ -584,8 +777,23 @@ public class TrieBackedPartition implements Partition
         if (selection != null && selection.fetchedColumns().statics.isEmpty())
             return Rows.EMPTY_STATIC_ROW;
 
-        Row row = staticRow().filter(selection, droppedColumnsSource());
+        if (staticRowTrie == null)
+            return Rows.EMPTY_STATIC_ROW;
+
+        RowBuildingFilter buildingFilter = mayFilterColumns(selection, droppedColumnsSource())
+                                           ? RowBuildingFilter.create(selection, droppedColumnsSource(), metadata.staticColumns())
+                                           : null;
+        Row row = toFilteredRow(staticRowTrie, Clustering.STATIC_CLUSTERING, selection, buildingFilter);
         return row == null ? Rows.EMPTY_STATIC_ROW : row;
+    }
+
+    /// Whether rows can have columns that are not selected or were dropped.
+    static boolean mayFilterColumns(ColumnFilter selection, TableMetadata droppedColumnsSource)
+    {
+        return !droppedColumnsSource.droppedColumns.isEmpty() ||
+               selection != null && (!selection.fetchesAllColumns(false) ||
+                                     !selection.fetchesAllColumns(true) ||
+                                     !selection.allFetchedColumnsAreQueried());
     }
 
     /// Implementation of [UnfilteredRowIterator] for this partition.
@@ -603,6 +811,8 @@ public class TrieBackedPartition implements Partition
         final ColumnFilter selection;
         final Row staticRow;
         final boolean mayFilterColumns;
+        @Nullable
+        final RowBuildingFilter buildingFilter;
 
         protected UnfilteredIterator(ColumnFilter selection, DeletionAwareTrie<Object, TrieTombstoneMarker> trie, Row staticRow, boolean reversed)
         {
@@ -610,17 +820,8 @@ public class TrieBackedPartition implements Partition
             this.selection = selection;
             this.staticRow = staticRow;
             this.reversed = reversed;
-            this.mayFilterColumns = !droppedColumnsSource().droppedColumns.isEmpty() ||
-                                    selection != null && (!selection.fetchesAllColumns(false) ||
-                                                          !selection.fetchesAllColumns(true) ||
-                                                          !selection.allFetchedColumnsAreQueried());
-        }
-
-        Row filter(Row row)
-        {
-            if (!mayFilterColumns || row == null)
-                return row;
-            return row.filter(selection, droppedColumnsSource());
+            this.mayFilterColumns = mayFilterColumns(selection, droppedColumnsSource());
+            this.buildingFilter = mayFilterColumns ? RowBuildingFilter.create(selection, droppedColumnsSource(), metadata.regularColumns()) : null;
         }
 
         @Override
@@ -630,7 +831,8 @@ public class TrieBackedPartition implements Partition
             if (content instanceof LivenessInfo)
             {
                 // Row.
-                return filter(toRow(tailTrie, getClustering(bytes, byteLength)));
+                Clustering<?> clustering = getClustering(bytes, byteLength);
+                return mayFilterColumns && tailTrie != null ? toFilteredRow(tailTrie, clustering, selection, buildingFilter) : toRow(tailTrie, clustering);
             }
             else
             {
@@ -699,14 +901,21 @@ public class TrieBackedPartition implements Partition
         if (bounds.length == 0)
             return UnfilteredRowIterators.noRowsIterator(metadata(), partitionKey, staticRow, partitionLevelDeletion(), reversed);
 
-        DeletionAwareTrie<Object, TrieTombstoneMarker> slicedTrie =
-            trie.intersect(TrieSet.ranges(BYTE_COMPARABLE_VERSION, bounds));
-        return new UnfilteredIterator(selection, slicedTrie, staticRow, reversed);
+        return unfilteredIterator(selection, trie.intersect(TrieSet.ranges(BYTE_COMPARABLE_VERSION, bounds)), staticRow, reversed);
+    }
+
+    private UnfilteredRowIterator unfilteredIterator(ColumnFilter selection, DeletionAwareTrie<Object, TrieTombstoneMarker> slicedTrie, Row staticRow, boolean reversed)
+    {
+        return buildsRowsInOneWalk()
+               ? new LiveRowIterator(metadata, partitionKey, selection, staticRow, stats, slicedTrie.cursor(Direction.fromBoolean(reversed)))
+               : new UnfilteredIterator(selection, slicedTrie, staticRow, reversed);
     }
 
     @Override
     public UnfilteredRowIterator unfilteredIterator(ColumnFilter selection, Slices slices, boolean reversed)
     {
+        if (slices == Slices.ALL && buildsRowsInOneWalk())
+            return unfilteredIterator(selection, trie, staticRow(selection), reversed);
         ByteComparable[] bounds = new ByteComparable[slices.size() * 2];
         int index = 0;
         for (Slice slice : slices)

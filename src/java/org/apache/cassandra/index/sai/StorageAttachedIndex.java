@@ -123,6 +123,8 @@ import org.apache.cassandra.io.sstable.SSTableFlushObserver;
 import org.apache.cassandra.io.sstable.SSTableWatcher;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.SSTableStreamRebuildState;
+import org.apache.cassandra.io.sstable.format.trie.TrieTableFormat;
+import org.apache.cassandra.io.sstable.format.trie.TrieTableReader;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.MessagingService;
@@ -469,6 +471,22 @@ public class StorageAttachedIndex implements Index
                                              baseCfs);
     }
 
+    private static boolean usesTrieSSTables(TableMetadata metadata)
+    {
+        if (DatabaseDescriptor.getSelectedSSTableFormat() instanceof TrieTableFormat)
+            return true;
+        ColumnFamilyStore cfs = Schema.instance.getColumnFamilyStoreInstance(metadata.id);
+        if (cfs != null)
+        {
+            for (SSTableReader sstable : cfs.getLiveSSTables())
+            {
+                if (sstable instanceof TrieTableReader)
+                    return true;
+            }
+        }
+        return false;
+    }
+
     /**
      * Rejects the creation of an index on vectors that SAI can't search: the elements, keys or values of a collection
      * of vectors ({@link #VECTOR_ELEMENTS_ERROR}), and vectors whose elements aren't floats
@@ -582,6 +600,13 @@ public class StorageAttachedIndex implements Index
         if (target == null)
         {
             throw new InvalidRequestException("Failed to retrieve target column for: " + targetColumn);
+        }
+
+        Version version = Version.current(metadata.keyspace).forTable(metadata, Collections.emptyList(), Collections::emptyList);
+        if (!version.onOrAfter(Version.BA) && usesTrieSSTables(metadata))
+        {
+            throw new InvalidRequestException("Storage-attached index version " + version +
+                                              " does not support the trie SSTable format");
         }
 
         // Check for duplicate indexes considering both target and analyzer configuration

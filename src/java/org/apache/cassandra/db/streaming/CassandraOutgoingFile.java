@@ -41,6 +41,7 @@ import org.apache.cassandra.io.sstable.Component;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.Version;
 import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
+import org.apache.cassandra.io.sstable.format.trie.TrieTableReader;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.DseCompat;
 import org.apache.cassandra.net.MessagingService;
@@ -65,7 +66,9 @@ public class CassandraOutgoingFile implements OutgoingStream
     private final Ref<? extends SSTableReader> ref;
     private final long estimatedKeys;
     private final List<SSTableReader.PartitionPositionBounds> sections;
+    private final List<Range<Token>> normalizedRanges;
     private final String filename;
+    private final boolean peerSupportsTrieTables;
     private final boolean shouldStreamEntireSSTable;
     private final StreamOperation operation;
     private final BtiDaReceiver receiver;
@@ -78,15 +81,16 @@ public class CassandraOutgoingFile implements OutgoingStream
                                  List<SSTableReader.PartitionPositionBounds> sections, List<Range<Token>> normalizedRanges,
                                  long estimatedKeys)
     {
-        this(operation, ref, sections, normalizedRanges, estimatedKeys, BtiDaReceiver.ENTIRE);
+        this(operation, ref, sections, normalizedRanges, estimatedKeys, BtiDaReceiver.ENTIRE, true);
     }
 
     /**
      * @param receiver what the peer reads of bti sstables of major version "d"
+     * @param peerSupportsTrieTables whether the peer reads trie sstables
      */
     public CassandraOutgoingFile(StreamOperation operation, Ref<? extends SSTableReader> ref,
                                  List<SSTableReader.PartitionPositionBounds> sections, List<Range<Token>> normalizedRanges,
-                                 long estimatedKeys, BtiDaReceiver receiver)
+                                 long estimatedKeys, BtiDaReceiver receiver, boolean peerSupportsTrieTables)
     {
         Preconditions.checkNotNull(ref.get());
         Range.assertNormalized(normalizedRanges);
@@ -95,6 +99,8 @@ public class CassandraOutgoingFile implements OutgoingStream
         this.ref = ref;
         this.estimatedKeys = estimatedKeys;
         this.sections = sections;
+        this.normalizedRanges = normalizedRanges;
+        this.peerSupportsTrieTables = peerSupportsTrieTables;
 
         SSTableReader sstable = ref.get();
 
@@ -202,6 +208,36 @@ public class CassandraOutgoingFile implements OutgoingStream
     {
         SSTableReader sstable = ref.get();
 
+        // The way the sstable is sent was decided, and announced to the peer, when the stream was planned.
+        if (sstable.supportsTrieAccess() && shouldStreamEntireSSTable && !MessagingService.supportsTrieReads(version))
+            throw new IOException(String.format("Cannot stream entire trie sstable %s to %s, whose messaging version %d does not read trie sstables",
+                                                filename, session.peer, version));
+        if (sstable.supportsTrieAccess() && !shouldStreamEntireSSTable)
+        {
+            // The counter cells of an sstable are changed when they are streamed.
+            if (peerSupportsTrieTables && MessagingService.supportsTrieReads(version) && !sstable.metadata().isCounter())
+            {
+                CassandraStreamHeader partitionsHeader = CassandraStreamHeader.builder()
+                                                                              .withSSTableVersion(sstable.descriptor.version)
+                                                                              .withSSTableLevel(header.sstableLevel)
+                                                                              .withEstimatedKeys(estimatedKeys)
+                                                                              .withSections(sections)
+                                                                              .withSerializationHeader(header.serializationHeader)
+                                                                              .withFirstKey(sstable.getFirst())
+                                                                              .withTableId(header.tableId)
+                                                                              .build();
+                new TrieTableStreamWriter((TrieTableReader) sstable, partitionsHeader, normalizedRanges, session).write(out, version);
+                return;
+            }
+            TrieTableLegacyStreamWriter writer = new TrieTableLegacyStreamWriter((TrieTableReader) sstable,
+                                                                                 normalizedRanges,
+                                                                                 operation,
+                                                                                 estimatedKeys,
+                                                                                 session);
+            writer.write(out, version);
+            return;
+        }
+
         if (shouldStreamEntireSSTable)
         {
             // Acquire lock to avoid concurrent sstable component mutation because of stats update or index summary
@@ -254,7 +290,8 @@ public class CassandraOutgoingFile implements OutgoingStream
         if (!DatabaseDescriptor.streamEntireSSTables() ||
             ref.get().getSSTableMetadata().hasLegacyCounterShards ||
             ref.get().descriptor.version.hasOldBfFormat() ||
-            DseCompat.writesForDse51())
+            DseCompat.writesForDse51() ||
+            (ref.get().supportsTrieAccess() && !peerSupportsTrieTables))
             return false;
 
         // an sstable of a version newer than the one written is streamed by partitions, so the receiver writes the

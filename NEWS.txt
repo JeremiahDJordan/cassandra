@@ -338,10 +338,12 @@ New features
       CRC.db by that chance, which is 1.0 by default, and fail with a CorruptSSTableException if it is damaged, as they
       do for compressed data. Compactions, which used to copy damaged values, do the same. ALTER TABLE ... WITH
       crc_check_chance = 0 turns it off. nodetool scrub still reads uncompressed data without these checksums, to keep
-      all that it can read of a damaged SSTable. SSTables written from now on have a checksum for every 4KiB instead of
-      every 64KiB. Of older SSTables only those read in 64KiB chunks, which have large partitions, are checked, until
-      they are rewritten by a compaction or nodetool upgradesstables -a. Data that is memory-mapped (disk_access_mode:
-      mmap) and SSTables without CRC.db are not checked.
+      all that it can read of a damaged SSTable, except for `trie` SSTables, of which it leaves out the partitions in
+      the damaged 4KiB and, if Data.db was truncated, those in the last 4KiB that is not complete. SSTables written from
+      now on have a checksum for every 4KiB instead of every 64KiB. Of older SSTables only those read in 64KiB chunks,
+      which have large partitions, are checked, until they are rewritten by a compaction or nodetool upgradesstables -a.
+      Data that is memory-mapped (disk_access_mode: mmap) and SSTables without CRC.db are not checked. Reads of trie
+      SSTables whose checksums were checked skip other checks of each cell.
     - Compaction threads run at a lower priority than the threads serving requests again, as they did before Apache
       Cassandra 4.1, so that requests take precedence when the CPUs are busy. This covers compactions, repair
       validations, materialized view builds, cache cleanups and secondary index builds. The new cassandra.yaml setting
@@ -399,6 +401,37 @@ New features
       (skip-list) or the shard's write lock (trie), so that the writes of one partition or shard don't wait for each
       other's graph inserts. With either setting, a write that adds a row to a vector that a write of another
       partition is adding returns only once ANN searches find that vector.
+    - An opt-in trie SSTable format (`trie`, version `aa`) is available when `storage_compatibility_mode: NONE`. Older
+      releases and nodes in any other storage compatibility mode cannot read `trie` SSTables. Before a rollback, select
+      `bti` or `big` and rewrite them with `nodetool upgradesstables -a`. A `trie` SSTable keeps its partitions in
+      `Data.db` and their index in `Partitions.db`, which is encrypted if the table's compression includes encryption.
+      Storage-attached indexes on `trie` SSTables need index version `ba` or later. Creating an index at version `aa` is
+      refused, and so is selecting `trie` while `cassandra.sai.latest.version` is `aa`. Nodes in a storage compatibility
+      mode other than `NONE` refuse whole `trie` SSTables in streams, so select `trie` only once every node runs with
+      `storage_compatibility_mode: NONE`. A node that writes `trie` SSTables writes the partitions it receives from
+      peers that do not send whole `trie` SSTables in the `trie` format as well. If only some ranges of a `trie` SSTable
+      are streamed to a peer that accepts `trie` SSTables, its partitions are sent as they are, unless they take more
+      than 4 MiB, their checksums are missing or the table has counters. Scrub finds the partitions of a `trie` SSTable
+      from `Data.db` alone and skips those that are damaged or whose key is not after the previous partition's. The
+      offline scrubber (`sstablescrub`) also scrubs a `trie` SSTable whose `Partitions.db` is missing or cannot be read,
+      on which the other offline tools fail. If the footer of `Partitions.db` cannot be read, the scrub takes the
+      columns of the SSTable to be numbered as in the current table, which is only right if no column was added or
+      dropped since the SSTable was written. Scrub checks the structure of the partitions, and leaves out those that
+      cannot be read reliably. What is only wrong in the summaries that an SSTable has of its partitions is written
+      anew. nodetool verify checks the digest of a `trie` SSTable, the footer of `Partitions.db`, the statistics, the
+      Bloom filter and the storage-attached indexes, and with -e, or if the SSTable has no digest, also the index in
+      `Partitions.db` and the checksums of all the data. Only with -e -v (--validate-all-rows) does it check the
+      structure and the content of the partitions, and that the summaries of the partitions and the statistics of the
+      SSTable are right. `trie` SSTables from outside of the cluster are checked in the same way, and refused if they
+      are malformed, by nodetool import, by sstableloader before it streams them, and by the nodes that receive a bulk
+      load. -Dcassandra.sstable.trie.verify_external_paths=false skips that, for sstableloader if it is set there.
+      nodetool import skips it with --no-verify or --quick, and always does it with -e. The disk_failure_policy does not
+      apply to a refused bulk load, and SSTables that are streamed between nodes for other reasons are not checked in
+      this way. nodetool verify with -e checks all the checksums of the data, whatever the table's `crc_check_chance`
+      is, also if it is memory-mapped. So does scrub. The checksums of a `trie` SSTable without compression are in its
+      `CRC.db`. If that is missing or has too few checksums, nodetool verify with -e fails, and SSTables from outside of
+      the cluster are refused. Scrub and such streams of only some ranges log a warning then, and can keep damaged values.
+      Compactions follow `crc_check_chance`.
 
 Upgrading
 ---------

@@ -110,6 +110,7 @@ public class CassandraEntireSSTableStreamReader implements IStreamReader
             throw new IOException("Table " + tableId + " was dropped during streaming");
         }
         refuseWhatDseDoesNotRead();
+        refuseIncompatibleTrieTable();
 
         ComponentManifest manifest = header.componentManifest;
         long totalSize = manifest.totalSize();
@@ -275,6 +276,17 @@ public class CassandraEntireSSTableStreamReader implements IStreamReader
                       " does not read";
         throw new IOException(DseCompatRefusals.refuse(what, DseCompatRefusals.Reason.ROLLBACK_UNREADABLE, found) +
                               "; set stream_entire_sstables: false on the nodes outside the mode");
+    }
+
+    private void refuseIncompatibleTrieTable() throws IOException
+    {
+        if (header.version.format.supportsTrieAccess()
+            && StorageCompatibilityMode.onDisk() != StorageCompatibilityMode.NONE)
+        {
+            throw new IOException("Cannot receive entire-sstable stream of trie format (" + header.version.toFormatAndVersionString()
+                                  + ") from " + session.peer + " while storage_compatibility_mode is " + StorageCompatibilityMode.onDisk()
+                                  + "; trie format requires storage_compatibility_mode=NONE");
+        }
     }
 
     private File getDataDir(ColumnFamilyStore cfs, long totalSize) throws IOException

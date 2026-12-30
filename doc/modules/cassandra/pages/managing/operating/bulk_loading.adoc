@@ -409,7 +409,10 @@ The following options are supported:
     Don't invalidate the row cache when importing
 
 -e, --extended-verify
-    Run an extended verify, verifying all values in the new SSTables
+    Run an extended verify, verifying all values in the new SSTables. For
+    trie SSTables, that is done by default unless
+    -Dcassandra.sstable.trie.verify_external_paths=false is set, which
+    this option overrides
 
 -h <host>, --host <host>
     Node hostname or ip address

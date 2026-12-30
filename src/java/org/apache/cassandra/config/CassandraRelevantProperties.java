@@ -1194,6 +1194,12 @@ public enum CassandraRelevantProperties
     SSTABLE_COMPRESSION_SELECTOR_CLASS("cassandra.sstable.compression.selector.class", DefaultCompressionSelector.class.getName()),
     SSTABLE_FORMAT_DEFAULT("cassandra.sstable.format.default"),
     SSTABLE_FORMAT_STREAM_NEW_CHECKSUMS("cassandra.sstable.format.stream_new_checksums", "false"),
+    /**
+     * Whether to check the structure and the content of the partitions of trie sstables that come from outside of the
+     * cluster, by nodetool import or a bulk load. sstableloader and the nodes it streams to each check them, as this is set
+     * for each. Imports without verification do not check them, and nodetool import -e always does.
+     */
+    SSTABLE_TRIE_VERIFY_EXTERNAL_PATHS("cassandra.sstable.trie.verify_external_paths", "true"),
 
     // in OSS, when UUID based SSTable generation identifiers are enabled, they use TimeUUID
     // though, for CNDB we want to use ULID - this property allows for that
@@ -1391,6 +1397,12 @@ public enum CassandraRelevantProperties
      * Whether to use fair locking for TrieMemtable shard locks. Defaults to false.
      */
     TRIE_MEMTABLE_SHARD_LOCK_FAIRNESS("cassandra.trie.memtable.shard.lock.fairness", "false"),
+
+    /**
+     * The size in bytes up to which the cells of a non-frozen collection or user type are written together in sstables of
+     * the trie format. 0 writes each cell on its own.
+     */
+    TRIE_SSTABLE_MAX_PACKED_CELLS_SIZE("cassandra.sstable.trie.max_packed_cells_size", "16384"),
 
     TRIGGERS_DIR("cassandra.triggers_dir"),
     TRUNCATE_BALLOT_METADATA("cassandra.truncate_ballot_metadata"),

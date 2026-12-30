@@ -91,6 +91,7 @@ import org.apache.cassandra.io.sstable.SSTableFlushObserver;
 import org.apache.cassandra.io.sstable.SSTableWatcher;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.sstable.format.trie.TrieTableFormat;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.notifications.INotification;
 import org.apache.cassandra.notifications.INotificationConsumer;
@@ -487,6 +488,9 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
         // The version is decided for the indexes written, which a concurrent CREATE or DROP INDEX can't change.
         Set<StorageAttachedIndex> indexes = getIndexes();
         IndexDescriptor indexDescriptor = IndexDescriptor.empty(descriptor, tableMetadata.comparator, currentVersion(indexes).forNewComponents());
+        Version version = indexDescriptor.versionForNewComponents();
+        if (descriptor.getFormat() instanceof TrieTableFormat && version == Version.AA)
+            throw new UnsupportedOperationException("Storage-attached index version " + version + " does not support the trie SSTable format");
         try
         {
             return new StorageAttachedIndexWriter(indexDescriptor, tableMetadata, indexes, tracker, keyCount, baseCfs.metric);

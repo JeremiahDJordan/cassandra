@@ -20,6 +20,7 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
+import java.util.function.Predicate;
 
 import javax.annotation.Nullable;
 
@@ -280,6 +281,49 @@ implements DeletionAwareTrie<T, D>
             return branch != null ? branch : RangeCursor.empty(Direction.FORWARD, cursor.byteComparableVersion());
         }
 
+        /// Transfers ownership of the open cursor repositioned at depth 0 for a forward walk, or `null` if unavailable.
+        @Nullable
+        public DeletionAwareCursor<T, D> claimForwardCursor()
+        {
+            OnDiskDeletionAwareCursor<T, D> c = this.cursor;
+            if (c == null)
+                return null;
+            this.cursor = null;
+            try
+            {
+                c.resetAsTailInPlace();
+                return c;
+            }
+            catch (Throwable t)
+            {
+                c.close();
+                throw t;
+            }
+        }
+
+        /// Transfers ownership of the open cursor repositioned at depth 0 for a raw-payload forward walk, or `null`
+        /// if unavailable. Each visited node's content is returned as a [ByteBuffer] slice of its raw payload, which
+        /// must not be longer than `maxPayloadLength`.
+        @Nullable
+        @SuppressWarnings("unchecked")
+        public OnDiskCursor<ByteBuffer> claimRawForwardCursor(int maxPayloadLength)
+        {
+            OnDiskDeletionAwareCursor<T, D> c = this.cursor;
+            if (c == null)
+                return null;
+            this.cursor = null;
+            try
+            {
+                c.resetAsRawTailInPlace(maxPayloadLength);
+                return (OnDiskCursor<ByteBuffer>) (OnDiskCursor<?>) c;
+            }
+            catch (Throwable t)
+            {
+                c.close();
+                throw t;
+            }
+        }
+
         @Override
         public void close()
         {
@@ -290,6 +334,22 @@ implements DeletionAwareTrie<T, D>
                 c.close();
             }
         }
+    }
+
+    /// The position of the root of `tail` if it is a branch of an on-disk trie as it was written, as a walk of that trie
+    /// gives for the branches that are fully inside its bounds, or -1.
+    public static long rootOfTail(DeletionAwareTrie<?, ?> tail)
+    {
+        return tail instanceof OnDiskDeletionAwareCursor.OnDiskTailTrie
+               ? ((OnDiskDeletionAwareCursor.OnDiskTailTrie<?, ?>) tail).rootNodePosition()
+               : -1;
+    }
+
+    /// Opens a cursor at the root of this trie, which cannot be empty.
+    public PositionedTail<T, D> openAtRoot()
+    {
+        OnDiskDeletionAwareCursor<T, D> cursor = (OnDiskDeletionAwareCursor<T, D>) makeCursor(Direction.FORWARD);
+        return new PositionedTail<>(cursor.snapshotTailTrieWithContent(), cursor.content(), cursor);
     }
 
     /// Goes through tries that are in the same file, by the positions of their roots.
@@ -333,6 +393,12 @@ implements DeletionAwareTrie<T, D>
             return cursor.content();
         }
 
+        /// See [OnDiskCursor#currentNodeChildrenEnd].
+        public long rootChildrenEnd()
+        {
+            return cursor.currentNodeChildrenEnd();
+        }
+
         /// The live content at `path` in the current trie, or null. This moves away from the root, so only
         /// [#moveTo] can be called next.
         @Nullable
@@ -345,6 +411,41 @@ implements DeletionAwareTrie<T, D>
         public DeletionAwareTrie<T, D> trie()
         {
             return cursor.snapshotTailTrieWithContent();
+        }
+
+        /// Like [#trie], but the first forward walk of the returned trie uses the cursor of this reader. It must be over
+        /// before this reader moves on or is closed, and nothing can be read through this reader until then. `deletedBy` tells
+        /// what [DeletionAwareCursor#isDeletedBy] gives in that walk.
+        public DeletionAwareTrie<T, D> trieForWalk(Predicate<RangeState<?>> deletedBy)
+        {
+            OnDiskDeletionAwareCursor<T, D> walk = cursor;
+            walk.startWalk(deletedBy);
+            DeletionAwareTrie<T, D> trie = walk.snapshotTailTrieWithContent();
+            return new DeletionAwareTrie<>()
+            {
+                private boolean walked;
+
+                @Override
+                public DeletionAwareCursor<T, D> makeCursor(Direction direction)
+                {
+                    if (walked || !direction.isForward())
+                        return trie.cursor(direction);
+                    walked = true;
+                    return walk;
+                }
+
+                @Override
+                public boolean hasDeletionBranchAtRoot()
+                {
+                    return trie.hasDeletionBranchAtRoot();
+                }
+
+                @Override
+                public D deletionAtRoot()
+                {
+                    return trie.deletionAtRoot();
+                }
+            };
         }
 
         @Override

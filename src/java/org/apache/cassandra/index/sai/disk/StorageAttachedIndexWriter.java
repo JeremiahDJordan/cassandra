@@ -48,6 +48,7 @@ import org.apache.cassandra.index.sai.disk.format.IndexComponents;
 import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
 import org.apache.cassandra.index.sai.disk.format.OnDiskFormat;
 import org.apache.cassandra.index.sai.disk.format.Version;
+import org.apache.cassandra.index.sai.disk.v1.MemtableIndexWriter;
 import org.apache.cassandra.index.sai.memory.RowMapping;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.io.sstable.Component;
@@ -68,6 +69,7 @@ public class StorageAttachedIndexWriter implements SSTableFlushObserver
     private static final Logger logger = LoggerFactory.getLogger(MethodHandles.lookup().lookupClass());
 
     private final IndexDescriptor indexDescriptor;
+    private final Version version;
     private final PrimaryKey.Factory primaryKeyFactory;
     private final Collection<StorageAttachedIndex> indices;
     private final Collection<PerIndexWriter> perIndexWriters;
@@ -133,7 +135,7 @@ public class StorageAttachedIndexWriter implements SSTableFlushObserver
         this.existingRowIds = existingRowIds;
         // The version of the existing per-sstable components, if any, or that of new components (see
         // IndexDescriptor#versionForNewComponents).
-        Version version = indexDescriptor.versionForNewComponents();
+        this.version = indexDescriptor.versionForNewComponents();
         OnDiskFormat onDiskFormat = version.onDiskFormat();
         this.skipRowsWithoutLiveData = version.isApache();
         this.hasClustering = tableMetadata.hasClustering();
@@ -210,6 +212,53 @@ public class StorageAttachedIndexWriter implements SSTableFlushObserver
         catch (Throwable t)
         {
             logger.error(indexDescriptor.logMessage("Failed to record a row during an index build"), t);
+            abort(t, true);
+            // fail compaction task or index build task if SAI failed
+            throw Throwables.unchecked(t);
+        }
+    }
+
+    /**
+     * @return the version of the components this writer writes
+     */
+    public Version version()
+    {
+        return version;
+    }
+
+    /**
+     * Flushes of memtable indexes only need the primary keys of the rows written, to map them to row ids.
+     */
+    @Override
+    public boolean acceptsPrimaryKeyOnlyNotifications()
+    {
+        if (opType != OperationType.FLUSH)
+            return false;
+
+        for (PerIndexWriter w : perIndexWriters)
+        {
+            if (!(w instanceof MemtableIndexWriter))
+                return false;
+        }
+        return true;
+    }
+
+    @Override
+    public void addPrimaryKey(DecoratedKey key, Clustering<?> clustering)
+    {
+        if (aborted) return;
+
+        try
+        {
+            long now = Clock.Global.nanoTime();
+            PrimaryKey primaryKey = primaryKeyFactory.create(key, clustering);
+            perSSTableWriter.nextRow(primaryKey);
+            rowMapping.add(primaryKey, sstableRowId++);
+            totalTimeSpent += (Clock.Global.nanoTime() - now);
+        }
+        catch (Throwable t)
+        {
+            logger.error(indexDescriptor.logMessage("Failed to record a primary key during an index build"), t);
             abort(t, true);
             // fail compaction task or index build task if SAI failed
             throw Throwables.unchecked(t);

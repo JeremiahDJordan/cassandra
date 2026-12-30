@@ -82,7 +82,7 @@ public class BtiTableReaderLoadingBuilder extends SortedTableReaderLoadingBuilde
         checkNotNull(statsMetadata);
 
         try (CompressionMetadata compressionMetadata = CompressionInfoComponent.maybeLoad(descriptor, components, statsMetadata.zeroCopyMetadata);
-             CompressionMetadata indexEncryptionMetadata = indexEncryptionMetadata(compressionMetadata);
+             CompressionMetadata indexEncryptionMetadata = indexEncryptionMetadata(descriptor, compressionMetadata);
              PartitionIndex index = PartitionIndex.load(partitionIndexFileBuilder(indexEncryptionMetadata),
                                                         tableMetadataRef.getLocal().partitioner,
                                                         false,
@@ -147,7 +147,7 @@ public class BtiTableReaderLoadingBuilder extends SortedTableReaderLoadingBuilde
             }
 
             try (CompressionMetadata compressionMetadata = CompressionInfoComponent.maybeLoad(descriptor, components, statsComponent.statsMetadata().zeroCopyMetadata);
-                 CompressionMetadata indexEncryptionMetadata = indexEncryptionMetadata(compressionMetadata))
+                 CompressionMetadata indexEncryptionMetadata = indexEncryptionMetadata(descriptor, compressionMetadata))
             {
                 builder.setDataFile(dataFileBuilder(builder.getStatsMetadata())
                                     .withCompressionMetadata(compressionMetadata)
@@ -226,7 +226,7 @@ public class BtiTableReaderLoadingBuilder extends SortedTableReaderLoadingBuilde
      * encrypted
      */
     @Nullable
-    private CompressionMetadata indexEncryptionMetadata(@Nullable CompressionMetadata compressionMetadata)
+    public static CompressionMetadata indexEncryptionMetadata(Descriptor descriptor, @Nullable CompressionMetadata compressionMetadata)
     {
         if (compressionMetadata == null || !descriptor.version.indicesAreEncrypted())
             return null;

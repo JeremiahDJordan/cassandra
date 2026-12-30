@@ -91,6 +91,15 @@ public interface SSTableFormat<R extends SSTableReader, W extends SSTableWriter>
     KeyCacheValueSerializer<R, ?> getKeyCacheValueSerializer();
 
     /**
+     * Whether the sstables of this format hold their partitions as tries, which their readers give access to and
+     * their writers can be given directly.
+     */
+    default boolean supportsTrieAccess()
+    {
+        return false;
+    }
+
+    /**
      * Returns a new scrubber for an sstable. Note that the transaction must contain only one reader
      * and the reader must match the provided cfs.
      */

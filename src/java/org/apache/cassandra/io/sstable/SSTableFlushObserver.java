@@ -17,6 +17,7 @@
  */
 package org.apache.cassandra.io.sstable;
 
+import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.Unfiltered;
@@ -61,6 +62,27 @@ public interface SSTableFlushObserver
      * @param unfiltered the unfiltered being written to the SSTable
      */
     void nextUnfilteredCluster(Unfiltered unfiltered);
+
+    /**
+     * Whether this observer can be given only the primary keys of the rows written, through
+     * {@link #addPrimaryKey(DecoratedKey, Clustering)}, instead of the rows themselves.
+     */
+    default boolean acceptsPrimaryKeyOnlyNotifications()
+    {
+        return false;
+    }
+
+    /**
+     * Called instead of {@link #staticRow(Row)} and {@link #nextUnfilteredCluster(Unfiltered)} for each row written,
+     * static row first, when {@link #acceptsPrimaryKeyOnlyNotifications()} is true.
+     *
+     * @param key        the key of the current partition, as given to {@link #startPartition(DecoratedKey, long, long)}
+     * @param clustering the clustering of the row
+     */
+    default void addPrimaryKey(DecoratedKey key, Clustering<?> clustering)
+    {
+        throw new UnsupportedOperationException();
+    }
 
     /**
      * Called when all data is written to the file and it's ready to be finished up.

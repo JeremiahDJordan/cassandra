@@ -57,6 +57,7 @@ import org.apache.cassandra.io.sstable.format.SSTableFormat.Components;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.big.BigFormat;
 import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
+import org.apache.cassandra.io.sstable.format.trie.TrieTableFormat;
 import org.apache.cassandra.schema.CompressionParams;
 import org.apache.cassandra.schema.SchemaTestUtil;
 import org.apache.cassandra.utils.ByteBufferUtil;
@@ -87,7 +88,7 @@ public class AdaptiveChunkLengthTest extends CQLTester
     @Parameterized.Parameters(name = "{0}")
     public static Collection<Object[]> formats()
     {
-        return Arrays.asList(new Object[]{ BigFormat.NAME }, new Object[]{ BtiFormat.NAME });
+        return Arrays.asList(new Object[]{ BigFormat.NAME }, new Object[]{ BtiFormat.NAME }, new Object[]{ TrieTableFormat.NAME });
     }
 
     @AfterClass

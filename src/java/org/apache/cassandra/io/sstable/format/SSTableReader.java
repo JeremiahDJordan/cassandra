@@ -103,6 +103,7 @@ import org.apache.cassandra.io.util.RandomAccessReader;
 import org.apache.cassandra.io.util.ReadPattern;
 import org.apache.cassandra.io.util.SliceDescriptor;
 import org.apache.cassandra.metrics.RestorableMeter;
+import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.TableMetadataRef;
 import org.apache.cassandra.service.ActiveRepairService;
@@ -785,6 +786,15 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
     }
 
     /**
+     * Returns a reader of the cells that rows of this sstable have in the given simple column. It is cheaper than
+     * {@link #rowIterator} if only that column is needed, and if it is used for many rows.
+     */
+    public CellReader cellReader(ColumnMetadata column)
+    {
+        return new CellReader.OfRows(this, column);
+    }
+
+    /**
      * This method is expected to close the components which occupy memory but are not needed when we just want to
      * stream the components (for example, when SSTable is opened with SSTableLoader). The method should call
      * {@link #closeInternalComponent(AutoCloseable)} for each such component. Leaving the implementation empty is
@@ -1376,6 +1386,14 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
     public boolean isRepaired()
     {
         return sstableMetadata.repairedAt != ActiveRepairService.UNREPAIRED_SSTABLE;
+    }
+
+    /**
+     * Whether this sstable holds its partitions as tries, see {@link SSTableFormat#supportsTrieAccess()}.
+     */
+    public boolean supportsTrieAccess()
+    {
+        return descriptor.getFormat().supportsTrieAccess();
     }
 
     /**

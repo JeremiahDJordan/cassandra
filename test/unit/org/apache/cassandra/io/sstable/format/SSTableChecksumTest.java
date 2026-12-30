@@ -46,6 +46,7 @@ import org.apache.cassandra.io.sstable.IVerifier;
 import org.apache.cassandra.io.sstable.format.SSTableFormat.Components;
 import org.apache.cassandra.io.sstable.format.big.BigFormat;
 import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
+import org.apache.cassandra.io.sstable.format.trie.TrieTableFormat;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.ReadPattern;
 import org.apache.cassandra.io.util.Rebufferer;
@@ -81,7 +82,9 @@ public class SSTableChecksumTest extends CQLTester
     {
         return Arrays.asList(new Object[]{ BigFormat.NAME, "{'enabled': false}" },
                              new Object[]{ BtiFormat.NAME, "{'enabled': false}" },
-                             new Object[]{ BtiFormat.NAME, "{'class': 'NoopCompressor'}" });
+                             new Object[]{ BtiFormat.NAME, "{'class': 'NoopCompressor'}" },
+                             new Object[]{ TrieTableFormat.NAME, "{'enabled': false}" },
+                             new Object[]{ TrieTableFormat.NAME, "{'class': 'NoopCompressor'}" });
     }
 
     @AfterClass
