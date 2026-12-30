@@ -19,6 +19,7 @@ import java.util.Arrays;
 import javax.annotation.Nullable;
 
 import com.carrotsearch.hppc.sorting.IndirectSort;
+import org.apache.cassandra.index.json.pattern.StringPattern;
 import org.apache.cassandra.utils.ObjectSizes;
 import org.apache.lucene.util.SmallFloat;
 
@@ -36,64 +37,52 @@ public final class TextDocument
         /** Linear looks allowed before sorting the words. */
         private static final int MAX_LOOKS = 16;
 
-        private final byte[][] words;
+        private final byte[] bytes;
+        private final int[] offsets;
         private final int[] hashes;
         private final int[] frequencies;
         private final byte encodedLength;
-        private volatile Sorted sorted;
+        /** The places of the words in the order of their bytes. */
+        private volatile int[] sorted;
         private int looks;
 
         /**
-         * @param words the different words of the text in any order, at least one; the arrays are kept
+         * @param bytes of the different words of the text in any order, at least one; the arrays are kept
+         * @param offsets where each word begins, and where the last one ends
          * @param hashes as {@link MemoryText#hash} gives them for the path
          * @param length without the words that share the place of another one
          */
-        Text(byte[][] words, int[] hashes, int[] frequencies, int length)
+        Text(byte[] bytes, int[] offsets, int[] hashes, int[] frequencies, int length)
         {
-            this.words = words;
+            this.bytes = bytes;
+            this.offsets = offsets;
             this.hashes = hashes;
             this.frequencies = frequencies;
             this.encodedLength = SmallFloat.intToByte4(length);
         }
 
-        /**
-         * The words in the order of their bytes, with their frequencies.
-         */
-        private static final class Sorted
+        private int[] sorted()
         {
-            private final byte[][] words;
-            private final int[] frequencies;
-
-            private Sorted(Text text)
-            {
-                int[] order = IndirectSort.mergesort(0, text.words.length, (a, b) -> Arrays.compareUnsigned(text.words[a], text.words[b]));
-                words = new byte[order.length][];
-                frequencies = new int[order.length];
-                for (int i = 0; i < order.length; i++)
-                {
-                    words[i] = text.words[order[i]];
-                    frequencies[i] = text.frequencies[order[i]];
-                }
-            }
-        }
-
-        private Sorted sorted()
-        {
-            Sorted result = sorted;
+            int[] result = sorted;
             if (result == null)
             {
-                result = new Sorted(this);
+                result = IndirectSort.mergesort(0, size(), (a, b) -> Arrays.compareUnsigned(bytes, offsets[a], offsets[a + 1], bytes, offsets[b], offsets[b + 1]));
                 sorted = result;
             }
             return result;
         }
 
         /**
-         * @return the different words, each at the place where {@link #hashes} and {@link #frequencies} have its hash and frequency
+         * @return the bytes of all words, each from its place in {@link #offsets} to the next one
          */
-        byte[][] unsorted()
+        byte[] bytes()
         {
-            return words;
+            return bytes;
+        }
+
+        int[] offsets()
+        {
+            return offsets;
         }
 
         int[] hashes()
@@ -106,12 +95,25 @@ public final class TextDocument
             return frequencies;
         }
 
-        private long bytes()
+        /**
+         * @param i the place of the word in {@link #hashes} and {@link #frequencies}
+         */
+        boolean matches(int i, StringPattern pattern)
         {
-            long bytes = 0;
-            for (byte[] word : words)
-                bytes += ObjectSizes.sizeOfArray(word);
-            return bytes + ObjectSizes.sizeOfReferenceArray(words.length) + ObjectSizes.sizeOfArray(hashes) + ObjectSizes.sizeOfArray(frequencies);
+            return pattern.matches(bytes, offsets[i], offsets[i + 1]);
+        }
+
+        /**
+         * @param i as in {@link #matches}
+         */
+        byte[] unsorted(int i)
+        {
+            return Arrays.copyOfRange(bytes, offsets[i], offsets[i + 1]);
+        }
+
+        private long memory()
+        {
+            return ObjectSizes.sizeOfArray(bytes) + ObjectSizes.sizeOfArray(offsets) + ObjectSizes.sizeOfArray(hashes) + ObjectSizes.sizeOfArray(frequencies);
         }
 
         /**
@@ -119,7 +121,7 @@ public final class TextDocument
          */
         public int size()
         {
-            return words.length;
+            return hashes.length;
         }
 
         /**
@@ -127,12 +129,12 @@ public final class TextDocument
          */
         public byte[] word(int i)
         {
-            return sorted().words[i];
+            return unsorted(sorted()[i]);
         }
 
         public int frequency(int i)
         {
-            return sorted().frequencies[i];
+            return frequencies[sorted()[i]];
         }
 
         /**
@@ -142,16 +144,29 @@ public final class TextDocument
         {
             if (sorted == null && looks++ < MAX_LOOKS)
             {
-                for (int i = 0; i < words.length; i++)
+                for (int i = 0; i < hashes.length; i++)
                 {
-                    if (Arrays.equals(word, words[i]))
+                    if (Arrays.equals(bytes, offsets[i], offsets[i + 1], word, 0, word.length))
                         return frequencies[i];
                 }
                 return 0;
             }
-            Sorted all = sorted();
-            int i = Arrays.binarySearch(all.words, word, Arrays::compareUnsigned);
-            return i < 0 ? 0 : all.frequencies[i];
+            int[] order = sorted();
+            int from = 0;
+            int to = order.length;
+            while (from < to)
+            {
+                int middle = from + to >>> 1;
+                int i = order[middle];
+                int compared = Arrays.compareUnsigned(bytes, offsets[i], offsets[i + 1], word, 0, word.length);
+                if (compared == 0)
+                    return frequencies[i];
+                if (compared < 0)
+                    from = middle + 1;
+                else
+                    to = middle;
+            }
+            return 0;
         }
 
         /**
@@ -178,7 +193,7 @@ public final class TextDocument
     {
         long bytes = 0;
         for (Text text : texts)
-            bytes += text == null ? 0 : text.bytes();
+            bytes += text == null ? 0 : text.memory();
         return bytes;
     }
 

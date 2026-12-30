@@ -40,6 +40,7 @@ import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.index.json.text.MemoryText;
 import org.apache.cassandra.index.json.text.RowIterator;
+import org.apache.cassandra.index.json.text.WordCollector;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.analyzer.ByteLimitedMaterializer;
@@ -74,14 +75,11 @@ final class CompactTextShard
     private static final long INT_PAGE_BYTES = ObjectSizes.sizeOfArray(new int[PAGE_SIZE]);
     private static final long INT_ARRAY_HEADER_BYTES = ObjectSizes.sizeOfArray(new int[0]);
 
-    private static final int MAX_KEPT_COLLECTOR_TERMS = 4096;
-    private static final int MAX_KEPT_COLLECTOR_BYTES = (int) Math.max(IndexContext.MAX_ON_DISK_TERM_SIZE,
-                                                                       IndexContext.MAX_ANALYZED_SIZE);
     private static final int INITIAL_PK_TABLE_SIZE = 64;
     private static final int MAX_COUNTED_TERMS = 256;
     private static final int MAX_COUNTED_ROWS = 4096;
 
-    private static final FastThreadLocal<TermCollector> COLLECTOR = new FastThreadLocal<>();
+    private static final FastThreadLocal<WordCollector> COLLECTOR = new FastThreadLocal<>();
 
     private final IndexContext indexContext;
     private final Version version;
@@ -227,22 +225,13 @@ final class CompactTextShard
         ByteBuffer rowValue = value;
         ByteBuffer indexValue = indexContext.asIndexTerm(value, version);
 
-        TermCollector collector = takeCollector();
+        WordCollector collector = takeCollector();
         MemoryText target = null;
         try
         {
-            analyzeIntoCollector(key, indexValue, rowValue, row, collector);
+            int docLength = analyzeIntoCollector(key, indexValue, rowValue, row, collector);
             target = getOrCreateText();
-            int termCount = collector.size;
-            int docLength = collector.docLength;
-            byte[] termData = collector.termData;
-            int[] offsets = collector.offsets;
-            int[] lengths = collector.lengths;
-            int[] hashes = collector.hashes;
-            int[] frequencies = collector.frequencies;
-            int[] scratchNumbers = collector.scratchNumbers(termCount);
-
-            target.addSinglePath(termData, offsets, lengths, hashes, frequencies, termCount, scratchNumbers, newRowId -> {
+            target.addSinglePath(collector, newRowId -> {
                 int oldCap = pkToRow.capacity();
                 int oldRowId = pkToRow.put(primaryKey, newRowId);
                 int newCap = pkToRow.capacity();
@@ -266,6 +255,8 @@ final class CompactTextShard
                     totalTermCount += docLength;
                 }
             });
+            // not after an error, which can leave it with arrays that don't fit together
+            returnCollector(collector);
         }
         catch (Throwable t)
         {
@@ -276,7 +267,6 @@ final class CompactTextShard
         {
             if (target != null)
                 accountMemory(target, onHeapAllocationsTracker);
-            returnCollector(collector);
         }
     }
 
@@ -290,7 +280,7 @@ final class CompactTextShard
         try
         {
             // Advance a watermark row so readers that began before this deletion keep a consistent snapshot.
-            target.addSinglePath(null, null, null, null, null, 0, null, deleteRowId -> {
+            target.addSinglePath(null, deleteRowId -> {
                 int oldRowId = pkToRow.removeKey(primaryKey);
                 if (oldRowId >= 0)
                 {
@@ -311,14 +301,18 @@ final class CompactTextShard
         }
     }
 
-    private void analyzeIntoCollector(DecoratedKey key,
-                                      ByteBuffer indexValue,
-                                      ByteBuffer rowValue,
-                                      @Nullable Row row,
-                                      TermCollector collector)
+    /**
+     * @return the number of tokens in the collector, with repeats
+     */
+    private int analyzeIntoCollector(DecoratedKey key,
+                                     ByteBuffer indexValue,
+                                     ByteBuffer rowValue,
+                                     @Nullable Row row,
+                                     WordCollector collector)
     {
         long maxTermSize = indexContext.maxTermSize();
         LuceneAnalyzer analyzer = (LuceneAnalyzer) indexContext.getAnalyzerFactory().create();
+        int docLength = 0;
         int rawTokenCount = 0;
         long rawBytesCount = 0L;
         boolean exceededMaxAnalyzed = false;
@@ -351,7 +345,8 @@ final class CompactTextShard
                     continue;
                 }
 
-                collector.add(token.bytes, token.offset, tokenLen);
+                collector.add(0, token.bytes, token.offset, tokenLen);
+                docLength++;
             }
         }
         finally
@@ -362,6 +357,7 @@ final class CompactTextShard
         if (exceededMaxAnalyzed)
         {
             collector.clear();
+            docLength = 0;
             hasSkippedTerms = true;
             if (row != null && indexContext.isLiveValue(row, rowValue))
                 indexContext.warnNotIndexed(IndexContext.ANALYZED_VALUE_NOT_INDEXED_WARNING);
@@ -373,6 +369,7 @@ final class CompactTextShard
             if (row != null && indexContext.isLiveValue(row, rowValue))
                 indexContext.warnNotIndexed(IndexContext.TERM_NOT_INDEXED_WARNING);
         }
+        return docLength;
     }
 
     private void storePrimaryKeyAndDocLength(int rowId, PrimaryKey pk, int docLength)
@@ -759,110 +756,19 @@ final class CompactTextShard
         return map;
     }
 
-    private static TermCollector takeCollector()
+    private static WordCollector takeCollector()
     {
-        TermCollector collector = COLLECTOR.get();
+        WordCollector collector = COLLECTOR.get();
         if (collector == null)
-            return new TermCollector();
+            return new WordCollector();
         COLLECTOR.set(null);
         return collector;
     }
 
-    private static void returnCollector(TermCollector collector)
+    private static void returnCollector(WordCollector collector)
     {
         collector.clear();
-        if (collector.offsets.length <= MAX_KEPT_COLLECTOR_TERMS && collector.termData.length <= MAX_KEPT_COLLECTOR_BYTES)
+        if (collector.isSmall())
             COLLECTOR.set(collector);
-    }
-
-    private static final class TermCollector
-    {
-        private byte[] termData = new byte[1024];
-        private int termDataSize;
-        private int[] offsets = new int[32];
-        private int[] lengths = new int[32];
-        private int[] hashes = new int[32];
-        private int[] frequencies = new int[32];
-        private int[] table = new int[64];
-        private int[] numbers = new int[32];
-        private int size;
-        private int docLength;
-
-        private void add(byte[] src, int off, int len)
-        {
-            docLength++;
-            int hash = MemoryText.hash(0, src, off, len);
-            int mask = table.length - 1;
-            int slot = hash & mask;
-            while (table[slot] != 0)
-            {
-                int idx = table[slot] - 1;
-                int existingOff = offsets[idx];
-                if (hashes[idx] == hash && Arrays.equals(termData, existingOff, existingOff + lengths[idx], src, off, off + len))
-                {
-                    frequencies[idx]++;
-                    return;
-                }
-                slot = (slot + 1) & mask;
-            }
-            if (size == offsets.length)
-            {
-                grow();
-                mask = table.length - 1;
-                slot = hash & mask;
-                while (table[slot] != 0)
-                    slot = (slot + 1) & mask;
-            }
-            int needed = termDataSize + len;
-            if (needed > termData.length)
-                termData = Arrays.copyOf(termData, Math.max(needed, termData.length << 1));
-            System.arraycopy(src, off, termData, termDataSize, len);
-            offsets[size] = termDataSize;
-            lengths[size] = len;
-            termDataSize = needed;
-            hashes[size] = hash;
-            frequencies[size] = 1;
-            table[slot] = ++size;
-        }
-
-        private int[] scratchNumbers(int required)
-        {
-            if (numbers.length < required)
-                numbers = new int[required];
-            return numbers;
-        }
-
-        private void grow()
-        {
-            int newCap = 2 * size;
-            offsets = Arrays.copyOf(offsets, newCap);
-            lengths = Arrays.copyOf(lengths, newCap);
-            hashes = Arrays.copyOf(hashes, newCap);
-            frequencies = Arrays.copyOf(frequencies, newCap);
-            table = new int[2 * newCap];
-            int mask = table.length - 1;
-            for (int i = 0; i < size; i++)
-            {
-                int slot = hashes[i] & mask;
-                while (table[slot] != 0)
-                    slot = (slot + 1) & mask;
-                table[slot] = i + 1;
-            }
-        }
-
-        private void clear()
-        {
-            int mask = table.length - 1;
-            for (int i = 0; i < size; i++)
-            {
-                int slot = hashes[i] & mask;
-                while (table[slot] != i + 1)
-                    slot = (slot + 1) & mask;
-                table[slot] = 0;
-            }
-            size = 0;
-            docLength = 0;
-            termDataSize = 0;
-        }
     }
 }

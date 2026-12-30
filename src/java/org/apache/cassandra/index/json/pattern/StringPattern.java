@@ -406,13 +406,19 @@ public final class StringPattern
 
     public boolean matches(byte[] utf8)
     {
+        return matches(utf8, 0, utf8.length);
+    }
+
+    public boolean matches(byte[] utf8, int from, int end)
+    {
+        int length = end - from;
         if (run != null)
-            return run.run(utf8, 0, utf8.length);
+            return run.run(utf8, from, length);
         if (part.length > 0)
-            return trailing ? endOfPart(utf8, 0, utf8.length) > 0
-                            : utf8.length >= part.length && Arrays.equals(utf8, utf8.length - part.length, utf8.length, part, 0, part.length);
-        return (trailing ? utf8.length >= prefix.length : utf8.length == prefix.length)
-               && Arrays.equals(utf8, 0, prefix.length, prefix, 0, prefix.length);
+            return trailing ? endOfPart(utf8, from, end) > 0
+                            : length >= part.length && Arrays.equals(utf8, end - part.length, end, part, 0, part.length);
+        return (trailing ? length >= prefix.length : length == prefix.length)
+               && Arrays.equals(utf8, from, from + prefix.length, prefix, 0, prefix.length);
     }
 
     /**

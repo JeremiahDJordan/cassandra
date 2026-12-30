@@ -218,113 +218,90 @@ public final class MemoryText implements TextSource, RowText
      */
     public int add(@Nullable TextDocument document, IntConsumer beforeVisible)
     {
-        int[][] numbers = document == null ? null : new int[lengths.length][];
+        if (document == null)
+            return addLocked(0, 0, beforeVisible, null);
+        int[][] numbers = new int[lengths.length][];
         int wordCount = 0;
         long bytes = 0;
         // before the table, as in rowsOf
         int visible = visibleWords;
         int[][] places = table;
-        for (int path = 0; document != null && path < lengths.length; path++)
+        for (int path = 0; path < lengths.length; path++)
         {
             TextDocument.Text text = document.text(path);
             if (text == null)
                 continue;
-            byte[][] ofText = text.unsorted();
-            int[] hashes = text.hashes();
-            int[] ofPath = numbers[path] = new int[ofText.length];
-            wordCount += ofText.length;
-            int[] addresses = lookUp(places, visible, hashes, ofText.length, ofPath);
-            byte[][] blocksOfKnown = blocks;
-            for (int i = 0; i < ofText.length; i++)
-            {
-                bytes += ofText[i].length + WORD_OVERHEAD;
-                if (ofPath[i] != NOT_FOUND && (addresses[i] == 0 || !isAt(blocksOfKnown, addresses[i], path, ofText[i], 0, ofText[i].length)))
-                    ofPath[i] = find(places, visible, hashes[i], path, ofText[i], 0, ofText[i].length);
-            }
+            numbers[path] = new int[text.size()];
+            lookUp(places, visible, path, text.bytes(), text.offsets(), text.hashes(), text.size(), numbers[path]);
+            wordCount += text.size();
+            bytes += text.bytes().length;
         }
-        return addLocked(wordCount, bytes, true, beforeVisible, document == null ? null : row -> {
+        return addLocked(wordCount, bytes, beforeVisible, row -> {
             for (int path = 0; path < lengths.length; path++)
             {
                 TextDocument.Text text = document.text(path);
                 if (text == null)
                     continue;
-                byte[][] ofText = text.unsorted();
-                int[] hashes = text.hashes();
-                int[] frequencies = text.frequencies();
-                for (int i = 0; i < ofText.length; i++)
-                {
-                    int number = numbers[path][i];
-                    if (number == NOT_FOUND)
-                        number = find(table, words, hashes[i], path, ofText[i], 0, ofText[i].length);
-                    if (number != NOT_FOUND)
-                        addRow(number, row, frequencies[i]);
-                    else
-                        addWord(hashes[i], path, ofText[i], 0, ofText[i].length, row, frequencies[i]);
-                }
+                addWords(numbers[path], text.size(), path, text.bytes(), text.offsets(), text.hashes(), text.frequencies(), row);
                 lengths[path].set(row, text);
             }
         });
     }
 
     /**
-     * Adds a single-path row whose distinct words, hashes and frequencies were prepared by the caller.
-     *
-     * @param termData contiguous buffer holding distinct words at path 0, or {@code null} when {@code termCount == 0}
-     * @param termOffsets start offset of each word in {@code termData}
-     * @param termLengths byte length of each word in {@code termData}
-     * @param hashes as {@link #hash} gives them for path 0
-     * @param frequencies positive term frequency of each word
-     * @param termCount number of distinct words
-     * @param scratchNumbers optional caller-owned scratch array of length at least {@code termCount}
-     * @param beforeVisible gets the assigned row id before anything of it is visible
-     * @return the assigned row id
+     * @param ofRow collected for path 0, {@code null} for a row without a word
+     * @param beforeVisible as in {@link #add(TextDocument, IntConsumer)}
      */
-    public int addSinglePath(@Nullable byte[] termData,
-                             @Nullable int[] termOffsets,
-                             @Nullable int[] termLengths,
-                             @Nullable int[] hashes,
-                             @Nullable int[] frequencies,
-                             int termCount,
-                             @Nullable int[] scratchNumbers,
-                             IntConsumer beforeVisible)
+    public int addSinglePath(@Nullable WordCollector ofRow, IntConsumer beforeVisible)
     {
-        if (termCount == 0)
-            return addLocked(0, 0L, false, beforeVisible, null);
-
-        int[] numbers = scratchNumbers != null && scratchNumbers.length >= termCount ? scratchNumbers : new int[termCount];
-        long bytes = 0;
+        int count = ofRow == null ? 0 : ofRow.size();
+        if (count == 0)
+            return addLocked(0, 0, beforeVisible, null);
         int visible = visibleWords;
-        int[][] places = table;
-        int[] addresses = lookUp(places, visible, hashes, termCount, numbers);
-        byte[][] blocksOfKnown = blocks;
-        for (int i = 0; i < termCount; i++)
-        {
-            int len = termLengths[i];
-            bytes += len + WORD_OVERHEAD;
-            if (numbers[i] != NOT_FOUND && (addresses[i] == 0 || !isAt(blocksOfKnown, addresses[i], 0, termData, termOffsets[i], len)))
-                numbers[i] = find(places, visible, hashes[i], 0, termData, termOffsets[i], len);
-        }
-        return addLocked(termCount, bytes, true, beforeVisible, row -> {
-            for (int i = 0; i < termCount; i++)
-            {
-                int number = numbers[i];
-                if (number == NOT_FOUND)
-                    number = find(table, words, hashes[i], 0, termData, termOffsets[i], termLengths[i]);
-                if (number != NOT_FOUND)
-                    addRow(number, row, frequencies[i]);
-                else
-                    addWord(hashes[i], 0, termData, termOffsets[i], termLengths[i], row, frequencies[i]);
-            }
-        });
+        lookUp(table, visible, 0, ofRow.bytes, ofRow.offsets, ofRow.hashes, count, ofRow.numbers);
+        return addLocked(count, ofRow.offsets[count], beforeVisible, row -> addWords(ofRow.numbers, count, 0, ofRow.bytes, ofRow.offsets, ofRow.hashes, ofRow.frequencies, row));
     }
 
+    /**
+     * @param numbers gets the number of each word, or {@link #NOT_FOUND}
+     */
+    private void lookUp(int[][] places, int known, int path, byte[] bytes, int[] offsets, int[] hashes, int count, int[] numbers)
+    {
+        int[] addresses = lookUp(places, known, hashes, count, numbers);
+        byte[][] blocksOfKnown = blocks;
+        for (int i = 0; i < count; i++)
+        {
+            int length = offsets[i + 1] - offsets[i];
+            if (numbers[i] != NOT_FOUND && (addresses[i] == 0 || !isAt(blocksOfKnown, addresses[i], path, bytes, offsets[i], length)))
+                numbers[i] = find(places, known, hashes[i], path, bytes, offsets[i], length);
+        }
+    }
+
+    private void addWords(int[] numbers, int count, int path, byte[] bytes, int[] offsets, int[] hashes, int[] frequencies, int row)
+    {
+        for (int i = 0; i < count; i++)
+        {
+            int number = numbers[i];
+            int length = offsets[i + 1] - offsets[i];
+            // another row can have added it since then
+            if (number == NOT_FOUND)
+                number = find(table, words, hashes[i], path, bytes, offsets[i], length);
+            if (number != NOT_FOUND)
+                addRow(number, row, frequencies[i]);
+            else
+                addWord(hashes[i], path, bytes, offsets[i], length, row, frequencies[i]);
+        }
+    }
+
+    /**
+     * @param bytes of the words, as if all of them were new
+     */
     private synchronized int addLocked(long wordCount,
                                        long bytes,
-                                       boolean checkCapacity,
                                        IntConsumer beforeVisible,
                                        @Nullable IntConsumer writeWords)
     {
-        if (checkCapacity)
+        if (writeWords != null)
             checkSpace(wordCount, bytes);
         int row = nextRow;
         beforeVisible.accept(row);
@@ -356,7 +333,7 @@ public final class MemoryText implements TextSource, RowText
         long slices = Math.min(LONGEST_SLICE * wordCount, FIRST_SLICE * wordCount + 2L * used);
         // the end of a block stays free when something doesn't fit into it
         int maxEntry = Math.max(LONGEST_SLICE, maxWordBytes + WORD_OVERHEAD);
-        long newBlocks = (bytes + slices) / (BLOCK_SIZE - maxEntry) + 2 + SHORT_BLOCKS;
+        long newBlocks = (bytes + WORD_OVERHEAD * wordCount + slices) / (BLOCK_SIZE - maxEntry) + 2 + SHORT_BLOCKS;
         if (used + newBlocks * BLOCK_SIZE > maxBytes || words + wordCount >= NUMBER_MASK)
             throw new IllegalStateException("No space for " + wordCount + " more words in a memtable index, which has " + used + " bytes of them");
     }
@@ -554,7 +531,7 @@ public final class MemoryText implements TextSource, RowText
      * Looks at the first place of the table where each word of a text can be, where nearly all of them are. The caller compares their bytes after that. One loop for each
      * kind of memory lets the processor wait for several words at the same time.
      *
-     * @param numbers gets the number of the word that is there, or {@link #NOT_FOUND}
+     * @param numbers gets the number of the word that is there, or {@link #NOT_FOUND}, or {@link Integer#MAX_VALUE} for a word that has to be looked for with {@link #find}
      * @return the addresses of these words, 0 for a word that has to be looked for with {@link #find}
      */
     private int[] lookUp(int[][] places, int known, int[] hashes, int count, int[] numbers)

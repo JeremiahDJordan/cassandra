@@ -912,11 +912,10 @@ public class MemoryTextTest
         MemoryText wideText = MemoryText.forSinglePath(maxWordBytes);
         byte[] longWord = new byte[maxWordBytes];
         Arrays.fill(longWord, (byte) 'x');
-        int[] offsets = { 0 };
-        int[] lengths = { longWord.length };
-        int[] hashes = { MemoryText.hash(0, longWord, 0, longWord.length) };
-        int[] freqs = { 3 };
-        int assignedRow = wideText.addSinglePath(longWord, offsets, lengths, hashes, freqs, 1, new int[1], r -> {});
+        WordCollector collector = new WordCollector();
+        for (int i = 0; i < 3; i++)
+            collector.add(0, longWord, 0, longWord.length);
+        int assignedRow = wideText.addSinglePath(collector, r -> {});
         assertEquals(0, assignedRow);
 
         MemoryText.Rows found = wideText.rowsOf(0, longWord, wideText.rows());

@@ -494,9 +494,9 @@ public final class TextQuery
             StringPattern pattern = pattern();
             if (pattern == null)
                 return false;
-            for (byte[] word : text.unsorted())
+            for (int i = 0; i < text.size(); i++)
             {
-                if (pattern.matches(word))
+                if (text.matches(i, pattern))
                     return true;
             }
             return false;

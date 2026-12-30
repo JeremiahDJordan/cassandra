@@ -239,8 +239,6 @@ public final class TextPaths implements AutoCloseable
     }
 
     private static final FastThreadLocal<Words> WORDS = new FastThreadLocal<>();
-    /** A thread keeps the arrays for so many words, about those of 30 KB of text. */
-    private static final int MAX_KEPT_WORDS = 4096;
 
     private final List<Field> fields;
     private final boolean hasSources;
@@ -530,7 +528,7 @@ public final class TextPaths implements AutoCloseable
                     words.endMember();
                 }
             }
-            if (words.size == 0)
+            if (words.collector.size() == 0)
                 continue;
             if (texts == null)
                 texts = new TextDocument.Text[fields.size()];
@@ -551,7 +549,7 @@ public final class TextPaths implements AutoCloseable
                     return false;
                 });
             }
-            if (words.size == 0)
+            if (words.collector.size() == 0)
                 continue;
             if (texts == null)
                 texts = new TextDocument.Text[fields.size()];
@@ -561,23 +559,18 @@ public final class TextPaths implements AutoCloseable
             onLongWord.run();
         words.hasLongWord = false;
         words.start(0, null, null);
-        if (words.words.length <= MAX_KEPT_WORDS)
+        if (words.collector.isSmall())
             WORDS.set(words);
         return texts == null ? null : new TextDocument(texts);
     }
 
     private static final class Words
     {
-        private byte[][] words = new byte[32][];
-        private int[] hashes = new int[32];
-        private int[] frequencies = new int[32];
-        /** 1 more than the place of a word, by its hash, or 0. At most half of the places are used. */
-        private int[] table = new int[64];
+        private final WordCollector collector = new WordCollector();
         private int path;
         private String name;
         @Nullable
         private KeyCount count;
-        private int size;
         private int length;
         private boolean hasLongWord;
         /** The key of a member with the word after it, or {@code null}. */
@@ -635,68 +628,15 @@ public final class TextPaths implements AutoCloseable
 
         private void add(BytesRef word)
         {
-            int hash = MemoryText.hash(path, word.bytes, word.offset, word.length);
-            int place = place(hash);
-            while (table[place] != 0 && !(hashes[table[place] - 1] == hash && isAt(table[place] - 1, word)))
-                place = place + 1 & table.length - 1;
-            if (table[place] != 0)
-            {
-                frequencies[table[place] - 1]++;
-                return;
-            }
-            if (count != null)
+            if (collector.add(path, word.bytes, word.offset, word.length) && count != null)
                 count.add(name, word.length);
-            if (size == words.length)
-            {
-                grow();
-                place = place(hash);
-                while (table[place] != 0)
-                    place = place + 1 & table.length - 1;
-            }
-            words[size] = Arrays.copyOfRange(word.bytes, word.offset, word.offset + word.length);
-            hashes[size] = hash;
-            frequencies[size] = 1;
-            table[place] = ++size;
-        }
-
-        private int place(int hash)
-        {
-            return hash & table.length - 1;
-        }
-
-        private boolean isAt(int i, BytesRef word)
-        {
-            return Arrays.equals(words[i], 0, words[i].length, word.bytes, word.offset, word.offset + word.length);
-        }
-
-        private void grow()
-        {
-            words = Arrays.copyOf(words, 2 * size);
-            hashes = Arrays.copyOf(hashes, 2 * size);
-            frequencies = Arrays.copyOf(frequencies, 2 * size);
-            table = new int[4 * size];
-            for (int i = 0; i < size; i++)
-            {
-                int place = place(hashes[i]);
-                while (table[place] != 0)
-                    place = place + 1 & table.length - 1;
-                table[place] = i + 1;
-            }
         }
 
         private TextDocument.Text finish()
         {
-            TextDocument.Text text = new TextDocument.Text(Arrays.copyOf(words, size), Arrays.copyOf(hashes, size), Arrays.copyOf(frequencies, size), Math.max(1, length));
-            for (int i = 0; i < size; i++)
-            {
-                // most texts have far fewer words than the table has places
-                int place = place(hashes[i]);
-                while (table[place] != i + 1)
-                    place = place + 1 & table.length - 1;
-                table[place] = 0;
-                words[i] = null;
-            }
-            size = length = 0;
+            TextDocument.Text text = collector.text(Math.max(1, length));
+            collector.clear();
+            length = 0;
             return text;
         }
     }

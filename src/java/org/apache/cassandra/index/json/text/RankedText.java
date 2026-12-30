@@ -877,10 +877,12 @@ public final class RankedText
             TextDocument.Text text = document.text(word.paths[j]);
             if (text == null)
                 continue;
-            for (byte[] term : text.unsorted())
+            for (int k = 0; k < text.size(); k++)
             {
-                if (word.word.pattern().matches(term))
-                    best = larger(best, new Term(word.paths[j], term, word.weight(j, term)), text, text.frequency(term));
+                if (!text.matches(k, word.word.pattern()))
+                    continue;
+                byte[] term = text.unsorted(k);
+                best = larger(best, new Term(word.paths[j], term, word.weight(j, term)), text, text.frequencies()[k]);
             }
         }
         return best;
