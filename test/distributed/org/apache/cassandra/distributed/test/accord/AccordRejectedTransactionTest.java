@@ -282,6 +282,7 @@ public class AccordRejectedTransactionTest extends TestBaseImpl
                            .withInstanceInitializer(Hold::install)
                            .withConfig(c -> c.with(NETWORK, GOSSIP)
                                              .set("paxos_variant", "v2")
+                                             .set("cas_contention_timeout", "10s")
                                              .set("native_transport_timeout", "60s")
                                              .set("read_request_timeout", "30s")
                                              .set("write_request_timeout", "30s")).start(), 3);
