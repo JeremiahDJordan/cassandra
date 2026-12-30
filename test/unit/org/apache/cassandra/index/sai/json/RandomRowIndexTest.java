@@ -548,7 +548,8 @@ public class RandomRowIndexTest extends JsonIndexTester
         {
             String part = anyOf("red", "blue", "b", "\"");
             Predicate<Row> isLike = row -> row.has("dept") && ((String) row.get("dept")).contains(part);
-            return new Condition("{\"dept\": {\"$like\": " + json('%' + part + '%') + "}}", isLike, isLike.negate());
+            String operand = random.nextBoolean() ? "\"$like\": " + json('%' + part + '%') : "\"$regexp\": " + json(".*" + part.replace("\"", "\\\"") + ".*");
+            return new Condition("{\"dept\": {" + operand + "}}", isLike, isLike.negate());
         }
         if (kind == 2)
         {

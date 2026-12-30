@@ -306,12 +306,17 @@ public class RowIndexTest extends JsonIndexTester
         for (String[] column : new String[][]{ { "e", "inet" }, { "y", "date" }, { "m", "time" }, { "u", "uuid" }, { "i", "int" }, { "l", "date" }, { "l.0", "date" },
                                                { "p", "tuple<date, inet>" }, { "p.1", "inet" }, { "a", "map<text, date>" }, { "a.x", "date" }, { "b", "frozen<list<text>>" } })
         {
-            for (String operator : new String[]{ "{\"$like\": \"1%\"}", "{\"$fuzzy\": \"1\"}" })
-                assertInvalidMessage("The operator needs a text, not a value of the type " + column[1] + ". Use an equality or a range",
-                                     "SELECT id FROM %s WHERE expr(" + index + ", ?)", "{\"filter\": {\"" + column[0] + "\": " + operator + "}}");
+            for (String operator : new String[]{ "{\"$like\": \"1%\"}", "{\"$fuzzy\": \"1\"}", "{\"$regexp\": \"1.*\"}" })
+            {
+                String condition = "{\"" + column[0] + "\": " + operator + "}";
+                for (String filter : new String[]{ condition, "{\"$not\": " + condition + "}" })
+                    assertInvalidMessage("The operator needs a text, not a value of the type " + column[1] + ". Use an equality or a range",
+                                         "SELECT id FROM %s WHERE expr(" + index + ", ?)", "{\"filter\": " + filter + "}");
+            }
         }
         execute("INSERT INTO %s (id, x, t, k, o) VALUES (1, 0xcafe, 'text', {'text'}, (5, 'text'))");
-        for (String column : new String[]{ "x\": {\"$like\": \"0xca%\"}", "t\": {\"$like\": \"te%\"}", "k\": {\"$like\": \"te%\"}", "o\": {\"$like\": \"te%\"}" })
+        for (String column : new String[]{ "x\": {\"$like\": \"0xca%\"}", "t\": {\"$like\": \"te%\"}", "k\": {\"$like\": \"te%\"}", "o\": {\"$like\": \"te%\"}",
+                                             "x\": {\"$regexp\": \"0xca.*\"}", "t\": {\"$regexp\": \"te.t\"}", "k\": {\"$regexp\": \"te.*\"}", "o\": {\"$regexp\": \"te.*\"}" })
             assertRows(search("{\"filter\": {\"" + column + "}}"), row(1));
     }
 
@@ -670,6 +675,7 @@ public class RowIndexTest extends JsonIndexTester
         assertRows(search("{\"filter\": {\"tags\": {\"$match\": \"one two\"}}}"), row(1));
         assertRows(search("{\"filter\": {\"tags\": {\"$size\": 2}}}"), row(1));
         assertRows(search("{\"filter\": {\"tags\": [\"one\", \"two\"]}}"), row(1));
+        assertRows(search("{\"filter\": {\"tags\": {\"$regexp\": \"t.o\"}, \"title\": {\"$regexp\": \".*fox\"}}}"), row(1));
         assertRows(search("{\"filter\": {\"list.1\": 10}}"), row(1));
         assertRows(search("{\"filter\": {\"list.0\": 10}}"));
         assertRows(search("{\"filter\": {\"a\": 1}, \"sort\": {\"b\": -1}}"), row(2), row(1));
