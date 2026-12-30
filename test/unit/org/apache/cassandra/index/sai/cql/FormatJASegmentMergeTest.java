@@ -50,15 +50,19 @@ import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.index.sai.SAIUtil;
 import org.apache.cassandra.index.sai.SSTableIndex;
+import org.apache.cassandra.index.sai.StorageAttachedIndexGroup;
 import org.apache.cassandra.index.sai.disk.format.IndexComponent;
 import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.io.IndexInput;
 import org.apache.cassandra.index.sai.disk.v1.SSTableIndexWriter;
+import org.apache.cassandra.index.sai.disk.v1.Segment;
 import org.apache.cassandra.index.sai.disk.v1.SegmentBuilder;
 import org.apache.cassandra.index.sai.disk.v10.V10SegmentSources;
 import org.apache.cassandra.index.sai.disk.v10.dict.V10DictionaryReader;
+import org.apache.cassandra.index.sai.disk.v10.dict.V10SegmentMeta;
 import org.apache.cassandra.index.sai.disk.v10.postings.V10PostingsWriter;
+import org.apache.cassandra.index.sai.metrics.TableQueryMetrics;
 import org.apache.cassandra.index.sai.utils.SAICodecUtils;
 import org.apache.cassandra.inject.ActionBuilder;
 import org.apache.cassandra.inject.Expression;
@@ -77,6 +81,7 @@ import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static com.google.common.util.concurrent.Uninterruptibles.sleepUninterruptibly;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_ENABLE_COUNT_PUSHDOWN;
+import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_LITERAL_PREFIX_BYTES;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_VALIDATE_MAX_TERM_SIZE_AT_COORDINATOR;
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -173,6 +178,11 @@ public class FormatJASegmentMergeTest extends SAITester
      */
     private long assertSameIndexes(String options, String columns, String[] indexes, String[] queries, Writes writes) throws Throwable
     {
+        return assertSameIndexes(options, columns, indexes, queries, writes, () -> {});
+    }
+
+    private long assertSameIndexes(String options, String columns, String[] indexes, String[] queries, Writes writes, Writes afterCompact) throws Throwable
+    {
         createTable("CREATE TABLE %s (" + columns + ") WITH " + options);
         for (int i = 0; i < indexes.length; i++)
             createIndex("CREATE INDEX i" + i + '_' + currentTable() + " ON %s " + indexes[i]);
@@ -180,6 +190,7 @@ public class FormatJASegmentMergeTest extends SAITester
         writes.run();
         flush();
         long count = compactTable();
+        afterCompact.run();
 
         List<Object[][]> results = new ArrayList<>();
         for (String query : queries)
@@ -635,6 +646,254 @@ public class FormatJASegmentMergeTest extends SAITester
             execute("INSERT INTO %s (pk, ck, body) VALUES (1, 2, 'red tree')");
         });
         assertThat(count).isEqualTo(2);
+    }
+
+    @Test
+    public void testTruncatedLiteralsDirectMerge() throws Throwable
+    {
+        String shared = "p".repeat(260);
+        String longA = shared + "_alpha";
+        String longB = shared + "_beta";
+        String longC = "q".repeat(270) + "_gamma";
+        String ciLong = "R".repeat(260) + "_Target";
+
+        long count = assertSameIndexes(NO_COMPACTION,
+                                       "pk int PRIMARY KEY, label text, ci text",
+                                       new String[]{ "(label)" + SAI,
+                                                     "(ci)" + SAI + " WITH OPTIONS = {'case_sensitive': false}" },
+                                       new String[]{ "SELECT pk FROM %s WHERE label = '" + longA + '\'',
+                                                     "SELECT pk FROM %s WHERE label = '" + longB + '\'',
+                                                     "SELECT pk FROM %s WHERE label > '" + longA + "' AND label <= '" + longC + '\'',
+                                                     "SELECT pk FROM %s WHERE label LIKE '%%_beta'",
+                                                     "SELECT pk FROM %s WHERE label LIKE 'short-1%%'",
+                                                     "SELECT COUNT(*) FROM %s WHERE label = '" + longA + '\'',
+                                                     "SELECT COUNT(*) FROM %s WHERE label = 'short-5'",
+                                                     "SELECT pk, label FROM %s ORDER BY label ASC LIMIT 100",
+                                                     "SELECT pk, label FROM %s ORDER BY label DESC LIMIT 100",
+                                                     "SELECT pk, score() FROM %s ORDER BY ci BM25 OF '" + ciLong.toLowerCase() + "' LIMIT 10" },
+                                       () -> {
+                                           // SSTable 1 has truncated rows and short rows
+                                           execute("INSERT INTO %s (pk, label, ci) VALUES (0, ?, ?)", longA, ciLong);
+                                           execute("INSERT INTO %s (pk, label, ci) VALUES (1, ?, ?)", longB, "short-ci-1");
+                                           for (int i = 2; i < 30; i++)
+                                               execute("INSERT INTO %s (pk, label, ci) VALUES (?, ?, ?)", i, "short-" + i, "ci-" + i);
+                                           flush();
+
+                                           // SSTable 2 has no truncated rows
+                                           for (int i = 30; i < 60; i++)
+                                               execute("INSERT INTO %s (pk, label, ci) VALUES (?, ?, ?)", i, "short-" + i, "ci-" + i);
+                                           flush();
+
+                                           // SSTable 3 has truncated rows with the same cut length
+                                           execute("INSERT INTO %s (pk, label, ci) VALUES (60, ?, ?)", longC, ciLong);
+                                           for (int i = 61; i < 70; i++)
+                                               execute("INSERT INTO %s (pk, label, ci) VALUES (?, ?, ?)", i, "short-" + i, "ci-" + i);
+                                       });
+        assertThat(count).isZero();
+    }
+
+    @Test
+    public void testTruncatedLiteralsAllDeletedDropsMetadata() throws Throwable
+    {
+        String longVal = "d".repeat(300) + "_deleted";
+        long count = assertSameIndexes(NO_COMPACTION,
+                                       "pk int PRIMARY KEY, label text",
+                                       new String[]{ "(label)" + SAI },
+                                       new String[]{ "SELECT pk FROM %s WHERE label = '" + longVal + '\'',
+                                                     "SELECT pk FROM %s WHERE label = 'short-2'",
+                                                     "SELECT pk FROM %s WHERE label LIKE '%%_deleted'",
+                                                     "SELECT COUNT(*) FROM %s WHERE label = 'short-2'",
+                                                     "SELECT pk, label FROM %s ORDER BY label ASC LIMIT 50" },
+                                       () -> {
+                                           execute("INSERT INTO %s (pk, label) VALUES (0, ?) USING TIMESTAMP 10", longVal);
+                                           execute("INSERT INTO %s (pk, label) VALUES (1, ?) USING TIMESTAMP 10", "e".repeat(280));
+                                           for (int i = 2; i < 20; i++)
+                                               execute("INSERT INTO %s (pk, label) VALUES (?, ?) USING TIMESTAMP 10", i, "short-" + i);
+                                           flush();
+
+                                           execute("DELETE FROM %s USING TIMESTAMP 20 WHERE pk = 0");
+                                           execute("DELETE label FROM %s USING TIMESTAMP 20 WHERE pk = 1");
+                                           for (int i = 20; i < 30; i++)
+                                               execute("INSERT INTO %s (pk, label) VALUES (?, ?) USING TIMESTAMP 20", i, "short-" + i);
+                                           flush();
+                                           alterTable("ALTER TABLE %s WITH gc_grace_seconds = 0");
+                                           sleepUninterruptibly(1100, TimeUnit.MILLISECONDS);
+                                       },
+                                       () -> {
+                                           for (IndexContext context : getIndexContexts(KEYSPACE, currentTable()))
+                                           {
+                                               for (SSTableIndex index : context.getView().getIndexes())
+                                               {
+                                                   assertThat(index.hasTruncatedTerms()).isFalse();
+                                                   for (Segment seg : index.getSegments())
+                                                       assertThat(V10SegmentMeta.hasTruncatedTerms(seg.metadata.componentMetadatas.getOptional(IndexComponentType.TERMS_DATA))).isFalse();
+                                               }
+                                           }
+                                           long pushdownsBefore = countPushdowns();
+                                           assertRows(execute("SELECT COUNT(*) FROM %s WHERE label = 'short-2'"), row(1L));
+                                           assertThat(countPushdowns()).isEqualTo(pushdownsBefore + 1);
+                                       });
+        assertThat(count).isZero();
+    }
+
+    @Test
+    public void testTruncatedLiteralsMultiSegmentAndMixedCopyAnalyze() throws Throwable
+    {
+        String shared = "m".repeat(260);
+        String long0 = shared + "_00";
+        String long1 = shared + "_01";
+        String long40 = shared + "_40";
+        String long41 = shared + "_41";
+
+        // Multi-segment output splitting with truncated rows in some output segments and none in others
+        SegmentBuilder.updateLastValidSegmentRowId(9L);
+        try
+        {
+            long multiCount = assertSameIndexes(NO_COMPACTION,
+                                                "pk int PRIMARY KEY, label text",
+                                                new String[]{ "(label)" + SAI },
+                                                new String[]{ "SELECT pk FROM %s WHERE label = '" + long0 + '\'',
+                                                              "SELECT pk FROM %s WHERE label = '" + long41 + '\'',
+                                                              "SELECT pk FROM %s WHERE label > '" + long0 + "' AND label <= '" + long41 + '\'',
+                                                              "SELECT pk FROM %s WHERE label LIKE '%%_40'",
+                                                              "SELECT COUNT(*) FROM %s WHERE label = '" + long1 + '\'',
+                                                              "SELECT pk, label FROM %s ORDER BY label ASC LIMIT 100",
+                                                              "SELECT pk, label FROM %s ORDER BY label DESC LIMIT 100" },
+                                                () -> {
+                                                    execute("INSERT INTO %s (pk, label) VALUES (0, ?)", long0);
+                                                    execute("INSERT INTO %s (pk, label) VALUES (1, ?)", long1);
+                                                    for (int i = 2; i < 40; i++)
+                                                        execute("INSERT INTO %s (pk, label) VALUES (?, ?)", i, "short-" + i);
+                                                    flush();
+
+                                                    execute("INSERT INTO %s (pk, label) VALUES (40, ?)", long40);
+                                                    execute("INSERT INTO %s (pk, label) VALUES (41, ?)", long41);
+                                                    for (int i = 42; i < 80; i++)
+                                                        execute("INSERT INTO %s (pk, label) VALUES (?, ?)", i, "short-" + i);
+                                                },
+                                                () -> {
+                                                    int truncatedSegments = 0;
+                                                    int untruncatedSegments = 0;
+                                                    for (IndexContext context : getIndexContexts(KEYSPACE, currentTable()))
+                                                    {
+                                                        for (SSTableIndex index : context.getView().getIndexes())
+                                                        {
+                                                            assertThat(index.getSegments().size()).isGreaterThan(1);
+                                                            for (Segment seg : index.getSegments())
+                                                            {
+                                                                if (V10SegmentMeta.hasTruncatedTerms(seg.metadata.componentMetadatas.getOptional(IndexComponentType.TERMS_DATA)))
+                                                                    truncatedSegments++;
+                                                                else
+                                                                    untruncatedSegments++;
+                                                            }
+                                                        }
+                                                    }
+                                                    assertThat(truncatedSegments).isGreaterThan(0);
+                                                    assertThat(untruncatedSegments).isGreaterThan(0);
+                                                });
+            assertThat(multiCount).isZero();
+        }
+        finally
+        {
+            SegmentBuilder.updateLastValidSegmentRowId(-1L);
+        }
+
+        // Mixed copied and analyzed truncated rows: untruncated 512B source + truncated 256B source + overwritten truncated row
+        String s1Long10 = shared + "_s1_10";
+        String s1Long11 = shared + "_s1_11";
+        String overLong9 = shared + "_over_9";
+        String s2Long22 = shared + "_s2_22";
+        String s2Long23 = shared + "_s2_23";
+        try (WithProperties cut256 = new WithProperties().set(SAI_LITERAL_PREFIX_BYTES, 256))
+        {
+            long mixedCount = assertSameIndexes(NO_COMPACTION,
+                                                "pk int PRIMARY KEY, label text",
+                                                new String[]{ "(label)" + SAI },
+                                                new String[]{ "SELECT pk FROM %s WHERE label = '" + s1Long10 + '\'',
+                                                              "SELECT pk FROM %s WHERE label = '" + overLong9 + '\'',
+                                                              "SELECT pk FROM %s WHERE label = '" + s2Long22 + '\'',
+                                                              "SELECT pk FROM %s WHERE label LIKE '%%_s1_11'",
+                                                              "SELECT pk FROM %s WHERE label LIKE '%%_s2_23'",
+                                                              "SELECT COUNT(*) FROM %s WHERE label = '" + s2Long23 + '\'',
+                                                              "SELECT pk, label FROM %s ORDER BY label ASC LIMIT 50",
+                                                              "SELECT pk, label FROM %s ORDER BY label DESC LIMIT 50" },
+                                                () -> {
+                                                    try (WithProperties cut512 = new WithProperties().set(SAI_LITERAL_PREFIX_BYTES, 512))
+                                                    {
+                                                        for (int i = 0; i < 9; i++)
+                                                            execute("INSERT INTO %s (pk, label) VALUES (?, ?) USING TIMESTAMP 10", i, "short-" + i);
+                                                        execute("INSERT INTO %s (pk, label) VALUES (9, 'old-9') USING TIMESTAMP 10");
+                                                        execute("INSERT INTO %s (pk, label) VALUES (10, ?) USING TIMESTAMP 10", s1Long10);
+                                                        execute("INSERT INTO %s (pk, label) VALUES (11, ?) USING TIMESTAMP 10", s1Long11);
+                                                        flush();
+                                                    }
+                                                    execute("INSERT INTO %s (pk, label) VALUES (9, ?) USING TIMESTAMP 20", overLong9);
+                                                    for (int i = 12; i < 22; i++)
+                                                        execute("INSERT INTO %s (pk, label) VALUES (?, ?) USING TIMESTAMP 20", i, "short-" + i);
+                                                    execute("INSERT INTO %s (pk, label) VALUES (22, ?) USING TIMESTAMP 20", s2Long22);
+                                                    execute("INSERT INTO %s (pk, label) VALUES (23, ?) USING TIMESTAMP 20", s2Long23);
+                                                });
+            // Only the overwritten row (pk=9) and the two >256B rows from the untruncated 512B source (pk=10,11) are analyzed
+            assertThat(mixedCount).isEqualTo(3L);
+        }
+    }
+
+    @Test
+    public void testTruncatedLiteralsCutLengthMatchingAndFallback() throws Throwable
+    {
+        String v1 = "a".repeat(20) + "_first";
+        String v2 = "a".repeat(40) + "_second";
+        String v3 = "a".repeat(40) + "_third";
+        try (WithProperties cut32 = new WithProperties().set(SAI_LITERAL_PREFIX_BYTES, 32))
+        {
+            long matchedCount = assertSameIndexes(NO_COMPACTION,
+                                                  "pk int PRIMARY KEY, label text",
+                                                  new String[]{ "(label)" + SAI },
+                                                  new String[]{ "SELECT pk FROM %s WHERE label = '" + v2 + '\'',
+                                                                "SELECT pk FROM %s WHERE label = '" + v3 + '\'',
+                                                                "SELECT pk FROM %s WHERE label LIKE '%%_third'",
+                                                                "SELECT pk, label FROM %s ORDER BY label ASC LIMIT 50" },
+                                                  () -> {
+                                                      execute("INSERT INTO %s (pk, label) VALUES (1, ?)", v2);
+                                                      for (int i = 2; i < 12; i++)
+                                                          execute("INSERT INTO %s (pk, label) VALUES (?, ?)", i, "s" + i);
+                                                      flush();
+
+                                                      execute("INSERT INTO %s (pk, label) VALUES (12, ?)", v3);
+                                                      for (int i = 13; i < 22; i++)
+                                                          execute("INSERT INTO %s (pk, label) VALUES (?, ?)", i, "s" + i);
+                                                  });
+            assertThat(matchedCount).isZero();
+
+            long fallbackCount = assertSameIndexes(NO_COMPACTION,
+                                                   "pk int PRIMARY KEY, label text",
+                                                   new String[]{ "(label)" + SAI },
+                                                   new String[]{ "SELECT pk FROM %s WHERE label = '" + v1 + '\'',
+                                                                 "SELECT pk FROM %s WHERE label = '" + v2 + '\'',
+                                                                 "SELECT pk FROM %s WHERE label > '" + v1 + '\'',
+                                                                 "SELECT pk FROM %s WHERE label LIKE '%%_second'",
+                                                                 "SELECT COUNT(*) FROM %s WHERE label = '" + v2 + '\'',
+                                                                 "SELECT pk, label FROM %s ORDER BY label ASC LIMIT 50" },
+                                                   () -> {
+                                                       try (WithProperties cut16 = new WithProperties().set(SAI_LITERAL_PREFIX_BYTES, 16))
+                                                       {
+                                                           execute("INSERT INTO %s (pk, label) VALUES (1, ?)", v1);
+                                                           for (int i = 2; i < 12; i++)
+                                                               execute("INSERT INTO %s (pk, label) VALUES (?, ?)", i, "s" + i);
+                                                           flush();
+                                                       }
+                                                       execute("INSERT INTO %s (pk, label) VALUES (12, ?)", v2);
+                                                       for (int i = 13; i < 22; i++)
+                                                           execute("INSERT INTO %s (pk, label) VALUES (?, ?)", i, "s" + i);
+                                                   });
+            assertThat(fallbackCount).isEqualTo(21);
+        }
+    }
+
+    private long countPushdowns()
+    {
+        TableQueryMetrics metrics = StorageAttachedIndexGroup.getIndexGroup(getCurrentColumnFamilyStore()).queryMetrics();
+        return ((TableQueryMetrics.PerTableAll) metrics.perTableMetrics.get(TableQueryMetrics.QueryKind.ALL)).totalCountPushdowns.getCount();
     }
 
     @Test

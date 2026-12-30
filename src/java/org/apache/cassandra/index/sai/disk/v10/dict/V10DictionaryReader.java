@@ -245,12 +245,29 @@ public final class V10DictionaryReader implements Closeable
     public PostingList openTruncatedRows(@Nullable QueryContext context,
                                          @Nullable QueryEventListener.PostingListEventListener listener) throws IOException
     {
+        return openTruncatedRows(context, false, listener);
+    }
+
+    /**
+     * Opens the segment's posting list of prefix-truncated row IDs for sequential scan, or {@code null} if no term was truncated.
+     */
+    @Nullable
+    public PostingList openTruncatedRowsForScan() throws IOException
+    {
+        return openTruncatedRows(null, true, null);
+    }
+
+    @Nullable
+    private PostingList openTruncatedRows(@Nullable QueryContext context,
+                                          boolean forScan,
+                                          @Nullable QueryEventListener.PostingListEventListener listener) throws IOException
+    {
         if (!meta.hasTruncatedTerms())
             return null;
         V10PostingList postings = V10PostingList.openExternal(postingsFile, null, null,
                                                               meta.truncatedRowsStart, meta.truncatedRowsFooter,
                                                               meta.truncatedRowsCount, meta.truncatedRowsDirLen,
-                                                              meta.truncatedRowsHasFreqs, false, false, false, listener);
+                                                              meta.truncatedRowsHasFreqs, false, false, forScan, listener);
         if (context != null)
             postings.setQueryContext(context);
         return postings;

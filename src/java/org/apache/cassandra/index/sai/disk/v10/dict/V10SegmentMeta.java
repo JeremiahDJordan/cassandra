@@ -179,6 +179,17 @@ public final class V10SegmentMeta
         return termsMeta != null && termsMeta.attributes != null && termsMeta.attributes.containsKey(ATTR_TRUNC_PREFIX_BYTES);
     }
 
+    /**
+     * @return the prefix cut length of a segment with truncated terms, or 0 if none, without opening its dictionary
+     */
+    public static int truncatedPrefixBytes(@Nullable SegmentMetadata.ComponentMetadata termsMeta)
+    {
+        if (termsMeta == null || termsMeta.attributes == null)
+            return 0;
+        String value = termsMeta.attributes.get(ATTR_TRUNC_PREFIX_BYTES);
+        return value == null ? 0 : Integer.parseInt(value);
+    }
+
     public boolean hasTruncatedTerms()
     {
         return truncatedPrefixBytes > 0;

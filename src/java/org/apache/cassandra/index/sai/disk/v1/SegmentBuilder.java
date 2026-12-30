@@ -353,10 +353,12 @@ public abstract class SegmentBuilder
          *
          * @return the bytes allocated, or -1 if the row has to be analyzed
          */
-        long copy(PrimaryKey key, long sstableRowId, @Nullable IndexMetrics indexMetrics) throws IOException
+        long copy(PrimaryKey key, long sstableRowId, boolean requireTruncatedSource, @Nullable IndexMetrics indexMetrics) throws IOException
         {
             V10SegmentSources.SourceSegment source = sources.find(key);
             if (source == null || source.isAfterGap())
+                return -1;
+            if (requireTruncatedSource && source.truncatedPrefixBytes() != literalPrefixBytes)
                 return -1;
             // a value that gave no terms may have had one over a size limit that has been raised since
             int terms = writeBM25 ? source.docLength(checkpoint) : source.hasAllValues() ? 1 : 0;
@@ -387,7 +389,8 @@ public abstract class SegmentBuilder
         protected void flushInternal(SegmentMetadataBuilder metadataBuilder) throws IOException
         {
             IndexContext context = components.context();
-            try (V10TermsMerge terms = new V10TermsMerge(context, sources.copiedSegments(), ramIndexer, byteComparableVersion, writeBM25, checkpoint))
+            try (V10TermsMerge terms = new V10TermsMerge(context, sources.copiedSegments(), ramIndexer,
+                                                         byteComparableVersion, writeBM25, checkpoint))
             {
                 if (!terms.next())
                     throw new V10TermsMerge.InputReadException(sources.lastReadSSTable(),
@@ -400,6 +403,16 @@ public abstract class SegmentBuilder
         private void write(V10TermsMerge terms, SegmentMetadataBuilder metadataBuilder, @Nullable CompressionParams compression) throws IOException
         {
             ByteBuffer first = decode(terms.term());
+            long prevTruncatedBytes = truncatedRows == null ? 0L : truncatedRows.size() / Byte.SIZE;
+            try
+            {
+                truncatedRows = terms.mergeTruncatedRows(truncatedRows);
+            }
+            finally
+            {
+                long newTruncatedBytes = truncatedRows == null ? 0L : truncatedRows.size() / Byte.SIZE;
+                recordAllocatedBytes(newTruncatedBytes - prevTruncatedBytes);
+            }
             try (V10LiteralIndexWriter writer = new V10LiteralIndexWriter(v10OutputsProvider.get(), writeBM25, compression, terms.expectedTermCount()))
             {
                 writer.setPresentRows(presentRows);
@@ -891,10 +904,17 @@ public abstract class SegmentBuilder
             return;
         int bytes = presentRows.size() / Byte.SIZE;
         presentRows.set(Math.toIntExact(sstableRowId - segmentRowIdOffset));
-        long added = presentRows.size() / Byte.SIZE - bytes;
-        totalBytesAllocated += added;
-        limiter.increment(added);
+        recordAllocatedBytes(presentRows.size() / Byte.SIZE - bytes);
         updateBounds(key, sstableRowId);
+    }
+
+    protected void recordAllocatedBytes(long added)
+    {
+        if (added > 0L)
+        {
+            totalBytesAllocated += added;
+            limiter.increment(added);
+        }
     }
 
     private void updateBounds(PrimaryKey key, long sstableRowId)

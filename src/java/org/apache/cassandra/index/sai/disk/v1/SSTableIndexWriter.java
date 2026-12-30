@@ -389,25 +389,24 @@ public class SSTableIndexWriter implements PerIndexWriter
         long allocated = -1;
         if (sources != null)
         {
-            // a term over the size limit isn't in the index; a term that may exceed the JA literal prefix length must be truncated
-            boolean canCopy;
             if (currentBuilder.literalPrefixBytes > 0)
             {
+                long maxTermSize = indexContext.maxTermSize();
                 long maxNormalizedBytes = indexContext.isAnalyzed()
                                           ? indexContext.getAnalyzerFactory().maxTermSize(term.remaining())
                                           : term.remaining();
-                canCopy = maxNormalizedBytes >= 0
-                          && maxNormalizedBytes <= currentBuilder.literalPrefixBytes
-                          && maxNormalizedBytes <= indexContext.maxTermSize()
-                          && indexContext.validateMaxTermSize(key.partitionKey(), term, perIndexComponents.version());
+                boolean fitsPrefix = maxNormalizedBytes >= 0 && maxNormalizedBytes <= currentBuilder.literalPrefixBytes;
+                boolean canCopy = fitsPrefix
+                                  ? maxNormalizedBytes <= maxTermSize
+                                  : currentBuilder.literalPrefixBytes <= maxTermSize;
+                if (canCopy)
+                    allocated = copyTerms(key, sstableRowId, !fitsPrefix);
             }
-            else
+            else if (indexContext.isAnalyzed()
+                     || indexContext.validateMaxTermSize(key.partitionKey(), term, perIndexComponents.version()))
             {
-                canCopy = indexContext.isAnalyzed()
-                          || indexContext.validateMaxTermSize(key.partitionKey(), term, perIndexComponents.version());
+                allocated = copyTerms(key, sstableRowId, false);
             }
-            if (canCopy)
-                allocated = copyTerms(key, sstableRowId);
         }
         if (needsRowRebuild)
             return;
@@ -417,11 +416,11 @@ public class SSTableIndexWriter implements PerIndexWriter
         limiter.increment(allocated);
     }
 
-    private long copyTerms(PrimaryKey key, long sstableRowId)
+    private long copyTerms(PrimaryKey key, long sstableRowId, boolean requireTruncatedSource)
     {
         try
         {
-            return ((SegmentBuilder.MergedStringSegmentBuilder) currentBuilder).copy(key, sstableRowId, indexMetrics);
+            return ((SegmentBuilder.MergedStringSegmentBuilder) currentBuilder).copy(key, sstableRowId, requireTruncatedSource, indexMetrics);
         }
         catch (CompactionInterruptedException | AbortedOperationException e)
         {

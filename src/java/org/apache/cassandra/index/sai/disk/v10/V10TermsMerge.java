@@ -19,6 +19,7 @@ import java.io.Closeable;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.BitSet;
 import java.util.List;
 import javax.annotation.Nullable;
 import javax.annotation.concurrent.NotThreadSafe;
@@ -176,6 +177,52 @@ public final class V10TermsMerge implements Closeable
             if (postings.start(current))
                 return true;
         }
+    }
+
+    /**
+     * Remaps truncated row IDs from copied source segments into the merged segment's row space.
+     *
+     * @return the merged truncated rows bitset, or {@code null} if no kept row is truncated
+     */
+    @Nullable
+    public BitSet mergeTruncatedRows(@Nullable BitSet existing)
+    {
+        BitSet merged = existing;
+        for (Input input : inputs)
+        {
+            if (!(input instanceof SegmentInput))
+                continue;
+            SegmentInput segInput = (SegmentInput) input;
+            if (!segInput.dictionary.meta().hasTruncatedTerms())
+                continue;
+            segInput.segment.markReading();
+            try (PostingList truncPostings = segInput.dictionary.openTruncatedRowsForScan())
+            {
+                if (truncPostings == null)
+                    continue;
+                RowNumbers numbers = segInput.numbers;
+                int first = numbers.firstRow();
+                int end = numbers.endRow();
+                int oldRow = first > 0 ? truncPostings.advance(first) : truncPostings.nextPosting();
+                while (oldRow < end)
+                {
+                    countRow();
+                    int newRow = numbers.get(oldRow);
+                    if (newRow != SegmentMerge.DROPPED)
+                    {
+                        if (merged == null)
+                            merged = new BitSet();
+                        merged.set(newRow);
+                    }
+                    oldRow = truncPostings.nextPosting();
+                }
+            }
+            catch (Exception | FSReadError t)
+            {
+                throw inputReadError(segInput.segment.sstable(), t);
+            }
+        }
+        return merged != null && !merged.isEmpty() ? merged : null;
     }
 
     public byte[] term()

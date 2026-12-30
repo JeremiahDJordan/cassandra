@@ -363,7 +363,9 @@ New features
       them. Normalization runs before truncation. All equality, range, LIKE, TOKEN_LIKE, REGEX, FUZZY, negation,
       ORDER BY, BM25, COUNT(*), and FACET queries preserve exact full-value semantics, with zero metadata or storage
       overhead on segments that contain no truncated values. Segments that contain truncated rows disable COUNT(*)
-      pushdown and direct segment merge, and read cells for equal-prefix ORDER BY groups. On these format JA indexes,
+      pushdown and read cells for equal-prefix ORDER BY groups. Direct segment merge still applies when every
+      truncated source segment matches the configured cassandra.sai.literal_prefix_bytes, falling back to a row-by-row
+      rebuild only when a source segment was written with another cut length. On these format JA indexes,
       the sai_string_term_size_warn_threshold and sai_string_term_size_fail_threshold guardrails apply to the indexed
       prefix length rather than the full value length; they continue to apply unchanged to individual tokens of
       index_analyzer indexes, position-enabled indexes, map entries, and formats before JA.

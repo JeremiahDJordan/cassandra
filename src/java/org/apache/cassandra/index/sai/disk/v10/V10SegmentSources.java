@@ -60,15 +60,17 @@ public final class V10SegmentSources implements Closeable
 
     private final IndexContext context;
     private final CompactedRows rows;
+    private final int literalPrefixBytes;
     /** For each sstable, {@code null} if none of its rows can have a value. */
     private final Source[] sources;
     @Nullable
     private Descriptor lastReadSSTable;
 
-    private V10SegmentSources(IndexContext context, CompactedRows rows)
+    private V10SegmentSources(IndexContext context, CompactedRows rows, int literalPrefixBytes)
     {
         this.context = context;
         this.rows = rows;
+        this.literalPrefixBytes = literalPrefixBytes;
         this.sources = new Source[rows.sstables().size()];
     }
 
@@ -84,7 +86,8 @@ public final class V10SegmentSources implements Closeable
             || !V10PresentRows.supports(components) || (context.isAnalyzed() && !V10OnDiskFormat.supportsBM25(context)))
             return null;
 
-        V10SegmentSources opened = new V10SegmentSources(context, rows);
+        int literalPrefixBytes = context.usesLiteralPrefix(components.version()) ? IndexContext.literalPrefixBytes() : 0;
+        V10SegmentSources opened = new V10SegmentSources(context, rows, literalPrefixBytes);
         try
         {
             if (opened.openSources(keyCount))
@@ -114,7 +117,8 @@ public final class V10SegmentSources implements Closeable
             sources[i].open();
             for (SourceSegment segment : sources[i].segments)
             {
-                if (V10SegmentMeta.hasTruncatedTerms(segment.segment.metadata.componentMetadatas.getOptional(IndexComponentType.TERMS_DATA)))
+                int segmentPrefixBytes = segment.truncatedPrefixBytes();
+                if (segmentPrefixBytes != 0 && segmentPrefixBytes != literalPrefixBytes)
                     return false;
             }
         }
@@ -335,6 +339,7 @@ public final class V10SegmentSources implements Closeable
         private final Source source;
         private final Descriptor sstable;
         private final Segment segment;
+        private final int truncatedPrefixBytes;
         private int row;
         /** Where the rows that are copied are in the new segment. */
         private RowNumbers numbers = new RowNumbers();
@@ -347,6 +352,12 @@ public final class V10SegmentSources implements Closeable
             this.source = source;
             this.sstable = sstable;
             this.segment = segment;
+            this.truncatedPrefixBytes = V10SegmentMeta.truncatedPrefixBytes(segment.metadata.componentMetadatas.getOptional(IndexComponentType.TERMS_DATA));
+        }
+
+        public int truncatedPrefixBytes()
+        {
+            return truncatedPrefixBytes;
         }
 
         public Descriptor sstable()
