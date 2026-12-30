@@ -18,6 +18,7 @@
 
 package org.apache.cassandra.index.sai.plan;
 
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -37,6 +38,7 @@ import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.db.filter.IndexHints;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.marshal.Redaction;
+import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.vector.VectorMemtableIndex;
@@ -1318,6 +1320,141 @@ public class PlanTest
         assertTrue(aboveIntMax.contains(p -> p instanceof Plan.KeysSort));
     }
 
+    private static Orderer bm25Orderer(String indexName, int termCount, int minimumShouldMatch)
+    {
+        List<ByteBuffer> terms = new ArrayList<>(termCount);
+        for (int i = 0; i < termCount; i++)
+            terms.add(ByteBuffer.wrap(new byte[]{ (byte) ('a' + i) }));
+        Orderer orderer = Mockito.mock(Orderer.class);
+        Mockito.when(orderer.isBM25()).thenReturn(true);
+        Mockito.when(orderer.getIndexName()).thenReturn(indexName);
+        Mockito.when(orderer.getQueryTerms()).thenReturn(terms);
+        Mockito.when(orderer.minimumShouldMatch()).thenReturn(minimumShouldMatch);
+        Mockito.when(orderer.toString(Redaction.REDACT)).thenReturn("ORDER BY body BM25 OF ?");
+        Mockito.when(orderer.toString(Redaction.NONE)).thenReturn("ORDER BY body BM25 OF 'terms'");
+        return orderer;
+    }
+
+    @Test
+    public void testFormatJABm25FilteredPlan()
+    {
+        Plan.TableMetrics table8M = new Plan.TableMetrics(8_000_000, 10, 500, 1);
+        Orderer orOrderer = bm25Orderer("body_idx", 3, 1);
+        Orderer andOrderer = bm25Orderer("body_idx", 3, 3);
+        int cap = 32_768;
+
+        // Selective filter (0.01% = 800 rows) + disjunctive BM25 picks filter-then-sort for both broad and rare BM25 terms.
+        for (double bm25Sel : new double[]{ 0.5, 0.01, 0.0001 })
+        {
+            Plan.Factory f = new Plan.Factory(KEYSPACE, table8M, new CostEstimator(table8M, 0, 1, cap, 1, bm25Sel, 1.0), IndexHints.NONE);
+            Plan.KeysIteration selective = f.indexScan(saiPred1, 800);
+            Plan opt = f.limit(f.recheckFilter(rowFilter1, f.fetch(f.sort(selective, orOrderer))), 30).optimize();
+            assertTrue("Expected KeysSort for selective filter with bm25Sel=" + bm25Sel, opt.contains(p -> p instanceof Plan.KeysSort));
+        }
+
+        // Broad filter (10% = 800,000 rows) + disjunctive BM25 picks Bm25IndexScan.
+        Plan.Factory broadFactory = new Plan.Factory(KEYSPACE, table8M, new CostEstimator(table8M, 0, 1, cap, 1, 0.5, 1.0), IndexHints.NONE);
+        Plan broadOpt = broadFactory.limit(broadFactory.recheckFilter(rowFilter1,
+                                           broadFactory.fetch(broadFactory.sort(broadFactory.indexScan(saiPred1, 800_000), orOrderer))), 30).optimize();
+        assertTrue(broadOpt.contains(p -> p instanceof Plan.Bm25IndexScan));
+        assertFalse(broadOpt.contains(p -> p instanceof Plan.KeysSort));
+
+        // Cap boundary enforcement for BM25 KeysSort even when KeysSort cost is lower than Bm25IndexScan.
+        Plan belowCap = broadFactory.limit(broadFactory.recheckFilter(rowFilter1,
+                                           broadFactory.fetch(broadFactory.sort(broadFactory.indexScan(saiPred1, cap), orOrderer))), 30).optimize();
+        assertTrue(belowCap.contains(p -> p instanceof Plan.KeysSort));
+
+        Plan aboveCap = broadFactory.limit(broadFactory.recheckFilter(rowFilter1,
+                                           broadFactory.fetch(broadFactory.sort(broadFactory.indexScan(saiPred1, cap + 1), orOrderer))), 30).optimize();
+        assertTrue(aboveCap.contains(p -> p instanceof Plan.Bm25IndexScan));
+        assertFalse(aboveCap.contains(p -> p instanceof Plan.KeysSort));
+
+        // Multi-leaf intersection above cap switches to Bm25IndexScan.
+        Plan.KeysIteration overCapInter = broadFactory.intersection(Lists.newArrayList(broadFactory.indexScan(saiPred1, 800_000),
+                                                                                       broadFactory.indexScan(saiPred2, 800_000)));
+        Plan aboveCapInter = broadFactory.limit(broadFactory.recheckFilter(rowFilter12,
+                                                broadFactory.fetch(broadFactory.sort(overCapInter, orOrderer))), 30).optimize();
+        assertTrue(aboveCapInter.contains(p -> p instanceof Plan.Bm25IndexScan));
+
+        // 3-leaf intersection under cap widened above cap by limitIntersectedClauses switches via replaceOverCapKeysSort.
+        Plan.KeysIteration threeLeafUnderCap = broadFactory.intersection(Lists.newArrayList(broadFactory.indexScan(saiPred1, 800_000),
+                                                                                            broadFactory.indexScan(saiPred2, 800_000),
+                                                                                            broadFactory.indexScan(saiPred3, 800_000)));
+        Plan.RowsIteration optUnderCap = broadFactory.limit(broadFactory.recheckFilter(rowFilter123,
+                                                            broadFactory.fetch(broadFactory.sort(threeLeafUnderCap, orOrderer))), 30).optimize();
+        assertTrue(optUnderCap.contains(p -> p instanceof Plan.KeysSort));
+        Plan.RowsIteration trimmedOverCap = optUnderCap.limitIntersectedClauses(2).replaceOverCapKeysSort();
+        assertTrue(trimmedOverCap.contains(p -> p instanceof Plan.Bm25IndexScan));
+        assertFalse(trimmedOverCap.contains(p -> p instanceof Plan.KeysSort));
+
+        // Multi-term conjunctive BM25 with a broad filter and moderate terms picks Bm25IndexScan directly instead of
+        // remaining in a 4-way intersection under cap.
+        Plan.Factory conjFactory = new Plan.Factory(KEYSPACE, table8M, new CostEstimator(table8M, 0, 1, cap, 1, 0.008, 1.0), IndexHints.NONE);
+        Expression term1 = saiPred("body_t1", Expression.Op.MATCH, true);
+        Expression term2 = saiPred("body_t2", Expression.Op.MATCH, true);
+        Expression term3 = saiPred("body_t3", Expression.Op.MATCH, true);
+        Mockito.when(term1.getIndexName()).thenReturn("body_idx");
+        Mockito.when(term2.getIndexName()).thenReturn("body_idx");
+        Mockito.when(term3.getIndexName()).thenReturn("body_idx");
+        Plan.KeysIteration conjInter = conjFactory.intersection(Lists.newArrayList(conjFactory.indexScan(saiPred1, 800_000),
+                                                                                   conjFactory.indexScan(term1, 1_600_000),
+                                                                                   conjFactory.indexScan(term2, 1_600_000),
+                                                                                   conjFactory.indexScan(term3, 1_600_000)));
+        Plan conjOpt = conjFactory.limit(conjFactory.recheckFilter(rowFilter1,
+                                         conjFactory.fetch(conjFactory.sort(conjInter, andOrderer))), 30).optimize();
+        assertTrue(conjOpt.contains(p -> p instanceof Plan.Bm25IndexScan));
+
+        // Narrow token-range query (5% of SSTable, 400k rows in range, 5% tag = 20k in-range keys) prices
+        // Bm25IndexScan with out-of-range discards and prefers KeysSort when in-range candidates stay under cap.
+        Plan.TableMetrics rangeTable = new Plan.TableMetrics(400_000, 10, 500, 1);
+        Plan.Factory rangeFactory = new Plan.Factory(KEYSPACE, rangeTable, new CostEstimator(rangeTable, 0, 1, cap, 1, 0.5, 0.05), IndexHints.NONE);
+        Plan rangeOpt = rangeFactory.limit(rangeFactory.recheckFilter(rowFilter1,
+                                           rangeFactory.fetch(rangeFactory.sort(rangeFactory.indexScan(saiPred1, 20_000), orOrderer))), 30).optimize();
+        assertTrue(rangeOpt.contains(p -> p instanceof Plan.KeysSort));
+
+        // Disjunctive BM25 with a non-query term predicate on the same body index keeps Filter.targetSelectivity <= bm25Selectivity
+        // so Bm25IndexScan does not scale access below 1.0 or collapse softLimit.
+        Plan.Factory rareBm25Factory = new Plan.Factory(KEYSPACE, table8M, new CostEstimator(table8M, 0, 1, cap, 1, 0.001, 1.0), IndexHints.NONE);
+        Expression bodyOther = saiPred("body_other", Expression.Op.MATCH, true);
+        Mockito.when(bodyOther.getIndexName()).thenReturn("body_idx");
+        bodyOther.lower = new Expression.Bound(UTF8Type.instance.decompose("other_word"), UTF8Type.instance, true);
+        Plan.KeysIteration otherInter = rareBm25Factory.intersection(Lists.newArrayList(rareBm25Factory.indexScan(bodyOther, 4_000_000),
+                                                                                        rareBm25Factory.indexScan(saiPred1, 4_000_000)));
+        Plan.KeysIteration otherSort = rareBm25Factory.sort(otherInter, orOrderer);
+        assertEquals(0.00025, otherSort.selectivity(), 1e-9);
+        Plan otherOpt = rareBm25Factory.limit(rareBm25Factory.recheckFilter(rowFilter1, rareBm25Factory.fetch(otherSort)), 30).optimize();
+        Plan.Bm25IndexScan otherScan = otherOpt.firstNodeOfType(Plan.Bm25IndexScan.class);
+        assertNotNull(otherScan);
+        assertEquals(120.0, otherScan.expectedKeys(), 0.01);
+
+        // Union combining a BM25 query term with a broader non-BM25 term clamps disjunctive KeysSort selectivity to bm25Selectivity.
+        Expression bodyQueryTerm = saiPred("body_a", Expression.Op.MATCH, true);
+        Mockito.when(bodyQueryTerm.getIndexName()).thenReturn("body_idx");
+        bodyQueryTerm.lower = new Expression.Bound(ByteBuffer.wrap(new byte[]{ 'a' }), UTF8Type.instance, true);
+        Plan.KeysIteration mixedUnion = rareBm25Factory.union(Lists.newArrayList(rareBm25Factory.indexScan(bodyQueryTerm, 4_000),
+                                                                                 rareBm25Factory.indexScan(bodyOther, 4_000_000)));
+        Plan.KeysIteration mixedSort = rareBm25Factory.sort(mixedUnion, orOrderer);
+        assertTrue(mixedSort.selectivity() <= 0.001);
+        Plan mixedOpt = rareBm25Factory.limit(rareBm25Factory.recheckFilter(rowFilter1, rareBm25Factory.fetch(mixedSort)), 30).optimize();
+        Plan.Bm25IndexScan mixedScan = mixedOpt.firstNodeOfType(Plan.Bm25IndexScan.class);
+        assertNotNull(mixedScan);
+        assertTrue(mixedScan.expectedKeys() >= 30.0);
+
+        // Empty filter source stays on KeysSort without charging BM25 index open cost, while zero-selectivity BM25
+        // short-circuits on Bm25IndexScan with a finite cost.
+        Plan.KeysIteration emptyScan = broadFactory.indexScan(saiPred1, 0);
+        Plan.KeysIteration emptySort = broadFactory.sort(emptyScan, orOrderer);
+        assertEquals(emptyScan.fullCost(), emptySort.fullCost(), 1e-9);
+        Plan emptyFilter = broadFactory.limit(broadFactory.recheckFilter(rowFilter1, broadFactory.fetch(emptySort)), 30).optimize();
+        assertTrue(emptyFilter.contains(p -> p instanceof Plan.KeysSort));
+
+        Plan.Factory zeroBm25Factory = new Plan.Factory(KEYSPACE, table8M, new CostEstimator(table8M, 0, 1, cap, 1, 0.0, 1.0), IndexHints.NONE);
+        Plan zeroBm25 = zeroBm25Factory.limit(zeroBm25Factory.recheckFilter(rowFilter1,
+                                              zeroBm25Factory.fetch(zeroBm25Factory.sort(zeroBm25Factory.indexScan(saiPred1, 100), orOrderer))), 30).optimize();
+        assertTrue(zeroBm25.contains(p -> p instanceof Plan.Bm25IndexScan));
+        assertTrue(Double.isFinite(zeroBm25.fullCost()));
+    }
+
     private List<Integer> ids(List<? extends Plan> subplans)
     {
         return subplans.stream().map(p -> p.id).collect(Collectors.toList());
@@ -1327,7 +1464,10 @@ public class PlanTest
     {
         final Plan.TableMetrics metrics;
         final OrderedSSTables v10FilteredOrderSSTables;
+        final OrderedSSTables v10Bm25SSTables;
         final int maxFilterThenSortKeys;
+        final double bm25Selectivity;
+        final double queryRangeFraction;
 
         CostEstimator(Plan.TableMetrics metrics)
         {
@@ -1341,9 +1481,23 @@ public class PlanTest
 
         CostEstimator(Plan.TableMetrics metrics, int v10Filtered, int totalOrderingSSTables, int maxFilterThenSortKeys)
         {
+            this(metrics, v10Filtered, totalOrderingSSTables, maxFilterThenSortKeys, 0, 1.0, 1.0);
+        }
+
+        CostEstimator(Plan.TableMetrics metrics,
+                      int v10Filtered,
+                      int totalOrderingSSTables,
+                      int maxFilterThenSortKeys,
+                      int v10Bm25Tables,
+                      double bm25Selectivity,
+                      double queryRangeFraction)
+        {
             this.metrics = metrics;
             this.v10FilteredOrderSSTables = new OrderedSSTables(v10Filtered, totalOrderingSSTables);
+            this.v10Bm25SSTables = new OrderedSSTables(v10Bm25Tables, totalOrderingSSTables);
             this.maxFilterThenSortKeys = maxFilterThenSortKeys;
+            this.bm25Selectivity = bm25Selectivity;
+            this.queryRangeFraction = queryRangeFraction;
         }
 
         @Override
@@ -1353,9 +1507,21 @@ public class PlanTest
         }
 
         @Override
+        public OrderedSSTables v10Bm25SSTables(Orderer ordering)
+        {
+            return v10Bm25SSTables;
+        }
+
+        @Override
         public int maxFilterThenSortKeys()
         {
             return maxFilterThenSortKeys;
+        }
+
+        @Override
+        public double queryRangeFraction()
+        {
+            return queryRangeFraction;
         }
 
         @Override
@@ -1373,8 +1539,7 @@ public class PlanTest
         @Override
         public double estimateBM25Selectivity(Orderer ordering)
         {
-            // No index data available in tests; assume all rows match (no filtering effect).
-            return 1.0;
+            return bm25Selectivity;
         }
     }
 

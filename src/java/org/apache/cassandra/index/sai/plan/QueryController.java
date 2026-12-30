@@ -25,6 +25,7 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -91,6 +92,8 @@ import org.apache.cassandra.db.rows.UnfilteredSource;
 import org.apache.cassandra.db.transform.Transformation;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.dht.Bounds;
+import org.apache.cassandra.dht.Range;
+import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.QueryContext;
@@ -234,6 +237,18 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     private boolean queryViewsClosed;
     @Nullable
     private OrderedSSTables cachedV10OrderSSTables;
+    @Nullable
+    private OrderedSSTables cachedV10Bm25SSTables;
+    private double cachedBm25Selectivity = -1.0;
+
+    private final boolean coversFullRing;
+    private final boolean scaleByRange;
+    @Nullable
+    private final List<Range<Token>> normalizedTokenRanges;
+    private final double memtableRangeFraction;
+    private double queryRangeFraction = 1.0;
+    @Nullable
+    private Map<SSTableReader, Double> sstableRangeFractions;
 
     @Nullable
     private KeyFilter keyFilter;
@@ -298,6 +313,55 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
             this.firstPrimaryKey = keyFactory.createTokenOnly(mergeRange.left.getToken());
         }
         this.nextClusterings = new InsertionOrderedNavigableSet<>(cfs.metadata().comparator);
+        boolean isSingleKey = QueryView.Builder.isSingleKey(mergeRange);
+        boolean fullRing = ranges.size() == 1 && RangeUtil.coversFullRing(mergeRange);
+        boolean hasFormatJABm25 = !fullRing && !isSingleKey && hasFormatJABm25SSTables(orderer);
+        List<Range<Token>> normalized = null;
+        if (!fullRing && !isSingleKey && (ranges.size() > 1 || hasFormatJABm25))
+        {
+            List<Range<Token>> rawTokenRanges = new ArrayList<>(ranges.size());
+            for (DataRange range : ranges)
+            {
+                AbstractBounds<PartitionPosition> bounds = range.keyRange();
+                if (RangeUtil.coversFullRing(bounds)
+                    || (bounds instanceof Range && bounds.left.compareTo(bounds.right) == 0))
+                {
+                    fullRing = true;
+                    break;
+                }
+                Token leftToken = bounds.left.getToken();
+                Token rightToken = bounds.right.getToken();
+                if (leftToken.equals(rightToken))
+                    rawTokenRanges.add(new Range<>(leftToken, leftToken.nextValidToken()));
+                else
+                    rawTokenRanges.add(new Range<>(leftToken, rightToken));
+            }
+            if (!fullRing && !rawTokenRanges.isEmpty())
+            {
+                normalized = Range.normalize(rawTokenRanges);
+                if (normalized.size() == 1
+                    && normalized.get(0).left.isMinimum()
+                    && normalized.get(0).right.isMinimum())
+                {
+                    fullRing = true;
+                    normalized = null;
+                }
+            }
+        }
+        this.coversFullRing = fullRing;
+        this.scaleByRange = !fullRing && hasFormatJABm25;
+        this.normalizedTokenRanges = this.scaleByRange ? normalized : null;
+        if (this.scaleByRange)
+        {
+            double ringFraction = RangeUtil.getRingFraction(ranges);
+            this.memtableRangeFraction = ringFraction <= 0.0 ? 1.0 : Math.min(1.0, ringFraction);
+            this.sstableRangeFractions = new IdentityHashMap<>();
+        }
+        else
+        {
+            this.memtableRangeFraction = 1.0;
+            this.sstableRangeFractions = null;
+        }
         Plan.TableMetrics tableMetrics = computeTableMetrics(ranges);
         this.planFactory = new Plan.Factory(cfs.metadata.keyspace, tableMetrics, this, command.rowFilter().indexHints);
         this.optimizerOptions = command.rowFilter().optimizerOptions;
@@ -584,7 +648,12 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         // (The optimizer replaces any KeysSort back to a ScoredIndexScan for non-selective WHERE clauses.)
         plan = applyHybridSortOrderOverrideToRows(plan);
         if (orderer != null)
+        {
             v10FilteredOrderSSTables(orderer);
+            v10Bm25SSTables(orderer);
+            if (orderer.isBM25())
+                estimateBM25Selectivity(orderer);
+        }
         queryContext.recordQueryPlan(origPlan, plan);
         originalPlan = origPlan;
         optimizedPlan = plan;
@@ -1539,8 +1608,9 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
      * <p>
      * If the source has more than {@link CassandraRelevantProperties#SAI_MAX_FILTER_THEN_SORT_KEYS} keys, it runs the
      * ordered scan of the ordering index, with the rows post-filtered by the WHERE clause, instead of sorting the
-     * keys. The cap applies to ANN, and to the other orderers only when the read is a single range covering the whole
-     * ring, because their ordered scans read the whole index whatever the key range.
+     * keys. The cap applies to ANN in any key range, to BM25 on all non-single-partition reads, and to the other
+     * orderers only when the read is a single range covering the whole ring, because their ordered scans read the
+     * whole index whatever the key range.
      *
      * @param source the keys produced/returned by the index; closed by this method or by the returned iterator
      * @param softLimit the estimated number of rows that the parent node expects from this sort
@@ -1586,7 +1656,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
      */
     private int maxFilterThenSortKeysInRange()
     {
-        return orderer.isANN() || (ranges.size() == 1 && RangeUtil.coversFullRing(mergeRange))
+        return capsFilterThenSort()
                ? configuredMaxFilterThenSortKeys()
                : 0;
     }
@@ -1632,20 +1702,93 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         if (!source.hasNext())
             return List.of();
 
-        var maxToken = primaryKeyFactory().createTokenOnly(mergeRange.right.getToken());
-        var hasLimitingMaxToken = !maxToken.token().isMinimum() && maxToken.compareTo(source.getMaximum()) < 0;
+        PrimaryKey maxToken = primaryKeyFactory().createTokenOnly(mergeRange.right.getToken());
+        boolean hasLimitingMaxToken = !maxToken.token().isMinimum() && maxToken.compareTo(source.getMaximum()) < 0;
+        boolean filterMultiRange = ranges.size() > 1 && !coversFullRing;
+        boolean monotonicRanges = filterMultiRange && canScanRangesMonotonically();
+        int rangeIndex = 0;
         List<PrimaryKey> primaryKeys = new ArrayList<>();
+        int seen = 0;
         while (source.hasNext())
         {
-            var next = source.next();
+            PrimaryKey next = source.next();
+            queryContext.checkpointPeriodically(++seen);
             if (hasLimitingMaxToken && next.compareTo(maxToken) > 0)
                 break;
+            if (filterMultiRange)
+            {
+                if (monotonicRanges)
+                {
+                    while (rangeIndex < ranges.size() && isPastRange(ranges.get(rangeIndex).keyRange(), next))
+                        rangeIndex++;
+                    if (rangeIndex >= ranges.size())
+                        break;
+                    if (!rangeContainsKey(ranges.get(rangeIndex).keyRange(), next))
+                        continue;
+                }
+                else if (!isInQueryRanges(next))
+                {
+                    continue;
+                }
+            }
             if (maxKeys > 0 && primaryKeys.size() >= maxKeys)
                 return null;
             primaryKeys.add(next);
-            queryContext.checkpointPeriodically(primaryKeys.size());
         }
         return primaryKeys;
+    }
+
+    private boolean canScanRangesMonotonically()
+    {
+        PartitionPosition prevRight = null;
+        for (DataRange range : ranges)
+        {
+            AbstractBounds<PartitionPosition> bounds = range.keyRange();
+            if (bounds instanceof Range && ((Range<?>) bounds).isTrulyWrapAround())
+                return false;
+            if (!bounds.right.isMinimum() && bounds.left.compareTo(bounds.right) > 0)
+                return false;
+            if (prevRight != null && (prevRight.isMinimum() || bounds.left.compareTo(prevRight) < 0))
+                return false;
+            prevRight = bounds.right;
+        }
+        return true;
+    }
+
+    private static boolean isPastRange(AbstractBounds<PartitionPosition> bounds, PrimaryKey key)
+    {
+        PartitionPosition right = bounds.right;
+        if (right.isMinimum())
+            return false;
+        int tokenCmp = key.token().compareTo(right.getToken());
+        if (tokenCmp != 0)
+            return tokenCmp > 0;
+        int keyCmp = key.partitionKey().compareTo(right);
+        return keyCmp > 0 || (keyCmp == 0 && !bounds.inclusiveRight());
+    }
+
+    private boolean isInQueryRanges(PrimaryKey key)
+    {
+        for (DataRange range : ranges)
+        {
+            if (rangeContainsKey(range.keyRange(), key))
+                return true;
+        }
+        return false;
+    }
+
+    private static boolean rangeContainsKey(AbstractBounds<PartitionPosition> bounds, PrimaryKey key)
+    {
+        Token token = key.token();
+        Token left = bounds.left.getToken();
+        Token right = bounds.right.getToken();
+        if ((!left.isMinimum() && token.equals(left)) || (!right.isMinimum() && token.equals(right)))
+            return bounds.contains(key.partitionKey());
+        if (bounds instanceof Range && ((Range<?>) bounds).isTrulyWrapAround())
+            return token.compareTo(left) > 0 || token.compareTo(right) < 0;
+        boolean afterLeft = left.isMinimum() || token.compareTo(left) > 0;
+        boolean beforeRight = right.isMinimum() || token.compareTo(right) < 0;
+        return afterLeft && beforeRight;
     }
 
     /**
@@ -2245,17 +2388,19 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
 
     /**
      * Computes table-level metrics for query planning in a single pass over live SSTables.
-     * Available rows include memtable row estimates and the total rows of each live SSTable
+     * Available rows include memtable row estimates and the in-range rows of each live SSTable
      * that overlaps any of the given ranges, counted at most once per SSTable.
      */
     private Plan.TableMetrics computeTableMetrics(List<DataRange> ranges)
     {
         long availableRows = 0;
         for (Memtable memtable : cfs.getAllMemtables())
-            availableRows += Memtable.estimateRowCount(memtable);
+            availableRows += scaleRowCount(Memtable.estimateRowCount(memtable), memtableRangeFraction);
 
         Collection<SSTableReader> liveSSTables = cfs.getLiveSSTables();
         long sstableRows = 0;
+        long totalIntersectingRows = 0;
+        long inRangeIntersectingRows = 0;
         long cells = 0;
         long totalLength = 0;
         int sstableCount = 0;
@@ -2270,14 +2415,94 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
             {
                 if (RangeUtil.intersects(sstable, range.keyRange()))
                 {
-                    availableRows += rows;
+                    totalIntersectingRows += rows;
+                    double fraction = sstableRangeFraction(sstable);
+                    long inRangeRows = scaleRowCount(rows, fraction);
+                    inRangeIntersectingRows += inRangeRows;
+                    availableRows += inRangeRows;
                     break;
                 }
             }
         }
+        if (scaleByRange && totalIntersectingRows > 0)
+            queryRangeFraction = Math.min(1.0, Math.max(1e-9, (double) inRangeIntersectingRows / totalIntersectingRows));
+        else if (scaleByRange)
+            queryRangeFraction = memtableRangeFraction;
+        else
+            queryRangeFraction = 1.0;
         float avgCellsPerRow = sstableRows == 0 ? 0.0f : ((float) cells) / sstableRows;
         float avgRowSizeInBytes = sstableRows == 0 ? 0.0f : ((float) totalLength) / sstableRows;
         return new Plan.TableMetrics(availableRows, avgCellsPerRow, avgRowSizeInBytes, sstableCount);
+    }
+
+    private boolean hasFormatJABm25SSTables(@Nullable Orderer ordering)
+    {
+        if (ordering == null || !ordering.isBM25())
+            return false;
+        boolean anyJA = false;
+        for (SSTableIndex index : ordering.context.getView())
+        {
+            if (!indexInRange(index))
+                continue;
+            if (!index.getVersion().onOrAfter(Version.ED))
+                return false;
+            if (index.getVersion().onOrAfter(Version.JA))
+                anyJA = true;
+        }
+        return anyJA;
+    }
+
+    private double sstableRangeFraction(SSTableReader sstable)
+    {
+        if (!scaleByRange || sstableRangeFractions == null)
+            return 1.0;
+        Double cached = sstableRangeFractions.get(sstable);
+        if (cached != null)
+            return cached.doubleValue();
+        double fraction = computeSSTableRangeFraction(sstable);
+        sstableRangeFractions.put(sstable, Double.valueOf(fraction));
+        return fraction;
+    }
+
+    private double computeSSTableRangeFraction(SSTableReader sstable)
+    {
+        long totalRows = sstable.getTotalRows();
+        if (totalRows <= 0L || sstable.first == null || sstable.last == null || normalizedTokenRanges == null)
+            return 1.0;
+
+        Token first = sstable.first.getToken();
+        Token last = sstable.last.getToken();
+        Token afterLast = last.nextValidToken();
+        double sstableSpan = first.size(afterLast);
+        if (sstableSpan <= 0.0)
+            return 1.0;
+
+        double coveredSpan = 0.0;
+        for (Range<Token> range : normalizedTokenRanges)
+        {
+            if (!range.right.isMinimum() && range.right.compareTo(first) < 0)
+                continue;
+            if (!range.left.isMinimum() && range.left.compareTo(last) > 0)
+                continue;
+            Token rangeStart = range.left.isMinimum() || range.left.compareTo(first) <= 0 ? first : range.left;
+            Token rangeEnd = range.right.isMinimum() || range.right.compareTo(last) >= 0
+                             ? afterLast
+                             : range.right.nextValidToken();
+            if (rangeStart.equals(rangeEnd))
+                continue;
+            if (!rangeEnd.isMinimum() && rangeStart.compareTo(rangeEnd) >= 0)
+                continue;
+            coveredSpan += rangeStart.size(rangeEnd);
+        }
+        double minFraction = 1.0 / totalRows;
+        return Math.min(1.0, Math.max(minFraction, coveredSpan / sstableSpan));
+    }
+
+    private static long scaleRowCount(long count, double fraction)
+    {
+        if (count <= 0L || fraction >= 1.0)
+            return count;
+        return Math.max(1L, Math.round(count * fraction));
     }
 
     private static AbstractBounds<PartitionPosition> merge(List<DataRange> ranges)
@@ -2313,7 +2538,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
                 {
                     Collection<KeyRangeIterator> cached = keyIterators.get(keyIteratorsKey(predicate, scope));
                     if (!cached.isEmpty())
-                        return cached.iterator().next().getMaxKeys();
+                        return scaleRowCount(cached.iterator().next().getMaxKeys(), indexIteratorRangeFraction(predicate, scope));
                     QueryView queryView = getQueryView(predicate.context).forScope(scope);
                     if (allSSTablesSupportAutomatonSampling(queryView))
                         return estimatePrefixlessAutomatonRowCount(predicate, queryView);
@@ -2349,19 +2574,25 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     {
         long rowCount = 0L;
         for (MemtableIndex index : queryView.memtableIndexes)
-            rowCount += estimateOrAssumeAllRows(predicate, index, index::estimateMatchingRowsCount, index::getRowCount);
+        {
+            long count = estimateOrAssumeAllRows(predicate, index, index::estimateMatchingRowsCount, index::getRowCount);
+            rowCount += scaleRowCount(count, memtableRangeFraction);
+        }
 
         for (SSTableIndex index : queryView.sstableIndexes)
         {
             queryContext.checkpoint();
+            long sstableSampled = 0L;
+            long intersectingSegRows = 0L;
             for (Segment segment : index.getSegments())
             {
                 if (!segment.intersects(mergeRange))
                     continue;
+                intersectingSegRows += segment.metadata.numRows;
                 V10LiteralIndexSearcher searcher = (V10LiteralIndexSearcher) segment.getIndexSearcher();
                 try
                 {
-                    rowCount += searcher.sampleAutomatonSelectivity(predicate, queryContext);
+                    sstableSampled += searcher.sampleAutomatonSelectivity(predicate, queryContext);
                 }
                 catch (AbortedOperationException e)
                 {
@@ -2373,11 +2604,21 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
                     long allRows = segment.metadata.numRows;
                     noSpamLogger.warn("Failed to estimate the number of rows of {} matching {}, assuming all its {} rows match",
                                       index, predicate, allRows, e);
-                    rowCount += allRows;
+                    sstableSampled += allRows;
                 }
             }
+            double scale = intersectingSegmentRangeFraction(index.getSSTable(), intersectingSegRows);
+            rowCount += scaleRowCount(sstableSampled, scale);
         }
         return rowCount;
+    }
+
+    private double intersectingSegmentRangeFraction(SSTableReader sstable, long intersectingSegRows)
+    {
+        if (!scaleByRange || intersectingSegRows <= 0L)
+            return 1.0;
+        double inRangeRows = sstable.getTotalRows() * sstableRangeFraction(sstable);
+        return Math.min(1.0, inRangeRows / intersectingSegRows);
     }
 
     @Override
@@ -2425,18 +2666,22 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     private long estimateMatchingRowCountUsingHistograms(Expression predicate, Plan.DataScope scope)
     {
         assert indexFeatureSet.hasTermsHistogram();
-        var queryView = getQueryView(predicate.context).forScope(scope);
+        QueryView queryView = getQueryView(predicate.context).forScope(scope);
 
         long rowCount = 0;
         for (Expression range : predicate.searchedRanges())
         {
             for (MemtableIndex index : queryView.memtableIndexes)
-                rowCount += estimateOrAssumeAllRows(range, index, index::estimateMatchingRowsCount, index::getRowCount);
+            {
+                long count = estimateOrAssumeAllRows(range, index, index::estimateMatchingRowsCount, index::getRowCount);
+                rowCount += scaleRowCount(count, memtableRangeFraction);
+            }
 
             for (SSTableIndex index : queryView.sstableIndexes)
             {
                 queryContext.checkpoint();
-                rowCount += estimateOrAssumeAllRows(range, index, index::estimateMatchingRowsCount, index::getRowCount);
+                long count = estimateOrAssumeAllRows(range, index, index::estimateMatchingRowsCount, index::getRowCount);
+                rowCount += scaleRowCount(count, sstableRangeFraction(index.getSSTable()));
             }
         }
 
@@ -2480,7 +2725,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         // Reuse the iterator if we already built one, e.g. to detect unrepaired matches
         Collection<KeyRangeIterator> cached = keyIterators.get(key);
         if (!cached.isEmpty())
-            return cached.iterator().next().getMaxKeys();
+            return scaleRowCount(cached.iterator().next().getMaxKeys(), indexIteratorRangeFraction(predicate, scope));
 
         // For older indexes we don't have histograms, so we need to construct the iterator
         // and ask for the posting list size.
@@ -2489,7 +2734,34 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         // We're not going to consume the iterator here, so memorize it for future uses.
         // It can be used when executing the plan.
         keyIterators.put(key, iterator);
-        return iterator.getMaxKeys();
+        return scaleRowCount(iterator.getMaxKeys(), indexIteratorRangeFraction(predicate, scope));
+    }
+
+    private double indexIteratorRangeFraction(Expression predicate, Plan.DataScope scope)
+    {
+        if (!scaleByRange)
+            return 1.0;
+        QueryView queryView = getQueryView(predicate.context).forScope(scope);
+        long intersectingTotal = 0L;
+        long inRangeTotal = 0L;
+        for (MemtableIndex index : queryView.memtableIndexes)
+        {
+            long rows = index.getRowCount();
+            intersectingTotal += rows;
+            inRangeTotal += rows;
+        }
+        for (SSTableIndex index : queryView.sstableIndexes)
+        {
+            long segRows = 0L;
+            for (Segment segment : index.getSegments())
+            {
+                if (segment.intersects(mergeRange))
+                    segRows += segment.metadata.numRows;
+            }
+            intersectingTotal += segRows;
+            inRangeTotal += scaleRowCount(segRows, intersectingSegmentRangeFraction(index.getSSTable(), segRows));
+        }
+        return intersectingTotal > 0L ? Math.min(1.0, (double) inRangeTotal / intersectingTotal) : queryRangeFraction;
     }
 
     @Override
@@ -2527,38 +2799,89 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     }
 
     @Override
-    public double estimateBM25Selectivity(Orderer orderer)
+    public double estimateBM25Selectivity(Orderer ordering)
     {
+        if (ordering == orderer && cachedBm25Selectivity >= 0.0)
+            return cachedBm25Selectivity;
+
         long totalRows = planFactory.tableMetrics.rows;
         if (totalRows == 0)
             return 0.0;
 
         // For OR, estimate the union by the probability of missing every term. The sum of term
         // counts divided by the required number of matches also bounds the number of matching rows.
-        int minimum = orderer.minimumShouldMatch();
-        if (minimum > orderer.getQueryTerms().size())
+        int minimum = ordering.minimumShouldMatch();
+        if (minimum > ordering.getQueryTerms().size())
             return 0.0;
 
-        boolean union = minimum < orderer.getQueryTerms().size();
+        boolean union = minimum < ordering.getQueryTerms().size();
         double selectivity = 1.0;
         double sum = 0.0;
-        for (ByteBuffer term : orderer.getQueryTerms())
+        for (ByteBuffer term : ordering.getQueryTerms())
         {
-            Expression termExpression = new Expression(orderer.context).add(Operator.ANALYZER_MATCHES, term);
+            Expression termExpression = new Expression(ordering.context).add(Operator.ANALYZER_MATCHES, term);
             long termMatchingRows = estimateMatchingRowCount(termExpression, Plan.DataScope.ALL);
-            double fraction = (double) termMatchingRows / totalRows;
-            selectivity *= union ? 1.0 - Math.min(1.0, fraction) : fraction;
+            double fraction = Math.min(1.0, (double) termMatchingRows / totalRows);
+            selectivity *= union ? 1.0 - fraction : fraction;
             sum += fraction;
         }
-        return union ? Math.min(1.0 - selectivity, sum / minimum) : Math.min(1.0, selectivity);
+        double result = union ? Math.min(1.0 - selectivity, sum / minimum) : Math.min(1.0, selectivity);
+        if (ordering == orderer)
+            cachedBm25Selectivity = result;
+        return result;
+    }
+
+    private boolean capsFilterThenSort()
+    {
+        if (orderer == null)
+            return false;
+        if (orderer.isANN())
+            return true;
+        if (orderer.isBM25())
+            return !QueryView.Builder.isSingleKey(mergeRange);
+        return ranges.size() == 1 && RangeUtil.coversFullRing(mergeRange);
     }
 
     @Override
     public int maxFilterThenSortKeys()
     {
-        return (orderer != null && orderer.isANN()) || (ranges.size() == 1 && RangeUtil.coversFullRing(mergeRange))
+        return capsFilterThenSort()
                ? configuredMaxFilterThenSortKeys()
                : Integer.MAX_VALUE;
+    }
+
+    @Override
+    public double queryRangeFraction()
+    {
+        return queryRangeFraction;
+    }
+
+    @Override
+    public OrderedSSTables v10Bm25SSTables(Orderer ordering)
+    {
+        if (!ordering.isBM25() || QueryView.Builder.isSingleKey(mergeRange))
+            return OrderedSSTables.NONE;
+        if (ordering == orderer && cachedV10Bm25SSTables != null)
+            return cachedV10Bm25SSTables;
+        if (queryViewsClosed)
+            return OrderedSSTables.NONE;
+        QueryView view = getOrderingQueryView(ordering);
+        int totalTables = view.sstableIndexes.size();
+        int jaTables = 0;
+        for (SSTableIndex index : view.sstableIndexes)
+        {
+            if (!index.getVersion().onOrAfter(Version.ED))
+            {
+                jaTables = 0;
+                break;
+            }
+            if (index.getVersion().onOrAfter(Version.JA))
+                jaTables++;
+        }
+        OrderedSSTables counts = new OrderedSSTables(jaTables, totalTables);
+        if (ordering == orderer)
+            cachedV10Bm25SSTables = counts;
+        return counts;
     }
 
     @Override

@@ -1672,11 +1672,11 @@ Upgrading
     - An SAI ORDER BY query executed as filter-then-sort switches on a replica to the ordered scan of the ordering
       index, post-filtered by the WHERE clause, once the index returns more candidate keys, before the rows are checked,
       than cassandra.sai.max_filter_then_sort_keys, also with hybrid_sort_order: filter_then_sort. The cap applies to
-      ANN in any key range, and to generic and BM25 ordering only when the replica reads the whole ring as a single
-      range. Results can differ across the cap: ANN recall can change; other rows with the same ordering value as the
-      last row can be returned; BM25 on indexes before version ED averages document lengths over different documents. By
-      default the cap is an eighth of the heap at 1 KiB per key divided by concurrent_reads (32768 keys for 8 GiB and 32
-      reads); 0 or a negative value turns the switch off.
+      ANN in any key range, to BM25 on all non-single-partition reads, and to generic ordering only when the replica
+      reads the whole ring as a single range. Results can differ across the cap: ANN recall can change; other rows with
+      the same ordering value as the last row can be returned; BM25 on indexes before version ED averages document
+      lengths over different documents. By default the cap is an eighth of the heap at 1 KiB per key divided by
+      concurrent_reads (32768 keys for 8 GiB and 32 reads); 0 or a negative value turns the switch off.
     - With the new system property cassandra.sai.sort_then_filter_fallback, on by default, an SAI ORDER BY query planned
       as an ordered scan of the ordering index, post-filtered by the WHERE clause, falls back to filter-then-sort on a
       replica if the matching rows sort late. It does so once it has read the rows of at least 1024 keys, 8 times as many

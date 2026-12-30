@@ -18,6 +18,7 @@
 
 package org.apache.cassandra.index.sai.plan;
 
+import java.nio.ByteBuffer;
 import java.util.*;
 import java.util.function.Consumer;
 import java.util.function.DoubleSupplier;
@@ -433,6 +434,18 @@ abstract public class Plan
             boolean candidateOverCap = candidate.exceedsFilterThenSortCap();
             if (!candidateOverCap && (bestOverCap || candidate.fullCost() <= bestPlanSoFar.fullCost()))
                 bestPlanSoFar = candidate;
+        }
+
+        for (KeysSort ks : bestPlanSoFar.nodesOfType(KeysSort.class))
+        {
+            if (ks.ordering.isBM25()
+                && !ks.usesIncludedIndex()
+                && factory.costEstimator.v10Bm25SSTables(ks.ordering).v10Filtered > 0)
+            {
+                Plan sortThenFilter = bestPlanSoFar.replaceNode(ks.id, ks.getSortThenFilterScan(null));
+                if (sortThenFilter.fullCost() <= bestPlanSoFar.fullCost())
+                    bestPlanSoFar = sortThenFilter;
+            }
         }
 
         bestPlanSoFar = bestPlanSoFar.replaceOverCapKeysSort();
@@ -1628,7 +1641,39 @@ abstract public class Plan
         @Override
         protected double estimateSelectivity()
         {
+            if (ordering.isBM25() && ordering.minimumShouldMatch() < ordering.getQueryTerms().size())
+            {
+                double bm25Selectivity = factory.costEstimator.estimateBM25Selectivity(ordering);
+                if (sourceMatchesQueryTerm())
+                    return min(source.selectivity(), bm25Selectivity);
+                return min(source.selectivity() * bm25Selectivity, bm25Selectivity);
+            }
             return source.selectivity();
+        }
+
+        private boolean sourceMatchesQueryTerm()
+        {
+            String indexName = ordering.getIndexName();
+            if (indexName == null)
+                return false;
+            List<ByteBuffer> queryTerms = ordering.getQueryTerms();
+            if (queryTerms.isEmpty())
+                return false;
+            return source.contains(node -> {
+                if (!(node instanceof IndexScan))
+                    return false;
+                IndexScan scan = (IndexScan) node;
+                if (!indexName.equals(scan.getIndexName())
+                    || scan.predicate == null
+                    || scan.predicate.lower == null
+                    || scan.predicate.lower.value == null)
+                    return false;
+                Expression.Op op = scan.predicate.getOp();
+                if (op != Expression.Op.MATCH && op != Expression.Op.EQ)
+                    return false;
+                return queryTerms.contains(scan.predicate.lower.value.raw)
+                       || queryTerms.contains(scan.predicate.lower.value.encoded);
+            });
         }
 
         @Override
@@ -1660,15 +1705,32 @@ abstract public class Plan
 
         private KeysIterationCost estimateBm25SortCost()
         {
-            double expectedKeys = access.expectedAccessCount(source.expectedKeys());
-
+            double keys = source.expectedKeys();
+            double expectedKeys = access.expectedAccessCount(factory.tableMetrics.rows * selectivity());
             int termCount = ordering.getQueryTerms().size();
+
+            CostEstimator.OrderedSSTables tables = factory.costEstimator.v10Bm25SSTables(ordering);
+            int totalTables = tables.total;
+            int jaTables = totalTables > 0 ? min(totalTables, max(0, tables.v10Filtered)) : 0;
+            if (jaTables > 0)
+            {
+                double jaFraction = (double) jaTables / totalTables;
+                double jaKeys = keys * jaFraction;
+                double nonJaKeys = keys - jaKeys;
+                double jaScoreCost = v10Bm25FilterSortCost(keys, jaKeys, termCount, jaTables);
+                double nonJaScoreCost = nonJaKeys > 0.0
+                                        ? orderedReadCost(nonJaKeys) + nonJaKeys * max(1, termCount) * BM25_SCORE_COST
+                                        : 0.0;
+                double initCost = source.fullCost() + jaScoreCost + nonJaScoreCost;
+                return new KeysIterationCost(expectedKeys, initCost, expectedKeys * SAI_KEY_COST);
+            }
+
             // all of the cost for BM25 is up front since the index doesn't give us the information we need
             // to return results in order, in isolation.  The big cost is reading the indexed cells out of
             // the sstables.
             // VSTODO if we had stats on cell size _per column_ we could usefully include ROW_BYTE_COST
             double initCost = source.fullCost()
-                              + source.expectedKeys() * (hrs(ROW_CELL_COST) + ROW_CELL_COST)
+                              + keys * (hrs(ROW_CELL_COST) + ROW_CELL_COST)
                               + termCount * BM25_SCORE_COST;
             return new KeysIterationCost(expectedKeys, initCost, 0);
         }
@@ -1689,7 +1751,7 @@ abstract public class Plan
 
         boolean exceedsFilterThenSortCap()
         {
-            if (ordering.isANN() || ordering.isBM25() || ordering.isGeo())
+            if (ordering.isANN() || ordering.isGeo())
                 return false;
             int maxKeys = factory.costEstimator.maxFilterThenSortKeys();
             if (maxKeys <= 0 || maxKeys == Integer.MAX_VALUE)
@@ -1955,10 +2017,32 @@ abstract public class Plan
         @Override
         protected KeysIterationCost estimateCost()
         {
-            double expectedKeys = access.expectedAccessCount(factory.tableMetrics.rows * selectivity());
-            int expectedKeysInt = Math.max(1, (int) Math.ceil(expectedKeys));
-
+            double bm25Rows = factory.tableMetrics.rows * selectivity();
+            double expectedKeys = access.expectedAccessCount(bm25Rows);
             int termCount = ordering.getQueryTerms().size();
+
+            CostEstimator.OrderedSSTables tables = factory.costEstimator.v10Bm25SSTables(ordering);
+            int totalTables = tables.total;
+            int jaTables = totalTables > 0 ? min(totalTables, max(0, tables.v10Filtered)) : 0;
+            if (jaTables > 0)
+            {
+                double rangeFraction = boundedSelectivity(factory.costEstimator.queryRangeFraction());
+                double rawExpectedKeys = expectedKeys / rangeFraction;
+                double rawBm25Rows = bm25Rows / rangeFraction;
+                double jaFraction = (double) jaTables / totalTables;
+                double jaScanCost = v10Bm25WandScanCost(rawBm25Rows * jaFraction,
+                                                        rawExpectedKeys * jaFraction,
+                                                        termCount,
+                                                        jaTables);
+                double nonJaRows = rawBm25Rows * (1.0 - jaFraction);
+                double nonJaScanCost = nonJaRows > 0.0
+                                       ? hrs(SAI_OPEN_COST) * (totalTables - jaTables)
+                                         + nonJaRows * (hrs(ROW_CELL_COST) + max(1, termCount) * BM25_SCORE_COST)
+                                       : 0.0;
+                return new KeysIterationCost(expectedKeys, jaScanCost + nonJaScanCost, expectedKeys * SAI_KEY_COST);
+            }
+
+            int expectedKeysInt = Math.max(1, (int) Math.ceil(expectedKeys));
             double initCost = expectedKeysInt * (hrs(ROW_CELL_COST) + ROW_CELL_COST)
                               + termCount * BM25_SCORE_COST;
 
@@ -2678,6 +2762,24 @@ abstract public class Plan
         }
 
         /**
+         * Returns the BM25-index SSTable counts in the query view for format JA block-max
+         * scoring and total BM25-index SSTables.
+         */
+        default OrderedSSTables v10Bm25SSTables(Orderer ordering)
+        {
+            return OrderedSSTables.NONE;
+        }
+
+        /**
+         * Returns the fraction of rows in the intersecting SSTables covered by the query ranges,
+         * in {@code (0.0, 1.0]}.
+         */
+        default double queryRangeFraction()
+        {
+            return 1.0;
+        }
+
+        /**
          * Returns the maximum number of keys that filter-then-sort may materialize before switching to
          * sort-then-filter, or a non-positive value or {@link Integer#MAX_VALUE} when uncapped.
          */
@@ -2804,6 +2906,36 @@ abstract public class Plan
 
         /** Cost to perform BM25 scoring, per query term */
         public final static double BM25_SCORE_COST = 0.5;
+
+        /**
+         * Cost to map candidate keys to segment rows and score them using format JA BM25 postings
+         * and document lengths without reading base-table cells.
+         */
+        public static double v10Bm25FilterSortCost(double candidateKeys, double jaKeys, int termCount, int sstables)
+        {
+            if (candidateKeys <= 0.0)
+                return 0.0;
+            int tables = max(1, sstables);
+            int terms = max(1, termCount);
+            return hrs(SAI_OPEN_COST) * tables
+                   + candidateKeys * ORDERED_SORT_KEY_COST * tables
+                   + jaKeys * (hrs(ROW_CELL_COST) + terms * BM25_SCORE_COST);
+        }
+
+        /**
+         * Cost to score top-K candidates in format JA using MaxScore and block-max skipping.
+         */
+        public static double v10Bm25WandScanCost(double matchingRows, double expectedKeys, int termCount, int sstables)
+        {
+            int tables = max(1, sstables);
+            int terms = max(1, termCount);
+            double evaluated = matchingRows <= 0.0
+                               ? 0.0
+                               : min(matchingRows, max(expectedKeys, Math.sqrt(matchingRows * max(1.0, expectedKeys))));
+            return hrs(SAI_OPEN_COST) * tables
+                   + evaluated * (ORDERED_POSTING_COST + terms * BM25_SCORE_COST)
+                   + expectedKeys * hrs(ROW_CELL_COST);
+        }
 
         /** Cost to begin processing PKs into index ordinals for estimateAnnSortCost */
         // DC introduced the one-to-many ordinal mapping optimization

@@ -967,8 +967,8 @@ public enum CassandraRelevantProperties
      * replica switches to sort-then-filter: it reads the ordering index in order and filters the rows with the WHERE
      * clause. The switch also happens when the query sets {@code hybrid_sort_order: filter_then_sort}.
      * <p>
-     * The cap applies to ANN ordering in any key range, and to other orderings only when the replica reads the whole
-     * ring as a single range.
+     * The cap applies to ANN ordering in any key range, to BM25 ordering on all non-single-partition reads, and to
+     * other orderings only when the replica reads the whole ring as a single range.
      * <p>
      * Default: an eighth of the maximum heap size, divided by 1 KiB per key and by {@code concurrent_reads}.
      * Zero or a negative value disables the switch.

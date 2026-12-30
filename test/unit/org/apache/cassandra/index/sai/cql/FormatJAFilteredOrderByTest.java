@@ -52,6 +52,8 @@ import org.apache.cassandra.index.sai.plan.Plan;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_ENABLE_DEEP_PAGING;
+import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_MAX_FILTER_THEN_SORT_KEYS;
+import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_QUERY_PLAN_METRICS_ENABLED;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
@@ -978,6 +980,114 @@ public class FormatJAFilteredOrderByTest extends SAITester
             assertPagedCks("SELECT ck FROM %s WHERE tag = 'multi_seg_tail' ORDER BY votes DESC LIMIT 100" + plan, 5, expectedMultiVotes);
             assertPagedCks("SELECT ck FROM %s WHERE tag = 'multi_seg_tail' ORDER BY title DESC LIMIT 100" + plan, 5, expectedMultiTitles);
         }
+    }
+
+    @Test
+    public void testFilteredBm25PlanningAndContainsParity() throws Throwable
+    {
+        properties.set(SAI_QUERY_PLAN_METRICS_ENABLED, true);
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, tags set<text>, cat text, body text)");
+        disableCompaction();
+        createIndex("CREATE INDEX ON %s(tags) USING 'sai'");
+        createIndex("CREATE INDEX ON %s(cat) USING 'sai'");
+        createIndex("CREATE INDEX ON %s(body) USING 'sai' WITH OPTIONS = {'index_analyzer': 'standard'}");
+
+        String table = KEYSPACE + "." + currentTable();
+        StringBuilder batch = new StringBuilder();
+        int inBatch = 0;
+        int totalRows = 2400;
+        for (int pk = 0; pk < totalRows; pk++)
+        {
+            String tag1 = pk % 100 == 0 ? "rare_tag" : (pk % 2 == 0 ? "broad_tag" : "other_tag");
+            String tag2 = pk % 10 == 0 ? "mid_tag" : "common_tag";
+            String cat = pk % 100 == 0 ? "rare_cat" : "broad_cat";
+            int alphaReps = 1 + (pk % 5);
+            int betaReps = (pk % 3 == 0) ? (1 + (pk % 4)) : 0;
+            int fillerReps = 2 + (pk % 17);
+            StringBuilder body = new StringBuilder();
+            for (int r = 0; r < alphaReps; r++)
+                body.append("alpha ");
+            for (int r = 0; r < betaReps; r++)
+                body.append("beta ");
+            if (pk % 50 == 0)
+                body.append("rareword ");
+            for (int r = 0; r < fillerReps; r++)
+                body.append("filler").append(r % 7).append(' ');
+
+            if (inBatch == 0)
+                batch.append("BEGIN UNLOGGED BATCH ");
+            batch.append("INSERT INTO ").append(table).append(" (pk, tags, cat, body) VALUES (")
+                 .append(pk).append(", {'").append(tag1).append("', '").append(tag2).append("'}, '")
+                 .append(cat).append("', '").append(body.toString().trim()).append("'); ");
+            if (++inBatch == 50 || pk == totalRows - 1)
+            {
+                batch.append("APPLY BATCH");
+                execute(batch.toString());
+                batch.setLength(0);
+                inBatch = 0;
+            }
+        }
+        flush();
+
+        String orOpt = " WITH bm25_options = {'operator': 'OR'}";
+        String andOrOpt = " AND bm25_options = {'operator': 'OR'}";
+
+        // Selective CONTAINS + BM25 (OR and AND) chooses filter-then-sort and matches exact results and scores.
+        assertBm25PlanAndParity("SELECT pk, score() FROM %s WHERE tags CONTAINS 'rare_tag' ORDER BY body BM25 OF 'alpha beta' LIMIT 10",
+                                orOpt, andOrOpt, true);
+        assertBm25PlanAndParity("SELECT pk, score() FROM %s WHERE tags CONTAINS 'rare_tag' ORDER BY body BM25 OF 'alpha beta' LIMIT 10",
+                                "", "", true);
+        assertBm25PlanAndParity("SELECT pk, score() FROM %s WHERE cat = 'rare_cat' ORDER BY body BM25 OF 'alpha rareword' LIMIT 10",
+                                orOpt, andOrOpt, true);
+
+        // Broad CONTAINS and NOT CONTAINS + BM25 choose sort-then-filter (Bm25IndexScan) and match parity.
+        assertBm25PlanAndParity("SELECT pk, score() FROM %s WHERE tags CONTAINS 'broad_tag' ORDER BY body BM25 OF 'alpha beta' LIMIT 10",
+                                orOpt, andOrOpt, false);
+        assertBm25PlanAndParity("SELECT pk, score() FROM %s WHERE tags CONTAINS 'broad_tag' ORDER BY body BM25 OF 'alpha beta' LIMIT 10",
+                                "", "", false);
+        assertBm25PlanAndParity("SELECT pk, score() FROM %s WHERE tags NOT CONTAINS 'broad_tag' ORDER BY body BM25 OF 'alpha beta' LIMIT 10",
+                                orOpt, andOrOpt, false);
+
+        // Over-cap filter (240 rows > cap 50) picks sort-then-filter in default planning and switches forced FILTER_THEN_SORT
+        // at execution time without losing result or score parity.
+        properties.set(SAI_MAX_FILTER_THEN_SORT_KEYS, 50);
+        String overCapQuery = "SELECT pk, score() FROM %s WHERE tags CONTAINS 'mid_tag' ORDER BY body BM25 OF 'alpha beta' LIMIT 10";
+        assertBm25PlanAndParity(overCapQuery, orOpt, andOrOpt, false);
+        TableQueryMetrics.PerTable.QueryPlanMetrics metrics = perTableMetrics().queryPlanMetrics;
+        long ftsBefore = metrics.filterThenSortQueriesCompleted.getCount();
+        long stfBefore = metrics.sortThenFilterQueriesCompleted.getCount();
+        Object[][] forcedOverCap = getRows(execute(overCapQuery + FILTER_THEN_SORT + andOrOpt));
+        assertThat(metrics.filterThenSortQueriesCompleted.getCount() - ftsBefore).isEqualTo(0L);
+        assertThat(metrics.sortThenFilterQueriesCompleted.getCount() - stfBefore).isEqualTo(1L);
+        assertThat(forcedOverCap).isEqualTo(getRows(execute(overCapQuery + SORT_THEN_FILTER + andOrOpt)));
+
+        // Token-range (non-full-ring) CONTAINS + BM25 enforces cap on broad range and keeps exact result and score parity.
+        String tokenRange = "token(pk) > " + (Long.MIN_VALUE / 2) + " AND token(pk) <= " + (Long.MAX_VALUE / 2);
+        assertBm25PlanAndParity("SELECT pk, score() FROM %s WHERE " + tokenRange + " AND tags CONTAINS 'broad_tag' ORDER BY body BM25 OF 'alpha beta' LIMIT 10",
+                                orOpt, andOrOpt, false);
+        assertBm25PlanAndParity("SELECT pk, score() FROM %s WHERE " + tokenRange + " AND tags CONTAINS 'rare_tag' ORDER BY body BM25 OF 'alpha beta' LIMIT 10",
+                                orOpt, andOrOpt, true);
+        assertBm25PlanAndParity("SELECT pk, score() FROM %s WHERE " + tokenRange + " AND tags CONTAINS 'rare_tag' ORDER BY body BM25 OF 'alpha beta' LIMIT 10",
+                                "", "", true);
+    }
+
+    private void assertBm25PlanAndParity(String baseQuery, String defaultSuffix, String overrideSuffix, boolean expectFilterThenSort)
+    {
+        TableQueryMetrics.PerTable.QueryPlanMetrics metrics = perTableMetrics().queryPlanMetrics;
+        long ftsBefore = metrics.filterThenSortQueriesCompleted.getCount();
+        long stfBefore = metrics.sortThenFilterQueriesCompleted.getCount();
+
+        Object[][] def = getRows(execute(baseQuery + defaultSuffix));
+        long ftsDelta = metrics.filterThenSortQueriesCompleted.getCount() - ftsBefore;
+        long stfDelta = metrics.sortThenFilterQueriesCompleted.getCount() - stfBefore;
+        assertThat(ftsDelta).as("filterThenSort count for %s", baseQuery + defaultSuffix).isEqualTo(expectFilterThenSort ? 1L : 0L);
+        assertThat(stfDelta).as("sortThenFilter count for %s", baseQuery + defaultSuffix).isEqualTo(expectFilterThenSort ? 0L : 1L);
+
+        Object[][] fts = getRows(execute(baseQuery + FILTER_THEN_SORT + overrideSuffix));
+        Object[][] stf = getRows(execute(baseQuery + SORT_THEN_FILTER + overrideSuffix));
+        assertThat(def.length).as("Non-empty results for %s", baseQuery).isGreaterThan(0);
+        assertThat(def).as("Default vs SORT_THEN_FILTER parity for %s", baseQuery).isEqualTo(stf);
+        assertThat(fts).as("FILTER_THEN_SORT vs SORT_THEN_FILTER parity for %s", baseQuery).isEqualTo(stf);
     }
 
     private static List<Integer> extractCks(UntypedResultSet rs)
