@@ -55,6 +55,10 @@ public interface ShardManager
     /// calculation.
     double MINIMUM_TOKEN_COVERAGE = Math.scalb(1.0, -48);
 
+    /// The fraction of a shard that a task may be short of its share of the token space when shards are grouped into a
+    /// limited number of tasks, see [#splitSSTablesInShardsLimited]. It only covers rounding.
+    double SHARD_SPAN_TOLERANCE = 1e-6;
+
     static ShardManager create(DiskBoundaries diskBoundaries, AbstractReplicationStrategy rs, boolean isReplicaAware)
     {
         List<Token> diskPositions = diskBoundaries.getPositions();
@@ -285,26 +289,33 @@ public interface ShardManager
         if (coveredShards <= maxParallelism)
             return splitSSTablesInShards(sstables, operationRange, numShardsForDensity, maker);
 
-        var shards = splitSSTablesInShards(sstables,
-                                           operationRange,
-                                           numShardsForDensity,
-                                           (rangeSSTables, range) -> Pair.create(Set.copyOf(rangeSSTables), range));
+        List<Pair<Set<R>, Range<Token>>> shards = new ArrayList<>();
+        // The part of the local token space in each shard. The ranges of the shards can include space that isn't local.
+        List<Double> spans = new ArrayList<>();
+        assignSSTablesInShards(sstables, operationRange, numShardsForDensity, (rangeSSTables, boundaries) -> {
+            shards.add(Pair.create(Set.copyOf(rangeSSTables), boundaries.shardSpan()));
+            spans.add(boundaries.shardSpanSize());
+        });
 
-        return applyMaxParallelism(maxParallelism, maker, shards);
+        return applyMaxParallelism(maxParallelism, maker, shards, spans);
     }
 
     private static <T, R extends CompactionSSTable> List<T> applyMaxParallelism(int maxParallelism,
                                                                                 BiFunction<Collection<R>, Range<Token>, T> maker,
-                                                                                List<Pair<Set<R>, Range<Token>>> shards)
+                                                                                List<Pair<Set<R>, Range<Token>>> shards,
+                                                                                List<Double> spans)
     {
         Iterator<Pair<Set<R>, Range<Token>>> iter = shards.iterator();
+        Iterator<Double> spanIter = spans.iterator();
         List<T> tasks = new ArrayList<>(maxParallelism);
         int shardsRemaining = shards.size();
         int tasksRemaining = maxParallelism;
 
         if (shardsRemaining > tasksRemaining)
         {
-            double totalSpan = shards.stream().map(Pair::right).mapToDouble(r -> r.left.size(r.right)).sum();
+            double totalSpan = 0;
+            for (double span : spans)
+                totalSpan += span;
             double spanPerTask = totalSpan / maxParallelism;
 
             Set<R> currentSSTables = new HashSet<>();
@@ -317,7 +328,7 @@ public interface ShardManager
                 Pair<Set<R>, Range<Token>> pair = iter.next(); // shardsRemaining counts the shards so iter can't be exhausted at this point
                 Token currentStart = pair.right.left;
                 Token currentEnd = pair.right.right;
-                double span = currentStart.size(currentEnd);
+                double span = spanIter.next();
 
                 if (rangeStart == null)
                     rangeStart = currentStart;
@@ -327,7 +338,8 @@ public interface ShardManager
 
                 // If there is only one task remaining, we should not issue it until we are processing the last shard.
                 // The latter condition is normally guaranteed, but floating point rounding has a very small chance of making the calculations wrong
-                if (currentSpan >= spanPerTask && tasksRemaining > 1)
+                // Rounding can leave the shards of a task a little short of its share, which should not pull in a further shard.
+                if (currentSpan + span * SHARD_SPAN_TOLERANCE >= spanPerTask && tasksRemaining > 1)
                 {
                     tasks.add(maker.apply(currentSSTables, new Range<>(rangeStart, currentEnd)));
                     --tasksRemaining;
