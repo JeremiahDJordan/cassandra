@@ -39,6 +39,7 @@ import com.google.common.hash.Hashing;
 import io.netty.util.concurrent.FastThreadLocal;
 
 import org.agrona.collections.IntArrayList;
+import org.apache.cassandra.cql3.LikePatterns;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.json.model.EscapedPaths;
 import org.apache.cassandra.index.json.model.JsonValue;
@@ -64,6 +65,8 @@ import org.apache.lucene.analysis.tokenattributes.PositionIncrementAttribute;
 import org.apache.lucene.analysis.tokenattributes.TermToBytesRefAttribute;
 import org.apache.lucene.util.ArrayUtil;
 import org.apache.lucene.util.BytesRef;
+import org.apache.lucene.util.automaton.Automaton;
+import org.apache.lucene.util.automaton.TooComplexToDeterminizeException;
 
 /**
  * The analyzed paths of an index, in their order. Safe to share between threads, as an analyzer keeps what a text needs by
@@ -932,6 +935,54 @@ public final class TextPaths implements AutoCloseable
         for (TextQuery.Word word : isAnyWord ? anyWords.values() : forms.values())
             words.add(words.isEmpty() ? word : word.asAlternative());
         return new TextQuery(places, weights, words, true, 0);
+    }
+
+    /**
+     * The expression is compared with the words as the analyzer of each path leaves them.
+     *
+     * @param expression of the client for one whole word, as of {@code REGEX} in CQL
+     * @param names of the paths, one of which has to have a word that matches
+     */
+    public TextQuery wordRegex(String expression, Collection<String> names) throws InvalidTextQueryException
+    {
+        checkCount(names.size());
+        int[] places = new int[names.size()];
+        float[] weights = new float[places.length];
+        Arrays.fill(weights, 1);
+        Map<String, TextQuery.Word> words = new LinkedHashMap<>();
+        try
+        {
+            Automaton automaton = LikePatterns.regexAutomaton(expression);
+            boolean isAnyWord = LikePatterns.acceptsAll(automaton);
+            int i = 0;
+            for (String name : names)
+            {
+                places[i] = placeOf(name);
+                String member = member(name, places[i]);
+                byte[] key = member == null ? new byte[0] : MemberWords.key(member);
+                String before = new String(key, StandardCharsets.UTF_8);
+                long place = 1L << i++;
+                TextQuery.Word same = words.get(before);
+                if (same != null)
+                {
+                    words.put(before, same.at(same.places() | place));
+                    continue;
+                }
+                if (!isAnyWord)
+                    MemberWords.checkIsShort(key);
+                TextQuery.Word word = isAnyWord ? TextQuery.Word.any(expression, key, place) : TextQuery.Word.regex(expression, StringPattern.regex(expression, automaton, before), key, place);
+                words.put(before, words.isEmpty() ? word : word.asAlternative());
+            }
+        }
+        catch (TooComplexToDeterminizeException e)
+        {
+            throw new InvalidTextQueryException("The regular expression is too complex");
+        }
+        catch (IllegalArgumentException e)
+        {
+            throw new InvalidTextQueryException(e.getMessage());
+        }
+        return new TextQuery(places, weights, new ArrayList<>(words.values()), true, 0);
     }
 
     private static void checkCount(int paths) throws InvalidTextQueryException

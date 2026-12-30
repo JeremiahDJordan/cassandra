@@ -108,6 +108,28 @@ public class TextOperandsTest
     }
 
     @Test
+    public void testRegularExpressionOfAWord() throws Exception
+    {
+        TextQuery query = match("{\"title, a.b\": {\"$match\": {\"regex\": \"err(or)?\\\\d{3}\"}}}");
+        assertThat(query.pathCount()).isEqualTo(2);
+        assertThat(query.words()).hasSize(1);
+        assertThat(query.words().get(0).pattern().matches("error404")).isTrue();
+        assertThat(query.words().get(0).pattern().matches("error4041")).isFalse();
+        assertThat(query.isAnyWord()).isFalse();
+        for (String all : List.of(".*", ".+", "(.*a.*)?|[^a]*", ".*.*"))
+            assertThat(match("{\"title\": {\"$match\": {\"regex\": \"" + all + "\"}}}").isAnyWord()).as(all).isTrue();
+        for (String some : List.of("", "..+", ".", "[^a]*", "(.*a)?", "[\\u0000-\\uFFFF]+"))
+            assertThat(match("{\"title\": {\"$match\": {\"regex\": \"" + some + "\"}}}").isAnyWord()).as(some).isFalse();
+
+        assertInvalid("{\"filter\": {\"title\": {\"$match\": {\"regex\": 1}}}}", "Not a string");
+        assertInvalid("{\"filter\": {\"title\": {\"$match\": {\"regex\": \"(a\"}}}}", "");
+        assertInvalid("{\"filter\": {\"title\": {\"$match\": {\"regex\": \"(?i)a\"}}}}", "(?");
+        assertInvalid("{\"filter\": {\"title\": {\"$match\": {\"regex\": \"(a|b)*a(a|b){20}\"}}}}", "too complex");
+        assertInvalid("{\"filter\": {\"title\": {\"$match\": {\"regex\": \"a\", \"query\": \"a\"}}}}", "Not beside regex");
+        assertInvalid("{\"sort\": {\"$search\": {\"regex\": \"a\", \"path\": \"title\"}}}", "Not an object with a query");
+    }
+
+    @Test
     public void testInvalidMatch()
     {
         for (String operand : List.of("null", "1", "true", "[]", "{}", "[\"red\"]", "{\"matchCriteria\": \"any\"}", "{\"$date\": 1}"))

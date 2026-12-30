@@ -608,7 +608,7 @@ public class JsonCountTest extends JsonSAITester
         write("otherMember", 10, "{\"n\":1,\"title\":\"red\",\"attributes\":{\"color\":\"blue\",\"size\":\"red\"}}");
         List<String> text = new ArrayList<>();
         for (String condition : List.of(WORD_PATTERN, ANY_WORD, "{\"attributes.color\":{\"$match\":\"red\"}}",
-                                        "{\"attributes.color\":{\"$match\":{\"like\":\"%\"}}}"))
+                                        "{\"attributes.color\":{\"$match\":{\"like\":\"%\"}}}", "{\"attributes.color\":{\"$match\":{\"regex\":\"(r.*)?\"}}}"))
         {
             for (String filter : List.of(condition, "{\"$not\":" + condition + '}'))
             {

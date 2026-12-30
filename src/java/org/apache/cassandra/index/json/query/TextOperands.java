@@ -62,6 +62,7 @@ final class TextOperands
     private static final String SLOP = "slop";
     private static final Set<String> PHRASE_KEYS = Set.of(QUERY, SLOP);
     private static final String LIKE = "like";
+    private static final String REGEX = "regex";
     private static final String ESCAPE = "escape";
     private static final Set<String> LIKE_KEYS = Set.of(LIKE, ESCAPE);
     private static final Set<String> MATCH_KEYS = Set.of(QUERY, MATCH_CRITERIA, FUZZY, PREFIX);
@@ -94,6 +95,9 @@ final class TextOperands
 
         if (operand.kind() == Kind.OBJECT && ((ObjectValue) operand).get(LIKE) != null)
             return new Filter.TextMatch(name, wordLike((ObjectValue) operand, weights.keySet(), position), isNegated);
+
+        if (operand.kind() == Kind.OBJECT && ((ObjectValue) operand).get(REGEX) != null)
+            return new Filter.TextMatch(name, wordRegex((ObjectValue) operand, weights.keySet(), position), isNegated);
 
         ObjectValue members = members(operand, MATCH_KEYS, "Neither a string nor an object with a " + QUERY, position);
         return new Filter.TextMatch(name, query(members, weights, false, position), isNegated);
@@ -272,6 +276,23 @@ final class TextOperands
         {
             return paths.query(text, Collections.unmodifiableMap(weights),
                                new TextQuery.Options(isAll, maxEdits, prefixLength, areEditsExact, hasPrefix, maxExpansions, isCrossFields));
+        }
+        catch (InvalidTextQueryException e)
+        {
+            throw InvalidExpressionException.at(position, e.getMessage());
+        }
+    }
+
+    private TextQuery wordRegex(ObjectValue members, Set<String> names, ValuePath position) throws InvalidExpressionException
+    {
+        for (int i = 0; i < members.size(); i++)
+        {
+            if (!members.name(i).equals(REGEX))
+                throw InvalidExpressionException.at(position.member(members.name(i)), "Not beside " + REGEX);
+        }
+        try
+        {
+            return paths.wordRegex(text(members.get(REGEX), position.member(REGEX)), names);
         }
         catch (InvalidTextQueryException e)
         {

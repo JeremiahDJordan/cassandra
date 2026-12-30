@@ -38,6 +38,7 @@ import org.apache.lucene.util.automaton.CompiledAutomaton;
 import org.apache.lucene.util.automaton.LevenshteinAutomata;
 import org.apache.lucene.util.automaton.Operations;
 import org.apache.lucene.util.automaton.TooComplexToDeterminizeException;
+import org.apache.lucene.util.automaton.Transition;
 import org.apache.lucene.util.automaton.UTF32ToUTF8;
 
 /**
@@ -465,6 +466,66 @@ public final class LikePatterns
         if (!value.hasRemaining())
             throw new IllegalArgumentException("Invalid FUZZY term");
         return value.duplicate().position(value.position() + 1);
+    }
+
+    /**
+     * @param pattern as of {@link Operator#REGEX}
+     * @return the deterministic automaton, on characters
+     * @throws IllegalArgumentException if the pattern is invalid or too large
+     * @throws TooComplexToDeterminizeException if the pattern is too large
+     */
+    public static Automaton regexAutomaton(String pattern)
+    {
+        return RegexAutomaton.build(pattern);
+    }
+
+    /**
+     * For a search that has more in its index than the strings themselves.
+     *
+     * @param automaton of {@link #regexAutomaton}. The empty string is left out
+     * @param before what each string has before the part that has to match
+     * @throws IllegalArgumentException if the automaton is too large
+     * @throws TooComplexToDeterminizeException if the automaton is too large
+     */
+    public static CompiledAutomaton compileRegex(Automaton automaton, String before)
+    {
+        Automaton matching = automaton;
+        if (automaton.isAccept(0))
+        {
+            Automaton notEmpty = new Automaton();
+            int start = notEmpty.createState();
+            int end = notEmpty.createState();
+            notEmpty.setAccept(end, true);
+            notEmpty.addTransition(start, end, Character.MIN_CODE_POINT, Character.MAX_CODE_POINT);
+            notEmpty.addTransition(end, end, Character.MIN_CODE_POINT, Character.MAX_CODE_POINT);
+            notEmpty.finishState();
+            matching = Operations.intersection(automaton, notEmpty);
+        }
+        return boundedCompile(Operations.concatenate(Automata.makeString(before), matching), false, MAX_STATES);
+    }
+
+    /**
+     * @param automaton of {@link #regexAutomaton}
+     * @return whether it accepts all strings, maybe without the empty one
+     */
+    public static boolean acceptsAll(Automaton automaton)
+    {
+        Transition transition = new Transition();
+        for (int state = 0; state < automaton.getNumStates(); state++)
+        {
+            int next = Character.MIN_CODE_POINT;
+            int count = automaton.initTransition(state, transition);
+            for (int i = 0; i < count; i++)
+            {
+                automaton.getNextTransition(transition);
+                if (transition.min > next || !automaton.isAccept(transition.dest))
+                    return false;
+                next = transition.max + 1;
+            }
+            if (next <= Character.MAX_CODE_POINT)
+                return false;
+        }
+        return automaton.getNumStates() > 0;
     }
 
     private static CompiledAutomaton boundedCompile(Automaton automaton, boolean finite, int maxStates)

@@ -31,6 +31,7 @@ import java.util.Random;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.function.IntPredicate;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
@@ -756,6 +757,78 @@ public class JsonTextIndexTest extends JsonTextIndexTester
         });
     }
 
+    @Test
+    public void testRegularExpressionsOfWords() throws Throwable
+    {
+        createTableWithIndex("{'text_paths': 'title, attr.*'}");
+        createRows(Map.of("code", "{\"title\": \"Error404 on disk\", \"n\": 1}",
+                          "two", "{\"title\": \"disk full\", \"attr\": {\"a\": \"err500\"}, \"n\": 2}",
+                          "member", "{\"attr\": {\"b\": \"error404\"}, \"n\": 3}",
+                          "none", "{\"n\": 4}"));
+        String regex = "{\"$match\": {\"regex\": ";
+        runThenFlushThenCompact(() -> {
+            assertFound("title", regex + "\"err(or)?[0-9]{3}\"}}", "code");
+            assertFound("title, attr.a", regex + "\"err(or)?[0-9]{3}\"}}", "code", "two");
+            // the words are in small letters
+            assertFound("title", regex + "\"Err.*\"}}");
+            assertFound("title", regex + "\"err.*\"}}", "code");
+            // one whole word
+            assertFound("title", regex + "\"rror\"}}");
+            assertFound("title", regex + "\"\"}}");
+            assertFound("title", regex + "\"disk full\"}}");
+            assertFound("title", regex + "\".*\"}}", "code", "two");
+            // no word is empty
+            assertFound("title", regex + "\"(on)?\"}}", "code");
+            assertFound("attr.a", regex + "\"(on)?\"}}");
+            assertFound("attr.b", regex + "\".*\"}}", "member");
+            assertFound("title", regex + "\"[^\\\\w\\\\W]\"}}");
+            assertThat(ids("{\"filter\": {\"$not\": {\"title\": " + regex + "\".*k\"}}}}}", 0)).containsExactlyInAnyOrder("member", "none");
+            assertThat(ids("{\"filter\": {\"title\": " + regex + "\"di.k\"}}}, \"sort\": {\"n\": -1}}", 0)).containsExactly("two", "code");
+        });
+    }
+
+    @Test
+    public void testRandomRegularExpressionsOfWords() throws Throwable
+    {
+        Random random = new Random(5);
+        createTableWithIndex("{'text_paths': 'title, attr.*'}");
+        Map<String, List<List<String>>> rows = new HashMap<>();
+        for (int i = 0; i < 200; i++)
+        {
+            if (i == 100)
+                flush();
+            List<List<String>> values = new ArrayList<>();
+            for (int j = 0; j < 3; j++)
+            {
+                List<String> words = new ArrayList<>();
+                for (int k = random.nextInt(3); k > 0; k--)
+                    words.add(IntStream.rangeClosed(0, random.nextInt(4)).mapToObj(l -> "ab1".substring(random.nextInt(3)).substring(0, 1)).collect(Collectors.joining()));
+                values.add(words);
+            }
+            String id = "k" + random.nextInt(120);
+            rows.put(id, values);
+            execute("INSERT INTO %s (id, doc) VALUES (?, ?)", id, String.format("{\"title\": \"%s\", \"attr\": {\"a\": \"%s\", \"ab\": \"%s\"}}",
+                                                                                values.stream().map(words -> String.join(" ", words)).toArray()));
+        }
+        String[] parts = { "a", "b", "1", ".", "[ab]", "[^a]", "\\\\d", "a*", "(b|1a)", "(ab)?", ".*", "b+" };
+        String[] paths = { "title", "attr.a", "attr.ab" };
+        runThenFlushThenCompact(() -> {
+            for (int i = 0; i < 100; i++)
+            {
+                String regex = IntStream.rangeClosed(0, random.nextInt(4)).mapToObj(j -> parts[random.nextInt(parts.length)]).collect(Collectors.joining());
+                Pattern pattern = Pattern.compile(regex.replace("\\\\", "\\"));
+                int path = random.nextInt(paths.length);
+                Set<String> expected = rows.entrySet().stream().filter(row -> row.getValue().get(path).stream().anyMatch(word -> pattern.matcher(word).matches())).map(Map.Entry::getKey).collect(Collectors.toSet());
+                String filter = "{\"" + paths[path] + "\": {\"$match\": {\"regex\": \"" + regex + "\"}}}";
+                assertThat(ids("{\"filter\": " + filter + '}', 0)).as(filter).containsExactlyInAnyOrderElementsOf(expected);
+                Set<String> others = new TreeSet<>(rows.keySet());
+                others.removeAll(expected);
+                String not = i % 2 == 0 ? "{\"$not\": " + filter + '}' : "{\"$nor\": [" + filter + "]}";
+                assertThat(ids("{\"filter\": " + not + '}', 0)).as(not).containsExactlyInAnyOrderElementsOf(others);
+            }
+        });
+    }
+
     /**
      * The words are compared once, although the order comes to the rows in any order.
      */
@@ -982,7 +1055,8 @@ public class JsonTextIndexTest extends JsonTextIndexTester
             assertFound("a." + name, "{\"$match\": {\"like\": \"xx%\"}}", "fits");
             assertFound("a." + name, "{\"$match\": {\"like\": \"%\"}}", "fits");
             assertFound("a." + longName, "{\"$match\": {\"like\": \"%\"}}");
-            for (String operand : new String[]{ "{\"query\": \"shoes\", \"fuzzy\": {}}", "{\"like\": \"%x\"}" })
+            assertFound("a." + name, "{\"$match\": {\"regex\": \"x*\"}}", "fits");
+            for (String operand : new String[]{ "{\"query\": \"shoes\", \"fuzzy\": {}}", "{\"like\": \"%x\"}", "{\"regex\": \"x*\"}" })
                 assertRefused("{\"filter\": {\"a." + "n".repeat(990) + "\": {\"$match\": " + operand + "}}}", 0, "The name of the member is too long");
             assertRefused("{\"filter\": {\"a." + name + "\": {\"$match\": \"" + longest + "x\"}}}", 0, "more than 1024 bytes");
         });

@@ -96,7 +96,7 @@ public final class StringPattern
         if (isOneString)
             automaton = Automata.makeBinary(compiled.term);
         else
-            automaton = compiled.type == CompiledAutomaton.AUTOMATON_TYPE.ALL ? Automata.makeAnyBinary() : compiled.automaton;
+            automaton = compiled.type == CompiledAutomaton.AUTOMATON_TYPE.ALL ? Automata.makeAnyBinary() : compiled.type == CompiledAutomaton.AUTOMATON_TYPE.NONE ? none() : compiled.automaton;
         this.run = isOneString || compiled.runAutomaton == null ? new ByteRunAutomaton(automaton, true, Operations.DEFAULT_DETERMINIZE_WORK_LIMIT) : compiled.runAutomaton;
         this.prefix = AutomatonQueries.commonPrefixBytes(compiled);
         this.isPrefix = false;
@@ -201,6 +201,35 @@ public final class StringPattern
             throw new IllegalArgumentException("The pattern is too complex, it has too many _ or repeated characters after a %");
         }
         return new StringPattern(internal, compiled, Grams.ofPattern(internal), longestPart(internal));
+    }
+
+    private static Automaton none()
+    {
+        Automaton none = new Automaton();
+        none.createState();
+        none.finishState();
+        return none;
+    }
+
+    /**
+     * @param expression as of {@code REGEX} in CQL. It matches a whole string, and never the empty one
+     * @param automaton of the expression, from {@link LikePatterns#regexAutomaton}
+     * @param before the characters that all strings begin with, before those that match the expression
+     * @throws IllegalArgumentException if the expression needs too large an automaton. The message is for the client
+     */
+    public static StringPattern regex(String expression, Automaton automaton, String before)
+    {
+        CompiledAutomaton compiled;
+        try
+        {
+            compiled = LikePatterns.compileRegex(automaton, before);
+        }
+        catch (TooComplexToDeterminizeException e)
+        {
+            throw new IllegalArgumentException("The regular expression is too complex");
+        }
+        // not the internal form of a pattern, as in the one of a word with edits
+        return new StringPattern(LikePatterns.ESCAPE + "/" + before.length() + ' ' + before + expression, compiled, Collections.emptyList(), NO_PART);
     }
 
     /**

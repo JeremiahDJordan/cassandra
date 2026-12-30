@@ -941,6 +941,12 @@ New features
       character that takes this meaning from the next one. The analyzer changes the letters of the pattern as those of
       the words, such as to lower case, but doesn't take endings off. A pattern that begins with % is compared with all
       words at the path. "%" alone finds the texts that have any word.
+      Or it takes a regular expression, with the syntax of REGEX in CQL and the same limits:
+        {"body": {"$match": {"regex": "err(or)?[0-9]{3}"}}}
+      It has to match one whole word, and not the text or a part of it, so an expression with a space finds nothing
+      where the analyzer cuts at spaces. The expression is used as it is written, on the words as the analyzer leaves
+      them. With the standard analyzer "err.*" finds "Error", and "Err.*" finds nothing. An expression that doesn't begin
+      with fixed letters is compared with all words at the path, and ".*" finds the texts that have any word.
       A word below three letters has no typing errors in a search, and one below six at most one. With "exactEdits": true
       in "$fuzzy" and in "fuzzy" of "$match" and "$search", short words have as many as long ones, which is "maxEdits" or
       2, but at least one letter of both words has to stay. "$fuzzy" can be under "$not" and "$nor".

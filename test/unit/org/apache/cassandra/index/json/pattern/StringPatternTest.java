@@ -21,9 +21,13 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Random;
+import java.util.regex.Pattern;
 
 import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
 import org.junit.Test;
+
+import org.apache.cassandra.cql3.LikePatterns;
+import org.apache.lucene.util.automaton.TooComplexToDeterminizeException;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -323,8 +327,80 @@ public class StringPatternTest
             assertThat(count).isGreaterThan(100);
     }
 
+    /**
+     * In the syntax that {@link Pattern} has, too.
+     */
+    private static String randomRegex(Random random, int depth, int characters)
+    {
+        String character = CHARACTERS[random.nextInt(characters)];
+        boolean isLetter = Character.isLetter(character.codePointAt(0));
+        switch (random.nextInt(depth == 0 ? 4 : 8))
+        {
+            case 0:
+                return ".";
+            case 1:
+                return "[" + (random.nextBoolean() ? "^" : "") + (isLetter ? character : "a") + "é]";
+            case 2:
+            case 3:
+                return isLetter ? character : "\\" + character;
+            case 4:
+                return '(' + randomRegex(random, depth - 1, characters) + '|' + randomRegex(random, depth - 1, characters) + ')';
+            case 5:
+                return '(' + randomRegex(random, depth - 1, characters) + ')' + new String[]{ "*", "+", "?", "{2}", "{1,2}" }[random.nextInt(5)];
+            default:
+                return randomRegex(random, depth - 1, characters) + randomRegex(random, depth - 1, characters);
+        }
+    }
+
+    private static StringPattern regex(String expression, String before)
+    {
+        return StringPattern.regex(expression, LikePatterns.regexAutomaton(expression), before);
+    }
+
+    @Test
+    public void testRandomRegex()
+    {
+        Random random = new Random(4);
+        int matching = 0;
+        for (int i = 0; i < 3000; i++)
+        {
+            int characters = 2 + random.nextInt(CHARACTERS.length - 1);
+            String regex = randomRegex(random, 4, characters);
+            String before = random.nextBoolean() ? "" : "é ";
+            StringPattern pattern = regex(regex, before);
+            Pattern expected = Pattern.compile(regex, Pattern.DOTALL);
+            for (int j = 0; j < 30; j++)
+            {
+                String value = randomString(random, 5, characters);
+                boolean isMatch = !value.isEmpty() && expected.matcher(value).matches();
+                matching += isMatch ? 1 : 0;
+                assertThat(pattern.matches(utf8(before + value))).as(regex + " and " + value).isEqualTo(isMatch);
+                assertThat(pattern.matches(before + value)).isEqualTo(isMatch);
+            }
+        }
+        assertThat(matching).isGreaterThan(5000);
+    }
+
+    @Test
+    public void testRegex()
+    {
+        assertThat(utf8("err")).isEqualTo(regex("err(or)?[0-9]*", "").prefix());
+        assertThat(utf8("a b")).isEqualTo(regex("b.*", "a ").prefix());
+        // one that matches nothing
+        StringPattern none = regex("[^\\w\\W]", "a ");
+        assertThat(none.matches(utf8("a b"))).isFalse();
+        assertThat(state(none, utf8("a"), 1)).isEqualTo(StringPattern.NONE);
+        assertThat(none.next(utf8("a"), 1)).isNull();
+
+        assertThat(regex("a+", "")).isEqualTo(regex("a+", "")).isNotEqualTo(regex("a+", "a")).isNotEqualTo(StringPattern.like("a+", null));
+        for (String refused : new String[]{ "(a", "[a", "(?i)a", "(a)\\1", "a".repeat(1001), "(a|b)*a(a|b){20}", "a{100000}" })
+            assertThatThrownBy(() -> regex(refused, "")).as(refused).isInstanceOfAny(IllegalArgumentException.class, TooComplexToDeterminizeException.class);
+    }
+
     private static StringPattern random(Random random, int characters)
     {
+        if (random.nextInt(4) == 0)
+            return regex(randomRegex(random, 3, characters), "");
         return random.nextInt(3) == 0 ? StringPattern.fuzzy("a" + randomString(random, 5, characters), random.nextInt(3), random.nextInt(3))
                                       : StringPattern.like(randomPattern(random, 6, characters), "\\");
     }

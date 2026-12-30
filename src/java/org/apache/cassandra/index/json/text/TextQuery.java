@@ -125,6 +125,8 @@ public final class TextQuery
         PREFIX,
         /** Only in a filter. The term is the pattern as the client has written it. */
         LIKE,
+        /** Only in a filter. The term is the regular expression. */
+        REGEX,
         /** Only in a filter. */
         ANY
     }
@@ -336,6 +338,18 @@ public final class TextQuery
         }
 
         /**
+         * Any word that matches the regular expression.
+         *
+         * @param pattern of the expression, after the key
+         */
+        static Word regex(String expression, StringPattern pattern, byte[] key, long places)
+        {
+            Word word = new Word(Collections.singletonList(expression.getBytes(StandardCharsets.UTF_8)), key, Kind.REGEX, 0, 0, places, false);
+            word.pattern = pattern;
+            return word;
+        }
+
+        /**
          * Any word at the paths, or of a member of the objects there.
          */
         static Word any(String written, byte[] key, long places)
@@ -388,7 +402,7 @@ public final class TextQuery
          */
         public boolean isLike()
         {
-            return kind == Kind.LIKE || kind == Kind.ANY;
+            return kind == Kind.LIKE || kind == Kind.REGEX || kind == Kind.ANY;
         }
 
         /**
@@ -735,7 +749,7 @@ public final class TextQuery
     {
         for (Word word : words)
         {
-            if (word.kind == Kind.LIKE && word.pattern().prefix().length == word.key.length)
+            if ((word.kind == Kind.LIKE || word.kind == Kind.REGEX) && word.pattern().prefix().length == word.key.length)
                 return true;
         }
         return false;
