@@ -19,12 +19,14 @@ import java.io.IOException;
 import java.util.Arrays;
 import java.util.concurrent.TimeUnit;
 
+import com.google.common.util.concurrent.Uninterruptibles;
 import org.junit.After;
 import org.junit.AfterClass;
 import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.distributed.Cluster;
@@ -216,6 +218,34 @@ public class SortedReadTest extends SortedReadTester
         finally
         {
             failSortedReads(cluster, 2, false);
+        }
+    }
+
+    /**
+     * The node is told to stop as another one has failed. That it doesn't answer then isn't a timeout.
+     */
+    @Test
+    public void testLatencyOfStoppedNode()
+    {
+        for (int i = 0; i < 10; i++)
+            insert(ALL, i, i, 0, 10);
+        cluster.get(1).runOnInstance(() -> DatabaseDescriptor.setRangeRpcTimeout(2000));
+        delaySortedReads(cluster, 3, 300);
+        failSortedReads(cluster, 2, true);
+        try
+        {
+            recordLatencies(cluster, 1, 3);
+            assertThatThrownBy(() -> keys(cluster, 1, "SELECT * FROM " + table + " ORDER BY v LIMIT 100", ConsistencyLevel.ALL, 100))
+            .hasStackTraceContaining("Operation failed");
+            // expired requests are looked for each second
+            Uninterruptibles.sleepUninterruptibly(4, TimeUnit.SECONDS);
+            assertThat(latencies(cluster, 1)).allMatch(latency -> latency < 2000);
+        }
+        finally
+        {
+            failSortedReads(cluster, 2, false);
+            failSortedReads(cluster, 3, false);
+            cluster.get(1).runOnInstance(() -> DatabaseDescriptor.setRangeRpcTimeout(10_000));
         }
     }
 

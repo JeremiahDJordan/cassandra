@@ -311,6 +311,7 @@ public final class SortedRead
         }
         finally
         {
+            requests.stop();
             requests.tellUsage();
         }
 
