@@ -539,7 +539,8 @@ public class SharedRowsTest extends JsonIndexTester
         ReplacedJsonDocumentsTest.openAgain(table, index);
         assertFoundInTheEnd(500);
         waitForBuilds();
-        assertThat(builds.get()).isEqualTo(2);
+        // the first build can find out about the first damage at the same time, and then builds that SSTable as well
+        assertThat(builds.get()).isBetween(2L, 3L);
         assertThat(table.indexManager.validateSSTableAttachedIndexes(table.getLiveSSTables(), false, true)).isTrue();
     }
 
