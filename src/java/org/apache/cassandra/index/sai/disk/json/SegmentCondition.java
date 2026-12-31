@@ -27,6 +27,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Supplier;
+import java.util.function.UnaryOperator;
 import javax.annotation.Nullable;
 
 import org.apache.cassandra.index.json.geo.PointArea;
@@ -71,7 +72,9 @@ public final class SegmentCondition
                                                                                 .thenComparingInt(SegmentCondition::lookups);
 
     /** How many members of an object or an array are looked for. */
-    private static final int MAX_MEMBERS = 8;
+    public static final int MAX_MEMBERS = 8;
+    private static final String ANY_ELEMENT = '.' + EscapedPaths.escape(EscapedPaths.ANY);
+    private static final String FIRST_ELEMENT = '.' + EscapedPaths.escape(EscapedPaths.position(0));
     /** Documents with more levels than this aren't indexed whole, so searches read them. */
     private static final int MAX_LEVELS = 100;
 
@@ -325,6 +328,15 @@ public final class SegmentCondition
     }
 
     /**
+     * @return the condition, for one whose rows needn't match, as the keys don't tell in which element of an array a value is
+     */
+    public SegmentCondition notExact()
+    {
+        isExact = false;
+        return this;
+    }
+
+    /**
      * @return whether no other rows than the right ones match
      */
     public boolean isExact()
@@ -401,8 +413,7 @@ public final class SegmentCondition
     /** When cut is given, the caller reads all the rows of those keys separately. */
     public static SegmentCondition anyOf(String path, List<JsonValue> values, @Nullable SearchLimit work, @Nullable List<SegmentCondition> cut)
     {
-        // the keys of the values come before those of the elements
-        return anyOf(path, values, new byte[]{ SegmentKeys.VALUE, SegmentKeys.ELEMENT }, work, cut);
+        return anyOf(path, values, List.of(SegmentKeys.ofValues(path), SegmentKeys.ofElements(path)), work, cut);
     }
 
     /**
@@ -410,28 +421,44 @@ public final class SegmentCondition
      */
     public static SegmentCondition hasElement(String path, List<JsonValue> values, @Nullable SearchLimit work, @Nullable List<SegmentCondition> cut)
     {
-        SegmentCondition condition = anyOf(path, values, new byte[]{ SegmentKeys.ELEMENT }, work, cut);
+        List<SegmentCondition> any = new ArrayList<>();
+        List<JsonValue> scalars = new ArrayList<>(values.size());
         for (JsonValue value : values)
-            condition.needsWholeValue |= value.isContainer();
-        return condition;
+        {
+            if (value.isContainer())
+            {
+                SegmentCondition candidates = intersection(isContainer(ofElement(path, value), value), work).ofWholeValue();
+                if (cut != null)
+                {
+                    cut.add(candidates.copy());
+                    candidates.isExact = true;
+                }
+                any.add(candidates);
+            }
+            else
+                scalars.add(value);
+        }
+        if (!scalars.isEmpty())
+            any.add(anyOf(path, scalars, List.of(SegmentKeys.ofElements(path)), work, cut));
+        return any.size() == 1 ? any.get(0) : union(any);
     }
 
-    private static SegmentCondition anyOf(String path, List<JsonValue> values, byte[] keyKinds, @Nullable SearchLimit work, @Nullable List<SegmentCondition> cut)
+    private static SegmentCondition anyOf(String path, List<JsonValue> values, List<byte[]> prefixes, @Nullable SearchLimit work, @Nullable List<SegmentCondition> cut)
     {
         SegmentCondition condition = new SegmentCondition(Kind.ANY_OF, path, work);
         List<byte[]> typedValues = new ArrayList<>(values.size());
         for (JsonValue value : values)
-            typedValues.add(SegmentKeys.elementValue(value));
+            typedValues.add(SegmentKeys.typedValue(value));
         typedValues.sort(Arrays::compareUnsigned);
         SegmentCondition doubtful = null;
-        for (byte keyKind : keyKinds)
+        for (byte[] prefix : prefixes)
         {
             for (int i = 0; i < typedValues.size(); i++)
             {
                 byte[] value = typedValues.get(i);
                 if (i > 0 && Arrays.equals(value, typedValues.get(i - 1)))
                     continue;
-                byte[] key = condition.addKey(path, keyKind, value);
+                byte[] key = condition.addKey(prefix, value);
                 if (cut != null && SegmentKeys.isCut(value))
                 {
                     if (doubtful == null)
@@ -440,8 +467,10 @@ public final class SegmentCondition
                 }
             }
         }
+        condition.keys.sort(Arrays::compareUnsigned);
         if (doubtful != null)
         {
+            doubtful.keys.sort(Arrays::compareUnsigned);
             cut.add(doubtful);
             condition.isExact = true;
         }
@@ -472,7 +501,7 @@ public final class SegmentCondition
     public static SegmentCondition isNull(String path)
     {
         SegmentCondition condition = new SegmentCondition(Kind.ANY_OF, path);
-        condition.addKey(path, SegmentKeys.VALUE, new byte[]{ SegmentKeys.NULL });
+        condition.addKey(SegmentKeys.ofValues(path), SegmentKeys.NULL);
         return condition;
     }
 
@@ -494,8 +523,8 @@ public final class SegmentCondition
     public static SegmentCondition isAnyContainer(String path)
     {
         SegmentCondition condition = new SegmentCondition(Kind.ANY_OF, path);
-        condition.addKey(path, SegmentKeys.VALUE, new byte[]{ SegmentKeys.OBJECT });
-        condition.addKey(path, SegmentKeys.VALUE, new byte[]{ SegmentKeys.ARRAY });
+        condition.addKey(SegmentKeys.ofValues(path), SegmentKeys.OBJECT);
+        condition.addKey(SegmentKeys.ofValues(path), SegmentKeys.ARRAY);
         return condition;
     }
 
@@ -505,7 +534,7 @@ public final class SegmentCondition
     private static SegmentCondition isWhole(String path, JsonValue value)
     {
         SegmentCondition condition = new SegmentCondition(Kind.ANY_OF, path);
-        condition.addKey(path, SegmentKeys.VALUE, SegmentKeys.typedValue(value));
+        condition.addKey(SegmentKeys.ofValues(path), SegmentKeys.typedValue(value));
         return condition;
     }
 
@@ -536,7 +565,7 @@ public final class SegmentCondition
     {
         if (levels == 0)
         {
-            conditions.add(exists(path));
+            conditions.add(isAnyContainer(path));
             return;
         }
         if (container.kind() == JsonValue.Kind.ARRAY)
@@ -544,7 +573,7 @@ public final class SegmentCondition
             ArrayValue array = (ArrayValue) container;
             conditions.add(hasLength(path, array.size()));
             for (int i = 0; i < array.size() && conditions.size() < MAX_MEMBERS; i++)
-                addMember(path + '.' + i, array.element(i), levels - 1, conditions);
+                addMember(ofElement(path, array.element(i)), array.element(i), levels - 1, conditions);
             return;
         }
         ObjectValue object = (ObjectValue) container;
@@ -552,6 +581,14 @@ public final class SegmentCondition
             conditions.add(isEmptyObject(path));
         for (int i = 0; i < object.size() && conditions.size() < MAX_MEMBERS; i++)
             addMember(path + '.' + EscapedPaths.escape(object.name(i)), object.get(object.name(i)), levels - 1, conditions);
+    }
+
+    /**
+     * @return the path of the keys for an element of the array at the path. Those for the values in it are only for elements at any position
+     */
+    private static String ofElement(String path, JsonValue element)
+    {
+        return (element.isContainer() ? EscapedPaths.withAnyPositions(path) : path) + ANY_ELEMENT;
     }
 
     private static void addMember(String path, JsonValue value, int levels, List<SegmentCondition> conditions)
@@ -575,21 +612,20 @@ public final class SegmentCondition
     private static SegmentCondition isArray(String path)
     {
         SegmentCondition condition = new SegmentCondition(Kind.ANY_OF, path);
-        condition.addKey(path, SegmentKeys.VALUE, new byte[]{ SegmentKeys.ARRAY });
+        condition.addKey(SegmentKeys.ofValues(path), SegmentKeys.ARRAY);
         return condition;
     }
 
     /**
      * The value at the path or an element of the array at the path equals this one.
+     *
+     * @param work of the search that has the condition
      */
-    public static SegmentCondition contains(String path, JsonValue value)
+    public static SegmentCondition contains(String path, JsonValue value, @Nullable SearchLimit work)
     {
         if (!value.isContainer())
             return anyOf(path, value);
-        SegmentCondition element = new SegmentCondition(Kind.ANY_OF, path);
-        element.addKey(path, SegmentKeys.ELEMENT, SegmentKeys.elementValue(value));
-        element.needsWholeValue = true;
-        return union(List.of(isContainer(path, value).get(0), element));
+        return union(List.of(intersection(isContainer(path, value), work), hasElement(path, List.of(value), work, null)));
     }
 
     /**
@@ -621,9 +657,14 @@ public final class SegmentCondition
 
     private byte[] addKey(String path, byte keyKind, byte[] typedValue)
     {
-        byte[] key = SegmentKeys.key(path, keyKind, typedValue);
+        return addKey(SegmentKeys.prefix(path, keyKind), typedValue);
+    }
+
+    private byte[] addKey(byte[] prefix, byte... typedValue)
+    {
+        byte[] key = SegmentKeys.key(prefix, typedValue);
         keys.add(key);
-        isExact &= keyKind == SegmentKeys.LENGTH || !SegmentKeys.isCut(typedValue);
+        isExact &= prefix[prefix.length - 1] == SegmentKeys.LENGTH || !SegmentKeys.isCut(typedValue);
         return key;
     }
 
@@ -648,7 +689,7 @@ public final class SegmentCondition
     public static SegmentCondition range(String path, @Nullable JsonValue from, boolean includesFrom, @Nullable JsonValue to, boolean includesTo,
                                          @Nullable SearchLimit work, @Nullable List<SegmentCondition> cut)
     {
-        return range(Kind.RANGE, path, from, includesFrom, to, includesTo, work, cut);
+        return range(path, SegmentKeys.ofValues(path), from, includesFrom, to, includesTo, work, cut);
     }
 
     /**
@@ -665,34 +706,34 @@ public final class SegmentCondition
     public static SegmentCondition elementInRange(String path, @Nullable JsonValue from, boolean includesFrom, @Nullable JsonValue to, boolean includesTo,
                                                   @Nullable SearchLimit work, @Nullable List<SegmentCondition> cut)
     {
-        return range(Kind.ELEMENT_IN_RANGE, path, from, includesFrom, to, includesTo, work, cut);
+        return range(path, SegmentKeys.ofElements(path), from, includesFrom, to, includesTo, work, cut);
     }
 
-    private static SegmentCondition range(Kind kind, String path, @Nullable JsonValue from, boolean includesFrom, @Nullable JsonValue to, boolean includesTo,
+    private static SegmentCondition range(String path, byte[] prefix, @Nullable JsonValue from, boolean includesFrom, @Nullable JsonValue to, boolean includesTo,
                                           @Nullable SearchLimit work, @Nullable List<SegmentCondition> cut)
     {
-        byte keyKind = kind == Kind.RANGE ? SegmentKeys.VALUE : SegmentKeys.ELEMENT;
+        Kind kind = prefix[prefix.length - 1] == SegmentKeys.VALUE ? Kind.RANGE : Kind.ELEMENT_IN_RANGE;
         byte[] fromValue = from == null ? null : SegmentKeys.typedValue(from);
         byte[] toValue = to == null ? null : SegmentKeys.typedValue(to);
         // values on both sides of a cut bound have its key
         boolean isFromCut = from != null && SegmentKeys.isCut(fromValue);
         boolean isToCut = to != null && SegmentKeys.isCut(toValue);
 
-        byte[] first = from != null ? SegmentKeys.key(path, keyKind, fromValue) : ofType(path, keyKind, toValue[0]);
+        byte[] first = from != null ? SegmentKeys.key(prefix, fromValue) : SegmentKeys.key(prefix, toValue[0]);
         if (from != null && !includesFrom && !isFromCut)
             first = next(first);
         byte[] end;
         if (to != null)
         {
-            end = SegmentKeys.key(path, keyKind, toValue);
+            end = SegmentKeys.key(prefix, toValue);
             if (includesTo || isToCut)
                 end = next(end);
         }
         else if (from.kind() == JsonValue.Kind.NUMBER)
             // Numbers without a canonical value sort last and are outside every range.
-            end = SegmentKeys.key(path, keyKind, Encodings.numberSortKey(null));
+            end = SegmentKeys.key(prefix, Encodings.numberSortKey(null));
         else
-            end = ofType(path, keyKind, (byte) (fromValue[0] + 1));
+            end = SegmentKeys.key(prefix, (byte) (fromValue[0] + 1));
         SegmentCondition condition = new SegmentCondition(kind, SegmentKeys.prefix(path, SegmentKeys.VALUE), first, end, null, work, Collections.emptyList());
         if (cut == null)
             condition.isExact = !isFromCut && !isToCut;
@@ -700,9 +741,9 @@ public final class SegmentCondition
         {
             SegmentCondition doubtful = new SegmentCondition(Kind.ANY_OF, path, work);
             if (isFromCut)
-                doubtful.addKey(path, keyKind, fromValue);
+                doubtful.addKey(prefix, fromValue);
             if (isToCut && (!isFromCut || !Arrays.equals(fromValue, toValue)))
-                doubtful.addKey(path, keyKind, toValue);
+                doubtful.addKey(prefix, toValue);
             doubtful.keys.sort(Arrays::compareUnsigned);
             cut.add(doubtful);
         }
@@ -718,7 +759,8 @@ public final class SegmentCondition
     {
         String position = path + '.' + PointArea.COORDINATES;
         SegmentCondition condition = union(List.of(inBoxAround(area, path + '.' + PointArea.LONGITUDE, path + '.' + PointArea.LATITUDE, work),
-                                                   inBoxAround(area, position + ".0", position + ".1", work),
+                                                   // of the latitude the keys only tell that some number of the array is in the range
+                                                   inBoxAround(area, position + FIRST_ELEMENT, position + ANY_ELEMENT, work),
                                                    isArray(path)));
         condition.isExact = false;
         return condition;
@@ -730,6 +772,8 @@ public final class SegmentCondition
         if (area.hasAllLongitudes())
             return latitudes;
         List<SegmentCondition> longitudes = new ArrayList<>(area.longitudes().length);
+        if (SegmentKeys.isOfAny(longitudePath) && longitudePath.endsWith(FIRST_ELEMENT))
+            longitudePath = longitudePath.substring(0, longitudePath.length() - FIRST_ELEMENT.length()) + ANY_ELEMENT;
         for (double[] range : area.longitudes())
             longitudes.add(between(longitudePath, range[0], range[1], work));
         return intersection(List.of(latitudes, longitudes.size() == 1 ? longitudes.get(0) : union(longitudes)), work);
@@ -740,9 +784,11 @@ public final class SegmentCondition
      */
     private static SegmentCondition between(String path, double from, double to, SearchLimit work)
     {
-        byte[] first = SegmentKeys.key(path, SegmentKeys.VALUE, Encodings.numberSortKey(Numbers.canonical(from)));
-        byte[] last = SegmentKeys.key(path, SegmentKeys.VALUE, Encodings.numberSortKey(Numbers.canonical(to)));
-        return new SegmentCondition(Kind.RANGE, SegmentKeys.prefix(path, SegmentKeys.VALUE), first, next(last), null, work, Collections.emptyList());
+        byte[] prefix = SegmentKeys.ofValues(path);
+        byte[] first = SegmentKeys.key(prefix, Encodings.numberSortKey(Numbers.canonical(from)));
+        byte[] last = SegmentKeys.key(prefix, Encodings.numberSortKey(Numbers.canonical(to)));
+        return new SegmentCondition(prefix[prefix.length - 1] == SegmentKeys.VALUE ? Kind.RANGE : Kind.ELEMENT_IN_RANGE, SegmentKeys.prefix(path, SegmentKeys.VALUE), first, next(last), null, work,
+                                    Collections.emptyList());
     }
 
     /**
@@ -787,16 +833,26 @@ public final class SegmentCondition
         {
             SegmentCondition isString = new SegmentCondition(Kind.ANY_OF, path);
             byte[] typedValue = Encodings.stringSortKey(pattern.prefix(), SegmentKeys.MAX_STRING_BYTES);
-            isString.addKey(path, SegmentKeys.VALUE, typedValue);
-            isString.addKey(path, SegmentKeys.ELEMENT, typedValue);
+            isString.addKey(SegmentKeys.ofValues(path), typedValue);
+            isString.addKey(SegmentKeys.ofElements(path), typedValue);
+            isString.keys.sort(Arrays::compareUnsigned);
             return isString;
         }
-        SegmentCondition condition = new SegmentCondition(Kind.PATTERN, SegmentKeys.prefix(path, SegmentKeys.VALUE), null, null, pattern, work, Collections.emptyList());
+        // a pattern is for the values and the elements at one path of the keys
+        if (SegmentKeys.isOfAny(path))
+            return union(List.of(ofKeys(SegmentKeys.ofValues(path), path, pattern, hasGrams, work), ofKeys(SegmentKeys.ofElements(path), path, pattern, hasGrams, work)));
+        return ofKeys(SegmentKeys.ofValues(path), path, pattern, hasGrams, work);
+    }
+
+    private static SegmentCondition ofKeys(byte[] prefix, String path, StringPattern pattern, boolean hasGrams, SearchLimit work)
+    {
+        prefix = SegmentMatches.withKind(prefix, SegmentKeys.VALUE);
+        SegmentCondition condition = new SegmentCondition(Kind.PATTERN, prefix, null, null, pattern, work, Collections.emptyList());
         condition.isExact = false;
         if (hasGrams && !pattern.isPrefix())
         {
             for (byte[] gram : pattern.grams())
-                condition.grams.add(SegmentKeys.key(path, SegmentKeys.GRAM, gram));
+                condition.grams.add(SegmentKeys.key(SegmentKeys.ofGrams(path), gram));
             condition.grams.sort(Arrays::compareUnsigned);
         }
         return condition;
@@ -889,6 +945,9 @@ public final class SegmentCondition
 
     public static SegmentCondition exists(String path)
     {
+        // an element is only known to be there by its array
+        if (SegmentKeys.isOfAny(path) && path.endsWith(ANY_ELEMENT))
+            return isArray(path.substring(0, path.length() - ANY_ELEMENT.length())).notExact();
         return new SegmentCondition(Kind.EXISTS, path);
     }
 
@@ -928,13 +987,49 @@ public final class SegmentCondition
      */
     public SegmentCondition withoutStrings()
     {
-        if (grams.isEmpty())
+        return replaced(condition -> {
+            if (condition.grams.isEmpty())
+                return condition;
+            SegmentCondition other = new SegmentCondition(condition.kind, condition.prefix, null, null, condition.pattern, condition.work, condition.members);
+            other.isExact = false;
+            other.isLeftToDocuments = true;
+            other.grams.addAll(condition.grams);
+            return other;
+        });
+    }
+
+    /**
+     * @return for a range at a path through arrays the condition that a row has the path; otherwise this one
+     */
+    public SegmentCondition withoutRangesInArrays()
+    {
+        return replaced(condition -> condition.isRangeInArrays() ? exists(SegmentKeys.path(condition.prefix)).notExact() : condition);
+    }
+
+    /**
+     * @param other gives another condition for one without members, or the same
+     */
+    private SegmentCondition replaced(UnaryOperator<SegmentCondition> other)
+    {
+        if (kind != Kind.UNION && kind != Kind.INTERSECTION)
+        {
+            SegmentCondition condition = other.apply(this);
+            condition.needsWholeValue = needsWholeValue;
+            return condition;
+        }
+        List<SegmentCondition> others = new ArrayList<>(members.size());
+        for (SegmentCondition member : members)
+            others.add(member.replaced(other));
+        if (others.equals(members))
             return this;
-        SegmentCondition condition = new SegmentCondition(kind, prefix, null, null, pattern, work, members);
-        condition.isExact = false;
-        condition.isLeftToDocuments = true;
-        condition.grams.addAll(grams);
-        return condition;
+        SegmentCondition condition = kind == Kind.UNION ? union(others) : intersection(others, work);
+        condition.needsWholeValue = needsWholeValue;
+        return condition.notExact();
+    }
+
+    boolean isRangeInArrays()
+    {
+        return kind == Kind.ELEMENT_IN_RANGE && SegmentKeys.kind(from) == SegmentKeys.ELEMENT && SegmentKeys.isOfAny(prefix);
     }
 
     boolean isLeftToDocuments()
@@ -981,8 +1076,4 @@ public final class SegmentCondition
         return Arrays.copyOf(key, key.length + 1);
     }
 
-    private static byte[] ofType(String path, byte keyKind, byte type)
-    {
-        return SegmentKeys.key(path, keyKind, new byte[]{ type });
-    }
 }

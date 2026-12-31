@@ -17,6 +17,8 @@
 package org.apache.cassandra.index.sai.disk.json;
 
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 
 import org.apache.cassandra.index.json.text.SearchLimit;
@@ -109,6 +111,52 @@ public final class ConditionEstimate
             default:
                 return UNKNOWN_ROWS;
         }
+    }
+
+    /**
+     * @return about how many steps it takes to collect the rows of the ranges at paths through arrays, which is done before the first row is known. Too few if the rows have many
+     * elements
+     */
+    public static long stepsOfRangesInArrays(SegmentReader segment, SegmentCondition condition, SearchLimit work) throws IOException
+    {
+        long steps = 0;
+        for (SegmentCondition member : condition.members)
+            steps += stepsOfRangesInArrays(segment, member, work);
+        if (!condition.isRangeInArrays() || Arrays.compareUnsigned(condition.from, condition.to) >= 0)
+            return steps;
+        // where the range and the path begin and end, and the rows of the path
+        work.spend(SearchSteps.lookedUp(5));
+        long bytes = bytesOfBlocks(segment, condition.from, condition.to);
+        byte[] elements = Arrays.copyOf(condition.from, SegmentKeys.endOfPath(condition.from, condition.from.length) + 2);
+        long bytesOfPath = bytesOfBlocks(segment, elements, SegmentMatches.withKind(elements, SegmentKeys.LENGTH));
+        double share = bytesOfPath == 0 ? 1 : (double) bytes / bytesOfPath;
+        try (SegmentCursor cursor = segment.cursor())
+        {
+            List<byte[]> ofPath = new ArrayList<>();
+            SegmentCondition.exists(SegmentKeys.path(condition.prefix)).addLookups(ofPath);
+            int rows = cursor.findNext(ofPath.get(0), true) ? cursor.count() : 0;
+            // a key takes several bytes, and several times as many steps
+            return steps + bytes + (long) (share * rows) * SearchSteps.ENTRY;
+        }
+    }
+
+    private static long bytesOfBlocks(SegmentReader segment, byte[] from, byte[] to)
+    {
+        return segment.blockOf(to, to.length) - segment.blockOf(from, from.length);
+    }
+
+    /**
+     * @param most the steps after which the exact number doesn't matter
+     */
+    public static long stepsOfRangesInArrays(MemorySearch.Shard shard, SegmentCondition condition, long most, SearchLimit work)
+    {
+        long steps = 0;
+        for (SegmentCondition member : condition.members)
+            steps += stepsOfRangesInArrays(shard, member, most, work);
+        if (!condition.isRangeInArrays())
+            return steps;
+        long rows = shard.countInRange(condition, most / SearchSteps.VALUE_IN_MEMORY, work);
+        return steps + (rows * SearchSteps.VALUE_IN_MEMORY < most ? rows : Math.max(rows, shard.rowCount())) * SearchSteps.VALUE_IN_MEMORY;
     }
 
     private static ConditionEstimate of(SegmentCondition condition, KeyCounts counts, int documents) throws IOException

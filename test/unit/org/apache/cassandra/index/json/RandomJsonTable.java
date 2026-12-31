@@ -124,11 +124,28 @@ public final class RandomJsonTable
         add(members, 5, "stock", this::stock);
         add(members, 5, "open", () -> Boolean.toString(random.nextBoolean()));
         add(members, 6, "address", () -> text(remember("address", almostAsBefore("address", object(2)))));
-        add(members, 4, "items", () -> text(remember("items", almostAsBefore("items", array(2)))));
+        add(members, 4, "items", () -> text(remember("items", almostAsBefore("items", array(3)))));
         add(members, 4, "place", () -> random.nextInt(4) == 0 ? "[" + place() + ", " + place() + ']' : place());
+        add(members, 7, "lines", this::lines);
         // paths that come and go
         add(members, 3, "x" + random.nextInt(20), this::price);
         return '{' + String.join(", ", members) + '}';
+    }
+
+    /**
+     * Objects with the same members in many documents, some without one of them.
+     */
+    private String lines()
+    {
+        List<String> lines = new ArrayList<>();
+        for (int i = random.nextInt(4); i > 0; i--)
+        {
+            List<String> members = new ArrayList<>();
+            add(members, 8, "a", () -> random.nextInt(5) == 0 ? tags() : quote(word()));
+            add(members, 5, "b", () -> random.nextInt(4) == 0 ? "null" : number());
+            lines.add('{' + String.join(", ", members) + '}');
+        }
+        return '[' + String.join(", ", lines) + ']';
     }
 
     private Map<String, Object> object(int depth)
@@ -279,6 +296,46 @@ public final class RandomJsonTable
                 condition = literal;
         }
         return quote(container.path) + ": " + condition;
+    }
+
+    /**
+     * @return a condition on one of the last documents' arrays that has one of its elements, sometimes with a change
+     */
+    public String elementCondition()
+    {
+        List<Container> arrays = new ArrayList<>();
+        for (Container container : containers)
+        {
+            if (container.value instanceof List && !((List<?>) container.value).isEmpty())
+                arrays.add(container);
+        }
+        if (arrays.isEmpty())
+            return "{\"items\": []}";
+        Container array = arrays.get(random.nextInt(arrays.size()));
+        List<?> elements = (List<?>) array.value;
+        String literal = text(changed(elements.get(random.nextInt(elements.size())), random.nextInt(4) == 0));
+        // some of the digits as positions only
+        String path = random.nextBoolean() ? array.path : array.path.replaceAll("\\.([0-9])(?=\\.|$)", ".&$1");
+        return '{' + quote(path) + ": " + (random.nextBoolean() ? "{\"$elemMatch\": {\"$eq\": " + literal + "}}" : text(changed(array.value, false))) + '}';
+    }
+
+    /**
+     * On one of the {@link #lines}.
+     */
+    private String lineCondition()
+    {
+        String line = "lines." + anyOf("0", "1", "2", "&0", "&1", "&2");
+        switch (random.nextInt(4))
+        {
+            case 0:
+                return quote(line + ".b") + ": " + comparison(this::number);
+            case 1:
+                return quote(line + ".a") + ": " + pattern();
+            case 2:
+                return quote(line + anyOf("", ".a", ".b")) + ": {\"" + anyOf("$exists", "$null", "$hasValue") + "\": " + random.nextBoolean() + '}';
+            default:
+                return quote(line + ".a") + ": " + comparison(() -> quote(word()));
+        }
     }
 
     private void add(List<String> members, int ofTen, String name, Supplier<String> value)
@@ -436,6 +493,11 @@ public final class RandomJsonTable
         return "{\"_id\": {\"$in\": [" + String.join(", ", ids) + "]}}";
     }
 
+    public String filter()
+    {
+        return filter(random.nextInt(3));
+    }
+
     private String filter(int depth)
     {
         if (depth == 0 || random.nextInt(4) == 0)
@@ -459,10 +521,13 @@ public final class RandomJsonTable
 
     private String condition()
     {
-        switch (random.nextInt(16))
+        switch (random.nextInt(18))
         {
             case 14:
-                return "\"place\": {\"$geoWithin\": " + geoWithin() + '}';
+                return quote(anyOf("place", "place", "place.0", "place.1", "place.&1")) + ": {\"$geoWithin\": " + geoWithin() + '}';
+            case 16:
+            case 17:
+                return lineCondition();
             case 11:
                 return "\"" + textPath() + "\": " + pattern();
             case 12:

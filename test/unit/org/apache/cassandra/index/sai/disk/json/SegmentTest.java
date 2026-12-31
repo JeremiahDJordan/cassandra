@@ -189,8 +189,8 @@ public class SegmentTest
             assertRows(segment, SegmentCondition.isContainer("a", value("[]")), 3);
             assertRows(segment, SegmentCondition.isContainer("a", value("[{\"b\":1},3]")), 4);
             assertRows(segment, SegmentCondition.isContainer("a", value("[{}]")), 6);
-            assertRows(segment, SegmentCondition.contains("a", value("{\"b\":1}")), 0, 1, 4);
-            assertRows(segment, SegmentCondition.contains("a", value("{}")), 2, 6);
+            assertRows(segment, SegmentCondition.contains("a", value("{\"b\":1}"), steps -> {}), 0, 1, 4);
+            assertRows(segment, SegmentCondition.contains("a", value("{}"), steps -> {}), 2, 6);
         }
     }
 
@@ -1396,7 +1396,7 @@ public class SegmentTest
             case 5:
                 return SegmentCondition.exists("few");
             case 6:
-                return SegmentCondition.contains("tags", value("\"t" + random.nextInt(30) + '"'));
+                return SegmentCondition.contains("tags", value("\"t" + random.nextInt(30) + '"'), steps -> {});
             case 7:
                 return SegmentCondition.range("name", value("\"n" + random.nextInt(10) + '"'), true, value("\"n" + random.nextInt(100) + '"'), true);
             case 8:
@@ -3059,7 +3059,7 @@ public class SegmentTest
                     Comparator<Integer> order = Comparator.comparingInt(row -> valueOf[row]);
                     expected.sort(isDescending ? order.reversed() : order);
                     List<Integer> page = new ArrayList<>();
-                    for (SortedSearch.Hit hit : new SortedSearch(inputs, "a.0.b", isDescending, List.of(SegmentCondition.anyOf("few", value("7"))), null, 100, way).search())
+                    for (SortedSearch.Hit hit : new SortedSearch(inputs, "a.&0.b", isDescending, List.of(SegmentCondition.anyOf("few", value("7"))), null, 100, way).search())
                         page.add(hit.row);
                     assertEquals(expected, page);
                 }
@@ -3070,7 +3070,7 @@ public class SegmentTest
                 if (valueOf[row] >= 500)
                     inRange.add(row);
             }
-            assertRows(segment, SegmentCondition.range("a.0.b", value("500"), true, null, false), inRange.stream().mapToInt(row -> row).toArray());
+            assertRows(segment, SegmentCondition.range("a.&0.b", value("500"), true, null, false), inRange.stream().mapToInt(row -> row).toArray());
         }
     }
 
@@ -3966,7 +3966,7 @@ public class SegmentTest
                 assertRows(segment, range, IntStream.range(0, count).filter(isInRange).toArray());
                 assertRows(segment, List.of(range, SegmentCondition.anyOf("b", number(2))), IntStream.range(0, count).filter(row -> isInRange.test(row) && row % 5 == 2).toArray());
             }
-            SegmentCondition arrayRange = SegmentCondition.range("c.0", number(500), true, number(4500), false, nothing);
+            SegmentCondition arrayRange = SegmentCondition.range("c.&0", number(500), true, number(4500), false, nothing);
             assertRows(segment, arrayRange, IntStream.range(0, count).filter(row -> row % 7 != 0 && values[row] >= 500 && values[row] < 4500).toArray());
         }
     }

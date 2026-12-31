@@ -331,7 +331,24 @@ public final class QueryExpressionParser
             throw unsupported("a sort on " + SpecialNames.ID, pathPosition);
         if (field.hasOnlyExistence)
             throw InvalidExpressionException.at(pathPosition, "No sort is possible on this path");
-        return new SortOrder.Field(EscapedPaths.join(field.segments), descending, null, missing);
+        return new SortOrder.Field(EscapedPaths.join(ofOneValue(field.segments, pathPosition)), descending, null, missing);
+    }
+
+    /**
+     * @return the segments for a sort, in which one of digits is the first position in an array. The index has no order of the values at another one
+     */
+    private static List<String> ofOneValue(List<String> segments, ValuePath position) throws InvalidExpressionException
+    {
+        List<String> steps = new ArrayList<>(segments.size());
+        for (String segment : segments)
+        {
+            int place = EscapedPaths.arrayPosition(segment);
+            if (!steps.isEmpty() && place > 0)
+                throw InvalidExpressionException.at(position, "A sort by an element of an array is only possible for the first one, at position 0" +
+                                                              (EscapedPaths.isEither(segment) ? ". The member of an object with the name " + segment + " is written &=" + segment : ""));
+            steps.add(!steps.isEmpty() && place == 0 ? EscapedPaths.position(0) : segment);
+        }
+        return steps;
     }
 
     /**
@@ -539,7 +556,7 @@ public final class QueryExpressionParser
         }
         catch (IllegalArgumentException e)
         {
-            throw InvalidExpressionException.at(position, "An ampersand must be followed by a dot or an ampersand");
+            throw InvalidExpressionException.at(position, "An ampersand must be followed by a dot, an ampersand, a position in an array or = and the digits of a name");
         }
     }
 
@@ -547,22 +564,32 @@ public final class QueryExpressionParser
     {
         if (name.isEmpty())
             throw InvalidExpressionException.at(position, "Empty path");
-        List<String> segments = segments(name, position);
-        String first = segments.get(0);
-        if (columns != null && !columns.containsKey(first))
-            throw InvalidExpressionException.at(position, "The index has no column " + first);
+        List<String> segments = new ArrayList<>(segments(name, position));
+        // a document is an object, so its first step is a member with or without a mark
+        String first = EscapedPaths.memberName(segments.get(0));
+        if (first == null)
+            throw InvalidExpressionException.at(position, "A document has no positions");
+        segments.set(0, first);
+        if (columns != null)
+        {
+            if (!columns.containsKey(first))
+                throw InvalidExpressionException.at(position, "The index has no column " + first);
+            segments = ColumnValues.membersAndPositions(columns.get(first), segments);
+        }
         boolean isId = first.equals(SpecialNames.ID);
         boolean isReserved = SpecialNames.isReservedField(first);
         for (int i = isReserved ? 1 : 0; i < segments.size(); i++)
         {
             if (segments.get(i).startsWith("$"))
                 throw InvalidExpressionException.at(position, "Unknown operator, or path segment that starts with $");
+            if (segments.get(i).equals(EscapedPaths.ANY))
+                throw InvalidExpressionException.at(position, "Any position of an array can't be in a path");
         }
         if (segments.size() > 1 && (isId || isReserved))
             throw InvalidExpressionException.at(position, "Path below " + first);
         if (isId && idPath == null)
             idPath = position;
-        return new Field(name, segments, isId, isReserved);
+        return new Field(EscapedPaths.join(segments), segments, isId, isReserved);
     }
 
     /**

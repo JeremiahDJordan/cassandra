@@ -1312,6 +1312,21 @@ public class JsonTextIndexTest extends JsonTextIndexTester
         assertFound("all", "{\"$match\": \"hidden\"}");
     }
 
+    /**
+     * The options name all elements of an array by the path without a position.
+     */
+    @Test
+    public void testPositionsInOptionsAreRefused()
+    {
+        createTable("CREATE TABLE %s " + JsonTableModel.COLUMNS);
+        for (String step : List.of("2", "&2", "&*", "&=2"))
+        {
+            for (String option : List.of("pattern_paths", "text_paths", "phrase_paths"))
+                assertOptionsRefused((option.equals("text_paths") ? "{'" : "{'text_paths': 'a', '") + option + "': 'a." + step + "'}", "A path in " + option + " can't have the segment '" + step + '\'');
+            assertOptionsRefused("{'text_paths': 'a', 'sources.a': 'b." + step + "'}", "A path in sources.a can't have the segment '" + step + '\'');
+        }
+    }
+
     @Test
     public void testSourcesThatAreRefused()
     {

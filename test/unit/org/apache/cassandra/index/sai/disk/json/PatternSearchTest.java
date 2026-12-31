@@ -506,7 +506,7 @@ public class PatternSearchTest
             assertRows(memory, segment, "s", "a%", 5, 7);
             assertRows(memory, segment, "s", "_%", 0, 2, 5, 6, 7);
             assertRows(memory, segment, "s.s", "4%", 8);
-            assertRows(memory, segment, "s.0", "a%", 7);
+            assertRows(memory, segment, "s.&0", "a%", 7);
             assertRows(memory, segment, "other", "%a%");
         }
     }
@@ -516,6 +516,29 @@ public class PatternSearchTest
         List<SegmentCondition> conditions = List.of(SegmentCondition.matching(path, StringPattern.like(pattern, null), false, NO_LIMIT));
         assertThat(rows(segment, conditions, 10)).as(pattern).containsExactly(expected);
         assertThat(new MemorySearch.Shard(memory, tableRows(memory.rows())).rows(conditions, false, NO_LIMIT).toArray()).as(pattern).containsExactly(expected);
+    }
+
+    /**
+     * The rows of so many strings aren't kept, and the values of the elements of an array have no order by row.
+     */
+    @Test
+    public void testManyStringsInElements() throws Exception
+    {
+        MemorySegment memory = new MemorySegment(new OpOrder());
+        int rows = 20_000;
+        for (int row = 0; row < rows; row++)
+            memory.add(ByteBufferUtil.bytes("{\"v\":[{},{\"x\":\"red" + row + "\"},{\"x\":[\"blue" + row + "\"]}],\"t\":[\"red" + row + "\"]}"));
+        try (SegmentReader segment = segment(memory))
+        {
+            for (String path : new String[]{ "v.&*.x", "v.&*", "t.&*" })
+            {
+                for (String pattern : new String[]{ "r%", "%ed%", "blue%" })
+                {
+                    boolean isFound = path.equals("v.&*.x") || path.equals("t.&*") && !pattern.equals("blue%");
+                    assertThat(rows(segment, List.of(SegmentCondition.matching(path, StringPattern.like(pattern, null), false, steps -> {})), 100)).as("%s, %s", path, pattern).hasSize(isFound ? rows : 0);
+                }
+            }
+        }
     }
 
     @Test

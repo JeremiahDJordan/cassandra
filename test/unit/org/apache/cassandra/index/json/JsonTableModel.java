@@ -424,10 +424,11 @@ public final class JsonTableModel
             // without the lookup of the index, so that a mistake in it shows
             for (String segment : EscapedPaths.split(path))
             {
-                if (value instanceof JsonValue.ArrayValue)
-                    value = segment.matches("0|[1-9][0-9]{0,8}") && Integer.parseInt(segment) < value.size() ? ((JsonValue.ArrayValue) value).element(Integer.parseInt(segment)) : null;
+                // an order takes a step 0 for the first element
+                if (segment.equals("0") || segment.equals(EscapedPaths.position(0)))
+                    value = value instanceof JsonValue.ArrayValue && value.size() > 0 ? ((JsonValue.ArrayValue) value).element(0) : null;
                 else
-                    value = value instanceof JsonValue.ObjectValue ? ((JsonValue.ObjectValue) value).get(segment) : null;
+                    value = value instanceof JsonValue.ObjectValue ? ((JsonValue.ObjectValue) value).get(EscapedPaths.memberName(segment)) : null;
             }
             return value;
         }

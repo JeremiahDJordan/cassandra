@@ -33,8 +33,6 @@ import org.apache.cassandra.index.json.model.JsonValue.TextValue;
 import org.apache.cassandra.index.json.model.JsonValue.TypedValue;
 import org.apache.cassandra.utils.ByteArrayUtil;
 
-import static com.google.common.base.Preconditions.checkArgument;
-
 /**
  * The tagged SHA-256 hash of a container value. Equal containers have the same bytes, and different ones have different
  * bytes up to hash collisions. Unrepresentable numbers inside a container are hashed by their text.
@@ -71,32 +69,12 @@ public final class TypedValueEncoder
      */
     public static byte[] containerHash(ContainerValue container)
     {
-        return containerHash(container, Encodings.HASH_LENGTH);
-    }
-
-    /**
-     * @param hashBytes either 8 or {@link Encodings#HASH_LENGTH}
-     * @return the tag and {@code hashBytes} bytes of the container's hash
-     */
-    public static byte[] containerHash(ContainerValue container, int hashBytes)
-    {
-        checkArgument(hashBytes == Long.BYTES || hashBytes == Encodings.HASH_LENGTH,
-                      "Expected 8 or %s hash bytes, got %s", Encodings.HASH_LENGTH, hashBytes);
         computeHash(container);
-        byte[] bytes = new byte[1 + hashBytes];
+        byte[] bytes = new byte[1 + Encodings.HASH_LENGTH];
         bytes[0] = containerTag(container);
         ByteArrayUtil.putLong(bytes, 1, container.hashStart());
-        if (hashBytes == Encodings.HASH_LENGTH)
-            ByteArrayUtil.putLong(bytes, 1 + Long.BYTES, container.hashEnd());
+        ByteArrayUtil.putLong(bytes, 1 + Long.BYTES, container.hashEnd());
         return bytes;
-    }
-
-    /**
-     * @param typedValue of {@link #containerHash} or {@link Encodings#sortKey}
-     */
-    public static boolean isContainerHash(byte[] typedValue)
-    {
-        return typedValue[0] == ARRAY || typedValue[0] == OBJECT;
     }
 
     private static byte tag(Number canonical)

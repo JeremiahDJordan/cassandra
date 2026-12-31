@@ -203,13 +203,19 @@ public final class DocumentParser
                 if (paths.whole)
                     return;
                 String segment = segments.get(i);
-                Paths child = paths.members.computeIfAbsent(segment, name -> new Paths());
+                String name = EscapedPaths.memberName(segment);
                 int position = EscapedPaths.arrayPosition(segment);
+                // all elements have to be there for a condition on any of them
+                if (name == null && position < 0)
+                    break;
+                Paths ofPosition = position < 0 || paths.positions == null ? null : paths.positions.get(position);
+                Paths child = name != null ? paths.members.computeIfAbsent(name, added -> new Paths()) : ofPosition != null ? ofPosition : new Paths();
                 if (position >= 0)
                 {
                     if (paths.positions == null)
                         paths.positions = new IntObjectHashMap<>();
-                    paths.positions.put(position, child);
+                    // one that is only a position and one of either kind are rare together, so all of the element is kept
+                    paths.positions.put(position, ofPosition == null || ofPosition == child ? child : ALL);
                 }
                 else if (throughArrays && i > 0)
                     paths.throughArrays = true;

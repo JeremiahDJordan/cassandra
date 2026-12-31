@@ -31,7 +31,6 @@ import org.apache.cassandra.index.json.model.JsonValue.Kind;
 import org.apache.cassandra.index.json.model.JsonValue.ObjectValue;
 import org.apache.cassandra.index.json.model.JsonValue.TextValue;
 import org.apache.cassandra.index.json.model.ParsedDocument;
-import org.apache.cassandra.index.json.model.Utf8;
 import org.apache.cassandra.index.json.model.ValuePath;
 import org.apache.cassandra.index.json.pattern.Grams;
 
@@ -101,33 +100,60 @@ public final class DocumentKeys implements DocumentWalk.Visitor
     @Override
     public void onExistence(ValuePath path, JsonValue value)
     {
-        add(path.escaped(), SegmentKeys.VALUE, SegmentKeys.typedValue(value));
+        String single = path.isInArray() ? path.ofFirst() : path.escaped();
+        if (single != null)
+            add(single, SegmentKeys.VALUE, SegmentKeys.typedValue(value));
+        if (path.isInArray() && !path.isElement())
+            add(path.ofAny(), SegmentKeys.VALUE, NONE);
     }
 
     @Override
     public void onValue(ValuePath path, JsonValue value)
     {
         typed = SegmentKeys.typedValue(value);
-        add(path.escaped(), SegmentKeys.VALUE, typed);
-        addGrams(path.escaped(), value);
+        String single = path.isInArray() ? path.ofFirst() : path.escaped();
+        if (single != null)
+        {
+            add(single, SegmentKeys.VALUE, typed);
+            addSize(single, value);
+        }
+        if (path.isInArray())
+        {
+            // the elements of an array that isn't in another one are at the path of the array
+            boolean isAtArray = path.isElement() && !path.parent().isInArray();
+            String any = isAtArray && !value.isContainer() ? null : path.ofAny();
+            if (!isAtArray)
+                add(any, SegmentKeys.ELEMENT, typed);
+            if (!path.isElement())
+                add(any, SegmentKeys.VALUE, NONE);
+            if (value.isContainer())
+                addSize(any, value);
+        }
+        addGrams(path, value);
+    }
+
+    private void addSize(String path, JsonValue value)
+    {
         if (value.kind() == Kind.ARRAY)
-            add(path.escaped(), SegmentKeys.LENGTH, SegmentKeys.length(((ArrayValue) value).size()));
+            add(path, SegmentKeys.LENGTH, SegmentKeys.length(((ArrayValue) value).size()));
         else if (value.kind() == Kind.OBJECT && ((ObjectValue) value).size() == 0)
-            add(path.escaped(), SegmentKeys.EMPTY, NONE);
+            add(path, SegmentKeys.EMPTY, NONE);
     }
 
     @Override
     public void onElement(ValuePath arrayPath, JsonValue element)
     {
         // onValue immediately precedes onElement
-        add(arrayPath.escaped(), SegmentKeys.ELEMENT, element.isContainer() ? SegmentKeys.elementValue(element) : typed);
-        addGrams(arrayPath.escaped(), element);
+        String single = arrayPath.isInArray() ? arrayPath.ofFirst() : arrayPath.escaped();
+        if (single != null)
+            add(single, SegmentKeys.ELEMENT, typed);
     }
 
-    private void addGrams(String path, JsonValue value)
+    private void addGrams(ValuePath valuePath, JsonValue value)
     {
-        if (!(value instanceof TextValue) || !patternPaths.contains(path))
+        if (patternPaths.isEmpty() || !(value instanceof TextValue) || !patternPaths.contains(valuePath.ofNames()))
             return;
+        String path = valuePath.ofNames();
         int start = prefix(path, SegmentKeys.GRAM, Grams.MAX_BYTES);
         Grams.of(((TextValue) value).text(), key, start, end -> document.addOnce(path, key, start, end));
     }
@@ -137,8 +163,7 @@ public final class DocumentKeys implements DocumentWalk.Visitor
         int capacity = 3 * path.length() + 3 + length;
         if (key.length < capacity)
             key = new byte[capacity];
-        key[0] = path.isEmpty() ? SegmentKeys.DOCUMENT : SegmentKeys.MEMBER;
-        int end = Utf8.write(path, 0, path.length(), key, 1, key.length);
+        int end = SegmentKeys.writePath(path, key);
         key[end] = SegmentKeys.END_OF_PATH;
         key[end + 1] = kind;
         return end + 2;
