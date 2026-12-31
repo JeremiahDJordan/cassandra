@@ -22,6 +22,7 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
 import org.slf4j.Logger;
@@ -85,11 +86,17 @@ public class QueryView implements AutoCloseable
 
         private final IndexContext indexContext;
         private final AbstractBounds<PartitionPosition> range;
+        private final Predicate<SSTableReader> isInRanges;
 
-        Builder(IndexContext indexContext, AbstractBounds<PartitionPosition> range)
+        /**
+         * @param range from the start of the first range of the query to the end of the last one
+         * @param isInRanges whether the bounds of an SSTable that is in {@code range} are also in a range that the query reads
+         */
+        Builder(IndexContext indexContext, AbstractBounds<PartitionPosition> range, Predicate<SSTableReader> isInRanges)
         {
             this.indexContext = indexContext;
             this.range = range;
+            this.isInRanges = isInRanges;
         }
 
         /**
@@ -149,7 +156,7 @@ public class QueryView implements AutoCloseable
                 // These are already referenced because they are referenced by the same view we just referenced.
                 for (var index : saiView.getIndexes())
                 {
-                    if (!indexInRange(index, range))
+                    if (!indexInRange(index, range) || !isInRanges.test(index.getSSTable()))
                         continue;
                     sstableIndexes.add(index);
                     sstableReaders.add(index.getSSTable());
