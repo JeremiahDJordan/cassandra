@@ -4,6 +4,10 @@
 Storage Attached Indexing (SAI) provides CQL-based virtual tables that enable you to discover the current state of system metadata for SAI indices and associated SSTables.
 These virtual tables reside in the `system_views` keyspace.
 
+JSON indexes have rows in these tables, too, except in `system_views.sstable_index_segments`.
+A column that has no meaning for them is null: `is_string`, `min_row_id`, `max_row_id` and `per_table_disk_size`.
+Their `cell_count` is the number of documents, and their `analyzer` is the index option `index_analyzer`, if it is set.
+
 For related information, see the xref:cassandra:developing/indexing/sai/sai-overview.adoc[SAI information].
 
 == system_views.indexes
@@ -92,11 +96,11 @@ This is the sum of the number of index entries in each SSTable.
 | `indexed_sstable_count`
 | `int`
 | The number of indexed SSTables.
-Note that SSTables without relevant data won't be indexed or counted here.
+SSTables without relevant data are counted here, but have no row in `system_views.sstable_indexes`.
 
 | `is_building`
 | `boolean`
-| Whether there is a on going build for the index.
+| Whether there is a on going build for the index, or for some SSTables of a JSON index.
 
 | `is_queryable`
 | `boolean`
@@ -124,6 +128,7 @@ It won't be possible if the initial task build hasn't finished yet.
 
 The `system_views.sstable_indexes` virtual table has a row per SAI index and SSTable.
 This view describes individual SSTable indexes, and includes information around disk size, min/max row ID, the min/max ring token, and the write-time version of the index.
+An SSTable without a usable index has a row as well, whose `status` tells why. An SSTable without relevant data has none.
 
 Use CQL to view the table's description.
 Example:
@@ -151,6 +156,7 @@ VIRTUAL TABLE system_views.sstable_indexes (
     per_column_disk_size bigint,
     per_table_disk_size bigint,
     start_token text,
+    status text,
     table_name text,
     PRIMARY KEY (keyspace_name, index_name, sstable_name)
 ) WITH CLUSTERING ORDER BY (index_name ASC, sstable_name ASC)
@@ -213,6 +219,14 @@ h| Column name | CQL type | Meaning
 | `per_table_disk_size`
 | `bigint`
 | The on-disk size of the SSTable index components that are shared with other SAI indexes for the same table, in bytes.
+
+| `status`
+| `text`
+| `ready` if the index can be used for the SSTable, or else `missing`.
+A JSON index can also be `damaged`, until it is built again, or `refused`, if the SSTable has too many rows or a row that the index can't have.
+After a restart it is `missing` instead of `refused` until a build has failed again.
+An SSTable can be `missing` for a moment after a flush or a compaction.
+The log has the reason.
 
 | `table_name`
 | `text`

@@ -20,31 +20,16 @@ The `ascii_only` option is set to `true` to allow searches to be limited to ASCI
 
 The `map` collection data type is the one exception, as shown in the xref:#map-collection-in-sai-index[example below].
 
-== Partition key SAI error
+== Single-column partition key in SAI index
 
-SAI indexes cannot be created on the partition key, as a primary index already exists and is used for queries.
-If you attempt to create an SAI on the partition key column, an error will be returned:
+An SAI index on the only partition key column enables queries that the primary index doesn't serve, such as ranges:
 
-[tabs]
-====
-CQL::
-+
---
-[source,language-cql]
+[source, language-cql]
 ----
-include::cassandra:example$CQL/sai/sai-error.cql[]
+include::cassandra:example$CQL/sai/index-sai-single-partition-key.cql[]
 ----
---
 
-Result::
-+
---
-[source,console]
-----
-include::cassandra:example$RESULTS/sai/sai-error.result[]
-----
---
-====
+Queries that restrict the partition key with `=` or `IN` outside `OR` still read the partitions directly.
 
 == `map` collection in SAI index
 
