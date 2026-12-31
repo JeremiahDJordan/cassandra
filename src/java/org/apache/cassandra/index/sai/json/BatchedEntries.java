@@ -22,6 +22,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.PriorityQueue;
 import java.util.Queue;
 
 import javax.annotation.Nullable;
@@ -54,7 +55,7 @@ import org.apache.cassandra.utils.concurrent.OpOrder;
 abstract class BatchedEntries implements SortedEntries
 {
     /** About what an entry of a row takes that was read for its place. */
-    private static final int BYTES_OF_A_READ_ENTRY = 256;
+    static final int BYTES_OF_A_READ_ENTRY = 256;
 
     final ColumnFamilyStore cfs;
     final DocumentSource documents;
@@ -62,7 +63,7 @@ abstract class BatchedEntries implements SortedEntries
     final List<AbstractBounds<PartitionPosition>> ranges;
     final Comparator<SortedPlace> order;
     final SearchLimit work;
-    /** The place that the entries come after. */
+    /** The place that the next entries come after, that of the last one that was given or left out. */
     @Nullable
     SortedPlace after;
 
@@ -71,14 +72,13 @@ abstract class BatchedEntries implements SortedEntries
     final JsonIndexView view;
     final ConditionChoice conditions;
     final FilterConditions filter;
-    /** Of the divided rows, see {@link DividedRows#readsBeforeLookUps}. */
-    private long readsBeforeLookUps;
-    long readsInVain;
 
     Queue<Found> found = new ArrayDeque<>();
-    /** The documents that aren't indexed whole, by the places that their rows have. */
+    /** Those of {@link #conditions} that {@link #found} knows. */
+    private int changes;
+    /** The rows that were read for their place, by that. Those that aren't indexed whole are among them. */
     @Nullable
-    private Queue<Found> notWhole;
+    Queue<Found> notWhole;
     boolean isOver;
 
     /**
@@ -86,8 +86,8 @@ abstract class BatchedEntries implements SortedEntries
      */
     static final class Found extends Entry
     {
-        private final JsonIndexView.Source source;
-        private final int row;
+        final JsonIndexView.Source source;
+        final int row;
         private final long timestamp;
         private long hash;
 
@@ -137,7 +137,6 @@ abstract class BatchedEntries implements SortedEntries
         {
             filter = group.index.conditions(expression.query().filter(), view, group.index.pathOfPlace(expression.query().sort()), read, work);
             conditions = new ConditionChoice(view, filter.conditions, limit, read, work);
-            readsBeforeLookUps = filter.isAnyLeftOut() ? filter.divided().readsBeforeLookUps() : 0;
         }
         catch (IOException e)
         {
@@ -152,12 +151,31 @@ abstract class BatchedEntries implements SortedEntries
     }
 
     /**
+     * Entries of another order in the view of others, which close it.
+     */
+    BatchedEntries(BatchedEntries others, JsonExpression expression)
+    {
+        this.cfs = others.cfs;
+        this.documents = others.documents;
+        this.expression = expression;
+        this.ranges = others.ranges;
+        this.order = expression.order();
+        this.work = others.work;
+        this.isOver = others.isOver;
+        this.reading = others.reading;
+        this.view = others.view;
+        this.filter = others.filter;
+        this.conditions = others.conditions;
+        this.changes = conditions.changes();
+    }
+
+    /**
      * Adds the next entries to {@link #found}, or sets {@link #isOver} if there are no more.
      */
     abstract void search() throws IOException;
 
     /**
-     * Lets the next search begin behind {@link #after}, with other conditions.
+     * Lets the next search begin behind {@link #after}, if there is that, with other conditions.
      */
     abstract void startAgain();
 
@@ -177,33 +195,114 @@ abstract class BatchedEntries implements SortedEntries
             List<Found> all = isOver ? new ArrayList<>() : readNotWhole();
             if (!isOver && filter.divided() != null)
                 readWithoutPlace(all);
-            all.sort((left, right) -> order.compare(left.place, right.place));
-            notWhole = new ArrayDeque<>(all);
+            notWhole = new PriorityQueue<>(Math.max(1, all.size()), (left, right) -> order.compare(left.place, right.place));
+            notWhole.addAll(all);
         }
+        Found next;
+        boolean isRead;
+        while (true)
+        {
+            findNext();
+            isRead = !notWhole.isEmpty() && (found.isEmpty() || order.compare(notWhole.peek().place, found.peek().place) < 0);
+            // rows that have to be read for their place can come before
+            if (readGroup(isRead ? notWhole.peek() : found.peek()))
+                continue;
+            // even if it has become known that this one is replaced: a newer one at the same place may not be found any more
+            next = isRead ? notWhole.poll() : pass();
+            if (isRead)
+                after = next.place;
+            if (next == null || isRead || !isPlacedByRead(next))
+                break;
+        }
+        if (next != null && !isRead && conditions.looksUpAll() && filter.isExact() && hasExactPlace(next.place))
+            next.hash = next.source.hash(next.row);
+        if (next != null)
+        {
+            conditions.read();
+            if (areTooManyInVain(0))
+                lookUpAll();
+        }
+        return next;
+    }
+
+    /**
+     * @return the next one of {@link #found}, which is given or left out
+     */
+    @Nullable
+    final Found pass()
+    {
+        Found next = found.poll();
+        if (next != null)
+            after = next.place;
+        return next;
+    }
+
+    /**
+     * Those that were found with the conditions before are found again, if they still match.
+     */
+    private void beginAgainIfChanged()
+    {
+        if (changes == conditions.changes())
+            return;
+        changes = conditions.changes();
+        found.clear();
+        isOver = false;
+        startAgain();
+    }
+
+    /**
+     * @return whether the search has come so far that those that it finds next aren't wanted yet
+     */
+    boolean isPastLast()
+    {
+        return false;
+    }
+
+    /**
+     * Searches until there is an entry in {@link #found}, or no more that is wanted.
+     */
+    final void findNext() throws IOException
+    {
+        beginAgainIfChanged();
         dropReplaced();
-        while (found.isEmpty() && !isOver)
+        while (found.isEmpty() && !isOver && !isPastLast())
         {
             // those of the entries before
             view.spendOnKeyPages(work);
             search();
+            beginAgainIfChanged();
             dropReplaced();
         }
         if (found.isEmpty())
             view.spendOnKeyPages(work);
-        if (!notWhole.isEmpty() && (found.isEmpty() || order.compare(notWhole.peek().place, found.peek().place) < 0))
-            return notWhole.poll();
-        // even if it has become known that this one is replaced: a newer one at the same place may not be found any more
-        Found next = found.poll();
-        if (next != null && conditions.looksUpAll() && filter.isExact() && hasExactPlace(next.place))
-            next.hash = next.source.hash(next.row);
-        if (next != null && (conditions.read() | (areTooManyInVain() && lookUpAll())))
-        {
-            found.clear();
-            isOver = false;
-            after = next.place;
-            startAgain();
-        }
-        return next;
+    }
+
+    /**
+     * Reads the next rows that have to be read for their place, and adds them to {@link #notWhole}, if they can come before an entry.
+     *
+     * @param next {@code null} if there is none
+     * @return false if there are no such rows
+     */
+    boolean readGroup(@Nullable Found next) throws IOException
+    {
+        return false;
+    }
+
+    /**
+     * @return whether the row of an entry was read for its place, so that the entry doesn't count
+     */
+    boolean isPlacedByRead(Found entry)
+    {
+        return false;
+    }
+
+    /**
+     * @return the columns whose rows are read at the start if several parts have something of them
+     */
+    @Nullable
+    List<String> columnsReadAtStart()
+    {
+        return columnsOfPlace();
     }
 
     /**
@@ -212,18 +311,21 @@ abstract class BatchedEntries implements SortedEntries
     private void readWithoutPlace(List<Found> all) throws IOException
     {
         DividedRows.RowConsumer read = (source, row) -> addByRead(source, row, all);
-        if (filter.isAnyLeftOut())
+        while (filter.isAnyLeftOut())
         {
-            if (filter.divided().forEachWithoutPlace(columnsOfPlace(), hasPlace(), readsBeforeLookUps, read))
+            if (filter.divided().forEachWithoutPlace(columnsReadAtStart(), hasPlace(), filter.divided().readsBeforeLookUps(), read))
                 return;
             lookUpAll();
         }
-        filter.divided().forEachWithoutPlace(columnsOfPlace(), hasPlace(), DividedRows.NO_LIMIT, read);
+        filter.divided().forEachWithoutPlace(columnsReadAtStart(), hasPlace(), DividedRows.NO_LIMIT, read);
     }
 
-    final boolean areTooManyInVain()
+    /**
+     * @param more how many will be read in vain beside those that were
+     */
+    final boolean areTooManyInVain(int more)
     {
-        return filter.isAnyLeftOut() && readsInVain > readsBeforeLookUps;
+        return filter.isAnyLeftOut() && filter.readsInVain + more > filter.divided().readsBeforeLookUps();
     }
 
     /**
@@ -231,8 +333,13 @@ abstract class BatchedEntries implements SortedEntries
      */
     final boolean lookUpAll() throws IOException
     {
-        boolean isChanged = conditions.lookUpAll();
-        return isChanged | (filter.isAnyLeftOut() && filter.lookUpLeftOut());
+        int before = conditions.changes();
+        if (filter.isAnyLeftOut() && filter.lookUpLeftOut())
+            conditions.changed();
+        // the others wait as well if more should be read first
+        if (!filter.isAnyLeftOut())
+            conditions.lookUpAll();
+        return conditions.changes() != before;
     }
 
     abstract boolean hasExactPlace(SortedPlace place);
@@ -257,18 +364,29 @@ abstract class BatchedEntries implements SortedEntries
      */
     private void addByRead(JsonIndexView.Source source, int row, List<Found> all) throws IOException
     {
+        Found placed = readForPlace(source, row);
+        if (placed == null)
+            return;
+        all.add(placed);
+        work.hold(this, order, (long) BYTES_OF_A_READ_ENTRY * all.size());
+    }
+
+    /**
+     * @return the entry of a row at the place that it has as a whole, {@code null} if it doesn't match the filter or comes before the search
+     */
+    @Nullable
+    final Found readForPlace(JsonIndexView.Source source, int row) throws IOException
+    {
         RowKey key = source.rowKey(row);
         if (!JsonIndexView.isIn(ranges, key.partitionKey))
-            return;
+            return null;
         work.readRows(1);
         Row current = row(read(key), key);
         // the caller tests whether it is still alive
         SortedPlace place = current == null ? null : expression.place(key, current, 0, work);
-        if (place != null && (after == null || order.compare(place, after) > 0))
-        {
-            all.add(new Found(place, source, row, source.timestamp(row)));
-            work.hold(this, order, (long) BYTES_OF_A_READ_ENTRY * all.size());
-        }
+        if (place == null)
+            filter.readsInVain++;
+        return place == null || after != null && order.compare(place, after) <= 0 ? null : new Found(place, source, row, source.timestamp(row));
     }
 
     /**
@@ -311,7 +429,7 @@ abstract class BatchedEntries implements SortedEntries
     @Override
     public void rejected(Entry entry, DeletionTime partitionDeletion, @Nullable Row row)
     {
-        readsInVain++;
+        filter.readsInVain++;
         Found rejected = (Found) entry;
         RowDocument document = row == null ? null : documents.documentOf(entry.place.key.partitionKey, row);
         // otherwise it is the document of the entry, which has expired or doesn't match

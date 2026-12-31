@@ -64,6 +64,11 @@ public final class QueryExpression
         this.maxNumberLength = maxNumberLength;
     }
 
+    QueryExpression withFirstOfSort()
+    {
+        return new QueryExpression(filter, rawFilter, sort.onlyFirst(), idPath, idConditions, idConditionPaths, maxNumberLength);
+    }
+
     /**
      * @param filter of conditions of this expression
      */

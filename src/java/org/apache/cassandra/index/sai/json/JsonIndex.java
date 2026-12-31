@@ -242,12 +242,12 @@ public class JsonIndex extends AbstractJsonIndex implements AttachedIndex, KeyFi
     }
 
     /**
-     * @return the path of a sort by one value that one write has as a whole, {@code null} for others
+     * @return the path of the first value of a sort, if one write has it as a whole and a search finds the row by it, {@code null} for others
      */
     @Nullable
     String pathOfPlace(SortOrder sort)
     {
-        if (!documents.areMerged() || !sort.isByPath() || sort.fields().size() > 1 || documents.isDivisible(EscapedPaths.split(sort.path())))
+        if (!documents.areMerged() || !sort.isByPath() || documents.isDivisible(EscapedPaths.split(sort.path())))
             return null;
         return sort.path();
     }

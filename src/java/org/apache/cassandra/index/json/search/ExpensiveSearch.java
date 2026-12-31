@@ -98,6 +98,9 @@ public final class ExpensiveSearch extends InvalidRequestException
             addSearch(command, causes);
         if (sort != null && sort.isByPath() && AbstractJsonIndex.expression(command).query().filter().kind() != Filter.Kind.EVERY_DOCUMENT)
             causes.add("order by a path", "The order by " + EscapedPaths.quote(sort.path()) + " may go through many rows that the filter leaves out");
+        if (sort != null && sort.fields().size() > 1 && areRowsMerged(command))
+            causes.add("order by several columns", "Of the rows that were updated, those with the same " + EscapedPaths.quote(sort.path()) +
+                                                   " may be too many for an order by several columns. Another first column helps, or a condition on this one");
         return explain(failure, command, causes, true);
     }
 
@@ -183,6 +186,16 @@ public final class ExpensiveSearch extends InvalidRequestException
             message.append(" Another condition in the filter helps as well.");
         String redactedMessage = causes.kinds.isEmpty() ? refusal : refusal + " Possible causes: " + String.join(", ", causes.kinds);
         return new ExpensiveSearch(message.toString(), redactedMessage, failure);
+    }
+
+    private static boolean areRowsMerged(ReadCommand command)
+    {
+        for (Index index : command.indexQueryPlan().getIndexes())
+        {
+            if (index instanceof AbstractJsonIndex && ((AbstractJsonIndex) index).restrictsColumnsByValue())
+                return true;
+        }
+        return false;
     }
 
     private static void addFilter(ReadCommand command, Causes causes)

@@ -563,6 +563,14 @@ public final class JsonExpression extends RowFilter.CustomExpression
     }
 
     /**
+     * @return the same with the first field of the sort only
+     */
+    public JsonExpression withFirstOfSort()
+    {
+        return new JsonExpression(this, new Parsed(table, conditions().withFirstOfSort(), textPaths), rankedText);
+    }
+
+    /**
      * @return where the document is in the order of a sorted query, whether it matches the filter or not, {@code null} if the
      * text isn't valid or isn't found by the search that gives the order
      */

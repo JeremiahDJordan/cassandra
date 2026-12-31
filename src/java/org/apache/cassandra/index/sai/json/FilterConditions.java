@@ -51,6 +51,8 @@ final class FilterConditions
     private String place;
     private List<String> missing = List.of();
     final List<SegmentCondition> conditions = new ArrayList<>();
+    /** How many rows the walks of a sorted or ranked search have read that don't match. */
+    long readsInVain;
 
     /**
      * @param patternPaths those that have the keys for patterns

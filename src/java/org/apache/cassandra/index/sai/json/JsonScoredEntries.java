@@ -72,9 +72,6 @@ final class JsonScoredEntries extends BatchedEntries
 
     private final int limit;
     private int batch;
-    /** The {@link #found} of the last search. */
-    @Nullable
-    private MergedHits merged;
 
     /**
      * @param ranges in their order
@@ -297,8 +294,6 @@ final class JsonScoredEntries extends BatchedEntries
     {
         private final PriorityQueue<Hits> segments = new PriorityQueue<>();
         private int left;
-        @Nullable
-        private Found last;
 
         private MergedHits(List<Hits> all, int left)
         {
@@ -330,12 +325,12 @@ final class JsonScoredEntries extends BatchedEntries
             if (left == 0)
                 return null;
             Hits best = segments.poll();
-            last = best.takeFirst();
+            Found first = best.takeFirst();
             left--;
             // which would read the key of the next one
             if (left > 0 && !best.isEmpty())
                 segments.add(best);
-            return last;
+            return first;
         }
 
         @Override
@@ -360,8 +355,6 @@ final class JsonScoredEntries extends BatchedEntries
     @Override
     void search() throws IOException
     {
-        if (merged != null && merged.last != null)
-            after = merged.last.place;
         Best best = new Best(batch);
         // these take the least, and the others can leave out what is worse
         for (SearchedTexts texts : view.texts())
@@ -374,8 +367,7 @@ final class JsonScoredEntries extends BatchedEntries
             all += hits.keepFrom(best.worst.get());
         isOver = all < batch;
         askForKeys(best.hits);
-        merged = new MergedHits(best.hits, Math.min(all, batch));
-        found = merged;
+        found = new MergedHits(best.hits, Math.min(all, batch));
         Tracing.trace("Found {} entries by score in {} segments", found.size(), view.segments().size());
         batch = Math.min(2 * batch, MAX_BATCH);
     }

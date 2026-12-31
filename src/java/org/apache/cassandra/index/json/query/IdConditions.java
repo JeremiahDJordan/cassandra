@@ -96,6 +96,15 @@ public final class IdConditions
         this.restriction = restriction(filter);
     }
 
+    private IdConditions(IdConditions other, QueryExpression expression)
+    {
+        this.keys = other.keys;
+        this.bounds = other.bounds;
+        this.expression = expression;
+        this.type = other.type;
+        this.restriction = other.restriction;
+    }
+
     private static Set<ByteBuffer> convert(Filter.Condition condition, IdType type, ValuePath path)
     throws InvalidExpressionException
     {
@@ -174,6 +183,11 @@ public final class IdConditions
             return this;
         Filter rest = withoutNamedKeys(expression.filter(), named);
         return rest == expression.filter() ? this : new IdConditions(this, rest);
+    }
+
+    public IdConditions withFirstOfSort()
+    {
+        return new IdConditions(this, expression.withFirstOfSort());
     }
 
     public IdConditions withoutFilter()

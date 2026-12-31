@@ -23,7 +23,9 @@ import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.Date;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -36,6 +38,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 
 import com.datastax.driver.core.ConsistencyLevel;
 import com.datastax.driver.core.ResultSet;
@@ -1822,6 +1826,392 @@ public class RowIndexTest extends JsonIndexTester
             assertThat(execute("SELECT id FROM %s WHERE expr(" + index + ", '{\"filter\": {\"a\": 1, \"b\": 1}}') LIMIT 100").size()).isEqualTo(10);
             assertThat(rowsRead() - read).isLessThan(100);
         });
+    }
+
+    private List<Integer> idsInPages(String expression, int pageSize) throws Throwable
+    {
+        List<Integer> ids = new ArrayList<>();
+        for (UntypedResultSet.Row row : searchRows("SELECT id FROM %s WHERE expr(" + index + ", '" + expression + "') LIMIT 5000", pageSize))
+            ids.add(row.getInt("id"));
+        return ids;
+    }
+
+    /**
+     * The first value has a new place in many rows, and the others are in another part. The order is that of the rows in one part.
+     */
+    @Test
+    public void testSortByColumnsInSeveralParts() throws Throwable
+    {
+        Random random = new Random(1);
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int, c int, d int, e int, f int, g int, t text)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        for (int id = 0; id < 400; id++)
+        {
+            execute("INSERT INTO %s (id, a, b, c, d, e, f, g, t) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", id, random.nextInt(5) == 0 ? null : random.nextInt(6), random.nextInt(200),
+                    random.nextInt(3), random.nextInt(2), random.nextInt(2), random.nextInt(2), random.nextInt(2), "x".repeat(random.nextInt(2) * 1100) + random.nextInt(5));
+            if (id % 150 == 149)
+                flush();
+        }
+        flush();
+        for (int id = 0; id < 400; id++)
+        {
+            int kind = random.nextInt(8);
+            if (kind == 0)
+                execute("UPDATE %s SET a = ? WHERE id = ?", random.nextInt(6), id);
+            else if (kind == 1)
+                execute("UPDATE %s SET a = null WHERE id = ?", id);
+            else if (kind == 2)
+                execute("UPDATE %s SET b = ? WHERE id = ?", random.nextInt(200), id);
+            else if (kind == 3)
+                execute("UPDATE %s SET a = ?, b = ? WHERE id = ?", random.nextInt(6), random.nextInt(200), id);
+            else if (kind == 4)
+                execute("UPDATE %s SET t = ?, c = ? WHERE id = ?", "x".repeat(1100) + random.nextInt(5), random.nextInt(4), id);
+            else if (kind == 5)
+                execute("DELETE FROM %s WHERE id = ?", id);
+            if (kind == 5 && random.nextBoolean())
+                execute("UPDATE %s SET a = ? WHERE id = ?", random.nextInt(6), id);
+            if (id == 200)
+                flush();
+        }
+        List<String> expressions = new ArrayList<>();
+        for (String filter : new String[]{ "", "\"filter\": {\"c\": 1}, ", "\"filter\": {\"c\": {\"$ne\": 1}, \"b\": {\"$lt\": 150}}, " })
+        {
+            for (String sort : new String[]{ "\"a\": 1, \"b\": -1", "\"a\": -1, \"b\": 1", "\"b\": 1, \"a\": 1", "\"t\": 1, \"a\": 1", "\"t\": -1, \"b\": 1", "\"a\": 1, \"id\": -1", "\"id\": -1, \"a\": 1",
+                                             "\"a\": {\"order\": \"asc\", \"missing\": \"_last\"}, \"b\": 1", "\"a\": {\"order\": \"desc\", \"missing\": \"_first\"}, \"b\": 1",
+                                             "\"g\": 1, \"f\": -1, \"e\": 1, \"d\": -1, \"c\": 1, \"a\": -1, \"b\": 1, \"id\": 1" })
+                expressions.add('{' + filter + "\"sort\": {" + sort + "}}");
+        }
+        assertSameInOnePart(expressions);
+    }
+
+    /**
+     * The first value can be missing within a column, be one of a collection, or be part of the key.
+     */
+    @Test
+    public void testSortByPathsInSeveralParts() throws Throwable
+    {
+        Random random = new Random(2);
+        String type = createType("CREATE TYPE %s (x int, y int)");
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, u frozen<" + type + ">, w " + type + ", m map<text, int>, f frozen<map<text, int>>, b int)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        String[] updates = { "u = {x: null, y: 1}", "u = {x: 2, y: 1}", "u = null", "w = {x: 1, y: null}", "w.x = null", "w.x = 3", "w.y = 2", "w = null",
+                             "m = {'x': 1}", "m['x'] = 2", "m['y'] = 1", "m = null", "f = {'x': 3}", "f = {'y': 1}", "f = null", "b = 5", "b = null" };
+        for (int part = 0; part < 3; part++)
+        {
+            for (int id = 0; id < 300; id++)
+            {
+                if (part == 0)
+                    execute("INSERT INTO %s (id, u, w, m, f, b) VALUES (?, {x: 1, y: 2}, {x: 2, y: 2}, {'x': 3}, {'x': 1, 'y': 2}, ?)", id, random.nextInt(10));
+                else if (random.nextInt(3) > 0)
+                    execute("UPDATE %s SET " + updates[random.nextInt(updates.length)] + " WHERE id = ?", id);
+                else if (random.nextInt(10) == 0)
+                    execute("DELETE FROM %s WHERE id = ?", id);
+            }
+            if (part < 2)
+                flush();
+        }
+        List<String> expressions = new ArrayList<>();
+        for (String path : new String[]{ "u.x", "w.x", "m.x", "f.x", "f", "b", "id" })
+        {
+            for (String first : new String[]{ "1", "-1", "{\"order\": \"asc\", \"missing\": \"_last\"}", "{\"order\": \"desc\", \"missing\": \"_first\"}" })
+            {
+                for (String second : new String[]{ "b", "w.y", "f.x", "f.y", "id" })
+                {
+                    if (!second.equals(path))
+                        expressions.add("{\"sort\": {\"" + path + "\": " + first + ", \"" + second + "\": 1}}");
+                }
+            }
+        }
+        assertSameInOnePart(expressions);
+    }
+
+    /**
+     * @param expressions whose results are the same with the rows in several parts, in pages and after a compaction
+     */
+    private void assertSameInOnePart(List<String> expressions) throws Throwable
+    {
+        Map<String, List<Integer>> found = new HashMap<>();
+        beforeAndAfterFlush(() -> {
+            for (String expression : expressions)
+            {
+                List<Integer> ids = idsInPages(expression, 1000);
+                assertThat(found.computeIfAbsent(expression, key -> ids)).as(expression).isEqualTo(ids);
+                assertThat(idsInPages(expression, 7)).as("in pages: %s", expression).isEqualTo(ids);
+            }
+        });
+        compact();
+        for (String expression : expressions)
+            assertThat(found.get(expression)).as(expression).isEqualTo(idsInPages(expression, 1000));
+    }
+
+    /**
+     * Only the rows with the first values of the page are read. All of them don't fit the memory of a query, and neither do those with one value that all have.
+     */
+    @Test
+    public void testSortByUpdatedColumnAndAnother() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, votes int, created int, same int, c int)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        for (int id = 0; id < 3000; id++)
+            execute("INSERT INTO %s (id, votes, created, same) VALUES (?, ?, ?, 1)", id, id, 10000 - id);
+        flush();
+        for (int id = 0; id < 3000; id++)
+            execute("UPDATE %s SET votes = ?, c = ? WHERE id = ?", 3000 + (3000 - id) / 2, id % 2, id);
+        // compares the rows of the memtable
+        assertThat(count("{\"same\": 1}")).isEqualTo(3000);
+        beforeAndAfterFlush(() -> {
+            try (WithProperties ignored = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_MAX_MEMORY_OF_FILTERS, "24MiB"))
+            {
+                long read = rowsRead();
+                assertThat(search("{\"sort\": {\"votes\": -1, \"created\": 1}}")).hasSize(10);
+                assertThat(rowsRead() - read).isLessThan(50);
+                assertThat(idsInPages("{\"sort\": {\"votes\": -1, \"created\": 1}}", 5000).subList(0, 4)).containsExactly(0, 2, 1, 4);
+                assertThat(rowsRead() - read).isLessThan(9100);
+                read = rowsRead();
+                assertThatThrownBy(() -> search("{\"sort\": {\"same\": 1, \"votes\": -1}}")).isInstanceOf(ExpensiveSearch.class)
+                    .hasMessageContaining("those with the same 'same' may be too many for an order by several columns");
+                // it is refused before it has read them, and only a few parts without the value were read
+                assertThat(rowsRead() - read).isLessThan(50);
+            }
+        });
+    }
+
+    /**
+     * The index has only the first bytes of the first value, which many rows have in common. In some searches the conditions are looked up after some of these rows were read.
+     */
+    @Test
+    public void testSortByLongStringsAndAnotherColumn() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, t text, b int, c int)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        Random random = new Random(1);
+        for (int id = 0; id < 300; id++)
+        {
+            String text = "x".repeat(random.nextInt(3) * 130) + random.nextInt(4) + "y".repeat(random.nextInt(2) * 130) + random.nextInt(3);
+            execute("INSERT INTO %s (id, t, b, c) VALUES (?, ?, ?, ?)", id, text, id, id % 5);
+        }
+        flush();
+        for (int id = 0; id < 300; id += 2)
+            execute("UPDATE %s SET b = ? WHERE id = ?", random.nextInt(50), id);
+        DividedRows.minMatches = 2;
+        List<String> expressions = new ArrayList<>();
+        for (String filter : new String[]{ "", "\"filter\": {\"c\": 1}, " })
+            for (String order : new String[]{ "1", "-1" })
+                expressions.add('{' + filter + "\"sort\": {\"t\": " + order + ", \"b\": 1}}");
+        assertSameInOnePart(expressions);
+    }
+
+    /**
+     * Each first value has one row, and those that match come last. After the look-ups both walks leave out the others.
+     */
+    @Test
+    public void testSortByColumnsWithLateMatches() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, votes int, created int, c int)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        for (int id = 0; id < 6000; id++)
+            execute("INSERT INTO %s (id, votes, created, c) VALUES (?, ?, ?, ?)", id, id, id, id < 5800 ? 0 : 1);
+        flush();
+        for (int id = 0; id < 6000; id++)
+            execute("UPDATE %s SET created = ? WHERE id = ?", -id, id);
+        assertThat(count("{\"c\": 1}")).isEqualTo(200);
+        DividedRows.minMatches = 50;
+        beforeAndAfterFlush(() -> {
+            long read = rowsRead();
+            assertRows(searchFew("{\"filter\": {\"c\": 1}, \"sort\": {\"votes\": 1, \"created\": 1}}"), row(5800), row(5801), row(5802));
+            assertThat(rowsRead() - read).isLessThan(100);
+        });
+    }
+
+    /**
+     * The sort columns are in several parts, of which one or two aren't indexed whole.
+     */
+    @Test
+    public void testSortByColumnsOfRowsThatAreNotWhole() throws Throwable
+    {
+        for (boolean isAnotherInSeveralParts : new boolean[]{ false, true })
+            checkSortByColumnsOfRowsThatAreNotWhole(isAnotherInSeveralParts);
+    }
+
+    private void checkSortByColumnsOfRowsThatAreNotWhole(boolean isAnotherInSeveralParts) throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int, f frozen<map<text, int>>)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        for (int id = 0; id < 9; id++)
+            execute("INSERT INTO %s (id, a, b) VALUES (?, ?, ?) USING TIMESTAMP 1", id, id % 3, id);
+        flush();
+        // a client can't write such a long key, but a replica takes it
+        Map<String, Integer> tooLong = Map.of("x".repeat(1050), 1);
+        new RowUpdateBuilder(currentTableMetadata(), 2, 0).noRowMarker().add("b", 10).add("f", tooLong).build().applyUnsafe();
+        new RowUpdateBuilder(currentTableMetadata(), 2, 5).noRowMarker().add("a", 0).add("f", tooLong).build().applyUnsafe();
+        flush();
+        new RowUpdateBuilder(currentTableMetadata(), 3, 5).noRowMarker().add("b", 1).add("f", tooLong).build().applyUnsafe();
+        if (isAnotherInSeveralParts)
+            execute("UPDATE %s USING TIMESTAMP 3 SET b = 20 WHERE id = 1");
+        beforeAndAfterFlushAndCompaction(() -> {
+            assertThat(idsInPages("{\"sort\": {\"a\": 1, \"b\": 1}}", 100)).containsExactly(isAnotherInSeveralParts ? new Integer[]{ 5, 3, 6, 0, 4, 7, 1, 2, 8 } : new Integer[]{ 5, 3, 6, 0, 1, 4, 7, 2, 8 });
+            assertThat(idsInPages("{\"sort\": {\"a\": -1, \"b\": 1}}", 2)).containsExactly(isAnotherInSeveralParts ? new Integer[]{ 2, 8, 4, 7, 1, 5, 3, 6, 0 } : new Integer[]{ 2, 8, 1, 4, 7, 5, 3, 6, 0 });
+        });
+    }
+
+    /**
+     * The conditions are looked up in the middle of the rows with the same first value, when the search has come to those with later ones already.
+     */
+    @Test
+    public void testSortByColumnsWithLookUpsInAGroup() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int, c int)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        for (int id = 0; id < 900; id++)
+            execute("INSERT INTO %s (id, a, b, c) VALUES (?, ?, ?, ?)", id, id / 90, id, id % 30);
+        flush();
+        for (int id = 0; id < 900; id++)
+            execute("UPDATE %s SET b = ? WHERE id = ?", -id, id);
+        DividedRows.minMatches = 1;
+        beforeAndAfterFlush(() -> {
+            for (int matches = 1; matches <= 10; matches++)
+            {
+                int end = matches;
+                for (int order : new int[]{ 1, -1 })
+                {
+                    Integer[] expected = IntStream.range(0, 900).boxed().filter(id -> id % 30 < end)
+                                                  .sorted(Comparator.<Integer>comparingInt(id -> order * (id / 90)).thenComparing(Comparator.reverseOrder())).toArray(Integer[]::new);
+                    assertThat(idsInPages("{\"filter\": {\"c\": {\"$lt\": " + end + "}}, \"sort\": {\"a\": " + order + ", \"b\": 1}}", 7)).as("c < %d, order %d", end, order).containsExactly(expected);
+                }
+            }
+        });
+    }
+
+    /**
+     * Few of the rows with the same first value match, and to read all of them takes more memory than a search has.
+     */
+    @Test
+    public void testSortByColumnsWithFewMatchesInAGroup() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, same int, votes int, c int)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        for (int id = 0; id < 3000; id++)
+            execute("INSERT INTO %s (id, same, votes, c) VALUES (?, 1, ?, ?)", id, id, id % 20 == 0 ? 1 : id % 2 + 2);
+        flush();
+        for (int id = 0; id < 3000; id++)
+            execute("UPDATE %s SET votes = ? WHERE id = ?", 3000 - id, id);
+        // so many match that they aren't looked up at first
+        DividedRows.minMatches = 2;
+        assertThat(count("{\"same\": 1}")).isEqualTo(3000);
+        beforeAndAfterFlush(() -> {
+            try (WithProperties ignored = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_MAX_MEMORY_OF_FILTERS, "24MiB"))
+            {
+                long read = rowsRead();
+                assertThat(idsInPages("{\"filter\": {\"c\": 1}, \"sort\": {\"same\": 1, \"votes\": 1}}", 5000)).isEqualTo(IntStream.range(1, 151).map(i -> 3000 - 20 * i).boxed().collect(Collectors.toList()));
+                assertThat(rowsRead() - read).isLessThan(600);
+            }
+        });
+    }
+
+    private void createRowsWithAnotherColumnUpdated() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, kind int, votes int, created int, c int)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        for (int id = 0; id < 6000; id++)
+        {
+            execute("INSERT INTO %s (id, kind, votes, created) VALUES (?, ?, ?, ?)", id, id % 5, id, -id);
+            if (id == 2999)
+                flush();
+        }
+        flush();
+        for (int id = 0; id < 6000; id++)
+            execute("UPDATE %s SET c = 1 WHERE id = ?", id);
+        flush();
+    }
+
+    /**
+     * No row has sort columns in several parts, or only one that comes late in the order. The search doesn't go through the others to find out.
+     */
+    @Test
+    public void testSortByColumnsOfOnePart() throws Throwable
+    {
+        createRowsWithAnotherColumnUpdated();
+        checkFewSteps("{\"sort\": {\"votes\": 1, \"created\": 1}}", row(0), row(1), row(2));
+        checkFewSteps("{\"sort\": {\"kind\": 1, \"created\": 1}}", row(5995), row(5990), row(5985));
+        for (int id = 6000; id < 6010; id++)
+            execute("INSERT INTO %s (id, kind, votes, created) VALUES (?, 5, ?, 0)", id, id);
+        execute("UPDATE %s SET created = 1 WHERE id = 5999");
+        beforeAndAfterFlush(() -> checkFewSteps("{\"sort\": {\"votes\": 1, \"created\": 1}}", row(0), row(1), row(2)));
+    }
+
+    private void checkFewSteps(String sort, Object[]... rows) throws Throwable
+    {
+        // the first one with an order loads the keys for it
+        assertRows(searchFew(sort), rows);
+        try (WithProperties ignored = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT, 1_000_000))
+        {
+            assertRows(searchFew(sort), rows);
+        }
+    }
+
+    /**
+     * The rows with a lesser first value don't match, whichever part of a row has it.
+     */
+    @Test
+    public void testFilterOnTheFirstOfSeveralSortColumns() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, kind int, created int, c int)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        for (int id = 0; id < 3000; id++)
+            execute("INSERT INTO %s (id, kind, created) VALUES (?, ?, ?)", id, id / 1000, 10000 - id);
+        flush();
+        for (int id = 0; id < 3000; id++)
+            execute("UPDATE %s SET c = 1 WHERE id = ?", id);
+        execute("UPDATE %s SET kind = 2 WHERE id = 5");
+        execute("UPDATE %s SET kind = 0 WHERE id = 2999");
+        DividedRows.minMatches = 100;
+        beforeAndAfterFlush(() -> {
+            long read = rowsRead();
+            String select = "SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 3";
+            assertRows(execute(select, "{\"filter\": {\"kind\": 2}, \"sort\": {\"kind\": 1, \"created\": 1}}"), row(2998), row(2997), row(2996));
+            assertRows(execute(select, "{\"filter\": {\"kind\": 2}, \"sort\": {\"kind\": 1, \"created\": -1}}"), row(5), row(2000), row(2001));
+            assertThat(rowsRead() - read).isLessThan(100);
+        });
+    }
+
+    /**
+     * Another client changes the first value between two pages.
+     */
+    @Test
+    public void testSortByColumnsThatChangeBetweenPages() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        for (int id = 0; id < 40; id++)
+            execute("INSERT INTO %s (id, a, b) VALUES (?, ?, ?)", id, id / 10, id);
+        flush();
+        for (int id = 0; id < 40; id++)
+            execute("UPDATE %s SET b = ? WHERE id = ?", 100 - id, id);
+        // the first page ends within the rows with a = 0
+        Iterator<com.datastax.driver.core.Row> rows = executeNetWithPaging("SELECT id FROM %s WHERE expr(" + index + ", '{\"sort\": {\"a\": 1, \"b\": 1}}') LIMIT 100", 5).iterator();
+        List<Integer> found = new ArrayList<>();
+        for (int i = 0; i < 5; i++)
+            found.add(rows.next().getInt("id"));
+        assertThat(found).containsExactly(9, 8, 7, 6, 5);
+        // to a later place, and to one that was passed
+        execute("UPDATE %s SET a = 2 WHERE id = 3");
+        execute("UPDATE %s SET a = -1 WHERE id = 20");
+        flush();
+        while (rows.hasNext())
+            found.add(rows.next().getInt("id"));
+        assertThat(found).doesNotHaveDuplicates().hasSize(39).doesNotContain(20);
+        assertThat(found.indexOf(3)).isGreaterThan(found.indexOf(10));
     }
 
     /**

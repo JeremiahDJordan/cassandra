@@ -18,6 +18,7 @@ package org.apache.cassandra.index.sai.json;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -140,7 +141,6 @@ public class RandomPartsTest extends JsonIndexTester
     {
         DividedRows.minMatches = 4096;
         DividedRows.rowsAtOnce = 1024;
-        DividedRows.areLateLookUpsRefused = false;
         DividedRows.minLookUps = 1000;
         SharedRows.rowsOfAPart = 1 << 18;
         DividedRows.stepsOfWalkPerLookUp = 8;
@@ -211,7 +211,6 @@ public class RandomPartsTest extends JsonIndexTester
         }
         // with a few at once it can be told from them that there are too many
         DividedRows.rowsAtOnce = random.nextBoolean() ? 2 : 1024;
-        DividedRows.areLateLookUpsRefused = random.nextInt(4) == 0;
         DividedRows.minMatches = random.nextBoolean() ? 1 + random.nextInt(random.nextBoolean() ? 4 : 60) : 4096;
         // otherwise so few rows never ask for lists
         DividedRows.minLookUps = random.nextBoolean() ? 0 : 1000;
@@ -240,6 +239,7 @@ public class RandomPartsTest extends JsonIndexTester
 
         // of each row
         Map<Integer, List<String>> steps = new TreeMap<>();
+        Map<Integer, String> last = new HashMap<>();
         CompletableFuture<Void> flushed = null;
         try
         {
@@ -254,7 +254,11 @@ public class RandomPartsTest extends JsonIndexTester
                     {
                         if (kind == Kind.ANY && random.nextInt(20) == 0 && writeLongKey(id, steps, parts, whole))
                             continue;
-                        String write = write() + id;
+                        // versions of a row in several sources that have the same place in an order
+                        String write = kind == Kind.ANY && last.containsKey(id) && random.nextInt(6) == 0
+                                       ? last.get(id).replaceFirst("TIMESTAMP \\d+", "TIMESTAMP " + (purgedUpTo + 1 + random.nextInt(maxTime)))
+                                       : write() + id;
+                        last.put(id, write);
                         steps.computeIfAbsent(id, key -> new ArrayList<>()).add(write.replace("#T", "t"));
                         write(write, parts, whole);
                     }
@@ -376,8 +380,8 @@ public class RandomPartsTest extends JsonIndexTester
 
     private void compareSearch(long seed, String whole, String wholeIndex, String parts, Map<Integer, List<String>> steps) throws Throwable
     {
-        ConditionChoice.readsWithoutIndex = random.nextInt(8) == 0 ? random.nextInt(6) : -1;
         boolean isRanked = random.nextInt(5) == 0;
+        ConditionChoice.readsWithoutIndex = random.nextInt(isRanked ? 3 : 8) == 0 ? random.nextInt(6) : -1;
         String filter = random.nextInt(isRanked ? 2 : 6) == 0 ? null : again(filters, () -> condition(2));
         String sort = isRanked ? "\"$search\": " + words(anyPaths(), true) : again(sorts, this::sort);
         String expression = '{' + (filter == null ? "" : "\"filter\": " + filter) + (filter == null || sort == null ? "" : ", ") + (sort == null ? "" : "\"sort\": {" + sort + '}') + '}';

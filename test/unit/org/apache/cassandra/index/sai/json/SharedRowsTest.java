@@ -409,6 +409,29 @@ public class SharedRowsTest extends JsonIndexTester
     }
 
     /**
+     * The sort columns of the rows are in two memtables.
+     */
+    @Test
+    public void testSortDuringFlush() throws Throwable
+    {
+        createTableOfRows();
+        createRowIndex();
+        for (int id = 0; id < 20; id++)
+            execute("INSERT INTO %s (id, a, b) VALUES (?, ?, ?)", id, id % 2, id);
+        Injections.inject(Injections.newPause("slow_flush", 5000).add(in(SSTableSegments.class, "prepare")).build());
+        ColumnFamilyStore table = getCurrentColumnFamilyStore();
+        CompletableFuture<Void> flushed = CompletableFuture.runAsync(this::flush);
+        Util.spinAssertEquals(1, () -> table.getTracker().getView().flushingMemtables.size(), 10);
+        execute("UPDATE %s SET b = 30 WHERE id = 0");
+        execute("UPDATE %s SET b = -1 WHERE id = 7");
+        String sorted = "SELECT id FROM %s WHERE expr(" + index + ", '{\"sort\": {\"a\": 1, \"b\": 1}}') LIMIT 12";
+        assertRows(execute(sorted), row(2), row(4), row(6), row(8), row(10), row(12), row(14), row(16), row(18), row(0), row(7), row(1));
+        assertThat(table.getTracker().getView().flushingMemtables).hasSize(1);
+        assertThat(flushed).isNotDone();
+        flushed.join();
+    }
+
+    /**
      * As when SSTables come in a way that the index hears of too late.
      */
     @Test

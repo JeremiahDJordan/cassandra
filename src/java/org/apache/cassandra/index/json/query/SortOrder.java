@@ -198,6 +198,11 @@ public final class SortOrder
         return order.toString();
     }
 
+    public SortOrder onlyFirst()
+    {
+        return new SortOrder(fields.subList(0, 1));
+    }
+
     public SortOrder afterFirst()
     {
         return new SortOrder(fields.subList(1, fields.size()));

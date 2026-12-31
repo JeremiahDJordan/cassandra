@@ -21,6 +21,7 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
@@ -1383,6 +1384,89 @@ public class RankedTextTest extends JsonSAITester
         {
             Injections.deleteAll();
             DatabaseDescriptor.setIndexAccessMode(accessMode);
+        }
+    }
+
+    /**
+     * Versions of a document in several SSTables have the same place, and the search goes on with other conditions before it comes to that of the last one.
+     */
+    @Test
+    public void testVersionsBehindDocumentThatIsNotWhole() throws Throwable
+    {
+        try
+        {
+            ConditionChoice.readsWithoutIndex = 0;
+            for (int newest = 0; newest < 5; newest++)
+            {
+                createTable("CREATE TABLE %s (id text PRIMARY KEY, doc text)");
+                disableCompaction();
+                index = createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + JsonIndex.class.getName() + "' WITH OPTIONS = {'text_paths': 't'}");
+                for (int version = 0; version < 5; version++)
+                {
+                    execute("INSERT INTO %s (id, doc) VALUES ('versions', '{\"t\": \"fox dog\", \"c\": 1}') USING TIMESTAMP " + (version == newest ? 10 : version + 1));
+                    flush();
+                }
+                new RowUpdateBuilder(currentTableMetadata(), 20, "large").add("doc", "{\"t\": \"fox fox\", \"c\": 1, \"" + "p".repeat(1100) + "\": 1}").build().applyUnsafe();
+                flush();
+                assertThat(executeLocalSearch("SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 10", "{\"filter\": {\"c\": 1}, \"sort\": {\"$search\": {\"query\": \"fox\", \"path\": \"t\"}}}"))
+                .extracting(row -> row.getString("id")).as("version %d", newest).containsExactly("large", "versions");
+            }
+        }
+        finally
+        {
+            ConditionChoice.readsWithoutIndex = -1;
+        }
+    }
+
+    /**
+     * Versions of a few documents in several SSTables and the memtable, some of which aren't indexed whole. The conditions of the filter are looked up after some reads.
+     */
+    @Test
+    public void testRandomVersions() throws Throwable
+    {
+        String[] titles = { "fox", "fox dog", "fox fox", "dog" };
+        try
+        {
+            for (int seed = 0; seed < 30; seed++)
+            {
+                Random random = new Random(seed);
+                createTable("CREATE TABLE %s (id int PRIMARY KEY, doc text)");
+                disableCompaction();
+                index = createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + JsonIndex.class.getName() + "' WITH OPTIONS = {'text_paths': 'title'}");
+                Map<Integer, Integer> newest = new HashMap<>();
+                Set<Integer> matching = new TreeSet<>();
+                List<Integer> times = IntStream.range(0, 40).boxed().collect(Collectors.toList());
+                Collections.shuffle(times, random);
+                for (int time : times)
+                {
+                    int id = random.nextInt(6);
+                    String title = titles[random.nextInt(4)];
+                    int kind = random.nextInt(4) == 0 ? 0 : 1;
+                    String large = random.nextInt(5) == 0 ? ", \"" + "p".repeat(1100) + "\": 1" : "";
+                    new RowUpdateBuilder(currentTableMetadata(), time, id).add("doc", "{\"title\": \"" + title + "\", \"kind\": " + kind + large + '}').build().applyUnsafe();
+                    if (newest.merge(id, time, Math::max) == time)
+                    {
+                        matching.remove(id);
+                        if (kind == 1 && title.contains("fox"))
+                            matching.add(id);
+                    }
+                    if (random.nextInt(5) == 0)
+                        flush();
+                }
+                for (int reads = -1; reads < 6; reads++)
+                {
+                    ConditionChoice.readsWithoutIndex = reads;
+                    String search = "{\"filter\": {\"kind\": 1}, \"sort\": {\"$search\": {\"query\": \"fox\", \"path\": \"title\"}}}";
+                    List<Integer> found = new ArrayList<>();
+                    for (UntypedResultSet.Row row : executeLocalSearch("SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 10", search))
+                        found.add(row.getInt("id"));
+                    assertThat(found).as("seed %d, reads %d", seed, reads).containsExactlyInAnyOrderElementsOf(matching);
+                }
+            }
+        }
+        finally
+        {
+            ConditionChoice.readsWithoutIndex = -1;
         }
     }
 }

@@ -82,9 +82,6 @@ final class DividedRows
     /** Tested against a condition at first, which tells how many of all will match. */
     @VisibleForTesting
     static volatile int rowsAtOnce = 1024;
-    /** Whether {@link #lookUpLeftOut} ends as if its rows didn't fit the memory. */
-    @VisibleForTesting
-    static volatile boolean areLateLookUpsRefused;
     /** A search is ended before that limit if it will probably find so many times as many rows. */
     private static final int TIMES_OF_LIMIT = 2;
     /** To go through more of them for each row that is left costs more than to read it. */
@@ -193,6 +190,8 @@ final class DividedRows
     private final Object temporary = new Object();
     /** For paths the conditions that a part has a value there and that it can take one away. */
     private final Map<List<String>, List<SegmentCondition>> conditionsOfValues = new HashMap<>();
+    /** For columns the condition that a part has a value of one or deletes one. */
+    private final Map<List<String>, List<SegmentCondition>> conditionsOfParts = new HashMap<>();
     /** The rows of each shard that match such a condition, which are asked for with a few keys at a time. */
     private final Map<SegmentCondition, RowSet[]> matchingInMemory = new IdentityHashMap<>();
     private long bytesInMemory;
@@ -200,6 +199,9 @@ final class DividedRows
     private final Set<RowKey> given = new HashSet<>();
     private long bytesOfGiven;
     private long bytesHeld;
+    /** Of the rows that may match, until that changes. */
+    @Nullable
+    private SegmentCondition ofCandidates;
 
     /**
      * @param view with {@link JsonIndexView#dividedRows}
@@ -312,8 +314,6 @@ final class DividedRows
             try
             {
                 findCandidates(conditions, false);
-                if (areLateLookUpsRefused)
-                    throw new FilterTooLargeException("For a test");
             }
             catch (FilterTooLargeException e)
             {
@@ -1019,9 +1019,8 @@ final class DividedRows
         {
             int before = leftOutCount;
             boolean isFirst = all == null;
-            // to go through its matches would only show that they are too many
             double expected = hasLimit && limitOfAll != NO_LIMIT ? expected(condition) : 0;
-            Matches matches = expected > limitOfAll ? null : matches(condition, all == null ? most : Math.min(most, MATCHES_FOR_A_ROW * all.tokens.size()), hasLimit);
+            Matches matches = matches(condition, all == null ? most : Math.min(most, MATCHES_FOR_A_ROW * all.tokens.size()), hasLimit);
             // the look-ups don't help with the others either
             if (matches == null && condition.isKnownFromParts())
             {
@@ -1312,7 +1311,9 @@ final class DividedRows
      */
     SegmentCondition asCondition() throws IOException
     {
-        return asCondition(false);
+        if (ofCandidates == null)
+            ofCandidates = asCondition(false);
+        return ofCandidates;
     }
 
     /**
@@ -1507,6 +1508,117 @@ final class DividedRows
     }
 
     /**
+     * @return whether a row can have something of the columns in several parts, as far as that is known without a look at the rows
+     */
+    boolean canBeInSeveral(List<String> columns) throws IOException
+    {
+        SegmentCondition part = hasPart(columns);
+        boolean[] hasPart = new boolean[sources.size()];
+        for (int source = 0; source < hasPart.length; source++)
+            hasPart[source] = hasRows(source) && hasAnyDivided(source, part);
+        int segments = view.segments().size();
+        for (int i = 0; i < hasPart.length; i++)
+        {
+            if (!hasPart[i])
+                continue;
+            for (int j = i + 1; j < hasPart.length; j++)
+            {
+                if (hasPart[j] && (j >= segments ? !areOfOneMemtable(i, j) : view.sharedRows().canShare(view.segments().get(i).segment, view.segments().get(j).segment)))
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * @param condition made of unions of others whose rows are counted
+     */
+    private double expectedRows(int source, SegmentCondition condition) throws IOException
+    {
+        double rows = 0;
+        for (SegmentCondition member : condition.members())
+        {
+            double ofMember;
+            if (!member.members().isEmpty())
+                ofMember = expectedRows(source, member);
+            else if (source < view.segments().size())
+                ofMember = ConditionEstimate.rows(view.segments().get(source).reader, view.segments().get(source), member, work);
+            else
+                ofMember = ConditionEstimate.rows(view.searchedShard(source - view.segments().size()), member, 1, work);
+            if (ofMember == ConditionEstimate.UNKNOWN_ROWS)
+                return ofMember;
+            rows += ofMember;
+        }
+        return rows;
+    }
+
+    /**
+     * Its shards never have the same row.
+     */
+    private boolean areOfOneMemtable(int source, int shard)
+    {
+        int segments = view.segments().size();
+        return source >= segments && view.shards().get(source - segments).memtable == view.shards().get(shard - segments).memtable;
+    }
+
+    /**
+     * @return whether a divided row of the source matches
+     */
+    private boolean hasAnyDivided(int source, SegmentCondition condition) throws IOException
+    {
+        // so an update of other columns needs no search
+        if (expectedRows(source, condition) == 0)
+            return false;
+        if (source < view.segments().size())
+        {
+            JsonIndexView.Segment segment = view.segments().get(source);
+            int[] ranges = segment.rowsIn(work);
+            if (ranges.length == 0)
+                return false;
+            try (ListedRows divided = listed(source); RowSearch search = search(segment, divided, condition, ranges))
+            {
+                return search.next(new int[1]) > 0;
+            }
+        }
+        RowIterator found = view.searchedShard(source - view.segments().size()).rows(List.of(condition), true, work).iterator();
+        try (Walk divided = new Walk(source))
+        {
+            for (int row = found.next(); row != RowIterator.END; row = found.next())
+            {
+                if (divided.contains(row))
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * @return the rows of which several parts have something of the columns, or can have
+     */
+    BitSet areInSeveral(List<RowKey> keys, List<String> columns) throws IOException
+    {
+        BitSet several = new BitSet();
+        BitSet[] parts = matchingParts(keys, conditionsOfParts.computeIfAbsent(columns, key -> List.of(hasPart(key))), several)[0];
+        BitSet before = new BitSet();
+        for (BitSet ofSource : parts)
+        {
+            BitSet again = (BitSet) ofSource.clone();
+            again.and(before);
+            several.or(again);
+            before.or(ofSource);
+        }
+        return several;
+    }
+
+    /**
+     * @return whether the row was read at the start, so that its parts have no other place
+     */
+    boolean isGiven(RowKey key)
+    {
+        return given.contains(key);
+    }
+
+    /**
      * Decides for parts without a value for the place whether their entries can be left out.
      *
      * @param sourceOfKey the source of each part
@@ -1616,8 +1728,12 @@ final class DividedRows
 
     private boolean isNotWhole(int source, int row)
     {
-        int[] notWhole = source < view.segments().size() ? view.segments().get(source).segment.notWhole : view.shards().get(source - view.segments().size()).notWhole;
-        return Arrays.binarySearch(notWhole, row) >= 0;
+        return Arrays.binarySearch(notWhole(source), row) >= 0;
+    }
+
+    private int[] notWhole(int source)
+    {
+        return source < view.segments().size() ? view.segments().get(source).segment.notWhole : view.shards().get(source - view.segments().size()).notWhole;
     }
 
     private static void set(BitSet bits, IntArrayList positions)
@@ -2472,6 +2588,7 @@ final class DividedRows
      */
     void testCandidates() throws IOException
     {
+        ofCandidates = null;
         if (candidates == null || leftOut.isEmpty())
             return;
         for (SegmentCondition condition : leftOut)
@@ -2770,9 +2887,10 @@ final class DividedRows
             int shard = source - view.segments().size();
             if (ofShards[shard] == null)
             {
-                ofShards[shard] = view.searchedShard(shard).rows(List.of(condition), true, work);
-                bytesInMemory += ofShards[shard].bytes();
-                work.hold(this, matchingInMemory, bytesInMemory);
+                RowSet matches = view.searchedShard(shard).rows(List.of(condition), true, work);
+                work.hold(this, matchingInMemory, bytesInMemory + matches.bytes());
+                bytesInMemory += matches.bytes();
+                ofShards[shard] = matches;
             }
             for (int row : rows)
             {

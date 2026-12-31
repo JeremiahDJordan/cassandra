@@ -238,6 +238,31 @@ public final class SharedRows<S extends SharedRows.Source<S>> implements Closeab
             return count;
         }
 
+        /**
+         * @return whether the two can have parts of the same row, also if it isn't known any more because one of them has left the table
+         */
+        public boolean canShare(S left, S right)
+        {
+            if (!left.overlaps(right))
+                return false;
+            synchronized (SharedRows.this)
+            {
+                boolean ofLeft = isWithout(left, right);
+                boolean ofRight = isWithout(right, left);
+                return left.hasExtraComparisons(right) || right.hasExtraComparisons(left) ? !ofLeft || !ofRight : !ofLeft && !ofRight;
+            }
+        }
+
+        private boolean isWithout(S segment, S other)
+        {
+            for (Run run : runs.getOrDefault(segment, NO_RUNS))
+            {
+                if (run.count == 0 && run.others.contains(other.key()))
+                    return true;
+            }
+            return false;
+        }
+
         public Reader open(S segment)
         {
             List<RowList> lists = new ArrayList<>();

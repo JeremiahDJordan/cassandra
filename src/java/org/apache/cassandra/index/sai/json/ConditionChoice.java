@@ -82,6 +82,7 @@ final class ConditionChoice
     /** The part of the rows that the conditions keep which are left to the documents. */
     private double share = 1;
     private long readsLeft;
+    private int changes;
 
     /**
      * @param wanted the number of rows that a page needs
@@ -249,6 +250,24 @@ final class ConditionChoice
     {
         boolean isChanged = lookedUp != all;
         lookedUp = all;
+        if (isChanged)
+            changed();
         return isChanged;
+    }
+
+    /**
+     * To be called when the conditions themselves have changed.
+     */
+    void changed()
+    {
+        changes++;
+    }
+
+    /**
+     * @return how many times what is looked up has changed, after which a walk goes on from its place with the other conditions
+     */
+    int changes()
+    {
+        return changes;
     }
 }
