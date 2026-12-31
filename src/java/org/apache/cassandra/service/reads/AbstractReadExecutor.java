@@ -462,8 +462,9 @@ public abstract class AbstractReadExecutor
             }
         }
 
-        // return immediately, or begin a read repair
-        if (digestResolver.responsesMatch())
+        // return immediately, or begin a read repair. The top-k rows can differ between replicas with the same data, so
+        // there is nothing to compare for them if a speculative retry has brought a second response
+        if (command.isTopK() || digestResolver.responsesMatch())
         {
             setResult(digestResolver.getData());
         }
