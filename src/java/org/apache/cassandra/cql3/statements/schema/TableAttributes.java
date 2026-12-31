@@ -20,9 +20,9 @@ package org.apache.cassandra.cql3.statements.schema;
 import java.nio.ByteBuffer;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
-import java.util.stream.Collectors;
 
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Sets;
@@ -33,6 +33,7 @@ import org.apache.cassandra.cql3.CQL3Type;
 import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.cql3.functions.types.utils.Bytes;
 import org.apache.cassandra.cql3.statements.PropertyDefinitions;
+import org.apache.cassandra.db.marshal.BooleanType;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.exceptions.SyntaxException;
@@ -250,13 +251,26 @@ public final class TableAttributes extends PropertyDefinitions
         // extensions in CQL are strings, but are stored as a frozen map<string,bytes>
         if (hasOption(EXTENSIONS))
         {
-            Map<String, ByteBuffer> extensions = getMap(EXTENSIONS)
-                                                 .entrySet()
-                                                 .stream()
-                                                 .collect(Collectors.toMap(Map.Entry::getKey, entry -> Bytes.fromHexString(entry.getValue())));
+            Map<String, String> rawExtensions = getMap(EXTENSIONS);
+            Map<String, ByteBuffer> extensions = new HashMap<>(rawExtensions.size());
+            for (Map.Entry<String, String> entry : rawExtensions.entrySet())
+                extensions.put(entry.getKey(), Bytes.fromHexString(entry.getValue()));
             TableParams.validateExtensions(extensions);
+            if (hasOption(ALLOW_MULTI_COLUMN_BM25) && extensions.containsKey(TableParams.ALLOW_MULTI_COLUMN_BM25))
+                throw new ConfigurationException(format("Cannot specify %s both as a table option and in extensions",
+                                                        ALLOW_MULTI_COLUMN_BM25));
+            boolean preserveAllowMultiColumnBm25 = !hasOption(ALLOW_MULTI_COLUMN_BM25)
+                                                   && !extensions.containsKey(TableParams.ALLOW_MULTI_COLUMN_BM25)
+                                                   && builder.allowMultiColumnBm25();
+            if (BooleanType.instance.decompose(false).equals(extensions.get(TableParams.ALLOW_MULTI_COLUMN_BM25)))
+                extensions.remove(TableParams.ALLOW_MULTI_COLUMN_BM25);
             builder.extensions(extensions);
+            if (preserveAllowMultiColumnBm25)
+                builder.allowMultiColumnBm25(true);
         }
+
+        if (hasOption(ALLOW_MULTI_COLUMN_BM25))
+            builder.allowMultiColumnBm25(getBoolean(ALLOW_MULTI_COLUMN_BM25));
 
         if (hasOption(GC_GRACE_SECONDS))
             builder.gcGraceSeconds(getInt(GC_GRACE_SECONDS));
@@ -297,6 +311,39 @@ public final class TableAttributes extends PropertyDefinitions
     public boolean hasOption(Option option)
     {
         return hasProperty(option.toString());
+    }
+
+    @Override
+    public Set<String> updatedProperties()
+    {
+        Set<String> updated = super.updatedProperties();
+        if (updated.contains(ALLOW_MULTI_COLUMN_BM25.toString()))
+            return updated;
+        Object rawExtensions = properties.get(EXTENSIONS.toString());
+        if (rawExtensions instanceof Map && ((Map<?, ?>) rawExtensions).containsKey(TableParams.ALLOW_MULTI_COLUMN_BM25))
+        {
+            Set<String> result = new HashSet<>(updated);
+            result.add(ALLOW_MULTI_COLUMN_BM25.toString());
+            return result;
+        }
+        return updated;
+    }
+
+    @Override
+    public void removeProperty(String name)
+    {
+        super.removeProperty(name);
+        if (ALLOW_MULTI_COLUMN_BM25.toString().equals(name))
+        {
+            Object rawExtensions = properties.get(EXTENSIONS.toString());
+            if (rawExtensions instanceof Map && ((Map<?, ?>) rawExtensions).containsKey(TableParams.ALLOW_MULTI_COLUMN_BM25))
+            {
+                Map<?, ?> existing = (Map<?, ?>) rawExtensions;
+                Map<Object, Object> copy = new HashMap<>(existing);
+                copy.remove(TableParams.ALLOW_MULTI_COLUMN_BM25);
+                properties.put(EXTENSIONS.toString(), copy);
+            }
+        }
     }
 
     private String getString(Option option)

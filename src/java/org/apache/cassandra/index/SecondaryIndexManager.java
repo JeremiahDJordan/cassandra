@@ -301,6 +301,9 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
         // some may not have been created here yet, only added to schema
         for (IndexMetadata tableIndex : tableIndexes)
             addIndex(tableIndex, false);
+
+        for (Index.Group group : indexGroups.values())
+            group.onTableMetadataChanged();
     }
 
     private Future<?> reloadIndex(IndexMetadata indexDef)

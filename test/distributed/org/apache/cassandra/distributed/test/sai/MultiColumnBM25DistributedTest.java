@@ -69,7 +69,7 @@ public class MultiColumnBM25DistributedTest extends TestBaseImpl
     private String createTable(String keyspace)
     {
         String tbl = keyspace + ".t_" + seq.getAndIncrement();
-        cluster.schemaChange("CREATE TABLE " + tbl + " (k int PRIMARY KEY, title text, body text, cat int)");
+        cluster.schemaChange("CREATE TABLE " + tbl + " (k int PRIMARY KEY, title text, body text, cat int) WITH allow_multi_column_bm25 = true");
         cluster.schemaChange("CREATE CUSTOM INDEX ON " + tbl + "(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
         cluster.schemaChange("CREATE CUSTOM INDEX ON " + tbl + "(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
         cluster.schemaChange("CREATE CUSTOM INDEX ON " + tbl + "(cat) USING 'StorageAttachedIndex'");

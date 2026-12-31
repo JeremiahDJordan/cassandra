@@ -789,6 +789,7 @@ public class TableMetadata implements SchemaElement
             || params.defaultTimeToLive != updated.params.defaultTimeToLive
             || params.cdc != updated.params.cdc
             || params.gcGraceSeconds != updated.params.gcGraceSeconds
+            || params.allowMultiColumnBm25() != updated.params.allowMultiColumnBm25()
             || ( !Flag.isCQLTable(flags) && Flag.isCQLTable(updated.flags) );
     }
 

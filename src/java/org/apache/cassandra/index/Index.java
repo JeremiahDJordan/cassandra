@@ -1195,6 +1195,11 @@ public interface Index
         default void unload() { }
 
         /**
+         * Called when the metadata of the table associated with this group has changed.
+         */
+        default void onTableMetadataChanged() { }
+
+        /**
          * Returns the set of sstable-attached components that this group will create for a newly flushed sstable.
          * </p>
          * Note that the result of this method is only valid for newly flushed/written sstables as the components

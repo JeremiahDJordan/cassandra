@@ -980,6 +980,15 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                                AggregationSpecification aggregationSpec,
                                @Nullable Facets.Counts facetCounts)
     {
+        if (restrictions.multiColumnBm25Columns() != null)
+        {
+            TableMetadata current = Schema.instance.getTableMetadata(table.id);
+            TableMetadata effective = current != null ? current : table;
+            if (!effective.params.allowMultiColumnBm25())
+                throw new InvalidRequestException(String.format(StatementRestrictions.MULTI_COLUMN_BM25_NOT_ALLOWED_MESSAGE,
+                                                                effective, effective));
+        }
+
         IndexRegistry indexRegistry = IndexRegistry.obtain(table);
         SelectOptions boundOptions = selectOptions.bind(options);
         // The filters of a query with facets are guarded together with the conditions of the facets. A read of facets does

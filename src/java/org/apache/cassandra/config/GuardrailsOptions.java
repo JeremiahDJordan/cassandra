@@ -216,7 +216,8 @@ public class GuardrailsOptions implements GuardrailsConfig
                                                           .sorted()
                                                           .filter(p -> !p.equals(TableParams.Option.DEFAULT_TIME_TO_LIVE.toString()) &&
                                                                        !p.equals(TableParams.Option.COMMENT.toString()) &&
-                                                                       !p.equals(TableParams.Option.EXTENSIONS.toString()))
+                                                                       !p.equals(TableParams.Option.EXTENSIONS.toString()) &&
+                                                                       !p.equals(TableParams.Option.ALLOW_MULTI_COLUMN_BM25.toString()))
                                                           .collect(Collectors.toList())),
                        Collections.<String>emptySet());
 

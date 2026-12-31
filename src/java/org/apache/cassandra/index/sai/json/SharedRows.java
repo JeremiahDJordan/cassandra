@@ -739,7 +739,7 @@ public final class SharedRows<S extends SharedRows.Source<S>> implements Closeab
         if (metadata == null)
             return false;
         if (SAI_GROUP_INDEX.equals(index))
-            return !metadata.indexes.isEmpty();
+            return metadata.params.allowMultiColumnBm25() && !metadata.indexes.isEmpty();
         return metadata.indexes.has(index);
     }
 

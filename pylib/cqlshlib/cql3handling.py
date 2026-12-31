@@ -44,6 +44,7 @@ class Cql3ParsingRuleSet(CqlParsingRuleSet):
 
     columnfamily_layout_options = (
         ('allow_auto_snapshot', None),
+        ('allow_multi_column_bm25', None),
         ('bloom_filter_fp_chance', None),
         ('comment', None),
         ('gc_grace_seconds', None),
@@ -410,6 +411,7 @@ def prop_name_completer(ctxt, cass):
         return ks_prop_name_completer(ctxt, cass)
     elif 'MATERIALIZED' == ctxt.get_binding('wat', '').upper():
         props = cf_prop_name_completer(ctxt, cass)
+        props.remove('allow_multi_column_bm25')
         props.remove('default_time_to_live')
         props.remove('gc_grace_seconds')
         return props
@@ -540,6 +542,8 @@ def cf_prop_val_completer(ctxt, cass):
     if this_opt in ('read_repair'):
         return [Hint('<\'none\'|\'blocking\'>')]
     if this_opt == 'allow_auto_snapshot':
+        return [Hint('<boolean>')]
+    if this_opt == 'allow_multi_column_bm25':
         return [Hint('<boolean>')]
     if this_opt == 'incremental_backups':
         return [Hint('<boolean>')]

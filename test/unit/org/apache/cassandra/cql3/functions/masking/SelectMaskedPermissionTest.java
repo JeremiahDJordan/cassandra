@@ -497,7 +497,7 @@ public class SelectMaskedPermissionTest extends CQLTester
         SAIUtil.setCurrentVersion(Version.ED);
         try
         {
-            createTable("CREATE TABLE %s (k int, c int, s int static, v text, body text, PRIMARY KEY (k, c))");
+            createTable("CREATE TABLE %s (k int, c int, s int static, v text, body text, PRIMARY KEY (k, c)) WITH allow_multi_column_bm25 = true");
             createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
             createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
             executeNet("INSERT INTO %s(k, c, v, body) VALUES (7, 7, 'plain', 'red')");

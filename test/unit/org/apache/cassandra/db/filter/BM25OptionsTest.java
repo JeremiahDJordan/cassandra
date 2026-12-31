@@ -193,7 +193,7 @@ public class BM25OptionsTest extends SAITester
 
     private void createIndexedTable()
     {
-        createTable("CREATE TABLE %s (k int PRIMARY KEY, v text, v2 text)");
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v text, v2 text) WITH allow_multi_column_bm25 = true");
         createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
         createIndex("CREATE CUSTOM INDEX ON %s(v2) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
     }

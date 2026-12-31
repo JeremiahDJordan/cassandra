@@ -779,7 +779,10 @@ New features
       5.0 family on every node the read can contact. FACET BY is refused with the operator OR or a
       minimum_should_match, as facets only count the rows with all the terms.
     - SAI queries support multi-column weighted BM25 ranking with
-      `ORDER BY (col1 ^ 2.0, col2) BM25 OF 'query' LIMIT k`. Up to 16 distinct regular analyzed text columns
+      `ORDER BY (col1 ^ 2.0, col2) BM25 OF 'query' LIMIT k` on tables with `allow_multi_column_bm25 = true`
+      (default `false`), set on `CREATE TABLE` or `ALTER TABLE`. Enabling `allow_multi_column_bm25` on a table
+      with two or more analyzed text SAI indexes maintains row-overlap lists across SSTables in saved caches,
+      and disabling it removes those lists. Up to 16 distinct regular analyzed text columns
       with SAI indexes can participate in one ordering clause, with optional per-column weights in `[0.01, 100.0]`
       (default `1.0`). Each aligned query word takes the highest-scoring participating column weighted by its
       column weight, matching JSON text ranking. In `WITH bm25_options = {...}`, `'type'` selects `'best_fields'`

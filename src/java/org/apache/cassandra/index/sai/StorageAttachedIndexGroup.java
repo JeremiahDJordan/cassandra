@@ -203,7 +203,7 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
         {
             synchronized (sharedRowsLock)
             {
-                if (sharedRowsClosed || SAI_INDEX_READS_DISABLED.getBoolean() || !hasMultipleAnalyzedTextIndexes())
+                if (sharedRowsClosed || !shouldTrackSharedRows())
                     return;
                 old = sharedRows;
                 sharedRows = new SaiSharedRows(baseCfs, contextManager);
@@ -213,10 +213,31 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
             old.close();
     }
 
+    @Override
+    public void onTableMetadataChanged()
+    {
+        if (shouldTrackSharedRows())
+        {
+            maybeInitSharedRows();
+            return;
+        }
+        SaiSharedRows toDelete = null;
+        synchronized (sharedRowsLock)
+        {
+            if (!shouldTrackSharedRows())
+            {
+                toDelete = sharedRows;
+                sharedRows = null;
+            }
+        }
+        if (toDelete != null)
+            toDelete.deleteFiles();
+    }
+
     @Nullable
     private SaiSharedRows maybeInitSharedRows()
     {
-        if (SAI_INDEX_READS_DISABLED.getBoolean() || !hasMultipleAnalyzedTextIndexes())
+        if (!shouldTrackSharedRows())
             return null;
         SaiSharedRows current = sharedRows;
         if (current != null)
@@ -226,7 +247,7 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
         {
             synchronized (sharedRowsLock)
             {
-                if (sharedRowsClosed || SAI_INDEX_READS_DISABLED.getBoolean() || !hasMultipleAnalyzedTextIndexes())
+                if (sharedRowsClosed || !shouldTrackSharedRows())
                     return null;
                 current = sharedRows;
                 if (current != null)
@@ -237,6 +258,13 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
         }
         created.triggerBackgroundCompareIfNeeded();
         return created;
+    }
+
+    private boolean shouldTrackSharedRows()
+    {
+        return !SAI_INDEX_READS_DISABLED.getBoolean()
+               && baseCfs.metadata().params.allowMultiColumnBm25()
+               && hasMultipleAnalyzedTextIndexes();
     }
 
     private boolean hasMultipleAnalyzedTextIndexes()
@@ -263,7 +291,7 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
         SaiSharedRows toDelete = null;
         synchronized (sharedRowsLock)
         {
-            if (!hasMultipleAnalyzedTextIndexes())
+            if (!shouldTrackSharedRows())
             {
                 toDelete = sharedRows;
                 sharedRows = null;

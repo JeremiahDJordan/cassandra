@@ -515,7 +515,8 @@ public class QueryControllerTest extends SAITester
         try
         {
             createTable("CREATE TABLE %s (pk int PRIMARY KEY, tag int, code text, body text) " +
-                        "WITH compaction = {'class': 'SizeTieredCompactionStrategy', 'enabled': false}");
+                        "WITH allow_multi_column_bm25 = true " +
+                        "AND compaction = {'class': 'SizeTieredCompactionStrategy', 'enabled': false}");
             createIndex("CREATE CUSTOM INDEX ON %s(tag) USING 'StorageAttachedIndex'");
             createIndex("CREATE CUSTOM INDEX ON %s(code) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'keyword'}");
             createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");

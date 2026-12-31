@@ -392,6 +392,9 @@ public final class CreateViewStatement extends AlterSchemaStatement
                       "Data in a materialized view always expire at the same time than " +
                       "the corresponding data in the parent table.");
         }
+
+        if (attrs.asNewTableParams(keyspaceName).allowMultiColumnBm25())
+            throw ire("Cannot set allow_multi_column_bm25 on a materialized view");
     }
 
     /*

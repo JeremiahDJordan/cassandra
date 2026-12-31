@@ -975,4 +975,24 @@ public class ViewSchemaTest extends ViewAbstractTest
             DatabaseDescriptor.setStorageCompatibilityMode(mode);
         }
     }
+
+    @Test
+    public void testAllowMultiColumnBm25RefusedOnMaterializedView() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int, c int, v int, PRIMARY KEY (k, c))");
+        String view = createView("CREATE MATERIALIZED VIEW %s AS SELECT * FROM %s WHERE k IS NOT NULL AND c IS NOT NULL PRIMARY KEY (c, k) WITH allow_multi_column_bm25 = false");
+        execute("ALTER MATERIALIZED VIEW " + KEYSPACE + '.' + view + " WITH allow_multi_column_bm25 = false");
+
+        String message = "Cannot set allow_multi_column_bm25 on a materialized view";
+        assertInvalidThrowMessage(message, InvalidRequestException.class,
+                                  "CREATE MATERIALIZED VIEW " + KEYSPACE + ".mv_bm25 AS SELECT * FROM %s " +
+                                  "WHERE k IS NOT NULL AND c IS NOT NULL PRIMARY KEY (c, k) WITH allow_multi_column_bm25 = true");
+        assertInvalidThrowMessage(message, InvalidRequestException.class,
+                                  "CREATE MATERIALIZED VIEW " + KEYSPACE + ".mv_bm25_ext AS SELECT * FROM %s " +
+                                  "WHERE k IS NOT NULL AND c IS NOT NULL PRIMARY KEY (c, k) WITH extensions = {'allow_multi_column_bm25': 0x01}");
+        assertInvalidThrowMessage(message, InvalidRequestException.class,
+                                  "ALTER MATERIALIZED VIEW " + KEYSPACE + '.' + view + " WITH allow_multi_column_bm25 = true");
+        assertInvalidThrowMessage(message, InvalidRequestException.class,
+                                  "ALTER MATERIALIZED VIEW " + KEYSPACE + '.' + view + " WITH extensions = {'allow_multi_column_bm25': 0x01}");
+    }
 }

@@ -133,6 +133,8 @@ public class StatementRestrictions
 
     public static final String GEO_DISTANCE_REQUIRES_INDEX_MESSAGE = "GEO_DISTANCE requires the vector column to be indexed";
     public static final String BM25_ORDERING_REQUIRES_ANALYZED_INDEX_MESSAGE = "BM25 ordering on column %s requires an analyzed index";
+    public static final String MULTI_COLUMN_BM25_NOT_ALLOWED_MESSAGE =
+    "Multi-column BM25 queries require allow_multi_column_bm25 = true on table %s. Enable it with: ALTER TABLE %s WITH allow_multi_column_bm25 = true";
     public static final String BM25_ORDERING_ON_COLLECTION_MESSAGE = "BM25 ordering on collection column %s is not supported";
     public static final String BM25_ORDERING_REQUIRES_REGULAR_COLUMN_MESSAGE = "BM25 ordering on %s column %s is not supported. " +
                                                                                "Only regular columns are supported.";
@@ -1005,6 +1007,8 @@ public class StatementRestrictions
                     ColumnMetadata missing = multiBm25.firstUnsupportedColumn(indexRegistry, indexHints);
                     if (missing != null)
                         throw new InvalidRequestException(String.format(BM25_ORDERING_REQUIRES_ANALYZED_INDEX_MESSAGE, missing));
+                    if (!table.params.allowMultiColumnBm25())
+                        throw new InvalidRequestException(String.format(MULTI_COLUMN_BM25_NOT_ALLOWED_MESSAGE, table, table));
                     receiver.addRestriction(restriction, false);
                     return;
                 }

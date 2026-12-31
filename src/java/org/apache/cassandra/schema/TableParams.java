@@ -18,6 +18,7 @@
 package org.apache.cassandra.schema;
 
 import java.nio.ByteBuffer;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Map.Entry;
 
@@ -39,7 +40,6 @@ import org.apache.cassandra.utils.BloomCalculations;
 import org.apache.cassandra.utils.ByteBufferUtil;
 
 import static java.lang.String.format;
-import static java.util.stream.Collectors.toMap;
 import static org.apache.cassandra.schema.TableParams.Option.*;
 
 public final class TableParams
@@ -47,6 +47,7 @@ public final class TableParams
     public enum Option
     {
         ALLOW_AUTO_SNAPSHOT,
+        ALLOW_MULTI_COLUMN_BM25,
         BLOOM_FILTER_FP_CHANCE,
         CACHING,
         COMMENT,
@@ -79,6 +80,11 @@ public final class TableParams
      * an option of {@link #compression}, as versions that don't know such an option fail to load the table.
      */
     public static final String ADAPTIVE_SSTABLE_CHUNK_LENGTH_ENABLED = "adaptive_sstable_chunk_length_enabled";
+
+    /**
+     * The key in {@link #extensions} of a boolean that enables multi-column BM25 queries and row-overlap tracking.
+     */
+    public static final String ALLOW_MULTI_COLUMN_BM25 = "allow_multi_column_bm25";
 
     @VisibleForTesting
     public static StorageCompatibilityMode storageCompatibilityModeOverride = null;
@@ -227,10 +233,16 @@ public final class TableParams
      */
     public static void validateExtensions(Map<String, ByteBuffer> extensions)
     {
-        ByteBuffer value = extensions.get(ADAPTIVE_SSTABLE_CHUNK_LENGTH_ENABLED);
+        validateBooleanExtension(extensions, ADAPTIVE_SSTABLE_CHUNK_LENGTH_ENABLED);
+        validateBooleanExtension(extensions, ALLOW_MULTI_COLUMN_BM25);
+    }
+
+    private static void validateBooleanExtension(Map<String, ByteBuffer> extensions, String name)
+    {
+        ByteBuffer value = extensions.get(name);
         if (value != null && !isBoolean(value))
             fail("extension %s must be 0x01 (true) or 0x00 (false) (got 0x%s)",
-                 ADAPTIVE_SSTABLE_CHUNK_LENGTH_ENABLED,
+                 name,
                  ByteBufferUtil.bytesToHex(value));
     }
 
@@ -245,6 +257,13 @@ public final class TableParams
         ByteBuffer value = extensions.get(ADAPTIVE_SSTABLE_CHUNK_LENGTH_ENABLED);
         return value != null && isBoolean(value) ? BooleanType.instance.compose(value)
                                                  : DatabaseDescriptor.getAdaptiveSSTableChunkLengthEnabled();
+    }
+
+    /** Whether multi-column BM25 queries and row-overlap tracking are enabled on this table. */
+    public boolean allowMultiColumnBm25()
+    {
+        ByteBuffer value = extensions.get(ALLOW_MULTI_COLUMN_BM25);
+        return value != null && value.equals(BooleanType.instance.decompose(true));
     }
 
     private static void fail(String format, Object... args)
@@ -353,6 +372,11 @@ public final class TableParams
         {
             builder.append("AND allow_auto_snapshot = ").append(allowAutoSnapshot)
                    .newLine();
+            if (allowMultiColumnBm25())
+            {
+                builder.append("AND allow_multi_column_bm25 = true")
+                       .newLine();
+            }
         }
 
         builder.append("AND bloom_filter_fp_chance = ").append(bloomFilterFpChance)
@@ -384,11 +408,13 @@ public final class TableParams
                    .newLine();
         }
 
-        builder.append("AND extensions = ").append(extensions.entrySet()
-                                                             .stream()
-                                                             .collect(toMap(Entry::getKey,
-                                                                            e -> "0x" + ByteBufferUtil.bytesToHex(e.getValue()))),
-                                                   false)
+        Map<String, String> renderedExtensions = new LinkedHashMap<>();
+        for (Entry<String, ByteBuffer> entry : extensions.entrySet())
+        {
+            if (usePre50Schema || !ALLOW_MULTI_COLUMN_BM25.equals(entry.getKey()))
+                renderedExtensions.put(entry.getKey(), "0x" + ByteBufferUtil.bytesToHex(entry.getValue()));
+        }
+        builder.append("AND extensions = ").append(renderedExtensions, false)
                .newLine()
                .append("AND gc_grace_seconds = ").append(gcGraceSeconds)
                .newLine();
@@ -458,6 +484,31 @@ public final class TableParams
         {
             allowAutoSnapshot = val;
             return this;
+        }
+
+        public Builder allowMultiColumnBm25(boolean val)
+        {
+            if (val)
+            {
+                if (BooleanType.instance.decompose(true).equals(extensions.get(ALLOW_MULTI_COLUMN_BM25)))
+                    return this;
+                Map<String, ByteBuffer> updated = new LinkedHashMap<>(extensions);
+                updated.put(ALLOW_MULTI_COLUMN_BM25, BooleanType.instance.decompose(true));
+                extensions = ImmutableMap.copyOf(updated);
+            }
+            else if (extensions.containsKey(ALLOW_MULTI_COLUMN_BM25))
+            {
+                Map<String, ByteBuffer> updated = new LinkedHashMap<>(extensions);
+                updated.remove(ALLOW_MULTI_COLUMN_BM25);
+                extensions = ImmutableMap.copyOf(updated);
+            }
+            return this;
+        }
+
+        public boolean allowMultiColumnBm25()
+        {
+            ByteBuffer value = extensions.get(ALLOW_MULTI_COLUMN_BM25);
+            return value != null && value.equals(BooleanType.instance.decompose(true));
         }
 
         public Builder bloomFilterFpChance(double val)

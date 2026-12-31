@@ -57,7 +57,7 @@ public class SaiSharedRowsTest extends SAITester
     public void setUp() throws Throwable
     {
         SAIUtil.setCurrentVersion(Version.JA);
-        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text)");
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text) WITH allow_multi_column_bm25 = true");
         disableCompaction();
         createSAIIndex("title", STANDARD);
         createSAIIndex("body", STANDARD);

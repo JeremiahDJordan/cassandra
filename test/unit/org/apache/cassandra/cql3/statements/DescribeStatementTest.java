@@ -35,6 +35,7 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
 import org.apache.cassandra.cql3.CqlBuilder;
 import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.index.internal.CassandraIndex;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.TokenMetadata;
@@ -44,6 +45,7 @@ import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.transport.ProtocolVersion;
+import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static java.lang.String.format;
@@ -54,6 +56,7 @@ import static org.apache.cassandra.schema.SchemaConstants.SYSTEM_KEYSPACE_NAME;
 import static org.apache.cassandra.schema.SchemaConstants.TRACE_KEYSPACE_NAME;
 import static org.apache.cassandra.schema.SchemaConstants.VIRTUAL_SCHEMA;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
@@ -992,6 +995,82 @@ public class  DescribeStatementTest extends CQLTester
                               "    STYPE int\n" +
                               "    INITCOND 42;"));
         }
+    }
+
+    @Test
+    public void testDescribeAllowMultiColumnBm25() throws Throwable
+    {
+        // Default table omits allow_multi_column_bm25 from DESCRIBE TABLE.
+        String defaultTable = createTable(KEYSPACE_PER_TEST, "CREATE TABLE %s (k int PRIMARY KEY, v text)");
+        String defaultDesc = executeDescribeNet("DESCRIBE TABLE " + KEYSPACE_PER_TEST + '.' + defaultTable).one().getString("create_statement");
+        assertFalse(defaultDesc.contains("allow_multi_column_bm25"));
+        assertFalse(Schema.instance.getTableMetadata(KEYSPACE_PER_TEST, defaultTable).params.allowMultiColumnBm25());
+
+        // Table with allow_multi_column_bm25 = true and another extension renders allow_multi_column_bm25 in
+        // alphabetical order, omits it from extensions, and round-trips cleanly through DESCRIBE TABLE.
+        String table = createTable(KEYSPACE_PER_TEST,
+                                   "CREATE TABLE %s (k int PRIMARY KEY, v text) " +
+                                   "WITH allow_multi_column_bm25 = true AND extensions = {'custom': 0xab}");
+        TableMetadata meta = Schema.instance.getTableMetadata(KEYSPACE_PER_TEST, table);
+        assertTrue(meta.params.allowMultiColumnBm25());
+        assertEquals(ByteBufferUtil.hexToBytes("ab"), meta.params.extensions.get("custom"));
+
+        String desc = executeDescribeNet("DESCRIBE TABLE " + KEYSPACE_PER_TEST + '.' + table).one().getString("create_statement");
+        if (DatabaseDescriptor.getStorageCompatibilityMode().isBefore(5))
+        {
+            assertFalse(desc.contains("AND allow_multi_column_bm25 = true"));
+            assertTrue(desc.contains("'allow_multi_column_bm25': 0x01"));
+            assertTrue(desc.contains("'custom': 0xab"));
+        }
+        else
+        {
+            assertTrue(desc.contains("    AND allow_multi_column_bm25 = true\n    AND bloom_filter_fp_chance = "));
+            assertTrue(desc.contains("    AND extensions = {'custom': 0xab}\n"));
+        }
+
+        execute("DROP TABLE " + KEYSPACE_PER_TEST + '.' + table);
+        execute(desc);
+        TableMetadata recreated = Schema.instance.getTableMetadata(KEYSPACE_PER_TEST, table);
+        assertEquals(meta.params, recreated.params);
+        assertEquals(desc, executeDescribeNet("DESCRIBE TABLE " + KEYSPACE_PER_TEST + '.' + table).one().getString("create_statement"));
+
+        // ALTER TABLE updating extensions without mentioning allow_multi_column_bm25 preserves it.
+        execute("ALTER TABLE " + KEYSPACE_PER_TEST + '.' + table + " WITH extensions = {'other': 0xcd}");
+        TableMetadata afterExtAlter = Schema.instance.getTableMetadata(KEYSPACE_PER_TEST, table);
+        assertTrue(afterExtAlter.params.allowMultiColumnBm25());
+        assertEquals(ByteBufferUtil.hexToBytes("cd"), afterExtAlter.params.extensions.get("other"));
+
+        // ALTER TABLE disabling allow_multi_column_bm25 preserves other extensions keys and omits the option from DESCRIBE.
+        execute("ALTER TABLE " + KEYSPACE_PER_TEST + '.' + table + " WITH allow_multi_column_bm25 = false");
+        TableMetadata afterDisable = Schema.instance.getTableMetadata(KEYSPACE_PER_TEST, table);
+        assertFalse(afterDisable.params.allowMultiColumnBm25());
+        assertEquals(ByteBufferUtil.hexToBytes("cd"), afterDisable.params.extensions.get("other"));
+        String disabledDesc = executeDescribeNet("DESCRIBE TABLE " + KEYSPACE_PER_TEST + '.' + table).one().getString("create_statement");
+        assertFalse(disabledDesc.contains("allow_multi_column_bm25"));
+        assertTrue(disabledDesc.contains("    AND extensions = {'other': 0xcd}\n"));
+
+        // Enabling and disabling via extensions directly works and normalizes 0x00 out.
+        execute("ALTER TABLE " + KEYSPACE_PER_TEST + '.' + table + " WITH extensions = {'allow_multi_column_bm25': 0x01, 'other': 0xcd}");
+        assertTrue(Schema.instance.getTableMetadata(KEYSPACE_PER_TEST, table).params.allowMultiColumnBm25());
+        execute("ALTER TABLE " + KEYSPACE_PER_TEST + '.' + table + " WITH extensions = {'allow_multi_column_bm25': 0x00, 'other': 0xcd}");
+        TableMetadata afterZeroExt = Schema.instance.getTableMetadata(KEYSPACE_PER_TEST, table);
+        assertFalse(afterZeroExt.params.allowMultiColumnBm25());
+        assertFalse(afterZeroExt.params.extensions.containsKey("allow_multi_column_bm25"));
+        assertEquals(ByteBufferUtil.hexToBytes("cd"), afterZeroExt.params.extensions.get("other"));
+
+        // Reject invalid extension values and conflicting top-level + extensions specification.
+        assertInvalidThrowMessage("extension allow_multi_column_bm25 must be 0x01 (true) or 0x00 (false) (got 0x02)",
+                                  ConfigurationException.class,
+                                  "CREATE TABLE " + KEYSPACE_PER_TEST + ".bad_ext (k int PRIMARY KEY) WITH extensions = {'allow_multi_column_bm25': 0x02}");
+        assertInvalidThrowMessage("extension allow_multi_column_bm25 must be 0x01 (true) or 0x00 (false) (got 0x02)",
+                                  ConfigurationException.class,
+                                  "ALTER TABLE " + KEYSPACE_PER_TEST + '.' + table + " WITH extensions = {'allow_multi_column_bm25': 0x02}");
+        assertInvalidThrowMessage("Cannot specify allow_multi_column_bm25 both as a table option and in extensions",
+                                  ConfigurationException.class,
+                                  "CREATE TABLE " + KEYSPACE_PER_TEST + ".both_opts (k int PRIMARY KEY) WITH allow_multi_column_bm25 = true AND extensions = {'allow_multi_column_bm25': 0x01}");
+        assertInvalidThrowMessage("Cannot specify allow_multi_column_bm25 both as a table option and in extensions",
+                                  ConfigurationException.class,
+                                  "ALTER TABLE " + KEYSPACE_PER_TEST + '.' + table + " WITH allow_multi_column_bm25 = false AND extensions = {'allow_multi_column_bm25': 0x00}");
     }
 
     private static String allTypesTable()

@@ -870,7 +870,7 @@ public class FormatJALiteralPrefixTest extends SAITester
     @Test
     public void testMultiColumnBM25WithTruncatedNonTokenizingColumn() throws Throwable
     {
-        createTable("CREATE TABLE %s (pk int PRIMARY KEY, title text, body text)");
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, title text, body text) WITH allow_multi_column_bm25 = true");
         disableCompaction();
         createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' " +
                     "WITH OPTIONS = {'case_sensitive': 'false'}");

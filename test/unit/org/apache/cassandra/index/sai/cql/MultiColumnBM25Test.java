@@ -30,8 +30,10 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
+import com.datastax.driver.core.PreparedStatement;
 import com.datastax.driver.core.ResultSet;
 import com.datastax.driver.core.Row;
+import com.datastax.driver.core.exceptions.InvalidQueryException;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
@@ -71,12 +73,15 @@ import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.StorageAttachedIndexGroup;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.v1.SegmentBuilder;
+import org.apache.cassandra.index.sai.json.SharedRows;
 import org.apache.cassandra.index.sai.plan.TopKProcessor;
 import org.apache.cassandra.index.sai.utils.MultiColumnBM25Query;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithMultiColumnScore;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.schema.ColumnMetadata;
+import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.QueryState;
 import org.apache.cassandra.utils.ByteBufferUtil;
@@ -130,7 +135,7 @@ public class MultiColumnBM25Test extends SAITester
 
     private void createProductTable()
     {
-        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, brand text, description text, category int, tag text)");
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, brand text, description text, category int, tag text) WITH allow_multi_column_bm25 = true");
         disableCompaction();
         createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'english'}");
         createIndex("CREATE CUSTOM INDEX ON %s(brand) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'english'}");
@@ -264,7 +269,7 @@ public class MultiColumnBM25Test extends SAITester
                               new String[]{ "running", "running running", "the running fast" });
 
         // 5. NonTokenizingAnalyzer (no offsets) + standard
-        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text)");
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text) WITH allow_multi_column_bm25 = true");
         createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'case_sensitive': 'false'}");
         createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
         execute("INSERT INTO %s (k, title, body) VALUES (1, 'Red Apple', 'green')");
@@ -288,7 +293,7 @@ public class MultiColumnBM25Test extends SAITester
                                                 new TextPaths.Definition("body", bodyAnalyzer, null)));
         List<TextDocument> jsonDocs = buildJsonDocs(paths, new String[]{ "title", "body" }, rows);
 
-        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text)");
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text) WITH allow_multi_column_bm25 = true");
         createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': '" + titleAnalyzer + "'}");
         createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': '" + bodyAnalyzer + "'}");
 
@@ -374,7 +379,7 @@ public class MultiColumnBM25Test extends SAITester
         for (Version version : new Version[]{ Version.GA, Version.JA })
         {
             SAIUtil.setCurrentVersion(version);
-            createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text)");
+            createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text) WITH allow_multi_column_bm25 = true");
             createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
             createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
 
@@ -409,7 +414,7 @@ public class MultiColumnBM25Test extends SAITester
     @Test
     public void testPerWordBestFieldWinsAndCrossColumnAnd() throws Throwable
     {
-        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text)");
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text) WITH allow_multi_column_bm25 = true");
         createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
         createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
 
@@ -446,7 +451,7 @@ public class MultiColumnBM25Test extends SAITester
     @Test
     public void testMinimumShouldMatchIntegerAndPercentage() throws Throwable
     {
-        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text)");
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text) WITH allow_multi_column_bm25 = true");
         createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
         createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
 
@@ -476,7 +481,7 @@ public class MultiColumnBM25Test extends SAITester
     @Test
     public void testStaticFilterWithNullLeadingColumn() throws Throwable
     {
-        createTable("CREATE TABLE %s (pk int, ck int, s int static, title text, body text, PRIMARY KEY (pk, ck))");
+        createTable("CREATE TABLE %s (pk int, ck int, s int static, title text, body text, PRIMARY KEY (pk, ck)) WITH allow_multi_column_bm25 = true");
         createIndex("CREATE CUSTOM INDEX ON %s(s) USING 'StorageAttachedIndex'");
         createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
         createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
@@ -495,7 +500,7 @@ public class MultiColumnBM25Test extends SAITester
     @Test
     public void testFlushedTombstoneDoesNotShadowLiveRowInFastPath() throws Throwable
     {
-        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text)");
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text) WITH allow_multi_column_bm25 = true");
         disableCompaction();
         createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
         createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
@@ -522,7 +527,7 @@ public class MultiColumnBM25Test extends SAITester
     @Test
     public void testDisjointMultiSstableAndHybridLiveMemtable() throws Throwable
     {
-        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text, cat int)");
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text, cat int) WITH allow_multi_column_bm25 = true");
         disableCompaction();
         createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
         createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
@@ -643,7 +648,7 @@ public class MultiColumnBM25Test extends SAITester
     @Test
     public void testWhereFiltersPaginationSelectStarPerPartitionLimitAndOr() throws Throwable
     {
-        createTable("CREATE TABLE %s (k int, c int, title text, body text, category int, unindexed int, PRIMARY KEY (k, c))");
+        createTable("CREATE TABLE %s (k int, c int, title text, body text, category int, unindexed int, PRIMARY KEY (k, c)) WITH allow_multi_column_bm25 = true");
         disableCompaction();
         createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
         createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
@@ -754,7 +759,7 @@ public class MultiColumnBM25Test extends SAITester
         TextPaths paths = Texts.paths("standard", "title", "body");
         List<TextDocument> jsonDocs = new ArrayList<>(numRows);
 
-        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text, cat int)");
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text, cat int) WITH allow_multi_column_bm25 = true");
         createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
         createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
         createIndex("CREATE CUSTOM INDEX ON %s(cat) USING 'StorageAttachedIndex'");
@@ -869,7 +874,7 @@ public class MultiColumnBM25Test extends SAITester
     @Test
     public void testDroppedSecondaryIndexAfterPrepare() throws Throwable
     {
-        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text, cat int)");
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text, cat int) WITH allow_multi_column_bm25 = true");
         createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
         String bodyIdx = createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
         createIndex("CREATE CUSTOM INDEX ON %s(cat) USING 'StorageAttachedIndex'");
@@ -895,7 +900,7 @@ public class MultiColumnBM25Test extends SAITester
     @Test
     public void testOversizedAnalyzedCellSkippedConsistently() throws Throwable
     {
-        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text, cat int)");
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text, cat int) WITH allow_multi_column_bm25 = true");
         createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
         createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
         createIndex("CREATE CUSTOM INDEX ON %s(cat) USING 'StorageAttachedIndex'");
@@ -929,7 +934,7 @@ public class MultiColumnBM25Test extends SAITester
     {
         // Both columns at Version.EC must fail coordinator validation with a rebuild message naming ed.
         SAIUtil.setCurrentVersion(Version.EC);
-        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text)");
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text) WITH allow_multi_column_bm25 = true");
         disableCompaction();
         String titleIdx = createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
         String bodyIdx = createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
@@ -966,7 +971,7 @@ public class MultiColumnBM25Test extends SAITester
     @Test
     public void testAllParticipatingIndexQueryMetricsIncremented() throws Throwable
     {
-        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text, cat int)");
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text, cat int) WITH allow_multi_column_bm25 = true");
         String titleIdx = createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
         String bodyIdx = createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
         createIndex("CREATE CUSTOM INDEX ON %s(cat) USING 'StorageAttachedIndex'");
@@ -995,7 +1000,7 @@ public class MultiColumnBM25Test extends SAITester
     @Test
     public void testLongDocumentsSmallFloatDocLengthParity() throws Throwable
     {
-        createTable("CREATE TABLE %s (k int PRIMARY KEY, tag text, title text, body text)");
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, tag text, title text, body text) WITH allow_multi_column_bm25 = true");
         disableCompaction();
         createIndex("CREATE CUSTOM INDEX ON %s(tag) USING 'StorageAttachedIndex'");
         createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
@@ -1086,7 +1091,7 @@ public class MultiColumnBM25Test extends SAITester
     @Test
     public void testDirtyWidePartitionWithLimitOne() throws Throwable
     {
-        createTable("CREATE TABLE %s (pk int, ck int, title text, body text, PRIMARY KEY (pk, ck))");
+        createTable("CREATE TABLE %s (pk int, ck int, title text, body text, PRIMARY KEY (pk, ck)) WITH allow_multi_column_bm25 = true");
         disableCompaction();
         createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
         createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
@@ -1126,7 +1131,7 @@ public class MultiColumnBM25Test extends SAITester
         wrapped.close();
         assertThat(closeCount.get()).isEqualTo(1);
 
-        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text)");
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text) WITH allow_multi_column_bm25 = true");
         String titleIdx = createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
         String bodyIdx = createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
         IndexContext titleCtx = ((StorageAttachedIndex) getCurrentColumnFamilyStore().indexManager.getIndexByName(titleIdx)).getIndexContext();
@@ -1191,7 +1196,7 @@ public class MultiColumnBM25Test extends SAITester
     @Test
     public void testDifferentColumnAnalyzersAndBoundParameters() throws Throwable
     {
-        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text)");
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text) WITH allow_multi_column_bm25 = true");
         createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'english'}");
         createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
 
@@ -1297,7 +1302,7 @@ public class MultiColumnBM25Test extends SAITester
     @Test
     public void testValidationErrors() throws Throwable
     {
-        createTable("CREATE TABLE %s (pk text, ck text, st text static, title text, body text, plain text, unindexed text, tags list<text>, cat int, PRIMARY KEY (pk, ck))");
+        createTable("CREATE TABLE %s (pk text, ck text, st text static, title text, body text, plain text, unindexed text, tags list<text>, cat int, PRIMARY KEY (pk, ck)) WITH allow_multi_column_bm25 = true");
         createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'english'}");
         createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'english'}");
         createIndex("CREATE CUSTOM INDEX ON %s(plain) USING 'StorageAttachedIndex'");
@@ -1390,7 +1395,7 @@ public class MultiColumnBM25Test extends SAITester
                 order17.append(", ");
             order17.append('c').append(i);
         }
-        create17.append(')');
+        create17.append(") WITH allow_multi_column_bm25 = true");
         createTable(create17.toString());
         for (int i = 0; i < 17; i++)
             createIndex("CREATE CUSTOM INDEX ON %s(c" + i + ") USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
@@ -1424,7 +1429,7 @@ public class MultiColumnBM25Test extends SAITester
     public void testOverlappingSstablesSplitColumnsAndTombstones() throws Throwable
     {
         SAIUtil.setCurrentVersion(Version.JA);
-        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text, tags text)");
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text, tags text) WITH allow_multi_column_bm25 = true");
         disableCompaction();
         String titleIdx = createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
         String bodyIdx = createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
@@ -1517,7 +1522,7 @@ public class MultiColumnBM25Test extends SAITester
     public void testOverlappingSstablesWithRangeTombstones() throws Throwable
     {
         SAIUtil.setCurrentVersion(Version.JA);
-        createTable("CREATE TABLE %s (pk int, ck int, title text, body text, PRIMARY KEY (pk, ck))");
+        createTable("CREATE TABLE %s (pk int, ck int, title text, body text, PRIMARY KEY (pk, ck)) WITH allow_multi_column_bm25 = true");
         disableCompaction();
         createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
         createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
@@ -1558,7 +1563,7 @@ public class MultiColumnBM25Test extends SAITester
     public void testLargeMemtableOverFiveThousandPartitions() throws Throwable
     {
         SAIUtil.setCurrentVersion(Version.JA);
-        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text)");
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text) WITH allow_multi_column_bm25 = true");
         disableCompaction();
         createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
         createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
@@ -1641,7 +1646,7 @@ public class MultiColumnBM25Test extends SAITester
     public void testMixedTtlAndCleanSstables() throws Throwable
     {
         SAIUtil.setCurrentVersion(Version.JA);
-        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text)");
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text) WITH allow_multi_column_bm25 = true");
         disableCompaction();
         createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
         createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
@@ -1699,7 +1704,7 @@ public class MultiColumnBM25Test extends SAITester
     public void testDividedRowsUpperBoundEarlyStop() throws Throwable
     {
         SAIUtil.setCurrentVersion(Version.JA);
-        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text)");
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text) WITH allow_multi_column_bm25 = true");
         disableCompaction();
         createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
         createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
@@ -1752,7 +1757,7 @@ public class MultiColumnBM25Test extends SAITester
     public void testFastPathReadCountOverOverlappingSstables() throws Throwable
     {
         SAIUtil.setCurrentVersion(Version.JA);
-        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text)");
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text) WITH allow_multi_column_bm25 = true");
         disableCompaction();
         createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
         createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
@@ -1797,7 +1802,7 @@ public class MultiColumnBM25Test extends SAITester
     private void verifyLiveMemtableDeletesAndSurvivingCells(String memtableClause) throws Throwable
     {
         SAIUtil.setCurrentVersion(Version.JA);
-        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text)" + memtableClause);
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text)" + memtableClause + " AND allow_multi_column_bm25 = true");
         disableCompaction();
         createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
         createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
@@ -1854,7 +1859,7 @@ public class MultiColumnBM25Test extends SAITester
     public void testRefillWithMemtableCellTombstoneLoweringScore() throws Throwable
     {
         SAIUtil.setCurrentVersion(Version.JA);
-        createTable("CREATE TABLE %s (k int PRIMARY KEY, keep int, title text, body text)");
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, keep int, title text, body text) WITH allow_multi_column_bm25 = true");
         disableCompaction();
         createIndex("CREATE CUSTOM INDEX ON %s(keep) USING 'StorageAttachedIndex'");
         createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
@@ -1890,7 +1895,7 @@ public class MultiColumnBM25Test extends SAITester
     public void testTwoOverlappingTombstoneOnlySstables() throws Throwable
     {
         SAIUtil.setCurrentVersion(Version.JA);
-        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text)");
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text) WITH allow_multi_column_bm25 = true");
         disableCompaction();
         createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
         createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
@@ -1939,7 +1944,7 @@ public class MultiColumnBM25Test extends SAITester
     public void testMultipleConcurrentDirtyMemtables() throws Throwable
     {
         SAIUtil.setCurrentVersion(Version.JA);
-        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text)");
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text) WITH allow_multi_column_bm25 = true");
         disableCompaction();
         createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
         createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
@@ -1980,7 +1985,7 @@ public class MultiColumnBM25Test extends SAITester
     public void testCompactionAndReaderCloneSwap() throws Throwable
     {
         SAIUtil.setCurrentVersion(Version.JA);
-        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text)");
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text) WITH allow_multi_column_bm25 = true");
         disableCompaction();
         createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
         createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
@@ -2047,7 +2052,7 @@ public class MultiColumnBM25Test extends SAITester
     private void verifyFlushedPartitionDeletionWithSurvivingCell(String memtableClause) throws Throwable
     {
         SAIUtil.setCurrentVersion(Version.JA);
-        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text)" + memtableClause);
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text)" + memtableClause + " AND allow_multi_column_bm25 = true");
         disableCompaction();
         createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
         createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
@@ -2080,7 +2085,7 @@ public class MultiColumnBM25Test extends SAITester
     private void verifyFlushedRangeDeletionWithSurvivingCell(String memtableClause) throws Throwable
     {
         SAIUtil.setCurrentVersion(Version.JA);
-        createTable("CREATE TABLE %s (pk int, ck int, title text, body text, PRIMARY KEY (pk, ck))" + memtableClause);
+        createTable("CREATE TABLE %s (pk int, ck int, title text, body text, PRIMARY KEY (pk, ck))" + memtableClause + " AND allow_multi_column_bm25 = true");
         disableCompaction();
         createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
         createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
@@ -2118,7 +2123,7 @@ public class MultiColumnBM25Test extends SAITester
     public void testSavedCacheReloadAfterNarrowInitialQuery() throws Throwable
     {
         SAIUtil.setCurrentVersion(Version.JA);
-        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text)");
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text) WITH allow_multi_column_bm25 = true");
         disableCompaction();
         createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
         createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
@@ -2149,6 +2154,122 @@ public class MultiColumnBM25Test extends SAITester
         long readsDelta = cfs.metric.readLatency.tableOrKeyspaceMetric().latency.getCount() - readsBefore;
         assertThat(full).hasSize(10);
         assertThat(readsDelta).as("saved shared-row lists must survive narrow initial query").isLessThanOrEqualTo(30L);
+    }
+
+    @Test
+    public void testAllowMultiColumnBm25OptInAndLifecycle() throws Throwable
+    {
+        SAIUtil.setCurrentVersion(Version.JA);
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text, unindexed text)");
+        disableCompaction();
+        createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+        createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        StorageAttachedIndexGroup group = StorageAttachedIndexGroup.getIndexGroup(cfs);
+        assertThat(group).isNotNull();
+        TableId tableId = cfs.metadata().id;
+
+        // Default allow_multi_column_bm25 is false.
+        assertThat(cfs.metadata().params.allowMultiColumnBm25()).isFalse();
+
+        // Flush two overlapping SSTables and verify no SaiSharedRows or saved_caches files are created.
+        execute("INSERT INTO %s (k, title, body) VALUES (1, 'alpha alpha', 'beta')");
+        execute("INSERT INTO %s (k, title, body) VALUES (2, 'alpha', 'filler')");
+        flush();
+        execute("INSERT INTO %s (k, title, body) VALUES (2, 'alpha', 'beta')");
+        execute("INSERT INTO %s (k, title, body) VALUES (3, 'alpha', 'beta beta')");
+        flush();
+
+        assertThat(group.getOrCreateSharedRows()).isNull();
+        assertThat(sharedRowsFiles(tableId)).isEmpty();
+
+        // Single-column BM25 works with allow_multi_column_bm25 = false.
+        assertThat(execute("SELECT k FROM %s ORDER BY title BM25 OF 'alpha' LIMIT 5")).hasSize(3);
+
+        // Missing-index validation runs before the allow_multi_column_bm25 check.
+        assertThatThrownBy(() -> execute("SELECT k FROM %s ORDER BY (title, unindexed) BM25 OF 'alpha' LIMIT 5"))
+            .isInstanceOf(InvalidRequestException.class)
+            .hasMessageContaining("BM25 ordering on column unindexed requires an analyzed index");
+
+        // Multi-column BM25 is rejected until allow_multi_column_bm25 = true.
+        String multiQuery = "SELECT k FROM %s ORDER BY (title ^ 2.0, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 5";
+        assertThatThrownBy(() -> execute(multiQuery))
+            .isInstanceOf(InvalidRequestException.class)
+            .hasMessageContaining("allow_multi_column_bm25 = true")
+            .hasMessageContaining("ALTER TABLE");
+
+        // Enabling allow_multi_column_bm25 automatically initializes SaiSharedRows and compares existing SSTables.
+        alterTable("ALTER TABLE %s WITH allow_multi_column_bm25 = true");
+        assertThat(cfs.metadata().params.allowMultiColumnBm25()).isTrue();
+        assertThat(awaitSharedRowsFiles(tableId)).isNotEmpty();
+
+        assertThat(execute(multiQuery)).hasSize(3);
+        SelectStatement retained = (SelectStatement) QueryProcessor.parseStatement(formatQuery(multiQuery))
+                                                                   .prepare(ClientState.forInternalCalls());
+        assertThat(retained.executeLocally(QueryState.forInternalCalls(), QueryOptions.DEFAULT).result.rows).hasSize(3);
+        PreparedStatement prepared = sessionNet().prepare(formatQuery(multiQuery));
+        assertThat(sessionNet().execute(prepared.bind()).all()).hasSize(3);
+
+        // Disabling allow_multi_column_bm25 closes SaiSharedRows, deletes saved_caches files, and rejects queries,
+        // including retained prepared statements executed directly without going through the prepared cache.
+        alterTable("ALTER TABLE %s WITH allow_multi_column_bm25 = false");
+        assertThat(cfs.metadata().params.allowMultiColumnBm25()).isFalse();
+        assertThat(group.getOrCreateSharedRows()).isNull();
+        assertThat(sharedRowsFiles(tableId)).isEmpty();
+
+        assertThatThrownBy(() -> execute(multiQuery))
+            .isInstanceOf(InvalidRequestException.class)
+            .hasMessageContaining("allow_multi_column_bm25 = true");
+        assertThatThrownBy(() -> retained.executeLocally(QueryState.forInternalCalls(), QueryOptions.DEFAULT))
+            .isInstanceOf(InvalidRequestException.class)
+            .hasMessageContaining("allow_multi_column_bm25 = true");
+        assertThatThrownBy(() -> sessionNet().execute(prepared.bind()))
+            .hasMessageContaining("allow_multi_column_bm25 = true");
+        assertThatThrownBy(() -> sessionNet().prepare(formatQuery(multiQuery)))
+            .isInstanceOf(InvalidQueryException.class)
+            .hasMessageContaining("allow_multi_column_bm25 = true");
+        assertThat(execute("SELECT k FROM %s ORDER BY title BM25 OF 'alpha' LIMIT 5")).hasSize(3);
+
+        // Re-enabling allow_multi_column_bm25 automatically re-initializes SaiSharedRows and restores multi-column BM25.
+        alterTable("ALTER TABLE %s WITH allow_multi_column_bm25 = true");
+        assertThat(awaitSharedRowsFiles(tableId)).isNotEmpty();
+        assertThat(execute(multiQuery)).hasSize(3);
+
+        // Mixed-case table names produce valid quoted ALTER TABLE guidance in the error message.
+        String quotedTable = KEYSPACE + ".\"MixedCaseBm25\"";
+        execute("CREATE TABLE " + quotedTable + " (k int PRIMARY KEY, title text, body text)");
+        execute("CREATE CUSTOM INDEX ON " + quotedTable + "(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+        execute("CREATE CUSTOM INDEX ON " + quotedTable + "(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+        assertThatThrownBy(() -> execute("SELECT k FROM " + quotedTable + " ORDER BY (title, body) BM25 OF 'alpha' LIMIT 5"))
+            .isInstanceOf(InvalidRequestException.class)
+            .hasMessageContaining("ALTER TABLE " + quotedTable + " WITH allow_multi_column_bm25 = true");
+    }
+
+    private static List<File> awaitSharedRowsFiles(TableId tableId) throws InterruptedException
+    {
+        long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(10L);
+        List<File> files = sharedRowsFiles(tableId);
+        while (files.isEmpty() && System.nanoTime() < deadlineNanos)
+        {
+            Thread.sleep(25L);
+            files = sharedRowsFiles(tableId);
+        }
+        return files;
+    }
+
+    private static List<File> sharedRowsFiles(TableId tableId)
+    {
+        File savedDir = DatabaseDescriptor.getSavedCachesLocation();
+        if (savedDir == null || !savedDir.exists())
+            return Collections.emptyList();
+        String prefix = tableId.toHexString() + '-' + SharedRows.SAI_GROUP_INDEX + "-SharedRows-";
+        File[] files = savedDir.tryList((dir, name) -> name.startsWith(prefix) && name.endsWith(".rows"));
+        if (files == null || files.length == 0)
+            return Collections.emptyList();
+        List<File> result = new ArrayList<>(files.length);
+        Collections.addAll(result, files);
+        return result;
     }
 
     private void awaitSharedRows() throws InterruptedException

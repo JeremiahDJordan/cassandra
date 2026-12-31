@@ -129,7 +129,7 @@ public class MultiColumnBM25FuzzTest extends SAITester
     @Test
     public void testRandomizedMultiSegmentAndSkipPyramidParity() throws Throwable
     {
-        createTable("CREATE TABLE %s (k int PRIMARY KEY, bucket int, title text, body text, tags text)");
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, bucket int, title text, body text, tags text) WITH allow_multi_column_bm25 = true");
         disableCompaction();
         createIndex("CREATE CUSTOM INDEX ON %s(bucket) USING 'StorageAttachedIndex'");
         createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
@@ -303,7 +303,7 @@ public class MultiColumnBM25FuzzTest extends SAITester
     @Test
     public void testRandomizedOverlappingSstablesDeletionsAndMemtableParity() throws Throwable
     {
-        createTable("CREATE TABLE %s (k int PRIMARY KEY, bucket int, title text, body text, tags text)");
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, bucket int, title text, body text, tags text) WITH allow_multi_column_bm25 = true");
         disableCompaction();
         createIndex("CREATE CUSTOM INDEX ON %s(bucket) USING 'StorageAttachedIndex'");
         createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
