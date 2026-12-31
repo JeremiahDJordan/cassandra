@@ -15,7 +15,10 @@
  */
 package org.apache.cassandra.service.reads.sorted;
 
+import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.atomic.AtomicLong;
 import javax.annotation.Nullable;
@@ -66,6 +69,8 @@ final class SortedReadRequests
     {
         final InetAddressAndPort node;
         final SortedReadCommand command;
+        /** Of its message. */
+        private long id;
         @Nullable
         private SortedReadResponse response;
         @Nullable
@@ -147,6 +152,8 @@ final class SortedReadRequests
     private final Dispatcher.RequestTime requestTime;
     final long deadline;
     private final BlockingQueue<Request> answers = BlockingQueues.newBlockingQueue();
+    /** Those whose answers weren't taken yet. */
+    private final Set<Request> open = new LinkedHashSet<>();
     private final WarningContext warnings = new WarningContext();
     @Nullable
     private final RequestSensors sensors = RequestTracker.instance.get();
@@ -166,10 +173,12 @@ final class SortedReadRequests
 
     void send(Request request)
     {
+        open.add(request);
         // made now, as the log of slow queries takes the time from there, and a page can have several requests
         Message<ReadCommand> message = Message.<ReadCommand>out(Verb.SORTED_READ_REQ, request.command, deadline).withFlag(MessageFlag.CALL_BACK_ON_FAILURE);
         if (request.command.isTrackingWarnings())
             message = message.withFlag(MessageFlag.TRACK_WARNINGS);
+        request.id = message.id();
         MessagingService.instance().sendWithCallback(message, request.node, request);
     }
 
@@ -180,6 +189,7 @@ final class SortedReadRequests
     void run(Request request)
     {
         assert request.node.equals(FBUtilities.getBroadcastAddressAndPort());
+        open.add(request);
         Stage.READ.maybeExecuteImmediately(new LocalRead(request.command, request, requestTime, deadline));
     }
 
@@ -191,12 +201,37 @@ final class SortedReadRequests
     {
         try
         {
-            return answers.poll(Math.max(0, deadline - preciseTime.now()), NANOSECONDS);
+            Request answer = answers.poll(Math.max(0, deadline - preciseTime.now()), NANOSECONDS);
+            open.remove(answer);
+            return answer;
         }
         catch (InterruptedException e)
         {
             throw new UncheckedInterruptedException(e);
         }
+    }
+
+    /**
+     * Ends the reads whose answers the page doesn't need any more. After the deadline they end by themselves.
+     */
+    void stop()
+    {
+        if (open.isEmpty() || preciseTime.now() > deadline)
+            return;
+        Set<InetAddressAndPort> nodes = new HashSet<>();
+        for (Request request : open)
+        {
+            if (request.node.equals(FBUtilities.getBroadcastAddressAndPort()))
+            {
+                request.command.stop();
+                continue;
+            }
+            // there is no answer any more, which would count as a timeout of the node
+            MessagingService.instance().callbacks.remove(request.id, request.node);
+            if (nodes.add(request.node))
+                MessagingService.instance().send(Message.out(Verb.SORTED_READ_STOP, new SortedReadStop(page)), request.node);
+        }
+        open.clear();
     }
 
     private synchronized void addReadNanos(double nanos)
