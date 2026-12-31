@@ -102,6 +102,10 @@ Behaviour that differs from HCD 1.2:
 
 New features
 ------------
+    - With -Dcassandra.range_read_local_grouping_enabled=true, the local replica's part of a grouped SAI range
+      read runs on the read stage without a message to the same node. The jvm-server.options of new installations
+      sets this. Without the option it is off, so add it there when upgrading with an existing file. Requests to
+      other replicas and top-k searches are unchanged.
     - Storage-attached indexes (SAI) on string columns support LIKE restrictions with the '%' and '_' wildcards
       and optional escaping with ESCAPE, e.g. LIKE 'a!_%' ESCAPE '!'. Indexes with an analyzer ('index_analyzer',
       'case_sensitive': false, 'normalize': true or 'ascii': true) don't serve these restrictions. No index
