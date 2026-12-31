@@ -549,7 +549,7 @@ public class QueryExpressionParserTest
         String at = ", at path 'filter.a.$elemMatch";
         for (String operand : new String[]{ "{}", "3", "[3]", "null" })
             assertInvalidFilter("{\"a\": {\"$elemMatch\": " + operand + "}}", "Not an object with a condition" + at + "'");
-        for (String operands : new String[]{ "\"$ne\": 1", "\"$exists\": 1", "\"$match\": 1", "\"b\": 1", "\"$eq\": 1, \"$gt\": 0", "\"$in\": [1], \"$eq\": 1" })
+        for (String operands : new String[]{ "\"$ne\": 1", "\"$exists\": 1", "\"$match\": 1", "\"$eq\": 1, \"$gt\": 0", "\"$in\": [1], \"$eq\": 1" })
             assertInvalidFilter("{\"a\": {\"$elemMatch\": {" + operands + "}}}",
                                 "This release does not support other conditions on an element than one $eq or $in or a range of $gt, $gte, $lt and $lte" + at + '.' + operands.split("\"")[1] + '\'');
         assertFilter("{\"a\": {\"$elemMatch\": {\"$eq\": null}}}", "{\"a\":{\"$elemMatch\":{\"$in\":[null]}}}");
@@ -567,6 +567,32 @@ public class QueryExpressionParserTest
         assertInvalidFilter("{\"a\": {\"$elemMatch\": {\"$gt\": [1]}}}", "Not a value with an order" + at + ".$gt'");
         assertInvalidFilter("{\"a\": {\"$elemMatch\": {\"$gt\": null}}}", "Not a value with an order" + at + ".$gt'");
         assertInvalidFilter("{\"_id\": {\"$elemMatch\": {\"$gt\": 1}}}", "The operator is not accepted on _id, at path 'filter._id.$elemMatch'");
+    }
+
+    @Test
+    public void testFilterForAnElement() throws Exception
+    {
+        Filter.ElementMatch match = (Filter.ElementMatch) filter("{\"a.b\": {\"$elemMatch\": {\"x\": 1, \"y\": {\"$exists\": false}}}}");
+        assertThat(match.path()).isEqualTo("a.b");
+        assertThat(match.segments()).containsExactly("a", "b");
+        assertThat(match.asked()).isEqualTo(JsonValue.Kind.OBJECT);
+        assertThat(((Filter.ElementMatch) filter("{\"a\": {\"$elemMatch\": {\"&0\": 1, \"&1.x\": 2}}}")).asked()).isEqualTo(JsonValue.Kind.ARRAY);
+        assertThat(((Filter.ElementMatch) filter("{\"a\": {\"$elemMatch\": {\"\": {\"$ne\": 1}}}}")).asked()).isNull();
+        assertFilter("{\"a\": {\"$elemMatch\": {\"$and\": [{\"x\": 1}, {\"$not\": {\"y\": 2}}]}}}", "{\"a\":{\"$elemMatch\":{\"$and\":[{\"x\":{\"$eq\":1}},{\"y\":{\"$ne\":2}}]}}}");
+        assertNegation("{\"a\":{\"$elemMatch\":{\"x\":{\"$eq\":1}}}}", "{\"$not\":{\"a\":{\"$elemMatch\":{\"x\":{\"$eq\":1}}}}}");
+        assertFilter("{\"a\": {\"$elemMatch\": {\"x\": {\"$in\": []}}}}", "{\"$or\":[]}");
+        assertFilter("{\"$not\": {\"a\": {\"$elemMatch\": {\"x\": {\"$in\": []}}}}}", "{}");
+        // a value or a range for the element itself
+        assertFilter("{\"a\": {\"$elemMatch\": {\"\": 5}}}", "{\"a\":{\"$elemMatch\":{\"$in\":[5]}}}");
+        assertFilter("{\"a\": {\"$elemMatch\": {\"$and\": [{\"\": {\"$gte\": 1}}, {\"\": {\"$lt\": 5}}]}}}", "{\"a\":{\"$elemMatch\":{\"$gte\":1,\"$lt\":5}}}");
+
+        String at = ", at path 'filter.a.$elemMatch";
+        for (String mixed : List.of("\"x\": 1, \"\": 2", "\"x\": 1, \"&0\": 2", "\"&0\": 1, \"\": 2"))
+            assertInvalidFilter("{\"a\": {\"$elemMatch\": {" + mixed + "}}}", "Conditions on members, on positions and on the element itself can't be in the filter for one element" + at + "'");
+        assertInvalidFilter("{\"a\": {\"$elemMatch\": {\"x\": {\"$match\": \"red\"}}}}", "This release does not support words in the filter for an element of an array" + at + ".x.$match'");
+        assertInvalidFilter("{\"a\": {\"$elemMatch\": {\"x\": 1, \"$y\": 2}}}", "Unknown operator, or path segment that starts with $" + at + ".$y'");
+        // an element of an array has no key
+        assertThat(((Filter.ElementMatch) filter("{\"a\": {\"$elemMatch\": {\"_id\": 1}}}")).filter()).isInstanceOf(Filter.Condition.class);
     }
 
     @Test

@@ -39,14 +39,104 @@ public final class DocumentPath
 
     public final ColumnIdentifier column;
     private final List<Step> steps;
+    /** The path of an array if this one begins at its elements, else {@code null}. */
+    @Nullable
+    private final DocumentPath array;
 
     /**
      * @param steps at least one
      */
     public DocumentPath(ColumnIdentifier column, List<Step> steps)
     {
+        this(column, steps, null);
+    }
+
+    private DocumentPath(ColumnIdentifier column, List<Step> steps, @Nullable DocumentPath array)
+    {
         this.column = column;
         this.steps = steps;
+        this.array = array;
+    }
+
+    /**
+     * @return the path of each element of this array, for the conditions in {@code CONTAINS (..)}
+     */
+    public DocumentPath element()
+    {
+        return new DocumentPath(column, List.of(), this);
+    }
+
+    /**
+     * @param others from this element on
+     */
+    public DocumentPath in(List<Step> others)
+    {
+        return new DocumentPath(column, others, array);
+    }
+
+    /**
+     * @return whether it goes through any element of an array, as {@code doc.items[*].color} does
+     */
+    public boolean hasAnyElement()
+    {
+        return !arrays().isEmpty();
+    }
+
+    /**
+     * @return the paths before each {@code [*]}, each of which begins at the elements of the one before
+     */
+    public List<DocumentPath> arrays()
+    {
+        List<DocumentPath> arrays = new ArrayList<>();
+        DocumentPath from = this;
+        for (int star = from.star(); star >= 0; star = from.star())
+        {
+            DocumentPath before = new DocumentPath(column, from.steps.subList(0, star), from.array);
+            arrays.add(before);
+            from = new DocumentPath(column, from.steps.subList(star + 1, from.steps.size()), before);
+        }
+        return arrays;
+    }
+
+    /**
+     * @return the path behind the last {@code [*]}, or this one if there is none
+     */
+    public DocumentPath ofElement()
+    {
+        List<DocumentPath> arrays = arrays();
+        if (arrays.isEmpty())
+            return this;
+        int star = steps.size() - 1;
+        while (!steps.get(star).isStar())
+            star--;
+        return new DocumentPath(column, steps.subList(star + 1, steps.size()), arrays.get(arrays.size() - 1));
+    }
+
+    private int star()
+    {
+        // the document itself is no array
+        for (int i = array == null ? 1 : 0; i < steps.size(); i++)
+        {
+            if (steps.get(i).isStar())
+                return i;
+        }
+        return -1;
+    }
+
+    /**
+     * @return whether it begins at an element of an array
+     */
+    public boolean isInElement()
+    {
+        return array != null;
+    }
+
+    /**
+     * @return the path of the array in whose elements it begins
+     */
+    public DocumentPath array()
+    {
+        return array;
     }
 
     /**
@@ -55,7 +145,7 @@ public final class DocumentPath
     @Nullable
     Term.Raw onlyKey()
     {
-        return steps.size() == 1 ? steps.get(0).term : null;
+        return array == null && steps.size() == 1 ? steps.get(0).term : null;
     }
 
     /**
@@ -68,9 +158,9 @@ public final class DocumentPath
         {
             String name = step.name != null ? step.name : nameOrPlace(step.term);
             // a document is an object, so its first step is a member
-            names.add(names.isEmpty() && EscapedPaths.isEither(name) || EscapedPaths.memberName(name) == null ? name : EscapedPaths.member(name));
+            names.add(array == null && names.isEmpty() && EscapedPaths.isEither(name) || EscapedPaths.memberName(name) == null ? name : EscapedPaths.member(name));
         }
-        if (names.get(0).equals(ID))
+        if (array == null && names.get(0).equals(ID))
             throw new InvalidRequestException(String.format("%s.%s can't be searched, as the index has the key of the row under this name. Use a condition on the key column", column.toCQLString(), ID));
         return names;
     }
@@ -78,7 +168,7 @@ public final class DocumentPath
     private String nameOrPlace(@Nullable Term.Raw term)
     {
         if (term == null)
-            throw new InvalidRequestException(String.format("[*] is not supported in %s", this));
+            throw new InvalidRequestException(String.format("[*] is not supported in %s", fullName()));
         if (term instanceof Constants.Literal)
         {
             Constants.Literal literal = (Constants.Literal) term;
@@ -122,7 +212,7 @@ public final class DocumentPath
 
     DocumentPath withColumn(ColumnIdentifier other)
     {
-        return new DocumentPath(other, steps);
+        return new DocumentPath(other, steps, array == null ? null : array.withColumn(other));
     }
 
     /**
@@ -140,14 +230,43 @@ public final class DocumentPath
     {
         ColumnMetadata metadata = table.getExistingColumn(column);
         if (!canHaveDocuments(metadata))
-            throw new InvalidRequestException(String.format("%s is not supported in this place, as %s is a %s column of the type %s", this, column.toCQLString(),
+            throw new InvalidRequestException(String.format("%s is not supported in this place, as %s is a %s column of the type %s", fullName(), column.toCQLString(),
                                                             Ascii.toLowerCase(metadata.kind.toString()).replace('_', ' '), metadata.type.asCQL3Type()));
     }
 
+    /**
+     * @return the path as it is written in its place. One in {@code CONTAINS (..)} begins at the element
+     */
     @Override
     public String toString()
     {
-        StringBuilder text = new StringBuilder(column.toCQLString());
+        if (array == null)
+            return column.toCQLString() + text();
+        // a clause for an element can begin with a name, but not with brackets
+        if (!steps.isEmpty() && steps.get(0).term instanceof Constants.Literal && ((Constants.Literal) steps.get(0).term).type == Constants.Type.STRING)
+        {
+            List<Step> all = new ArrayList<>(steps);
+            all.set(0, Step.named(((Constants.Literal) steps.get(0).term).getRawText(), true));
+            return new DocumentPath(column, all, array).toString();
+        }
+        String text = text();
+        return text.startsWith(".") ? text.substring(1) : text;
+    }
+
+    /**
+     * @return the path from the column on, for messages
+     */
+    public String fullName()
+    {
+        return array == null ? toString() : array.fullName() + "[*]" + text();
+    }
+
+    /**
+     * @return the steps, as they are written behind what they begin at
+     */
+    String text()
+    {
+        StringBuilder text = new StringBuilder();
         for (Step step : steps)
         {
             if (step.name == null)
@@ -161,13 +280,13 @@ public final class DocumentPath
     @Override
     public boolean equals(Object other)
     {
-        return other instanceof DocumentPath && toString().equals(other.toString());
+        return other instanceof DocumentPath && fullName().equals(((DocumentPath) other).fullName());
     }
 
     @Override
     public int hashCode()
     {
-        return Objects.hash(toString());
+        return Objects.hash(fullName());
     }
 
     public static final class Step
@@ -184,6 +303,11 @@ public final class DocumentPath
             this.name = name;
             this.isQuoted = isQuoted;
             this.term = term;
+        }
+
+        private boolean isStar()
+        {
+            return name == null && term == null;
         }
 
         public static Step named(String name, boolean isQuoted)

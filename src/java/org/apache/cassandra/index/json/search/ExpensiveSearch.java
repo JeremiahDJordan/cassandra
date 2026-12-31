@@ -236,12 +236,15 @@ public final class ExpensiveSearch extends InvalidRequestException
                                                          : "The documents with all words of the phrase at " + path + " may be too many, as each is read to " +
                                                            "find the words in their order. Use a rarer word");
                 break;
+            case ELEMENTS:
+                addElements((Filter.ElementMatch) filter, "", index, causes);
+                break;
             case CONDITION:
                 Filter.Condition condition = (Filter.Condition) filter;
                 if (condition.isAtLaterPosition())
                     causes.add("a position in an array", String.format("The documents with such an element at %s may be too many, as each is read to know its place", EscapedPaths.quote(condition.path())));
                 else if (condition.operator().isPattern())
-                    causes.add("a " + kindOfPattern(condition), ofPattern(condition, index.hasPatternPath(EscapedPaths.withoutPositions(condition.path()))));
+                    causes.add("a " + kindOfPattern(condition), ofPattern(condition, condition.path(), index));
                 else if ((condition.operator() == Operator.SIZE || condition.operator() == Operator.NOT_SIZE) && !condition.ranges().isEmpty())
                     causes.add("a range of lengths", String.format("The arrays with a length in the range at %s may be too many. Make the range narrower", EscapedPaths.quote(condition.path())));
                 else if ((condition.operator() == Operator.ELEM_MATCH || condition.operator() == Operator.NOT_ELEM_MATCH) && !condition.ranges().isEmpty())
@@ -255,6 +258,53 @@ public final class ExpensiveSearch extends InvalidRequestException
                     causes.add("an area", "To know that a document has no point in the area at " + EscapedPaths.quote(condition.path()) + ", it has to be read");
                 break;
             default:
+        }
+    }
+
+    /**
+     * @param outer the path of the element that the array is in, with a separator behind it, or nothing if it is in the document
+     */
+    private static void addElements(Filter.ElementMatch elements, String outer, AbstractJsonIndex index, Causes causes)
+    {
+        String path = outer + elements.path();
+        Filter filter = elements.filter();
+        if (filter.kind() == Filter.Kind.CONDITION && ((Filter.Condition) filter).operator().isPattern() && !((Filter.Condition) filter).operator().isNegation() && !elements.isNegated())
+        {
+            Filter.Condition pattern = (Filter.Condition) filter;
+            causes.add("a " + kindOfPattern(pattern), ofPattern(pattern, ofElement(path) + (pattern.path().isEmpty() ? "" : "." + pattern.path()), index));
+        }
+        else if (filter.kind() == Filter.Kind.ELEMENTS && !elements.isNegated())
+            addElements((Filter.ElementMatch) filter, ofElement(path) + '.', index, causes);
+        else if (elements.isNegated() || hasNegation(filter))
+            causes.add("elements without a value", String.format("To know whether an element at %s lacks a value, the document has to be read", EscapedPaths.quote(path)));
+        else
+            causes.add("conditions on one element", String.format("The documents where some elements at %s meet the conditions may be too many, as each is read to find one element that meets them all",
+                                                                  EscapedPaths.quote(path)));
+    }
+
+    private static String ofElement(String array)
+    {
+        return array + '.' + EscapedPaths.escape(EscapedPaths.ANY);
+    }
+
+    private static boolean hasNegation(Filter filter)
+    {
+        switch (filter.kind())
+        {
+            case AND:
+            case OR:
+                for (Filter member : ((Filter.Group) filter).members())
+                {
+                    if (hasNegation(member))
+                        return true;
+                }
+                return false;
+            case CONDITION:
+                return ((Filter.Condition) filter).operator().isNegation();
+            case ELEMENTS:
+                return ((Filter.ElementMatch) filter).isNegated() || hasNegation(((Filter.ElementMatch) filter).filter());
+            default:
+                return false;
         }
     }
 
@@ -273,10 +323,11 @@ public final class ExpensiveSearch extends InvalidRequestException
         }
     }
 
-    private static String ofPattern(Filter.Condition condition, boolean isPatternPath)
+    private static String ofPattern(Filter.Condition condition, String pathFromDocument, AbstractJsonIndex index)
     {
+        String indexedPath = EscapedPaths.withoutPositions(pathFromDocument);
         String kind = kindOfPattern(condition);
-        String path = EscapedPaths.quote(condition.path());
+        String path = EscapedPaths.quote(pathFromDocument);
         JsonValue operand = condition.literals().get(0);
         // the one of a fuzzy text can have options beside the text
         ObjectValue options = operand.kind() == JsonValue.Kind.OBJECT ? (ObjectValue) operand : null;
@@ -288,8 +339,8 @@ public final class ExpensiveSearch extends InvalidRequestException
         String cause = String.format("The %s %s at %s may have to be compared with too many strings. ", kind, text, path);
         cause += kind.equals("fuzzy text") ? "Allow fewer edits" + (hasPrefixLength ? ", or give it a longer prefix_length" : "") : "Give it more letters in a row, best at its beginning";
         // a pattern with a fixed beginning is looked up by that, and the option helps only one that has parts of three characters
-        if (!isPatternPath && condition.pattern().prefix().length == 0 && !condition.pattern().grams().isEmpty())
-            cause += ". To have " + EscapedPaths.quote(EscapedPaths.withoutPositions(condition.path())) + " in the " + AbstractJsonIndex.PATTERN_PATHS_OPTION + " of the index helps";
+        if (!index.hasPatternPath(indexedPath) && condition.pattern().prefix().length == 0 && !condition.pattern().grams().isEmpty())
+            cause += ". To have " + EscapedPaths.quote(indexedPath) + " in the " + AbstractJsonIndex.PATTERN_PATHS_OPTION + " of the index helps";
         return cause;
     }
 

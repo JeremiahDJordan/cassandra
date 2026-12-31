@@ -122,6 +122,14 @@ public final class PathRelation extends Relation
         return new PathRelation(Form.GEO, List.of(path), Operator.GEO, null, arguments, null, kind);
     }
 
+    /**
+     * @return the same condition at another path
+     */
+    PathRelation at(DocumentPath path)
+    {
+        return new PathRelation(form, List.of(path), relationType, value, inValues, modifier, geo);
+    }
+
     private boolean isComparison()
     {
         return relationType == Operator.EQ || relationType == Operator.NEQ || relationType == Operator.ANALYZER_MATCHES || isSlice();
@@ -186,7 +194,7 @@ public final class PathRelation extends Relation
 
     private InvalidRequestException notSupported()
     {
-        return new InvalidRequestException(String.format(PATHS_NOT_SUPPORTED, paths.get(0)));
+        return new InvalidRequestException(String.format(PATHS_NOT_SUPPORTED, paths.get(0).fullName()));
     }
 
     @Override
@@ -217,9 +225,16 @@ public final class PathRelation extends Relation
     @Override
     public String toCQLString()
     {
-        String path = paths.size() == 1 ? paths.get(0).toString() : '(' + Joiner.on(", ").join(paths) + ')';
+        return toCQLString(paths.size() == 1 ? paths.get(0).toString() : '(' + Joiner.on(", ").join(paths) + ')');
+    }
+
+    /**
+     * @param path as it is written
+     */
+    String toCQLString(String path)
+    {
         if (form == Form.MISSING)
-            return path + (relationType == Operator.IS_NULL ? " IS MISSING" : " IS NOT MISSING");
+            return before(path) + (relationType == Operator.IS_NULL ? "IS MISSING" : "IS NOT MISSING");
         if (form == Form.GEO)
         {
             if (geo == GeoRestriction.Kind.DISTANCE_LT || geo == GeoRestriction.Kind.DISTANCE_LTE)
@@ -232,8 +247,16 @@ public final class PathRelation extends Relation
         if (form == Form.LENGTH)
             path = "collection_count(" + path + ')';
         if (inValues != null)
-            return path + ' ' + relationType + ' ' + '(' + Joiner.on(", ").join(inValues) + ')';
-        return path + ' ' + relationType + ' ' + value.getText() + (modifier == null ? "" : (isFuzzy() ? "~" : " ESCAPE ") + modifier.getText());
+            return before(path) + relationType + ' ' + '(' + Joiner.on(", ").join(inValues) + ')';
+        return before(path) + relationType + ' ' + value.getText() + (modifier == null ? "" : (isFuzzy() ? "~" : " ESCAPE ") + modifier.getText());
+    }
+
+    /**
+     * The path of an element itself has no text.
+     */
+    private static String before(String path)
+    {
+        return path.isEmpty() ? "" : path + ' ';
     }
 
     @Override

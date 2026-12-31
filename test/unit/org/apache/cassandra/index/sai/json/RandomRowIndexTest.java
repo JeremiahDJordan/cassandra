@@ -91,6 +91,7 @@ public class RandomRowIndexTest extends JsonIndexTester
                                                                               Map.entry("deep map<text, frozen<map<text, int>>>", new Object[]{ Map.of("a", Map.of("w", 1)), Map.of("a", Map.of("h", 2)), Map.of("a", Map.of("w", 3), "b", Map.of("w", 1)) }),
                                                                               // not in the index
                                                                               Map.entry("v vector<float, 2>", new Object[]{ List.of(1, 2), List.of(3, 4) }),
+                                                                              Map.entry("parts list<frozen<map<text, int>>>", new Object[]{ List.of(Map.of("w", 1, "h", 2)), List.of(Map.of("w", 1), Map.of("h", 2)), List.of(Map.of("w", 2, "h", 3), Map.of("w", 1, "h", 1)) }),
                                                                               Map.entry("nums list<int>", new Object[]{ List.of(1), List.of(1, 2), List.of(3, 1), List.of(2) })));
     /** The paths that have one value, for ranges and sorts. */
     private static final String[] SCALARS = { "dept", "price", "size", "sold", "attr.w", "attr.h", "attr.5", "counts.0", "counts.5", "tags.0", "tags.1", "nums.0", "nums.1", "nums.2", "fixed.w", "fixed.h", "pair.1", "deep.a.w", "deep.a.h" };
@@ -364,6 +365,11 @@ public class RandomRowIndexTest extends JsonIndexTester
             int element = random.nextInt(4);
             return "UPDATE %s" + at + " SET nums = " + anyOf("nums + [" + element + "]", "[" + element + "] + nums", "nums - [" + element + "]") + " WHERE " + key;
         }
+        if (random.nextInt(8) == 0)
+        {
+            String part = "[{'w': " + random.nextInt(3) + (random.nextBoolean() ? ", 'h': " + random.nextInt(4) : "") + "}]";
+            return "UPDATE %s" + at + " SET parts = " + anyOf("parts + " + part, part + " + parts") + " WHERE " + key;
+        }
         switch (random.nextInt(hasClusterings ? 12 : 10))
         {
             case 0:
@@ -539,6 +545,7 @@ public class RandomRowIndexTest extends JsonIndexTester
             putIfPresent(values, "fixed", row.has("fixed") ? new TreeMap<>(row.getFrozenMap("fixed", UTF8Type.instance, Int32Type.instance)) : null);
             putIfPresent(values, "pair", row.has("pair") ? row.getFrozenList("pair", Int32Type.instance) : null);
             putIfPresent(values, "deep", row.has("deep") ? new TreeMap<>(row.getMap("deep", UTF8Type.instance, MapType.getInstance(UTF8Type.instance, Int32Type.instance, false))) : null);
+            putIfPresent(values, "parts", row.has("parts") ? row.getList("parts", MapType.getInstance(UTF8Type.instance, Int32Type.instance, false)) : null);
             putIfPresent(values, "nums", row.has("nums") ? row.getList("nums", Int32Type.instance) : null);
             rows.add(new Row(row.getString("id") + (hasClusterings ? "/" + row.getInt("c") : ""), values));
         }
@@ -636,6 +643,8 @@ public class RandomRowIndexTest extends JsonIndexTester
      */
     private Condition ofElements()
     {
+        if (random.nextInt(3) == 0)
+            return ofOneElement();
         boolean isList = random.nextBoolean();
         String path = isList ? "nums" : "tags";
         List<Object> values = new ArrayList<>();
@@ -667,6 +676,39 @@ public class RandomRowIndexTest extends JsonIndexTester
                 Object first = values.get(0);
                 return new Condition("{\"" + path + ".0\": " + json(first) + "}", row -> first.equals(row.get(path + ".0")), null);
         }
+    }
+
+    /**
+     * Two conditions for the same element, which can be met by elements of different sstables.
+     */
+    private Condition ofOneElement()
+    {
+        int least = random.nextInt(3);
+        int other = random.nextInt(4);
+        Predicate<Map<?, ?>> hasLeast = part -> part.containsKey("w") && (Integer) part.get("w") >= least;
+        Predicate<Map<?, ?>> isOther = part -> part.containsKey("h") && (Integer) part.get("h") == other;
+        Predicate<Map<?, ?>> isRight;
+        String filter;
+        switch (random.nextInt(4))
+        {
+            case 0:
+                isRight = hasLeast.and(isOther);
+                filter = "{\"w\": {\"$gte\": " + least + "}, \"h\": " + other + '}';
+                break;
+            case 1:
+                isRight = hasLeast.and(isOther.negate());
+                filter = "{\"w\": {\"$gte\": " + least + "}, \"h\": {\"$ne\": " + other + "}}";
+                break;
+            case 2:
+                isRight = hasLeast.or(part -> !part.containsKey("h"));
+                filter = "{\"$or\": [{\"w\": {\"$gte\": " + least + "}}, {\"h\": {\"$exists\": false}}]}";
+                break;
+            default:
+                isRight = isOther;
+                filter = "{\"h\": " + other + '}';
+        }
+        Predicate<Row> hasOne = row -> row.has("parts") && ((List<?>) row.get("parts")).stream().anyMatch(part -> isRight.test((Map<?, ?>) part));
+        return new Condition("{\"parts\": {\"$elemMatch\": " + filter + "}}", hasOne, hasOne.negate());
     }
 
     private Object anyValue(String path)
@@ -715,7 +757,7 @@ public class RandomRowIndexTest extends JsonIndexTester
         if (value instanceof Set)
             return ((Set<?>) value).stream().map(RandomRowIndexTest::literal).collect(Collectors.joining(", ", "{", "}"));
         if (value instanceof List)
-            return value.toString();
+            return ((List<?>) value).stream().map(RandomRowIndexTest::literal).collect(Collectors.joining(", ", "[", "]"));
         if (value instanceof Map)
             return ((Map<?, ?>) value).entrySet().stream().map(entry -> literal(entry.getKey()) + ": " + literal(entry.getValue())).collect(Collectors.joining(", ", "{", "}"));
         return value.toString();

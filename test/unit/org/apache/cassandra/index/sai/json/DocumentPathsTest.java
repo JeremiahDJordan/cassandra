@@ -35,11 +35,16 @@ import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.cql3.statements.SelectStatement;
 import org.apache.cassandra.db.ReadCommand;
+import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.db.marshal.ListType;
 import org.apache.cassandra.db.marshal.PointType;
 import org.apache.cassandra.db.marshal.PolygonType;
 import org.apache.cassandra.db.marshal.Redaction;
 import org.apache.cassandra.db.marshal.RedactionUtil;
+import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.exceptions.SyntaxException;
+import org.apache.cassandra.index.json.AbstractJsonIndex;
 import org.apache.cassandra.index.json.JsonCQLTester;
 import org.apache.cassandra.index.sai.geo.GeoUtils;
 import org.apache.cassandra.service.ClientState;
@@ -383,6 +388,284 @@ public class DocumentPathsTest extends JsonCQLTester
         });
         for (String path : List.of("doc.v[1].x", "doc.v[0][1]", "doc.v[12]"))
             assertInvalid("doc.v[0].x > 0 ORDER BY " + path, "ORDER BY " + path + " isn't supported. An order by an element is only possible for the first one, as in " + path.replaceAll("\\[\\d+]", "[0]"));
+    }
+
+    /**
+     * Conditions on one element. Of two in a body, the documents often have the one value in one element and the other in another.
+     */
+    @Test
+    public void testOneElement() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id text PRIMARY KEY, doc text)");
+        index = createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + JsonIndex.class.getName() + "' WITH OPTIONS = {'pattern_paths': 'items.color', 'text_paths': 'items.color'}");
+        insert("shoe", "{\"items\": [{\"color\": \"red\", \"stock\": 0}, {\"color\": \"blue\", \"stock\": 5}], \"tags\": [\"sale\", \"new\"], \"sizes\": [30, 50]}");
+        insert("hat", "{\"items\": [{\"color\": \"red\", \"stock\": 2, \"sizes\": [{\"n\": 36}, {\"n\": 40}]}, {\"sizes\": [{\"n\": 44}]}], \"tags\": \"sale\", \"sizes\": [39]}");
+        insert("bag", "{\"items\": [{}, {\"color\": null, \"stock\": 7}], \"tags\": [[\"sale\"], null], \"sizes\": [38, \"39\"]}");
+        insert("single", "{\"items\": {\"color\": \"red\", \"stock\": 9}, \"tags\": []}");
+        insert("numbers", "{\"items\": [7], \"m\": [[1, 5], [6]]}");
+        insert("empty", "{\"items\": []}");
+        insert("none", "{}");
+        allIds = List.of("shoe", "hat", "bag", "single", "numbers", "empty", "none");
+        beforeAndAfterFlush(() -> {
+            assertFinds("doc.items[*].color = 'red'", "shoe", "hat");
+            assertFinds("doc.items CONTAINS (color = 'red')", "shoe", "hat");
+            assertFinds("doc.items CONTAINS (color = 'red' AND stock > 0)", "hat");
+            assertFinds("doc.items[*].color = 'red' AND doc.items[*].stock > 0", "shoe", "hat");
+            assertFinds("doc.items CONTAINS (color = 'blue' OR stock = 7)", "shoe", "bag");
+            assertFinds("doc.items CONTAINS (color = 'red' AND NOT (stock > 0))", "shoe");
+            assertFinds("doc.items CONTAINS (color = 'red' OR NOT (stock > 0))", "shoe", "hat", "bag");
+            assertFinds("doc.items CONTAINS (stock > 1 AND (color = 'blue' OR color IS NULL))", "shoe", "bag");
+            // only elements that are objects are asked
+            assertFinds("doc.items[*].color IS NULL", "hat", "bag");
+            assertFinds("doc.items[*].color IS MISSING", "hat", "bag");
+            assertFinds("doc.items[*].color = null", "bag");
+            assertFinds("doc.items[*].color IS NOT NULL", "shoe", "hat");
+            assertFinds("doc.items[*].color IS NOT MISSING", "shoe", "hat", "bag");
+            assertFinds("doc.items CONTAINS (NOT (color = 'red'))", "shoe", "hat", "bag");
+            // the condition is about one element, also where it has two parts or is a negation
+            assertFinds("doc.items[*].color != 'red'", "shoe");
+            assertFinds("doc.items[*].color NOT IN ('red', 'green')", "shoe");
+            assertFinds("doc.items[*].color IN ('blue', 'green')", "shoe");
+            assertFinds("doc.items[*].stock BETWEEN 1 AND 4", "hat");
+            assertFinds("doc.items CONTAINS (stock >= 1 AND stock < 5)", "hat");
+            assertFinds("doc.items[*].stock >= 1 AND doc.items[*].stock < 5", "shoe", "hat");
+            assertFinds("doc.items[*].color LIKE 'b%'", "shoe");
+            assertFinds("doc.items[*].color LIKE '%lue%'", "shoe");
+            assertFinds("doc.items[*].color NOT LIKE '%e%'", "hat", "bag");
+            assertFinds("doc.items[*].color REGEX 'bl.*'", "shoe");
+            assertFinds("doc.items[*].color FUZZY 'bleu'", "shoe");
+            assertFinds("doc.items CONTAINS (color LIKE 'r%' AND stock = 2)", "hat");
+            // arrays in elements
+            assertFinds("doc.items[*].sizes[*].n = 44", "hat");
+            assertFinds("doc.items[*].sizes[0].n = 44", "hat");
+            assertFinds("doc.items[*].sizes[0].n = 40");
+            assertFinds("doc.items[0].sizes[*].n = 40", "hat");
+            assertFinds("doc.items[0].sizes[*].n = 44");
+            assertFinds("doc.items CONTAINS (color = 'red' AND sizes[*].n = 40)", "hat");
+            assertFinds("doc.items CONTAINS (color = 'red' AND sizes CONTAINS (n = 44))");
+            assertFinds("doc.items CONTAINS (sizes[0].n IS NULL)", "shoe", "bag");
+            assertFinds("collection_count(doc.items[*].sizes) = 2", "hat");
+            assertFinds("doc.items CONTAINS (collection_count(sizes) = 1 AND color IS NULL)", "hat");
+            assertFinds("doc.items CONTAINS (sizes CONTAINS {'n': 36})", "hat");
+            // the elements themselves
+            assertFinds("doc.tags[*] = 'sale'", "shoe");
+            assertFinds("doc.tags CONTAINS (= 'sale')", "shoe");
+            assertFinds("doc.tags = 'sale'", "shoe", "hat");
+            assertFinds("doc.tags[*][*] = 'sale'", "bag");
+            assertFinds("doc.tags[*] = null", "bag");
+            assertFinds("doc.tags[*] IN ('new', 'old')", "shoe");
+            assertFinds("doc.tags[*] != 'sale'", "shoe", "bag");
+            assertFinds("doc.tags[*] LIKE 'n%'", "shoe");
+            assertFinds("doc.sizes CONTAINS (>= 38 AND < 41)", "hat", "bag");
+            assertFinds("doc.sizes[*] BETWEEN 38 AND 41", "hat", "bag");
+            assertFinds("doc.sizes[*] >= 38 AND doc.sizes[*] < 41", "shoe", "hat", "bag");
+            assertFinds("doc.sizes CONTAINS (< 35 OR > 45)", "shoe");
+            assertFinds("doc.sizes CONTAINS (> 38 AND != 50)", "hat");
+            assertFinds("doc.m[*] = 5");
+            assertFinds("doc.m[*][*] = 5", "numbers");
+            assertFinds("doc.m[1][*] = 6", "numbers");
+            assertFinds("doc.m[0][*] = 6");
+            assertFinds("doc.m[*][1] = 5", "numbers");
+            assertFinds("doc.m[*][0] = 5");
+            assertFinds("doc.m[*] = [6]", "numbers");
+            assertFinds("doc.items[*] = {}", "bag");
+            assertFinds("doc.items[*] = 7", "numbers");
+        });
+        for (String order : List.of("doc.items[*].stock", "doc.sizes[*]"))
+            assertInvalid("doc.items[*].stock > 0 ORDER BY " + order, "ORDER BY " + order + " isn't supported");
+        assertInvalid("doc.m CONTAINS ([0] = 1 AND [1] = 5)", "can't begin with a place");
+        assertInvalid("doc.items NOT CONTAINS (color = 'red')", "Write NOT (doc.items CONTAINS (..))");
+        assertInvalid("doc.items CONTAINS (color = 'red' AND = 5)", "but not on both");
+        assertInvalid("doc.items[*].color : 'red'", "Words can't be searched in one element of an array, as in doc.items[*].color");
+        assertInvalid("doc.items CONTAINS (color TOKEN_LIKE 'r%')", "Words can't be searched in one element of an array");
+        assertInvalid("doc[*].color = 'red'", "[*] is not supported in doc[*].color");
+        assertInvalid("doc.items CONTAINS (\"$x\" = 1)", "begins with $");
+        for (String statement : List.of("DELETE FROM %s WHERE id = 'a' AND doc.items[*].color = 'red'", "SELECT FACET(QUERIES(doc.items CONTAINS (a = 1))) FROM %s"))
+            assertThatThrownBy(() -> execute(statement)).as(statement).isInstanceOf(InvalidRequestException.class);
+    }
+
+    /**
+     * An element that is an array isn't looked into, whatever the operator is.
+     */
+    @Test
+    public void testStringsInArraysOfArrays() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id text PRIMARY KEY, doc text)");
+        index = createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + JsonIndex.class.getName() + "' WITH OPTIONS = {'pattern_paths': 'tags'}");
+        insert("plain", "{\"tags\": [\"sale\", \"new\"], \"items\": [{\"n\": \"sale\"}]}");
+        insert("inner", "{\"tags\": [[\"sale\"], \"new\"], \"items\": [{\"n\": [\"sale\"]}]}");
+        insert("deep", "{\"tags\": [[[\"sale\"]]], \"items\": [{\"n\": [[\"sale\"]]}]}");
+        insert("value", "{\"tags\": \"sale\", \"items\": {\"n\": \"sale\"}}");
+        allIds = List.of("plain", "inner", "deep", "value");
+        beforeAndAfterFlush(() -> {
+            for (String operator : List.of("= 'sale'", "IN ('sale', 'x')", "LIKE 'sale'", "LIKE 's%'", "LIKE '%al%'", "REGEX 'sale'", "REGEX 's.*'", "FUZZY 'sale'~0", "FUZZY 'salt'~1", "BETWEEN 'sale' AND 'sale'", ">= 'sale'"))
+            {
+                assertFinds("doc.tags[*] " + operator, "plain");
+                assertFinds("doc.tags[*][*] " + operator, "inner");
+                assertFinds("doc.tags CONTAINS (" + (operator.startsWith("BETWEEN") ? ">= 'sale' AND <= 'sale'" : operator) + ')', "plain");
+                boolean looksIntoArrays = !operator.startsWith("BETWEEN") && !operator.startsWith(">");
+                assertFinds("doc.tags CONTAINS (= 'x' OR " + (operator.startsWith("BETWEEN") ? "= 'sale'" : operator) + ')', "plain");
+                assertFinds("doc.items[*].n " + operator, looksIntoArrays ? new String[]{ "plain", "inner" } : new String[]{ "plain" });
+            }
+        });
+    }
+
+    /**
+     * A condition that isn't complete must not be left out, as the statement would then be for all rows.
+     */
+    @Test
+    public void testSyntaxErrors() throws Throwable
+    {
+        List<String> conditions = new ArrayList<>(List.of("doc.", "doc.n", "doc.n[", "doc.n[0", "doc.n[*", "doc.n[*].", "doc.n 5", "doc.n FOO 5", "doc.n =", "doc.n <", "doc.n :", "doc.n BETWEEN", "doc.n BETWEEN 5", "doc.n BETWEEN 5 AND", "doc.n IS", "doc.n IS 5", "doc.n IS NOT",
+                                                          "doc.n IN", "doc.n IN 5", "doc.n IN (", "doc.n NOT", "doc.n NOT IN", "doc.n NOT LIKE", "doc.n LIKE", "doc.n LIKE 'a' ESCAPE", "doc.n FUZZY", "doc.n FUZZY 'a'~", "doc.n TOKEN_LIKE", "doc.n REGEX",
+                                                          "doc.n CONTAINS", "doc.n NOT CONTAINS", "doc.n CONTAINS (", "doc.n CONTAINS ()", "doc.n CONTAINS (> 5", "doc.n CONTAINS (x = 1", "doc.n CONTAINS (x = 1 OR)", "doc.n CONTAINS (x BETWEEN 1)", "doc.n CONTAINS (x = 1 y = 2)",
+                                                          "doc.n CONTAINS (NOT (x = 1)", "doc.n CONTAINS (x.)", "doc.n[*] BETWEEN 5", "doc.n[*].x IS", "GEO_DISTANCE(doc.n) < 5", "GEO_WITHIN(doc.at)", "collection_count(doc.n", "collection_count(doc.n) =", "NOT (doc.n", "NOT (doc.n = 5", "(doc.n = 5 OR doc.n"));
+        List<String> statements = new ArrayList<>(List.of("SELECT id FROM %s WHERE doc.n = 5 ORDER BY doc.", "SELECT id FROM %s WHERE doc.n = 5 ORDER BY doc.n[", "SELECT id FROM %s WHERE doc.n BETWEEN 5 LIMIT 2"));
+        for (String condition : conditions)
+        {
+            statements.add("SELECT id FROM %s WHERE " + condition);
+            statements.add("SELECT count(*) FROM %s WHERE votes = 1 AND " + condition);
+            statements.add("DELETE FROM %s WHERE id = 'walk' AND " + condition);
+            statements.add("UPDATE %s SET note = 'x' WHERE id = 'walk' AND " + condition);
+        }
+        List<String> accepted = new ArrayList<>();
+        for (String statement : statements)
+        {
+            try
+            {
+                execute(statement);
+                accepted.add(statement);
+            }
+            catch (Throwable e)
+            {
+                if (!(e instanceof SyntaxException))
+                    accepted.add(statement + ": " + e);
+            }
+        }
+        assertThat(accepted).as(String.join("\n", accepted)).isEmpty();
+        assertThat(ids("note = 'x' ALLOW FILTERING")).isEmpty();
+        assertRows(execute("SELECT count(*) FROM %s"), row((long) allIds.size()));
+    }
+
+    /**
+     * After CONTAINS, the parentheses of a type and those of a clause for an element.
+     */
+    @Test
+    public void testValuesWithTypesAndNamedMarkers() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id text PRIMARY KEY, doc text, lists set<frozen<list<int>>>, maps set<frozen<map<text, int>>>, tuples set<frozen<tuple<int, int>>>)");
+        index = createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + JsonIndex.class.getName() + "'");
+        execute("INSERT INTO %s (id, doc, lists, maps, tuples) VALUES ('a', '{\"v\": [[1, 2], {\"x\": 1}, \"sale\", 7]}', {[1, 2]}, {{'x': 1}}, {(1, 2)})");
+        execute("INSERT INTO %s (id, doc, lists, maps, tuples) VALUES ('b', '{\"v\": [[2], {\"x\": 2}, \"old\", 9]}', {[2]}, {{'x': 2}}, {(2, 1)})");
+        beforeAndAfterFlush(() -> {
+            assertThat(ids("doc.v CONTAINS (list<int>) ?", list(1, 2))).containsExactly("a");
+            assertThat(ids("doc.v CONTAINS (frozen<list<int>>) ?", list(1, 2))).containsExactly("a");
+            assertThat(ids("doc.v CONTAINS (map<text, int>) ?", map("x", 1))).containsExactly("a");
+            assertThat(ids("doc.v NOT CONTAINS (list<int>) ?", list(1, 2))).containsExactly("b");
+            assertThat(ids("doc.v NOT CONTAINS (map<text, int>) ?", map("x", 1))).containsExactly("b");
+            // the columns have relations of their own
+            assertThat(ids("lists CONTAINS (frozen<list<int>>) ? ALLOW FILTERING", list(1, 2))).containsExactly("a");
+            assertThat(ids("maps CONTAINS (frozen<map<text, int>>) ? ALLOW FILTERING", map("x", 1))).containsExactly("a");
+            assertThat(ids("tuples CONTAINS (frozen<tuple<int, int>>) ? ALLOW FILTERING", tuple(1, 2))).containsExactly("a");
+            assertThat(ids("lists NOT CONTAINS (frozen<list<int>>) ? ALLOW FILTERING", list(1, 2))).containsExactly("b");
+
+            assertThat(ids("doc.v CONTAINS (LIKE :pattern)", "sal%")).containsExactly("a");
+            assertThat(ids("doc.v CONTAINS (NOT LIKE :pattern AND LIKE :other)", "sal%", "%l%")).containsExactly("b");
+            assertThat(ids("doc.v CONTAINS (REGEX :pattern)", "sal.")).containsExactly("a");
+            assertThat(ids("doc.v CONTAINS (FUZZY :word)", "sael")).containsExactly("a");
+            assertThat(ids("doc.v CONTAINS (IN (list<int>) :numbers)", list(7, 8))).containsExactly("a");
+            assertThat(ids("doc.v CONTAINS (BETWEEN (int) :least AND (int) :most)", 6, 8)).containsExactly("a");
+            assertThat(ids("doc.v CONTAINS (>= (int) :least AND <= (int) :most)", 6, 8)).containsExactly("a");
+        });
+        assertThatThrownBy(() -> ids("doc.v CONTAINS (tuple<int, int>) ?", tuple(1, 2))).hasMessageContaining("A document has no values of the type tuple<int, int>");
+        for (String condition : List.of("IN :values", "BETWEEN :least AND :most", "CONTAINS :value"))
+            QueryProcessor.parseStatement("SELECT id FROM ks.t WHERE doc.v CONTAINS (" + condition + ')');
+    }
+
+    /**
+     * The text of a condition, as in messages, is one that has the same meaning when it is parsed.
+     */
+    @Test
+    public void testTextOfConditions()
+    {
+        createTable("CREATE TABLE %s (id text PRIMARY KEY, doc text)");
+        index = createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + JsonIndex.class.getName() + "' WITH OPTIONS = {'text_paths': 'name, v.name, v'}");
+        List<String> operators = List.of("= 1", "= '\"x\" (y)'", "= null", "= true", "= -1.5", "= [1, 'a']", "= {'a': 1, 'b c': [2]}", "!= 1", "< 2", ">= '2'", "BETWEEN 1 AND 2", "IN (1, 'a b')", "NOT IN (1, 2)", "IN (list<int>) ?", "= (text) ?", "= (timestamp) 1700000000000",
+                                         "IS NULL", "IS NOT NULL", "IS MISSING", "IS NOT MISSING", "CONTAINS 1", "CONTAINS 'its'", "CONTAINS null", "CONTAINS > 2", "CONTAINS (text) ?", "NOT CONTAINS 1", "CONTAINS {'a': 1}",
+                                         "LIKE 'a%'", "NOT LIKE '%b'", "LIKE 'a!%%' ESCAPE '!'", "NOT LIKE 'a!%%' ESCAPE '!'", "REGEX 'a.*'", "RLIKE 'a.*'", "FUZZY 'ab'", "FUZZY 'abc'~1",
+                                         "CONTAINS (x = 1)", "CONTAINS (x = 1 AND y > 2)", "CONTAINS (x = 1 OR y > 2)", "CONTAINS (NOT (x = 1))", "CONTAINS (= 1 OR > 5)", "CONTAINS (>= 1 AND < 5)", "CONTAINS (LIKE 'a%')", "CONTAINS (x CONTAINS (y = 1 AND z = 2) AND w = 3)");
+        List<String> paths = List.of("doc.a", "doc.\"a b\"", "doc['a b']", "doc.\"q\"\"q\"", "doc.a.b", "doc.a[0]", "doc.a[2].b", "doc['2'].b", "doc.text", "doc.v[*].x", "doc.v[*]", "doc.v[*][*]", "doc.v[*][1]", "doc.v[*][1].x", "doc.v[*].w[*].x", "doc.v[*].\"a b\"", "doc.v[*]['c d']", "doc.v[*].text", "doc.v[*].\"in\"", "doc.v[1][*].x");
+        List<String> conditions = new ArrayList<>(List.of("doc.name : 'red shoe'", "collection_count(doc.v[*].x) = 2", "collection_count(doc.v[*]) = 2", "doc.v CONTAINS (collection_count(x) > 1 AND y = 2)", "GEO_DISTANCE(doc.v[*].at, 'POINT(1 2)') < 5", "GEO_WITHIN_BOX(doc.v[*].at, 'POINT(1 2)', 'POINT(3 4)')",
+                                                          "doc.v CONTAINS (x = 1 AND (y = 2 OR NOT (z = 3 AND w[*].n = 4)))", "NOT (doc.v CONTAINS (x = 1))", "doc.v CONTAINS (x.y = 1 AND x[0] = 2 AND \"a b\".c = 3 AND in = 4 AND like LIKE 'a%')",
+                                                          "doc.v CONTAINS (w CONTAINS (n = 1) OR w[*].n BETWEEN 2 AND 3)", "(doc.a = 1 OR doc.v[*].x = 2) AND doc.b = 3", "doc.v CONTAINS (x BETWEEN 1 AND 2)", "doc.v CONTAINS (x = 1 OR y BETWEEN 1 AND 2)", "doc.v CONTAINS (x NOT LIKE 'a%')"));
+        for (String path : paths)
+        {
+            for (String operator : operators)
+            {
+                // two conditions in CONTAINS that begin with a place can't be written
+                if (!path.contains("[*][1]") || !operator.startsWith("BETWEEN") && !operator.startsWith("NOT LIKE"))
+                    conditions.add(path + ' ' + operator);
+            }
+        }
+        List<String> wrong = new ArrayList<>();
+        for (String condition : conditions)
+        {
+            String text = null;
+            try
+            {
+                text = textOf(condition);
+                if (!expressionOf(text).equals(expressionOf(condition)))
+                    wrong.add(condition + " -> " + text + " is another one");
+            }
+            catch (RuntimeException e)
+            {
+                wrong.add(condition + " -> " + text + ": " + e.getMessage());
+            }
+        }
+        assertThat(wrong).as(String.join("\n", wrong)).isEmpty();
+    }
+
+    private String textOf(String condition)
+    {
+        SelectStatement.RawStatement raw = (SelectStatement.RawStatement) QueryProcessor.parseStatement(formatQuery("SELECT id FROM %s WHERE " + condition.replace("%", "%%")));
+        return raw.whereClause.toCQLString();
+    }
+
+    /**
+     * @return what the index gets for the condition
+     */
+    private String expressionOf(String condition)
+    {
+        SelectStatement.RawStatement raw = (SelectStatement.RawStatement) QueryProcessor.parseStatement(formatQuery("SELECT id FROM %s WHERE " + condition.replace("%", "%%")));
+        SelectStatement select = raw.prepare(ClientState.forInternalCalls(), UnaryOperator.identity());
+        List<ByteBuffer> values = new ArrayList<>();
+        for (int i = 0; i < select.getBindVariables().size(); i++)
+            values.add(condition.contains("list<int>") ? ListType.getInstance(Int32Type.instance, true).decompose(List.of(1, 2)) : ByteBufferUtil.bytes("a"));
+        ReadCommand command = (ReadCommand) select.getQuery(QueryOptions.forInternalCalls(values), 0);
+        return UTF8Type.instance.compose(AbstractJsonIndex.expression(command).getValue());
+    }
+
+    /**
+     * After CONTAINS and a parenthesis comes a type of a value or the name of a member, which can be the same word.
+     */
+    @Test
+    public void testMembersWithNamesOfTypes()
+    {
+        List<String> names = List.of("text", "date", "int", "timestamp", "key", "in", "like", "is", "not", "Text", "DATE");
+        for (String name : names)
+            insert(name, "{\"v\": [{\"" + name + "\": 5}, \"" + name + "\"]}");
+        for (String name : names)
+        {
+            String member = Character.isUpperCase(name.charAt(0)) ? '"' + name + '"' : name;
+            assertThat(ids("doc.v CONTAINS (" + member + " = 5)")).as(name).containsExactly(name);
+            assertThat(ids("doc.v CONTAINS (" + member + " > 4 AND other IS NULL)")).as(name).containsExactly(name);
+            assertThat(ids("doc.v[*]." + member + " BETWEEN 5 AND 6")).as(name).containsExactly(name);
+            assertThat(ids("doc.v CONTAINS (text) ?", name)).as(name).containsExactly(name);
+            assertThat(ids("doc.v CONTAINS (= (text) ?)", name)).as(name).containsExactly(name);
+        }
+        assertThat(ids("doc.v CONTAINS (text = (int) ? AND date IS MISSING)", 5)).containsExactly("text");
+        assertThat(ids("doc.v CONTAINS (text IN (list<int>) ?)", List.of(4, 5))).containsExactly("text");
+        assertInvalid("doc.v CONTAINS (text : 'red')", "Words can't be searched in one element");
     }
 
     /**

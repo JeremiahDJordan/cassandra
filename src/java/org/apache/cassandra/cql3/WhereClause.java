@@ -198,6 +198,34 @@ public final class WhereClause
             parseState.push(new NotElement(negated.build().root()));
         }
 
+        /**
+         * @param arrays the paths of arrays, each from the elements of the one before on
+         * @param body the clause that one element of the last one has to satisfy
+         */
+        public void addElements(List<DocumentPath> arrays, Builder body)
+        {
+            ExpressionElement element = body.build().root();
+            for (int i = arrays.size() - 1; i >= 0; i--)
+                element = new ElementsElement(arrays.get(i), element);
+            parseState.push(element);
+        }
+
+        /**
+         * Adds a condition on a document, which is about one element of each array that its path goes through with {@code [*]}.
+         */
+        public void addOnDocument(PathRelation relation)
+        {
+            DocumentPath path = relation.paths.get(0);
+            if (relation.paths.size() > 1 || !path.hasAnyElement())
+            {
+                add(relation);
+                return;
+            }
+            Builder body = new Builder();
+            body.add(relation.at(path.ofElement()));
+            addElements(path.arrays(), body);
+        }
+
         public void add(CustomIndexExpression customIndexExpression)
         {
             parseState.push(new CustomIndexExpressionElement(customIndexExpression));
@@ -554,6 +582,78 @@ public final class WhereClause
         public String toString()
         {
             return "NOT (" + child + ')';
+        }
+    }
+
+    /**
+     * One element of an array in a document has to satisfy a clause of its own, whose paths begin at the element.
+     */
+    public static final class ElementsElement extends ExpressionElement
+    {
+        public static final String NOT_SUPPORTED = "Conditions on one element of an array are not supported in %s. They can only be on paths of a text column in the WHERE clause of a SELECT";
+
+        private final DocumentPath array;
+        private final ExpressionElement child;
+
+        ElementsElement(DocumentPath array, ExpressionElement child)
+        {
+            this.array = array;
+            this.child = child;
+        }
+
+        public DocumentPath array()
+        {
+            return array;
+        }
+
+        public ExpressionElement child()
+        {
+            return child;
+        }
+
+        @Override
+        public boolean exists(Predicate<ExpressionElement> f)
+        {
+            return f.test(this) || child.exists(f);
+        }
+
+        @Override
+        public ExpressionElement rename(ColumnIdentifier from, ColumnIdentifier to)
+        {
+            return array.column.equals(from) ? new ElementsElement(array.withColumn(to), child.rename(from, to)) : this;
+        }
+
+        @Override
+        public ExpressionElement flatten()
+        {
+            return new ElementsElement(array, child.flatten());
+        }
+
+        @Override
+        protected ExpressionElement mutate(Function<Relation, Relation> relationMutator)
+        {
+            return new ElementsElement(array, child.mutate(relationMutator));
+        }
+
+        @Override
+        public String toString()
+        {
+            return textAt(array.toString());
+        }
+
+        /**
+         * A single condition has its path behind {@code [*]}, also where a clause for an element can't begin with it.
+         */
+        private String textAt(String path)
+        {
+            if (child instanceof RelationElement)
+            {
+                PathRelation relation = (PathRelation) child.relations().get(0);
+                return relation.toCQLString(path + "[*]" + relation.paths.get(0).text());
+            }
+            if (child instanceof ElementsElement)
+                return ((ElementsElement) child).textAt(path + "[*]" + ((ElementsElement) child).array.text());
+            return path + (path.isEmpty() ? "" : " ") + "CONTAINS (" + child + ')';
         }
     }
 

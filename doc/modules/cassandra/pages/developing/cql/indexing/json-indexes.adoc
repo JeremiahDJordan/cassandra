@@ -122,8 +122,7 @@ Some paths are refused or not supported yet:
 
 * `doc._id` is refused because the partition key column has its own name in CQL. Use a condition on that key column instead.
 * Member names that begin with `$` are refused everywhere, in documents, CQL paths, index options, and both `expr()` languages.
-* Array wildcards such as `[*]` are not supported yet.
-* Whole-value conditions look through arrays only at the end of a path. A dotted path such as `doc.variants.color` does not match objects inside a `variants` array. Word searches on `text_paths` do look inside arrays of objects.
+* Whole-value conditions look through arrays only at the end of a path. A dotted path such as `doc.variants.color` does not match objects inside a `variants` array. Use `doc.variants[*].color`, see <<conditions-on-one-element>>. Word searches on `text_paths` do look inside arrays of objects.
 
 [source,cql]
 ----
@@ -361,6 +360,43 @@ SELECT id FROM books WHERE NOT (doc.sizes CONTAINS > 40);
 -- night, maps, odd, empty
 ----
 
+[[conditions-on-one-element]]
+==== Conditions on one element
+
+`doc.items[*].color = 'red'` finds the documents with an element in `items` whose `color` is `red`.
+`CONTAINS` with conditions in parentheses finds those with one element that meets all of them. Names in the parentheses begin at the element.
+
+[source,cql]
+----
+CREATE TABLE products (id text PRIMARY KEY, doc text);
+CREATE CUSTOM INDEX ON products (doc) USING 'org.apache.cassandra.index.sai.json.JsonIndex';
+INSERT INTO products (id, doc) VALUES ('shoe', '{"items": [{"color": "red", "stock": 0}, {"color": "blue", "stock": 5}], "sizes": [30, 50]}');
+INSERT INTO products (id, doc) VALUES ('hat', '{"items": [{"color": "red", "stock": 2}, {"stock": 7}], "sizes": [39]}');
+
+SELECT id FROM products WHERE doc.items[*].color = 'red' AND doc.items[*].stock > 0;
+-- shoe, hat
+SELECT id FROM products WHERE doc.items CONTAINS (color = 'red' AND stock > 0);
+-- hat
+SELECT id FROM products WHERE doc.items CONTAINS (color = 'blue' OR NOT (stock > 0));
+-- shoe
+SELECT id FROM products WHERE NOT (doc.items CONTAINS (color = 'blue'));
+-- hat
+SELECT id FROM products WHERE doc.sizes CONTAINS (>= 38 AND < 41);
+-- hat
+----
+
+* Each `[*]` stands for one element, and the whole condition behind it is about this element. `doc.sizes[*] BETWEEN 38 AND 41` needs one size in the range, and `doc.items[*].color != 'red'` finds documents with an element of another color. `NOT (doc.items[*].color = 'red')` finds those without a red one.
+* Conditions with names ask only elements that are objects, also `IS NULL` and `NOT` in the parentheses.
+* `doc.tags[*] = 'walk'` is the same as `doc.tags CONTAINS 'walk'`. Conditions on an element itself do not look into an array in the array. `doc.matrix[*][*] = 5` does.
+* `[*]` and `CONTAINS (..)` can be nested, as in `doc.items[*].tags[*] = 'sale'` or `doc.items CONTAINS (color = 'red' AND sizes[*].stock > 0)`.
+* A condition in the parentheses can not begin with a position, and one element can not have conditions on its members and on itself.
+* `NOT CONTAINS (..)` is refused. Write `NOT (doc.items CONTAINS (..))`.
+* Words can not be searched in one element. A word search on `doc.items.name` finds them in all elements.
+* `ORDER BY` can not have `[*]`.
+
+The index knows the values of the elements, but not which ones belong to the same element.
+For a single condition it finds the documents by itself. For several, and for `NOT`, `!=`, and `IS NULL` on elements, it finds candidates and reads each of them, also for a count. A selective condition beside them makes such a query faster.
+
 == Words, phrases, and patterns
 
 === Analyzed paths and options
@@ -491,7 +527,7 @@ Clustering columns sort ascending for `ASC` regardless of their storage order.
 Sorting first by a primary key column requires named partitions with `=` or `IN`.
 
 Missing paths, `null`, objects, and arrays sort last in either direction unless `NULLS FIRST` is written.
-Of the elements of an array, only the first one can be in an order, as in `ORDER BY doc.tags[0]`. A later position is refused. In a whole-row index this also goes for a later field of a tuple and a later element of a list, frozen or not.
+Of the elements of an array, only the first one can be in an order, as in `ORDER BY doc.tags[0]`. A later position and `[*]` are refused. In a whole-row index this also goes for a later field of a tuple and a later element of a list, frozen or not.
 Strings sort by their first 256 UTF-8 bytes.
 Different non-null scalar types sort in a fixed order: numbers, strings, UUIDs, object ids, booleans, dates.
 
