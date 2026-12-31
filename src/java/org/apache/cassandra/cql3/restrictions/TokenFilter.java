@@ -38,6 +38,8 @@ import org.apache.cassandra.index.IndexRegistry;
 
 import static org.apache.cassandra.cql3.statements.Bound.END;
 import static org.apache.cassandra.cql3.statements.Bound.START;
+import static org.apache.cassandra.cql3.statements.RequestValidations.checkBindValueSet;
+import static org.apache.cassandra.cql3.statements.RequestValidations.checkNotNull;
 
 /**
  * <code>Restriction</code> decorator used to merge non-token restriction and token restriction on partition keys.
@@ -239,6 +241,8 @@ final class TokenFilter implements PartitionKeyRestrictions
      */
     private Token deserializeToken(ByteBuffer buffer)
     {
+        checkNotNull(buffer, "Invalid null token value");
+        checkBindValueSet(buffer, "Invalid unset token value");
         return partitioner.getTokenFactory().fromByteArray(buffer);
     }
 
