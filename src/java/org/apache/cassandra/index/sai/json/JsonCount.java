@@ -19,11 +19,14 @@ package org.apache.cassandra.index.sai.json;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.OptionalLong;
+import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.TimeUnit;
 import java.util.function.ToLongFunction;
@@ -47,6 +50,7 @@ import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.index.IndexNotAvailableException;
 import org.apache.cassandra.index.json.JsonExpression;
 import org.apache.cassandra.index.json.RowKey;
+import org.apache.cassandra.index.json.model.EscapedPaths;
 import org.apache.cassandra.index.json.query.Filter;
 import org.apache.cassandra.index.json.search.PageLimit;
 import org.apache.cassandra.index.json.search.RefusedSearchException;
@@ -66,6 +70,7 @@ import org.apache.cassandra.index.sai.json.JsonIndexView.Segment;
 import org.apache.cassandra.index.sai.json.JsonIndexView.Shard;
 import org.apache.cassandra.index.sai.json.JsonIndexView.Source;
 import org.apache.cassandra.index.sai.plan.StorageAttachedIndexQueryPlan;
+import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.QueryInfoTracker;
 import org.apache.cassandra.service.StorageProxy;
@@ -393,22 +398,36 @@ final class JsonCount extends StorageAttachedIndexQueryPlan.IndexCount
     {
         TreeSet<RowKey> keys = new TreeSet<>();
         List<SegmentCondition> wanted = new ArrayList<>(filter);
+        long found = 0;
         if (view.dividedRows() != null)
         {
-            DividedRows divided = new DividedRows(view, filter, work);
+            // a value of a dropped column proves nothing
+            boolean needsNoRead = expression.query().filter().kind() == Filter.Kind.EVERY_DOCUMENT && table.droppedColumns.isEmpty();
+            DividedRows divided = new DividedRows(view, needsNoRead ? Collections.emptyList() : filter, work);
             if (!divided.isEmpty())
             {
-                divided.testCandidates();
-                if (!divided.canBeRead(limit.remainingSteps() / SearchSteps.ROW_READ))
-                    return -1;
-                wanted.add(divided.notCandidates());
-                List<SegmentCondition> toRead = new ArrayList<>();
-                // a condition that is only a list of rows stands for the ranges themselves
-                toRead.add(SegmentCondition.union(List.of(divided.asCondition())));
-                // the read would find out that they have a value
-                for (String path : JsonIndex.missingPaths(group.index.withWays(expression.query().filter(), null, work)))
-                    toRead.add(divided.withoutValue(path));
-                scan(view, toRead, null, (source, row) -> add(view, source, row, keys, work, limit), work);
+                long most = limit.remainingSteps() / SearchSteps.ROW_READ;
+                if (needsNoRead)
+                {
+                    found = divided.countWithoutRead(columns(), most, (source, row) -> add(view, source, row, keys, work, limit));
+                    if (found < 0)
+                        return -1;
+                    wanted.add(divided.notCandidates());
+                }
+                else
+                {
+                    divided.testCandidates();
+                    if (!divided.canBeRead(most))
+                        return -1;
+                    wanted.add(divided.notCandidates());
+                    List<SegmentCondition> toRead = new ArrayList<>();
+                    // a condition that is only a list of rows stands for the ranges themselves
+                    toRead.add(SegmentCondition.union(List.of(divided.asCondition())));
+                    // the read would find out that they have a value
+                    for (String path : JsonIndex.missingPaths(group.index.withWays(expression.query().filter(), null, work)))
+                        toRead.add(divided.withoutValue(path));
+                    scan(view, toRead, null, (source, row) -> add(view, source, row, keys, work, limit), work);
+                }
             }
         }
         // what the index has of these can match or not
@@ -442,7 +461,6 @@ final class JsonCount extends StorageAttachedIndexQueryPlan.IndexCount
         }, work);
         wanted.add(SegmentCondition.not(SegmentCondition.hasNoValue()));
 
-        long found = 0;
         view.askForEdges(work);
         for (Segment segment : view.segments())
         {
@@ -483,6 +501,17 @@ final class JsonCount extends StorageAttachedIndexQueryPlan.IndexCount
         }
         view.spendOnKeyPages(work);
         return found + countMatching(keys.iterator(), controller, work);
+    }
+
+    /**
+     * @return the paths of the columns that aren't part of the key
+     */
+    private Set<String> columns()
+    {
+        Set<String> columns = new HashSet<>();
+        for (ColumnMetadata column : table.regularColumns())
+            columns.add(EscapedPaths.join(List.of(column.name.toString())));
+        return columns;
     }
 
     /**

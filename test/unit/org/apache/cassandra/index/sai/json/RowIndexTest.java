@@ -31,6 +31,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.OptionalLong;
 import java.util.Random;
+import java.util.SplittableRandom;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -1406,6 +1407,109 @@ public class RowIndexTest extends JsonIndexTester
     }
 
     /**
+     * Each row has a part in every SSTable. Those that no part can take away needn't be read.
+     */
+    @Test
+    public void testCountOfUpdatedRowsWithoutReads() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int, s set<int>)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        for (int id = 0; id < 3000; id++)
+            execute("INSERT INTO %s (id, a) VALUES (?, 1)", id);
+        flush();
+        for (int id = 0; id < 3000; id++)
+            execute("UPDATE %s SET b = 1 WHERE id = ?", id);
+        // these parts delete something and prove by themselves that the row is there
+        for (int id = 0; id < 1000; id++)
+            execute("INSERT INTO %s (id, a, b, s) VALUES (?, null, null, {1})", id);
+        beforeAndAfterFlush(() -> {
+            long before = rowsRead();
+            assertCount(3000, true, "{}");
+            assertThat(rowsRead() - before).isZero();
+        });
+
+        // the deletion can have taken away all that there was
+        for (int id = 0; id < 10; id++)
+            execute("DELETE FROM %s WHERE id = ?", id);
+        for (int id = 10; id < 20; id++)
+            execute("UPDATE %s SET a = null WHERE id = ?", id);
+        beforeAndAfterFlush(() -> {
+            long before = rowsRead();
+            assertCount(2990, true, "{}");
+            assertThat(rowsRead() - before).isBetween(1L, 20L);
+        });
+    }
+
+    /**
+     * An older value of another part doesn't prove that the row is there.
+     */
+    @Test
+    public void testCountOfRowsWhoseValuesWereDeleted() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int, m map<text, int>)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        execute("UPDATE %s USING TIMESTAMP 10 SET a = 1 WHERE id = 1");
+        execute("UPDATE %s USING TIMESTAMP 10 SET a = 1 WHERE id = 2");
+        execute("UPDATE %s USING TIMESTAMP 10 SET m['x'] = 1 WHERE id = 3");
+        execute("UPDATE %s USING TIMESTAMP 10 SET a = 1 WHERE id = 4");
+        execute("INSERT INTO %s (id) VALUES (5) USING TIMESTAMP 10");
+        execute("UPDATE %s USING TIMESTAMP 30 SET a = 1 WHERE id = 6");
+        flush();
+        execute("UPDATE %s USING TIMESTAMP 20 SET a = null WHERE id = 1");
+        execute("UPDATE %s USING TIMESTAMP 20 SET a = null, b = 1 WHERE id = 2");
+        execute("DELETE m['x'] FROM %s USING TIMESTAMP 20 WHERE id = 3");
+        execute("DELETE FROM %s USING TIMESTAMP 20 WHERE id = 4");
+        execute("UPDATE %s USING TIMESTAMP 20 SET a = null WHERE id = 5");
+        execute("DELETE FROM %s USING TIMESTAMP 20 WHERE id = 6");
+        beforeAndAfterFlush(() -> assertCount(3, true, "{}"));
+        // takes away the only value that is left
+        execute("UPDATE %s USING TIMESTAMP 40 SET b = null WHERE id = 2");
+        beforeAndAfterFlush(() -> assertCount(2, true, "{}"));
+        compact();
+        assertCount(2, true, "{}");
+    }
+
+    @Test
+    public void testRandomCountsOfAllRows() throws Throwable
+    {
+        for (int seed = 0; seed < 12; seed++)
+        {
+            Random random = new Random(new SplittableRandom(seed).nextLong());
+            boolean hasTimeToLive = seed % 4 == 3;
+            createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int, s set<int>, v vector<float, 2>)");
+            disableCompaction();
+            index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+            String[] writes = { "INSERT INTO %s (id, a, b) VALUES (?, 1, null)", "INSERT INTO %s (id) VALUES (?)", "UPDATE %s SET a = 1 WHERE id = ?", "UPDATE %s SET b = 1, a = null WHERE id = ?",
+                                "UPDATE %s SET a = null WHERE id = ?", "UPDATE %s SET b = null, v = null WHERE id = ?", "UPDATE %s SET s = {1, 2} WHERE id = ?", "UPDATE %s SET s = s + {3} WHERE id = ?",
+                                "DELETE s FROM %s WHERE id = ?", "UPDATE %s SET v = [1, 1] WHERE id = ?", "DELETE FROM %s WHERE id = ?", "DELETE FROM %s USING TIMESTAMP 1 WHERE id = ?",
+                                "UPDATE %s USING TTL 1 SET a = 2 WHERE id = ?", "INSERT INTO %s (id, b) VALUES (?, 2) USING TTL 1000" };
+            for (int round = 0; round < 25; round++)
+            {
+                for (int i = random.nextInt(40); i > 0; i--)
+                    execute(writes[random.nextInt(hasTimeToLive ? writes.length : writes.length - 2)], random.nextInt(60));
+                int step = random.nextInt(8);
+                if (step < 4)
+                    flush();
+                else if (step == 4)
+                    compact();
+                // a value can expire between the two
+                String what = "seed " + seed + ", round " + round;
+                if (hasTimeToLive)
+                    Util.spinAssertEquals(what, true, () -> count("{}") == countByRead(), 5, TimeUnit.SECONDS);
+                else
+                    assertCount(countByRead(), true, "{}");
+            }
+        }
+    }
+
+    private long countByRead()
+    {
+        return execute("SELECT id FROM %s").size();
+    }
+
+    /**
      * What the index has of the row is the same in both parts, and also its newest write time.
      */
     @Test
@@ -2531,10 +2635,10 @@ public class RowIndexTest extends JsonIndexTester
         flush();
         for (int i = 0; i < 100; i++)
             execute("UPDATE %s SET b = 1 WHERE id = ?", start + i);
-        assertCount(100, true, "{}");
+        assertCount(100, true, "{\"b\": 1}");
         try (WithProperties ignored = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_MAX_MEMORY_OF_FILTERS, "16MiB"))
         {
-            assertCount(100, false, "{}");
+            assertCount(100, false, "{\"b\": 1}");
         }
     }
 
@@ -2775,7 +2879,7 @@ public class RowIndexTest extends JsonIndexTester
             if (id % 800 == 799)
                 flush();
         }
-        assertCount(4000, false, "{}");
+        assertCount(4000, true, "{}");
         assertCount(3000, false, "{\"a\": 1}");
         assertCount(1000, true, "{\"a\": 2}");
     }
