@@ -19,7 +19,6 @@ package org.apache.cassandra.index.json.query;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
-import java.util.EnumSet;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -423,13 +422,13 @@ public class QueryExpressionParserTest
 
         Filter.Condition size = (Filter.Condition) filter("{\"$not\": {\"a\": {\"$size\": 2}}}");
         assertThat(size.operator()).isEqualTo(Operator.NOT_SIZE);
-        assertThat(size.size()).isEqualTo(2);
+        assertThat(size.size(0)).isEqualTo(2);
         Filter.Condition all = (Filter.Condition) filter("{\"$not\": {\"a\": {\"$all\": [1, 2]}}}");
         assertThat(all.operator()).isEqualTo(Operator.NOT_ALL);
         assertThat(all.literals()).hasSize(2);
         assertFilter("{\"$not\": {\"$not\": {\"a\": {\"$size\": 2}}}}", "{\"a\":{\"$size\":2}}");
         assertFilter("{\"$not\": {\"$not\": {\"a\": {\"$all\": [2]}}}}", "{\"a\":{\"$all\":[2]}}");
-        for (Operator operator : EnumSet.complementOf(EnumSet.of(Operator.FUZZY, Operator.GEO_WITHIN)))
+        for (Operator operator : Operator.values())
             assertThat(operator.negation().negation()).isEqualTo(operator).isNotEqualTo(operator.negation());
 
         // the $not that is one of several members
@@ -520,7 +519,7 @@ public class QueryExpressionParserTest
     }
 
     @Test
-    public void testRangeOfAnElement() throws Exception
+    public void testConditionsOnAnElement() throws Exception
     {
         Filter.Condition condition = (Filter.Condition) filter("{\"a\": {\"$elemMatch\": {\"$lt\": 9, \"$gte\": 3}}}");
         assertThat(condition.operator()).isEqualTo(Operator.ELEM_MATCH);
@@ -530,9 +529,14 @@ public class QueryExpressionParserTest
 
         String at = ", at path 'filter.a.$elemMatch";
         for (String operand : new String[]{ "{}", "3", "[3]", "null" })
-            assertInvalidFilter("{\"a\": {\"$elemMatch\": " + operand + "}}", "Not an object with a range" + at + "'");
-        for (String operator : new String[]{ "$eq", "$in", "$exists", "$match", "b" })
-            assertInvalidFilter("{\"a\": {\"$elemMatch\": {\"" + operator + "\": 1}}}", "This release does not support other conditions on an element than $gt, $gte, $lt and $lte" + at + '.' + operator + '\'');
+            assertInvalidFilter("{\"a\": {\"$elemMatch\": " + operand + "}}", "Not an object with a condition" + at + "'");
+        for (String operands : new String[]{ "\"$ne\": 1", "\"$exists\": 1", "\"$match\": 1", "\"b\": 1", "\"$eq\": 1, \"$gt\": 0", "\"$in\": [1], \"$eq\": 1" })
+            assertInvalidFilter("{\"a\": {\"$elemMatch\": {" + operands + "}}}",
+                                "This release does not support other conditions on an element than one $eq or $in or a range of $gt, $gte, $lt and $lte" + at + '.' + operands.split("\"")[1] + '\'');
+        assertFilter("{\"a\": {\"$elemMatch\": {\"$eq\": null}}}", "{\"a\":{\"$elemMatch\":{\"$in\":[null]}}}");
+        assertFilter("{\"$not\": {\"a\": {\"$elemMatch\": {\"$in\": [1, [2]]}}}}", "{\"$not\":{\"a\":{\"$elemMatch\":{\"$in\":[1,[2]]}}}}");
+        assertFilter("{\"a\": {\"$elemMatch\": {\"$in\": []}}}", "{\"$or\":[]}");
+        assertInvalidFilter("{\"a\": {\"$elemMatch\": {\"$in\": 1}}}", "Not an array of values" + at + ".$in'");
         assertInvalidFilter("{\"a\": {\"$elemMatch\": {\"$gt\": 1, \"$gte\": 2}}}", "A second bound on the same side" + at + ".$gte'");
         assertInvalidFilter("{\"a\": {\"$elemMatch\": {\"$gt\": 1, \"$lt\": \"x\"}}}", "The bounds have different types" + at + ".$lt'");
         String uuid = "{\"$uuid\": \"5b6962dd-3f90-4c93-8f61-eabfa4a803e2\"}";
@@ -544,6 +548,33 @@ public class QueryExpressionParserTest
         assertInvalidFilter("{\"a\": {\"$elemMatch\": {\"$gt\": [1]}}}", "Not a value with an order" + at + ".$gt'");
         assertInvalidFilter("{\"a\": {\"$elemMatch\": {\"$gt\": null}}}", "Not a value with an order" + at + ".$gt'");
         assertInvalidFilter("{\"_id\": {\"$elemMatch\": {\"$gt\": 1}}}", "The operator is not accepted on _id, at path 'filter._id.$elemMatch'");
+    }
+
+    @Test
+    public void testNullAndValues() throws Exception
+    {
+        for (String operator : List.of("$null", "$hasValue"))
+        {
+            assertFilter("{\"a\": {\"" + operator + "\": true}}", "{\"a\":{\"" + operator + "\":true}}");
+            assertNegation("{\"a\":{\"" + operator + "\":true}}", "{\"a\":{\"" + operator + "\":false}}");
+            assertInvalidFilter("{\"a\": {\"" + operator + "\": 1}}", "Not a boolean, at path 'filter.a." + operator + '\'');
+            assertInvalidFilter("{\"$vector\": {\"" + operator + "\": true}}", "Only $exists is accepted on this path, at path 'filter.$vector." + operator + '\'');
+        }
+        assertFilter("{\"_id\": {\"$null\": true}}", "{\"$or\":[]}");
+        assertFilter("{\"_id\": {\"$hasValue\": true}}", "{}");
+    }
+
+    @Test
+    public void testLengthInARange() throws Exception
+    {
+        assertFilter("{\"a\": {\"$size\": {\"$gte\": 2, \"$lt\": 4}}}", "{\"a\":{\"$size\":{\"$gte\":2,\"$lt\":4}}}");
+        assertFilter("{\"$not\": {\"a\": {\"$size\": {\"$gt\": 2}}}}", "{\"$not\":{\"a\":{\"$size\":{\"$gt\":2}}}}");
+        String at = ", at path 'filter.a.$size";
+        assertInvalidFilter("{\"a\": {\"$size\": {}}}", "Not an object with a condition" + at + '\'');
+        for (String bound : List.of("-1", "1.5", "\"1\"", "null"))
+            assertInvalidFilter("{\"a\": {\"$size\": {\"$gt\": " + bound + "}}}", "Not an integer of 0 or more" + at + ".$gt'");
+        assertInvalidFilter("{\"a\": {\"$size\": {\"$ne\": 1}}}", "This release does not support other conditions on a length than a number or $gt, $gte, $lt and $lte" + at + ".$ne'");
+        assertInvalidFilter("{\"a\": {\"$size\": {\"$gt\": 1, \"$gte\": 2}}}", "A second bound on the same side" + at + ".$gte'");
     }
 
     @Test
@@ -560,8 +591,7 @@ public class QueryExpressionParserTest
         for (String corners : List.of(ring, "[[4.7,52.3],[4.9,52.4],[5.0,52.3],[4.7,52.3]]"))
             assertThat(condition(polygon("[" + corners + "]")).area().contains(value("{\"lat\": 52.35, \"lon\": 4.85}"))).isTrue();
 
-        assertInvalidFilter("{\"$not\": " + circle + "}", "The operator can't be negated, at path 'filter.$not.a.$geoWithin'");
-        assertInvalidFilter("{\"$nor\": [" + circle + "]}", "The operator can't be negated, at path 'filter.$nor.0.a.$geoWithin'");
+        assertFilter("{\"$nor\": [" + circle + "]}", "{\"$not\":" + circle + '}');
         assertInvalidFilter("{\"_id\": " + circle.substring(5), "The operator is not accepted on _id, at path 'filter._id.$geoWithin'");
         for (String operand : List.of("1", "[4.9, 52.37]", "{}", "{\"circle\": {}, \"box\": {}}"))
             assertInvalidGeoWithin(operand, "Not an object with one of circle, box and polygon, at path 'filter.a.$geoWithin'");
@@ -905,7 +935,7 @@ public class QueryExpressionParserTest
         Filter.Condition condition = condition("{\"a\": {\"$in\": [1, 2]}}");
         assertThatThrownBy(() -> condition.literals().remove(0)).isInstanceOf(UnsupportedOperationException.class);
         assertThatThrownBy(() -> condition.segments().add("x")).isInstanceOf(UnsupportedOperationException.class);
-        assertThatThrownBy(condition::size).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> condition.size(0)).isInstanceOf(IllegalStateException.class);
         Filter.Group group = (Filter.Group) filter("{\"a\": 1, \"b\": 1}");
         assertThatThrownBy(() -> group.members().clear()).isInstanceOf(UnsupportedOperationException.class);
         assertThat(condition("{\"a\": {\"$exists\": true}}").literals()).isEmpty();

@@ -64,10 +64,18 @@ final class FilterPrinter
                 return print(condition, "$exists", "true");
             case NOT_EXISTS:
                 return print(condition, "$exists", "false");
+            case NULL:
+                return print(condition, "$null", "true");
+            case NOT_NULL:
+                return print(condition, "$null", "false");
+            case HAS_VALUE:
+                return print(condition, "$hasValue", "true");
+            case NOT_HAS_VALUE:
+                return print(condition, "$hasValue", "false");
             case SIZE:
-                return print(condition, "$size", Long.toString(condition.size()));
+                return print(condition, "$size", condition.ranges().isEmpty() ? Long.toString(condition.size(0)) : ranges(condition));
             case NOT_SIZE:
-                return "{\"$not\":" + print(condition, "$size", Long.toString(condition.size())) + '}';
+                return "{\"$not\":" + print(condition, "$size", condition.ranges().isEmpty() ? Long.toString(condition.size(0)) : ranges(condition)) + '}';
             case IN:
                 return print(condition, "$in", list(condition));
             case NOT_IN:
@@ -89,11 +97,13 @@ final class FilterPrinter
             case NOT_REGEXP:
                 return "{\"$not\":" + print(condition, "$regexp", print(condition.literals().get(0))) + '}';
             case ELEM_MATCH:
-                return print(condition, "$elemMatch", ranges(condition));
+                return print(condition, "$elemMatch", element(condition));
             case NOT_ELEM_MATCH:
-                return "{\"$not\":" + print(condition, "$elemMatch", ranges(condition)) + '}';
+                return "{\"$not\":" + print(condition, "$elemMatch", element(condition)) + '}';
             case GEO_WITHIN:
                 return print(condition, "$geoWithin", print(condition.literals().get(0)));
+            case NOT_GEO_WITHIN:
+                return "{\"$not\":" + print(condition, "$geoWithin", print(condition.literals().get(0))) + '}';
             default:
                 String operator = '$' + condition.operator().name().toLowerCase();
                 return print(condition, operator, print(condition.literals().get(0)));
@@ -103,6 +113,11 @@ final class FilterPrinter
     private static String print(Filter.Condition condition, String operator, String operand)
     {
         return '{' + string(condition.path()) + ":{\"" + operator + "\":" + operand + "}}";
+    }
+
+    private static String element(Filter.Condition condition)
+    {
+        return condition.ranges().isEmpty() ? "{\"$in\":" + list(condition) + '}' : ranges(condition);
     }
 
     private static String ranges(Filter.Condition condition)

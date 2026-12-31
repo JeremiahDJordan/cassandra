@@ -227,13 +227,17 @@ public final class ExpensiveSearch extends InvalidRequestException
                 Filter.Condition condition = (Filter.Condition) filter;
                 if (condition.operator().isPattern())
                     causes.add(patternOperator(condition), ofPattern(condition, index.hasPatternPath(condition.path())));
-                else if (condition.operator() == Operator.ELEM_MATCH || condition.operator() == Operator.NOT_ELEM_MATCH)
+                else if ((condition.operator() == Operator.SIZE || condition.operator() == Operator.NOT_SIZE) && !condition.ranges().isEmpty())
+                    causes.add("$size", String.format("The arrays with a length in the range of the $size at %s may be too many. Make the range narrower", EscapedPaths.quote(condition.path())));
+                else if ((condition.operator() == Operator.ELEM_MATCH || condition.operator() == Operator.NOT_ELEM_MATCH) && !condition.ranges().isEmpty())
                     causes.add("$elemMatch", String.format("The arrays with an element in the range of the $elemMatch at %s may be too many. Make the range narrower",
                                                            EscapedPaths.quote(condition.path())));
                 else if (condition.operator() == Operator.GEO_WITHIN)
                     causes.add("$geoWithin", String.format("The area of the $geoWithin at %s may be too wide, as the points at the same latitudes and longitudes " +
                                                            "count too. Make it smaller. A document with an array there is read for any area, " +
                                                            "unless another condition excludes it", EscapedPaths.quote(condition.path())));
+                else if (condition.operator() == Operator.NOT_GEO_WITHIN)
+                    causes.add("$geoWithin", "To know that a document has no point in the area of the $geoWithin at " + EscapedPaths.quote(condition.path()) + ", it has to be read");
                 break;
             default:
         }

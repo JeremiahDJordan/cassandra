@@ -61,8 +61,6 @@ public final class RandomJsonTable
     private final Set<Long> lateTimestamps = new HashSet<>();
     /** Objects and arrays of the last documents. */
     private final List<Container> containers = new ArrayList<>();
-    /** Whether an odd number of {@code $not} is around the part of the filter that is being made. */
-    private boolean isNegated;
 
     private static final class Container
     {
@@ -437,10 +435,7 @@ public final class RandomJsonTable
         switch (random.nextInt(4))
         {
             case 0:
-                isNegated = !isNegated;
-                String negated = "{\"$not\": " + filter(depth - 1) + '}';
-                isNegated = !isNegated;
-                return negated;
+                return "{\"$not\": " + filter(depth - 1) + '}';
             case 1:
                 return "{\"$or\": [" + filter(depth - 1) + ", " + filter(depth - 1) + "]}";
             default:
@@ -459,8 +454,7 @@ public final class RandomJsonTable
         switch (random.nextInt(16))
         {
             case 14:
-                String within = "\"place\": {\"$geoWithin\": " + geoWithin() + '}';
-                return isNegated ? "\"$not\": {" + within + '}' : within;
+                return "\"place\": {\"$geoWithin\": " + geoWithin() + '}';
             case 11:
                 return "\"" + textPath() + "\": " + pattern();
             case 12:
@@ -478,14 +472,16 @@ public final class RandomJsonTable
                 return "\"name.first\": " + comparison(() -> quote(word()));
             case 4:
                 return "\"tags\": " + (random.nextBoolean() ? quote(word())
-                                                            : random.nextBoolean() ? "{\"$size\": " + random.nextInt(4) + '}'
+                                                            : random.nextBoolean() ? "{\"$size\": " + (random.nextBoolean() ? "" + random.nextInt(4) : "{\"$gte\": " + random.nextInt(3) + ", \"$lt\": " + (2 + random.nextInt(3)) + '}') + '}'
                                                                                    : "{\"$all\": [" + quote(word()) + ", " + quote(word()) + "]}");
             case 15:
+                if (random.nextInt(3) == 0)
+                    return "\"tags\": {\"$elemMatch\": {\"$in\": [" + quote(word()) + ", " + quote(word()) + "]}}";
                 return "\"tags\": {\"$elemMatch\": {\"$gte\": " + quote(word()) + (random.nextBoolean() ? "" : ", \"$lte\": " + quote(word())) + "}}";
             case 5:
                 return "\"stock\": " + comparison(this::stock);
             case 6:
-                return "\"x" + random.nextInt(20) + "\": {\"$exists\": " + random.nextBoolean() + '}';
+                return '"' + (random.nextBoolean() ? "x" + random.nextInt(20) : anyOf("price", "tags", "name", "stock")) + "\": {\"" + anyOf("$exists", "$null", "$hasValue") + "\": " + random.nextBoolean() + '}';
             case 7:
             case 8:
             case 9:
@@ -493,6 +489,11 @@ public final class RandomJsonTable
             default:
                 return random.nextBoolean() ? "\"price\": null" : "\"open\": {\"$ne\": " + random.nextBoolean() + '}';
         }
+    }
+
+    private String anyOf(String... values)
+    {
+        return values[random.nextInt(values.length)];
     }
 
     private String textPath()

@@ -80,6 +80,8 @@ public final class QueryExpressionParser
                                                                          Map.entry("$nin", Operator.NOT_IN),
                                                                          Map.entry("$all", Operator.ALL),
                                                                          Map.entry("$exists", Operator.EXISTS),
+                                                                         Map.entry("$null", Operator.NULL),
+                                                                         Map.entry("$hasValue", Operator.HAS_VALUE),
                                                                          Map.entry("$size", Operator.SIZE),
                                                                          Map.entry("$elemMatch", Operator.ELEM_MATCH),
                                                                          Map.entry(LIKE, Operator.LIKE),
@@ -579,14 +581,16 @@ public final class QueryExpressionParser
         return new Field(name, segments, isId, isReserved);
     }
 
-    private Filter parseExists(Field field, JsonValue value, ValuePath position, boolean isNegated)
+    /**
+     * @param operator one that has a boolean as its operand
+     */
+    private Filter parsePresence(Field field, Operator operator, JsonValue value, ValuePath position, boolean isNegated)
     throws InvalidExpressionException
     {
-        boolean exists = booleanValue(value, position) != isNegated;
+        boolean isTrue = booleanValue(value, position) != isNegated;
         if (field.isId)
-            return exists ? Filter.EVERY_DOCUMENT : Filter.NOTHING;
-        return new Filter.Condition(field.path, field.segments, exists ? Operator.EXISTS : Operator.NOT_EXISTS,
-                                    Collections.emptyList());
+            return isTrue == (operator != Operator.NULL) ? Filter.EVERY_DOCUMENT : Filter.NOTHING;
+        return new Filter.Condition(field.path, field.segments, isTrue ? operator : operator.negation(), Collections.emptyList());
     }
 
     /**
@@ -597,10 +601,12 @@ public final class QueryExpressionParser
     {
         countProperty(position);
         if (operator == Operator.EXISTS)
-            return parseExists(field, value, position, isNegated);
+            return parsePresence(field, operator, value, position, isNegated);
         if (field.hasOnlyExistence)
             throw InvalidExpressionException.at(position, "Only $exists is accepted on this path");
-        if (field.isId && (operator.isPattern() || operator == Operator.GEO_WITHIN || operator == Operator.ELEM_MATCH))
+        if (operator == Operator.NULL || operator == Operator.HAS_VALUE)
+            return parsePresence(field, operator, value, position, isNegated);
+        if (field.isId && (operator.isPattern() || operator == Operator.GEO_WITHIN || operator == Operator.ELEM_MATCH || operator == Operator.SIZE))
             throw InvalidExpressionException.at(position, "The operator is not accepted on " + SpecialNames.ID);
 
         List<JsonValue> literals;
@@ -612,6 +618,8 @@ public final class QueryExpressionParser
                 literals = parseList(field, value, position);
                 break;
             case SIZE:
+                if (value.kind() == Kind.OBJECT)
+                    return rangeCondition(field, isNegated ? Operator.NOT_SIZE : Operator.SIZE, (ObjectValue) value, position);
                 integerValue(value, position);
                 literals = Collections.singletonList(value);
                 break;
@@ -624,10 +632,8 @@ public final class QueryExpressionParser
             case REGEXP:
                 return patternCondition(field, isNegated ? Operator.NOT_REGEXP : Operator.REGEXP, value, PatternOperands.regexp(value, position), position);
             case GEO_WITHIN:
-                if (isNegated)
-                    throw InvalidExpressionException.at(position, "The operator can't be negated");
                 checkLiteral(field, value, position);
-                return new Filter.Condition(field.path, field.segments, operator, Collections.singletonList(value), null, GeoOperands.within(value, position));
+                return new Filter.Condition(field.path, field.segments, isNegated ? Operator.NOT_GEO_WITHIN : operator, Collections.singletonList(value), null, GeoOperands.within(value, position));
             default:
                 checkLiteral(field, value, position);
                 if (operator.isRange() && !isOrdered(value))
@@ -636,7 +642,7 @@ public final class QueryExpressionParser
         }
         if (operator == Operator.ALL && literals.isEmpty())
             throw InvalidExpressionException.at(position, "Empty list");
-        if (field.isId && (operator == Operator.ALL || operator == Operator.SIZE))
+        if (field.isId && operator == Operator.ALL)
             throw InvalidExpressionException.at(position, "The operator is not accepted on " + SpecialNames.ID);
 
         Operator result = isNegated ? operator.negation() : operator;
@@ -658,13 +664,40 @@ public final class QueryExpressionParser
     }
 
     /**
-     * One element is in all of the ranges, unlike with conditions of their own.
+     * An element is equal to a value, which one outside of an array isn't.
      */
     private Filter elementCondition(Field field, Operator operator, JsonValue operand, ValuePath position) throws InvalidExpressionException
     {
         if (operand.kind() != Kind.OBJECT || ((ObjectValue) operand).size() == 0)
-            throw InvalidExpressionException.at(position, "Not an object with a range");
+            throw InvalidExpressionException.at(position, "Not an object with a condition");
         ObjectValue members = (ObjectValue) operand;
+        Operator equality = OPERATORS.get(members.name(0));
+        if (members.size() > 1 || equality != Operator.EQ && equality != Operator.IN)
+            return rangeCondition(field, operator, members, position);
+
+        JsonValue wanted = members.value(0);
+        ValuePath member = position.member(members.name(0));
+        List<JsonValue> literals;
+        if (equality == Operator.IN)
+            literals = parseList(field, wanted, member);
+        else
+        {
+            checkLiteral(field, wanted, member);
+            literals = Collections.singletonList(wanted);
+        }
+        if (literals.isEmpty())
+            return operator == Operator.ELEM_MATCH ? Filter.NOTHING : Filter.EVERY_DOCUMENT;
+        return new Filter.Condition(field.path, field.segments, operator, inDocuments(field, literals, true, member));
+    }
+
+    /**
+     * One element, or the length of the array, is in all of the ranges, unlike with conditions of their own.
+     */
+    private Filter rangeCondition(Field field, Operator operator, ObjectValue members, ValuePath position) throws InvalidExpressionException
+    {
+        boolean isOfLength = operator == Operator.SIZE || operator == Operator.NOT_SIZE;
+        if (members.size() == 0)
+            throw InvalidExpressionException.at(position, "Not an object with a condition");
         List<Operator> ranges = new ArrayList<>(2);
         List<JsonValue> bounds = new ArrayList<>(2);
         for (int i = 0; i < members.size(); i++)
@@ -672,12 +705,18 @@ public final class QueryExpressionParser
             ValuePath member = position.member(members.name(i));
             Operator range = OPERATORS.get(members.name(i));
             if (range == null || !range.isRange())
-                throw unsupported("other conditions on an element than $gt, $gte, $lt and $lte", member);
+                throw unsupported(isOfLength ? "other conditions on a length than a number or $gt, $gte, $lt and $lte"
+                                             : "other conditions on an element than one $eq or $in or a range of $gt, $gte, $lt and $lte", member);
             JsonValue bound = members.value(i);
-            checkLiteral(field, bound, member);
-            bound = inDocuments(field, bound, true, member);
-            if (!isOrdered(bound))
-                throw InvalidExpressionException.at(member, "Not a value with an order");
+            if (isOfLength)
+                integerValue(bound, member);
+            else
+            {
+                checkLiteral(field, bound, member);
+                bound = inDocuments(field, bound, true, member);
+                if (!isOrdered(bound))
+                    throw InvalidExpressionException.at(member, "Not a value with an order");
+            }
             for (int other = 0; other < bounds.size(); other++)
             {
                 if (ranges.get(other).isLowerBound() == range.isLowerBound())

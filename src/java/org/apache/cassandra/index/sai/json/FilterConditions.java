@@ -63,7 +63,7 @@ final class FilterConditions
     }
 
     /**
-     * @param cut gets the conditions on strings that are longer than their keys, {@code null} if the caller doesn't need them
+     * @param cut gets the conditions that find the rows about which only the documents tell, as with strings that are longer than their keys, {@code null} if the caller doesn't need them
      */
     FilterConditions(Filter filter, Set<String> patternPaths, SearchLimit work, @Nullable List<SegmentCondition> cut)
     {
@@ -265,17 +265,34 @@ final class FilterConditions
             case NOT_EXISTS:
                 conditions.add(SegmentCondition.not(SegmentCondition.exists(path)));
                 break;
+            case NULL:
+                conditions.add(SegmentCondition.isNull(path));
+                break;
+            case NOT_NULL:
+                conditions.add(SegmentCondition.not(SegmentCondition.isNull(path)));
+                break;
+            case HAS_VALUE:
+                conditions.add(SegmentCondition.exists(path));
+                conditions.add(SegmentCondition.not(SegmentCondition.isEmpty(path)));
+                leaveContainers(path);
+                break;
+            case NOT_HAS_VALUE:
+                List<SegmentCondition> without = new ArrayList<>(List.of(SegmentCondition.not(SegmentCondition.exists(path)), SegmentCondition.isEmpty(path)));
+                if (leaveContainers(path))
+                    without.add(SegmentCondition.isAnyContainer(path));
+                conditions.add(SegmentCondition.union(without));
+                break;
             case SIZE:
-                conditions.add(hasLength(condition));
+                conditions.add(hasLength(condition, work));
                 break;
             case NOT_SIZE:
-                conditions.add(SegmentCondition.not(hasLength(condition)));
+                conditions.add(SegmentCondition.not(hasLength(condition, work)));
                 break;
             case ELEM_MATCH:
-                conditions.add(elementInRange(condition, work, cut));
+                conditions.add(element(condition, work, cut));
                 break;
             case NOT_ELEM_MATCH:
-                addNegation(doubtful -> elementInRange(condition, work, doubtful), conditions);
+                addNegation(doubtful -> element(condition, work, doubtful), conditions);
                 break;
             case LIKE:
             case FUZZY:
@@ -289,6 +306,7 @@ final class FilterConditions
             case NOT_LIKE:
             case NOT_FUZZY:
             case NOT_REGEXP:
+            case NOT_GEO_WITHIN:
                 isComplete = false;
                 break;
             default:
@@ -336,14 +354,50 @@ final class FilterConditions
         return members.size() == 1 ? members.get(0) : SegmentCondition.union(members);
     }
 
-    private static SegmentCondition hasLength(Filter.Condition condition)
+    /**
+     * Only the documents tell whether an object or an array at the path has a value in it.
+     *
+     * @return whether the conditions have to find them
+     */
+    private boolean leaveContainers(String path)
     {
-        // no array is longer than the greatest int
-        return SegmentCondition.hasLength(condition.path(), (int) Math.min(condition.size(), Integer.MAX_VALUE));
+        if (cut == null)
+            isComplete = false;
+        else
+            cut.add(SegmentCondition.isAnyContainer(path));
+        return cut == null;
     }
 
-    private static SegmentCondition elementInRange(Filter.Condition condition, SearchLimit work, @Nullable List<SegmentCondition> cut)
+    private static SegmentCondition hasLength(Filter.Condition condition, SearchLimit work)
     {
+        if (condition.ranges().isEmpty())
+            return SegmentCondition.hasLength(condition.path(), length(condition.size(0)));
+        int from = 0;
+        int to = Integer.MAX_VALUE;
+        for (int i = 0; i < condition.ranges().size(); i++)
+        {
+            Operator operator = condition.ranges().get(i);
+            int bound = length(condition.size(i));
+            if (operator.isLowerBound())
+                from = operator == Operator.GTE ? bound : length(bound + 1L);
+            else
+                to = operator == Operator.LT ? bound : length(bound + 1L);
+        }
+        return SegmentCondition.hasLength(condition.path(), from, Math.max(from, to), work);
+    }
+
+    /**
+     * No array is as long as the greatest int.
+     */
+    private static int length(long size)
+    {
+        return (int) Math.min(size, Integer.MAX_VALUE);
+    }
+
+    private static SegmentCondition element(Filter.Condition condition, SearchLimit work, @Nullable List<SegmentCondition> cut)
+    {
+        if (condition.ranges().isEmpty())
+            return SegmentCondition.hasElement(condition.path(), condition.literals(), work, cut);
         JsonValue from = null;
         JsonValue to = null;
         boolean includesFrom = false;

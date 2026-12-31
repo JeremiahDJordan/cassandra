@@ -785,7 +785,7 @@ public class RandomMatcherTest
             }
 
             String[] operators = { "$eq", "$ne", "$in", "$nin", "$exists", "$gt", "$gte", "$lt", "$lte", "$all",
-                                   "$size", "$like", "$like", "$fuzzy", "$regexp", "$elemMatch" };
+                                   "$size", "$like", "$like", "$fuzzy", "$regexp", "$elemMatch", "$null", "$hasValue" };
             int choices = path != null ? operators.length : keyType.isOrdered() ? 9 : 5;
             List<Node> members = new ArrayList<>();
             List<String> texts = new ArrayList<>();
@@ -808,6 +808,8 @@ public class RandomMatcherTest
             switch (operator)
             {
                 case "$exists":
+                case "$null":
+                case "$hasValue":
                     boolean exists = random.nextBoolean();
                     literals.add(exists);
                     return Boolean.toString(exists);
@@ -819,13 +821,17 @@ public class RandomMatcherTest
                     literals.add(pattern);
                     return '"' + pattern + '"';
                 case "$elemMatch":
-                    String range = List.of("$gt", "$gte", "$lt", "$lte").get(random.nextInt(4));
+                    String range = List.of("$gt", "$gte", "$lt", "$lte", "$eq").get(random.nextInt(5));
                     literals.add(range);
-                    return "{\"" + range + "\":" + literal(random, true, keyType, literals) + '}';
+                    return "{\"" + range + "\":" + literal(random, !range.equals("$eq"), keyType, literals) + '}';
                 case "$size":
                     long size = SIZES[random.nextInt(SIZES.length)];
                     literals.add(size);
-                    return size + ".0";
+                    if (random.nextBoolean())
+                        return size + ".0";
+                    String bound = List.of("$gt", "$gte", "$lt", "$lte").get(random.nextInt(4));
+                    literals.add(bound);
+                    return "{\"" + bound + "\":" + size + '}';
                 case "$in":
                 case "$nin":
                 case "$all":
@@ -929,6 +935,10 @@ public class RandomMatcherTest
         {
             if (operator.equals("$exists"))
                 return (value != null) == (Boolean) literals.get(0);
+            if (operator.equals("$null"))
+                return (value == Null.NULL) == (Boolean) literals.get(0);
+            if (operator.equals("$hasValue"))
+                return hasValue(value) == (Boolean) literals.get(0);
             if (value == null)
                 return false;
             if (value instanceof Key)
@@ -969,12 +979,29 @@ public class RandomMatcherTest
                 case "$regexp":
                     return hasText(value, text -> Pattern.compile((String) literals.get(0), Pattern.DOTALL).matcher(new String(text, 0, text.length)).matches());
                 case "$elemMatch":
+                    if (literals.get(0).equals("$eq"))
+                        return hasElement(value, literals.get(1), maxLength);
                     return value instanceof List && ((List<?>) value).stream().anyMatch(element -> RandomMatcherTest.isInRange((String) literals.get(0), element, literals.get(1), maxLength));
                 case "$size":
-                    return value instanceof List && ((List<?>) value).size() == (Long) literals.get(0);
+                    if (!(value instanceof List))
+                        return false;
+                    int order = Long.compare(((List<?>) value).size(), (Long) literals.get(0));
+                    if (literals.size() == 1)
+                        return order == 0;
+                    String bound = (String) literals.get(1);
+                    return order == 0 ? bound.endsWith("e") : order > 0 == bound.startsWith("$g");
                 default:
                     throw new AssertionError(operator);
             }
+        }
+
+        private static boolean hasValue(Object value)
+        {
+            if (value instanceof Map)
+                return ((Map<?, ?>) value).values().stream().anyMatch(Node::hasValue);
+            if (value instanceof List)
+                return ((List<?>) value).stream().anyMatch(Node::hasValue);
+            return value != null && value != Null.NULL;
         }
 
         private static boolean hasText(Object value, Predicate<int[]> test)

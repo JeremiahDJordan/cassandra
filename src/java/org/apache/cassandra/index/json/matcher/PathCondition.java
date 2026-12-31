@@ -16,7 +16,9 @@
 
 package org.apache.cassandra.index.json.matcher;
 
+import java.util.ArrayDeque;
 import java.util.Arrays;
+import java.util.Deque;
 import java.util.List;
 import javax.annotation.Nullable;
 
@@ -43,7 +45,6 @@ final class PathCondition
     /** Sorted, each once. */
     private final JsonValue[] literals;
     private final boolean hasScalar;
-    private final long size;
     /** {@code null} unless the operator has one. */
     @Nullable
     private final StringPattern pattern;
@@ -62,10 +63,9 @@ final class PathCondition
             hasScalar |= !literal.isContainer();
         this.hasScalar = hasScalar;
         pattern = operator.isPattern() ? condition.pattern() : null;
-        area = operator == Operator.GEO_WITHIN ? condition.area() : null;
+        area = operator == Operator.GEO_WITHIN || operator == Operator.NOT_GEO_WITHIN ? condition.area() : null;
         ranges = condition.ranges();
         bounds = condition.literals();
-        size = operator == Operator.SIZE || operator == Operator.NOT_SIZE ? condition.size() : -1;
     }
 
     private static JsonValue[] sortedOnce(List<JsonValue> literals)
@@ -115,14 +115,22 @@ final class PathCondition
                 return value != null;
             case NOT_EXISTS:
                 return value == null;
+            case NULL:
+                return value != null && value.kind() == JsonValue.Kind.NULL;
+            case NOT_NULL:
+                return value == null || value.kind() != JsonValue.Kind.NULL;
+            case HAS_VALUE:
+                return hasValue(value);
+            case NOT_HAS_VALUE:
+                return !hasValue(value);
             case SIZE:
                 return hasSize(value);
             case NOT_SIZE:
                 return !hasSize(value);
             case ELEM_MATCH:
-                return hasElementInRanges(value);
+                return hasElement(value);
             case NOT_ELEM_MATCH:
-                return !hasElementInRanges(value);
+                return !hasElement(value);
             case LIKE:
             case FUZZY:
             case REGEXP:
@@ -133,6 +141,8 @@ final class PathCondition
                 return !matchesPattern(value);
             case GEO_WITHIN:
                 return isInArea(value);
+            case NOT_GEO_WITHIN:
+                return !isInArea(value);
             default:
                 throw new IllegalStateException("Unknown operator " + operator);
         }
@@ -223,17 +233,41 @@ final class PathCondition
         return Arrays.binarySearch(literals, value, ValueOrder::compare);
     }
 
-    private boolean hasElementInRanges(@Nullable JsonValue value)
+    /**
+     * @return whether the value is something other than null, or has such a value in it
+     */
+    private static boolean hasValue(@Nullable JsonValue value)
+    {
+        if (value == null || !value.isContainer())
+            return value != null && value.kind() != JsonValue.Kind.NULL;
+        Deque<JsonValue> containers = new ArrayDeque<>();
+        containers.add(value);
+        while (!containers.isEmpty())
+        {
+            JsonValue container = containers.poll();
+            for (int i = 0; i < container.size(); i++)
+            {
+                JsonValue member = container.kind() == JsonValue.Kind.ARRAY ? ((ArrayValue) container).element(i) : ((ObjectValue) container).value(i);
+                if (member.isContainer())
+                    containers.add(member);
+                else if (member.kind() != JsonValue.Kind.NULL)
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean hasElement(@Nullable JsonValue value)
     {
         if (value == null || value.kind() != JsonValue.Kind.ARRAY)
             return false;
         ArrayValue array = (ArrayValue) value;
         for (int i = 0; i < array.size(); i++)
         {
-            boolean isInAll = true;
-            for (int range = 0; range < ranges.size() && isInAll; range++)
-                isInAll = isInRange(array.element(i), ranges.get(range), bounds.get(range));
-            if (isInAll)
+            boolean isWanted = !ranges.isEmpty() || find(array.element(i)) >= 0;
+            for (int range = 0; range < ranges.size() && isWanted; range++)
+                isWanted = isInRange(array.element(i), ranges.get(range), bounds.get(range));
+            if (isWanted)
                 return true;
         }
         return false;
@@ -270,6 +304,20 @@ final class PathCondition
 
     private boolean hasSize(@Nullable JsonValue value)
     {
-        return value != null && value.kind() == JsonValue.Kind.ARRAY && value.size() == size;
+        if (value == null || value.kind() != JsonValue.Kind.ARRAY)
+            return false;
+        if (ranges.isEmpty())
+            return compareSize(value, bounds.get(0)) == 0;
+        for (int range = 0; range < ranges.size(); range++)
+        {
+            if (!accepts(ranges.get(range), compareSize(value, bounds.get(range))))
+                return false;
+        }
+        return true;
+    }
+
+    private static int compareSize(JsonValue array, JsonValue size)
+    {
+        return Long.compare(array.size(), (Long) ((NumberValue) size).canonical());
     }
 }

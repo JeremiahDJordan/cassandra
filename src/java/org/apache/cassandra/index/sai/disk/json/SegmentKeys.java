@@ -60,8 +60,10 @@ public final class SegmentKeys
     /** Of a string in a key. Longer strings with the same start have the same key, so the document has to be looked at. */
     public static final int MAX_STRING_BYTES = 128;
 
-    /** The first byte of the typed value of a string, and of an array. */
+    /** The first byte of the typed value of a null, a string, an object and an array. */
+    static final byte NULL = Encodings.SORT_NULL;
     static final byte STRING = 0x28;
+    static final byte OBJECT = 0x30;
     static final byte ARRAY = 0x38;
 
     /** Of the hash of an object or an array in another array. The document has to be looked at after a match anyway. */
@@ -135,11 +137,12 @@ public final class SegmentKeys
     }
 
     /**
-     * @return whether longer strings can have the same typed value
+     * @return whether longer strings, or other containers in an array, can have the same typed value
      */
     public static boolean isCut(byte[] typedValue)
     {
-        return typedValue.length == 1 + MAX_STRING_BYTES && typedValue[0] == STRING;
+        return typedValue.length == 1 + MAX_STRING_BYTES && typedValue[0] == STRING
+               || typedValue.length == 1 + ELEMENT_HASH_BYTES && TypedValueEncoder.isContainerHash(typedValue);
     }
 
     static byte[] length(int length)

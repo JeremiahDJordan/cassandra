@@ -52,7 +52,7 @@ public final class SegmentCondition
         ANY_OF, RANGE, EXISTS,
         /** A string at the path, or an element of the array there, matches {@link #pattern}. */
         PATTERN,
-        /** An element of the array at the path has a key {@link #from} one bound {@link #to} the other. */
+        /** An element of the array at the path, or its length, has a key {@link #from} one bound {@link #to} the other. */
         ELEMENT_IN_RANGE,
         /** At least one of the {@link #members} matches. */
         UNION,
@@ -393,14 +393,30 @@ public final class SegmentCondition
     /** When cut is given, the caller reads all the rows of those keys separately. */
     public static SegmentCondition anyOf(String path, List<JsonValue> values, @Nullable SearchLimit work, @Nullable List<SegmentCondition> cut)
     {
+        // the keys of the values come before those of the elements
+        return anyOf(path, values, new byte[]{ SegmentKeys.VALUE, SegmentKeys.ELEMENT }, work, cut);
+    }
+
+    /**
+     * An element of the array at the path equals one of the values.
+     */
+    public static SegmentCondition hasElement(String path, List<JsonValue> values, @Nullable SearchLimit work, @Nullable List<SegmentCondition> cut)
+    {
+        SegmentCondition condition = anyOf(path, values, new byte[]{ SegmentKeys.ELEMENT }, work, cut);
+        for (JsonValue value : values)
+            condition.needsWholeValue |= value.isContainer();
+        return condition;
+    }
+
+    private static SegmentCondition anyOf(String path, List<JsonValue> values, byte[] keyKinds, @Nullable SearchLimit work, @Nullable List<SegmentCondition> cut)
+    {
         SegmentCondition condition = new SegmentCondition(Kind.ANY_OF, path, work);
         List<byte[]> typedValues = new ArrayList<>(values.size());
         for (JsonValue value : values)
-            typedValues.add(SegmentKeys.typedValue(value));
+            typedValues.add(SegmentKeys.elementValue(value));
         typedValues.sort(Arrays::compareUnsigned);
         SegmentCondition doubtful = null;
-        // the keys of the values come before those of the elements
-        for (byte keyKind : new byte[]{ SegmentKeys.VALUE, SegmentKeys.ELEMENT })
+        for (byte keyKind : keyKinds)
         {
             for (int i = 0; i < typedValues.size(); i++)
             {
@@ -434,6 +450,39 @@ public final class SegmentCondition
         }
         SegmentCondition condition = new SegmentCondition(Kind.ANY_OF, prefix, null, null, List.of());
         condition.keys.add(SegmentKeys.key(prefix, value));
+        return condition;
+    }
+
+    /**
+     * The value at the path is null, whatever the elements of an array are.
+     */
+    public static SegmentCondition isNull(String path)
+    {
+        SegmentCondition condition = new SegmentCondition(Kind.ANY_OF, path);
+        condition.addKey(path, SegmentKeys.VALUE, new byte[]{ SegmentKeys.NULL });
+        return condition;
+    }
+
+    /**
+     * The value at the path is null, or an object or an array without members.
+     */
+    public static SegmentCondition isEmpty(String path)
+    {
+        SegmentCondition condition = isNull(path);
+        condition.addKey(path, SegmentKeys.LENGTH, SegmentKeys.length(0));
+        condition.addKey(path, SegmentKeys.EMPTY, new byte[0]);
+        condition.needsWholeValue = true;
+        return condition;
+    }
+
+    /**
+     * An object or an array is at the path.
+     */
+    public static SegmentCondition isAnyContainer(String path)
+    {
+        SegmentCondition condition = new SegmentCondition(Kind.ANY_OF, path);
+        condition.addKey(path, SegmentKeys.VALUE, new byte[]{ SegmentKeys.OBJECT });
+        condition.addKey(path, SegmentKeys.VALUE, new byte[]{ SegmentKeys.ARRAY });
         return condition;
     }
 
@@ -537,6 +586,22 @@ public final class SegmentCondition
     {
         SegmentCondition condition = new SegmentCondition(Kind.ANY_OF, path);
         condition.addKey(path, SegmentKeys.LENGTH, SegmentKeys.length(length));
+        condition.needsWholeValue = true;
+        return condition;
+    }
+
+    /**
+     * An array with a length from one number to before the other is at the path.
+     */
+    public static SegmentCondition hasLength(String path, int from, int to, SearchLimit work)
+    {
+        SegmentCondition condition = new SegmentCondition(Kind.ELEMENT_IN_RANGE,
+                                                          SegmentKeys.prefix(path, SegmentKeys.VALUE),
+                                                          SegmentKeys.key(path, SegmentKeys.LENGTH, SegmentKeys.length(from)),
+                                                          SegmentKeys.key(path, SegmentKeys.LENGTH, SegmentKeys.length(to)),
+                                                          null,
+                                                          work,
+                                                          Collections.emptyList());
         condition.needsWholeValue = true;
         return condition;
     }

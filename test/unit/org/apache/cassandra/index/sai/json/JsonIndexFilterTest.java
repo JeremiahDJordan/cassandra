@@ -120,7 +120,7 @@ public class JsonIndexFilterTest extends JsonCQLTester
     /** The paths for sorting, words, patterns and two other paths, one of them nested. */
     private static final List<String> PATHS = List.of("price", "title", "sku", "a", "b.c");
     private static final List<String> REFERENCE_PATHS = List.of("sku", "b.c");
-    private static final List<String> VALUES = List.of("3", "3.5", "-7", "100", "true", "null", "{\"$date\": 1700000000000}",
+    private static final List<String> VALUES = List.of("[null, {}]", "3", "3.5", "-7", "100", "true", "null", "{\"$date\": 1700000000000}",
                                                        ReferenceExample.FIRST_UUID, ReferenceExample.UUID, ReferenceExample.UUID_TEXT,
                                                        ReferenceExample.FIRST_OBJECT_ID, ReferenceExample.OBJECT_ID, ReferenceExample.OBJECT_ID_TEXT,
                                                        ReferenceExample.ARRAY,
@@ -233,13 +233,18 @@ public class JsonIndexFilterTest extends JsonCQLTester
                 return List.of("[3, \"red\"]", "[{\"x\": 1}]");
             case EXISTS:
             case NOT_EXISTS:
+            case NULL:
+            case NOT_NULL:
+            case HAS_VALUE:
+            case NOT_HAS_VALUE:
                 return List.of("true");
             case SIZE:
             case NOT_SIZE:
-                return List.of("0", "2");
+                return List.of("0", "2", "{\"$gte\": 1}", "{\"$gt\": 0, \"$lte\": 2}", "{\"$lt\": 0}", "{\"$gt\": 4294967296}", "{\"$lt\": 4294967296}");
             case ELEM_MATCH:
             case NOT_ELEM_MATCH:
-                return List.of("{\"$gte\": 3, \"$lt\": 50}", "{\"$gt\": 3, \"$lte\": 3.5}", "{\"$lte\": \"MX-4410-B\"}", "{\"$gt\": \"blue\"}", "{\"$gte\": true}", "{\"$gt\": 50, \"$lt\": 3}", "{\"$gt\": \"" + "x".repeat(150) + "b\"}", "{\"$gt\": \"w\", \"$lte\": \"" + "x".repeat(150) + "b\"}");
+                return List.of("{\"$eq\": 3}", "{\"$eq\": null}", "{\"$eq\": {\"x\": 1}}", "{\"$in\": [\"red\", [3], []]}", "{\"$eq\": \"" + "x".repeat(150) + "b\"}",
+                               "{\"$gte\": 3, \"$lt\": 50}", "{\"$gt\": 3, \"$lte\": 3.5}", "{\"$lte\": \"MX-4410-B\"}", "{\"$gt\": \"blue\"}", "{\"$gte\": true}", "{\"$gt\": 50, \"$lt\": 3}", "{\"$gt\": \"" + "x".repeat(150) + "b\"}", "{\"$gt\": \"w\", \"$lte\": \"" + "x".repeat(150) + "b\"}");
             case LIKE:
             case NOT_LIKE:
                 return List.of("\"%4410%\"", "\"MX%\"", "\"%-B\"", "\"_ed\"", "\"MX-4410-B\"");
@@ -250,6 +255,7 @@ public class JsonIndexFilterTest extends JsonCQLTester
             case NOT_REGEXP:
                 return List.of("\".*4410.*\"", "\"MX.*\"", "\"(r|b)ed\"", "\"MX-4410-B\"", "\"\"", "\".*\"");
             case GEO_WITHIN:
+            case NOT_GEO_WITHIN:
                 return List.of("{\"circle\": {\"center\": {\"lat\": 52.3, \"lon\": 4.8}, \"radius\": 20000}}",
                                "{\"box\": {\"southwest\": {\"lat\": 0, \"lon\": 170}, \"northeast\": {\"lat\": 90, \"lon\": 10}}}");
             default:
@@ -269,17 +275,22 @@ public class JsonIndexFilterTest extends JsonCQLTester
             case NOT_LTE:
             case NOT_ALL:
             case NOT_EXISTS:
+            case NOT_NULL:
+            case NOT_HAS_VALUE:
             case NOT_SIZE:
             case NOT_LIKE:
             case NOT_FUZZY:
             case NOT_REGEXP:
             case NOT_ELEM_MATCH:
+            case NOT_GEO_WITHIN:
                 // only under a $not
                 return name(operator.negation());
             case ELEM_MATCH:
                 return "$elemMatch";
             case GEO_WITHIN:
                 return "$geoWithin";
+            case HAS_VALUE:
+                return "$hasValue";
             default:
                 return '$' + operator.name().toLowerCase();
         }

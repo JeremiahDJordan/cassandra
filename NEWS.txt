@@ -1052,6 +1052,11 @@ New features
       CountedFromLists and CountedByReading record the two paths. Tracing shows why a count read rows.
     - $elemMatch in the filter of a query on a JSON index finds the documents with an array that has an element in a range,
       such as {"sizes": {"$elemMatch": {"$gte": 38, "$lt": 41}}}. $gt and the others by themselves don't look at elements.
+      With one "$eq" or "$in" in it, it finds an element that is equal to a value. Unlike "$eq" by itself, it doesn't find
+      a value that isn't in an array.
+      "$size" also takes a range: {"tags": {"$size": {"$gte": 2, "$lt": 5}}}.
+      {"color": {"$null": true}} finds a null itself, but not an array with a null in it or a missing path.
+      {"color": {"$hasValue": true}} finds what has something other than null: "", 0 and [null, 1], but not {} or [null].
     - $geoWithin in the filter of a query on a JSON index finds the documents with a point in a circle, a box or a
       polygon, its edge included:
         {"location": {"$geoWithin": {"circle": {"center": {"lat": 52.37, "lon": 4.9}, "radius": 2000}}}}
@@ -1064,8 +1069,8 @@ New features
       polygon can't cross it. A polygon can have holes, and about 4,000 corners at most. A point is written as
       {"lat": 52.37, "lon": 4.9} or as GeoJSON, {"type": "Point", "coordinates": [4.9, 52.37]}, with the longitude first,
       in documents and in queries. An array matches if one of its elements is a point in the area. A document with an
-      impossible point, such as one with the latitude 95, is stored, and that point never matches. The operator can't
-      be negated. Any JSON index serves it, without an option. A large area can be too expensive, as the index also
+      impossible point, such as one with the latitude 95, is stored, and that point never matches. Under "$not"
+      each document is read. Any JSON index serves it, without an option. A large area can be too expensive, as the index also
       goes through the points at the same latitudes and longitudes. Documents with an array at the path are read for
       any area, so with many of them another condition is needed.
     - A vector search with a JSON filter uses the storage-attached index on a regular vector<float, n> column.

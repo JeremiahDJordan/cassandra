@@ -148,13 +148,14 @@ public class GeoWithinQueriesTest extends JsonCQLTester
             assertFilter("{\"$or\": [" + within(circle(5, 15, 10)) + ", {\"a\": null}]}", "pair", "geojson", "height", "array", "null");
             assertFilter("{\"$and\": [" + within(circle(5, 15, 10)) + ", " + within(box(40, 0, 60, 20)) + "]}", "array");
             assertFilter("{\"a\": {\"$geoWithin\": " + circle(5, 15, 10) + ", \"$size\": 3}}", "array");
+            assertFilter("{\"$not\": " + within(circle(5, 15, 1e9)) + '}', "impossible", "impossible geojson", "string", "half", "lng", "numbers", "line", "null", "none", "below");
             assertThat(ids("{\"filter\": " + within(box(0, 0, 10, 20)) + ", \"sort\": {\"a.lat\": 1}}", 1)).containsExactlyInAnyOrder("pair", "geojson", "height", "array", "edge", "digits");
             if (i == 0)
                 flush();
             else
                 compact();
         }
-        for (String filter : List.of(within(circle(95, 0, 1)), "{\"$not\": " + within(circle(5, 0, 1)) + '}', "{\"_id\": {\"$geoWithin\": " + circle(5, 0, 1) + "}}"))
+        for (String filter : List.of(within(circle(95, 0, 1)), "{\"_id\": {\"$geoWithin\": " + circle(5, 0, 1) + "}}"))
             assertThatThrownBy(() -> ids("{\"filter\": " + filter + '}', 10)).as(filter).isInstanceOf(InvalidQueryException.class);
     }
 

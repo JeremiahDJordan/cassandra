@@ -189,6 +189,43 @@ public class JsonMatcherTest
         // 2^32 + 1 is not 1
         rejects("{\"a\":{\"$size\":4294967297}}", "{\"a\":[1]}");
         accepts("{\"$not\":{\"a\":{\"$size\":4294967297}}}", "{\"a\":[1]}");
+        accepts("{\"a\":{\"$size\":{\"$gte\":1,\"$lt\":3}}}", "{\"a\":[1]}", "{\"a\":[1,[2,3]]}");
+        String[] others = { "{\"a\":[]}", "{\"a\":[1,2,3]}", "{\"a\":{\"x\":1}}", "{\"a\":2}", "{}" };
+        rejects("{\"a\":{\"$size\":{\"$gte\":1,\"$lt\":3}}}", others);
+        accepts("{\"$not\":{\"a\":{\"$size\":{\"$gte\":1,\"$lt\":3}}}}", others);
+        rejects("{\"a\":{\"$size\":{\"$gt\":4294967296}}}", "{\"a\":[1]}");
+    }
+
+    @Test
+    public void testNullItself() throws Exception
+    {
+        accepts("{\"a\":{\"$null\":true}}", "{\"a\":null}");
+        String[] others = { "{}", "{\"a\":[null]}", "{\"a\":[]}", "{\"a\":{\"x\":null}}", "{\"a\":\"\"}", "{\"a\":0}" };
+        rejects("{\"a\":{\"$null\":true}}", others);
+        accepts("{\"a\":{\"$null\":false}}", others);
+        rejects("{\"a\":{\"$null\":false}}", "{\"a\":null}");
+    }
+
+    @Test
+    public void testHasValue() throws Exception
+    {
+        String[] with = { "{\"a\":0}", "{\"a\":\"\"}", "{\"a\":false}", "{\"a\":[null,1]}", "{\"a\":{\"x\":[{},{\"y\":\"\"}]}}" };
+        String[] without = { "{}", "{\"a\":null}", "{\"a\":[]}", "{\"a\":{}}", "{\"a\":[null,[]]}", "{\"a\":{\"x\":[{},{\"y\":null}]}}" };
+        accepts("{\"a\":{\"$hasValue\":true}}", with);
+        rejects("{\"a\":{\"$hasValue\":true}}", without);
+        accepts("{\"$not\":{\"a\":{\"$hasValue\":true}}}", without);
+        rejects("{\"$not\":{\"a\":{\"$hasValue\":true}}}", with);
+    }
+
+    @Test
+    public void testEqualityOfAnElement() throws Exception
+    {
+        accepts("{\"a\":{\"$elemMatch\":{\"$eq\":3}}}", "{\"a\":[1,3.0]}");
+        rejects("{\"a\":{\"$elemMatch\":{\"$eq\":3}}}", "{\"a\":3}", "{\"a\":[[3]]}", "{\"a\":[\"3\"]}", "{\"a\":[]}", "{}");
+        accepts("{\"a\":{\"$elemMatch\":{\"$in\":[null,{\"x\":1}]}}}", "{\"a\":[null]}", "{\"a\":[2,{\"x\":1}]}");
+        String[] others = { "{\"a\":null}", "{\"a\":{\"x\":1}}", "{\"a\":[{\"x\":2}]}", "{\"a\":[1]}" };
+        rejects("{\"a\":{\"$elemMatch\":{\"$in\":[null,{\"x\":1}]}}}", others);
+        accepts("{\"$not\":{\"a\":{\"$elemMatch\":{\"$in\":[null,{\"x\":1}]}}}}", others);
     }
 
     @Test

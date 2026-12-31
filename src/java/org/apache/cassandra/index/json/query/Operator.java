@@ -31,8 +31,13 @@ public enum Operator
     /** At least one value of the list is missing. */
     NOT_ALL,
     EXISTS, NOT_EXISTS,
+    /** The value itself is null, whatever the elements of an array are. */
+    NULL, NOT_NULL,
+    /** Something other than null is in the value: it is no null, no empty object, and no array or object with nothing else in it. */
+    HAS_VALUE, NOT_HAS_VALUE,
+    /** The length of an array, or a range that it is in. */
     SIZE, NOT_SIZE,
-    /** An element of an array is in a range. */
+    /** An element of an array is one of some values or in a range. */
     ELEM_MATCH, NOT_ELEM_MATCH,
     /** A string, or an element that is one, matches a pattern. */
     LIKE, NOT_LIKE,
@@ -40,8 +45,8 @@ public enum Operator
     FUZZY, NOT_FUZZY,
     /** A string, or an element that is one, matches a regular expression. */
     REGEXP, NOT_REGEXP,
-    /** A point, or an element that is one, is in an area. It has no negation. */
-    GEO_WITHIN;
+    /** A point, or an element that is one, is in an area. */
+    GEO_WITHIN, NOT_GEO_WITHIN;
 
     /**
      * @return the operator that takes the place of this one under a {@code $not}
@@ -82,6 +87,14 @@ public enum Operator
                 return NOT_EXISTS;
             case NOT_EXISTS:
                 return EXISTS;
+            case NULL:
+                return NOT_NULL;
+            case NOT_NULL:
+                return NULL;
+            case HAS_VALUE:
+                return NOT_HAS_VALUE;
+            case NOT_HAS_VALUE:
+                return HAS_VALUE;
             case SIZE:
                 return NOT_SIZE;
             case NOT_SIZE:
@@ -102,6 +115,10 @@ public enum Operator
                 return NOT_REGEXP;
             case NOT_REGEXP:
                 return REGEXP;
+            case GEO_WITHIN:
+                return NOT_GEO_WITHIN;
+            case NOT_GEO_WITHIN:
+                return GEO_WITHIN;
             default:
                 throw new IllegalStateException("No negation of " + this);
         }

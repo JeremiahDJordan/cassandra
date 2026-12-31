@@ -391,6 +391,31 @@ public class JsonCountTest extends JsonSAITester
             assertCount("{\"s\": {\"$lte\": \"" + start + "b\"}}", 4, 2);
             assertCount("{\"$not\": {\"s\": {\"$gt\": \"" + start + "a\"}}}", 4, 2);
             assertCount("{\"$not\": {\"s\": {\"$gt\": \"" + start + "\"}}}", 3, 2);
+            assertCount("{\"$not\": {\"s\": {\"$elemMatch\": {\"$eq\": \"" + start + "a\"}}}}", 4, 1);
+            flush();
+        }
+    }
+
+    @Test
+    public void testOnlyContainersAreRead()
+    {
+        create("standard");
+        String[] values = { "1", "null", "[]", "{}", "[null]", "[null, 1]", "{\"x\": 1}", "[{\"x\": 1}, 2, 3]", "\"\"" };
+        for (int i = 0; i < values.length; i++)
+            write("k" + i, 10, "{\"a\": " + values[i] + '}');
+        write("none", 10, "{}");
+        for (int pass = 0; pass < 2; pass++)
+        {
+            assertCount("{\"a\": {\"$null\": true}}", 1, 0);
+            assertCount("{\"a\": {\"$null\": false}}", 9, 0);
+            assertCount("{\"a\": {\"$size\": {\"$gt\": 1}}}", 2, 0);
+            assertCount("{\"$not\": {\"a\": {\"$size\": {\"$gt\": 1}}}}", 8, 0);
+            assertCount("{\"$not\": {\"a\": {\"$gt\": 0}}}", 9, 0);
+            assertCount("{\"a\": {\"$elemMatch\": {\"$in\": [null, 2]}}}", 3, 0);
+            assertCount("{\"a\": {\"$elemMatch\": {\"$eq\": {\"x\": 1}}}}", 1, 1);
+            assertCount("{\"$not\": {\"a\": {\"$elemMatch\": {\"$eq\": {\"x\": 1}}}}}", 9, 1);
+            assertCount("{\"a\": {\"$hasValue\": true}}", 5, 6);
+            assertCount("{\"a\": {\"$hasValue\": false}}", 5, 6);
             flush();
         }
     }

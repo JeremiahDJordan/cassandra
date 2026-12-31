@@ -91,6 +91,14 @@ public final class TypedValueEncoder
         return bytes;
     }
 
+    /**
+     * @param typedValue of {@link #containerHash} or {@link Encodings#sortKey}
+     */
+    public static boolean isContainerHash(byte[] typedValue)
+    {
+        return typedValue[0] == ARRAY || typedValue[0] == OBJECT;
+    }
+
     private static byte tag(Number canonical)
     {
         return canonical instanceof Long ? LONG : DOUBLE;

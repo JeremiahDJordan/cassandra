@@ -577,7 +577,7 @@ public class RandomRowIndexTest extends JsonIndexTester
         {
             String path = anyOf("dept", "title", "price", "size", "sold", "ok", "tags", "attr", "attr.h", "nums", "fixed", "fixed.w", "pair.1", "deep.a", "deep.a.w");
             boolean exists = random.nextBoolean();
-            return new Condition("{\"" + path + "\": {\"$exists\": " + exists + "}}", row -> row.has(path) == exists, row -> row.has(path) != exists);
+            return new Condition("{\"" + path + "\": {\"" + anyOf("$exists", "$hasValue") + "\": " + exists + "}}", row -> row.has(path) == exists, row -> row.has(path) != exists);
         }
         if (kind == 3 || kind == 4)
         {
@@ -619,8 +619,13 @@ public class RandomRowIndexTest extends JsonIndexTester
         {
             case 0:
                 int size = 1 + random.nextInt(3);
-                return new Condition("{\"" + path + "\": {\"$size\": " + size + "}}", row -> row.has(path) && ((Collection<?>) row.get(path)).size() == size, null);
+                boolean isExact = random.nextBoolean();
+                Predicate<Row> hasSize = row -> row.has(path) && (isExact ? ((Collection<?>) row.get(path)).size() == size : ((Collection<?>) row.get(path)).size() >= size);
+                return new Condition("{\"" + path + "\": {\"$size\": " + (isExact ? size : "{\"$gte\": " + size + '}') + "}}", hasSize, hasSize.negate());
             case 1:
+                Predicate<Row> hasElement = row -> row.has(path) && !Collections.disjoint((Collection<?>) row.get(path), values);
+                if (random.nextBoolean())
+                    return new Condition("{\"" + path + "\": {\"$elemMatch\": {\"$in\": " + array + "}}}", hasElement, hasElement.negate());
                 return new Condition("{\"" + path + "\": {\"$all\": " + array + "}}", row -> row.has(path) && ((Collection<?>) row.get(path)).containsAll(values), null);
             case 2:
                 // a set has its elements in their order

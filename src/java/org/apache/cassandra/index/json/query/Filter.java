@@ -227,7 +227,7 @@ public abstract class Filter
         }
 
         /**
-         * @param ranges the operators of {@link Operator#ELEM_MATCH} or its negation, one for each of the literals
+         * @param ranges the operators of {@link #ranges()}, one for each of the literals
          */
         Condition(String path, List<String> segments, Operator operator, List<JsonValue> literals, List<Operator> ranges)
         {
@@ -278,9 +278,9 @@ public abstract class Filter
 
         /**
          * @return the values of the operand: the whole list, also with equal values, for {@link Operator#IN},
-         * {@link Operator#ALL} and their negations, never empty; none for {@link Operator#EXISTS} and its negation; the bounds
-         * for {@link Operator#ELEM_MATCH} and its negation; one
-         * for the others, as it was written when the operator has a {@link #pattern} or an {@link #area}. A number is never unrepresentable,
+         * {@link Operator#ALL} and their negations, never empty; none for {@link Operator#EXISTS}, {@link Operator#NULL},
+         * {@link Operator#HAS_VALUE} and their negations; the bounds or the wanted elements for {@link Operator#ELEM_MATCH} and its negation; the bounds or the length for
+         * {@link Operator#SIZE} and its negation; one for the others, as it was written when the operator has a {@link #pattern} or an {@link #area}. A number is never unrepresentable,
          * and no value contains a {@code $binary}.
          */
         public List<JsonValue> literals()
@@ -289,13 +289,13 @@ public abstract class Filter
         }
 
         /**
-         * @return the operand of {@link Operator#SIZE} or of its negation, which can be above every possible size
+         * @return one of the operands of {@link Operator#SIZE} or of its negation, which can be above every possible size
          */
-        public long size()
+        public long size(int index)
         {
             if (operator != Operator.SIZE && operator != Operator.NOT_SIZE)
                 throw new IllegalStateException("No size for " + operator);
-            return (Long) ((NumberValue) literals.get(0)).canonical();
+            return (Long) ((NumberValue) literals.get(index)).canonical();
         }
 
         /**
@@ -309,7 +309,8 @@ public abstract class Filter
         }
 
         /**
-         * @return how an element of {@link Operator#ELEM_MATCH} or its negation compares with each of the {@link #literals}, one or two operators for which {@link Operator#isRange} is true
+         * @return how an element of {@link Operator#ELEM_MATCH}, a length of {@link Operator#SIZE} or one of their negations compares with each of the {@link #literals}, one or two
+         * operators for which {@link Operator#isRange} is true, or none if it is equal to one of them
          */
         public List<Operator> ranges()
         {

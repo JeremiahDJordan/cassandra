@@ -197,7 +197,7 @@ final class JsonCount extends StorageAttachedIndexQueryPlan.IndexCount
             FilterConditions conditions = new FilterConditions(filter, group.index.patternPaths(), areMerged ? group.index : null, work, cut);
             if (areMerged && !cut.isEmpty())
             {
-                readInstead(group, "the lists only have the beginning of a string of the filter");
+                readInstead(group, "the lists alone cannot decide the filter");
                 return;
             }
             if (!conditions.isExact())
