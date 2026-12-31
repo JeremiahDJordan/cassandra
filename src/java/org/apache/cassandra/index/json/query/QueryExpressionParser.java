@@ -478,24 +478,19 @@ public final class QueryExpressionParser
         {
             String operator = operators.name(i);
             // before the name is read as one path, which it is not for this operator
-            if (operator.equals(TextOperands.MATCH))
+            if (operator.equals(TextOperands.MATCH) || operator.equals(TextOperands.PHRASE))
             {
                 if (operators.size() > 1)
-                    throw InvalidExpressionException.at(position, TextOperands.MATCH + " must be the only operator");
-                countProperty(position);
-                group.add(texts.match(name, operators.value(i), position.member(operator), isNegated));
-                return;
-            }
-            if (operator.equals(TextOperands.PHRASE))
-            {
-                if (operators.size() > 1)
-                    throw InvalidExpressionException.at(position, TextOperands.PHRASE + " must be the only operator");
+                    throw InvalidExpressionException.at(position, operator + " must be the only operator");
                 // at one of the paths, or negated at none
                 GroupAccumulator paths = new GroupAccumulator(isNegated);
-                for (Filter phrase : texts.phrase(name, operators.value(i), position.member(operator), isNegated))
+                ValuePath at = position.member(operator);
+                List<Filter> filters = operator.equals(TextOperands.MATCH) ? texts.match(name, operators.value(i), at, isNegated)
+                                                                           : texts.phrase(name, operators.value(i), at, isNegated);
+                for (Filter filter : filters)
                 {
                     countProperty(position);
-                    paths.add(phrase);
+                    paths.add(filter);
                 }
                 group.add(paths.result());
                 return;

@@ -301,7 +301,8 @@ public class WordsAheadTest
                 }
                 String message = text + ", alone " + waits[0];
                 assertThat(counts[1]).as(message).isEqualTo(counts[0]);
-                assertThat(waits[1]).as(message).isLessThan(waits[0] / 3);
+                // w* spans all words of body, beyond the single prefix prefetch
+                assertThat(waits[1]).as(message).isLessThan(text.equals("every w2 w*") ? waits[0] * 2 / 3 : waits[0] / 3);
                 // some for each step of all segments together, not for each list or page of a segment
                 if (!hasPrefix)
                     assertThat(waits[1]).as(message).isLessThan(4 * SEGMENTS);

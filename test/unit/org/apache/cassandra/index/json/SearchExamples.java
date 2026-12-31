@@ -107,7 +107,7 @@ public final class SearchExamples
                1.4994, 1.2022, 0.3648, 0.3648),
         ranked("while typing", null, "{\"$search\": {\"query\": \"running sho\", \"prefix\": true, \"matchCriteria\": \"all\", " + PATHS + "}}", List.of("P1"), 1.1528),
         ranked("one letter of the next word", null, "{\"$search\": {\"query\": \"running s\", \"prefix\": true, \"matchCriteria\": \"all\", \"path\": {\"title\": 3}}}",
-               List.of("P4", "P1"), 1.0944, 0.8318),
+               List.of("P4", "P1"), 1.2352, 0.9388),
         new Example("shoes by price", "{\"filter\": {\"title\": {\"$match\": \"shoe\"}, \"category\": \"shoes\", \"price\": {\"$lte\": 100}}, \"sort\": {\"price\": 1}}",
                     List.of("P1"), Collections.emptyList()),
         ranked("no such word", null, "{\"title\": \"tablet\"}", List.of()));
@@ -116,7 +116,7 @@ public final class SearchExamples
     private static final List<Example> WHILE_TYPING = List.of(
         typing("running sho", List.of("P1"), 1.3308),
         typing("runn", List.of("P4", "P1"), 0.6254, 0.4753),
-        typing("running s", List.of("P4", "P1"), 1.0944, 0.8318),
+        typing("running s", List.of("P4", "P1"), 1.3133, 0.9981),
         new Example("a path with a field for typing and one without", "{\"sort\": {\"$search\": {\"query\": \"red acm\", \"prefix\": true, \"matchCriteria\": \"all\", " +
                                                                       "\"path\": [\"title\", \"brand\"]}}}", List.of("P2"), Collections.emptyList()),
         new Example("a filter while typing", "{\"filter\": {\"title, brand\": {\"$match\": {\"query\": \"velo runn\", \"prefix\": true}}}, \"sort\": {\"price\": 1}}",

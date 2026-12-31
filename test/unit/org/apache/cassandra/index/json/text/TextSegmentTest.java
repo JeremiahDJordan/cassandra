@@ -1632,9 +1632,10 @@ public class TextSegmentTest
                 String text = IntStream.range(0, 1 + random.nextInt(isOfSeveral && i % 2 == 0 ? 20 : 8)).mapToObj(word -> "w" + (int) Math.pow(2, 11 * random.nextDouble())).collect(Collectors.joining(" "));
                 // few words stand for the last one or for those with errors, and the rest is searched for in a second pass
                 boolean hasErrors = i % 7 == 0;
-                int percent = 30 + 10 * (i % 7);
-                boolean isOfOnePath = i >= 600 && i < 900 || isOfSeveral && i % 5 == 1;
-                float shareOfOtherPaths = i < 300 || isOfOnePath || isOfSeveral && i % 5 < 3 ? 0 : new float[]{ 0.1f, 0.6f, 1 }[i / 3 % 3];
+                int percent = 30 + 10 * (i % 8);
+                boolean isSumOfPaths = i % 11 == 7;
+                boolean isOfOnePath = i >= 600 && i < 900 || isOfSeveral && i % 5 == 1 || isSumOfPaths;
+                float shareOfOtherPaths = isSumOfPaths ? (i % 3 == 0 ? 0.3f : 1) : i < 300 || isOfOnePath || isOfSeveral && i % 5 < 3 ? 0 : new float[]{ 0.1f, 0.6f, 1 }[i / 3 % 3];
                 TextQuery query = paths.query(text, i % 3 == 0 || i >= 300 ? Map.of("a", 1f, "b", isOfSeveral ? new float[]{ 0.02f, 1, 50 }[i / 2 % 3] : 1 + i % 4 / 2f) : Map.of("a", 1f),
                                               new TextQuery.Options(i % 5 == 0, isOfSeveral ? words -> Math.max(1, words * percent / 100) : null, hasErrors ? 1 : 0, 0, false, i % 3 == 0, 1 + random.nextInt(i % 2 == 0 ? 3 : 50), false, shareOfOtherPaths, isOfOnePath));
                 RankedText ranked = ranked(query, false, segment);
@@ -1688,19 +1689,35 @@ public class TextSegmentTest
      */
     private static float scoreDocument(RankedText ranked, List<List<RankedText.Term>> words, float shareOfOtherPaths, boolean isOfOnePath, int minWords, @Nullable TextDocument document)
     {
+        double score = scoreDocumentDouble(ranked, words, shareOfOtherPaths, isOfOnePath, minWords, document);
+        return Double.isNaN(score) ? Float.NaN : (float) score;
+    }
+
+    private static double scoreDocumentDouble(RankedText ranked, List<List<RankedText.Term>> words, float shareOfOtherPaths, boolean isOfOnePath, int minWords, @Nullable TextDocument document)
+    {
         if (document == null)
-            return Float.NaN;
+            return Double.NaN;
         if (isOfOnePath)
         {
-            float best = Float.NaN;
+            double best = 0;
+            double total = 0;
+            boolean any = false;
             for (int i = 0; i < 2; i++)
             {
                 int path = i;
+                int needed = ranked.minWords(path);
+                if (needed == 0)
+                    continue;
                 List<List<RankedText.Term>> atPath = words.stream().map(terms -> terms.stream().filter(term -> term.path() == path).collect(Collectors.toList())).collect(Collectors.toList());
-                float score = scoreDocument(ranked, atPath, 0, false, minWords, document);
-                best = Float.isNaN(best) || score > best ? score : best;
+                double score = scoreDocumentDouble(ranked, atPath, 0, false, needed, document);
+                if (!Double.isNaN(score))
+                {
+                    best = Math.max(best, score);
+                    total += score;
+                    any = true;
+                }
             }
-            return best;
+            return any ? best + shareOfOtherPaths * (total - best) : Double.NaN;
         }
         double sum = 0;
         int found = 0;
@@ -1728,10 +1745,10 @@ public class TextSegmentTest
             }
             else if (ranked.isAll())
             {
-                return Float.NaN;
+                return Double.NaN;
             }
         }
-        return found >= minWords ? (float) sum : Float.NaN;
+        return found >= minWords ? sum : Double.NaN;
     }
 
     /**

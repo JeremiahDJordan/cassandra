@@ -400,7 +400,7 @@ public final class MultiColumnBM25Query
             shareOfOtherPaths = 1.0f;
         else
             shareOfOtherPaths = options.tieBreaker();
-        int listsOfTerm = TextQuery.listsOfTerm(countsWords, shareOfOtherPaths);
+        int listsOfTerm = TextQuery.listsOfTerm(countsWords, shareOfOtherPaths, false);
         long ofPatterns = ofFuzzy * TextQuery.defaultExpansions(false) + ofPrefixes * TextQuery.defaultExpansions(true);
         this.shareOfDefaults = TextQuery.shareOfDefaults(listsOfTerm, ofTerms, ofPatterns);
         this.maxLists = listsOfTerm * (ofTerms + ofFuzzy * maxExpansions(WordKind.FUZZY) + ofPrefixes * maxExpansions(WordKind.PREFIX));
@@ -471,7 +471,7 @@ public final class MultiColumnBM25Query
         boolean isPerField = options.type() == BM25Options.Type.BEST_FIELDS || options.type() == BM25Options.Type.MOST_FIELDS;
         // A minimum of 1 is the same as the operator OR.
         boolean areCounted = !options.isDisjunctive() || options.minimum() != 1;
-        List<TextPaths.AlignedWord> aligned = TextPaths.alignTerms(perAnalyzer, options.isPrefix(), areCounted && !isPerField, areCounted);
+        List<TextPaths.AlignedWord> aligned = TextPaths.alignTerms(perAnalyzer, options.isPrefix(), isPerField, areCounted && !isPerField);
         if (aligned.size() > TextQuery.MAX_WORDS)
             throw tooManyWords();
 

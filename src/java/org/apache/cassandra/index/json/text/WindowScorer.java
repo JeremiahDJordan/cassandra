@@ -331,12 +331,92 @@ final class WindowScorer
         }
     }
 
-    private final OpenWord[] words;
-    private final boolean isAll;
-    /** That a row needs of the words if it doesn't need all. */
-    private final int minWords;
-    /** Without the shares. */
-    private final int wordCount;
+    /**
+     * The words of one field and how many of them a row needs there.
+     */
+    static final class Field
+    {
+        private final OpenWord[] words;
+        private final boolean isAll;
+        /** That a row needs of the words if it doesn't need all. */
+        private final int minWords;
+        /** Without the shares. */
+        private final int wordCount;
+        /** What the words up to one can add at most. */
+        private final double[] limits;
+        private double limit;
+        private int leading;
+
+        Field(List<OpenWord> words, boolean isAll, int minWords)
+        {
+            this.words = words.toArray(new OpenWord[0]);
+            this.isAll = isAll;
+            this.minWords = minWords;
+            this.wordCount = countWords(this.words.length);
+            this.limits = new double[this.words.length + 1];
+        }
+
+        /**
+         * @return how many of the first ones aren't shares
+         */
+        private int countWords(int size)
+        {
+            int count = 0;
+            for (int i = 0; i < size; i++)
+                count += words[i].isShare ? 0 : 1;
+            return count;
+        }
+
+        private boolean isBefore(OpenWord word, OpenWord other)
+        {
+            if (isAll && word.isShare != other.isShare)
+                return word.isShare;
+            return isAll ? word.count > other.count : word.limit * other.count < other.limit * word.count;
+        }
+
+        private void order(int first)
+        {
+            for (int i = first + 1; i < words.length; i++)
+            {
+                OpenWord word = words[i];
+                int place = i;
+                for (; place > first && isBefore(word, words[place - 1]); place--)
+                    words[place] = words[place - 1];
+                words[place] = word;
+            }
+            for (int i = first; i < words.length; i++)
+                limits[i + 1] = limits[i] + words[i].limit;
+        }
+
+        private int firstLeading(double needed)
+        {
+            if (limits[words.length] <= needed)
+                return words.length;
+            if (isAll)
+                return words.length - 1;
+            int first = 0;
+            while (limits[first + 1] <= needed)
+                first++;
+            if (minWords > 1)
+            {
+                // the words before these are too few
+                while (countWords(first + 1) < minWords)
+                    first++;
+            }
+            return first;
+        }
+
+        /**
+         * @return a row that has a term as the best one of the word isn't good enough if the part of the term isn't larger
+         */
+        private double neededOf(OpenWord word, double fieldNeeded)
+        {
+            return fieldNeeded - (limits[words.length] - word.limit);
+        }
+    }
+
+    private final Field[] fields;
+    private final float shareOfOtherPaths;
     private final TextSearch.BestRows best;
     @Nullable
     private final RowFilter filter;
@@ -349,6 +429,8 @@ final class WindowScorer
     private final TextReader reader;
     private final int window;
     private final int wordsOfBits;
+    /** Sum of the limits of the fields in the current block. */
+    private double totalLimit;
 
     /** Of a window, for its rows. */
     private final double[] scores;
@@ -357,38 +439,45 @@ final class WindowScorer
     private final long[] found;
     private final long[] foundOfWord;
     private final long[] inFilter;
+    @Nullable
+    private final double[] totalScores;
+    @Nullable
+    private final double[] bestScores;
+    @Nullable
+    private final long[] totalFound;
     /** Of a block of a list, the places of the rows that the filter keeps. */
     private final int[] kept = new int[Bp128.BLOCK_SIZE];
     /** The rows that still can be good enough, with what they have so far. */
     private final int[] rows;
     private final double[] sums;
     private final int[] countsOfRows;
-    /** What the words up to one can add at most. */
-    private final double[] limits;
 
     /**
      * @param asksFirst whether the rows of the filter are read before the entries of the words. Otherwise it is only asked for the rows that are good enough
      */
-    WindowScorer(List<OpenWord> words, boolean isAll, int minWords, @Nullable RowFilter filter, boolean asksFirst, TextSearch.BestRows best, TextReader reader, SearchArrays arrays, int rowCount)
+    WindowScorer(List<Field> fields, float shareOfOtherPaths, @Nullable RowFilter filter, boolean asksFirst, TextSearch.BestRows best, TextReader reader, SearchArrays arrays, int rowCount)
     {
-        this.words = words.toArray(new OpenWord[0]);
-        this.isAll = isAll;
-        this.minWords = minWords;
-        this.wordCount = countWords(words.size());
+        this.fields = fields.toArray(new Field[0]);
+        this.shareOfOtherPaths = shareOfOtherPaths;
         this.filter = filter;
         this.asksFirst = asksFirst;
         this.best = best;
         this.reader = reader;
-        this.limits = new double[words.size() + 1];
         this.wordsOfBits = (Math.min(WINDOW, rowCount) + Long.SIZE - 1) / Long.SIZE;
         this.window = wordsOfBits * Long.SIZE;
-        arrays.makeRoomForWindow(wordsOfBits);
+        if (this.fields.length > 1)
+            arrays.makeRoomForMultiFieldWindow(wordsOfBits);
+        else
+            arrays.makeRoomForWindow(wordsOfBits);
         this.scores = arrays.scores;
         this.partsOfWord = arrays.parts;
         this.counts = arrays.counts;
         this.found = arrays.found;
         this.foundOfWord = arrays.foundOfWord;
         this.inFilter = arrays.inFilter;
+        this.totalScores = this.fields.length > 1 ? arrays.totalScores : null;
+        this.bestScores = this.fields.length > 1 ? arrays.bestScores : null;
+        this.totalFound = this.fields.length > 1 ? arrays.totalFound : null;
         this.rows = arrays.rows;
         this.sums = arrays.sums;
         this.countsOfRows = arrays.countsOfRows;
@@ -396,23 +485,22 @@ final class WindowScorer
 
     void search(int first, int end) throws IOException
     {
-        int leading = 0;
         long passed = 0;
         for (int from = nextRow(first); from < end; from = nextRow(from))
         {
-            if (words.length == 1)
-                words[0].dropWeakTerms(needed());
+            if (fields.length == 1 && fields[0].words.length == 1)
+                fields[0].words[0].dropWeakTerms(needed());
             // also where nothing is read
             reader.step(SearchSteps.ENTRY);
-            int last = lastOfBlocks(from, end, leading);
+            int last = lastOfBlocks(from, end);
             // where no row was good enough the next ones often aren't either, so more of them are looked at together
             boolean isLonger = from + passed > last + 1L;
             if (isLonger)
                 last = (int) Math.min(end, from + passed) - 1;
-            leading = lead(from, last);
-            if (leading == words.length)
+            if (!lead(from, last))
             {
-                leading--;
+                for (Field field : fields)
+                    field.leading = Math.max(0, field.words.length - 1);
                 passed = 2 * (last + 1L - from);
                 from = last + 1;
                 continue;
@@ -423,7 +511,7 @@ final class WindowScorer
             for (int start = from; start <= last; start = nextRow(start))
             {
                 int endOfWindow = last - start < window ? last + 1 : start + window;
-                searchWindow(start, endOfWindow, leading);
+                searchWindow(start, endOfWindow);
                 reader.step(SearchSteps.ENTRY);
                 start = endOfWindow;
             }
@@ -437,18 +525,21 @@ final class WindowScorer
     private int nextRow(int from)
     {
         int next = RowIterator.END;
-        double needed = words.length == 1 ? needed() : 0;
-        for (OpenWord word : words)
+        double needed = fields.length == 1 && fields[0].words.length == 1 ? needed() : 0;
+        for (Field field : fields)
         {
-            for (OpenTerm term : word.terms)
+            for (OpenWord word : field.words)
             {
-                // where its next entry is isn't known if its last blocks were passed over
-                if (term.next() <= from)
-                    return from;
-                next = Math.min(next, term.next());
+                for (OpenTerm term : word.terms)
+                {
+                    // where its next entry is isn't known if its last blocks were passed over
+                    if (term.next() <= from)
+                        return from;
+                    next = Math.min(next, term.next());
+                }
+                if (word.others != null)
+                    next = word.others.nextRow(from, next, needed);
             }
-            if (word.others != null)
-                next = word.others.nextRow(from, next, needed);
         }
         return next;
     }
@@ -456,20 +547,23 @@ final class WindowScorer
     /**
      * @return the last row before one of the words that led the last time goes on to another block, or one after half a window if that is later
      */
-    private int lastOfBlocks(int from, int end, int leading) throws IOException
+    private int lastOfBlocks(int from, int end) throws IOException
     {
         int last = end - 1;
-        for (int i = leading; i < words.length; i++)
+        for (Field field : fields)
         {
-            if (words[i].terms.length > MAX_TERMS_WITH_BLOCKS)
+            for (int i = field.leading; i < field.words.length; i++)
             {
-                last = (int) Math.min(last, (long) from + window - 1);
-                continue;
-            }
-            for (OpenTerm term : words[i].terms)
-            {
-                if (term.next() <= last)
-                    last = (int) Math.min(last, Math.max(term.lastOfBlock(from), (long) from + window / 2 - 1));
+                if (field.words[i].terms.length > MAX_TERMS_WITH_BLOCKS)
+                {
+                    last = (int) Math.min(last, (long) from + window - 1);
+                    continue;
+                }
+                for (OpenTerm term : field.words[i].terms)
+                {
+                    if (term.next() <= last)
+                        last = (int) Math.min(last, Math.max(term.lastOfBlock(from), (long) from + window / 2 - 1));
+                }
             }
         }
         return last;
@@ -479,13 +573,91 @@ final class WindowScorer
      * Puts the words in the order of what they can add for each of their entries, and in a search for all words the one with the most entries first, after the shares.
      * What a word can add in these rows is only asked for if it could lead.
      *
-     * @return the first of the words that lead, or their number if no row can be good enough
+     * @return whether a row in these rows can be good enough
      */
-    private int lead(int from, int last) throws IOException
+    private boolean lead(int from, int last) throws IOException
     {
         double needed = needed();
+        if (fields.length == 1)
+            return leadSingle(fields[0], from, last, needed);
+        totalLimit = 0;
+        for (Field field : fields)
+        {
+            if (fastLimits(field, from, last))
+                totalLimit += field.limit;
+        }
+        if (totalLimit <= needed)
+            return false;
+        if (needed > 0)
+        {
+            totalLimit = 0;
+            for (Field field : fields)
+            {
+                if (field.limit == 0)
+                    continue;
+                int possible = 0;
+                for (OpenWord word : field.words)
+                {
+                    word.setLimit(from, last);
+                    possible += !word.isShare && word.limit > 0 ? 1 : 0;
+                }
+                if (possible < (field.isAll ? field.wordCount : field.minWords))
+                {
+                    field.limit = 0;
+                    field.leading = field.words.length - 1;
+                    continue;
+                }
+                field.order(0);
+                field.limit = field.limits[field.words.length];
+                totalLimit += field.limit;
+            }
+            if (totalLimit <= needed)
+                return false;
+        }
+        for (Field field : fields)
+        {
+            if (field.limit == 0)
+                continue;
+            field.leading = field.firstLeading(Math.max(0, needed - (totalLimit - field.limit)));
+            if (field.leading == field.words.length)
+            {
+                field.limit = 0;
+                field.leading = field.words.length - 1;
+            }
+        }
+        return true;
+    }
+
+    private boolean leadSingle(Field field, int from, int last, double needed) throws IOException
+    {
+        if (!fastLimits(field, from, last))
+            return false;
+        int leading = field.firstLeading(needed);
+        // for a word alone it is enough to look at the blocks that are read next
+        if (needed > 0 && field.words.length > 1 && leading < field.words.length)
+        {
+            int first = field.isAll ? 0 : leading;
+            for (int i = first; i < field.words.length; i++)
+                field.words[i].setLimit(from, last);
+            field.order(first);
+            leading = field.firstLeading(needed);
+            // the others count only if there is a word that still could lead
+            if (first > 0 && leading < field.words.length)
+            {
+                for (int i = 0; i < first; i++)
+                    field.words[i].setLimit(from, last);
+                field.order(0);
+                leading = field.firstLeading(needed);
+            }
+        }
+        field.leading = leading;
+        return leading < field.words.length;
+    }
+
+    private boolean fastLimits(Field field, int from, int last)
+    {
         int possible = 0;
-        for (OpenWord word : words)
+        for (OpenWord word : field.words)
         {
             word.limit = word.others == null ? 0 : word.others.limit(from, last);
             for (OpenTerm term : word.terms)
@@ -496,28 +668,15 @@ final class WindowScorer
             reader.step(word.terms.length * SearchSteps.ENTRY);
             possible += !word.isShare && word.limit > 0 ? 1 : 0;
         }
-        if (possible < (isAll ? wordCount : minWords))
-            return words.length;
-        order(0);
-        int leading = firstLeading(needed);
-        // for a word alone it is enough to look at the blocks that are read next
-        if (needed > 0 && words.length > 1 && leading < words.length)
+        if (possible < (field.isAll ? field.wordCount : field.minWords))
         {
-            int first = isAll ? 0 : leading;
-            for (int i = first; i < words.length; i++)
-                words[i].setLimit(from, last);
-            order(first);
-            leading = firstLeading(needed);
-            // the others count only if there is a word that still could lead
-            if (first > 0 && leading < words.length)
-            {
-                for (int i = 0; i < first; i++)
-                    words[i].setLimit(from, last);
-                order(0);
-                leading = firstLeading(needed);
-            }
+            field.limit = 0;
+            field.leading = field.words.length - 1;
+            return false;
         }
-        return leading;
+        field.order(0);
+        field.limit = field.limits[field.words.length];
+        return true;
     }
 
     /**
@@ -528,81 +687,72 @@ final class WindowScorer
         return Math.max(0, Math.nextDown(best.needed()));
     }
 
-    private void order(int first)
-    {
-        for (int i = first + 1; i < words.length; i++)
-        {
-            OpenWord word = words[i];
-            int place = i;
-            for (; place > first && isBefore(word, words[place - 1]); place--)
-                words[place] = words[place - 1];
-            words[place] = word;
-        }
-        for (int i = first; i < words.length; i++)
-            limits[i + 1] = limits[i] + words[i].limit;
-    }
-
-    private int firstLeading(double needed)
-    {
-        if (limits[words.length] <= needed)
-            return words.length;
-        if (isAll)
-            return words.length - 1;
-        int leading = 0;
-        while (limits[leading + 1] <= needed)
-            leading++;
-        if (minWords > 1)
-        {
-            // the words before these are too few
-            while (countWords(leading + 1) < minWords)
-                leading++;
-        }
-        return leading;
-    }
-
-    /**
-     * @return how many of the first ones aren't shares
-     */
-    private int countWords(int size)
-    {
-        int count = 0;
-        for (int i = 0; i < size; i++)
-            count += words[i].isShare ? 0 : 1;
-        return count;
-    }
-
-    private boolean isBefore(OpenWord word, OpenWord other)
-    {
-        if (isAll && word.isShare != other.isShare)
-            return word.isShare;
-        return isAll ? word.count > other.count : word.limit * other.count < other.limit * word.count;
-    }
-
-    private void searchWindow(int from, int end, int leading) throws IOException
+    private void searchWindow(int from, int end) throws IOException
     {
         hasRows = allowed == null || allow(from, end);
         if (!hasRows)
             return;
-        int size = addLeading(from, end, leading);
-        for (int i = leading - 1; i >= 0 && size > 0; i--)
-            size = addParts(words[i], size, needed() - limits[i], minWords == 1 ? 0 : countWords(i));
-        for (int i = 0; i < size; i++)
+        if (fields.length == 1)
         {
-            if (best.canHave(rows[i], (float) sums[i]) && (filter == null || filter.matches(rows[i])))
-                best.add(rows[i], (float) sums[i]);
+            Field field = fields[0];
+            int size = addLeading(field, from, end, needed());
+            for (int i = field.leading - 1; i >= 0 && size > 0; i--)
+                size = addParts(field, field.words[i], size, needed(), i);
+            for (int i = 0; i < size; i++)
+            {
+                if (best.canHave(rows[i], (float) sums[i]) && (filter == null || filter.matches(rows[i])))
+                    best.add(rows[i], (float) sums[i]);
+            }
+            return;
+        }
+        double needed = needed();
+        if (totalLimit <= needed)
+            return;
+        for (Field field : fields)
+        {
+            if (field.limit == 0)
+                continue;
+            double fieldNeeded = Math.max(0, needed - (totalLimit - field.limit));
+            int size = addLeading(field, from, end, fieldNeeded);
+            for (int i = field.leading - 1; i >= 0 && size > 0; i--)
+                size = addParts(field, field.words[i], size, fieldNeeded, i);
+            for (int i = 0; i < size; i++)
+            {
+                int place = rows[i] - from;
+                totalFound[place / Long.SIZE] |= 1L << place;
+                totalScores[place] += sums[i];
+                bestScores[place] = Math.max(bestScores[place], sums[i]);
+            }
+        }
+        for (int i = 0; i < wordsOfBits; i++)
+        {
+            long left = totalFound[i];
+            totalFound[i] = 0;
+            for (; left != 0; left &= left - 1)
+            {
+                int place = i * Long.SIZE + Long.numberOfTrailingZeros(left);
+                double bestScore = bestScores[place];
+                double sum = totalScores[place];
+                bestScores[place] = 0;
+                totalScores[place] = 0;
+                float score = (float) (bestScore + shareOfOtherPaths * (sum - bestScore));
+                int row = from + place;
+                if (best.canHave(row, score) && (filter == null || filter.matches(row)))
+                    best.add(row, score);
+            }
         }
     }
 
     /**
      * @return how many rows still can be good enough with the words that don't lead
      */
-    private int addLeading(int from, int end, int leading) throws IOException
+    private int addLeading(Field field, int from, int end, double fieldNeeded) throws IOException
     {
-        for (int i = leading; i < words.length; i++)
-            addEntries(words[i], from, end);
+        for (int i = field.leading; i < field.words.length; i++)
+            addEntries(field, field.words[i], from, end, fieldNeeded);
         int size = 0;
-        double needed = needed() - limits[leading];
-        int neededCount = minWords == 1 ? 0 : minWords - countWords(leading);
+        double needed = fieldNeeded - field.limits[field.leading];
+        int neededCount = field.minWords == 1 ? 0 : field.minWords - field.countWords(field.leading);
         for (int i = 0; i < wordsOfBits; i++)
         {
             long left = found[i];
@@ -656,30 +806,23 @@ final class WindowScorer
         return !asksFirst || (inFilter[place / Long.SIZE] & 1L << place) != 0;
     }
 
-    /**
-     * @return a row that has a term as the best one of the word isn't good enough if the part of the term isn't larger
-     */
-    private double neededOf(OpenWord word)
+    private void addEntries(Field field, OpenWord word, int from, int end, double fieldNeeded) throws IOException
     {
-        return needed() - (limits[words.length] - word.limit);
-    }
-
-    private void addEntries(OpenWord word, int from, int end) throws IOException
-    {
-        double needed = neededOf(word);
-        if (word.terms.length == 1 && word.others == null && minWords == 1)
+        double needed = field.neededOf(word, fieldNeeded);
+        boolean isSingleWord = fields.length == 1 && field.words.length == 1;
+        if (word.terms.length == 1 && word.others == null && field.minWords == 1)
         {
-            addEntries(word.terms[0], from, end, needed, true);
+            addEntries(word.terms[0], from, end, needed, true, isSingleWord);
             return;
         }
         for (OpenTerm term : word.terms)
         {
             if (term.next() < end && term.current > needed)
-                addEntries(term, from, end, needed, false);
+                addEntries(term, from, end, needed, false, isSingleWord);
         }
         if (word.others != null)
             addEntries(word.others, from, end, needed);
-        int countOfWord = minWords > 1 && !word.isShare ? 1 : 0;
+        int countOfWord = field.minWords > 1 && !word.isShare ? 1 : 0;
         for (int i = 0; i < wordsOfBits; i++)
         {
             long left = foundOfWord[i];
@@ -715,7 +858,7 @@ final class WindowScorer
     /**
      * @param isOnly whether the word has no other term, so that its parts can be added at once
      */
-    private void addEntries(OpenTerm term, int from, int end, double needed, boolean isOnly) throws IOException
+    private void addEntries(OpenTerm term, int from, int end, double needed, boolean isOnly, boolean isSingleWord) throws IOException
     {
         V10PostingList entries = term.entries;
         int read = 0;
@@ -728,7 +871,7 @@ final class WindowScorer
             // a block that isn't good enough isn't read, also if it goes on in the next window
             if (term.limitOfBlock() <= needed)
             {
-                if (words.length == 1)
+                if (isSingleWord)
                     term.passBlocks(needed);
                 next = last + 1;
                 continue;
@@ -806,13 +949,14 @@ final class WindowScorer
     }
 
     /**
-     * @param needed a row with no more than this is dropped
-     * @param left the number of words after this one
+     * @param index of the word in the field
      * @return how many rows are left
      */
-    private int addParts(OpenWord word, int size, double needed, int left) throws IOException
+    private int addParts(Field field, OpenWord word, int size, double fieldNeeded, int index) throws IOException
     {
-        double neededOfTerm = neededOf(word);
+        double needed = fieldNeeded - field.limits[index];
+        int left = field.minWords == 1 ? 0 : field.countWords(index);
+        double neededOfTerm = field.neededOf(word, fieldNeeded);
         for (OpenTerm term : word.terms)
         {
             if (term.current <= neededOfTerm)
@@ -838,7 +982,7 @@ final class WindowScorer
         {
             double sum = sums[i] + partsOfWord[i];
             int count = countsOfRows[i] + (partsOfWord[i] == 0 || word.isShare ? 0 : 1);
-            if (sum > needed && !(isAll && !word.isShare && partsOfWord[i] == 0) && (minWords == 1 || count + left >= minWords))
+            if (sum > needed && !(field.isAll && !word.isShare && partsOfWord[i] == 0) && (field.minWords == 1 || count + left >= field.minWords))
             {
                 countsOfRows[kept] = count;
                 rows[kept] = rows[i];

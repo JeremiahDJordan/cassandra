@@ -478,18 +478,21 @@ public class RandomRowIndexTest extends JsonIndexTester
     private void compareRanked() throws Throwable
     {
         Condition condition = condition(1);
-        boolean isInOneColumn = random.nextInt(3) == 0;
+        String type = anyOf("", ", \"type\": \"best_fields\"", ", \"type\": \"most_fields\"");
+        boolean isInOneColumn = !type.isEmpty();
         WordSearch words = wordSearch();
-        String query = "SELECT * FROM %s WHERE expr(" + index + ", " +
-                       literal("{\"filter\": " + condition.filter + ", \"sort\": {\"$search\": {\"path\": [\"title\", \"body\"], " + words.members +
-                               (isInOneColumn ? ", \"type\": \"best_fields\"" : "") + "}}}") +
-                       ") LIMIT 1000";
+        String expression = "{\"filter\": " + condition.filter + ", \"sort\": {\"$search\": {\"path\": [\"title\", \"body\"], " + words.members + type + "}}}";
+        String where = " FROM %s WHERE expr(" + index + ", " + literal(expression) + ')';
+        String query = "SELECT *" + where + " LIMIT 1000";
         List<Row> rows = rows();
         Set<String> found = new TreeSet<>();
         for (UntypedResultSet.Row row : find(() -> executeSearch(query)))
             found.add(row.getString("id") + (hasClusterings ? "/" + row.getInt("c") : ""));
+        long count = find(() -> executeSearch("SELECT count(*)" + where).one().getLong("count"));
         Predicate<Row> hasWords = row -> isInOneColumn ? words.isIn(row, "title") || words.isIn(row, "body") : words.isIn(row, "title", "body");
-        assertThat(found).as(inCql(query) + "\nof the rows " + rows + '\n').isEqualTo(rows.stream().filter(condition.test.and(hasWords)).map(row -> row.key).collect(Collectors.toCollection(TreeSet::new)));
+        Set<String> expected = rows.stream().filter(condition.test.and(hasWords)).map(row -> row.key).collect(Collectors.toCollection(TreeSet::new));
+        assertThat(found).as(inCql(query) + "\nof the rows " + rows + '\n').isEqualTo(expected);
+        assertThat(count).as(inCql(query) + " count").isEqualTo(expected.size());
     }
 
     private WordSearch wordSearch()

@@ -26,6 +26,11 @@ public final class SearchArrays
     /** Of the words that a row has, for a search that needs several but not all. */
     int[] countsOfRows = new int[0];
     long[] inFilter = new long[0];
+    /** For a search by rows that combines the scores of several fields. */
+    int[] totalRows = new int[0];
+    int[] rowIndices = new int[0];
+    double[] totalSums = new double[0];
+    double[] bestSums = new double[0];
 
     /** These hold nothing but 0 when the search of a segment is over. */
     float[] parts = new float[0];
@@ -33,6 +38,9 @@ public final class SearchArrays
     int[] counts = new int[0];
     long[] found = new long[0];
     long[] foundOfWord = new long[0];
+    double[] totalScores = new double[0];
+    double[] bestScores = new double[0];
+    long[] totalFound = new long[0];
 
     private boolean isInUse;
 
@@ -46,6 +54,9 @@ public final class SearchArrays
             counts = new int[counts.length];
             found = new long[found.length];
             foundOfWord = new long[foundOfWord.length];
+            totalScores = new double[totalScores.length];
+            bestScores = new double[bestScores.length];
+            totalFound = new long[totalFound.length];
         }
         isInUse = true;
     }
@@ -65,6 +76,17 @@ public final class SearchArrays
         countsOfRows = new int[count];
     }
 
+    void makeRoomForMultiFieldRows(int count)
+    {
+        makeRoomForRows(count);
+        if (totalRows.length >= count)
+            return;
+        totalRows = new int[count];
+        rowIndices = new int[count];
+        totalSums = new double[count];
+        bestSums = new double[count];
+    }
+
     void makeRoomForWindow(int wordsOfBits)
     {
         makeRoomForRows(wordsOfBits * Long.SIZE);
@@ -75,5 +97,17 @@ public final class SearchArrays
         found = new long[wordsOfBits];
         foundOfWord = new long[wordsOfBits];
         inFilter = new long[wordsOfBits];
+    }
+
+    void makeRoomForMultiFieldWindow(int wordsOfBits)
+    {
+        makeRoomForWindow(wordsOfBits);
+        if (totalFound.length < wordsOfBits)
+            totalFound = new long[wordsOfBits];
+        if (totalScores.length < wordsOfBits * Long.SIZE)
+        {
+            totalScores = new double[wordsOfBits * Long.SIZE];
+            bestScores = new double[wordsOfBits * Long.SIZE];
+        }
     }
 }

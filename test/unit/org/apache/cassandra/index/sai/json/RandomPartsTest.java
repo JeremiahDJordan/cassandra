@@ -701,7 +701,7 @@ public class RandomPartsTest extends JsonIndexTester
         members += criteria;
         members += anyOf("", "", ", \"prefix\": true", ", \"fuzzy\": {\"maxEdits\": 1}");
         if (isSort)
-            members += anyOf("", ", \"type\": \"best_fields\"", ", \"type\": \"cross_fields\"", criteria.isEmpty() || criteria.contains("any") ? ", \"type\": \"most_fields\"" : "");
+            members += anyOf("", ", \"type\": \"best_fields\"", ", \"type\": \"cross_fields\"", ", \"type\": \"most_fields\"");
         return '{' + members + '}';
     }
 

@@ -110,7 +110,9 @@ public final class RandomTextTable
          */
         public boolean isInParts()
         {
-            return filter == null && conditions.isEmpty();
+            if (isNegated && isAny && conditions.stream().anyMatch(Condition::isEmpty))
+                return true;
+            return filter == null && (conditions.isEmpty() || isNegated && conditions.stream().allMatch(Condition::isEmpty));
         }
 
         /**
@@ -312,10 +314,10 @@ public final class RandomTextTable
         int maxExpansions = isRanked && (maxEdits > 0 || hasPrefix) ? random.nextInt(4) : 0;
         // the random numbers after this one don't depend on the way that the paths are put together
         int way = isRanked ? (weights.toString().hashCode() >>> 3) % 8 : 0;
-        String type = way == 1 || way == 2 ? "cross_fields" : way == 3 && !isAll ? "most_fields" : way >= 6 ? "best_fields" : "best_fields_per_word";
+        String type = way == 1 || way == 2 ? "cross_fields" : way == 3 ? "most_fields" : way >= 6 ? "best_fields" : "best_fields_per_word";
         int least = (words.hashCode() >>> 2) % 16;
-        return new Search(String.join(" ", words), weights, isAll, maxEdits, prefixLength, hasPrefix, maxExpansions, type, way == 2 || way == 4 ? 0.3 : way == 5 ? 1 : 0)
-               .withMinimum(type.equals("most_fields") || least >= MINIMUMS.length ? null : MINIMUMS[least]);
+        return new Search(String.join(" ", words), weights, isAll, maxEdits, prefixLength, hasPrefix, maxExpansions, type, way == 2 || way == 4 || way == 7 ? 0.3 : way == 5 ? 1 : 0)
+               .withMinimum(least >= MINIMUMS.length ? null : MINIMUMS[least]);
     }
 
     /**

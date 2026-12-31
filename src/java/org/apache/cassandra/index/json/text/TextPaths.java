@@ -520,7 +520,8 @@ public final class TextPaths implements AutoCloseable
     /** The start of a word only counts as such at the very end of the text. */
     public boolean endsInWord(int path, String text)
     {
-        List<int[]> places = placesOfWords(fields.get(path).queryAnalyzer, text);
+        Analyzer analyzer = typing[path] >= 0 ? fields.get(typing[path]).indexAnalyzer : fields.get(path).queryAnalyzer;
+        List<int[]> places = placesOfWords(analyzer, text);
         return !places.isEmpty() && places.get(places.size() - 1)[1] == text.length();
     }
 
@@ -873,18 +874,33 @@ public final class TextPaths implements AutoCloseable
             weightOf[size++] = weightOf[i];
         }
 
-        // the words that a path doesn't need because another one leaves them out would be needed at that path by itself
-        Set<String> analyzers = new HashSet<>(forms.keySet());
-        analyzers.addAll(formsWithTyping.keySet());
-        if (options.isOfOnePath && (options.isAll || options.minWords != null) && analyzers.size() > 1)
-            throw new InvalidTextQueryException("A search of all or some words at one of several paths needs the same query analyzer for them");
+        List<Form> allForms = new ArrayList<>(formsWithTyping.size() + forms.size());
+        allForms.addAll(formsWithTyping.values());
+        allForms.addAll(forms.values());
+        List<List<PlacedTerms>> terms = new ArrayList<>(allForms.size());
+        for (Form form : allForms)
+            terms.add(form.terms(text));
+        int fieldCount = weights.size();
+        boolean isPerPath = options.isOfOnePath && fieldCount > 1;
+        markTyped(terms, isPerPath);
 
-        List<List<PlacedTerms>> terms = new ArrayList<>();
-        for (Form form : formsWithTyping.values())
-            terms.add(form.terms(text));
-        for (Form form : forms.values())
-            terms.add(form.terms(text));
-        markTyped(terms);
+        if (isPerPath)
+        {
+            List<TextQuery.Word> raw = new ArrayList<>();
+            int[] minWordsOfField = new int[fieldCount];
+            boolean needsPerField = false;
+            for (int i = 0; i < allForms.size(); i++)
+                needsPerField |= addFormWords(allForms.get(i), terms.get(i), options, fieldCount, minWordsOfField, raw);
+            List<TextQuery.Word> all = ofMembers(raw, members);
+            int totalWords = 0;
+            for (TextQuery.Word word : all)
+                totalWords += word.isAlternative() ? 0 : 1;
+            // the parts of a word are only rounded alike for every share if each path has its own sum
+            boolean isOfOnePath = options.shareOfOtherPaths == 0 ? totalWords > 1 : options.shareOfOtherPaths < 1 && totalWords > 0 || needsPerField;
+            return new TextQuery(Arrays.copyOf(places, size), Arrays.copyOf(weightOf, size), Arrays.copyOf(fieldOf, size), all, false, 1, options.maxExpansions,
+                                 options.isCrossFields, options.shareOfOtherPaths, isOfOnePath ? minWordsOfField : null);
+        }
+
         List<WordInForms> words = new ArrayList<>();
         align(terms, Collections.emptyList(), true, words);
         List<TextQuery.Word> all = ofMembers(wordsOfQuery(words, options), members);
@@ -892,10 +908,50 @@ public final class TextPaths implements AutoCloseable
         for (TextQuery.Word word : all)
             wordCount += word.isAlternative() ? 0 : 1;
         int minWords = options.minWords == null ? 1 : options.minWords.applyAsInt(wordCount);
-        boolean isAll = options.isAll || options.minWords != null && wordCount > 1 && minWords >= wordCount;
-        // the best path of a single word is the best one of all
-        return new TextQuery(Arrays.copyOf(places, size), Arrays.copyOf(weightOf, size), Arrays.copyOf(fieldOf, size), all, isAll, isAll || wordCount <= 1 ? 1 : minWords, options.maxExpansions,
-                             options.isCrossFields, weights.size() == 1 ? 0 : options.shareOfOtherPaths, options.isOfOnePath && weights.size() > 1 && wordCount > 1);
+        if (wordCount == 0 || minWords > wordCount)
+            all = Collections.emptyList();
+        boolean isAll = !all.isEmpty() && (options.isAll || options.minWords != null && wordCount > 1 && minWords == wordCount);
+        return new TextQuery(Arrays.copyOf(places, size), Arrays.copyOf(weightOf, size), Arrays.copyOf(fieldOf, size), all, isAll, isAll || all.isEmpty() ? 1 : minWords, options.maxExpansions,
+                             options.isCrossFields, fieldCount == 1 ? 0 : options.shareOfOtherPaths, null);
+    }
+
+    private static boolean addFormWords(Form form, List<PlacedTerms> formTerms, TextQuery.Options options, int fieldCount, int[] minWordsOfField, List<TextQuery.Word> out) throws InvalidTextQueryException
+    {
+        int count = formTerms.size();
+        if (count == 0)
+            return false;
+        if (count > TextQuery.MAX_WORDS)
+            throw tooManyWords();
+        int min = options.isAll ? count : options.minWords == null ? 1 : options.minWords.applyAsInt(count);
+        if (min > count)
+            return false;
+        // a word that the text has twice counts twice, also if only one of them is looked for in the field for typing
+        long placesOfForm = form.places | form.placesOfTyping;
+        for (PlacedTerms placed : formTerms)
+        {
+            TextQuery.Word word = TextQuery.Word.of(new ArrayList<>(placed.terms), options, placed.isTyped, placed.places);
+            boolean joined = false;
+            for (int i = 0; i < out.size(); i++)
+            {
+                if ((out.get(i).places() & placesOfForm) != 0)
+                    continue;
+                TextQuery.Word both = out.get(i).join(word);
+                if (both != null)
+                {
+                    out.set(i, both);
+                    joined = true;
+                    break;
+                }
+            }
+            if (!joined)
+                out.add(word);
+        }
+        for (int f = 0; f < fieldCount; f++)
+        {
+            if ((form.places & (1L << f)) != 0)
+                minWordsOfField[f] = min;
+        }
+        return min > 1;
     }
 
     /**
@@ -1055,7 +1111,7 @@ public final class TextPaths implements AutoCloseable
                 throw new InvalidTextQueryException("A word with typing errors must have 1 to " + StringPattern.MAX_WORD_CHARACTERS + " characters");
             written.add(TextQuery.Word.written(term, options.maxEdits, options.prefixLength, options.areEditsExact, (1L << size) - 1));
         }
-        return new TextQuery(places, weightOf, fieldOf, ofMembers(written, members), false, 1, 0, false, 0, false);
+        return new TextQuery(places, weightOf, fieldOf, ofMembers(written, members), false, 1, 0, false, 0, null);
     }
 
     private static float checkedWeight(Map.Entry<String, Float> weightOfPath) throws InvalidTextQueryException
@@ -1317,12 +1373,18 @@ public final class TextPaths implements AutoCloseable
     }
 
     /**
-     * The last word of an analyzer isn't the last one of the text if another analyzer has one after it.
+     * The last word of an analyzer isn't the last one of the text if another analyzer has one after it, unless each has its own words.
      *
      * @param terms by analyzer, all that it has of the text
      */
-    private static void markTyped(List<List<PlacedTerms>> terms)
+    private static void markTyped(List<List<PlacedTerms>> terms, boolean isPerAnalyzer)
     {
+        if (isPerAnalyzer)
+        {
+            for (List<PlacedTerms> ofAnalyzer : terms)
+                markTyped(Collections.singletonList(ofAnalyzer), false);
+            return;
+        }
         List<PlacedTerms> last = new ArrayList<>();
         for (List<PlacedTerms> ofAnalyzer : terms)
         {
@@ -1429,15 +1491,16 @@ public final class TextPaths implements AutoCloseable
     }
 
     /**
-     * Aligns analyzed query terms across fields using the same overlap, trailing-word typing, trailing single-letter
-     * omission, and form-joining rules as JSON text search.
+     * Aligns analyzed query terms across fields using the same overlap, trailing-word typing, and form-joining rules
+     * as JSON text search.
      *
      * @param perAnalyzer the terms of each different analyzer, in the order of the text
+     * @param isPerAnalyzer whether each field needs its own words, so that the last one of its analyzer is the one that is typed
      */
     public static List<AlignedWord> alignTerms(List<List<FieldTerms>> perAnalyzer,
                                                boolean hasPrefix,
-                                               boolean dropPartialStopwords,
-                                               boolean areCounted)
+                                               boolean isPerAnalyzer,
+                                               boolean dropPartialStopwords)
     {
         List<List<PlacedTerms>> all = new ArrayList<>(perAnalyzer.size());
         for (int a = 0; a < perAnalyzer.size(); a++)
@@ -1456,7 +1519,7 @@ public final class TextPaths implements AutoCloseable
             all.add(dst);
         }
 
-        markTyped(all);
+        markTyped(all, isPerAnalyzer);
         List<WordInForms> raw = new ArrayList<>();
         align(all, Collections.emptyList(), true, raw);
 
@@ -1465,7 +1528,6 @@ public final class TextPaths implements AutoCloseable
             isAnyInAll |= raw.get(i).isInAll;
 
         List<AlignedWord> aligned = new ArrayList<>(raw.size());
-        List<PlacedTerms> before = Collections.emptyList();
         List<PlacedTerms> previous = Collections.emptyList();
         for (int i = 0; i < raw.size(); i++)
         {
@@ -1473,10 +1535,6 @@ public final class TextPaths implements AutoCloseable
             if (dropPartialStopwords && isAnyInAll && !wif.isInAll)
                 continue;
             List<PlacedTerms> forms = wif.forms;
-            if (hasPrefix && !before.isEmpty())
-                forms = withoutLetter(forms, before, previous, areCounted);
-            if (forms.isEmpty())
-                continue;
             List<AlignedForm> joinedForms = new ArrayList<>(forms.size());
             for (int j = 0; j < forms.size(); j++)
             {
@@ -1499,8 +1557,6 @@ public final class TextPaths implements AutoCloseable
                     joinedForms.add(new AlignedForm(Collections.unmodifiableList(ptTerms), pt.places, ofWordBefore, isPrefix));
             }
             aligned.add(new AlignedWord(Collections.unmodifiableList(joinedForms), wif.isInAll));
-            if (wif.isInAll || !isAnyInAll)
-                before = forms;
             previous = forms;
         }
         return aligned;
@@ -1618,57 +1674,19 @@ public final class TextPaths implements AutoCloseable
         for (WordInForms word : words)
             isAnyInAll |= word.isInAll;
         List<TextQuery.Word> all = new ArrayList<>();
-        List<PlacedTerms> before = Collections.emptyList();
-        List<PlacedTerms> previous = Collections.emptyList();
         int count = 0;
         for (WordInForms word : words)
         {
             // a stop word can be in a document where nobody knows of it, so it isn't one of all words
             if (areCounted && isAnyInAll && !word.isInAll)
                 continue;
-            List<PlacedTerms> forms = word.forms;
-            if (options.hasPrefix && !before.isEmpty())
-                forms = withoutLetter(forms, before, previous, areCounted);
-            if (forms.isEmpty())
-                continue;
             if (++count > TextQuery.MAX_WORDS)
                 throw tooManyWords();
             int first = all.size();
-            for (PlacedTerms form : forms)
+            for (PlacedTerms form : word.forms)
                 addForm(all, first, TextQuery.Word.of(new ArrayList<>(form.terms), options, form.isTyped, form.places));
-            // the others may be stop words of a path where the next one is the first
-            if (word.isInAll || !isAnyInAll)
-                before = forms;
-            previous = forms;
         }
         return all;
-    }
-
-    /**
-     * The start of a word that is a single letter says too little beside another word, and would match a large part of all words.
-     *
-     * @param before the forms of the word before it, of which some can be forms of this one too
-     * @param previous those of the last word that the query has, which can be another one
-     */
-    private static List<PlacedTerms> withoutLetter(List<PlacedTerms> forms, List<PlacedTerms> before, List<PlacedTerms> previous, boolean isAll)
-    {
-        List<PlacedTerms> others = new ArrayList<>();
-        for (PlacedTerms form : forms)
-        {
-            List<byte[]> termsBefore = new ArrayList<>();
-            for (PlacedTerms other : before)
-            {
-                if (other.end <= form.start)
-                    termsBefore.addAll(other.terms);
-            }
-            if (!form.isTyped || termsBefore.isEmpty() || !TextQuery.Word.isLetterAfter(new ArrayList<>(form.terms), termsBefore))
-                others.add(form);
-        }
-        if (others.size() == forms.size())
-            return others;
-        // a form that is wider than the letter is there as one of the word before
-        others.removeAll(previous);
-        return isAll ? Collections.emptyList() : others;
     }
 
     /**

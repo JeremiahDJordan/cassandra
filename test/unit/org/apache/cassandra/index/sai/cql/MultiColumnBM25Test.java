@@ -3043,9 +3043,9 @@ public class MultiColumnBM25Test extends SAITester
             "cta from bird",                 // k=2: transposition 'cta'->'cat', 'from'->'form'
             "car bat hat",                   // k=3: edit distance 1 from 'cat'
             "at an in a s",                  // k=4: short 1/2-char words
-            "abc123 abc124 a1b a2b",         // k=5: digits (fuzzy skipped)
+            "abc123 abc124 a1b a2b",         // k=5: digits
             "cafe café naïve naive",         // k=6: multi-byte accented UTF-8
-            "red shoe red shirt red 中",     // k=7: trailing single letter vs CJK
+            "red shoe red shirt red 中",     // k=7: trailing single letter
             "search searching searcher",     // k=8: 6-char word + prefix expansions
             "serch sarch sxxxch",            // k=9: edit distance 1 and 2 from 'search'
             "🚀🔥⭐ 🚀🔥🌟 検索 検索エンジン",   // k=10: emoji and CJK
@@ -3088,9 +3088,11 @@ public class MultiColumnBM25Test extends SAITester
             assertSinglePatternParity(paths, textDocs, "at", 0, 1, 0, true, false, null, "{'fuzziness': '1'}");
             assertSinglePatternParity(paths, textDocs, "at", 0, 2, 0, true, false, null, "{'fuzziness': '2'}");
 
-            // Digits skipped for fuzzy: 'abc123' only matches exact 'abc123' (k=5), not 'abc124'; 'abc125' matches nothing.
+            // Words with digits have edits like any other.
             assertSinglePatternParity(paths, textDocs, "abc123", 0, 2, 0, false, false, null, "{'fuzziness': 'AUTO'}");
             assertSinglePatternParity(paths, textDocs, "abc125", 0, 2, 0, false, false, null, "{'fuzziness': 'AUTO'}");
+            assertThat(keysOf(execute("SELECT k FROM %s ORDER BY body BM25 OF 'abc125' LIMIT 10 WITH bm25_options = {'fuzziness': 'AUTO'}")))
+                .containsExactly(5);
 
             // > 64 code points stays EXACT.
             assertSinglePatternParity(paths, textDocs, longWord65, 0, 2, 0, false, false, null, "{'fuzziness': 'AUTO'}");
@@ -3109,9 +3111,11 @@ public class MultiColumnBM25Test extends SAITester
             assertSinglePatternParity(paths, textDocs, "birt cat", 0, 2, 0, false, true, null, "{'fuzziness': 'AUTO', 'prefix': 'true'}");
             assertSinglePatternParity(paths, textDocs, "sarch sear", 0, 2, 0, false, true, null, "{'fuzziness': 'AUTO', 'prefix': 'true'}");
 
-            // Trailing single-letter omission under prefix: 'red s' drops 's', 'red 中' keeps '中', standalone 's' and 'a s' keep 's'.
+            // A trailing single letter is the start of a word.
             assertSinglePatternParity(paths, textDocs, "red s", 0, 0, 0, false, true, null, "{'prefix': 'true'}");
             assertSinglePatternParity(paths, textDocs, "red 中", 0, 0, 0, false, true, null, "{'prefix': 'true'}");
+            assertThat(keysOf(execute("SELECT k FROM %s ORDER BY body BM25 OF 'red x' LIMIT 10 WITH bm25_options = {'prefix': 'true'}")))
+                .isEmpty();
             assertSinglePatternParity(paths, textDocs, "s", 0, 0, 0, false, true, null, "{'prefix': 'true'}");
             assertSinglePatternParity(paths, textDocs, "a s", 0, 0, 0, false, true, null, "{'prefix': 'true'}");
 
@@ -3547,7 +3551,7 @@ public class MultiColumnBM25Test extends SAITester
                         String options = "{'operator': 'OR', 'fuzziness': 'AUTO', 'prefix': '" + hasPrefix + '\'' + limit;
                         assertMultiPatternParity(paths, textDocs, query, 1, 2, 0, false, hasPrefix, maxExpansions, false, 0.0f, false, options + '}');
                         assertMultiPatternParity(paths, textDocs, query, 1, 2, 0, false, hasPrefix, maxExpansions, false, 0.0f, true, options + ", 'type': 'best_fields'}");
-                        assertMultiPatternParity(paths, textDocs, query, 1, 2, 0, false, hasPrefix, maxExpansions, false, 1.0f, false, options + ", 'type': 'most_fields'}");
+                        assertMultiPatternParity(paths, textDocs, query, 1, 2, 0, false, hasPrefix, maxExpansions, false, 1.0f, true, options + ", 'type': 'most_fields'}");
                     }
                 }
             }

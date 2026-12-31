@@ -204,6 +204,38 @@ public class TextScorerTest
                      inTitle, Math.max(onlyRed, onlyShoes), inBody, none);
         assertScores(paths, documents, "red shoes", weights, new TextQuery.Options(true, 0, 1, false, false, null, false, 0, true),
                      inTitle, none, inBody, none);
+        // most_fields with all words adds only paths that have all words themselves
+        List<TextDocument> both = documents(paths, "{\"title\": \"red shoes\", \"body\": \"red shoes\"}",
+                                            "{\"title\": \"red shoes\", \"body\": \"red\"}",
+                                            "{\"title\": \"red\", \"body\": \"shoes\"}",
+                                            "{\"title\": \"blue\", \"body\": \"red shoes\"}");
+        double titleBoth = 2 * partOf(4, 3, 1, 2, 6 / 4.0) + 2 * partOf(4, 2, 1, 2, 6 / 4.0);
+        double bodyBoth = partOf(4, 3, 1, 2, 6 / 4.0) + partOf(4, 3, 1, 2, 6 / 4.0);
+        assertScores(paths, both, "red shoes", weights, new TextQuery.Options(true, 0, 1, false, false, null, false, 1, true),
+                     titleBoth + bodyBoth, titleBoth, none, bodyBoth);
+        assertScores(paths, both, "red shoes", weights, new TextQuery.Options(true, 0, 1, false, false, null, false, 0.3f, true),
+                     Math.max(titleBoth, bodyBoth) + 0.3f * Math.min(titleBoth, bodyBoth), titleBoth, none, bodyBoth);
+    }
+
+    /**
+     * Each path needs the words of its own query analyzer in best_fields and most_fields.
+     */
+    @Test
+    public void testPerPathWithDifferentAnalyzers() throws Exception
+    {
+        TextPaths paths = new TextPaths(List.of(new TextPaths.Definition("title", "english", null), new TextPaths.Definition("body", "standard", null)));
+        List<TextDocument> documents = documents(paths, "{\"title\": \"river\", \"body\": \"the river\"}",
+                                                 "{\"title\": \"river\", \"body\": \"the\"}",
+                                                 "{\"title\": \"blue\", \"body\": \"river\"}",
+                                                 "{\"title\": \"blue\", \"body\": \"the river\"}");
+        Map<String, Float> weights = weights("title", 2, "body", 1);
+        double titleRiver = 2 * partOf(4, 2, 1, 1, 1);
+        double bodyTheRiver = partOf(4, 3, 1, 2, 6 / 4.0) + partOf(4, 3, 1, 2, 6 / 4.0);
+        double none = Double.NaN;
+        assertScores(paths, documents, "the river", weights, new TextQuery.Options(true, 0, 0, false, false, null, false, 0, true),
+                     Math.max(titleRiver, bodyTheRiver), titleRiver, none, bodyTheRiver);
+        assertScores(paths, documents, "the river", weights, new TextQuery.Options(true, 0, 0, false, false, null, false, 1, true),
+                     titleRiver + bodyTheRiver, titleRiver, none, bodyTheRiver);
     }
 
     private static double partOf(double texts, double withWord, double frequency, double length, double averageLength)
@@ -256,7 +288,7 @@ public class TextScorerTest
         double none = Double.NaN;
         assertScores(paths, products, "running sho", weights("title", 3), options(true, 0, true), 1.3308, none, none, none);
         assertScores(paths, products, "runn", weights("title", 3), options(true, 0, true), 0.4753, none, none, 0.6254);
-        assertScores(paths, products, "running s", weights("title", 3), options(true, 0, true), 0.8318, none, none, 1.0944);
+        assertScores(paths, products, "running s", weights("title", 3), options(true, 0, true), 0.9981, none, none, 1.3133);
     }
 
     private static List<TextDocument> documents(TextPaths paths, String... json)

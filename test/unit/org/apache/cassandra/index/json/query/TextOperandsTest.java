@@ -22,8 +22,13 @@ import java.util.stream.Collectors;
 
 import org.junit.Test;
 
+import org.apache.cassandra.index.json.text.RankedText;
+import org.apache.cassandra.index.json.text.TextDocument;
 import org.apache.cassandra.index.json.text.TextPaths;
 import org.apache.cassandra.index.json.text.TextQuery;
+import org.apache.cassandra.index.json.text.TextScorer;
+import org.apache.cassandra.index.json.text.TextStatistics;
+import org.apache.cassandra.index.json.text.Texts;
 import org.apache.cassandra.utils.ByteBufferUtil;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -184,9 +189,9 @@ public class TextOperandsTest
         assertInvalid("{\"filter\": {\"title\": {\"$match\": {\"query\": \"a\", \"matchCriteria\": \"ALL\"}}}}", "Neither \"any\" nor \"all\"");
         assertInvalid("{\"filter\": {\"title\": {\"$match\": {\"query\": \"a\", \"path\": \"title\"}}}}", "Unknown key");
         assertInvalid("{\"filter\": {\"title\": {\"$match\": {\"query\": \"a\", \"prefix\": 1}}}}", "Not a boolean");
-        for (String minimum : List.of("0", "-1", "1.5", "true", "null", "\"2\"", "\"-25%\"", "\"101%\"", "\"2<75%\"", "[2]"))
+        for (String minimum : List.of("1.5", "true", "null", "\"2\"", "\"-101%\"", "\"101%\"", "\"2<75%\"", "[2]"))
         {
-            String error = "Neither an integer of 1 or more nor a share of the words from \"0%\" to \"100%\"";
+            String error = "Neither an integer nor a share of the words from \"-100%\" to \"100%\"";
             assertInvalid("{\"filter\": {\"title\": {\"$match\": {\"query\": \"a\", \"minimumShouldMatch\": " + minimum + "}}}}", error);
             assertInvalid("{\"sort\": {\"$search\": {\"query\": \"a\", \"path\": \"title\", \"minimumShouldMatch\": " + minimum + "}}}", error);
         }
@@ -281,25 +286,44 @@ public class TextOperandsTest
         assertThat(query.isOfOnePath()).isFalse();
         assertThat(search(ofTwo.replace("red", "red shoes") + "\"type\": \"best_fields\"}}").isOfOnePath()).isTrue();
         assertThat(search(ofTwo + "\"type\": \"most_fields\"}}").shareOfOtherPaths()).isEqualTo(1);
+        assertThat(search(ofTwo + "\"type\": \"most_fields\", \"tie_breaker\": 0.3}}").shareOfOtherPaths()).isEqualTo(0.3f);
+        assertThat(search(ofTwo + "\"type\": \"best_fields\", \"tie_breaker\": 0.3}}").shareOfOtherPaths()).isEqualTo(0.3f);
     }
 
     @Test
     public void testMinimumOfWords() throws Exception
     {
-        String[] minimums = { "1", "2", "3", "4", "9999999999", "\"0%\"", "\"49%\"", "\"50%\"", "\"75%\"", "\"99%\"", "\"100%\"" };
-        int[] expected = { 1, 2, 3, 0, 0, 1, 1, 2, 3, 3, 0 };
+        String[] minimums = { "0", "1", "2", "3", "4", "-1", "-2", "-5", "\"0%\"", "\"49%\"", "\"50%\"", "\"75%\"", "\"99%\"", "\"100%\"", "\"-25%\"", "\"-50%\"", "\"-100%\"" };
+        int[] expected = { 1, 1, 2, 3, 0, 3, 2, 1, 1, 1, 2, 3, 3, 0, 3, 2, 1 };
         for (int i = 0; i < minimums.length; i++)
         {
             TextQuery query = search("{\"$search\": {\"query\": \"red blue red green\", \"path\": \"title\", \"minimumShouldMatch\": " + minimums[i] + "}}");
             assertThat(query.isAll()).as(minimums[i]).isEqualTo(expected[i] == 0);
             assertThat(query.minWords()).as(minimums[i]).isEqualTo(Math.max(1, expected[i]));
         }
-        String ofMost = "{\"$search\": {\"query\": \"red blue\", \"path\": \"title\", \"type\": \"most_fields\", \"minimumShouldMatch\": ";
-        assertThat(search(ofMost + "1}}").minWords()).isEqualTo(1);
-        // the paths of a single word all count in full
-        assertThat(search(ofMost.replace("red blue", "red") + "1}}").isAll()).isFalse();
-        for (String minimum : List.of("2", "\"50%\""))
-            assertInvalid("{\"sort\": " + ofMost + minimum + "}}}", "does not support a minimumShouldMatch above 1");
+        // a positive number above the query word count finds nothing
+        TextQuery impossible = search("{\"$search\": {\"query\": \"red blue red green\", \"path\": \"title\", \"minimumShouldMatch\": 9999999999}}");
+        assertThat(impossible.matches(Texts.document(PATHS, "{\"title\": \"red blue green\"}"))).isFalse();
+
+        List<TextDocument> docs = List.of(Texts.document(PATHS, "{\"title\": \"red blue\", \"a\": {\"b\": \"red blue\"}}"),
+                                          Texts.document(PATHS, "{\"title\": \"red\", \"a\": {\"b\": \"blue\"}}"),
+                                          Texts.document(PATHS, "{\"title\": \"red blue\"}"));
+        String ofMost = "{\"$search\": {\"query\": \"red blue\", \"path\": [\"title\", \"a.b\"], \"type\": \"most_fields\", \"minimumShouldMatch\": ";
+        TextScorer anyOfMost = scorer(search(ofMost + "1}}"), docs);
+        assertThat(anyOfMost.score(docs.get(1))).isNotNaN();
+        assertThat(anyOfMost.score(docs.get(0))).isGreaterThan(anyOfMost.score(docs.get(2)));
+        for (String sort : List.of(ofMost + "2}}", ofMost + "\"100%\"}}",
+                                   "{\"$search\": {\"query\": \"red blue\", \"path\": [\"title\", \"a.b\"], \"matchCriteria\": \"all\", \"type\": \"most_fields\"}}"))
+        {
+            TextScorer scorer = scorer(search(sort), docs);
+            assertThat(scorer.score(docs.get(1))).as(sort).isNaN();
+            assertThat(scorer.score(docs.get(0))).as(sort).isGreaterThan(scorer.score(docs.get(2)));
+        }
+    }
+
+    private static TextScorer scorer(TextQuery query, List<TextDocument> docs) throws Exception
+    {
+        return new TextScorer(RankedText.of(query, TextStatistics.of(query, List.of(new Texts.CountedWords(docs)), steps -> {}), false));
     }
 
     @Test
@@ -315,10 +339,7 @@ public class TextOperandsTest
             assertInvalid("{\"sort\": {\"$search\": {\"query\": \"red\", \"path\": \"title\", \"type\": " + type + "}}}", "None of \"best_fields_per_word\", \"cross_fields\", \"best_fields\", \"most_fields\"");
         for (String share : new String[]{ "-0.1", "1.1", "\"0.1\"", "true", "null" })
             assertInvalid("{\"sort\": {\"$search\": {\"query\": \"red\", \"path\": \"title\", \"tie_breaker\": " + share + "}}}", "Not ");
-        assertInvalid("{\"sort\": {\"$search\": {\"query\": \"red\", \"path\": \"title\", \"tie_breaker\": 0, \"type\": \"most_fields\"}}}", "where all paths count in full");
-        assertInvalid("{\"sort\": {\"$search\": {\"query\": \"red\", \"path\": \"title\", \"matchCriteria\": \"all\", \"type\": \"most_fields\"}}}", "does not support \"all\"");
-        assertInvalid("{\"sort\": {\"$search\": {\"query\": \"red\", \"path\": \"title\", \"tie_breaker\": 0.1, \"type\": \"best_fields\"}}}", "does not support a tie_breaker");
-        assertInvalid("{\"filter\": {\"title\": {\"$match\": {\"query\": \"red\", \"type\": \"cross_fields\"}}}}", "Unknown key");
+        assertInvalid("{\"filter\": {\"title\": {\"$match\": {\"query\": \"red\", \"type\": \"cross_fields\"}}}}", "best_fields");
         assertInvalid("{\"sort\": {\"$search\": {\"query\": \"red\", \"path\": \"title\"}, \"price\": 1}}", "text score cannot have other fields");
         assertInvalid("{\"sort\": {\"$search\": {\"query\": \"red\", \"path\": \"title\", \"fuzzy\": {}, \"maxExpansions\": 201}}}", "from 1 to 200");
         TextQuery query = search("{\"$search\": {\"query\": \"green red\", \"path\": \"title\", \"fuzzy\": {}, \"prefix\": true, \"maxExpansions\": 1000}}");

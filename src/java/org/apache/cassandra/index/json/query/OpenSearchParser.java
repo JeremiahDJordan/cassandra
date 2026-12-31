@@ -41,7 +41,6 @@ import org.apache.cassandra.index.json.model.JsonValue.Kind;
 import org.apache.cassandra.index.json.model.JsonValue.ObjectValue;
 import org.apache.cassandra.index.json.model.JsonValue.TextValue;
 import org.apache.cassandra.index.json.pattern.StringPattern;
-import org.apache.cassandra.index.json.text.InvalidTextQueryException;
 import org.apache.cassandra.index.json.text.TextPaths;
 import org.apache.cassandra.index.json.text.TextPhrase;
 import org.apache.cassandra.index.json.text.TextQuery;
@@ -558,21 +557,32 @@ final class OpenSearchParser extends SearchParser
         }
 
         Map<String, Float> paths = multi ? paths(body.get("fields"), at + ".fields") : Map.of(field.path, 1f);
-        String names = SearchWriter.textPaths(new ArrayList<>(paths.keySet()));
         String words = asText(query, at + ".query");
         boolean rank = ranks(score, at);
         String tie = null;
         if (body.get("tie_breaker") != null)
         {
             double share = finite(body.get("tie_breaker"), at + ".tie_breaker");
-            if (type.equals("best_fields") && share != 0 || most && share != 1 || phrase && share != 0 || share < 0 || share > 1)
+            if (phrase && share != 0 || share < 0 || share > 1)
                 throw unsupported(at + ".tie_breaker", "This tie_breaker for " + type);
-            if (!most && !phrase && !type.equals("best_fields"))
+            if (!phrase)
                 tie = Double.toString(share);
         }
 
         int first = texts.indexOf(paths.keySet().iterator().next());
-        prefix = prefix && texts.endsInWord(first, words);
+        boolean sameAnalyzers = true;
+        for (String path : paths.keySet())
+            sameAnalyzers &= texts.sameQueryAnalyzer(first, texts.indexOf(path));
+        if (prefix)
+        {
+            boolean ends = texts.endsInWord(first, words);
+            for (String path : paths.keySet())
+            {
+                if (texts.endsInWord(texts.indexOf(path), words) != ends)
+                    throw unsupported(at + ".fields", "This multi_match with different analyzers");
+            }
+            prefix = ends;
+        }
         String expansions = null;
         if (body.get("max_expansions") != null)
         {
@@ -587,29 +597,16 @@ final class OpenSearchParser extends SearchParser
             if (rank)
                 throw unsupported(at, "Ranking by a phrase");
             int slop = integer(body, "slop", at, 0, 0, TextPhrase.MAX_SLOP);
-            return condition(names, "$phrase", object("query", string(words), "slop", Integer.toString(slop)));
+            return condition(SearchWriter.textPaths(new ArrayList<>(paths.keySet())), "$phrase", object("query", string(words), "slop", Integer.toString(slop)));
         }
 
-        if (multi && (type.equals("bool_prefix") || body.get("prefix") != null || all || body.get("minimum_should_match") != null || type.equals("cross_fields")))
-        {
-            for (String path : paths.keySet())
-                if (!texts.sameQueryAnalyzer(first, texts.indexOf(path)))
-                    throw unsupported(at + ".fields", "This multi_match with different analyzers");
-        }
-        int minimum = 1;
-        if (edits != 0 || prefix || body.get("minimum_should_match") != null)
-        {
-            int wordCount = checkWords(paths, words, prefix, edits, at);
-            minimum = minimum(body, wordCount, at);
-            if (minimum > wordCount)
-                return NONE;
-        }
-        // These types need all the required words in one field.
-        if (most && (all || minimum > 1))
-            throw unsupported(at, "Requiring several words with " + type);
+        boolean perField = type.equals("best_fields") || most;
+        if (multi && !sameAnalyzers && (type.equals("cross_fields") || !perField && (prefix || all || body.get("minimum_should_match") != null)))
+            throw unsupported(at + ".fields", "This multi_match with different analyzers");
+        String least = body.get("minimum_should_match") == null ? null : minimumShouldMatch(body.get("minimum_should_match"), at + ".minimum_should_match");
 
-        String criteria = minimum > 1 ? null : string(all ? "all" : "any");
-        String least = minimum > 1 ? Integer.toString(minimum) : null;
+        String names = SearchWriter.textPaths(new ArrayList<>(paths.keySet()));
+        String criteria = least != null ? null : string(all ? "all" : "any");
         String fuzzy = fuzzy(null, edits, length);
         String start = prefix ? "true" : null;
         if (rank)
@@ -626,14 +623,8 @@ final class OpenSearchParser extends SearchParser
                                             "maxExpansions", expansions, "type", multi ? string(most ? "most_fields" : type) : null, "tie_breaker", tie));
             return ALL;
         }
-        String match = object("query", string(words), "matchCriteria", criteria, "minimumShouldMatch", least, "fuzzy", fuzzy, "prefix", start);
-        if (multi && type.equals("best_fields") && (all || minimum > 1))
-        {
-            List<String> any = new ArrayList<>(paths.size());
-            for (String path : paths.keySet())
-                any.add(condition(path, "$match", match));
-            return or(any);
-        }
+        String match = object("query", string(words), "matchCriteria", criteria, "minimumShouldMatch", least, "fuzzy", fuzzy, "prefix", start,
+                              "type", paths.size() > 1 && perField ? "\"best_fields\"" : null);
         return condition(names, "$match", match);
     }
 
@@ -664,60 +655,20 @@ final class OpenSearchParser extends SearchParser
         return paths;
     }
 
-    private int checkWords(Map<String, Float> paths, String words, boolean prefix, int edits, String at)
+    private static String minimumShouldMatch(JsonValue value, String at)
     {
-        try
-        {
-            TextQuery query = texts.query(words, paths, new TextQuery.Options(false, 0, 0, false, null));
-            int size = 0;
-            String last = "";
-            for (TextQuery.Word word : query.words())
-            {
-                if (!word.isAlternative())
-                    size++;
-                last = word.text();
-                // a longer one is looked for without typing errors
-                if (edits != 0 && last.codePointCount(0, last.length()) <= StringPattern.MAX_WORD_CHARACTERS)
-                {
-                    // The index looks for analyzed words with digits only as written.
-                    for (int i = 0; i < last.length(); i += Character.charCount(last.codePointAt(i)))
-                        if (Character.isDigit(last.codePointAt(i)))
-                            throw unsupported(at + ".fuzziness", "fuzziness on a word with digits");
-                }
-            }
-            // The index can leave a single letter out after other words.
-            if (prefix && size > 1 && last.codePointCount(0, last.length()) == 1)
-                throw unsupported(at, "A single letter as the last prefix after other words");
-            return size;
-        }
-        catch (InvalidTextQueryException e)
-        {
-            throw error(at, e.getMessage());
-        }
-    }
-
-    private static int minimum(ObjectValue body, int words, String at)
-    {
-        String name = "minimum_should_match";
-        JsonValue value = body.get(name);
-        if (value == null)
-            return 1;
-        String written = asText(value, at + '.' + name);
+        String written = asText(value, at);
         boolean percent = written.endsWith("%");
         try
         {
             int n = Integer.parseInt(percent ? written.substring(0, written.length() - 1) : written);
-            if (percent)
-            {
-                if (n < -100 || n > 100)
-                    throw new NumberFormatException();
-                return Math.max(1, n < 0 ? words + n * words / 100 : n * words / 100);
-            }
-            return Math.max(1, n < 0 ? words + n : n);
+            if (percent && (n < -100 || n > 100))
+                throw new NumberFormatException();
+            return percent ? string(n + "%") : Integer.toString(n);
         }
         catch (NumberFormatException e)
         {
-            throw unsupported(at + '.' + name, "This minimum_should_match");
+            throw unsupported(at, "This minimum_should_match");
         }
     }
 

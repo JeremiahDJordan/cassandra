@@ -246,8 +246,9 @@ public final class RankedText
     private final int minWords;
     /** The part of what a word adds at a path that isn't its best one that counts too. */
     private final float shareOfOtherPaths;
-    /** Whether a document has the score of its best path. */
-    private final boolean isOfOnePath;
+    /** By field, how many of its words it needs when each path needs its own words, 0 if it has none, {@code null} otherwise. */
+    @Nullable
+    private final int[] minWordsOfField;
     /** One more than the largest number of a field. */
     private final int fieldCount;
     /** Whose documents aren't found by this one, {@code null} if it isn't a search for the other words. */
@@ -256,12 +257,13 @@ public final class RankedText
     /** By path and encoded length: what a frequency is multiplied with. */
     private final float[][] lengthFactors;
 
-    private RankedText(int[] paths, float[] averageLengths, List<Word> words, boolean isAll, int minWords, float shareOfOtherPaths, boolean isOfOnePath)
+    private RankedText(int[] paths, float[] averageLengths, List<Word> words, boolean isAll, int minWords, float shareOfOtherPaths, @Nullable int[] minWordsOfField)
     {
-        this(paths, averageLengths, words, isAll, minWords, shareOfOtherPaths, isOfOnePath, null);
+        this(paths, averageLengths, words, isAll, minWords, shareOfOtherPaths, minWordsOfField, null);
     }
 
-    private RankedText(int[] paths, float[] averageLengths, List<Word> words, boolean isAll, int minWords, float shareOfOtherPaths, boolean isOfOnePath, @Nullable RankedText best)
+    private RankedText(int[] paths, float[] averageLengths, List<Word> words, boolean isAll, int minWords, float shareOfOtherPaths, @Nullable int[] minWordsOfField,
+                       @Nullable RankedText best)
     {
         this.best = best;
         this.paths = paths;
@@ -270,8 +272,8 @@ public final class RankedText
         this.isAll = isAll;
         this.minWords = minWords;
         this.shareOfOtherPaths = shareOfOtherPaths;
-        this.isOfOnePath = isOfOnePath;
-        int lastField = 0;
+        this.minWordsOfField = minWordsOfField;
+        int lastField = minWordsOfField == null ? 0 : minWordsOfField.length - 1;
         for (Word word : words)
         {
             for (int field : word.fields)
@@ -344,7 +346,7 @@ public final class RankedText
             List<Word> words = new ArrayList<>(found.size());
             for (Found word : found)
                 words.add(weighted(query, word, paths, documents));
-            RankedText ranked = new RankedText(paths, averageLengths, Collections.unmodifiableList(words), query.isAll(), query.minWords(), query.shareOfOtherPaths(), query.isOfOnePath());
+            RankedText ranked = new RankedText(paths, averageLengths, Collections.unmodifiableList(words), query.isAll(), query.minWords(), query.shareOfOtherPaths(), query.minWordsOfField());
             if (serializer.serializedSize(ranked, MessagingService.current_version) <= MAX_BYTES
                 && stateSerializer.serializedSize(ranked, MessagingService.current_version) <= MAX_BYTES)
                 return ranked;
@@ -547,7 +549,7 @@ public final class RankedText
 
     private RankedText withWords(List<Word> changed)
     {
-        return new RankedText(paths, averageLengths, Collections.unmodifiableList(changed), isAll, minWords, shareOfOtherPaths, isOfOnePath);
+        return new RankedText(paths, averageLengths, Collections.unmodifiableList(changed), isAll, minWords, shareOfOtherPaths, minWordsOfField);
     }
 
     public boolean hasChosenWords()
@@ -571,7 +573,7 @@ public final class RankedText
         List<Word> all = new ArrayList<>(words.size());
         for (Word word : words)
             all.add(new Word(word.word, word.paths, word.fields, word.weights, word.otherWeights, null, null));
-        return new RankedText(paths, averageLengths, Collections.unmodifiableList(all), isAll, minWords, shareOfOtherPaths, isOfOnePath, this);
+        return new RankedText(paths, averageLengths, Collections.unmodifiableList(all), isAll, minWords, shareOfOtherPaths, minWordsOfField, this);
     }
 
     /**
@@ -615,7 +617,7 @@ public final class RankedText
             if (word.chosen != null || !word.word.hasPattern())
                 lists += (long) (word.word.terms().size() + (word.chosen == null ? 0 : word.chosen.size())) * word.paths.length;
         }
-        lists *= TextQuery.listsOfTerm(isAll || minWords > 1, shareOfOtherPaths);
+        lists *= TextQuery.listsOfTerm(isAll || minWords > 1, shareOfOtherPaths, isOfOnePath());
         return (int) Math.min(lists, TextSearch.MAX_OPEN_TERMS);
     }
 
@@ -767,7 +769,7 @@ public final class RankedText
         {
             Word word = words.get(position);
             // a document with one of these is among those of the best words
-            if (leftOut >= 0 && leftOut != position && !isAll && minWords == 1)
+            if (leftOut >= 0 && leftOut != position && !needsSeveralWords())
             {
                 all.add(Collections.emptyList());
                 continue;
@@ -857,7 +859,8 @@ public final class RankedText
     {
         if (best != null)
             return best.isOf(query);
-        if (isAll != query.isAll() || minWords != query.minWords() || shareOfOtherPaths != query.shareOfOtherPaths() || isOfOnePath != query.isOfOnePath() || words.size() != query.words().size() || paths.length != query.pathCount())
+        if (isAll != query.isAll() || minWords != query.minWords() || shareOfOtherPaths != query.shareOfOtherPaths()
+            || !Arrays.equals(minWordsOfField, query.minWordsOfField()) || words.size() != query.words().size() || paths.length != query.pathCount())
             return false;
         for (int i = 0; i < paths.length; i++)
         {
@@ -953,33 +956,71 @@ public final class RankedText
     }
 
     /**
-     * @param words of the search, with the terms of each
-     * @return the searches of which a document has the best score. Without {@link TextQuery#isOfOnePath} it is only this one
+     * The words of one path and how many of them a document needs there.
      */
-    List<List<List<Term>>> ofEachPath(List<List<Term>> words)
+    static final class PathSearch
     {
-        if (!isOfOnePath)
-            return Collections.singletonList(words);
-        List<List<List<Term>>> paths = new ArrayList<>(fieldCount);
+        final List<List<Term>> words;
+        final boolean isAll;
+        final int minWords;
+
+        PathSearch(List<List<Term>> words, boolean isAll, int minWords)
+        {
+            this.words = words;
+            this.isAll = isAll;
+            this.minWords = minWords;
+        }
+    }
+
+    /**
+     * @param wordTerms of the search, with the terms of each
+     * @return the searches of each path when {@link TextQuery#isOfOnePath} is set, else this search alone
+     */
+    List<PathSearch> ofEachPath(List<List<Term>> wordTerms)
+    {
+        if (!isOfOnePath())
+            return Collections.singletonList(new PathSearch(wordTerms, isAll, minWords));
+        List<PathSearch> paths = new ArrayList<>(fieldCount);
         for (int field = 0; field < fieldCount; field++)
         {
-            List<List<Term>> ofField = new ArrayList<>(words.size());
-            boolean hasWord = false;
-            for (List<Term> word : words)
+            int required = minWordsOfField[field];
+            if (required == 0)
+                continue;
+            List<List<Term>> ofField = new ArrayList<>(wordTerms.size());
+            int group = 0;
+            for (int i = 0; i < words.size(); group++)
             {
+                boolean belongs = false;
+                do
+                    belongs |= hasField(words.get(i++), field);
+                while (i < words.size() && words.get(i).word.isAlternative());
+                if (!belongs)
+                    continue;
                 List<Term> terms = new ArrayList<>();
-                for (Term term : word)
+                for (Term term : wordTerms.get(group))
                 {
                     if (term.field == field)
                         terms.add(term);
                 }
-                hasWord |= !terms.isEmpty();
                 ofField.add(terms);
             }
-            if (hasWord)
-                paths.add(ofField);
+            if (!ofField.isEmpty())
+            {
+                boolean fieldIsAll = required == ofField.size();
+                paths.add(new PathSearch(ofField, fieldIsAll, fieldIsAll ? 1 : required));
+            }
         }
         return paths;
+    }
+
+    private static boolean hasField(Word word, int field)
+    {
+        for (int f : word.fields)
+        {
+            if (f == field)
+                return true;
+        }
+        return false;
     }
 
     /**
@@ -1001,6 +1042,11 @@ public final class RankedText
      */
     <T> void visitParts(List<T> terms, ToIntFunction<T> fieldOf, PartVisitor<T> visitor)
     {
+        if (isOfOnePath())
+        {
+            visitor.visit(terms, 1, false);
+            return;
+        }
         if (hasBestPath())
             visitor.visit(terms, 1 - shareOfOtherPaths, false);
         if (shareOfOtherPaths == 0)
@@ -1037,6 +1083,15 @@ public final class RankedText
      */
     double limit(float[] largest, @Nullable Term term)
     {
+        if (isOfOnePath())
+        {
+            if (term != null)
+                return term.weight + TextSearch.ROUNDING;
+            float best = 0;
+            for (float weight : largest)
+                best = Math.max(best, weight);
+            return best > 0 ? best + TextSearch.ROUNDING : 0;
+        }
         if (term != null && shareOfOtherPaths == 0)
             return term.weight + TextSearch.ROUNDING;
         float best = 0;
@@ -1059,7 +1114,7 @@ public final class RankedText
      */
     private boolean hasFields()
     {
-        return hasFields(shareOfOtherPaths, isOfOnePath);
+        return hasFields(shareOfOtherPaths, isOfOnePath());
     }
 
     private static boolean hasFields(float shareOfOtherPaths, boolean isOfOnePath)
@@ -1072,12 +1127,53 @@ public final class RankedText
      */
     private boolean hasBestPath()
     {
-        return shareOfOtherPaths == 0 || TextQuery.listsOfTerm(isAll || minWords > 1, shareOfOtherPaths) > 1;
+        return !isOfOnePath() && (shareOfOtherPaths == 0 || TextQuery.listsOfTerm(isAll || minWords > 1, shareOfOtherPaths, false) > 1);
     }
 
     boolean isOfOnePath()
     {
-        return isOfOnePath;
+        return minWordsOfField != null;
+    }
+
+    /**
+     * @return whether the scores of the paths that have their words are combined beyond the best one
+     */
+    boolean isSumOfPaths()
+    {
+        return isOfOnePath() && shareOfOtherPaths > 0;
+    }
+
+    float shareOfOtherPaths()
+    {
+        return shareOfOtherPaths;
+    }
+
+    double scoreOfPaths(double best, double sum)
+    {
+        return best + shareOfOtherPaths * (sum - best);
+    }
+
+    /**
+     * @return how many of its words a path needs if {@link #isOfOnePath} is set, 0 if it has none
+     */
+    int minWords(int field)
+    {
+        return minWordsOfField[field];
+    }
+
+    private boolean needsSeveralWords()
+    {
+        if (isAll || minWords > 1)
+            return true;
+        if (minWordsOfField != null)
+        {
+            for (int min : minWordsOfField)
+            {
+                if (min > 1)
+                    return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -1094,19 +1190,24 @@ public final class RankedText
     final class Parts
     {
         private float ofBest;
-        /** The share of each path, or all of it with {@link #isOfOnePath}. */
+        /** The share of each path, or all of it with {@link #isOfOnePath()}. */
         @Nullable
-        private final float[] ofFields = shareOfOtherPaths == 0 && !isOfOnePath ? null : new float[fieldCount];
+        private final float[] ofFields = shareOfOtherPaths == 0 && !isOfOnePath() ? null : new float[fieldCount];
 
         private void add(Term term, @Nullable TextDocument.Text text, int frequency)
         {
             if (frequency == 0)
                 return;
             byte length = text.encodedLength();
+            if (isOfOnePath())
+            {
+                ofFields[term.field] = Math.max(ofFields[term.field], part(term.path, term.weight, frequency, length));
+                return;
+            }
             if (hasBestPath())
                 ofBest = Math.max(ofBest, part(term.path, term.weight * (1 - shareOfOtherPaths), frequency, length));
             if (ofFields != null)
-                ofFields[term.field] = Math.max(ofFields[term.field], part(term.path, isOfOnePath ? term.weight : term.weight * shareOfOtherPaths, frequency, length));
+                ofFields[term.field] = Math.max(ofFields[term.field], part(term.path, term.weight * shareOfOtherPaths, frequency, length));
         }
 
         float ofField(int field)
@@ -1187,7 +1288,7 @@ public final class RankedText
             out.writeBoolean(ranked.isAll);
             out.writeUnsignedVInt32(ranked.minWords);
             out.writeFloat(ranked.shareOfOtherPaths);
-            out.writeBoolean(ranked.isOfOnePath);
+            TextQuery.writeMinWordsOfField(ranked.minWordsOfField, out);
             out.writeUnsignedVInt32(ranked.paths.length);
             for (int i = 0; i < ranked.paths.length; i++)
             {
@@ -1236,7 +1337,7 @@ public final class RankedText
             boolean isAll = in.readBoolean();
             int minWords = TextQuery.readMinWords(in, isAll);
             float shareOfOtherPaths = TextQuery.readShare(in);
-            boolean isOfOnePath = in.readBoolean();
+            int[] minWordsOfField = TextQuery.readMinWordsOfField(in);
             int[] paths = new int[CheckedInput.readCount(in, TextQuery.MAX_FIELDS)];
             float[] averageLengths = new float[paths.length];
             for (int i = 0; i < paths.length; i++)
@@ -1258,8 +1359,8 @@ public final class RankedText
                 {
                     pathsOf[j] = CheckedInput.readNumber(in, Short.MAX_VALUE);
                     TextQuery.check(contains(paths, pathsOf[j]));
-                    if (hasFields(shareOfOtherPaths, isOfOnePath))
-                        fields[j] = CheckedInput.readNumber(in, paths.length - 1);
+                    if (hasFields(shareOfOtherPaths, minWordsOfField != null))
+                        fields[j] = CheckedInput.readNumber(in, minWordsOfField == null ? paths.length - 1 : minWordsOfField.length - 1);
                     weights[j] = readWeight(in);
                     if (word.hasPattern())
                         otherWeights[j] = readWeight(in);
@@ -1286,7 +1387,7 @@ public final class RankedText
                 }
                 words.add(new Word(word, pathsOf, fields, weights, otherWeights, chosen, hashes));
             }
-            RankedText ranked = new RankedText(paths, averageLengths, Collections.unmodifiableList(words), isAll, minWords, shareOfOtherPaths, isOfOnePath);
+            RankedText ranked = new RankedText(paths, averageLengths, Collections.unmodifiableList(words), isAll, minWords, shareOfOtherPaths, minWordsOfField);
             TextQuery.check(!hasOtherWords || ranked.hasChosenWords());
             return hasOtherWords ? ranked.withOtherWords() : ranked;
         }
@@ -1312,7 +1413,8 @@ public final class RankedText
         public long serializedSize(RankedText all, int version)
         {
             RankedText ranked = all.best == null ? all : all.best;
-            long size = TypeSizes.sizeof(all.best != null) + TypeSizes.sizeof(ranked.isAll) + TypeSizes.sizeofUnsignedVInt(ranked.minWords) + TypeSizes.sizeof(ranked.shareOfOtherPaths) + TypeSizes.sizeof(ranked.isOfOnePath) + TypeSizes.sizeofUnsignedVInt(ranked.paths.length)
+            long size = TypeSizes.sizeof(all.best != null) + TypeSizes.sizeof(ranked.isAll) + TypeSizes.sizeofUnsignedVInt(ranked.minWords) + TypeSizes.sizeof(ranked.shareOfOtherPaths)
+                        + TextQuery.minWordsOfFieldSize(ranked.minWordsOfField) + TypeSizes.sizeofUnsignedVInt(ranked.paths.length)
                         + TypeSizes.sizeofUnsignedVInt(ranked.words.size());
             for (int i = 0; i < ranked.paths.length; i++)
                 size += TypeSizes.sizeofUnsignedVInt(ranked.paths[i]) + TypeSizes.sizeof(ranked.averageLengths[i]);

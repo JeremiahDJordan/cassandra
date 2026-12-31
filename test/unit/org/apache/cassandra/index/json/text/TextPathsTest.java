@@ -17,6 +17,7 @@ package org.apache.cassandra.index.json.text;
 
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
@@ -291,17 +292,32 @@ public class TextPathsTest
     }
 
     /**
-     * A word that only one of the analyzers leaves out isn't needed in a search of all paths together.
+     * Each path uses the words of its own query analyzer in best_fields and most_fields, and endsInWord uses the typing analyzer when present.
      */
     @Test
-    public void testSearchOfOnePathWithDifferentAnalyzers() throws InvalidTextQueryException
+    public void testSearchOfOnePathWithDifferentAnalyzers() throws Exception
     {
-        TextPaths paths = new TextPaths(List.of(new Definition("title", "english", null), new Definition("body", "standard", null), new Definition("note", "standard", null)));
-        TextQuery.Options all = new TextQuery.Options(true, 0, 0, false, false, null, false, 0, true);
-        TextQuery.Options any = new TextQuery.Options(false, 0, 0, false, false, null, false, 0, true);
-        assertThatExceptionOfType(InvalidTextQueryException.class).isThrownBy(() -> paths.query("the river", Map.of("title", 1f, "body", 1f), all)).withMessageContaining("same query analyzer");
-        assertThat(paths.query("the river", Map.of("title", 1f, "body", 1f), any).isOfOnePath()).isTrue();
-        assertThat(paths.query("the river", Map.of("body", 1f, "note", 1f), all).words()).hasSize(2);
+        TextPaths paths = new TextPaths(List.of(new Definition("title", "english", null, true, List.of()), new Definition("body", "standard", null)));
+        assertThat(paths.endsInWord(0, "red a")).isTrue();
+        assertThat(paths.endsInWord(0, "red a ")).isFalse();
+        assertThat(paths.endsInWord(1, "red a")).isTrue();
+
+        Map<String, Float> weights = new LinkedHashMap<>();
+        weights.put("title", 1f);
+        weights.put("body", 1f);
+        List<TextDocument> docs = List.of(document(paths, "{\"title\": \"river\", \"body\": \"the river\"}"),
+                                          document(paths, "{\"title\": \"river\", \"body\": \"the\"}"),
+                                          document(paths, "{\"title\": \"blue\", \"body\": \"river\"}"));
+        for (float share : new float[]{ 0, 1 })
+        {
+            TextQuery query = paths.query("the river", weights, new TextQuery.Options(true, 0, 0, false, false, null, false, share, true));
+            TextScorer scorer = new TextScorer(RankedText.of(query, TextStatistics.of(query, List.of(new Texts.CountedWords(docs)), steps -> {}), false));
+            assertThat(scorer.score(docs.get(0))).isNotNaN();
+            assertThat(scorer.score(docs.get(1))).isNotNaN();
+            assertThat(scorer.score(docs.get(2))).isNaN();
+            if (share == 1)
+                assertThat(scorer.score(docs.get(0))).isGreaterThan(scorer.score(docs.get(1)));
+        }
     }
 
     @Test

@@ -286,19 +286,16 @@ public final class SearchWriter
         String criteria = member(search, "matchCriteria");
         if (minimum == null && criteria == null)
             criteria = "\"any\"";
+        String type = member(search, "type");
+        // one of the paths has the words that are needed by itself
+        boolean isPerPath = paths.size() > 1 && ("\"best_fields\"".equals(type) || "\"most_fields\"".equals(type));
         String words = object("query", member(search, "query"),
                               "matchCriteria", criteria,
                               "minimumShouldMatch", minimum,
                               "fuzzy", member(search, "fuzzy"),
-                              "prefix", member(search, "prefix"));
-        String type = member(search, "type");
-        // one of the paths has the words that are needed by itself
-        if ("\"any\"".equals(criteria) || !"\"best_fields\"".equals(type) && !"\"most_fields\"".equals(type))
-            return condition(textPaths(paths), "$match", words);
-        List<String> ofPaths = new ArrayList<>(paths.size());
-        for (String each : paths)
-            ofPaths.add(condition(each, "$match", words));
-        return or(ofPaths);
+                              "prefix", member(search, "prefix"),
+                              "type", isPerPath ? "\"best_fields\"" : null);
+        return condition(textPaths(paths), "$match", words);
     }
 
     @Nullable

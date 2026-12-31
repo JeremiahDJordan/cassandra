@@ -366,14 +366,14 @@ multi-column BM25 queries. Multi-column BM25 requires messaging version `DS_24` 
 other matching columns' scores alongside the best column. Allowed with `best_fields_per_word`, `cross_fields`, and
 `best_fields`, and refused with `most_fields` or on single-column BM25 queries.
 * `fuzziness`: for single-column and multi-column BM25 queries on SAI format `JA` indexes, allows Damerau-Levenshtein
-edit matching on analyzed query words without digits (`0`, `1`, `2`, or `AUTO`, which allows 0 edits for 1-2 code
-points, 1 edit for 3-5, and 2 edits for 6 or more). A word of more than 64 code points only matches exactly. Requires
+edit matching on analyzed query words (`0`, `1`, `2`, or `AUTO`, which allows 0 edits for 1-2 code points, 1 edit for
+3-5, and 2 edits for 6 or more). A word of more than 64 code points only matches exactly. Requires
 messaging version `DS_24` across contacted nodes.
 * `prefix_length`: number of leading code points that must match exactly for fuzzy matching, from `0` to `20` (default
 `0`). Requires a non-zero `fuzziness`.
 * `prefix`: `'true'` or `'false'` (default `'false'`). When `'true'`, matches the last analyzed query word as a prefix
-(taking precedence over `fuzziness` on that last word) and omits a trailing single non-CJK letter after a multi-character
-word. Requires SAI format `JA` indexes and messaging version `DS_24` across contacted nodes.
+(taking precedence over `fuzziness` on that last word), also if it is a single letter. Requires SAI format `JA` indexes
+and messaging version `DS_24` across contacted nodes.
 * `max_expansions`: maximum number of expanded index terms per pattern word (`1` to `200` for fuzzy-only queries, `1` to
 `1000` when `prefix` is `'true'`; defaults are `50` for fuzzy and `200` for prefix). When `prefix` is `'true'`, the
 fuzzy words before the last one still have at most `200`. The expansions of all words, times the columns that are

@@ -103,6 +103,22 @@ public class OpenSearchParserTest
               "{'sort':{'$search':{'path':{'title':2.0,'body':1.0},'query':'a b','type':'best_fields_per_word','tie_breaker':0.3,'matchCriteria':'any'}}}");
         check("{'query':{'match':{'title':'a b'}},'sort':[{'price':'desc'},{'title.keyword':{'missing':'_first'}}]}",
               "{'filter':{'title':{'$match':{'query':'a b','matchCriteria':'any'}}},'sort':{'price':{'order':'desc','missing':'_last'},'title':{'order':'asc','missing':'_first'}}}");
+        clause("'bool':{'filter':{'match':{'title':{'query':'ab2024','fuzziness':1}}}}",
+               "'title':{'$match':{'query':'ab2024','matchCriteria':'any','fuzzy':{'maxEdits':1,'prefixLength':0,'exactEdits':true}}}");
+        check("{'query':{'match_bool_prefix':{'title':'kestrel p'}}}",
+              "{'sort':{'$search':{'path':'title','query':'kestrel p','matchCriteria':'any','prefix':true}}}");
+        check("{'query':{'multi_match':{'query':'a b','fields':['title','body'],'type':'most_fields','operator':'and'}}}",
+              "{'sort':{'$search':{'path':{'title':1.0,'body':1.0},'query':'a b','type':'most_fields','matchCriteria':'all'}}}");
+        clause("'bool':{'filter':{'multi_match':{'query':'a b','fields':['title','body'],'type':'most_fields','operator':'and'}}}",
+               "'title,body':{'$match':{'query':'a b','matchCriteria':'all','type':'best_fields'}}");
+        check("{'query':{'multi_match':{'query':'a b','fields':['title','body'],'type':'bool_prefix','operator':'and'}}}",
+              "{'sort':{'$search':{'path':{'title':1.0,'body':1.0},'query':'a b','type':'most_fields','matchCriteria':'all','prefix':true}}}");
+        clause("'bool':{'filter':{'multi_match':{'query':'a b','fields':['title','body'],'type':'bool_prefix','operator':'and'}}}",
+               "'title,body':{'$match':{'query':'a b','matchCriteria':'all','prefix':true,'type':'best_fields'}}");
+        check("{'query':{'multi_match':{'query':'a b c','fields':['title','body'],'type':'most_fields','minimum_should_match':-1}}}",
+              "{'sort':{'$search':{'path':{'title':1.0,'body':1.0},'query':'a b c','type':'most_fields','minimumShouldMatch':-1}}}");
+        clause("'bool':{'filter':{'multi_match':{'query':'a b c','fields':['title','body'],'type':'most_fields','minimum_should_match':'-50%'}}}",
+               "'title,body':{'$match':{'query':'a b c','minimumShouldMatch':'-50%','type':'best_fields'}}");
     }
 
     @Test
@@ -143,9 +159,13 @@ public class OpenSearchParserTest
         reject("{'query':{'match_all':{'_name':1}}}", "at query.match_all._name");
         reject("{'query':{'match_all':{}},'track_scores':true}", "track_scores");
         reject("{'query':{'match_all':{}},'track_scores':'x'}", "track_scores");
-        reject("{'query':{'multi_match':{'query':'a','fields':['title','body'],'tie_breaker':0.5}}}", "tie_breaker");
+        check("{'query':{'multi_match':{'query':'a','fields':['title','body'],'tie_breaker':0.5}}}",
+              "{'sort':{'$search':{'path':{'title':1.0,'body':1.0},'query':'a','type':'best_fields','tie_breaker':0.5,'matchCriteria':'any'}}}");
         check("{'query':{'multi_match':{'query':'a','fields':['title','body'],'tie_breaker':0.0}}}",
-              "{'sort':{'$search':{'path':{'title':1.0,'body':1.0},'query':'a','type':'best_fields','matchCriteria':'any'}}}");
+              "{'sort':{'$search':{'path':{'title':1.0,'body':1.0},'query':'a','type':'best_fields','tie_breaker':0.0,'matchCriteria':'any'}}}");
+        check("{'query':{'multi_match':{'query':'a','fields':['title','body'],'type':'most_fields','tie_breaker':0.0}}}",
+              "{'sort':{'$search':{'path':{'title':1.0,'body':1.0},'query':'a','type':'most_fields','tie_breaker':0.0,'matchCriteria':'any'}}}");
+        reject("{'query':{'multi_match':{'query':'a','fields':['title','body'],'tie_breaker':1.5}}}", "tie_breaker");
         check("{'sort':{'n':'desc'}}", "{'sort':{'n':{'order':'desc','missing':'_last'}}}");
         reject("{'query':{},'size':10}", "LIMIT");
         reject("{'query':{},'filter':{}}", "at filter");
@@ -162,9 +182,9 @@ public class OpenSearchParserTest
         reject("{'query':{'bool':{'must':[{'match':{'title':'a'}},{" + alternatives + "}]}}}", "add to its score. Move them to filter, or add a sort at query.bool.must[1].bool.should");
         check("{'query':{'bool':{'must':{'match':{'title':'a'}},'filter':{" + alternatives + "}}}}",
               "{'filter':{'$or':[{'n':{'$eq':1}},{'n':{'$eq':2}}]},'sort':{'$search':{'path':'title','query':'a','matchCriteria':'any'}}}");
-        clause("'bool':{'filter':{'multi_match':{'query':'a b','fields':['title','body']}}}", "'title,body':{'$match':{'query':'a b','matchCriteria':'any'}}");
+        clause("'bool':{'filter':{'multi_match':{'query':'a b','fields':['title','body']}}}", "'title,body':{'$match':{'query':'a b','matchCriteria':'any','type':'best_fields'}}");
         clause("'bool':{'filter':{'multi_match':{'query':'a b','fields':['title','body'],'operator':'and'}}}",
-               "'$or':[{'title':{'$match':{'query':'a b','matchCriteria':'all'}}},{'body':{'$match':{'query':'a b','matchCriteria':'all'}}}]");
+               "'title,body':{'$match':{'query':'a b','matchCriteria':'all','type':'best_fields'}}");
         reject("{'query':{'range':{'title':{}}}}", "title.keyword");
         reject("{'query':{'match':{'title':{'query':'river','fuzziness':1,'max_expansions':201}}}}", "at query.match.title.max_expansions");
         reject("{'query':{'match_bool_prefix':{'title':{'query':'river ','max_expansions':5}}}}", "at query.match_bool_prefix.title.max_expansions");

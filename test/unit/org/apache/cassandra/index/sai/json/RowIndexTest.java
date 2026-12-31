@@ -1026,13 +1026,23 @@ public class RowIndexTest extends JsonIndexTester
         execute("INSERT INTO %s (id, title) VALUES (1, 'red')");
         execute("INSERT INTO %s (id, title) VALUES (2, 'red fox')");
         execute("INSERT INTO %s (id, title) VALUES (3, 'blue')");
+        execute("INSERT INTO %s (id, title) VALUES (4, 'red fox')");
         flush();
         execute("UPDATE %s SET body = 'fox' WHERE id = 1");
         execute("UPDATE %s SET a = 1 WHERE id = 2");
         execute("UPDATE %s SET body = 'fox red' WHERE id = 3");
+        execute("UPDATE %s SET body = 'red fox' WHERE id = 4");
         beforeAndAfterFlushAndCompaction(() -> {
-            String search = "{\"query\": \"red fox\", \"path\": [\"title\", \"body\"], \"type\": \"best_fields\", \"matchCriteria\": \"all\"}";
-            assertRowsIgnoringOrder(search("{\"sort\": {\"$search\": " + search + "}}"), row(2), row(3));
+            for (String type : new String[]{ "best_fields", "most_fields" })
+            {
+                String search = "{\"sort\": {\"$search\": {\"query\": \"red fox\", \"path\": [\"title\", \"body\"], \"type\": \"" + type + "\", \"matchCriteria\": \"all\"}}}";
+                assertRowsIgnoringOrder(search(search), row(2), row(3), row(4));
+                assertRows(executeLocalSearch("SELECT count(*) FROM %s WHERE expr(" + index + ", ?)", search), row(3L));
+            }
+            // with most_fields the row that has both words in both columns ranks first
+            assertThat(executeLocalSearch("SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 1",
+                                          "{\"sort\": {\"$search\": {\"query\": \"red fox\", \"path\": [\"title\", \"body\"], \"type\": \"most_fields\", \"matchCriteria\": \"all\"}}}").one().getInt("id"))
+            .isEqualTo(4);
         });
     }
 
@@ -1227,7 +1237,12 @@ public class RowIndexTest extends JsonIndexTester
             assertNumberOfWords("tags", 3);
             assertRowsIgnoringOrder(search("{\"filter\": {\"$not\": {\"title, body\": {\"$match\": {\"query\": \"red fox blue\", \"minimumShouldMatch\": 2}}}}}"), row(4), row(5), row(6));
             // one of the columns has to have both
-            assertRowsIgnoringOrder(search("{\"sort\": {\"$search\": {\"query\": \"red fox blue\", \"path\": [\"title\", \"body\"], \"type\": \"best_fields\", \"minimumShouldMatch\": 2}}}"), row(2), row(3));
+            for (String type : new String[]{ "best_fields", "most_fields" })
+            {
+                String search = "{\"sort\": {\"$search\": {\"query\": \"red fox blue\", \"path\": [\"title\", \"body\"], \"type\": \"" + type + "\", \"minimumShouldMatch\": 2}}}";
+                assertRowsIgnoringOrder(search(search), row(2), row(3));
+                assertRows(executeLocalSearch("SELECT count(*) FROM %s WHERE expr(" + index + ", ?)", search), row(2L));
+            }
         });
     }
 

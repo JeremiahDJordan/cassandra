@@ -418,13 +418,14 @@ public class MemoryTextTest
 
     private TextQuery.Options options(boolean isAll, boolean hasPrefix, int maxExpansions) throws InvalidTextQueryException
     {
-        int way = random.nextInt(5);
+        int way = random.nextInt(7);
         if (way == 4)
         {
             int minWords = 1 + random.nextInt(4);
-            return new TextQuery.Options(isAll, words -> minWords, 0, 0, false, hasPrefix, maxExpansions, false, random.nextInt(3) / 2f, false);
+            float share = random.nextInt(3) / 2f;
+            return new TextQuery.Options(isAll, words -> minWords, 0, 0, false, hasPrefix, maxExpansions, false, share, share > 0 && random.nextBoolean());
         }
-        return new TextQuery.Options(isAll, 0, 0, false, hasPrefix, maxExpansions, false, way == 1 ? 0.4f : way == 2 ? 1 : 0, way == 3);
+        return new TextQuery.Options(isAll, 0, 0, false, hasPrefix, maxExpansions, false, way == 1 || way == 6 ? 0.4f : way == 2 || way == 5 ? 1 : 0, way == 3 || way >= 5);
     }
 
     /**
@@ -597,7 +598,7 @@ public class MemoryTextTest
             {
                 float score = scorer.score(document(texts.get(row)));
                 // of the words that begin with the last one only the best are looked for, and all words can be needed at one path
-                if (query.words().stream().allMatch(word -> word.pattern() == null) && !(query.isOfOnePath() && query.isAll()))
+                if (query.words().stream().allMatch(word -> word.pattern() == null) && !query.isOfOnePath())
                     assertEquals(matches(query, row), !Float.isNaN(score));
                 if (!Float.isNaN(score) && (!hasFilter || accepted[row]))
                     scores.put(row, score);

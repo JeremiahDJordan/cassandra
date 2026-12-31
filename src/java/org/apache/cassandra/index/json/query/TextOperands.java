@@ -55,7 +55,7 @@ final class TextOperands
     private static final String PATH = "path";
     private static final String MATCH_CRITERIA = "matchCriteria";
     private static final String MINIMUM_SHOULD_MATCH = "minimumShouldMatch";
-    private static final Pattern SHARE_OF_WORDS = Pattern.compile("(100|[1-9]?[0-9])%");
+    private static final Pattern SHARE_OF_WORDS = Pattern.compile("-?(100|[1-9]?[0-9])%");
     private static final String FUZZY = "fuzzy";
     private static final String PREFIX = "prefix";
     private static final String MAX_EDITS = "maxEdits";
@@ -81,7 +81,7 @@ final class TextOperands
     private static final Set<String> LIKE_KEYS = Set.of(LIKE, ESCAPE, AS_WRITTEN);
     private static final Set<String> WORD_KEYS = Set.of(WORD, FUZZY);
     private static final Set<String> WORD_SEARCH_KEYS = Set.of(WORD, PATH);
-    private static final Set<String> MATCH_KEYS = Set.of(QUERY, MATCH_CRITERIA, MINIMUM_SHOULD_MATCH, FUZZY, PREFIX);
+    private static final Set<String> MATCH_KEYS = Set.of(QUERY, MATCH_CRITERIA, MINIMUM_SHOULD_MATCH, FUZZY, PREFIX, TYPE);
     private static final Set<String> SEARCH_KEYS = Set.of(QUERY, PATH, MATCH_CRITERIA, MINIMUM_SHOULD_MATCH, FUZZY, PREFIX, MAX_EXPANSIONS, TYPE, TIE_BREAKER);
     private static final Set<String> FUZZY_KEYS = Set.of(MAX_EDITS, PREFIX_LENGTH, PatternOperands.EXACT_EDITS);
     private static final Map<String, String> UNSUPPORTED_KEYS = Map.of("boost", "a boost of the score");
@@ -99,29 +99,50 @@ final class TextOperands
     /**
      * @param name the list of paths before the operator
      * @param position of the operand in the expression
+     * @return one filter for each path when {@code "type": "best_fields"} is set on several paths, else one filter
      */
-    Filter match(String name, JsonValue operand, ValuePath position, boolean isNegated) throws InvalidExpressionException
+    List<Filter> match(String name, JsonValue operand, ValuePath position, boolean isNegated) throws InvalidExpressionException
     {
         Map<String, Float> weights = new LinkedHashMap<>();
         for (String path : name.split(",", -1))
             addPath(weights, path.trim(), 1, position);
         if (operand.kind() == Kind.STRING)
-            return new Filter.TextMatch(name, query(((TextValue) operand).text(), weights, true, null, 0, 0, false, false, null, false, 0, false, position), isNegated);
+            return Collections.singletonList(textMatch(name, query(((TextValue) operand).text(), weights, true, null, 0, 0, false, false, null, false, 0, false, position), isNegated));
 
         if (operand.kind() == Kind.OBJECT && ((ObjectValue) operand).get(LIKE) != null)
-            return new Filter.TextMatch(name, wordLike((ObjectValue) operand, weights.keySet(), position), isNegated);
+            return Collections.singletonList(new Filter.TextMatch(name, wordLike((ObjectValue) operand, weights.keySet(), position), isNegated));
 
         if (operand.kind() == Kind.OBJECT && ((ObjectValue) operand).get(REGEX) != null)
-            return new Filter.TextMatch(name, wordRegex((ObjectValue) operand, weights.keySet(), position), isNegated);
+            return Collections.singletonList(new Filter.TextMatch(name, wordRegex((ObjectValue) operand, weights.keySet(), position), isNegated));
 
         if (operand.kind() == Kind.OBJECT && ((ObjectValue) operand).get(PatternOperands.NEAR) != null)
-            return new Filter.TextMatch(name, wordNear((ObjectValue) operand, weights.keySet(), position), isNegated);
+            return Collections.singletonList(new Filter.TextMatch(name, wordNear((ObjectValue) operand, weights.keySet(), position), isNegated));
 
         if (operand.kind() == Kind.OBJECT && ((ObjectValue) operand).get(WORD) != null)
-            return new Filter.TextMatch(name, wordsAsWritten((ObjectValue) operand, WORD_KEYS, weights, position), isNegated);
+            return Collections.singletonList(new Filter.TextMatch(name, wordsAsWritten((ObjectValue) operand, WORD_KEYS, weights, position), isNegated));
 
         ObjectValue members = members(operand, MATCH_KEYS, "Neither a string nor an object with a " + QUERY, position);
-        return new Filter.TextMatch(name, query(members, weights, false, position), isNegated);
+        JsonValue type = members.get(TYPE);
+        if (type != null)
+        {
+            if (type.kind() != Kind.STRING || !BEST_FIELDS.equals(((TextValue) type).text()))
+                throw InvalidExpressionException.at(position.member(TYPE), "Must be \"" + BEST_FIELDS + '"');
+            if (weights.size() > TextQuery.MAX_PATHS)
+                throw InvalidExpressionException.at(position, "A text search has more than " + TextQuery.MAX_PATHS + " paths");
+            if (weights.size() > 1)
+            {
+                List<Filter> filters = new ArrayList<>(weights.size());
+                for (String path : weights.keySet())
+                    filters.add(textMatch(path, query(members, Map.of(path, 1f), false, position), isNegated));
+                return filters;
+            }
+        }
+        return Collections.singletonList(textMatch(name, query(members, weights, false, position), isNegated));
+    }
+
+    private static Filter textMatch(String path, TextQuery query, boolean isNegated)
+    {
+        return query.words().isEmpty() ? (isNegated ? Filter.EVERY_DOCUMENT : Filter.NOTHING) : new Filter.TextMatch(path, query, isNegated);
     }
 
     /**
@@ -258,21 +279,11 @@ final class TextOperands
     /**
      * @return which part of what a word adds at a path that isn't its best one counts too
      */
-    private static float shareOfOtherPaths(ObjectValue members, String type, boolean isAll, ValuePath position) throws InvalidExpressionException
+    private static float shareOfOtherPaths(ObjectValue members, String type, ValuePath position) throws InvalidExpressionException
     {
         JsonValue tieBreaker = members.get(TIE_BREAKER);
-        if (type.equals(MOST_FIELDS))
-        {
-            if (tieBreaker != null)
-                throw InvalidExpressionException.at(position.member(TIE_BREAKER), "Not with \"" + MOST_FIELDS + "\", where all paths count in full");
-            if (isAll)
-                throw QueryExpressionParser.unsupported("\"all\" with \"" + MOST_FIELDS + '"', position.member(MATCH_CRITERIA));
-            return 1;
-        }
         if (tieBreaker == null)
-            return 0;
-        if (type.equals(BEST_FIELDS))
-            throw QueryExpressionParser.unsupported("a " + TIE_BREAKER + " with \"" + BEST_FIELDS + '"', position.member(TIE_BREAKER));
+            return type.equals(MOST_FIELDS) ? 1 : 0;
         float share = weight(tieBreaker, position.member(TIE_BREAKER));
         if (!(share >= 0 && share <= 1))
             throw InvalidExpressionException.at(position.member(TIE_BREAKER), "Not from 0 to 1");
@@ -288,13 +299,13 @@ final class TextOperands
         {
             String text = ((TextValue) minimum).text();
             int percent = Integer.parseInt(text.substring(0, text.length() - 1));
-            return words -> Math.max(1, words * percent / 100);
+            return words -> Math.max(1, percent < 0 ? words + words * percent / 100 : words * percent / 100);
         }
         Number number = minimum.kind() == Kind.NUMBER ? ((NumberValue) minimum).canonical() : null;
-        if (!(number instanceof Long) || (Long) number < 1)
-            throw InvalidExpressionException.at(position, "Neither an integer of 1 or more nor a share of the words from \"0%\" to \"100%\"");
+        if (!(number instanceof Long))
+            throw InvalidExpressionException.at(position, "Neither an integer nor a share of the words from \"-100%\" to \"100%\"");
         int least = Ints.saturatedCast((Long) number);
-        return words -> least;
+        return words -> least > 0 ? least : least == 0 ? 1 : (int) Math.max(1L, (long) words + least);
     }
 
     private TextQuery query(ObjectValue members, Map<String, Float> weights, boolean isRanked, ValuePath position)
@@ -328,11 +339,9 @@ final class TextOperands
         if (members.get(MAX_EXPANSIONS) != null && fuzziness.maxEdits == 0 && !hasPrefix)
             throw InvalidExpressionException.at(position.member(MAX_EXPANSIONS), "Only for " + FUZZY + " and " + PREFIX);
         String type = type(members, position);
-        if (type.equals(MOST_FIELDS) && minWords != null && minWords.applyAsInt(TextQuery.MAX_WORDS) > 1)
-            throw QueryExpressionParser.unsupported("a " + MINIMUM_SHOULD_MATCH + " above 1 with \"" + MOST_FIELDS + '"', position.member(MINIMUM_SHOULD_MATCH));
         return query(text(members.get(QUERY), position.member(QUERY)), weights, isAll, minWords, fuzziness.maxEdits, fuzziness.prefixLength, fuzziness.areEditsExact, hasPrefix,
                      members.get(MAX_EXPANSIONS) == null ? null : integer(members, MAX_EXPANSIONS, 0, position), type.equals(CROSS_FIELDS),
-                     shareOfOtherPaths(members, type, isAll, position), type.equals(BEST_FIELDS), position);
+                     shareOfOtherPaths(members, type, position), type.equals(BEST_FIELDS) || type.equals(MOST_FIELDS), position);
     }
 
     private TextQuery query(String text, Map<String, Float> weights, boolean isAll, @Nullable IntUnaryOperator minWords, int maxEdits, int prefixLength, boolean areEditsExact, boolean hasPrefix,

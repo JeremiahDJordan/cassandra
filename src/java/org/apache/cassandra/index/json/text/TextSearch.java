@@ -159,9 +159,17 @@ final class TextSearch implements RankedSegment
             pass = (allowed, found) -> searchStartedWords(first, end, allowed, found, reader, computed, work);
         else
         {
-            List<List<List<RankedText.Term>>> searches = ranked.ofEachPath(ranked.termsIn(segment, rows, work, null));
-            pass = (allowed, found) -> searchEach(searches, first, end, allowed, found, reader, computed, work);
-            isInPasses = searches.size() > 1;
+            List<RankedText.PathSearch> searches = ranked.ofEachPath(ranked.termsIn(segment, rows, work, null));
+            if (ranked.isSumOfPaths() && searches.size() > 1)
+            {
+                pass = (allowed, found) -> searchSumOfPaths(searches, first, end, allowed, found, reader, computed, work);
+                isInPasses = false;
+            }
+            else
+            {
+                pass = (allowed, found) -> searchEach(searches, first, end, allowed, found, reader, computed, work);
+                isInPasses = searches.size() > 1;
+            }
         }
         if (isInPasses && best.after != null)
         {
@@ -187,11 +195,11 @@ final class TextSearch implements RankedSegment
         boolean search(@Nullable RowFilter filter, BestRows best) throws IOException;
     }
 
-    private boolean searchEach(List<List<List<RankedText.Term>>> searches, int first, int end, @Nullable RowFilter filter, BestRows best, TextReader reader,
+    private boolean searchEach(List<RankedText.PathSearch> searches, int first, int end, @Nullable RowFilter filter, BestRows best, TextReader reader,
                                Map<Long, float[]> computed, SearchLimit work) throws IOException
     {
         boolean isSearched = false;
-        for (List<List<RankedText.Term>> words : searches)
+        for (RankedText.PathSearch path : searches)
         {
             if (isSearched)
             {
@@ -199,15 +207,15 @@ final class TextSearch implements RankedSegment
                 if (filter != null)
                     filter.startAgain();
             }
-            List<List<FoundTerm>> found = lookedUpTerms(words, Math.nextDown(best.needed()), reader);
+            List<List<FoundTerm>> found = lookedUpTerms(path.words, path.isAll, limitOf(path.words), Math.nextDown(best.needed()), reader);
             if (searches.size() == 1)
-                return search(found, first, end, filter, best, reader, computed, work);
+                return search(found, path.isAll, path.minWords, first, end, filter, best, reader, computed, work);
             // what is read of these lists isn't needed for the next path
             TextInput.ListChunks chunks = new TextInput.ListChunks();
             chunks.startRead();
             try
             {
-                isSearched = search(found, first, end, filter, best, reader, computed, work);
+                isSearched = search(found, path.isAll, path.minWords, first, end, filter, best, reader, computed, work);
             }
             finally
             {
@@ -216,6 +224,78 @@ final class TextSearch implements RankedSegment
             }
         }
         return isSearched;
+    }
+
+    private static final class FoundField
+    {
+        private final List<List<FoundTerm>> words;
+        private final boolean isAll;
+        private final int minWords;
+        private final int terms;
+        private final long entries;
+        private final long matching;
+        private final int openLists;
+
+        private FoundField(List<List<FoundTerm>> words, boolean isAll, int minWords, int terms, long entries, long matching, int openLists)
+        {
+            this.words = words;
+            this.isAll = isAll;
+            this.minWords = minWords;
+            this.terms = terms;
+            this.entries = entries;
+            this.matching = matching;
+            this.openLists = openLists;
+        }
+    }
+
+    @Nullable
+    private FoundField foundField(List<List<FoundTerm>> all, boolean isAll, int minWords)
+    {
+        List<List<FoundTerm>> words = new ArrayList<>(all.size());
+        int terms = 0;
+        long entries = 0;
+        long matching = isAll ? segment.rows() : 0;
+        int foundWords = 0;
+        int openLists = 0;
+        for (List<FoundTerm> found : all)
+        {
+            long ofWord = 0;
+            for (FoundTerm term : found)
+                ofWord += term.entry.docFreq;
+            boolean isShare = isShare(found);
+            entries += ofWord;
+            terms += found.size();
+            foundWords += found.isEmpty() || isShare ? 0 : 1;
+            if (!found.isEmpty())
+            {
+                words.add(found);
+                openLists += openLists(found);
+            }
+            else if (isAll)
+                return null;
+            if (!isShare)
+                matching = isAll ? Math.min(matching, ofWord) : Math.min(segment.rows(), matching + ofWord);
+        }
+        if (words.isEmpty() || foundWords < minWords && !isAll)
+            return null;
+        return new FoundField(words, isAll, minWords, terms, entries, matching / minWords, openLists);
+    }
+
+    private boolean searchSumOfPaths(List<RankedText.PathSearch> searches, int first, int end, @Nullable RowFilter filter, BestRows best, TextReader reader,
+                                     Map<Long, float[]> computed, SearchLimit work) throws IOException
+    {
+        double totalLimit = 0;
+        for (RankedText.PathSearch path : searches)
+            totalLimit += limitOf(path.words);
+        double needed = Math.nextDown(best.needed());
+        List<FoundField> fields = new ArrayList<>(searches.size());
+        for (RankedText.PathSearch path : searches)
+        {
+            FoundField field = foundField(lookedUpTerms(path.words, path.isAll, totalLimit, needed, reader), path.isAll, path.minWords);
+            if (field != null)
+                fields.add(field);
+        }
+        return !fields.isEmpty() && searchFields(fields, first, end, filter, best, reader, computed, work);
     }
 
     /**
@@ -250,7 +330,7 @@ final class TextSearch implements RankedSegment
                     long[] hits = filter != null && isCheapToStartAgain && first == 0 && end == segment.rows() && best.after == null && best.limit > 0
                                   ? started.hits(found) : null;
                     if (hits == null)
-                        search(List.of(found), first, end, filter, best, reader, computed, work);
+                        search(List.of(found), ranked.isAll(), ranked.minWords(), first, end, filter, best, reader, computed, work);
                     else
                         intersect(found, filter, best, reader, hits);
                 }
@@ -346,59 +426,53 @@ final class TextSearch implements RankedSegment
     /**
      * @return whether the segment has the words
      */
-    private boolean search(List<List<FoundTerm>> all, int first, int end, @Nullable RowFilter filter, BestRows best, TextReader reader, Map<Long, float[]> computed, SearchLimit work)
+    private boolean search(List<List<FoundTerm>> all, boolean isAll, int minWords, int first, int end, @Nullable RowFilter filter, BestRows best, TextReader reader, Map<Long, float[]> computed, SearchLimit work)
     throws IOException
     {
-        List<List<FoundTerm>> words = new ArrayList<>();
+        FoundField field = foundField(all, isAll, minWords);
+        return field != null && searchFields(List.of(field), first, end, filter, best, reader, computed, work);
+    }
+
+    private boolean searchFields(List<FoundField> fields, int first, int end, @Nullable RowFilter filter, BestRows best, TextReader reader, Map<Long, float[]> computed, SearchLimit work)
+    throws IOException
+    {
         int terms = 0;
         long entries = 0;
-        long matching = ranked.isAll() ? segment.rows() : 0;
-        int foundWords = 0;
-        for (List<FoundTerm> found : all)
+        long matching = 0;
+        int openLists = 0;
+        List<List<FoundTerm>> allWords = fields.size() == 1 ? fields.get(0).words : new ArrayList<>();
+        for (FoundField field : fields)
         {
-            long ofWord = 0;
-            for (FoundTerm term : found)
-                ofWord += term.entry.docFreq;
-            boolean isShare = isShare(found);
-            entries += ofWord;
-            terms += found.size();
-            foundWords += found.isEmpty() || isShare ? 0 : 1;
-            if (!found.isEmpty())
-                words.add(found);
-            else if (ranked.isAll())
-                return false;
-            if (!isShare)
-                matching = ranked.isAll() ? Math.min(matching, ofWord) : Math.min(segment.rows(), matching + ofWord);
+            terms += field.terms;
+            entries += field.entries;
+            matching = Math.min(segment.rows(), matching + field.matching);
+            openLists += field.openLists;
+            if (fields.size() > 1)
+                allWords.addAll(field.words);
         }
-        if (words.isEmpty() || foundWords < ranked.minWords() && !ranked.isAll())
-            return false;
-        matching /= ranked.minWords();
         // the terms after one that isn't good enough aren't either
-        if (words.size() == 1)
-            words.get(0).sort((left, right) -> Float.compare(right.weight, left.weight));
+        if (fields.size() == 1 && fields.get(0).words.size() == 1)
+            fields.get(0).words.get(0).sort((left, right) -> Float.compare(right.weight, left.weight));
 
         long matchingInRange = matching * (end - first) / segment.rows();
         long cost = filter == null ? Long.MAX_VALUE : filter.costOfRows();
         // through the chunk cache the caller asks, in all segments at once
         if (!segment.ahead().isCached())
-            askFor(words, first, end, Math.min(cost, matchingInRange));
+            askFor(allWords, first, end, Math.min(cost, matchingInRange));
         // each row of the list is looked up in all terms
         boolean isListCheap = cost <= Math.min((end - first) / ROWS_FOR_ONE_OF_LIST, (end - first) / terms);
         // or else all entries of the terms of a word cost less
-        if (words.size() == 1 && terms > 1)
+        if (fields.size() == 1 && fields.get(0).words.size() == 1 && terms > 1)
             isListCheap &= cost * terms <= entries;
-        int openLists = 0;
-        for (List<FoundTerm> word : words)
-            openLists += openLists(word);
         boolean areTooMany = openLists > work.maxOpenLists();
         arrays.start();
         if (isListCheap || areTooMany)
         {
             RowIterator candidates = cost <= end - first ? filter.rows() : allRows(first, end);
-            searchRows(candidates, end, filter, words, new OpenLists(reader, terms <= work.maxOpenLists()), reader, best);
+            searchRows(candidates, end, filter, fields, new OpenLists(reader, terms <= work.maxOpenLists()), reader, best);
         }
         else
-            searchWindows(first, end, filter, cost <= Math.min(matchingInRange, (end - first) * PART_FOR_FILTER), words, reader, computed, best);
+            searchWindows(first, end, filter, cost <= Math.min(matchingInRange, (end - first) * PART_FOR_FILTER), fields, reader, computed, best);
         arrays.finish();
         reader.spend();
         return true;
@@ -420,15 +494,20 @@ final class TextSearch implements RankedSegment
         return open;
     }
 
-    /**
-     * @return by word of the query, the terms that the segment has and that can make a row good enough
-     */
-    private List<List<FoundTerm>> lookedUpTerms(List<List<RankedText.Term>> all, double needed, TextReader reader) throws IOException
+    private double limitOf(List<List<RankedText.Term>> all)
     {
-        List<List<FoundTerm>> foundOfAll = new ArrayList<>(all.size());
         double limit = 0;
         for (List<RankedText.Term> word : all)
             limit += ranked.limit(ranked.largestWeights(word), null);
+        return limit;
+    }
+
+    /**
+     * @return by word of the query, the terms that the segment has and that can make a row good enough
+     */
+    private List<List<FoundTerm>> lookedUpTerms(List<List<RankedText.Term>> all, boolean isAll, double limit, double needed, TextReader reader) throws IOException
+    {
+        List<List<FoundTerm>> foundOfAll = new ArrayList<>(all.size());
         for (List<RankedText.Term> word : all)
         {
             List<FoundTerm> found = new ArrayList<>();
@@ -445,7 +524,7 @@ final class TextSearch implements RankedSegment
                     found.add(new FoundTerm(term.path(), term.field(), term.weight(), false, entry));
             }
             ranked.visitParts(found, term -> term.field, (terms, factor, isShare) -> foundOfAll.add(weighted(terms, factor, isShare)));
-            if (found.isEmpty() && ranked.isAll())
+            if (found.isEmpty() && isAll)
                 break;
         }
         return foundOfAll;
@@ -774,11 +853,20 @@ final class TextSearch implements RankedSegment
         }
     }
 
-    private void searchWindows(int first, int end, @Nullable RowFilter filter, boolean asksFirst, List<List<FoundTerm>> words, TextReader reader, Map<Long, float[]> computed, BestRows best)
-    throws IOException
+    private void searchWindows(int first, int end, @Nullable RowFilter filter, boolean asksFirst, List<FoundField> fields,
+                               TextReader reader, Map<Long, float[]> computed, BestRows best) throws IOException
+    {
+        TextLengths.PathLengths[] lengths = new TextLengths.PathLengths[segment.pathCount()];
+        List<WindowScorer.Field> open = new ArrayList<>(fields.size());
+        for (FoundField field : fields)
+            open.add(new WindowScorer.Field(openWords(first, end, asksFirst, field.words, lengths, reader, computed), field.isAll, field.minWords));
+        new WindowScorer(open, ranked.shareOfOtherPaths(), filter, asksFirst, best, reader, arrays, end - first).search(first, end);
+    }
+
+    private List<WindowScorer.OpenWord> openWords(int first, int end, boolean asksFirst, List<List<FoundTerm>> words,
+                                                  TextLengths.PathLengths[] lengths, TextReader reader, Map<Long, float[]> computed) throws IOException
     {
         List<WindowScorer.OpenWord> open = new ArrayList<>(words.size());
-        TextLengths.PathLengths[] lengths = new TextLengths.PathLengths[segment.pathCount()];
         for (List<FoundTerm> word : words)
         {
             List<WindowScorer.OpenTerm> terms = new ArrayList<>(word.size());
@@ -813,7 +901,7 @@ final class TextSearch implements RankedSegment
                 shortLists = null;
             open.add(new WindowScorer.OpenWord(terms, shortLists, isShare(word)));
         }
-        new WindowScorer(open, ranked.isAll(), ranked.minWords(), filter, asksFirst, best, reader, arrays, end - first).search(first, end);
+        return open;
     }
 
     private static void release(@Nullable TextLengths.Reader lengths)
@@ -849,81 +937,148 @@ final class TextSearch implements RankedSegment
      * Computes the scores of some rows, for one term after the other. The words that can add the most come first, and a row
      * is dropped when all others can't make its score good enough. So most rows need no look at the frequent words.
      */
-    private void searchRows(RowIterator all, int end, @Nullable RowFilter filter, List<List<FoundTerm>> words, OpenLists lists,
+    private void searchRows(RowIterator all, int end, @Nullable RowFilter filter, List<FoundField> fields, OpenLists lists,
                             TextReader reader, BestRows best) throws IOException
     {
-        words.sort((left, right) -> Float.compare(largestWeight(right), largestWeight(left)));
-        // what a word and the ones after it can add at most
-        double[] limits = new double[words.size() + 1];
-        for (int i = words.size() - 1; i >= 0; i--)
-            limits[i] = limits[i + 1] + largestWeight(words.get(i)) + ROUNDING;
-        int minWords = ranked.minWords();
-        int wordCount = 0;
-        for (List<FoundTerm> word : words)
-            wordCount += isShare(word) ? 0 : 1;
+        double[][] wordLimits = new double[fields.size()][];
+        double[] fieldLimits = new double[fields.size() + 1];
+        int[] wordCounts = new int[fields.size()];
+        for (int f = fields.size() - 1; f >= 0; f--)
+        {
+            List<List<FoundTerm>> words = fields.get(f).words;
+            words.sort((left, right) -> Float.compare(largestWeight(right), largestWeight(left)));
+            wordLimits[f] = new double[words.size() + 1];
+            wordLimits[f][words.size()] = fieldLimits[f + 1];
+            for (int i = words.size() - 1; i >= 0; i--)
+            {
+                wordLimits[f][i] = wordLimits[f][i + 1] + largestWeight(words.get(i)) + ROUNDING;
+                wordCounts[f] += isShare(words.get(i)) ? 0 : 1;
+            }
+            fieldLimits[f] = wordLimits[f][0];
+        }
 
+        boolean isMulti = fields.size() > 1;
         int chunk = FIRST_CHUNK;
         int next = all.next();
         while (next < end)
         {
-            arrays.makeRoomForRows(chunk);
-            int[] rows = arrays.rows;
-            double[] scores = arrays.sums;
-            float[] parts = arrays.parts;
-            int[] counts = arrays.countsOfRows;
-            int size = 0;
-            for (; next < end && size < chunk; next = all.next())
+            if (isMulti)
+                arrays.makeRoomForMultiFieldRows(chunk);
+            else
+                arrays.makeRoomForRows(chunk);
+            int[] chunkRows = isMulti ? arrays.totalRows : arrays.rows;
+            double[] totals = isMulti ? arrays.totalSums : arrays.sums;
+            double[] bests = isMulti ? arrays.bestSums : null;
+            int chunkSize = 0;
+            for (; next < end && chunkSize < chunk; next = all.next())
             {
-                rows[size++] = next;
+                chunkRows[chunkSize++] = next;
                 reader.step(SearchSteps.ENTRY);
             }
-            boolean isFull = size == chunk;
-            // a row has no score until it has a word
-            Arrays.fill(scores, 0, size, 0);
-            if (minWords > 1)
-                Arrays.fill(counts, 0, size, 0);
-            int left = wordCount;
+            boolean isFull = chunkSize == chunk;
+            Arrays.fill(totals, 0, chunkSize, 0);
+            if (isMulti)
+                Arrays.fill(bests, 0, chunkSize, 0);
             double needed = Math.nextDown(best.needed());
-            for (int word = 0; word < words.size() && size > 0; word++)
+            for (int f = 0; f < fields.size() && chunkSize > 0; f++)
             {
-                boolean isShare = isShare(words.get(word));
-                boolean isNeeded = ranked.isAll() && !isShare;
-                left -= isShare ? 0 : 1;
-                for (FoundTerm term : words.get(word))
+                FoundField field = fields.get(f);
+                int[] rows = arrays.rows;
+                double[] scores = arrays.sums;
+                int[] indices = isMulti ? arrays.rowIndices : null;
+                int size = chunkSize;
+                if (isMulti)
                 {
-                    // the terms of a word that is alone are in the order of their weights
-                    if (words.size() == 1 && term.weight + ROUNDING <= needed)
-                        break;
-                    addParts(term, rows, size, parts, lists);
+                    for (int i = 0; i < size; i++)
+                    {
+                        rows[i] = chunkRows[i];
+                        indices[i] = i;
+                        scores[i] = 0;
+                    }
                 }
-                int kept = 0;
+                size = scoreField(field, wordLimits[f], wordCounts[f], needed, rows, scores, indices, totals, size, lists);
+                if (!isMulti)
+                {
+                    chunkSize = size;
+                    continue;
+                }
                 for (int i = 0; i < size; i++)
                 {
-                    double score = scores[i] + parts[i];
-                    boolean hasWord = parts[i] != 0;
-                    parts[i] = 0;
-                    if (!hasWord && isNeeded || score + limits[word + 1] <= needed)
-                        continue;
-                    if (minWords > 1)
+                    if (scores[i] > 0)
                     {
-                        int count = counts[i] + (hasWord && !isShare ? 1 : 0);
-                        if (count + left < minWords)
-                            continue;
-                        counts[kept] = count;
+                        int place = indices[i];
+                        totals[place] += scores[i];
+                        bests[place] = Math.max(bests[place], scores[i]);
                     }
-                    rows[kept] = rows[i];
-                    scores[kept++] = score;
                 }
-                size = kept;
+                int keptChunk = 0;
+                for (int i = 0; i < chunkSize; i++)
+                {
+                    if (totals[i] + fieldLimits[f + 1] > needed)
+                    {
+                        chunkRows[keptChunk] = chunkRows[i];
+                        bests[keptChunk] = bests[i];
+                        totals[keptChunk++] = totals[i];
+                    }
+                }
+                chunkSize = keptChunk;
             }
-            for (int i = 0; i < size; i++)
+            for (int i = 0; i < chunkSize; i++)
             {
-                if (scores[i] > 0 && best.canHave(rows[i], (float) scores[i]) && (filter == null || filter.matches(rows[i])))
-                    best.add(rows[i], (float) scores[i]);
+                float score = (float) (isMulti ? ranked.scoreOfPaths(bests[i], totals[i]) : totals[i]);
+                if (totals[i] > 0 && best.canHave(chunkRows[i], score) && (filter == null || filter.matches(chunkRows[i])))
+                    best.add(chunkRows[i], score);
             }
             if (isFull && chunk < CHUNK)
                 chunk *= 2;
         }
+    }
+
+    private int scoreField(FoundField field, double[] limits, int wordCount, double needed, int[] rows, double[] scores,
+                           @Nullable int[] indices, double[] totals, int size, OpenLists lists) throws IOException
+    {
+        float[] parts = arrays.parts;
+        int[] counts = arrays.countsOfRows;
+        if (field.minWords > 1)
+            Arrays.fill(counts, 0, size, 0);
+        int left = wordCount;
+        List<List<FoundTerm>> words = field.words;
+        for (int word = 0; word < words.size() && size > 0; word++)
+        {
+            boolean isShare = isShare(words.get(word));
+            boolean isNeeded = field.isAll && !isShare;
+            left -= isShare ? 0 : 1;
+            for (FoundTerm term : words.get(word))
+            {
+                // the terms of a word that is alone are in the order of their weights
+                if (indices == null && words.size() == 1 && term.weight + ROUNDING <= needed)
+                    break;
+                addParts(term, rows, size, parts, lists);
+            }
+            int kept = 0;
+            for (int i = 0; i < size; i++)
+            {
+                double score = scores[i] + parts[i];
+                boolean hasWord = parts[i] != 0;
+                parts[i] = 0;
+                double total = indices == null ? score : totals[indices[i]] + score;
+                if (!hasWord && isNeeded || total + limits[word + 1] <= needed)
+                    continue;
+                if (field.minWords > 1)
+                {
+                    int count = counts[i] + (hasWord && !isShare ? 1 : 0);
+                    if (count + left < field.minWords)
+                        continue;
+                    counts[kept] = count;
+                }
+                rows[kept] = rows[i];
+                if (indices != null)
+                    indices[kept] = indices[i];
+                scores[kept++] = score;
+            }
+            size = kept;
+        }
+        return size;
     }
 
     private static float largestWeight(List<FoundTerm> word)

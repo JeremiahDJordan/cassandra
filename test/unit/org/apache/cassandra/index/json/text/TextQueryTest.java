@@ -185,8 +185,15 @@ public class TextQueryTest
     {
         TextPaths mixed = differentAnalyzers();
         // the title has no word of the text
-        assertThat(terms(mixed.query("the and a", weights("title", "body"), options(true, 0, true)))).containsExactly(List.of("the"), List.of("and"));
-        assertThat(terms(mixed.query("red the-s", weights("title", "body", "tags"), options(false, 0, true)))).containsExactlyInAnyOrder(List.of("red"), List.of("the-s"), List.of("the"));
+        TextQuery all = mixed.query("the or a", weights("title", "body"), options(true, 0, true));
+        assertThat(terms(all)).containsExactly(List.of("the"), List.of("or"), List.of("a"));
+        assertThat(all.matches(document(mixed, "{\"body\": \"the or apple\"}"))).isTrue();
+        assertThat(all.matches(document(mixed, "{\"body\": \"the or\"}"))).isFalse();
+        TextQuery any = mixed.query("red the-s", weights("title", "body", "tags"), options(false, 0, true));
+        assertThat(terms(any)).containsExactlyInAnyOrder(List.of("red"), List.of("the-s"), List.of("the"), List.of("the-s"), List.of("s"), List.of("s"));
+        assertThat(any.matches(document(mixed, "{\"title\": \"shoes\"}"))).isTrue();
+        assertThat(any.matches(document(mixed, "{\"tags\": \"the-shoes\"}"))).isTrue();
+        assertThat(any.matches(document(mixed, "{\"title\": \"blue\"}"))).isFalse();
     }
 
     /**
@@ -225,9 +232,9 @@ public class TextQueryTest
         assertThat(query.matches(document(pairs, "{\"title\": \"ab bc cdx\"}"))).isTrue();
         assertThat(query.matches(document(pairs, "{\"title\": \"ab bcx cd\"}"))).isFalse();
 
-        // without the letter, the word of the path that has both is there once
+        // each analyzer has its own words when a letter follows another word
         TextPaths typing = typingPaths("whitespace", List.of("title"), "title", "brand");
-        assertThat(terms(typing.query("foo-a", weights("title", "brand"), options(false, 0, true)))).containsExactlyInAnyOrder(List.of("foo"), List.of("foo-a"));
+        assertThat(terms(typing.query("foo-a", weights("title", "brand"), options(false, 0, true)))).containsExactlyInAnyOrder(List.of("foo"), List.of("foo-a"), List.of("a"), List.of("foo-a"));
 
         // the letter is beside another one, though both are one word of the other path
         TextPaths keyword = typingPaths("{\"tokenizer\": {\"name\": \"keyword\"}}", List.of("title"), "title", "brand");
@@ -253,24 +260,6 @@ public class TextQueryTest
         TextQuery query = typed.query("the ".repeat(TextQuery.MAX_WORDS) + "sho", weights("title"), options(true, 0, true));
         assertThat(query.matches(document(typed, "{\"title\": \"red shoes\"}"))).isTrue();
         assertThat(query.matches(document(typed, "{\"title\": \"red\"}"))).isFalse();
-    }
-
-    /**
-     * One path has each letter as a word, so only the other one tells that "ab" is longer than a letter.
-     */
-    @Test
-    public void testLetterAfterAWordInAnyOrderOfPaths() throws Exception
-    {
-        String letters = "{\"tokenizer\": {\"name\": \"simplePattern\", \"args\": {\"pattern\": \"[a-z]\"}}}";
-        TextPaths mixed = new TextPaths(List.of(new Definition("title", "english", null, true, List.of()), new Definition("body", letters, null)));
-        for (List<String> order : List.of(List.of("title", "body"), List.of("body", "title")))
-        {
-            Map<String, Float> paths = new LinkedHashMap<>();
-            for (String path : order)
-                paths.put(path, 1f);
-            TextQuery query = mixed.query("ab c", paths, options(true, 0, true));
-            assertThat(query.matches(document(mixed, "{\"title\": \"ab\"}"))).as(order.toString()).isTrue();
-        }
     }
 
     /**
@@ -401,8 +390,9 @@ public class TextQueryTest
         // five characters have one edit
         assertMatches("shose", options(true, 2, false), document, true);
         assertMatches("ssoos", options(true, 2, false), document, false);
-        assertMatches("4411", options(true, 2, false), document, false);
+        assertMatches("4411", options(true, 2, false), document, true);
         assertMatches("4410", options(true, 2, false), document, true);
+        assertMatches("4422", options(true, 2, false), document, false);
         TextQuery.Options exact = new TextQuery.Options(true, 2, 0, true, false, null, false, 0, false);
         assertMatches("shirt", exact, "{\"title\": \"shot\"}", true);
         assertMatches("shirt", options(true, 2, false), "{\"title\": \"shot\"}", false);
@@ -632,6 +622,13 @@ public class TextQueryTest
         queries.add(paths.query("red shoes hat", weights("title", "body"), new TextQuery.Options(false, 0, 0, false, null)));
         for (TextQuery query : queries.subList(4, 6))
             assertThat(Texts.copy(RankedText.of(query, new TextStatistics(query), false), RankedText.stateSerializer).isOf(queries.get(query == queries.get(4) ? 5 : 4))).isFalse();
+        // only the per-path minima differ
+        TextPaths mixed = new TextPaths(List.of(new Definition("title", "english", null), new Definition("body", "standard", null)));
+        TextQuery twoEach = mixed.query("the river blue", weights("title", "body"), new TextQuery.Options(false, words -> 2, 0, 0, false, false, null, false, 1, true));
+        TextQuery minusOne = mixed.query("the river blue", weights("title", "body"), new TextQuery.Options(false, words -> Math.max(1, words - 1), 0, 0, false, false, null, false, 1, true));
+        RankedText ofTwoEach = Texts.copy(RankedText.of(twoEach, new TextStatistics(twoEach), false), RankedText.stateSerializer);
+        assertThat(ofTwoEach.isOf(twoEach)).isTrue();
+        assertThat(ofTwoEach.isOf(minusOne)).isFalse();
         TextQuery ofNone = paths.query("red shoes", weights("title", "body"), new TextQuery.Options(false, words -> 0, 0, 0, false, false, null, false, 0, false));
         RankedText withoutWords = RankedText.of(ofNone, new TextStatistics(ofNone), false);
         assertThatExceptionOfType(IOException.class).isThrownBy(() -> Texts.copy(ofNone, TextQuery.serializer));
@@ -651,9 +648,9 @@ public class TextQueryTest
         assertMatches("running sho", options(true, 0, true), document, true);
         assertMatches("sho running", options(true, 0, true), document, false);
         assertMatches("running sho ", options(true, 0, true), document, true);
-        // one letter after another word says too little and is left out
+        // one letter after another word is a start of a word
         assertMatches("running s", options(true, 0, true), document, true);
-        assertMatches("running x", options(true, 0, true), document, true);
+        assertMatches("running x", options(true, 0, true), document, false);
         assertMatches("s", options(true, 0, true), document, true);
         assertMatches("x", options(true, 0, true), document, false);
         assertMatches("runing sho", options(true, 1, true), document, true);
@@ -766,14 +763,16 @@ public class TextQueryTest
     }
 
     /**
-     * A character of some scripts says as much as a word, and an analyzer can give single letters as its words.
+     * A single character after another word is a start of a word, in every script.
      */
     @Test
     public void testSingleCharactersAfterAWord() throws Exception
     {
         for (String character : List.of("s", "é", "ж", "7", "\uD835\uDD38"))
         {
-            assertThat(terms(paths.query("running " + character, weights("title"), options(true, 0, true)))).as(character).containsExactly(List.of("running"));
+            TextQuery query = paths.query("running " + character, weights("title"), options(true, 0, true));
+            assertThat(terms(query)).as(character).containsExactly(List.of("running"), List.of(character));
+            assertThat(query.words().get(1).pattern().isPrefix()).isTrue();
             assertThat(terms(paths.query(character, weights("title"), options(true, 0, true)))).as(character).hasSize(1);
         }
         TextPaths cut = Texts.paths("whitespace", "a");
@@ -786,14 +785,6 @@ public class TextQueryTest
                 assertThat(query.words().get(query.words().size() - 1).pattern().isPrefix()).isTrue();
             }
         }
-        // one letter is only one of the terms for the word before
-        TextPaths starts = new TextPaths(List.of(new Definition("t", "whitespace", "{\"tokenizer\": {\"name\": \"whitespace\"}, \"filters\": [{\"name\": \"edgeNGram\", "
-                                                                                   + "\"args\": {\"minGramSize\": \"1\", \"maxGramSize\": \"3\", \"preserveOriginal\": \"true\"}}]}")));
-        assertThat(starts.query("apple s", weights("t"), options(true, 0, true)).words()).hasSize(1);
-        assertThat(starts.query("a s", weights("t"), options(true, 0, true)).words()).hasSize(2);
-        // each letter is a word
-        assertThat(cut.query("a b", Map.of("a", 1f), options(true, 0, true)).words()).hasSize(2);
-        assertThat(cut.query("a bc d", Map.of("a", 1f), options(true, 0, true)).words()).hasSize(2);
     }
 
     @Test
@@ -851,8 +842,8 @@ public class TextQueryTest
         assertThat(query.matches(document(typing, "{\"brand\": \"Red by the river\"}"))).isTrue();
         query = typing.query("red the", weights("title", "brand"), options(false, 0, true));
         assertThat(query.matches(document(typing, "{\"title\": \"theme\"}"))).isTrue();
-        // one letter after another word is left out
-        assertThat(terms(typing.query("running s", weights("title", "brand"), options(true, 0, true)))).containsExactly(List.of("run"));
+        // one letter after another word is a start of a word in the field for typing
+        assertThat(terms(typing.query("running s", weights("title", "brand"), options(true, 0, true)))).containsExactly(List.of("run"), List.of("s"), List.of("s"));
         assertThat(terms(typing.query("running", weights("title", "brand"), words(true)))).containsExactly(List.of("run"));
         assertThat(typing.query(" .", weights("title"), options(true, 0, true)).words()).isEmpty();
     }

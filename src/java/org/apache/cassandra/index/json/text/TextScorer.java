@@ -41,7 +41,7 @@ public final class TextScorer
         if (document == null || best != null && !Float.isNaN(best.score(document)))
             return Float.NaN;
         if (ranked.isOfOnePath())
-            return scoreOfBestPath(document);
+            return scoreOfPaths(document);
 
         double sum = 0;
         int found = 0;
@@ -62,28 +62,35 @@ public final class TextScorer
         return found > 0 && (ranked.isAll() || found >= ranked.minWords()) ? (float) sum : Float.NaN;
     }
 
-    private float scoreOfBestPath(TextDocument document)
+    private float scoreOfPaths(TextDocument document)
     {
         double[] sums = new double[ranked.fieldCount()];
         int[] found = new int[sums.length];
-        int words = 0;
         for (int word = 0; word < ranked.wordCount(); word = next(word))
         {
-            words++;
             RankedText.Parts parts = ranked.parts(word, document);
             for (int field = 0; field < sums.length; field++)
             {
-                sums[field] += parts.ofField(field);
-                found[field] += parts.ofField(field) > 0 ? 1 : 0;
+                float part = parts.ofField(field);
+                if (part > 0)
+                {
+                    sums[field] += part;
+                    found[field]++;
+                }
             }
         }
         double best = 0;
+        double sum = 0;
         for (int field = 0; field < sums.length; field++)
         {
-            if (found[field] >= (ranked.isAll() ? words : ranked.minWords()))
+            int needed = ranked.minWords(field);
+            if (needed > 0 && found[field] >= needed)
+            {
                 best = Math.max(best, sums[field]);
+                sum += sums[field];
+            }
         }
-        return best > 0 ? (float) best : Float.NaN;
+        return sum > 0 ? (float) ranked.scoreOfPaths(best, sum) : Float.NaN;
     }
 
     /**

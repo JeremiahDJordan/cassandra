@@ -53,9 +53,6 @@ import org.apache.cassandra.utils.JsonUtils;
  */
 public final class TextModel
 {
-    /** Scripts of which each character is a word or a syllable. */
-    private static final Set<Character.UnicodeScript> WORDS_OR_SYLLABLES = Set.of(Character.UnicodeScript.HAN, Character.UnicodeScript.HIRAGANA, Character.UnicodeScript.KATAKANA,
-                                                                                  Character.UnicodeScript.HANGUL);
     /** What the rounding to floats can change. */
     private static final double TOLERANCE = 1e-5;
 
@@ -64,6 +61,8 @@ public final class TextModel
         String match();
 
         boolean matches(Row row);
+
+        boolean isEmpty();
     }
 
     static final class Phrase implements Condition
@@ -101,6 +100,12 @@ public final class TextModel
                 }
             }
             return false;
+        }
+
+        @Override
+        public boolean isEmpty()
+        {
+            return terms.isEmpty();
         }
 
         private boolean contains(JsonNode value)
@@ -174,12 +179,21 @@ public final class TextModel
             return withMinimum(other.minimum);
         }
 
+        @Override
+        public boolean isEmpty()
+        {
+            int count = words(text).size();
+            return !isFound(count, count);
+        }
+
         private boolean isFound(int found, int words)
         {
             if (minimum == null)
                 return found > 0 && (!isAll || found == words);
-            int least = minimum.endsWith("%") ? words * Integer.parseInt(minimum.replace("%", "")) / 100 : Integer.parseInt(minimum);
-            return found >= Math.min(words, Math.max(1, least)) && found > 0;
+            int value = Integer.parseInt(minimum.endsWith("%") ? minimum.substring(0, minimum.length() - 1) : minimum);
+            int least = minimum.endsWith("%") ? (value < 0 ? words + words * value / 100 : words * value / 100)
+                                              : (value < 0 ? words + value : value);
+            return found > 0 && found >= Math.max(1, least);
         }
 
         /** For the counts, which don't depend on how the paths are put together. */
@@ -353,11 +367,6 @@ public final class TextModel
     /** By word of the search: those that stand for it in the first part of the rows, {@code null} for all that match. */
     private final List<Set<String>> best = new ArrayList<>();
 
-    private static boolean isSingle(String word)
-    {
-        return word.codePointCount(0, word.length()) == 1;
-    }
-
     /**
      * All words that match count, as in a search with few rows.
      *
@@ -374,12 +383,8 @@ public final class TextModel
     public TextModel(Search search, Counts counts, boolean isInParts)
     {
         this.search = search;
-        this.words = words(search.text);
-        // a single letter is left out after a longer word, which is a whole one then
-        String last = words.isEmpty() ? "" : words.get(words.size() - 1);
-        hasPrefix = search.hasPrefix && !last.isEmpty() && (words.size() == 1 || !isSingle(last) || isSingle(words.get(words.size() - 2)) || WORDS_OR_SYLLABLES.contains(Character.UnicodeScript.of(last.codePointAt(0))));
-        if (search.hasPrefix && !hasPrefix && !words.isEmpty())
-            words.remove(words.size() - 1);
+        this.words = search.isEmpty() ? Collections.emptyList() : words(search.text);
+        hasPrefix = search.hasPrefix && !words.isEmpty();
         counts.documents.forEach((path, documents) -> averageLengths.put(path, counts.lengths.get(path) / (double) documents));
         long all = most(counts.documents);
         for (int i = 0; i < words.size(); i++)
@@ -551,7 +556,7 @@ public final class TextModel
             return word.startsWith(wanted) ? typed.length / (double) found.length : 0;
         if (word.equals(wanted))
             return 1;
-        if (search.maxEdits == 0 || Arrays.stream(typed).anyMatch(Character::isDigit))
+        if (search.maxEdits == 0)
             return 0;
         int allowed = Math.min(search.maxEdits, typed.length <= 2 ? 0 : typed.length <= 5 ? 1 : 2);
         int common = Math.min(search.prefixLength, typed.length);
@@ -588,7 +593,7 @@ public final class TextModel
     public static boolean matches(Search search, Row row)
     {
         TextModel model = new TextModel(search, new Counts());
-        if (search.type.equals("best_fields"))
+        if (search.type.equals("best_fields") || search.type.equals("most_fields"))
             return search.paths.keySet().stream().anyMatch(path -> matches(model, text(row, path)));
         return matches(model, search.paths.keySet().stream().flatMap(path -> text(row, path).stream()).collect(Collectors.toList()));
     }
@@ -658,10 +663,21 @@ public final class TextModel
                 found++;
             score += search.type.equals("most_fields") ? all : best + search.tieBreaker * (all - best);
         }
-        if (search.type.equals("best_fields"))
+        if (search.type.equals("best_fields") || search.type.equals("most_fields"))
         {
-            return scores.entrySet().stream().filter(path -> search.isFound(foundAtPath.get(path.getKey()), words.size()))
-                         .map(Map.Entry::getValue).max(Comparator.naturalOrder()).orElse(null);
+            double share = search.type.equals("most_fields") && search.tieBreaker == 0 ? 1 : search.tieBreaker;
+            double best = 0;
+            double total = 0;
+            boolean any = false;
+            for (Map.Entry<String, Double> entry : scores.entrySet())
+            {
+                if (!search.isFound(foundAtPath.get(entry.getKey()), words.size()))
+                    continue;
+                best = Math.max(best, entry.getValue());
+                total += entry.getValue();
+                any = true;
+            }
+            return any ? best + share * (total - best) : null;
         }
         return search.isFound(found, words.size()) ? score : null;
     }

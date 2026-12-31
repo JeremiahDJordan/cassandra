@@ -205,6 +205,7 @@ public class DocumentPathsTest extends JsonCQLTester
     public void testRanks() throws Throwable
     {
         insert("two", "{\"title\": \"river river\", \"summary\": \"walk\"}");
+        insert("code", "{\"title\": \"ab2024\", \"summary\": \"code\"}");
         beforeAndAfterFlush(() -> {
             assertRanked("ORDER BY doc.title BM25 OF 'river' LIMIT 5", "", "two", "walk");
             assertRanked("ORDER BY (doc.title, doc.summary) BM25 OF 'river' LIMIT 5", "", "two", "walk", "night");
@@ -212,8 +213,13 @@ public class DocumentPathsTest extends JsonCQLTester
             // all words are needed, each at one of the paths
             assertRanked("ORDER BY (doc.title, doc.summary) BM25 OF 'river walk' LIMIT 5", "", "two");
             assertRanked("ORDER BY (doc.title, doc.summary) BM25 OF 'river walk' LIMIT 5", " WITH bm25_options = {'type': 'best_fields'}");
+            assertRanked("ORDER BY (doc.title, doc.summary) BM25 OF 'river walk' LIMIT 5", " WITH bm25_options = {'type': 'most_fields'}");
             assertRanked("ORDER BY doc.title BM25 OF 'river trains' LIMIT 5", " WITH bm25_options = {'minimum_should_match': '50%'}", "night", "two", "walk");
             assertRanked("ORDER BY doc.title BM25 OF 'rivre' LIMIT 5", " WITH bm25_options = {'fuzziness': 'AUTO'}", "two", "walk");
+            assertRanked("ORDER BY doc.title BM25 OF 'ab2025' LIMIT 5", " WITH bm25_options = {'fuzziness': 'AUTO'}", "code");
+            assertRanked("ORDER BY doc.title BM25 OF 'night t' LIMIT 5", " WITH bm25_options = {'prefix': 'true'}", "night");
+            assertRanked("ORDER BY doc.title BM25 OF 'night x' LIMIT 5", " WITH bm25_options = {'prefix': 'true'}");
+            assertRanked("ORDER BY (doc.title^3, doc.summary^2) BM25 OF 'river w' LIMIT 5", " WITH bm25_options = {'prefix': 'true'}", "two", "walk");
             assertRanked("ORDER BY doc.title BM25 OF 'night tra' LIMIT 5", " WITH bm25_options = {'prefix': 'true'}", "night");
             assertRanked("WHERE doc.price > 0 ORDER BY doc.title BM25 OF 'river' LIMIT 5", "", "walk");
             assertThat(execute("SELECT id, score() AS s FROM %s ORDER BY doc.title BM25 OF 'river' LIMIT 1").one().getFloat("s")).isPositive();
@@ -234,18 +240,45 @@ public class DocumentPathsTest extends JsonCQLTester
         createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + JsonIndex.class.getName() + "' WITH OPTIONS = {'text_paths': 'title, body', 'index_analyzer.title': 'english', 'index_analyzer.body': 'standard'}");
         insert("body", "{\"body\": \"the river\"}");
         insert("title", "{\"title\": \"river\"}");
+        insert("both", "{\"title\": \"river\", \"body\": \"the river\"}");
         insert("the", "{\"body\": \"the\"}");
+        insert("bodyRiver", "{\"body\": \"river\"}");
         insert("other", "{\"title\": \"the\"}");
         beforeAndAfterFlush(() -> {
             for (String type : List.of("best_fields_per_word", "cross_fields", "best_fields", "most_fields"))
             {
-                String clauses = "SELECT %s FROM %%s ORDER BY (doc.title, doc.body) BM25 OF 'the river' LIMIT 5 WITH bm25_options = {'operator': 'OR', 'type': '" + type + "'}";
-                assertRowsIgnoringOrder(execute(String.format(clauses, "id")), row("body"), row("title"), row("the"));
+                String clauses = "SELECT %s FROM %%s ORDER BY (doc.title, doc.body) BM25 OF 'the river' LIMIT 10 WITH bm25_options = {'operator': 'OR', 'type': '" + type + "'}";
+                assertRowsIgnoringOrder(execute(String.format(clauses, "id")), row("body"), row("title"), row("both"), row("the"), row("bodyRiver"));
+                assertRows(execute(String.format(clauses, "count(*)")), row(5L));
+            }
+            for (String type : List.of("best_fields", "most_fields"))
+            {
+                String clauses = "SELECT %s FROM %%s ORDER BY (doc.title, doc.body) BM25 OF 'the river' LIMIT 10 WITH bm25_options = {'type': '" + type + "'}";
+                assertRowsIgnoringOrder(execute(String.format(clauses, "id")), row("body"), row("title"), row("both"));
                 assertRows(execute(String.format(clauses, "count(*)")), row(3L));
             }
+            // most_fields adds both qualifying paths, so "both" ranks ahead of "body" and "title"
+            assertThat(execute("SELECT id FROM %s ORDER BY (doc.title, doc.body) BM25 OF 'the river' LIMIT 1 WITH bm25_options = {'type': 'most_fields'}").one().getString("id")).isEqualTo("both");
+            // best_fields with tie_breaker adds a share of the other qualifying path, between 0.0 and most_fields
+            float bestOnly = execute("SELECT score() AS s FROM %s ORDER BY (doc.title, doc.body) BM25 OF 'the river' LIMIT 1 WITH bm25_options = {'type': 'best_fields'}").one().getFloat("s");
+            float bestTied = execute("SELECT score() AS s FROM %s ORDER BY (doc.title, doc.body) BM25 OF 'the river' LIMIT 1 WITH bm25_options = {'type': 'best_fields', 'tie_breaker': '0.3'}").one().getFloat("s");
+            float mostAll = execute("SELECT score() AS s FROM %s ORDER BY (doc.title, doc.body) BM25 OF 'the river' LIMIT 1 WITH bm25_options = {'type': 'most_fields'}").one().getFloat("s");
+            assertThat(execute("SELECT id FROM %s ORDER BY (doc.title, doc.body) BM25 OF 'the river' LIMIT 1 WITH bm25_options = {'type': 'best_fields', 'tie_breaker': '0.3'}").one().getString("id")).isEqualTo("both");
+            assertThat(bestTied).isGreaterThan(bestOnly).isLessThan(mostAll);
+            // title (english) has only one word for "the river", so minimum_should_match 2 disqualifies title and scores only body
+            for (String type : List.of("best_fields", "most_fields"))
+            {
+                String clauses = "SELECT %s FROM %%s ORDER BY (doc.title, doc.body) BM25 OF 'the river' LIMIT 10 WITH bm25_options = {'type': '" + type + "', 'minimum_should_match': '2'}";
+                assertRowsIgnoringOrder(execute(String.format(clauses, "id")), row("body"), row("both"));
+                assertRows(execute(String.format(clauses, "count(*)")), row(2L));
+                List<Float> scores = new ArrayList<>();
+                execute(String.format(clauses, "score() AS s")).forEach(r -> scores.add(r.getFloat("s")));
+                assertThat(scores).hasSize(2);
+                assertThat(scores.get(0)).isEqualTo(scores.get(1));
+            }
+            assertRows(execute("SELECT id FROM %s ORDER BY doc.title BM25 OF 'the river' LIMIT 10 WITH bm25_options = {'minimum_should_match': '2'}"));
+            assertRows(execute("SELECT count(*) FROM %s ORDER BY doc.title BM25 OF 'the river' LIMIT 10 WITH bm25_options = {'minimum_should_match': '2'}"), row(0L));
         });
-        for (String type : List.of("best_fields", "most_fields"))
-            assertThatThrownBy(() -> execute("SELECT id FROM %s ORDER BY (doc.title, doc.body) BM25 OF 'the river' LIMIT 5 WITH bm25_options = {'type': '" + type + "'}")).as(type).isInstanceOf(InvalidRequestException.class);
     }
 
     /**

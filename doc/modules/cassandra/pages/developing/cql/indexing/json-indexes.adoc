@@ -524,22 +524,22 @@ Pass `WITH bm25_options` to control how a ranked search matches and scores words
 | `operator`
 | `AND`, `OR`
 | `AND`
-| `AND` requires all words and `OR` requires any word. Refused as `AND` with `minimum_should_match` or `most_fields`.
+| `AND` requires all words and `OR` requires any word. Refused as `AND` with `minimum_should_match`.
 
 | `minimum_should_match`
 | Positive integer or `1%` to `100%`
 | None
-| Required word count or percentage rounded down (at least 1; repeated words count twice). Implies `OR`. Refused with `operator: 'AND'`; values above 1 are refused with `most_fields`.
+| Required word count or percentage rounded down (at least 1; repeated words count twice). A number above the words of the query finds nothing (for `best_fields` and `most_fields`, on a path with fewer words). Implies `OR`. Refused with `operator: 'AND'`.
 
 | `type`
 | `best_fields_per_word`, `cross_fields`, `best_fields`, `most_fields`
 | `best_fields_per_word`
-| `best_fields_per_word` takes each word's best path. `cross_fields` shares word counts across paths. `best_fields` scores one best path and needs one query analyzer across paths when used with `AND` or `minimum_should_match`. `most_fields` sums all paths and refuses `AND`, `minimum_should_match` above 1, and `tie_breaker`.
+| `best_fields_per_word` takes each word's best path. `cross_fields` shares word counts across paths. `best_fields` takes the score of the best path, and `most_fields` adds up the scores of the paths. With both, each path needs the words by itself, as its own query analyzer cuts them.
 
 | `tie_breaker`
 | `0.0` to `1.0`
 | `0.0`
-| Share of non-best path scores added beside the best path. Refused with `best_fields` and `most_fields`.
+| Share of non-best path scores added beside the best path. Refused with `most_fields`.
 
 | `fuzziness`
 | `AUTO`, `0`, `1`, `2`
@@ -800,7 +800,8 @@ Every query clause also accepts `_name` and `boost` of `1`.
 |===
 
 In `match` and `multi_match`, `operator` is `or` by default, as in OpenSearch. In CQL, `:` and `BM25 OF` need all words by default.
-In `expr()`, `minimum_should_match` can also be `0` or negative, as in `-1` for all words but one. A document always needs at least one word.
+In `expr()`, `minimum_should_match` can also be `0` or negative, as in `-1` or `-50%` for all words but one or half. A document always needs at least one word.
+In `expr()`, `tie_breaker` is also allowed with `most_fields` and `bool_prefix`, overriding their default of `1.0`.
 
 At most one clause can rank: `match`, `match_bool_prefix`, `multi_match`, `term` on a text path, or `knn`.
 `sort` accepts `order` (`asc` or `desc`), `missing` (`_last` by default or `_first`), and `_score` descending alone.
@@ -838,8 +839,11 @@ Some queries differ from OpenSearch itself:
 | `max_expansions`
 | Does not limit `count(*)` or narrow searches.
 
-| Fuzziness and prefixes
-| Fuzziness on words with digits and a one-letter trailing prefix after other words are refused. A word of more than 64 characters is looked for without typing errors.
+| Fuzziness
+| A word of more than 64 characters is looked for without typing errors.
+
+| Starts of words
+| Words that begin with the last one of `match_bool_prefix` or `bool_prefix` add a part of their own score, less than a whole word. In OpenSearch each adds 1, so the order can differ.
 |===
 
 [source,cql]
