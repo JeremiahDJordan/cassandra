@@ -2865,6 +2865,9 @@ public class RowIndexTest extends JsonIndexTester
         String missing = "{\"filter\": {\"a\": {\"$exists\": false}}}";
         int before = DividedRows.minLookUps;
         DividedRows.minLookUps = 100;
+        // the first search asks for the lists, and would find them if they were there before it ends
+        Injections.inject(Injections.newPause("late_lists_" + UUID.randomUUID(), 1000)
+                                    .add(InvokePointBuilder.newInvokePoint().onClass(JsonIndexGroup.class.getName()).onMethod("findSkippedPartsNow").atEntry()).build());
         try (WithProperties ignored = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT, 200_000))
         {
             for (String search : new String[]{ sort, missing })
@@ -2872,6 +2875,7 @@ public class RowIndexTest extends JsonIndexTester
                 assertThat(isAnswered(search)).isFalse();
                 Util.spinAssertEquals(true, () -> isAnswered(search), 30);
             }
+            Injections.deleteAll();
             assertRows(searchFew(sort), row(0), row(1), row(2));
             assertEmpty(searchFew(missing));
 
