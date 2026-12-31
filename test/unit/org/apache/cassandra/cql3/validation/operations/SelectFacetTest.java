@@ -126,6 +126,16 @@ public class SelectFacetTest extends CQLTester
     }
 
     @Test
+    public void testSemicolon() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
+        execute("INSERT INTO %s (k, v) VALUES (1, 2)");
+        for (String facets : new String[]{ "v", "v, k", "v TOP 1", "v AS a", "v RANGES (< 1)", "QUERIES (v = 2)" })
+            assertRows(execute("SELECT k FROM %s FACET BY " + facets + ';'), row(1));
+        assertRows(execute("SELECT FACET(v) FROM %s;"), row("v", "2", 1L));
+    }
+
+    @Test
     public void testPrimaryKeyAndStaticColumns() throws Throwable
     {
         createTable("CREATE TABLE %s (k1 int, k2 text, c int, s text static, v int, PRIMARY KEY ((k1, k2), c)) WITH CLUSTERING ORDER BY (c DESC)");

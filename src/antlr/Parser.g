@@ -329,9 +329,11 @@ facet[List<Facet.Raw> facets]
     : ( (K_QUERIES '(')=> K_QUERIES '(' facetQuery[queries] ( ',' facetQuery[queries] )* ')' { f = queries; }
       | c=cident
         ( documentStep { addRecognitionError("FACET takes whole columns. Elements, fields and paths of them can only be used in WHERE and ORDER BY"); } )*
+        // optional, as a parser of its own for the statement can't tell all that may follow a column
         ( K_RANGES '(' facetRange[ranges] ( ',' facetRange[ranges] )* ')' { f = new RangeFacet.Raw(c, ranges); }
-        | ( K_TOP n=intValue { top = n; } )? { f = new FieldFacet.Raw(c, top); }
-        )
+        | K_TOP n=intValue { top = n; }
+        )?
+        { if (f == null) f = new FieldFacet.Raw(c, top); }
       )
       ( K_AS a=noncol_ident { f.setAlias(a); } )?
       { facets.add(f); }
