@@ -312,7 +312,7 @@ public class JsonClusteringsDirectTest extends JsonClusteringsTester
     }
 
     /**
-     * Through the chunk cache the entries of all pages of keys are loaded, and the pages where a partition starts and ends, before a search reads them.
+     * Through the chunk cache the entries of all pages of keys are loaded, and the pages that tell where a partition starts and ends, before a search reads them.
      */
     @Test
     public void testEdgesOfLargePartitionsAreAskedFor() throws Exception
@@ -337,13 +337,13 @@ public class JsonClusteringsDirectTest extends JsonClusteringsTester
                 int chunksOfEntries = (int) (view.segments().get(0).segment.keys.bytesOfDirectory() / PageAware.PAGE_SIZE);
                 // a look-up of the partition reads only some of them
                 assertThat(chunksOfEntries).isGreaterThan(12);
-                // nobody has read a page of keys yet: two where the partition starts, and at least one where it ends
-                Awaitility.await().untilAsserted(() -> {
-                    assertThat(chunksInCache(table, "RowKeys.db")).isGreaterThanOrEqualTo(3);
-                    assertThat(chunksInCache(table, "JsonMeta.db")).isGreaterThanOrEqualTo(chunksOfEntries);
-                });
+                Awaitility.await().untilAsserted(() -> assertThat(chunksInCache(table, "JsonMeta.db")).isGreaterThanOrEqualTo(chunksOfEntries));
+                int chunksOfKeys = chunksInCache(table, "RowKeys.db");
+                assertThat(chunksOfKeys).isPositive();
                 int[] runs = view.segments().get(0).rowsIn(table, steps -> {});
                 assertThat(runs[1] - runs[0]).isEqualTo(18_000);
+                // the look-ups for the edges need no other pages
+                assertThat(chunksInCache(table, "RowKeys.db")).isEqualTo(chunksOfKeys);
             }
         }
     }

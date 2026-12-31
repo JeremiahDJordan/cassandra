@@ -281,14 +281,23 @@ public final class RowKeysReader implements Closeable
         }
     }
 
+    private static LoadedPages pages(FileHandle file)
+    {
+        LoadedPages pages = new LoadedPages(file);
+        pages.setWaiting(true);
+        return pages;
+    }
+
     /**
      * Has one page in memory. To look for a row can read another one than that of the current row.
      */
     public final class Cursor implements KeyedRows, TableRows
     {
         /** {@code null} when this is closed. */
-        private Rebufferer input = file.instantiateRebufferer(null, ReadPattern.RANDOM);
-        private final PagesOfRowKeys entries = new PagesOfRowKeys(meta, directory, pages);
+        private LoadedPages input = pages(file);
+        private final LoadedPages inputOfEntries = pages(meta);
+        private final PagesOfRowKeys entries = new PagesOfRowKeys(meta, inputOfEntries.createReader(), directory, pages);
+        private boolean isWaiting = true;
         @Nullable
         private final Prefetches prefetches;
         private final RowKeysPage page = new RowKeysPage(rows.maxPageBytes, rows.hasClusterings);
@@ -338,6 +347,23 @@ public final class RowKeysReader implements Closeable
             return opened;
         }
 
+        /**
+         * @param isWaiting false if a look-up ends with a {@link LoadedPages.NotLoadedException} at the first page that isn't in the chunk cache
+         */
+        public void setWaiting(boolean isWaiting)
+        {
+            this.isWaiting = isWaiting;
+            input.setWaiting(isWaiting);
+            inputOfEntries.setWaiting(isWaiting);
+        }
+
+        private LoadedPages pagesOfTrie()
+        {
+            LoadedPages trie = new LoadedPages(meta);
+            trie.setWaiting(isWaiting);
+            return trie;
+        }
+
         private boolean hasClusterings()
         {
             return rows.hasClusterings;
@@ -351,12 +377,12 @@ public final class RowKeysReader implements Closeable
                     pageNumber = number;
                 return;
             }
-            openedPages++;
             // the one before isn't there any more if this one can't be read
             placeOfPage = -1;
             pageNumber = -1;
             if (!page.read(input, place, end))
                 throw damaged(file);
+            openedPages++;
             placeOfPage = place;
             pageNumber = number;
             partition = 0;
@@ -443,7 +469,10 @@ public final class RowKeysReader implements Closeable
         private long findInTrie(Rebufferer index, byte[] keyBytes, int keyLen, long minPlace) throws IOException
         {
             if (root < 0)
+            {
+                index.closeReader();
                 throw damaged(meta);
+            }
             try (TrieTermsDictionaryReader reader = new TrieTermsDictionaryReader(index, root, MemorySegment.KEY_VERSION))
             {
                 long found = reader.floor(ByteComparable.preencoded(MemorySegment.KEY_VERSION, keyBytes, 0, keyLen));
@@ -491,7 +520,7 @@ public final class RowKeysReader implements Closeable
                     WholeKey.setAfter(wanted, token, key);
                 else
                     WholeKey.set(wanted, token, key, trieClustering(key, clustering));
-                openPage(-1, findInTrie(meta.instantiateRebufferer(null, ReadPattern.RANDOM), wanted.bytes, wanted.length, placeOfFirst));
+                openPage(-1, findInTrie(pagesOfTrie(), wanted.bytes, wanted.length, placeOfFirst));
                 return;
             }
             if (placeOfSecond >= 0)
@@ -510,7 +539,7 @@ public final class RowKeysReader implements Closeable
             long token = WholeKey.token(place);
             if (!findByToken(token, len > Long.BYTES))
             {
-                openPage(-1, findInTrie(meta.instantiateRebufferer(null, ReadPattern.RANDOM), place, len, placeOfFirst));
+                openPage(-1, findInTrie(pagesOfTrie(), place, len, placeOfFirst));
                 return;
             }
             if (placeOfSecond >= 0)
@@ -681,12 +710,6 @@ public final class RowKeysReader implements Closeable
         }
 
         @Override
-        public void askForPlace(long token) throws IOException
-        {
-            askForPlace(token, null, null);
-        }
-
-        @Override
         public void askForPlace(long token, @Nullable ByteBuffer key, @Nullable ByteBuffer clustering) throws IOException
         {
             if (isEmpty())
@@ -711,18 +734,12 @@ public final class RowKeysReader implements Closeable
                 if (placeOfSecond >= 0)
                     ask(file, placeOfSecond, pageEnd(pageOfSecond));
             }
-            else if (prefetches != null)
+            else
             {
                 WholeKey.set(wanted, token, key, trieClustering(key, clustering));
                 if (askWholeTrie && bytesOfTrie <= meta.rebuffererFactory().prefetchSize() && !meta.rebuffererFactory().isLoaded(root))
                     ask(meta, trie, trie + bytesOfTrie);
                 askInTrie(wanted.bytes, wanted.length, placeOfFirst, Long.MAX_VALUE);
-            }
-            else
-            {
-                WholeKey.set(wanted, token, key, trieClustering(key, clustering));
-                long place = findInTrie(meta.instantiateRebufferer(null, ReadPattern.RANDOM), wanted.bytes, wanted.length, placeOfFirst);
-                ask(file, place, place + RowKeysPage.BYTES);
             }
         }
 
@@ -776,21 +793,6 @@ public final class RowKeysReader implements Closeable
                 index.closeReader();
             }
             return !unfinished.isEmpty();
-        }
-
-        @Override
-        public void askForFirstRow(long token) throws IOException
-        {
-            askForFirstRow(token, null, null);
-        }
-
-        @Override
-        public void askForFirstRow(long token, @Nullable ByteBuffer key, @Nullable ByteBuffer clustering) throws IOException
-        {
-            // else the page was asked for with its place
-            if (isEmpty() || prefetches != null)
-                return;
-            askForPages(token, key, clustering);
         }
 
         /**

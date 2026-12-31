@@ -482,8 +482,6 @@ final class JsonSortedEntries extends BatchedEntries
         List<RowKey> keys = new ArrayList<>(all.size());
         for (Found entry : all)
             keys.add(entry.place.key);
-        if (view.isAsking() && !keys.isEmpty())
-            view.askForRowsOf(keys, new boolean[keys.size()], work);
         BitSet several = filter.divided().areInSeveral(keys, inSeveral);
         found.clear();
         for (int i = several.nextSetBit(0); i >= 0; i = several.nextSetBit(i + 1))
@@ -685,27 +683,6 @@ final class JsonSortedEntries extends BatchedEntries
         }
     }
 
-    private void askForKeys(List<SortedSearch.Hit> hits) throws IOException
-    {
-        List<JsonIndexView.Segment> searched = new ArrayList<>();
-        List<int[]> rows = new ArrayList<>();
-        for (int i = 0; i < segments.size(); i++)
-        {
-            int[] ofSegment = new int[hits.size()];
-            int size = 0;
-            for (SortedSearch.Hit hit : hits)
-            {
-                if (hit.input == i)
-                    ofSegment[size++] = hit.row;
-            }
-            if (size == 0)
-                continue;
-            searched.add(segments.get(i));
-            rows.add(Arrays.copyOf(ofSegment, size));
-        }
-        view.askForKeys(searched, rows);
-    }
-
     private SortedFields sortedFields(SortedFields.Keys keys)
     {
         return new SortedFields(fields, (input, row) -> readSortKey(keys.get(input, row)), work, expression.keyColumns(), keys);
@@ -735,7 +712,6 @@ final class JsonSortedEntries extends BatchedEntries
      */
     private List<Hit> hits(int limit) throws IOException
     {
-        List<Hit> onDisk = new ArrayList<>();
         SortedSearch search = new SortedSearch(inputs, path, isDescending, conditions(), start, limit, work);
         SortedFields onSegments = fields == null ? null : sortedFields((input, row) -> segments.get(input).rowKey(row));
         List<SortedSearch.Hit> hitsOnDisk = search.search(onSegments);
@@ -745,14 +721,14 @@ final class JsonSortedEntries extends BatchedEntries
                       hitsOnDisk.size(), limit, path, inputs.size(), search.tested(), search.collected());
         if (!search.unknownRows().isEmpty())
             indexGroup.findInBackground(segments, search.unknownRows());
-        askForKeys(hitsOnDisk);
-        for (SortedSearch.Hit hit : hitsOnDisk)
-        {
+        Hit[] onDisk = new Hit[hitsOnDisk.size()];
+        view.lookUp(onDisk.length, i -> {
+            SortedSearch.Hit hit = hitsOnDisk.get(i);
             JsonIndexView.Segment segment = segments.get(hit.input);
-            onDisk.add(new Hit(fields == null ? hit.value : hit.sortKey, segment.rowKey(hit.row), segment, hit.row, segment.timestamp(hit.row)));
+            onDisk[i] = new Hit(fields == null ? hit.value : hit.sortKey, segment.rowKey(hit.row), segment, hit.row, segment.timestamp(hit.row));
             // nearly each of them can be in another page, and the pages of a batch can take long
             segment.spendOnKeyPages(work);
-        }
+        }, work);
         List<Hit> inMemory = new ArrayList<>();
         SortedFields onShards = fields == null ? null : sortedFields((input, row) -> view.shards().get(input).documents.rowKey(row));
         MemorySearch memtables = onShards == null ? view.memory() : view.memory().withFields(onShards);
@@ -771,13 +747,13 @@ final class JsonSortedEntries extends BatchedEntries
         if (onShards != null)
             onShards.finish();
 
-        List<Hit> hits = new ArrayList<>(Math.min(limit, onDisk.size() + inMemory.size()));
+        List<Hit> hits = new ArrayList<>(Math.min(limit, onDisk.length + inMemory.size()));
         int disk = 0;
         int memory = 0;
-        while (hits.size() < limit && (disk < onDisk.size() || memory < inMemory.size()))
+        while (hits.size() < limit && (disk < onDisk.length || memory < inMemory.size()))
         {
-            boolean isOnDisk = memory == inMemory.size() || disk < onDisk.size() && compare(onDisk.get(disk), inMemory.get(memory)) <= 0;
-            hits.add(isOnDisk ? onDisk.get(disk++) : inMemory.get(memory++));
+            boolean isOnDisk = memory == inMemory.size() || disk < onDisk.length && compare(onDisk[disk], inMemory.get(memory)) <= 0;
+            hits.add(isOnDisk ? onDisk[disk++] : inMemory.get(memory++));
         }
         return hits;
     }

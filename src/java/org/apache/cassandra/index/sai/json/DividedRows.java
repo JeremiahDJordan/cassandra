@@ -790,10 +790,9 @@ final class DividedRows
         {
             if (size == 0)
                 return 0;
-            List<RowKey> keys = new ArrayList<>(size);
-            for (int i = 0; i < size; i++)
-                keys.add(segment.rowKey(rows[i]));
-            BitSet withValue = haveValue(keys, path);
+            RowKey[] keys = new RowKey[size];
+            view.lookUp(size, i -> keys[i] = segment.rowKey(rows[i]), work);
+            BitSet withValue = haveValue(Arrays.asList(keys), path);
             int kept = 0;
             for (int i = withValue.nextSetBit(0); i >= 0; i = withValue.nextSetBit(i + 1))
                 rows[kept++] = rows[i];
@@ -1062,17 +1061,30 @@ final class DividedRows
         }
         for (int i = 0; i < rows.length; i++)
             addAll(i, rows[i], any);
+        readTokens(any);
         return any;
     }
 
     /**
-     * Adds the divided rows of a source that match.
+     * Reads the tokens of the matches that have only their places yet.
+     */
+    private void readTokens(Matches matches) throws IOException
+    {
+        int first = matches.tokens.size();
+        long[] tokens = new long[matches.places.size() - first];
+        view.lookUp(tokens.length, i -> tokens[i] = token((int) (matches.places.get(first + i) >>> 32), (int) matches.places.get(first + i)), work);
+        for (long token : tokens)
+            matches.tokens.add(token);
+    }
+
+    /**
+     * Adds the places of the divided rows of a source that match.
      *
      * @return false if too many rows of a segment match
      */
     private boolean addMatches(int source, SegmentCondition condition, Matches matches) throws IOException
     {
-        int found = matches.tokens.size();
+        int found = matches.places.size();
         IntArrayList rows = matching(source, condition, found, Long.MAX_VALUE, limitOfSource(source, found));
         if (rows == null)
             return false;
@@ -1080,10 +1092,10 @@ final class DividedRows
         return true;
     }
 
-    private void addAll(int source, IntArrayList rows, Matches matches) throws IOException
+    private void addAll(int source, IntArrayList rows, Matches matches)
     {
         for (int i = 0; i < rows.size(); i++)
-            matches.add(token(source, rows.get(i)), place(source, rows.get(i)));
+            matches.places.add(place(source, rows.get(i)));
     }
 
     /**
@@ -1217,6 +1229,47 @@ final class DividedRows
     }
 
     /**
+     * @param byToken the tokens and places of parts, ascending
+     * @return the key of each row once
+     */
+    private List<RowKey> keys(long[][] byToken, int start, int end) throws IOException
+    {
+        RowKey[] ofParts = new RowKey[end - start];
+        view.lookUp(ofParts.length, i -> ofParts[i] = sources.get((int) (byToken[start + i][1] >>> 32)).rowKey((int) byToken[start + i][1]), work);
+        List<RowKey> keys = new ArrayList<>(end - start);
+        int firstOfToken = 0;
+        for (int i = start; i < end; i++)
+        {
+            if (i == start || byToken[i][0] != byToken[i - 1][0])
+                firstOfToken = keys.size();
+            RowKey key = ofParts[i - start];
+            if (!has(keys, firstOfToken, key))
+                keys.add(key);
+        }
+        return keys;
+    }
+
+    private static boolean has(List<RowKey> keys, int first, RowKey key)
+    {
+        for (int i = first; i < keys.size(); i++)
+        {
+            if (keys.get(i).equals(key))
+                return true;
+        }
+        return false;
+    }
+
+    /**
+     * @return the rows of the keys in the segments with divided rows
+     */
+    private RowsOfKeys find(List<RowKey> keys) throws IOException
+    {
+        for (int source = 0; source < view.segments().size(); source++)
+            work.spend(hasRows(source) ? SearchSteps.LOOKUP_IN_ORDER * keys.size() : 0);
+        return RowsOfKeys.find(view, keys, this::hasRows, key -> true, temporary, work);
+    }
+
+    /**
      * @return the rows of each source with the keys of the parts
      */
     private int[][] inAllSources(Matches matches) throws IOException
@@ -1226,39 +1279,51 @@ final class DividedRows
         for (int i = 0; i < byToken.length; i++)
             byToken[i] = new long[]{ matches.tokens.get(i), matches.places.get(i) };
         Arrays.sort(byToken, (left, right) -> Long.compare(left[0], right[0]));
-        List<Integer> segments = new ArrayList<>();
-        for (int source = 0; source < view.segments().size(); source++)
-        {
-            if (hasRows(source))
-                segments.add(source);
-        }
         List<ShardOfKey> shards = shardsOfKeys();
         IntArrayList[] rows = new IntArrayList[sources.size()];
-        List<RowKey> ofToken = new ArrayList<>();
         int size = 0;
-        for (int i = 0; i < byToken.length; i++)
+        for (int start = 0; start < byToken.length; )
         {
-            if (i == 0 || byToken[i][0] != byToken[i - 1][0])
-                ofToken.clear();
-            RowKey key = sources.get((int) (byToken[i][1] >>> 32)).rowKey((int) byToken[i][1]);
-            if (ofToken.contains(key))
-                continue;
-            ofToken.add(key);
-            for (int s = 0; s < segments.size() + shards.size(); s++)
+            int end = Math.min(byToken.length, start + RowKeyLookUps.AT_ONCE);
+            // those with the same token stay together
+            while (end < byToken.length && byToken[end][0] == byToken[end - 1][0])
+                end++;
+            List<RowKey> keys = keys(byToken, start, end);
+            long bytesOfKeys = 0;
+            for (RowKey key : keys)
+                bytesOfKeys += JsonCount.BYTES_OF_A_KEY + key.partitionKey.getKey().remaining();
+            work.hold(temporary, byToken, bytesOfKeys);
+            RowsOfKeys found = find(keys);
+            for (int i = 0; i < found.size(); i++)
             {
-                int source = s < segments.size() ? segments.get(s) : shards.get(s - segments.size()).of(key);
-                if (source < 0)
-                    continue;
-                work.spend(source < view.segments().size() ? SearchSteps.LOOKUP_IN_ORDER : SearchSteps.LOOKUP_IN_MEMORY);
-                int row = sources.get(source).find(key);
-                if (row < 0)
+                int source = found.segment(i);
+                if (found.row(i) < 0)
                     continue;
                 if (rows[source] == null)
                     rows[source] = new IntArrayList();
-                rows[source].add(row);
+                rows[source].add(found.row(i));
                 if ((++size & ROWS_BETWEEN_CHECKS - 1) == 0)
                     work.hold(temporary, matches, (long) Integer.BYTES * (size + ROWS_BETWEEN_CHECKS) * 2);
             }
+            for (RowKey key : keys)
+            {
+                for (ShardOfKey shard : shards)
+                {
+                    int source = shard.of(key);
+                    if (source < 0)
+                        continue;
+                    work.spend(SearchSteps.LOOKUP_IN_MEMORY);
+                    int row = sources.get(source).find(key);
+                    if (row < 0)
+                        continue;
+                    if (rows[source] == null)
+                        rows[source] = new IntArrayList();
+                    rows[source].add(row);
+                    if ((++size & ROWS_BETWEEN_CHECKS - 1) == 0)
+                        work.hold(temporary, matches, (long) Integer.BYTES * (size + ROWS_BETWEEN_CHECKS) * 2);
+                }
+            }
+            start = end;
         }
         int[][] sorted = new int[sources.size()][];
         for (int source = 0; source < sorted.length; source++)
@@ -1431,6 +1496,8 @@ final class DividedRows
             if (!addMatches(source, hasPlace, withPlace))
                 withPlace = null;
         }
+        if (withPlace != null)
+            readTokens(withPlace);
         Matches wanted = new Matches();
         if (columns != null && !addInSeveral(hasPart(columns), wanted))
         {
@@ -1661,6 +1728,9 @@ final class DividedRows
         Map<RowKey, IntArrayList> positions = new LinkedHashMap<>();
         for (int i = 0; i < keys.size(); i++)
             positions.computeIfAbsent(keys.get(i), key -> new IntArrayList()).add(i);
+        RowsOfKeys onDisk = find(new ArrayList<>(positions.keySet()));
+        List<IntArrayList> positionsOfKeys = new ArrayList<>(positions.values());
+        int pair = 0;
         BitSet[][] matching = new BitSet[conditions.size()][sources.size()];
         for (int source = 0; source < sources.size(); source++)
         {
@@ -1669,15 +1739,27 @@ final class DividedRows
             if (!hasRows(source))
                 continue;
             Map<Integer, IntArrayList> byRow = new TreeMap<>();
-            for (Map.Entry<RowKey, IntArrayList> key : positions.entrySet())
+            for (; pair < onDisk.size() && onDisk.segment(pair) == source; pair++)
             {
-                work.spend(source < view.segments().size() ? SearchSteps.LOOKUP_IN_ORDER : SearchSteps.LOOKUP_IN_MEMORY);
-                int row = sources.get(source).find(key.getKey());
+                int row = onDisk.row(pair);
                 if (row < 0)
                     continue;
-                byRow.put(row, key.getValue());
-                if (sources.get(source).hash(row) == KeyedRows.DELETION || isNotWhole(source, row))
-                    set(deleted, key.getValue());
+                byRow.put(row, positionsOfKeys.get(onDisk.key(pair)));
+                if (onDisk.isDeletion(pair) || isNotWhole(source, row))
+                    set(deleted, positionsOfKeys.get(onDisk.key(pair)));
+            }
+            if (source >= view.segments().size())
+            {
+                for (Map.Entry<RowKey, IntArrayList> key : positions.entrySet())
+                {
+                    work.spend(SearchSteps.LOOKUP_IN_MEMORY);
+                    int row = sources.get(source).find(key.getKey());
+                    if (row < 0)
+                        continue;
+                    byRow.put(row, key.getValue());
+                    if (sources.get(source).hash(row) == KeyedRows.DELETION || isNotWhole(source, row))
+                        set(deleted, key.getValue());
+                }
             }
             int[] rows = Ints.toArray(byRow.keySet());
             for (int i = 0; i < matching.length; i++)
@@ -1687,6 +1769,7 @@ final class DividedRows
                     set(matching[i][source], byRow.get(found.get(n)));
             }
         }
+        work.release(temporary, view);
         return matching;
     }
 
@@ -2249,6 +2332,19 @@ final class DividedRows
     private void lookUp(List<RowKey> keys, PartsWithoutPlace.Sort sort, IntArrayList[] without, IntArrayList[] others) throws IOException
     {
         int[][] rows = new int[without.length][];
+        BitSet[] deletions = new BitSet[without.length];
+        for (int source = 0; source < rows.length; source++)
+        {
+            rows[source] = new int[keys.size()];
+            Arrays.fill(rows[source], -1);
+            deletions[source] = new BitSet();
+        }
+        RowsOfKeys all = find(keys);
+        for (int i = 0; i < all.size(); i++)
+        {
+            rows[all.segment(i)][all.key(i)] = all.row(i);
+            deletions[all.segment(i)].set(all.key(i), all.isDeletion(i));
+        }
         BitSet[] withValue = new BitSet[without.length];
         BitSet[] takingAway = new BitSet[without.length];
         SegmentCondition hasValue = hasValue(sort.paths);
@@ -2256,19 +2352,16 @@ final class DividedRows
         for (int source = 0; source < rows.length; source++)
         {
             JsonIndexView.Segment segment = view.segments().get(source);
-            rows[source] = new int[keys.size()];
             withValue[source] = new BitSet();
             takingAway[source] = new BitSet();
             Map<Integer, Integer> byRow = new TreeMap<>();
             for (int i = 0; i < keys.size(); i++)
             {
-                work.spend(SearchSteps.LOOKUP_IN_ORDER);
-                int row = isShared[source] ? segment.find(keys.get(i)) : -1;
-                rows[source][i] = row;
+                int row = rows[source][i];
                 if (row < 0)
                     continue;
                 byRow.put(row, i);
-                if (segment.hash(row) == KeyedRows.DELETION || Arrays.binarySearch(segment.segment.notWhole, row) >= 0)
+                if (deletions[source].get(i) || Arrays.binarySearch(segment.segment.notWhole, row) >= 0)
                     takingAway[source].set(i);
             }
             int[] found = Ints.toArray(byRow.keySet());
@@ -2702,6 +2795,7 @@ final class DividedRows
                 withMatches++;
                 continue;
             }
+            readTokens(matches);
             if (!matches.tokens.isEmpty())
                 withMatches++;
             for (int i = 0; i < matches.tokens.size(); i++)

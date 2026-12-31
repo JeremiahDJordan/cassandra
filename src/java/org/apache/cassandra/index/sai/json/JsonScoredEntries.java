@@ -400,7 +400,7 @@ final class JsonScoredEntries extends BatchedEntries
             segments.add(hits.segment);
             rows.add(ofSegment);
         }
-        view.askForKeys(segments, rows);
+        view.askForKeys(segments, rows, work);
     }
 
     private void searchMemory(SearchedTexts texts, Best best) throws IOException

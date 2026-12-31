@@ -265,41 +265,39 @@ final class JsonFilteredKeys implements FilteredKeys
         for (int i = 0; i < isRetained.length; i++)
             isRetained[i] = view.isInMemory(keys.get(i));
 
-        if (view.isAsking())
-            view.askForRowsOf(keys, isRetained, work);
-
         if (rows.length < isRetained.length)
             rows = new int[isRetained.length];
+        RowsOfKeys found = RowsOfKeys.find(view, keys, segment -> true, key -> !isRetained[key], this, work);
         int[] positions = new int[isRetained.length];
+        int pair = 0;
         for (int i = 0; i < view.segments().size(); i++)
         {
             JsonIndexView.Segment segment = view.segments().get(i);
             int size = 0;
-            int steps = 0;
-            for (int j = 0; j < isRetained.length; j++)
+            int steps = SearchSteps.ROW_TESTED * isRetained.length;
+            for (; pair < found.size() && found.segment(pair) == i; pair++)
             {
-                if (isRetained[j])
+                int row = found.row(pair);
+                int key = found.key(pair);
+                if (row < 0 || isRetained[key])
                     continue;
-                int row = segment.find(keys.get(j));
-                steps += row < 0 ? SearchSteps.ROW_TESTED : SearchSteps.LOOKUP;
-                if (row < 0)
-                    continue;
+                steps += SearchSteps.LOOKUP;
                 if (Arrays.binarySearch(segment.segment.notWhole, row) >= 0)
                 {
-                    isRetained[j] = true;
+                    isRetained[key] = true;
                     continue;
                 }
                 rows[size] = row;
-                positions[size++] = j;
+                positions[size++] = key;
             }
             work.spend(steps + SearchSteps.ROW_TESTED * size * conditions.size());
             if (size == 0)
                 continue;
-            int[] found = Arrays.copyOf(rows, size);
+            int[] searched = Arrays.copyOf(rows, size);
             int kept = tests().get(i).filter(rows, size);
             for (int j = 0, k = 0; k < kept; j++)
             {
-                if (found[j] == rows[k])
+                if (searched[j] == rows[k])
                 {
                     isRetained[positions[j]] = true;
                     k++;
@@ -307,6 +305,7 @@ final class JsonFilteredKeys implements FilteredKeys
             }
         }
 
+        work.release(this, view);
         List<RowKey> retained = new ArrayList<>();
         for (int i = 0; i < isRetained.length; i++)
         {

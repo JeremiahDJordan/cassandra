@@ -86,25 +86,10 @@ public interface TableRows
     }
 
     /**
-     * Asks for what tells where the rows of a token are.
-     */
-    default void askForPlace(long token) throws IOException
-    {
-    }
-
-    /**
-     * Asks for what {@link #firstRowAfter} reads, after {@link #askForPlace}. Can wait for the place.
-     */
-    default void askForFirstRow(long token) throws IOException
-    {
-    }
-
-    /**
      * Asks for what tells where the rows of a place are, see {@link RowKeysReader.Cursor}.
      */
     default void askForPlace(long token, @Nullable ByteBuffer key, @Nullable ByteBuffer clustering) throws IOException
     {
-        askForPlace(token);
     }
 
     /**
@@ -115,14 +100,6 @@ public interface TableRows
     default boolean askForRestOfPlaces(SearchLimit work) throws IOException
     {
         return false;
-    }
-
-    /**
-     * Asks for the first row from the place on. Can wait for what tells where it is.
-     */
-    default void askForFirstRow(long token, @Nullable ByteBuffer key, @Nullable ByteBuffer clustering) throws IOException
-    {
-        askForFirstRow(token);
     }
 
     /**

@@ -21,6 +21,7 @@ import java.nio.ByteOrder;
 import java.util.Arrays;
 import javax.annotation.Nullable;
 
+import org.apache.cassandra.io.util.LoadedPages;
 import org.apache.cassandra.io.util.Rebufferer;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FastByteOperations;
@@ -240,7 +241,7 @@ final class RowKeysPage
         }
         while (copied < bytes)
         {
-            Rebufferer.BufferHolder next = input.rebuffer(place + copied);
+            Rebufferer.BufferHolder next = readNext(input, place + copied, place + bytes);
             try
             {
                 ByteBuffer nextBuf = next.buffer();
@@ -259,6 +260,21 @@ final class RowKeysPage
         page = copy;
         base = 0;
         return true;
+    }
+
+    /**
+     * @param end of the page, up to which it is asked for if this chunk is missing
+     */
+    private static Rebufferer.BufferHolder readNext(Rebufferer input, long position, long end)
+    {
+        try
+        {
+            return input.rebuffer(position);
+        }
+        catch (LoadedPages.NotLoadedException e)
+        {
+            throw e.upTo(end);
+        }
     }
 
     ByteBuffer keySlice(int partition)

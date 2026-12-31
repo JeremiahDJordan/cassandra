@@ -42,10 +42,10 @@ final class PagesOfRowKeys implements Closeable
     int place;
     long firstToken;
 
-    PagesOfRowKeys(FileHandle file, long start, int pages)
+    PagesOfRowKeys(FileHandle file, RandomAccessReader input, long start, int pages)
     {
         this.file = file;
-        this.input = file.createReader();
+        this.input = input;
         this.start = start;
         this.pages = pages;
     }

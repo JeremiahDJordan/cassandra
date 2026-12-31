@@ -418,8 +418,16 @@ public class RandomRowIndexTest extends JsonIndexTester
         return "INSERT INTO %s (" + String.join(", ", names) + ") VALUES (" + String.join(", ", values) + ')' + using;
     }
 
+    /**
+     * Called before each search.
+     */
+    protected void prepareSearch(Random random)
+    {
+    }
+
     private void compare() throws Throwable
     {
+        prepareSearch(random);
         Condition condition = condition(2);
         String partition = hasClusterings && random.nextInt(3) == 0 ? "k" + random.nextInt(3) : null;
         // the paths with their operands
@@ -478,6 +486,7 @@ public class RandomRowIndexTest extends JsonIndexTester
     /** Which rows a search in the words of two columns finds, in any order. */
     private void compareRanked() throws Throwable
     {
+        prepareSearch(random);
         Condition condition = condition(1);
         String type = anyOf("", ", \"type\": \"best_fields\"", ", \"type\": \"most_fields\"");
         boolean isInOneColumn = !type.isEmpty();

@@ -57,6 +57,7 @@ import org.apache.cassandra.inject.InvokePointBuilder;
 import org.apache.cassandra.io.sstable.CorruptSSTableException;
 import org.apache.cassandra.io.util.ChannelProxy;
 import org.apache.cassandra.io.util.File;
+import org.apache.cassandra.io.util.LoadedPages;
 import org.apache.cassandra.io.util.PageAware;
 import org.apache.cassandra.io.util.Prefetches;
 import org.apache.cassandra.utils.ByteBufferUtil;
@@ -1047,6 +1048,91 @@ public class WholeKeysTest
         }
     }
 
+    private interface LookUp
+    {
+        Object run(RowKeysReader.Cursor cursor) throws IOException;
+    }
+
+    private static LookUp randomLookUp(Random random, Rows rows)
+    {
+        int number = random.nextInt(rows.rows.size());
+        Row row = rows.rows.get(number);
+        switch (random.nextInt(7))
+        {
+            case 0:
+                return cursor -> cursor.find(row.token, row.key, row.clustering);
+            case 1:
+                return cursor -> cursor.firstRowAfter(row.token, row.key, row.clustering);
+            case 2:
+                return cursor -> cursor.firstRowFrom(row.token);
+            case 3:
+                return cursor -> cursor.partitionDeletion(row.token, row.key);
+            case 4:
+                return cursor -> List.of(cursor.key(number), cursor.token(number));
+            case 5:
+                return cursor -> List.of(cursor.clustering(number), cursor.key(number));
+            default:
+                return cursor -> List.of(cursor.hash(number), cursor.timestamp(number));
+        }
+    }
+
+    /**
+     * A look-up can end at any page that it reads. The next ones with the same cursor find what a new cursor finds.
+     */
+    @Test
+    public void testLookUpsThatEndAtEachPage() throws Exception
+    {
+        assumeFalse(isMapped);
+        Random random = new Random(3);
+        // one row for each token, large partitions with a trie, and pages of several chunks
+        for (Rows rows : List.of(rowsOfPartitions(2000, true), random(random, 10, 500, 20, 300), random(random, 60, 5, 9000, 6000)))
+        {
+            try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_MAPPED, false);
+                 RowKeysReader keys = open(write(rows, true)); RowKeysReader.Cursor cursor = keys.cursor())
+            {
+                int most = 0;
+                for (int i = 0; i < 1000; i++)
+                {
+                    LookUp lookUp = randomLookUp(random, rows);
+                    ChunkCache.instance.clear();
+                    Object found = null;
+                    int ends = 0;
+                    while (found == null)
+                    {
+                        cursor.setWaiting(false);
+                        try
+                        {
+                            found = lookUp.run(cursor);
+                        }
+                        catch (LoadedPages.NotLoadedException e)
+                        {
+                            ends++;
+                            cursor.setWaiting(true);
+                            if (random.nextBoolean())
+                                assertSameAsNew(keys, cursor, randomLookUp(random, rows));
+                            e.load();
+                        }
+                    }
+                    cursor.setWaiting(true);
+                    most = Math.max(most, ends);
+                    try (RowKeysReader.Cursor another = keys.cursor())
+                    {
+                        assertThat(found).isEqualTo(lookUp.run(another));
+                    }
+                }
+                assertThat(most).isGreaterThan(1);
+            }
+        }
+    }
+
+    private static void assertSameAsNew(RowKeysReader keys, RowKeysReader.Cursor cursor, LookUp lookUp) throws IOException
+    {
+        try (RowKeysReader.Cursor another = keys.cursor())
+        {
+            assertThat(lookUp.run(cursor)).isEqualTo(lookUp.run(another));
+        }
+    }
+
     private void assertPagesAreAskedFor(SegmentFiles files, Rows rows, boolean hasTrie) throws Exception
     {
         File meta = files.file(SegmentFiles.Component.META).toCanonical();
@@ -1105,7 +1191,7 @@ public class WholeKeysTest
             ChunkCache.instance.clear();
             Row first = rows.rows.get(0);
             // the entries of the pages are enough for a token
-            other.askForPlace(first.token);
+            other.askForPlace(first.token, null, null);
             assertThat(other.askForRestOfPlaces(steps -> {})).isFalse();
             ChunkCache.instance.clear();
             other.askForPlace(first.token, first.key, first.clustering);

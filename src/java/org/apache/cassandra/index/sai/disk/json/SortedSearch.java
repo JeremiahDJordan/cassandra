@@ -513,11 +513,6 @@ public final class SortedSearch
                 isComplete &= !segment.input.tableRows.askForRestOfPlaces(work);
         }
         while (!isComplete);
-        for (Searched segment : searched)
-        {
-            work.spend(0);
-            segment.input.tableRows.askForFirstRow(start.token, start.key, start.clustering);
-        }
         startAsked();
     }
 

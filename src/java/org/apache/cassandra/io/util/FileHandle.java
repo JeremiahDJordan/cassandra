@@ -61,7 +61,7 @@ public class FileHandle extends SharedCloseableImpl
     public final ChannelProxy channel;
 
     public final long onDiskLength;
-    private final ByteOrder order;
+    final ByteOrder order;
 
     public final SliceDescriptor sliceDescriptor;
 

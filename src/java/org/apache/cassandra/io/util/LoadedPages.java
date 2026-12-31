@@ -22,12 +22,22 @@ package org.apache.cassandra.io.util;
  */
 public final class LoadedPages extends WrappingRebufferer
 {
+    private final FileHandle file;
     private boolean isWaiting;
     private boolean isClosed;
 
     public LoadedPages(FileHandle file)
     {
         super(file.instantiateRebufferer(null, ReadPattern.RANDOM));
+        this.file = file;
+    }
+
+    /**
+     * @return a reader of these pages, which are closed with it
+     */
+    public RandomAccessReader createReader()
+    {
+        return new RandomAccessReader(this, file.order, Rebufferer.EMPTY);
     }
 
     /**
@@ -48,7 +58,7 @@ public final class LoadedPages extends WrappingRebufferer
             return super.rebuffer(position);
         BufferHolder page = super.rebufferIfLoaded(position);
         if (page == null)
-            throw new NotLoadedException(position);
+            throw new NotLoadedException(this, position, position + 1);
         return page;
     }
 
@@ -77,12 +87,51 @@ public final class LoadedPages extends WrappingRebufferer
 
     public static final class NotLoadedException extends RuntimeException
     {
+        private final LoadedPages pages;
         public final long position;
+        private final long end;
 
-        private NotLoadedException(long position)
+        private NotLoadedException(LoadedPages pages, long position, long end)
         {
             super(null, null, false, false);
+            this.pages = pages;
             this.position = position;
+            this.end = end;
+        }
+
+        /**
+         * @return the same for a reader that goes on up to the end
+         */
+        public NotLoadedException upTo(long end)
+        {
+            return new NotLoadedException(pages, position, end);
+        }
+
+        /**
+         * Asks for the page that is missing.
+         *
+         * @return false if no more can be asked for now
+         */
+        public boolean ask(Prefetches prefetches)
+        {
+            return prefetches.ask(pages.file, position, end) > position;
+        }
+
+        /**
+         * Waits until the page is there.
+         */
+        public void load()
+        {
+            // the reader that missed it can be closed
+            Rebufferer reader = pages.file.instantiateRebufferer(null, ReadPattern.RANDOM);
+            try
+            {
+                reader.rebuffer(position).release();
+            }
+            finally
+            {
+                reader.closeReader();
+            }
         }
     }
 }

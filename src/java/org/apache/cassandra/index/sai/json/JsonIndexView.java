@@ -387,28 +387,27 @@ final class JsonIndexView implements Closeable
                 segment.reader.askForBlocks();
             segment.segment.keys.askForDirectory(prefetches);
         }
-        if (withBlocks)
-            prefetches.start();
+        prefetches.start();
     }
 
     /**
-     * Asks for the keys of rows in several segments before the first of them is read.
+     * Loads the pages with the keys of rows in several segments, before the first of them is read.
      *
      * @param rows of each segment, at least one
      */
-    void askForKeys(List<Segment> inputs, List<int[]> rows) throws IOException
+    void askForKeys(List<Segment> inputs, List<int[]> rows, SearchLimit work) throws IOException
     {
         // a single one is read at once anyway
-        if (inputs.isEmpty() || inputs.size() == 1 && rows.get(0).length == 1)
+        if (!isAsking() || inputs.isEmpty() || inputs.size() == 1 && rows.get(0).length == 1)
             return;
-        if (!isAsking())
-            return;
-        for (int i = 0; i < inputs.size(); i++)
-            inputs.get(i).keys.askForPlaces(rows.get(i), rows.get(i).length);
-        start();
-        for (int i = 0; i < inputs.size(); i++)
-            inputs.get(i).keys.askForKeys(rows.get(i), rows.get(i).length);
-        start();
+        int[] ends = new int[inputs.size()];
+        for (int i = 0; i < ends.length; i++)
+            ends[i] = (i == 0 ? 0 : ends[i - 1]) + rows.get(i).length;
+        askFor(ends[ends.length - 1], i -> {
+            int place = Arrays.binarySearch(ends, i + 1);
+            int input = place < 0 ? -place - 1 : place;
+            inputs.get(input).token(rows.get(input)[i - (input == 0 ? 0 : ends[input - 1])]);
+        }, work);
     }
 
     /**
@@ -437,102 +436,52 @@ final class JsonIndexView implements Closeable
     {
         if (!isAsking())
             return;
-        askInTwoPasses(inputs, work, (segment, isPlace) -> {
+        List<Segment> searched = new ArrayList<>();
+        List<AbstractBounds<PartitionPosition>> of = new ArrayList<>();
+        for (Segment segment : inputs)
+        {
             if (segment.runs != null)
-                return;
+                continue;
             for (AbstractBounds<PartitionPosition> range : segment.ranges)
             {
-                if (!range.left.isMinimum())
-                    askToken(segment, range.left.getToken().getLongValue(), isPlace);
-                // the end is looked for by the next token, which can be in another page although the range has one key
-                if (!range.right.isMinimum() && range.right.getToken().getLongValue() != Long.MAX_VALUE)
-                    askToken(segment, range.right.getToken().getLongValue() + 1, isPlace);
+                searched.add(segment);
+                of.add(range);
             }
-        });
-    }
-
-    private static void askToken(Segment segment, long token, boolean isPlace) throws IOException
-    {
-        if (isPlace)
-            segment.askForPlace(token);
-        else
-            segment.askForFirstRow(token);
+        }
+        askFor(2 * of.size(), i -> {
+            if (i % 2 == 0)
+                searched.get(i / 2).firstRow(of.get(i / 2));
+            else
+                searched.get(i / 2).endRow(of.get(i / 2));
+        }, work);
     }
 
     /**
-     * Asks in all of the segments at once for the row with the key or the one after it.
+     * Looks in all of the segments at once for the row with the key or the one after it.
      */
     void askForFirstRowAfter(List<Segment> inputs, RowKey key, SearchLimit work) throws IOException
     {
-        if (!isAsking())
-            return;
-        askInTwoPasses(inputs, work, (segment, isPlace) -> {
-            if (isPlace)
-                segment.askForPlace(key);
-            else
-                segment.askForFirstRow(key);
-        });
-    }
-
-    private interface SegmentAsk
-    {
-        void ask(Segment segment, boolean isPlace) throws IOException;
+        if (isAsking())
+            askFor(inputs.size(), i -> inputs.get(i).firstRowAfter(key), work);
     }
 
     /**
-     * Runs a place-lookup prefetch pass followed by a row-lookup prefetch pass across {@code inputs}.
+     * @param count how many look-ups there are in the row keys of the segments
      */
-    private void askInTwoPasses(List<Segment> inputs, SearchLimit work, SegmentAsk ask) throws IOException
+    void lookUp(int count, RowKeyLookUps.LookUp lookUp, SearchLimit work) throws IOException
     {
-        for (int i = 0; i < inputs.size(); i++)
-        {
-            work.spend(0);
-            ask.ask(inputs.get(i), true);
-        }
-        askForRestOfPlaces(inputs, work);
-        for (int i = 0; i < inputs.size(); i++)
-        {
-            work.spend(0);
-            ask.ask(inputs.get(i), false);
-        }
-        start();
+        RowKeyLookUps.run(segments, prefetches, count, lookUp, work);
     }
 
     /**
-     * Asks for the rows of keys in all segments that may have them, before the first of them is looked for.
-     *
-     * @param isLeftOut for each key
+     * Look-ups only for the pages that they need. Who reads these then pays for them, but for the last one of each segment, which stays open.
      */
-    void askForRowsOf(List<RowKey> wanted, boolean[] isLeftOut, SearchLimit work) throws IOException
+    private void askFor(int count, RowKeyLookUps.LookUp lookUp, SearchLimit work) throws IOException
     {
-        askInTwoPasses(segments, work, (segment, isPlace) -> {
-            for (int i = 0; i < isLeftOut.length; i++)
-            {
-                RowKey key = wanted.get(i);
-                if (isLeftOut[i] || !segment.mayContain(key.partitionKey))
-                    continue;
-                if (isPlace)
-                    segment.askForPlace(key);
-                else
-                    segment.askForFirstRow(key);
-            }
-        });
-    }
-
-    /**
-     * Waits until the places are known that were asked for.
-     */
-    void askForRestOfPlaces(List<Segment> inputs, SearchLimit work) throws IOException
-    {
-        boolean isComplete;
-        do
-        {
-            start();
-            isComplete = true;
-            for (Segment segment : inputs)
-                isComplete &= !segment.askForRestOfPlaces(work);
-        }
-        while (!isComplete);
+        spendOnKeyPages(work);
+        lookUp(count, lookUp, work);
+        for (int i = 0; i < segments.size(); i++)
+            segments.get(i).keys.takeOpenedPages();
     }
 
     /**
@@ -1047,6 +996,11 @@ final class JsonIndexView implements Closeable
             return segment.keys.rowCount();
         }
 
+        void setWaiting(boolean isWaiting)
+        {
+            keys.setWaiting(isWaiting);
+        }
+
         /**
          * Fast when it is asked for one key after the other in their order.
          *
@@ -1055,8 +1009,14 @@ final class JsonIndexView implements Closeable
         @Override
         public int find(RowKey key) throws IOException
         {
-            if (!mayContain(key.partitionKey))
-                return -1;
+            return mayContain(key.partitionKey) ? findInKeys(key) : -1;
+        }
+
+        /**
+         * The same for a key that the Bloom filter doesn't rule out.
+         */
+        int findInKeys(RowKey key) throws IOException
+        {
             return keys.find(key.partitionKey.getToken().getLongValue(), key.partitionKey.getKey(), key.clusteringBytes());
         }
 
@@ -1068,7 +1028,7 @@ final class JsonIndexView implements Closeable
             return segment.keys.hasDeletions() && keys.partitionDeletion(key.getToken().getLongValue(), key.getKey()) >= timestamp;
         }
 
-        private boolean mayContain(DecoratedKey key)
+        boolean mayContain(DecoratedKey key)
         {
             // the bounds of the sstable can move while it is replaced, unlike those of the segment
             return segment.isInBounds(key.getToken().getLongValue()) && (sstable == null || sstable.mayContainAssumingKeyIsInRange(key));
@@ -1299,28 +1259,6 @@ final class JsonIndexView implements Closeable
             keys.askForKeys(rows, size);
         }
 
-        /**
-         * @return whether a row with the token can be there, or the last ones are before it
-         */
-        private boolean isNearBounds(long token)
-        {
-            return segment.isInBounds(token) || token > Long.MIN_VALUE && segment.isInBounds(token - 1);
-        }
-
-        @Override
-        public void askForPlace(long token) throws IOException
-        {
-            if (isNearBounds(token))
-                keys.askForPlace(token);
-        }
-
-        @Override
-        public void askForFirstRow(long token) throws IOException
-        {
-            if (isNearBounds(token))
-                keys.askForFirstRow(token);
-        }
-
         @Override
         public void askForPlace(long token, @Nullable ByteBuffer key, @Nullable ByteBuffer clustering) throws IOException
         {
@@ -1332,23 +1270,6 @@ final class JsonIndexView implements Closeable
         public boolean askForRestOfPlaces(SearchLimit work) throws IOException
         {
             return keys.askForRestOfPlaces(work);
-        }
-
-        private void askForPlace(RowKey key) throws IOException
-        {
-            askForPlace(key.partitionKey.getToken().getLongValue(), key.partitionKey.getKey(), key.clusteringBytes());
-        }
-
-        @Override
-        public void askForFirstRow(long token, @Nullable ByteBuffer key, @Nullable ByteBuffer clustering) throws IOException
-        {
-            if (segment.isInBounds(token))
-                keys.askForFirstRow(token, key, clustering);
-        }
-
-        private void askForFirstRow(RowKey key) throws IOException
-        {
-            askForFirstRow(key.partitionKey.getToken().getLongValue(), key.partitionKey.getKey(), key.clusteringBytes());
         }
 
         @Override

@@ -456,7 +456,7 @@ final class JsonIndexSearcher implements Index.Searcher
                 segments.add(hit.segment);
                 rows.add(Arrays.copyOf(hit.rows, hit.size));
             }
-            view.askForKeys(segments, rows);
+            view.askForKeys(segments, rows, work);
         }
 
         private boolean isReplacedInView(JsonIndexView.Segment segment, int row, RowKey key, long timestamp) throws IOException
@@ -655,7 +655,7 @@ final class JsonIndexSearcher implements Index.Searcher
                         close();
                         return false;
                     }
-                    view.askForKeys(List.of(segment), List.of(Arrays.copyOf(rows, size)));
+                    view.askForKeys(List.of(segment), List.of(Arrays.copyOf(rows, size)), work);
                 }
                 int row = rows[next++];
                 token = segment.token(row);

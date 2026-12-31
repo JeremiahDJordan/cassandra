@@ -378,8 +378,16 @@ public class RandomPartsTest extends JsonIndexTester
         steps.values().forEach(ofRow -> ofRow.add(step));
     }
 
+    /**
+     * Called before each search.
+     */
+    protected void prepareSearch(Random random)
+    {
+    }
+
     private void compareSearch(long seed, String whole, String wholeIndex, String parts, Map<Integer, List<String>> steps) throws Throwable
     {
+        prepareSearch(random);
         boolean isRanked = random.nextInt(5) == 0;
         ConditionChoice.readsWithoutIndex = random.nextInt(isRanked ? 3 : 8) == 0 ? random.nextInt(6) : -1;
         String filter = random.nextInt(isRanked ? 2 : 6) == 0 ? null : again(filters, () -> condition(2));
