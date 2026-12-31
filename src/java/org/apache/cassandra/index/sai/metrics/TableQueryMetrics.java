@@ -135,6 +135,14 @@ public class TableQueryMetrics
     }
 
     /**
+     * Records that an index counted the rows of a query without reading them.
+     */
+    public void recordCountPushdown()
+    {
+        ((PerTableAll) perTableMetrics.get(QueryKind.ALL)).totalCountPushdowns.inc();
+    }
+
+    /**
      * Releases all the resources used by these metrics.
      */
     public void release()
@@ -314,11 +322,13 @@ public class TableQueryMetrics
     {
         /** Total number of completed BM25 queries. */
         public final Counter totalBM25QueriesCompleted;
+        public final Counter totalCountPushdowns;
 
         public PerTableAll(TableMetadata table, QueryKind queryKind, Predicate<ReadCommand> filter)
         {
             super(table, queryKind, filter);
             totalBM25QueriesCompleted = Metrics.counter(createMetricName("TotalBM25QueriesCompleted"));
+            totalCountPushdowns = Metrics.counter(createMetricName("TotalCountPushdowns"));
         }
 
         @Override

@@ -120,6 +120,31 @@ public abstract class KeyRangeIterator extends AbstractGuavaIterator<PrimaryKey>
     protected abstract void performSkipTo(PrimaryKey nextKey);
 
     /**
+     * Whether this iterator supports point-membership probing via {@link #containsKeys} without materializing
+     * its full key stream.
+     */
+    public boolean supportsContains()
+    {
+        return false;
+    }
+
+    /**
+     * Whether {@code key} can be probed with {@link #containsKeys}.
+     */
+    public boolean canProbeKey(PrimaryKey key)
+    {
+        return false;
+    }
+
+    /**
+     * Tests membership of sorted {@code keys[0..count)} and writes results into {@code matches[0..count)}.
+     */
+    public void containsKeys(PrimaryKey[] keys, int count, boolean[] matches)
+    {
+        throw new UnsupportedOperationException();
+    }
+
+    /**
      * Whether a skip to the given key goes past the target of a previous skip. A key without clustering (e.g. a static
      * key) compares equal to every key of its partition, and a token only key to every key with its token: of two such
      * equal keys, the more specific one is past the other.
@@ -336,7 +361,7 @@ public abstract class KeyRangeIterator extends AbstractGuavaIterator<PrimaryKey>
                b.hasNext() && min.compareTo(b.getMaximum()) <= 0 && b.peek().compareTo(max) <= 0;
     }
 
-    private static PrimaryKey nullSafeMin(PrimaryKey a, PrimaryKey b)
+    public static PrimaryKey nullSafeMin(PrimaryKey a, PrimaryKey b)
     {
         if (a == null) return b;
         if (b == null) return a;
@@ -345,7 +370,7 @@ public abstract class KeyRangeIterator extends AbstractGuavaIterator<PrimaryKey>
         return cmp == 0 ? lessSpecific(a, b) : cmp > 0 ? b : a;
     }
 
-    private static PrimaryKey nullSafeMax(PrimaryKey a, PrimaryKey b)
+    public static PrimaryKey nullSafeMax(PrimaryKey a, PrimaryKey b)
     {
         if (a == null) return b;
         if (b == null) return a;

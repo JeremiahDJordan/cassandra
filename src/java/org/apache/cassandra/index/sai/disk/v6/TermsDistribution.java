@@ -662,6 +662,44 @@ public class TermsDistribution
             }
         }
 
+        /**
+         * Adds a pre-encoded fixed-length term, copying {@code termBytes} only when the term is kept
+         * in the most-frequent table, a histogram bucket, or the final segment bound.
+         */
+        public void addFixedTerm(byte[] termBytes, int len, long rowCount, boolean isLast)
+        {
+            boolean keepMft = mostFrequentTermsTableSize > 0
+                              && (mostFrequentTerms.size() < mostFrequentTermsTableSize
+                                  || rowCount > mostFrequentTerms.peek().rowCount);
+            cumulativePointCount += 1;
+            cumulativeRowCount += rowCount;
+            boolean keepBucket = buckets.isEmpty()
+                                 || cumulativeRowCount > buckets.get(buckets.size() - 1).cumulativeRowCount + maxRowsPerBucket;
+
+            ByteComparable term = (keepMft || keepBucket || isLast)
+                                  ? ByteComparable.preencoded(byteComparableVersion, Arrays.copyOf(termBytes, len))
+                                  : null;
+            if (keepMft)
+            {
+                mostFrequentTerms.add(new Point(term, rowCount));
+                if (mostFrequentTerms.size() > mostFrequentTermsTableSize)
+                    mostFrequentTerms.poll();
+            }
+
+            if (keepBucket)
+            {
+                buckets.add(new Bucket(term, cumulativePointCount, cumulativeRowCount));
+                lastTerm = null;
+
+                if (buckets.size() > histogramSize * 2)
+                    shrink();
+            }
+            else if (isLast)
+            {
+                lastTerm = term;
+            }
+        }
+
         public TermsDistribution build()
         {
             if (lastTerm != null)

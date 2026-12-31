@@ -79,7 +79,7 @@ public class NonTokenizingAnalyzer extends AbstractAnalyzer
                                                              ByteBufferUtil.bytesToHex(this.input), type));
                 }
 
-                String result = FilterPipelineExecutor.execute(filterPipeline, input);
+                String result = normalize(input);
                 
                 if (result == null)
                 {
@@ -105,6 +105,12 @@ public class NonTokenizingAnalyzer extends AbstractAnalyzer
         }
 
         return false;
+    }
+
+    @Override
+    public String normalize(String literal)
+    {
+        return FilterPipelineExecutor.execute(filterPipeline, literal);
     }
 
     @Override

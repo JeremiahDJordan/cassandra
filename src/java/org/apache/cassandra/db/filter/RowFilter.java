@@ -49,12 +49,14 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.cql3.LikePatterns;
 import org.apache.cassandra.cql3.Operator;
+import org.apache.cassandra.cql3.Ordering.NullPlacement;
 import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.cql3.restrictions.ExternalRestriction;
 import org.apache.cassandra.cql3.restrictions.Restrictions;
 import org.apache.cassandra.cql3.restrictions.StatementRestrictions;
 import org.apache.cassandra.cql3.statements.SelectOptions;
 import org.apache.cassandra.db.Clustering;
+import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.DeletionPurger;
@@ -96,6 +98,7 @@ import org.apache.cassandra.exceptions.InvalidPatternException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.gms.DataStaxFeatureSupport;
 import org.apache.cassandra.index.Index;
+import org.apache.cassandra.index.IndexNotAvailableException;
 import org.apache.cassandra.index.IndexRegistry;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.analyzer.LuceneAnalyzer;
@@ -103,6 +106,7 @@ import org.apache.cassandra.index.sai.utils.GeoUtil;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
+import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.DseCompat;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.ColumnMetadata;
@@ -183,6 +187,9 @@ public class RowFilter
     "%s is not supported while the query can contact nodes on a messaging version below DS 10, such as Apache " +
     "Cassandra nodes";
 
+    public static final String DATASTAX_23_FEATURE_ERROR =
+    "%s is not supported while the query can contact nodes on a messaging version without it, because nodes %s do not support it";
+
     public static final String SAI_EXCLUSION = "A != or NOT IN that SAI filters";
     public static final String SAI_NON_STRICT_OPERATOR =
     "The %s operator in an intersection that SAI filters for a read that needs replica reconciliation";
@@ -190,8 +197,14 @@ public class RowFilter
     "A CONTAINS or CONTAINS KEY on a frozen collection that SAI filters";
 
     public final FilterElement root;
+    /** The first one, whose index is used for the query. Only a disjunction can have others. */
+    @Nullable
+    public final CustomExpression customExpression;
     public final IndexHints indexHints;
     public final OptimizerOptions optimizerOptions;
+    // Null on ordinary reads, empty on the first page of a sorted read.
+    @Nullable
+    public final ByteBuffer orderingCursor;
     // computed on first use, as reads ask for it for each partition
     private Boolean hasStaticExpression;
     private final boolean needsReconciliation;
@@ -210,17 +223,61 @@ public class RowFilter
 
     protected RowFilter(FilterElement root, boolean needsReconciliation, IndexHints indexHints, OptimizerOptions optimizerOptions)
     {
-        this(root, needsReconciliation, true, indexHints, optimizerOptions);
+        this(root, needsReconciliation, true, indexHints, optimizerOptions, null);
     }
 
     private RowFilter(FilterElement root, boolean needsReconciliation, boolean relaxable, IndexHints indexHints,
-                      OptimizerOptions optimizerOptions)
+                      OptimizerOptions optimizerOptions, @Nullable ByteBuffer orderingCursor)
     {
+        this(root, needsReconciliation, relaxable, indexHints, optimizerOptions, orderingCursor, root.customExpression());
+    }
+
+    private RowFilter(FilterElement root, boolean needsReconciliation, boolean relaxable, IndexHints indexHints,
+                      OptimizerOptions optimizerOptions, @Nullable ByteBuffer orderingCursor,
+                      @Nullable CustomExpression customExpression)
+    {
+        this.customExpression = customExpression;
         this.root = root;
         this.needsReconciliation = needsReconciliation;
         this.relaxable = relaxable;
         this.indexHints = indexHints;
         this.optimizerOptions = optimizerOptions;
+        this.orderingCursor = orderingCursor;
+    }
+
+    private RowFilter with(FilterElement root, boolean needsReconciliation, boolean relaxable)
+    {
+        CustomExpression custom = root == this.root ? customExpression : root.customExpression();
+        return new RowFilter(root, needsReconciliation, relaxable, indexHints, optimizerOptions, orderingCursor, custom);
+    }
+
+    /**
+     * An index can order the rows by the expression that selects them.
+     */
+    public RowFilter withoutOrder()
+    {
+        // the order by a vector that the expression has is in the filter as well
+        if (customExpression == null || root.size() != (customExpression.isOrdered() && hasANN() ? 2 : 1))
+            return this;
+        CustomExpression selection = customExpression.withoutOrder();
+        return selection == customExpression ? this : with(new FilterElement(false, List.of(selection), List.of()), needsReconciliation, relaxable);
+    }
+
+    public RowFilter withOrderingCursor(ByteBuffer cursor)
+    {
+        return new RowFilter(root, needsReconciliation, relaxable, indexHints, optimizerOptions, cursor, customExpression);
+    }
+
+    /**
+     * Returns the ordering by the values of a column, or of its {@code NORMALIZED} ones, or {@code null} if there is none.
+     */
+    @Nullable
+    public Expression scalarOrdering()
+    {
+        for (Expression expression : root.expressions())
+            if (expression.isOrderingExpression() && expression.operator != Operator.ANN && expression.operator != Operator.BM25)
+                return expression;
+        return null;
     }
 
     public static RowFilter none()
@@ -245,9 +302,10 @@ public class RowFilter
      * Rejects this filter if it has a part that only DataStax nodes read the same way (see {@link
      * #dataStaxOnlyFeature()}) while a node that the read can contact is, or may be, on a messaging version below
      * {@link MessagingService#VERSION_DS_10}: known to be below it, or alive with an unknown version. LIKE has its own
-     * gate. At NODE_LOCAL only this node's own version counts; otherwise this doesn't know whether the query is sent to
-     * other nodes, so queries that only run locally are rejected too. A filter that matches no row is accepted, as its
-     * query reads nothing.
+     * gate, and so do JSON indexes. A part that needs DS 23 (see {@link #dataStax23Feature()}) is also rejected while such a node doesn't
+     * support it. At NODE_LOCAL only this node's own version counts; otherwise this doesn't know whether the query is
+     * sent to other nodes, so queries that only run locally are rejected too. A filter that matches no row is accepted,
+     * as its query reads nothing.
      *
      * @param filteredBySAI whether the replicas filter the read with SAI (see {@link #dataStaxOnlyFeature(boolean)})
      * @throws InvalidRequestException if this filter uses a DataStax-only feature and such a node may be contacted
@@ -257,13 +315,66 @@ public class RowFilter
         if (root.isAlwaysSatisfied()
             || root.isUnsatisfiable()
             || (DatabaseDescriptor.getNewFeaturePeerVersionCheck() == Config.NewFeaturePeerVersionCheck.none
-                && MessagingService.featureVersion() >= MessagingService.VERSION_DS_10))
+                && MessagingService.featureVersion() >= MessagingService.VERSION_DS_23))
             return;
+
+        if (customExpression != null)
+        {
+            for (Expression expression : expressions())
+            {
+                if (expression.isCustom())
+                    ((CustomExpression) expression).validateForPeers(keyspace, consistency);
+            }
+        }
 
         // going through the filter is cheaper than checking the peers
         String feature = dataStaxOnlyFeature(false, filteredBySAI);
         if (feature != null && mayHavePeersBelowDS10(keyspace, consistency))
             throw new InvalidRequestException(String.format(DATASTAX_ONLY_FEATURE_ERROR, feature));
+
+        feature = dataStax23Feature();
+        if (feature != null)
+        {
+            Set<InetAddressAndPort> unsupported =
+                DataStaxFeatureSupport.nodesNotSupportingInAnyMode(keyspace, consistency, MessagingService::supportsDataStax23Features);
+            if (!unsupported.isEmpty())
+                throw new InvalidRequestException(String.format(DATASTAX_23_FEATURE_ERROR, feature, unsupported));
+        }
+    }
+
+    /**
+     * Returns a description of a part of this filter that only nodes whose messaging version {@link
+     * MessagingService#supportsDataStax23Features} evaluate as this one, or {@code null} if it has none.
+     */
+    @Nullable
+    private String dataStax23Feature()
+    {
+        String feature = optionsFeature();
+        if (feature != null)
+            return feature;
+
+        if (root.hasPartitionKeyUnderDisjunction())
+            return "A partition key restriction under OR";
+
+        for (Expression expression : expressions())
+        {
+            feature = Expression.dataStax23Feature(expression);
+            if (feature != null)
+                return feature;
+        }
+        return null;
+    }
+
+    /**
+     * Same as {@link #dataStax23Feature()}, but only for what isn't part of the expressions. Other nodes couldn't read
+     * the rest of the message, so it's never sent to them.
+     */
+    @Nullable
+    private String optionsFeature()
+    {
+        if (orderingCursor != null)
+            return "Paging a query ordered by SAI";
+        return null;
     }
 
     /**
@@ -543,7 +654,7 @@ public class RowFilter
      */
     public RowFilter withoutReconciliation()
     {
-        return needsReconciliation ? new RowFilter(root, false, relaxable, indexHints, optimizerOptions) : this;
+        return needsReconciliation ? with(root, false, relaxable) : this;
     }
 
     /**
@@ -580,7 +691,7 @@ public class RowFilter
             || mayHavePeersBelowDS10(keyspace, consistency))
             return this;
 
-        return new RowFilter(root, needsReconciliation, false, indexHints, optimizerOptions);
+        return with(root, needsReconciliation, false);
     }
 
     /**
@@ -598,7 +709,7 @@ public class RowFilter
             || !mayHavePeersBelowDS10(keyspace, consistency))
             return null;
 
-        return new RowFilter(root, needsReconciliation, true, indexHints, optimizerOptions);
+        return with(root, needsReconciliation, true);
     }
 
     /**
@@ -979,12 +1090,13 @@ public class RowFilter
     }
 
     /**
-     * Returns true if all the expressions within this filter that apply to the partition key are satisfied by
-     * the given key, false otherwise.
+     * Returns true if all the expressions that every matching row must satisfy and that apply to the partition key are
+     * satisfied by the given key, false otherwise. Expressions under a disjunction are not required, so they are
+     * ignored.
      */
     public boolean partitionKeyRestrictionsAreSatisfiedBy(DecoratedKey key, AbstractType<?> keyValidator)
     {
-        for (Expression e : expressions())
+        for (Expression e : root.requiredExpressions())
         {
             if (!e.column.isPartitionKey())
                 continue;
@@ -1029,7 +1141,7 @@ public class RowFilter
         if (root.size() == 1)
             return RowFilter.none();
 
-        return new RowFilter(root.filter(e -> !e.equals(expression)), needsReconciliation, relaxable, indexHints, optimizerOptions);
+        return with(root.filter(e -> !e.equals(expression)), needsReconciliation, relaxable);
     }
 
     public boolean hasNonKeyExpression()
@@ -1172,7 +1284,7 @@ public class RowFilter
      */
     public RowFilter withoutDisjunctions()
     {
-        return new RowFilter(root.withoutDisjunctions(), needsReconciliation, relaxable, indexHints, optimizerOptions);
+        return with(root.withoutDisjunctions(), needsReconciliation, relaxable);
     }
 
     /**
@@ -1194,17 +1306,17 @@ public class RowFilter
             expressions.add(expression);
             conjunction = new FilterElement(false, expressions, root.children);
         }
-        return new RowFilter(conjunction, needsReconciliation, relaxable, indexHints, optimizerOptions);
+        return with(conjunction, needsReconciliation, relaxable);
     }
 
     public RowFilter restrict(Predicate<Expression> filter)
     {
-        return new RowFilter(root.filter(filter), needsReconciliation, relaxable, indexHints, optimizerOptions);
+        return with(root.filter(filter), needsReconciliation, relaxable);
     }
 
     public RowFilter restrictFirstLevel(Predicate<Expression> filter)
     {
-        return new RowFilter(root.filterFirstLevel(filter), needsReconciliation, relaxable, indexHints, optimizerOptions);
+        return with(root.filterFirstLevel(filter), needsReconciliation, relaxable);
     }
 
     public boolean isEmpty()
@@ -1264,6 +1376,7 @@ public class RowFilter
 
     public static class Builder
     {
+        private boolean hasCustomExpression;
         private FilterElement.Builder current = new FilterElement.Builder(false);
         boolean needsReconciliation = false;
         private final IndexRegistry indexRegistry;
@@ -1288,24 +1401,31 @@ public class RowFilter
 
         public RowFilter build()
         {
-            return new RowFilter(current.build(), needsReconciliation, indexHints, optimizerOptions);
+            return build(current.build());
+        }
+
+        private RowFilter build(FilterElement root)
+        {
+            return new RowFilter(root, needsReconciliation, true, indexHints, optimizerOptions, null,
+                                 hasCustomExpression ? root.customExpression() : null);
         }
 
         public RowFilter buildFromRestrictions(StatementRestrictions restrictions,
                                                TableMetadata table,
                                                QueryOptions options,
                                                ClientState state,
-                                               ANNOptions annOptions)
+                                               ANNOptions annOptions,
+                                               boolean guardFilters)
         {
             FilterElement root = doBuild(restrictions, table, options, annOptions);
 
             if (root.isUnsatisfiable())
                 return REJECT_ALL;
 
-            if (Guardrails.queryFilters.enabled(state))
+            if (guardFilters && Guardrails.queryFilters.enabled(state))
                 Guardrails.queryFilters.guard(root.numFilteredValues(), "Select query", false, state);
 
-            return new RowFilter(root, needsReconciliation, indexHints, optimizerOptions);
+            return build(root);
         }
 
         private FilterElement doBuild(StatementRestrictions restrictions,
@@ -1397,10 +1517,23 @@ public class RowFilter
         private static FilterElement flattenOrBuild(FilterElement.Builder element)
         {
             // A disjunction/conjunction with no expressions and exactly one child is redundant, so flatten it.
-            if (element.expressions.isEmpty() && element.children.size() == 1)
+            if (element.expressions.isEmpty() && element.children.size() == 1
+                && !(element.isDisjunction && requiresPartitionKeyIN(element.children.get(0))))
                 return element.children.get(0);
 
             return element.build();
+        }
+
+        /**
+         * Whether an IN on a partition key column would no longer be under OR without the disjunction that holds the
+         * given element. SAI compares whole values only for those under OR (see Operation.WholeKeyExpression).
+         */
+        private static boolean requiresPartitionKeyIN(FilterElement element)
+        {
+            for (Expression expression : element.requiredExpressions())
+                if (expression.operator() == Operator.IN && expression.column().isPartitionKey())
+                    return true;
+            return false;
         }
 
         /**
@@ -1422,8 +1555,9 @@ public class RowFilter
             {
                 // If we're in disjunction mode, we must not pass the current builder to addToRowFilter.
                 // We create a new conjunction sub-builder instead and add all expressions there.
-                var builder = new Builder(needsReconciliation, indexRegistry, indexHints, optimizerOptions);
+                Builder builder = new Builder(needsReconciliation, indexRegistry, indexHints, optimizerOptions);
                 addToRowFilterDelegate.accept(builder);
+                hasCustomExpression |= builder.hasCustomExpression;
 
                 if (builder.current.expressions.size() == 1 && builder.current.children.isEmpty())
                 {
@@ -1483,6 +1617,19 @@ public class RowFilter
         }
 
         /**
+         * Adds an ordering by a scalar column to this builder.
+         *
+         * @param def the first ordering column
+         * @param op the direction of the ordering
+         * @param value the encoded null placement
+         * @param tieBreakers the orderings by the next columns, see {@link Expression#tieBreakers()}
+         */
+        public void addOrdering(ColumnMetadata def, Operator op, ByteBuffer value, List<Expression> tieBreakers)
+        {
+            add(new SimpleExpression(def, op, value, analyzer(def, op, value), null, tieBreakers));
+        }
+
+        /**
          * Adds the disjunction of the simple filter expressions of the given values to this builder.
          *
          * @param def the filtered column
@@ -1525,14 +1672,14 @@ public class RowFilter
 
         public void addMapComparison(ColumnMetadata def, ByteBuffer key, Operator op, ByteBuffer value)
         {
-            add(new MapComparisonExpression(def, key, op, value));
+            add(new MapComparisonExpression(def, key, op, value, MapComparisonExpression.usesAnalyzer(op) ? analyzer(def, op, value) : null));
         }
 
         @Nullable
         private Index.Analyzer analyzer(ColumnMetadata def, Operator op, ByteBuffer value)
         {
             // an IN on an analyzed index is sent as a disjunction of analyzer matches, so an IN compares raw values
-            if (op == Operator.IN || indexRegistry == null)
+            if (op == Operator.IN || op.isNullPredicate() || indexRegistry == null)
                 return null;
 
             if (op == Operator.NEQ)
@@ -1542,7 +1689,7 @@ public class RowFilter
                     notEqualsIndex = indexRegistry.getNotEqualsAnalyzerIndex(def, indexHints);
                     notEqualsColumn = def;
                 }
-                return notEqualsIndex.flatMap(i -> i.getAnalyzer(value)).orElse(null);
+                return notEqualsIndex.flatMap(i -> i.getAnalyzer(Operator.ANALYZER_MATCHES, value)).orElse(null);
             }
 
             return indexRegistry.getAnalyzerFor(def, op, value, indexHints).orElse(null);
@@ -1585,12 +1732,15 @@ public class RowFilter
 
         public void addCustomIndexExpression(TableMetadata metadata, IndexMetadata targetIndex, ByteBuffer value)
         {
-            add(CustomExpression.build(metadata, targetIndex, value));
+            CustomExpression expression = CustomExpression.build(metadata, targetIndex, value);
+            add(expression);
+            expression.addOrdering(this);
         }
 
         public Builder add(Expression expression)
         {
             expression.validate();
+            hasCustomExpression |= expression instanceof CustomExpression;
             current.expressions.add(expression);
             return this;
         }
@@ -1674,6 +1824,23 @@ public class RowFilter
             return false;
         }
 
+        private boolean hasPartitionKeyUnderDisjunction()
+        {
+            if (isDisjunction)
+            {
+                for (Expression expression : traversedExpressions())
+                    if (expression.column.isPartitionKey())
+                        return true;
+                return false;
+            }
+
+            for (FilterElement child : children)
+                if (child.hasPartitionKeyUnderDisjunction())
+                    return true;
+
+            return false;
+        }
+
         public List<Expression> expressions()
         {
             return expressions;
@@ -1724,6 +1891,24 @@ public class RowFilter
                     return true;
             }
             return false;
+        }
+
+        @Nullable
+        private CustomExpression customExpression()
+        {
+            for (int i = 0; i < expressions.size(); i++)
+            {
+                Expression expression = expressions.get(i);
+                if (expression instanceof CustomExpression)
+                    return (CustomExpression) expression;
+            }
+            for (int i = 0; i < children.size(); i++)
+            {
+                CustomExpression custom = children.get(i).customExpression();
+                if (custom != null)
+                    return custom;
+            }
+            return null;
         }
 
         private List<Expression> traversedExpressions()
@@ -1934,7 +2119,10 @@ public class RowFilter
 
         public int size()
         {
-            return expressions.size() + children.stream().mapToInt(FilterElement::size).sum();
+            int size = expressions.size();
+            for (int i = 0; i < children.size(); i++)
+                size += children.get(i).size();
+            return size;
         }
 
         public boolean isSatisfiedBy(TableMetadata table, DecoratedKey key, Row row, long nowInSec)
@@ -2019,7 +2207,7 @@ public class RowFilter
         /**
          * Returns the number of values that this filter will filter out after applying any index analyzers.
          */
-        private int numFilteredValues()
+        public int numFilteredValues()
         {
             int result = 0;
 
@@ -2102,6 +2290,56 @@ public class RowFilter
                     throw incompatibleVersion(version, "The OR operator");
             }
 
+            /**
+             * An ordering by several columns is sent as an expression per column, in the order of the columns.
+             */
+            private static List<Expression> withTieBreakers(List<Expression> expressions)
+            {
+                for (int i = 0; i < expressions.size(); i++)
+                {
+                    List<Expression> tieBreakers = expressions.get(i).tieBreakers();
+                    if (tieBreakers.isEmpty())
+                        continue;
+
+                    List<Expression> all = new ArrayList<>(expressions);
+                    all.addAll(i + 1, tieBreakers);
+                    return all;
+                }
+                return expressions;
+            }
+
+            /**
+             * The inverse of {@link #withTieBreakers}.
+             */
+            private static List<Expression> groupTieBreakers(List<Expression> expressions)
+            {
+                List<Expression> orderings = null;
+                for (Expression expression : expressions)
+                {
+                    if (!expression.isOrderingExpression())
+                        continue;
+                    if (orderings == null)
+                        orderings = new ArrayList<>(1);
+                    orderings.add(expression);
+                }
+                if (orderings == null || orderings.size() == 1)
+                    return expressions;
+
+                Expression first = orderings.get(0);
+                if (!(first instanceof SimpleExpression) || first.operator == Operator.ANN || first.operator == Operator.BM25)
+                    return expressions;
+                List<Expression> tieBreakers = orderings.subList(1, orderings.size());
+                List<Expression> grouped = new ArrayList<>(expressions.size());
+                for (Expression expression : expressions)
+                {
+                    if (expression == first)
+                        grouped.add(new SimpleExpression(first.column, first.operator, first.value, first.analyzer(), first.annOptions(), tieBreakers));
+                    else if (!expression.isOrderingExpression())
+                        grouped.add(expression);
+                }
+                return grouped;
+            }
+
             public void serialize(FilterElement operation, DataOutputPlus out, int version) throws IOException
             {
                 checkSerializable(operation, version);
@@ -2112,8 +2350,9 @@ public class RowFilter
                                              "coordinator response or have been removed from the row filter.");
                 }
 
-                out.writeUnsignedVInt32(operation.expressions.size());
-                for (Expression expr : operation.expressions)
+                List<Expression> expressions = withTieBreakers(operation.expressions);
+                out.writeUnsignedVInt32(expressions.size());
+                for (Expression expr : expressions)
                     Expression.serializer.serialize(expr, out, version);
 
                 if (version < MessagingService.VERSION_DS_10)
@@ -2131,6 +2370,7 @@ public class RowFilter
                 List<Expression> expressions = new ArrayList<>(size);
                 for (int i = 0; i < size; i++)
                     expressions.add(Expression.serializer.deserialize(in, version, metadata, indexHints));
+                expressions = groupTieBreakers(expressions);
 
                 if (version < MessagingService.VERSION_DS_10)
                     return new FilterElement(false, expressions, Collections.emptyList());
@@ -2145,8 +2385,9 @@ public class RowFilter
 
             public long serializedSize(FilterElement operation, int version)
             {
-                long size = TypeSizes.sizeofUnsignedVInt(operation.expressions.size());
-                for (Expression expr : operation.expressions)
+                List<Expression> expressions = withTieBreakers(operation.expressions);
+                long size = TypeSizes.sizeofUnsignedVInt(expressions.size());
+                for (Expression expr : expressions)
                     size += Expression.serializer.serializedSize(expr, version);
 
                 if (version < MessagingService.VERSION_DS_10)
@@ -2411,6 +2652,10 @@ public class RowFilter
             if (operator == Operator.NEQ && expression.analyzer() != null)
                 return "A != or NOT IN on an analyzed index";
 
+            String feature = dataStax23Feature(expression);
+            if (feature != null)
+                return feature;
+
             if (!operator.isDataStaxOnly())
                 return null;
 
@@ -2423,6 +2668,61 @@ public class RowFilter
                     return "ORDER BY BM25";
                 default:
                     return String.format("The %s operator", operator);
+            }
+        }
+
+        /**
+         * Returns a description of the given expression if only nodes whose messaging version {@link
+         * MessagingService#supportsDataStax23Features} can deserialize it and evaluate it, or {@code null} otherwise. Other
+         * nodes would order the rows of NULLS FIRST and NULLS LAST without those that have no value, and only by the first
+         * of several columns.
+         */
+        @Nullable
+        private static String dataStax23Feature(Expression expression)
+        {
+            Operator operator = expression.operator();
+            if (operator == null)
+                return null;
+
+            if (!expression.tieBreakers().isEmpty())
+                return "ORDER BY on several columns";
+
+            if (expression.kind() == Kind.MAP_COMPARISON)
+            {
+                // a != is the negation of a match if an analyzed index makes = one
+                return operator == Operator.ANALYZER_MATCHES || (operator == Operator.NEQ && expression.analyzer() != null)
+                       ? String.format("The %s operator on a map entry", operator)
+                       : null;
+            }
+
+            if (operator.isNegatedPattern())
+                return String.format("The NOT %s operator", operator.withoutNegation().isLike() ? "LIKE" : operator.withoutNegation());
+
+            if (operator.isTokenPattern() || operator == Operator.REGEX || operator == Operator.FUZZY || operator.isContainsElement())
+                return String.format("The %s operator", operator);
+
+            switch (operator)
+            {
+                case NORMALIZED_ASC:
+                case NORMALIZED_DESC:
+                    return "ORDER BY NORMALIZED";
+                case NORMALIZED_LT:
+                case NORMALIZED_LTE:
+                case NORMALIZED_GT:
+                case NORMALIZED_GTE:
+                    return "A range restriction on NORMALIZED";
+                case IS_NULL:
+                    return "IS NULL";
+                case IS_NOT:
+                    return "IS NOT NULL";
+                case NOT_ANALYZER_MATCHES:
+                    return "NOT (column : term)";
+                case ORDER_BY_ASC:
+                case ORDER_BY_DESC:
+                    NullPlacement nulls = NullPlacement.decode(expression.value);
+                    return nulls == NullPlacement.DEFAULT ? null : "ORDER BY with NULLS " + nulls;
+                default:
+                    return null;
             }
         }
 
@@ -2510,7 +2810,7 @@ public class RowFilter
          */
         public boolean requiresIndex()
         {
-            return operator.requiresIndex() && !(operator == Operator.ANALYZER_MATCHES && analyzer() != null);
+            return operator.requiresIndex() && (operator.isOrderBy() || analyzer() == null);
         }
 
         /**
@@ -2524,13 +2824,31 @@ public class RowFilter
 
         public boolean isOrderingExpression()
         {
-            return operator == Operator.ANN || operator == Operator.BM25 || operator == Operator.ORDER_BY_ASC || operator == Operator.ORDER_BY_DESC;
+            return operator != null && operator.isOrderBy();
+        }
+
+        /**
+         * The orderings by the other columns of an {@code ORDER BY} on several scalar columns, if this is the ordering
+         * by its first one, which is the only one that needs an index.
+         */
+        public List<Expression> tieBreakers()
+        {
+            return Collections.emptyList();
+        }
+
+        /**
+         * The element of the {@code ORDER BY} clause that this scalar ordering stands for, without its tie breakers.
+         */
+        public String orderingToCQLString()
+        {
+            return String.format(operator.isNormalized() ? "NORMALIZED(%s) %s%s" : "%s %s%s",
+                                 column.name.toCQLString(), operator.termOperator(), NullPlacement.decode(value).suffix());
         }
 
         protected boolean isSatisfiedBy(AbstractType<?> type, ByteBuffer foundValue)
         {
             if (foundValue == null)
-                return false;
+                return operator.selectsNulls();
 
             try
             {
@@ -2538,7 +2856,7 @@ public class RowFilter
             }
             catch (InvalidPatternException e)
             {
-                // a LIKE pattern that can't be compiled; the operator evaluating it doesn't know the column
+                // a pattern that can't be compiled; the operator evaluating it doesn't know the column
                 throw e.withColumn(column.name);
             }
         }
@@ -2551,7 +2869,7 @@ public class RowFilter
             if (analyzer == null)
                 return operator.isSatisfiedBy(type, foundValue, value);
 
-            return operator.isSatisfiedByAnalyzed(type, analyzer.indexedTokens(foundValue), analyzer.queriedTokens());
+            return analyzer.isSatisfiedBy(operator, type, foundValue);
         }
 
         @Nullable
@@ -2634,7 +2952,10 @@ public class RowFilter
             return 1;
         }
 
-        protected ByteBuffer getValue(TableMetadata metadata, DecoratedKey partitionKey, Row row, long nowInSec)
+        /**
+         * @return the live value of the column in the row or partition key, or {@code null} if it has none
+         */
+        public ByteBuffer getValue(TableMetadata metadata, DecoratedKey partitionKey, Row row, long nowInSec)
         {
             switch (column.kind)
             {
@@ -2664,13 +2985,14 @@ public class RowFilter
             return this.kind() == that.kind()
                 && this.operator == that.operator
                 && Objects.equal(this.column.name, that.column.name)
-                && Objects.equal(this.value, that.value);
+                && Objects.equal(this.value, that.value)
+                && this.tieBreakers().equals(that.tieBreakers());
         }
 
         @Override
         public int hashCode()
         {
-            return Objects.hashCode(column.name, operator, value);
+            return Objects.hashCode(column.name, operator, value, tieBreakers());
         }
 
         @Override
@@ -2694,7 +3016,8 @@ public class RowFilter
             /**
              * Refuses to serialize the DataStax-only parts of a filter (see {@link #dataStaxOnlyFeature(Expression,
              * boolean)}) for nodes below DS 10, which would fail to deserialize them or read something else, and LIKE
-             * for nodes below DS 22, which may evaluate it with other semantics. The coordinator normally rejects such
+             * for nodes below DS 22, which may evaluate it with other semantics. The parts that need DS 23 are checked for
+             * the whole filter (see RowFilter.Serializer#checkSerializable). The coordinator normally rejects such
              * queries first (see {@link RowFilter#validateForPeers}), but it may not know the version of a node yet.
              * The read then fails for that replica, right away.
              * <p>
@@ -2738,18 +3061,19 @@ public class RowFilter
 
             public void serialize(Expression expression, DataOutputPlus out, int version) throws IOException
             {
-                checkSerializable(expression, version);
-                out.writeByte(expression.kind().getVal());
-
-                // Custom expressions include neither a column or operator, but all
-                // other expressions do.
                 if (expression.kind() == Kind.CUSTOM)
                 {
+                    String reason = ((CustomExpression) expression).serializationError(version);
+                    if (reason != null)
+                        throw serializationRefused(version, reason);
+                    out.writeByte(Kind.CUSTOM.getVal());
                     IndexMetadata.serializer.serialize(((CustomExpression)expression).targetIndex, out, version);
                     ByteBufferUtil.writeWithShortLength(expression.value, out);
                     return;
                 }
 
+                checkSerializable(expression, version);
+                out.writeByte(expression.kind().getVal());
                 if (expression.kind() == Kind.USER)
                 {
                     UserExpression.serialize((UserExpression)expression, out, version);
@@ -2787,7 +3111,7 @@ public class RowFilter
                 // custom expressions (3.0+ only) do not contain a column or operator, only a value
                 if (kind == Kind.CUSTOM)
                 {
-                    return new CustomExpression(metadata,
+                    return CustomExpression.build(metadata,
                             IndexMetadata.serializer.deserialize(in, version, metadata),
                             ByteBufferUtil.readWithShortLength(in));
                 }
@@ -2815,14 +3139,17 @@ public class RowFilter
                         ByteBuffer value = ByteBufferUtil.readWithShortLength(in);
                         ANNOptions annOptions = operator == Operator.ANN ? ANNOptions.serializer.deserialize(in, version) : null;
                         // nodes below DS 10 compare the raw values of !=
-                        Index.Analyzer analyzer = operator == Operator.IN || (operator == Operator.NEQ && version < MessagingService.VERSION_DS_10)
+                        Index.Analyzer analyzer = operator == Operator.IN || operator.isNullPredicate() || (operator == Operator.NEQ && version < MessagingService.VERSION_DS_10)
                                                   ? null
                                                   : indexRegistry.getAnalyzerFor(column, operator, value, indexHints).orElse(null);
                         return new SimpleExpression(column, operator, value, analyzer, annOptions);
                     case MAP_COMPARISON:
                         ByteBuffer key = ByteBufferUtil.readWithShortLength(in);
                         ByteBuffer val = ByteBufferUtil.readWithShortLength(in);
-                        return new MapComparisonExpression(column, key, operator, val);
+                        Index.Analyzer valueAnalyzer = MapComparisonExpression.usesAnalyzer(operator)
+                                                       ? indexRegistry.getAnalyzerFor(column, operator, val, indexHints).orElse(null)
+                                                       : null;
+                        return new MapComparisonExpression(column, key, operator, val, valueAnalyzer);
                     case VECTOR_RADIUS:
                         Operator boundaryOperator = Operator.readFrom(in);
                         ByteBuffer distance = ByteBufferUtil.readWithShortLength(in);
@@ -2884,15 +3211,34 @@ public class RowFilter
         @Nullable
         private final ANNOptions annOptions;
 
+        private final List<Expression> tieBreakers;
+
         public SimpleExpression(ColumnMetadata column,
                                 Operator operator,
                                 ByteBuffer value,
                                 @Nullable Index.Analyzer analyzer,
                                 @Nullable ANNOptions annOptions)
         {
+            this(column, operator, value, analyzer, annOptions, Collections.emptyList());
+        }
+
+        private SimpleExpression(ColumnMetadata column,
+                                 Operator operator,
+                                 ByteBuffer value,
+                                 @Nullable Index.Analyzer analyzer,
+                                 @Nullable ANNOptions annOptions,
+                                 List<Expression> tieBreakers)
+        {
             super(column, operator, value);
             this.analyzer = analyzer;
             this.annOptions = annOptions;
+            this.tieBreakers = tieBreakers;
+        }
+
+        @Override
+        public List<Expression> tieBreakers()
+        {
+            return tieBreakers;
         }
 
         @Override
@@ -2919,9 +3265,9 @@ public class RowFilter
         @Override
         public boolean isSatisfiedBy(TableMetadata metadata, DecoratedKey partitionKey, Row row, long nowInSec)
         {
-            // We support null conditions for LWT (in ColumnCondition) but not for RowFilter.
-            // TODO: we should try to merge both code someday.
             assert value != null;
+            if (operator.isNullPredicate())
+                return hasLiveValue(row, column, nowInSec) == (operator == Operator.IS_NOT);
 
             switch (operator)
             {
@@ -2953,11 +3299,30 @@ public class RowFilter
                             return isSatisfiedBy(column.type, foundValue);
                         }
                     }
+                case TOKEN_LIKE:
+                case TOKEN_REGEX:
+                case TOKEN_FUZZY:
+                case NORMALIZED_LT:
+                case NORMALIZED_LTE:
+                case NORMALIZED_GT:
+                case NORMALIZED_GTE:
                 case LIKE_PREFIX:
                 case LIKE_SUFFIX:
                 case LIKE_CONTAINS:
                 case LIKE_MATCHES:
+                case REGEX:
+                case FUZZY:
+                case NOT_TOKEN_LIKE:
+                case NOT_TOKEN_REGEX:
+                case NOT_TOKEN_FUZZY:
+                case NOT_LIKE_PREFIX:
+                case NOT_LIKE_SUFFIX:
+                case NOT_LIKE_CONTAINS:
+                case NOT_LIKE_MATCHES:
+                case NOT_REGEX:
+                case NOT_FUZZY:
                 case ANALYZER_MATCHES:
+                case NOT_ANALYZER_MATCHES:
                 case ANN:
                 case BM25:
                     {
@@ -2974,8 +3339,36 @@ public class RowFilter
                     return !contains(metadata, partitionKey, row, nowInSec);
                 case NOT_CONTAINS_KEY:
                     return !containsKey(metadata, partitionKey, row, nowInSec);
+                case CONTAINS_LIKE:
+                case CONTAINS_KEY_LIKE:
+                case CONTAINS_LT:
+                case CONTAINS_LTE:
+                case CONTAINS_GT:
+                case CONTAINS_GTE:
+                case CONTAINS_KEY_LT:
+                case CONTAINS_KEY_LTE:
+                case CONTAINS_KEY_GT:
+                case CONTAINS_KEY_GTE:
+                    return containsElement(metadata, partitionKey, row, nowInSec);
             }
             throw new AssertionError("Unsupported operator: " + operator);
+        }
+
+        public static boolean hasLiveValue(Row row, ColumnMetadata column, long nowInSec)
+        {
+            if (row == null || row.isStatic() != column.isStatic())
+                return false;
+            if (!column.isComplex())
+            {
+                Cell<?> cell = row.getCell(column);
+                return cell != null && cell.isLive(nowInSec);
+            }
+            ComplexColumnData data = row.getComplexColumnData(column);
+            if (data != null)
+                for (Cell<?> cell : data)
+                    if (cell.isLive(nowInSec))
+                        return true;
+            return false;
         }
 
         private boolean contains(TableMetadata metadata, DecoratedKey partitionKey, Row row, long nowInSec)
@@ -3025,6 +3418,27 @@ public class RowFilter
             }
         }
 
+        private boolean containsElement(TableMetadata metadata, DecoratedKey partitionKey, Row row, long nowInSec)
+        {
+            CollectionType<?> type = (CollectionType<?>) column.type.unwrap();
+            if (!column.isComplex())
+                return isSatisfiedBy(type, getValue(metadata, partitionKey, row, nowInSec));
+
+            ComplexColumnData complexData = row.getComplexColumnData(column);
+            if (complexData == null)
+                return false;
+
+            boolean isInPath = operator.isContainsKeyElement() || type.kind == CollectionType.Kind.SET;
+            AbstractType<?> elementType = isInPath ? type.nameComparator() : type.valueComparator();
+            for (Cell<?> cell : complexData)
+            {
+                if (cell.isLive(nowInSec)
+                    && operator.elementOperator().isSatisfiedBy(elementType, isInPath ? cell.path().get(0) : cell.buffer(), value))
+                    return true;
+            }
+            return false;
+        }
+
         private boolean containsKey(TableMetadata metadata, DecoratedKey partitionKey, Row row, long nowInSec)
         {
             assert column.type.unwrap() instanceof MapType;
@@ -3068,6 +3482,9 @@ public class RowFilter
         @Override
         public String toCQLString(Redaction redaction)
         {
+            if (operator.isNegatedPattern())
+                return String.format("NOT (%s)", new SimpleExpression(column, operator.withoutNegation(), value, analyzer, annOptions).toCQLString(redaction));
+
             AbstractType<?> type = column.type;
             switch (operator)
             {
@@ -3082,26 +3499,67 @@ public class RowFilter
                     assert type.unwrap() instanceof MapType;
                     type = ((MapType<?, ?>)type.unwrap()).nameComparator();
                     break;
+                case CONTAINS_LIKE:
+                case CONTAINS_KEY_LIKE:
+                case CONTAINS_LT:
+                case CONTAINS_LTE:
+                case CONTAINS_GT:
+                case CONTAINS_GTE:
+                case CONTAINS_KEY_LT:
+                case CONTAINS_KEY_LTE:
+                case CONTAINS_KEY_GT:
+                case CONTAINS_KEY_GTE:
+                    CollectionType<?> collection = (CollectionType<?>) type.unwrap();
+                    type = operator.isContainsKeyElement() || collection.kind == CollectionType.Kind.SET
+                           ? collection.nameComparator()
+                           : collection.valueComparator();
+                    if (operator.elementOperator().isLike())
+                        return likeToCQLString("'%s'", type, redaction, false);
+                    break;
                 case IN:
                 case NOT_IN:
                     String list = ListType.getInstance(type.freeze(), false).toCQLString(value, redaction);
                     if (!redaction.shouldRedact())
                         list = '(' + list.substring(1, list.length() - 1) + ')';
                     return String.format("%s %s %s", column.name.toCQLString(), operator, truncateValue(list));
+                case NORMALIZED_ASC:
+                case NORMALIZED_DESC:
                 case ORDER_BY_ASC:
                 case ORDER_BY_DESC:
                     // These don't have a value, so we return here to prevent an error calling type.getString(value)
-                    return String.format("ORDER BY %s %s", column.name.toCQLString(), operator);
+                    StringBuilder ordering = new StringBuilder("ORDER BY ").append(orderingToCQLString());
+                    for (Expression tieBreaker : tieBreakers)
+                        ordering.append(", ").append(tieBreaker.orderingToCQLString());
+                    return ordering.toString();
+                case NORMALIZED_LT:
+                case NORMALIZED_LTE:
+                case NORMALIZED_GT:
+                case NORMALIZED_GTE:
+                    return String.format("NORMALIZED(%s) %s %s", column.name.toCQLString(), operator.termOperator(),
+                                         truncateValue(type.toCQLString(value, redaction)));
+                case IS_NULL:
+                case IS_NOT:
+                    return column.name.toCQLString() + ' ' + operator + " NULL";
+                case NOT_ANALYZER_MATCHES:
+                    return String.format("NOT (%s : %s)", column.name.toCQLString(), truncateValue(type.toCQLString(value, redaction)));
                 case ANN:
                     return String.format("ORDER BY %s ANN OF %s", column.name.toCQLString(), truncateValue(type.toCQLString(value, redaction)));
                 case BM25:
                     return String.format("ORDER BY %s BM25 OF %s", column.name.toCQLString(), truncateValue(type.toCQLString(value, redaction)));
+                case FUZZY:
+                case TOKEN_FUZZY:
+                    if (redaction.shouldRedact())
+                        return String.format("%s %s ?", column.name.toCQLString(), operator);
+                    return String.format("%s %s %s~%d", column.name.toCQLString(), operator,
+                                         truncateValue(type.toCQLString(LikePatterns.fuzzyTerm(value), redaction)),
+                                         LikePatterns.maxEdits(value));
                 case LIKE_PREFIX:
                     return likeToCQLString("'%s%%'", type, redaction, true);
                 case LIKE_SUFFIX:
                     return likeToCQLString("'%%%s'", type, redaction, true);
                 case LIKE_CONTAINS:
                     return likeToCQLString("'%%%s%%'", type, redaction, true);
+                case TOKEN_LIKE:
                 case LIKE_MATCHES:
                     // already a pattern, in the internal form of LikePatterns#ESCAPE
                     return likeToCQLString("'%s'", type, redaction, false);
@@ -3113,15 +3571,16 @@ public class RowFilter
 
         private String likeToCQLString(String pattern, AbstractType<?> type, Redaction redaction, boolean literal)
         {
+            String op = operator == Operator.TOKEN_LIKE || operator.isContainsElement() ? operator.toString() : "LIKE";
             if (redaction.shouldRedact())
-                return String.format("%s LIKE ?", column.name.toCQLString());
+                return String.format("%s %s ?", column.name.toCQLString(), op);
 
             String term = type.getString(value);
             if (literal)
                 term = LikePatterns.escape(term);
             String stringValue = String.format(pattern, term.replace("'", "''"));
             String escape = term.indexOf(LikePatterns.ESCAPE) >= 0 ? " ESCAPE '" + LikePatterns.ESCAPE + '\'' : "";
-            return String.format("%s LIKE %s%s", column.name.toCQLString(), truncateValue(stringValue), escape);
+            return String.format("%s %s %s%s", column.name.toCQLString(), op, truncateValue(stringValue), escape);
         }
 
         private static String truncateValue(String value)
@@ -3139,11 +3598,15 @@ public class RowFilter
     /**
      * An expression of the form 'column' ['key'] OPERATOR 'value' (which is only
      * supported when 'column' is a map) and where the operator can be {@link Operator#EQ}, {@link Operator#NEQ},
-     * {@link Operator#LT}, {@link Operator#LTE}, {@link Operator#GT}, or {@link Operator#GTE}.
+     * {@link Operator#LT}, {@link Operator#LTE}, {@link Operator#GT}, {@link Operator#GTE} or
+     * {@link Operator#ANALYZER_MATCHES}.
      */
     public static class MapComparisonExpression extends Expression
     {
         private final ByteBuffer key;
+        /** The analyzer of the map values, for the operators that {@link #usesAnalyzer}. */
+        @Nullable
+        private final Index.Analyzer analyzer;
         private ByteBuffer indexValue = null;
 
         public MapComparisonExpression(ColumnMetadata column,
@@ -3151,9 +3614,42 @@ public class RowFilter
                                        Operator operator,
                                        ByteBuffer value)
         {
+            this(column, key, operator, value, null);
+        }
+
+        public MapComparisonExpression(ColumnMetadata column,
+                                       ByteBuffer key,
+                                       Operator operator,
+                                       ByteBuffer value,
+                                       @Nullable Index.Analyzer analyzer)
+        {
             super(column, operator, value);
-            assert column.type instanceof MapType && (operator == Operator.EQ || operator == Operator.NEQ || operator.isSlice());
+            assert column.type instanceof MapType
+                   && (operator == Operator.EQ || operator == Operator.NEQ || operator.isSlice() || operator == Operator.ANALYZER_MATCHES);
             this.key = key;
+            this.analyzer = analyzer;
+        }
+
+        /**
+         * Whether an analyzed index of the map entries serves the operator, or, for a !=, the = that it negates. An =
+         * that such an index serves is an analyzer match.
+         */
+        private static boolean usesAnalyzer(Operator operator)
+        {
+            return operator == Operator.ANALYZER_MATCHES || operator == Operator.NEQ;
+        }
+
+        @Override
+        @Nullable
+        public Index.Analyzer analyzer()
+        {
+            return analyzer;
+        }
+
+        @Override
+        protected int numFilteredValues()
+        {
+            return analyzer == null ? super.numFilteredValues() : analyzer.queriedTokens().size();
         }
 
         @Override
@@ -3191,8 +3687,8 @@ public class RowFilter
 
         /**
          * Returns whether the provided row satisfies this expression. For equality, it validates that the row contains
-         * the exact key/value pair. For inequalities, it validates that the row contains the key, then that the value
-         * satisfies the inequality.
+         * the exact key/value pair, or, with an analyzer, that the value of the key has all the terms of the queried one.
+         * For inequalities, it validates that the row contains the key, then that the value satisfies the inequality.
          *
          * @param metadata the metadata of the queried table
          * @param partitionKey the partition key for row to check.
@@ -3224,6 +3720,10 @@ public class RowFilter
                 Cell<?> cell = row.getCell(column, CellPath.create(key));
                 if (cell == null || !cell.isLive(nowInSec))
                     return false;
+                if (analyzer != null)
+                    return Operator.ANALYZER_MATCHES.isSatisfiedByAnalyzed(mt.valueComparator(),
+                                                                           analyzer.indexedTokens(cell.buffer()),
+                                                                           analyzer.queriedTokens());
                 comp = mt.valueComparator().compare(cell.buffer(), value);
             }
             else
@@ -3487,8 +3987,9 @@ public class RowFilter
 
         public static CustomExpression build(TableMetadata metadata, IndexMetadata targetIndex, ByteBuffer value)
         {
-            // delegate the expression creation to the target custom index
-            return Keyspace.openAndGetStore(metadata).indexManager.getIndex(targetIndex).customExpressionFor(metadata, value);
+            // delegate the expression creation to the target custom index, which a replica may not have yet
+            Index index = Keyspace.openAndGetStore(metadata).indexManager.getIndex(targetIndex);
+            return index == null ? new UnavailableExpression(metadata, targetIndex, value) : index.customExpressionFor(metadata, value);
         }
 
         private static ColumnMetadata makeDefinition(TableMetadata table, IndexMetadata index)
@@ -3508,15 +4009,94 @@ public class RowFilter
             return value;
         }
 
+        protected void validateForPeers(String keyspace, ConsistencyLevel consistency)
+        {
+        }
+
+        @Nullable
+        protected String serializationError(int version)
+        {
+            return null;
+        }
+
+        /**
+         * @return whether the result depends on the values of a column, unless its index depends on it for every expression
+         */
+        public boolean restricts(ColumnMetadata column)
+        {
+            return false;
+        }
+
+        /**
+         * Adds the order by the similarity to a vector that the value of this expression has, if it has one.
+         */
+        protected void addOrdering(Builder filter)
+        {
+        }
+
+        /**
+         * @return whether it gives the order of the rows, which only its index knows
+         */
+        public boolean isOrdered()
+        {
+            return false;
+        }
+
+        /**
+         * @return whether the order of the rows that it gives depends on the values of the column
+         */
+        public boolean isOrderedBy(ColumnMetadata column)
+        {
+            return false;
+        }
+
+        /**
+         * @return whether it gives an order, and {@link #withoutOrder} finds the same rows
+         */
+        public boolean isOrderedByValues()
+        {
+            return false;
+        }
+
+        /**
+         * @return whether the query is run at ONE or LOCAL_ONE when a higher consistency level is asked for, as a top-K query is
+         */
+        public boolean readsOneReplica()
+        {
+            return false;
+        }
+
+        public boolean supportsSerialReads()
+        {
+            return true;
+        }
+
+        /** The expression without the order of the rows, when it is the only restriction of the filter. */
+        protected CustomExpression withoutOrder()
+        {
+            return this;
+        }
+
+        /**
+         * Asks for the score of each row in its synthetic column, before the query runs.
+         *
+         * @return the column whose values give the rows the score that orders them, {@code null} if they have none
+         */
+        @Nullable
+        public ColumnMetadata selectScore()
+        {
+            return null;
+        }
+
         @Override
         public String toCQLString(Redaction redaction)
         {
+            // the log of slow queries is written later, when the index or the table can have been dropped
+            ColumnFamilyStore cfs = ColumnFamilyStore.getIfExists(table.id);
+            Index index = cfs == null ? null : cfs.indexManager.getIndex(targetIndex);
             return String.format("expr(%s, %s)",
                                  ColumnIdentifier.maybeQuote(targetIndex.name),
-                                 Keyspace.openAndGetStore(table)
-                                         .indexManager
-                                         .getIndex(targetIndex)
-                                         .customExpressionValueType());
+                                 index == null ? "?" : index.customExpressionValueType());
         }
 
         @Override
@@ -3530,6 +4110,42 @@ public class RowFilter
         public boolean isSatisfiedBy(TableMetadata metadata, DecoratedKey partitionKey, Row row, long nowInSec)
         {
             return true;
+        }
+    }
+
+    /**
+     * The expression of a custom index that this node doesn't have yet. Nothing else can evaluate it, so a read with it
+     * fails.
+     */
+    private static final class UnavailableExpression extends CustomExpression
+    {
+        private UnavailableExpression(TableMetadata table, IndexMetadata targetIndex, ByteBuffer value)
+        {
+            super(table, targetIndex, value);
+        }
+
+        @Override
+        public boolean requiresIndex()
+        {
+            return true;
+        }
+
+        @Override
+        public boolean hasIndexOnlyOperator()
+        {
+            return true;
+        }
+
+        @Override
+        public boolean isSatisfiedBy(TableMetadata metadata, DecoratedKey partitionKey, Row row, long nowInSec)
+        {
+            throw new IndexNotAvailableException(metadata);
+        }
+
+        @Override
+        public String toCQLString(Redaction redaction)
+        {
+            return String.format("expr(%s, ?)", ColumnIdentifier.maybeQuote(getTargetIndex().name));
         }
     }
 
@@ -3644,6 +4260,8 @@ public class RowFilter
 
     public static class Serializer
     {
+        private static final int ORDERING_CURSOR_FLAG = 0x01;
+
         public void serialize(RowFilter filter, DataOutputPlus out, int version) throws IOException
         {
             serialize(filter, out, version, false);
@@ -3670,27 +4288,53 @@ public class RowFilter
                 throw serializationRefused(version, "nodes on that version don't apply it strictly");
             }
 
-            out.writeBoolean(false); // Old "is for thrift" boolean
+            checkSerializable(filter, version);
+
+            boolean hasCursor = filter.orderingCursor != null;
+            // It was the "is for thrift" boolean, which is always false on versions without these flags.
+            out.writeByte(hasCursor ? ORDERING_CURSOR_FLAG : 0);
             IndexHints.serializer.serialize(filter.indexHints, out, version); // hints first because the expressions might need them
             FilterElement.serializer.serialize(filter.root, out, version);
             OptimizerOptions.serializer.serialize(filter.optimizerOptions, out, version);
+            if (hasCursor)
+                ByteBufferUtil.writeWithVIntLength(filter.orderingCursor, out);
+        }
+
+        /**
+         * Refuses to serialize the parts of a filter that need DS 23 (see {@link #dataStax23Feature()}) for the nodes that
+         * don't support them. Nodes below DS 10 have checks of their own, for all the DataStax-only parts.
+         */
+        private static void checkSerializable(RowFilter filter, int version)
+        {
+            if (!MessagingService.supportsDataStax23Features(version))
+            {
+                boolean isUnchecked = version < MessagingService.VERSION_DS_10
+                                      || DatabaseDescriptor.getNewFeaturePeerVersionCheck() == Config.NewFeaturePeerVersionCheck.none;
+                String feature = isUnchecked ? filter.optionsFeature() : filter.dataStax23Feature();
+                if (feature != null)
+                    throw serializationRefused(version, feature + " needs DS 23");
+            }
         }
 
         public RowFilter deserialize(DataInputPlus in, int version, TableMetadata metadata, boolean needsReconciliation) throws IOException
         {
-            in.readBoolean(); // Unused
+            int flags = in.readByte();
+            if (!MessagingService.supportsDataStax23Features(version))
+                flags = 0;
             IndexHints indexHints = IndexHints.serializer.deserialize(in, version, metadata);
             FilterElement operation = FilterElement.serializer.deserialize(in, version, metadata, indexHints);
             OptimizerOptions optimizerOptions = OptimizerOptions.serializer.deserialize(in, version);
-            return new RowFilter(operation, needsReconciliation, indexHints, optimizerOptions);
+            ByteBuffer cursor = (flags & ORDERING_CURSOR_FLAG) != 0 ? ByteBufferUtil.readWithVIntLength(in) : null;
+            return new RowFilter(operation, needsReconciliation, true, indexHints, optimizerOptions, cursor);
         }
 
         public long serializedSize(RowFilter filter, int version)
         {
-            return 1 // unused boolean
+            return 1 // flags
                    + IndexHints.serializer.serializedSize(filter.indexHints, version)
                    + FilterElement.serializer.serializedSize(filter.root, version)
-                   + OptimizerOptions.serializer.serializedSize(filter.optimizerOptions, version);
+                   + OptimizerOptions.serializer.serializedSize(filter.optimizerOptions, version)
+                   + (filter.orderingCursor == null ? 0 : ByteBufferUtil.serializedSizeWithVIntLength(filter.orderingCursor));
         }
     }
 }

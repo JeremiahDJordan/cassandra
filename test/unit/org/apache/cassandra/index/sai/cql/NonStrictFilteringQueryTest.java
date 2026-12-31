@@ -18,6 +18,7 @@ package org.apache.cassandra.index.sai.cql;
 
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.nio.ByteBuffer;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
@@ -31,13 +32,17 @@ import org.junit.runners.Parameterized;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.QueryOptions;
+import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.cql3.statements.SelectStatement;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.ReadQuery;
 import org.apache.cassandra.db.guardrails.Guardrails;
+import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.db.marshal.ListType;
 import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.ClientWarn;
+import org.apache.cassandra.service.QueryState;
 import org.apache.cassandra.utils.FBUtilities;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -120,6 +125,41 @@ public class NonStrictFilteringQueryTest extends SAITester
         {
             Guardrails.instance.setQueryFiltersThreshold(warnThreshold, failThreshold);
         }
+    }
+
+    /**
+     * A read whose partition key IN selects a single partition, by its values or with a token restriction, reads that
+     * partition.
+     */
+    @Test
+    public void testPartitionKeyINOfSinglePartition()
+    {
+        String table = keyspace + '.' + currentTable();
+        for (int k = 1; k <= 2; k++)
+            execute("INSERT INTO " + table + " (k, c, a, b) VALUES (?, 0, 1, 2)", k);
+        String filter = " AND a = 1 AND b = 2";
+        assertRows(executeAtQuorum("SELECT k FROM " + table + " WHERE k IN (1, 2) AND token(k) = token(2)" + filter), row(2));
+        assertRows(executeAtQuorum("SELECT k FROM " + table + " WHERE k IN ?" + filter,
+                                   ListType.getInstance(Int32Type.instance, false).decompose(Collections.singletonList(2))), row(2));
+
+        createTable(keyspace, "CREATE TABLE %s (k1 int, k2 int, a int, b int, PRIMARY KEY ((k1, k2)))");
+        createIndex(keyspace, "CREATE INDEX ON %s(a) USING 'sai'");
+        createIndex(keyspace, "CREATE INDEX ON %s(b) USING 'sai'");
+        table = keyspace + '.' + currentTable();
+        for (int k = 1; k <= 2; k++)
+            execute("INSERT INTO " + table + " (k1, k2, a, b) VALUES (?, 3, 1, 2)", k);
+        assertRows(executeAtQuorum("SELECT k1, k2 FROM " + table + " WHERE (k1, k2) IN ((1, 3), (2, 3)) AND token(k1, k2) = token(2, 3)" + filter),
+                   row(2, 3));
+        assertRows(executeAtQuorum("SELECT k1, k2 FROM " + table + " WHERE k1 IN (1, 2) AND k2 = 3 AND token(k1, k2) = token(2, 3)" + filter),
+                   row(2, 3));
+    }
+
+    /** Executes the query on this node, with the read that a coordinator does at QUORUM. */
+    private UntypedResultSet executeAtQuorum(String query, ByteBuffer... values)
+    {
+        SelectStatement select = (SelectStatement) parseStatement(query);
+        QueryOptions options = QueryOptions.forInternalCalls(ConsistencyLevel.QUORUM, Arrays.asList(values));
+        return UntypedResultSet.create(select.executeLocally(QueryState.forInternalCalls(), options).result);
     }
 
     private static QueryOptions options(ConsistencyLevel consistency)

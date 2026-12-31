@@ -143,7 +143,9 @@ public abstract class Relation
 
     public final boolean isLIKE()
     {
-        return relationType == Operator.LIKE_PREFIX
+        return relationType == Operator.REGEX
+                || relationType == Operator.FUZZY
+                || relationType == Operator.LIKE_PREFIX
                 || relationType == Operator.LIKE_SUFFIX
                 || relationType == Operator.LIKE_CONTAINS
                 || relationType == Operator.LIKE_MATCHES
@@ -152,7 +154,9 @@ public abstract class Relation
 
     public final boolean isNotLIKE()
     {
-        return relationType == Operator.NOT_LIKE_PREFIX
+        return relationType == Operator.NOT_REGEX
+               || relationType == Operator.NOT_FUZZY
+               || relationType == Operator.NOT_LIKE_PREFIX
                || relationType == Operator.NOT_LIKE_SUFFIX
                || relationType == Operator.NOT_LIKE_CONTAINS
                || relationType == Operator.NOT_LIKE_MATCHES
@@ -174,6 +178,15 @@ public abstract class Relation
     }
 
     /**
+     * Checks if the operator of this relation is a condition on the elements of a collection, or the keys of a map (see
+     * {@link Operator#isContainsElement()}).
+     */
+    public final boolean isContainsElement()
+    {
+        return relationType.isContainsElement();
+    }
+
+    /**
      * Converts this <code>Relation</code> into a <code>Restriction</code>.
      *
      * @param table the Column Family meta data
@@ -184,12 +197,12 @@ public abstract class Relation
      * @return the <code>Restriction</code> corresponding to this <code>Relation</code>
      * @throws InvalidRequestException if this <code>Relation</code> is not valid
      */
-    public final Restriction toRestriction(TableMetadata table,
-                                           VariableSpecifications boundNames,
-                                           @Nullable IndexRegistry indexRegistry,
-                                           IndexHints indexHints)
+    public Restriction toRestriction(TableMetadata table,
+                                     VariableSpecifications boundNames,
+                                     @Nullable IndexRegistry indexRegistry,
+                                     IndexHints indexHints)
     {
-        switch (relationType)
+        switch (relationType.termOperator())
         {
             case EQ:
                 // EQ can be ambiguous between EQ and ANALYZER_MATCHES depending on the restriction and on indexes and
@@ -206,17 +219,38 @@ public abstract class Relation
             case CONTAINS_KEY: return newContainsRestriction(table, boundNames, true);
             case NOT_CONTAINS: return newNotContainsRestriction(table, boundNames, false);
             case NOT_CONTAINS_KEY: return newNotContainsRestriction(table, boundNames, true);
+            case CONTAINS_LIKE:
+            case CONTAINS_KEY_LIKE:
+            case CONTAINS_LT:
+            case CONTAINS_LTE:
+            case CONTAINS_GT:
+            case CONTAINS_GTE:
+            case CONTAINS_KEY_LT:
+            case CONTAINS_KEY_LTE:
+            case CONTAINS_KEY_GT:
+            case CONTAINS_KEY_GTE:
+                return newContainsElementRestriction(table, boundNames);
+            case IS_NULL:
             case IS_NOT: return newIsNotRestriction(table, boundNames);
+            case REGEX:
+            case FUZZY:
             case LIKE_PREFIX:
             case LIKE_SUFFIX:
             case LIKE_CONTAINS:
             case LIKE_MATCHES:
             case LIKE:
+            case NOT_TOKEN_LIKE:
+            case NOT_TOKEN_REGEX:
+            case NOT_TOKEN_FUZZY:
+            case NOT_REGEX:
+            case NOT_FUZZY:
+            case NOT_LIKE:
                 return newLikeRestriction(table, boundNames, relationType);
             case ANN:
                 return newAnnRestriction(table, boundNames);
             case BM25:
                 return newBm25Restriction(table, boundNames);
+            case NOT_ANALYZER_MATCHES:
             case ANALYZER_MATCHES:
                 return newAnalyzerMatchesRestriction(table, boundNames);
             default: throw invalidRequest("Unsupported \"!=\" relation: %s", this);
@@ -311,6 +345,12 @@ public abstract class Relation
      * @throws InvalidRequestException if the <code>Relation</code> is not valid
      */
     protected abstract Restriction newNotContainsRestriction(TableMetadata table, VariableSpecifications boundNames, boolean isKey);
+
+    /**
+     * Creates a new restriction instance for a condition on the elements of a collection, or the keys of a map (see
+     * {@link Operator#isContainsElement()}).
+     */
+    protected abstract Restriction newContainsElementRestriction(TableMetadata table, VariableSpecifications boundNames);
 
     protected abstract Restriction newIsNotRestriction(TableMetadata table, VariableSpecifications boundNames);
 

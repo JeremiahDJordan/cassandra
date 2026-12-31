@@ -88,6 +88,7 @@ import org.apache.cassandra.exceptions.RequestTimeoutException;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.QueryContext;
+import org.apache.cassandra.index.sai.SSTableIndex;
 import org.apache.cassandra.index.sai.disk.format.IndexFeatureSet;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
 import org.apache.cassandra.index.sai.metrics.TableQueryMetrics;
@@ -153,14 +154,6 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
         return replicatedRanges == null || replicatedRanges.contains(key.getToken());
     }
 
-    private static boolean isInRanges(DecoratedKey key, List<AbstractBounds<PartitionPosition>> ranges)
-    {
-        for (AbstractBounds<PartitionPosition> range : ranges)
-            if (range.contains(key))
-                return true;
-        return false;
-    }
-
     @Override
     public ReadCommand command()
     {
@@ -198,8 +191,9 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
             try
             {
                 FilterTree filterTree = analyzeFilter();
-                maybeTriggerReferencedIndexesGuardrail(filterTree);
+                maybeTriggerReferencedIndexesGuardrail(filterTree, controller, command);
 
+                controller.setExecutionController(executionController);
                 Plan plan = controller.buildPlan();
                 long keyBudget = controller.sortThenFilterKeyBudget();
 
@@ -296,12 +290,22 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
         }
     }
 
-    private void maybeTriggerReferencedIndexesGuardrail(FilterTree filterTree)
+    static void maybeTriggerReferencedIndexesGuardrail(FilterTree filterTree, QueryController controller, ReadCommand command)
     {
         if (!Guardrails.saiSSTableIndexesPerQuery.enabled())
             return;
 
         int numReferencedIndexes = filterTree.maxSSTableIndexesPerExpression(controller);
+        Orderer orderer = controller.getOrderer();
+        // Explicit null placement has no existence check in the filter tree.
+        if (orderer != null && orderer.includesNulls())
+        {
+            int count = 0;
+            for (SSTableIndex index : orderer.context.getView().getIndexes())
+                if (controller.indexInRange(index))
+                    count++;
+            numReferencedIndexes = Math.max(count, numReferencedIndexes);
+        }
 
         if (Guardrails.saiSSTableIndexesPerQuery.failsOn(numReferencedIndexes, null))
         {
@@ -807,6 +811,8 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
         private long selectedKeys = 0;
         private boolean exceededKeyBudget = false;
 
+        private final FilteredCandidates candidates;
+
         private ScoreOrderedResultRetriever(CloseableIterator<PrimaryKeyWithSortKey> scoredPrimaryKeyIterator,
                                             FilterTree filterTree,
                                             QueryController controller,
@@ -847,7 +853,8 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
             this.isOrderedColumnPrimaryKey = orderedColumn.isPrimaryKeyColumn();
             this.processedPartitions = keySelectsPartition ? new HashSet<>() : null;
             this.rowsByPartition = !keySelectsPartition && maxRowsPerPartition < softLimit ? new HashMap<>() : null;
-            this.oneKeyAtATime = keySelectsPartition || rowsByPartition != null;
+            this.oneKeyAtATime = keySelectsPartition || rowsByPartition != null || controller.getOrderer().includesNulls();
+            this.candidates = controller.filteredCandidates(this::nextSelectedKeyInRange, softLimit);
         }
 
         @Override
@@ -875,7 +882,7 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
             {
                 while (pendingRows.isEmpty())
                 {
-                    PrimaryKeyWithSortKey key = nextSelectedKeyInRange();
+                    PrimaryKeyWithSortKey key = nextCandidate();
                     if (takeOverwrittenRow(key) || key == null)
                         return;
                     var partitionIterator = readAndValidatePartition(key.primaryKey(), Collections.singletonList(key));
@@ -912,7 +919,7 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
 
         /**
          * Fills the `groupedKeys` Map with the next `count` unique primary keys that are in the keys produced by calling
-         * {@link #nextSelectedKeyInRange()}. We map PrimaryKey to {@literal List<PrimaryKeyWithSortKey>} because the same
+         * {@link #nextCandidate()}. We map PrimaryKey to {@literal List<PrimaryKeyWithSortKey>} because the same
          * primary key can be in the result set multiple times, but with different source tables. An overwritten row that
          * comes before the next key takes its place and goes to the pendingRows, as it was read already.
          * @param groupedKeys the map to fill
@@ -925,7 +932,7 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
             int targetSize = groupedKeys.size() + count;
             while (groupedKeys.size() < targetSize)
             {
-                PrimaryKeyWithSortKey primaryKeyWithSortKey = nextSelectedKeyInRange();
+                PrimaryKeyWithSortKey primaryKeyWithSortKey = nextCandidate();
                 if (takeOverwrittenRow(primaryKeyWithSortKey))
                 {
                     targetSize--;
@@ -950,15 +957,22 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
          */
         private boolean isInRange(DecoratedKey key)
         {
-            return (coversFullRing || isInRanges(key, keyRanges)) && isReplicated(key);
+            if (!isReplicated(key))
+                return false;
+
+            if (coversFullRing)
+                return true;
+
+            for (AbstractBounds<PartitionPosition> range : keyRanges)
+                if (range.contains(key))
+                    return true;
+            return false;
         }
 
         /**
-         * Returns the next available key contained by one of the keyRanges and selected by the queryController.
-         * If the next key falls out of the current key range, it skips to the next key range, and so on.
-         * If no more keys acceptd by the controller are available, or the key budget is used, returns null.
+         * Returns the next of the {@link #candidates}, or null if there are no more.
          */
-        private @Nullable PrimaryKeyWithSortKey nextSelectedKeyInRange()
+        private @Nullable PrimaryKeyWithSortKey nextCandidate()
         {
             if (peekedKey != null)
             {
@@ -967,10 +981,21 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
                 if (!isPartitionFull(key.partitionKey()))
                     return key;
             }
+            return candidates.next();
+        }
+
+        /**
+         * Returns the next available key contained by one of the keyRanges and selected by the queryController.
+         * If the next key falls out of the current key range, it skips to the next key range, and so on.
+         * If no more keys accepted by the controller are available, or the key budget is used, returns null.
+         */
+        private @Nullable PrimaryKeyWithSortKey nextSelectedKeyInRange()
+        {
             while (!exceededKeyBudget && scoredPrimaryKeyIterator.hasNext())
             {
-                var key = scoredPrimaryKeyIterator.next();
-                if (isInRange(key.partitionKey()) && controller.selects(key) && !isPartitionFull(key.partitionKey())
+                PrimaryKeyWithSortKey key = scoredPrimaryKeyIterator.next();
+                if (controller.getOrderer().isAfterCursor(key) && isInRange(key.partitionKey())
+                    && controller.selects(key) && !isPartitionFull(key.partitionKey())
                     && (processedPartitions == null || !processedPartitions.contains(key.partitionKey())))
                 {
                     exceededKeyBudget = selectedKeys++ >= keyBudget;
@@ -990,9 +1015,18 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
             return rowsByPartition != null && rowsByPartition.getOrDefault(partitionKey, 0) >= maxRowsPerPartition;
         }
 
+        /**
+         * Skips the next keys of a partition, because the per-partition limit doesn't let more of its rows in the
+         * results. With tie breakers, {@link TopKProcessor} tells it, as it compares the rows that tie.
+         */
+        void skipPartition(DecoratedKey partitionKey)
+        {
+            rowsByPartition.put(partitionKey, maxRowsPerPartition);
+        }
+
         private void countReturnedRow(DecoratedKey partitionKey)
         {
-            if (rowsByPartition != null)
+            if (rowsByPartition != null && !controller.getOrderer().hasTieBreakers())
                 rowsByPartition.merge(partitionKey, 1, Integer::sum);
         }
 
@@ -1103,7 +1137,8 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
                     {
                         // Each of these primary keys are equal, but they have different source tables.
                         // Only one can be valid.
-                        if (sourceKey.isIndexDataValid((Row) row, nowInSec))
+                        if (sourceKey.isIndexDataValid((Row) row, nowInSec)
+                            && (sourceKey.sourceTable() != null || ((Row) row).hasLiveData(nowInSec, partition.metadata().rowPurger())))
                         {
                             // We can only count the pk as processed once we know it was valid for one of the
                             // scored keys.
@@ -1112,7 +1147,8 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
                             return new PrimaryKeyIterator(partition, staticRow, Collections.singletonList(row), sourceKey, syntheticScoreColumn, controller.getOrderer());
                         }
                     }
-                    PrimaryKeyWithSortKey currentKey = currentSortKey(pk, (Row) row);
+                    // the scan for rows without a value gives the keys of all rows
+                    PrimaryKeyWithSortKey currentKey = isWithoutValue(sourceKeys.get(0)) ? null : currentSortKey(pk, (Row) row);
                     if (currentKey != null)
                     {
                         processedKeys.add(pk);
@@ -1179,9 +1215,15 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
                 overwrittenRowCount -= overwrittenRows.pollLast().rowCount;
         }
 
+        /** Whether the key comes from the scan for NULLS FIRST or NULLS LAST. */
+        private boolean isWithoutValue(PrimaryKeyWithSortKey key)
+        {
+            return key.sourceTable() == null && controller.getOrderer().includesNulls();
+        }
+
         private boolean takeOverwrittenRow(@Nullable PrimaryKeyWithSortKey next)
         {
-            while (!overwrittenRows.isEmpty() && (next == null || comparator.compare(overwrittenRows.peek().sortKey, next) <= 0))
+            while (!overwrittenRows.isEmpty() && (next == null || isWithoutValue(next) || comparator.compare(overwrittenRows.peek().sortKey, next) <= 0))
             {
                 PrimaryKeyIterator row = overwrittenRows.poll();
                 overwrittenRowCount -= row.rowCount;
@@ -1205,8 +1247,6 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
             Cell<?> cell = row.getCell(context.getDefinition());
             if (cell == null || !cell.isLive(nowInSec) || !(cell instanceof CellWithSource))
                 return null;
-            if (cell.valueSize() == 0 && TypeUtil.skipsEmptyValue(context.getValidator()))
-                return null;
 
             CellSourceIdentifier source = ((CellWithSource<?>) cell).sourceTable();
             if (!(source instanceof Memtable))
@@ -1224,11 +1264,16 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
                 return Float.isNaN(score) ? null : new PrimaryKeyWithScore(context, (Memtable) source, pk, score);
             }
 
-            ByteBuffer value = TypeUtil.asIndexBytes(cell.buffer(), context.getValidator());
+            ByteBuffer sortKey = context.sortKey(cell);
+            if (sortKey == null)
+                return null;
+
+            ByteBuffer value = TypeUtil.asIndexBytes(sortKey, context.getValidator());
             if (!context.validateMaxTermSize(pk.partitionKey(), value, context.version()))
                 return null;
             ByteComparable encoded = context.version().onDiskFormat().encodeForTrie(value, context.getValidator());
-            return new PrimaryKeyWithByteComparable(context, (Memtable) source, pk, encoded);
+            PrimaryKeyWithByteComparable key = new PrimaryKeyWithByteComparable(context, (Memtable) source, pk, encoded);
+            return orderer.isAfterCursor(key) ? key : null;
         }
 
         @Override
@@ -1282,8 +1327,15 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
                 Row originalRow = (Row) content.get(0);
                 ArrayList<ColumnData> columnData = new ArrayList<>(originalRow.columnCount() + 1);
 
+                // a column that only the filter needs is read with its value, which the coordinator has no use for
+                ColumnFilter selected = controller.command().columnFilter();
                 for (var cd : originalRow)
-                    columnData.add(cd instanceof ComplexColumnData ? BTreeComplexColumn.from((ComplexColumnData) cd) : cd);
+                {
+                    if (cd instanceof ComplexColumnData)
+                        columnData.add(BTreeComplexColumn.from((ComplexColumnData) cd));
+                    else
+                        columnData.add(selected.fetchedColumnIsQueried(cd.column()) ? cd : ((Cell<?>) cd).withSkippedValue());
+                }
 
                 // inject +score as a new column, with the timestamp of the ordered cell it is computed from. With an
                 // older timestamp, a row deletion that the row's data supersedes (a row deleted and written again)
@@ -1364,7 +1416,7 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
 
         public boolean matchesStaticRow()
         {
-            return filter.isSatisfiedBy(key, staticRow, staticRow);
+            return filter.isSatisfiedByStaticRow(key, staticRow);
         }
 
         @Override
@@ -1379,31 +1431,34 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
 
                 if (row.isRangeTombstoneMarker())
                 {
+                    RangeTombstoneMarker marker = (RangeTombstoneMarker) row;
+                    if (marker.isClose(isReverseOrder()))
+                        activeDeletion = DeletionTime.LIVE;
+                    if (marker.isOpen(isReverseOrder()))
+                        activeDeletion = marker.openDeletionTime(isReverseOrder());
+
                     if (matchTombstones)
                     {
                         // Once something matched, the markers can be returned directly; until then, hold them back.
                         if (matchedRow)
                             return row;
                         pending.add(row);
-                        continue;
                     }
-
-                    RangeTombstoneMarker marker = (RangeTombstoneMarker) row;
-                    if (marker.isClose(isReverseOrder()))
-                        activeDeletion = DeletionTime.LIVE;
-                    if (marker.isOpen(isReverseOrder()))
-                        activeDeletion = marker.openDeletionTime(isReverseOrder());
                     continue;
                 }
 
                 if (((Row) row).isStatic())
                     continue;
 
-                if (filter.isSatisfiedBy(key, row, staticRow))
+                Unfiltered shadowed = activeDeletion.isLive()
+                                      ? row
+                                      : ((Row) row).filter(ColumnFilter.all(metadata()), activeDeletion, true, metadata());
+                if (filter.isSatisfiedBy(key, shadowed, staticRow))
                 {
-                    if (!matchTombstones && !activeDeletion.isLive())
-                        row = ((Row) row).filter(ColumnFilter.all(metadata()), activeDeletion, true, metadata());
                     matchedRow = true;
+                    // with the markers, the row is returned as it was read
+                    if (!matchTombstones)
+                        row = shadowed;
                     if (pending.isEmpty())
                         return row;
                     pending.add(row);

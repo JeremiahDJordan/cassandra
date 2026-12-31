@@ -72,6 +72,12 @@ abstract class ForwardingFactory extends Factory
     }
 
     @Override
+    public boolean ignoresOrder()
+    {
+        return delegate().ignoresOrder();
+    }
+
+    @Override
     public boolean isWritetimeSelectorFactory()
     {
         return delegate().isWritetimeSelectorFactory();

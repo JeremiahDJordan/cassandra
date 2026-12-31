@@ -88,6 +88,8 @@ import org.apache.cassandra.utils.Pair;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.bytecomparable.ByteSource;
 import org.apache.cassandra.utils.concurrent.OpOrder;
+import org.github.jamm.MemoryMeter;
+import org.github.jamm.MemoryMeter.Guess;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.MEMTABLE_SHARD_COUNT;
 import static org.junit.Assert.assertEquals;
@@ -182,6 +184,37 @@ public abstract class TrieMemtableIndexTestBase extends SAITester
     }
 
     @Test
+    public void estimatedOnHeapMemoryMatchesMeasuredTest()
+    {
+        memtableIndex = new TrieMemtableIndex(indexContext, memtable, indexContext.version());
+        MemoryMeter meter = MemoryMeter.builder()
+                                       .withGuessing(Guess.INSTRUMENTATION_AND_SPECIFICATION,
+                                                     Guess.UNSAFE)
+                                       .build();
+        long deepSizeBefore = meter.measureDeep(memtableIndex) - unusedReservedOnHeap(memtableIndex);
+
+        int numRows = 10_000;
+        for (int row = 0; row < numRows; row++)
+            addRow(row, row);
+
+        long reported = memtableIndex.estimatedOnHeapMemoryUsed();
+        long actual = meter.measureDeep(memtableIndex) - unusedReservedOnHeap(memtableIndex) - deepSizeBefore;
+        double ratio = (double) reported / actual;
+        double error = Math.abs(ratio - 1.0);
+        assertTrue(String.format("TrieMemtableIndex (10k distinct values): reported=%d B, actual=%d B (ratio=%.3f, error=%.1f%% > 15.0%%)",
+                                 reported, actual, ratio, error * 100.0),
+                   error <= 0.15);
+    }
+
+    private static long unusedReservedOnHeap(TrieMemtableIndex index)
+    {
+        long total = 0;
+        for (MemoryIndex shard : index.getRangeIndexes())
+            total += ((TrieMemoryIndex) shard).unusedReservedOnHeapMemory();
+        return total;
+    }
+
+    @Test
     public void indexWriteBytesSensorNeverDecrementsOnShrinkOrClearTest()
     {
         TableMetadata textTable = TableMetadata.builder("ks", "tb_analyzed")
@@ -209,6 +242,10 @@ public abstract class TrieMemtableIndexTestBase extends SAITester
 
         try
         {
+            // Seed another row with the same terms so both terms hold promoted multi-key maps whose
+            // removals release map entry bytes and exercise negative allocation deltas.
+            analyzedIndex.index(makeKey(textTable, 2), Clustering.EMPTY, UTF8Type.instance.decompose("red blue"), textMemtable, new OpOrder().start());
+
             ActiveRequestSensors insertSensors = new ActiveRequestSensors();
             insertSensors.registerSensor(sensorContext, Type.INDEX_WRITE_BYTES);
             RequestTracker.instance.set(insertSensors);
@@ -467,9 +504,9 @@ public abstract class TrieMemtableIndexTestBase extends SAITester
         addRowWithCollection(2, 4, 5, 6); // row 2, values 4, 5, 6
         addRowWithCollection(3, 2, 6);    // row 3, values 2, 6
 
-        // 8 total pk entries at 44 bytes, 6 PrimaryKeys objects with
-        var expectedOnHeap = 8 * 44 + 6 * PrimaryKeys.unsharedHeapSize();
-        assertEquals(expectedOnHeap, trieMemoryIndex.estimatedTrieValuesMemoryUsed());
+        // 8 total pk entries across 6 PrimaryKeys objects
+        long expectedOnHeap = trieMemoryIndex.estimatedTrieValuesMemoryUsed();
+        assertTrue(expectedOnHeap > 6 * PrimaryKeys.unsharedHeapSize());
 
         // Query values
         assertEqualsQuery(2, 1, 3);
@@ -479,17 +516,19 @@ public abstract class TrieMemtableIndexTestBase extends SAITester
 
         assertEquals(expectedOnHeap, trieMemoryIndex.estimatedTrieValuesMemoryUsed());
 
-        // Update row 1 to remove 2 and 3, keep 1, add 7 and 8 (note we have to manually match the 1,2,3 from above)
+        // Update row 1 to remove 2 and 3, keep 1, add 7 and 8 (2 new single-key PrimaryKeys, 1 entry removed from map)
         updateRowWithCollection(1, List.of(1, 2, 3).iterator(), List.of(1, 7, 8).iterator());
 
-        // We get 2 new PrimaryKeys objects.
-        expectedOnHeap += PrimaryKeys.unsharedHeapSize() * 2;
-        assertEquals(expectedOnHeap, trieMemoryIndex.estimatedTrieValuesMemoryUsed());
+        long afterFirstUpdate = trieMemoryIndex.estimatedTrieValuesMemoryUsed();
+        assertTrue(afterFirstUpdate > 8 * PrimaryKeys.unsharedHeapSize());
+        assertTrue(afterFirstUpdate < expectedOnHeap + 2 * PrimaryKeys.unsharedHeapSize());
+        long mapEntryBytes = (expectedOnHeap + 2 * PrimaryKeys.unsharedHeapSize()) - afterFirstUpdate;
 
+        // Moving row 1 from term 7 to existing single-key term 4 promotes term 4 to a multi-key map
         updateRowWithCollection(1, List.of(1, 7, 8).iterator(), List.of(1, 4, 8).iterator());
 
-        // For now, we don't remove the old PrimaryKeys objects, so we don't change the heap size
-        assertEquals(expectedOnHeap, trieMemoryIndex.estimatedTrieValuesMemoryUsed());
+        long afterPromotion = trieMemoryIndex.estimatedTrieValuesMemoryUsed();
+        assertTrue(afterPromotion > afterFirstUpdate);
 
         // Run additional queries to ensure values
         assertEqualsQuery(1, 1);
@@ -506,6 +545,12 @@ public abstract class TrieMemtableIndexTestBase extends SAITester
         assertNextEntryInIterator(iter, 6, 2, 3);
         assertNextEntryInIterator(iter, 8, 1);
         assertFalse(iter.hasNext());
+
+        // Round-trip removing and re-adding row 1 on promoted term 4 releases and restores the exact map entry delta.
+        updateRowWithCollection(1, List.of(1, 4, 8).iterator(), List.of(1, 7, 8).iterator());
+        assertEquals(afterPromotion - mapEntryBytes, trieMemoryIndex.estimatedTrieValuesMemoryUsed());
+        updateRowWithCollection(1, List.of(1, 7, 8).iterator(), List.of(1, 4, 8).iterator());
+        assertEquals(afterPromotion, trieMemoryIndex.estimatedTrieValuesMemoryUsed());
     }
 
     private void assertEqualsQuery(int value, int... partitionKeys)

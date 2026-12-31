@@ -76,6 +76,8 @@ public interface CloseableIterator<T> extends Iterator<T>, AutoCloseable
     {
         return new CloseableIterator<>()
         {
+            private boolean closed;
+
             public boolean hasNext()
             {
                 return iterator.hasNext();
@@ -93,8 +95,17 @@ public interface CloseableIterator<T> extends Iterator<T>, AutoCloseable
 
             public void close()
             {
-                iterator.close();
-                FileUtils.closeQuietly(onClose);
+                if (closed)
+                    return;
+                closed = true;
+                try
+                {
+                    iterator.close();
+                }
+                finally
+                {
+                    FileUtils.closeQuietly(onClose);
+                }
             }
         };
     }

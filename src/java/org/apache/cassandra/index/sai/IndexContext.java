@@ -20,11 +20,14 @@ package org.apache.cassandra.index.sai;
 
 import java.io.EOFException;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
@@ -72,6 +75,9 @@ import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.sai.analyzer.AbstractAnalyzer;
 import org.apache.cassandra.index.sai.analyzer.ByteLimitedMaterializer;
+import org.apache.cassandra.index.sai.analyzer.LuceneAnalyzer;
+import org.apache.cassandra.index.sai.disk.format.ComponentsContext;
+import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
 import org.apache.cassandra.index.sai.disk.format.IndexFeatureSet;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.v1.IndexWriterConfig;
@@ -83,15 +89,18 @@ import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
 import org.apache.cassandra.index.sai.iterators.KeyRangeUnionIterator;
 import org.apache.cassandra.index.sai.memory.MemtableIndex;
 import org.apache.cassandra.index.sai.memory.MemtableKeyRangeIterator;
+import org.apache.cassandra.index.sai.memory.TrieMemtableIndex;
 import org.apache.cassandra.index.sai.metrics.AbstractMetrics;
 import org.apache.cassandra.index.sai.metrics.ColumnQueryMetrics;
 import org.apache.cassandra.index.sai.metrics.IndexMetrics;
 import org.apache.cassandra.index.sai.plan.Expression;
+import org.apache.cassandra.index.sai.plan.Orderer;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.index.sai.view.IndexViewManager;
 import org.apache.cassandra.index.sai.view.View;
 import org.apache.cassandra.io.sstable.CorruptSSTableException;
+import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.schema.ColumnMetadata;
@@ -109,6 +118,7 @@ import org.apache.cassandra.utils.concurrent.OpOrder;
 import org.apache.lucene.index.CorruptIndexException;
 import org.apache.lucene.util.ByteBlockPool;
 
+import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_LITERAL_PREFIX_BYTES;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_MAX_ANALYZED_SIZE;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_MAX_FROZEN_TERM_SIZE;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_MAX_STRING_TERM_SIZE;
@@ -117,12 +127,12 @@ import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_VALIDA
 import static org.apache.cassandra.utils.Clock.Global.nanoTime;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_INDEX_READS_DISABLED;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_INDEX_METRICS_ENABLED;
-import static org.apache.cassandra.index.sai.plan.QueryController.INDEX_VERSION_DOES_NOT_SUPPORT_BM25;
+import org.apache.cassandra.index.sai.plan.QueryController;
 
 /**
  * Manage metadata for each column index.
  */
-public class IndexContext
+public class IndexContext implements ComponentsContext
 {
     private static final Logger logger = LoggerFactory.getLogger(IndexContext.class);
     private static final NoSpamLogger noSpamLogger = NoSpamLogger.getLogger(logger, 1, TimeUnit.MINUTES);
@@ -133,9 +143,12 @@ public class IndexContext
     public static final int MAX_FROZEN_TERM_SIZE = SAI_MAX_FROZEN_TERM_SIZE.getInt() * 1024;
     public static final int MAX_VECTOR_TERM_SIZE = SAI_MAX_VECTOR_TERM_SIZE.getInt() * 1024;
     public static final int MAX_ANALYZED_SIZE = SAI_MAX_ANALYZED_SIZE.getInt() * 1024;
+    public static final int DEFAULT_JA_MAX_ANALYZED_SIZE = 1024 * 1024;
     public static final int MIN_LITERAL_PREFIX_BYTES = 4;
+    private static final int INITIAL_LITERAL_PREFIX_BYTES = literalPrefixBytes();
     // The largest term RAMStringIndexer's BytesRefHash holds; larger ones would fail flushes and compactions.
     public static final long MAX_ON_DISK_TERM_SIZE = ByteBlockPool.BYTE_BLOCK_SIZE - 2;
+
     private static final String TERM_OVERSIZE_LOG_MESSAGE =
     "Can't add term of column {} to index for key: {}, term size {} max allowed size {}.";
     private static final String TERM_OVERSIZE_ERROR_MESSAGE =
@@ -185,6 +198,7 @@ public class IndexContext
     private final VectorSimilarityFunction vectorSimilarityFunction;
 
     private final ConcurrentMap<Memtable, MemtableIndex> liveMemtables = new ConcurrentHashMap<>();
+    private final Set<Descriptor> failedMerges = ConcurrentHashMap.newKeySet();
 
     private final IndexViewManager viewManager;
     @SuppressWarnings("OptionalUsedAsFieldOrParameterType")
@@ -192,9 +206,14 @@ public class IndexContext
     private final ColumnQueryMetrics columnQueryMetrics;
     private final IndexWriterConfig indexWriterConfig;
     private final boolean isAnalyzed;
+    private final boolean isNonTokenizingAnalyzed;
+    private final boolean isAnalyzedMapEntries;
     private final boolean hasEuclideanSimilarityFunc;
     private final AbstractAnalyzer.AnalyzerFactory analyzerFactory;
     private final AbstractAnalyzer.AnalyzerFactory queryAnalyzerFactory;
+    // only used for AbstractAnalyzer#normalize, which keeps no state, so queries can share it
+    @Nullable
+    private final AbstractAnalyzer sortKeyNormalizer;
     // the term size guardrail of this index and the limits it falls back to, see #maxTermSize()
     private final MaxThreshold termSizeGuardrail;
     private final Function<GuardrailsConfig, DataStorageSpec.LongBytesBound> termSizeFailThreshold;
@@ -227,15 +246,23 @@ public class IndexContext
         this.cfs = cfs;
 
         String columnName = column.name.toString();
+        this.isAnalyzedMapEntries = config != null
+                                    && isAnalyzedMapEntries(validator, config.options)
+                                    && hasValidMapEntriesAnalyzers(config);
 
         if (config != null)
         {
             String fullIndexName = String.format("%s.%s.%s", this.keyspace, this.table, this.config.name);
             this.indexWriterConfig = IndexWriterConfig.fromOptions(fullIndexName, validator, config.options);
             this.isAnalyzed = AbstractAnalyzer.isAnalyzed(config.options);
-            this.analyzerFactory = AbstractAnalyzer.fromOptions(columnName, validator, config.options);
-            this.queryAnalyzerFactory = AbstractAnalyzer.hasQueryAnalyzer(config.options)
-                                        ? AbstractAnalyzer.fromOptionsQueryAnalyzer(validator, config.options)
+            this.isNonTokenizingAnalyzed = this.isAnalyzed && !config.options.containsKey(LuceneAnalyzer.INDEX_ANALYZER);
+            // map entries whose analyzers aren't valid are indexed as they are
+            Map<String, String> analyzerOptions = isAnalyzedMapEntries || !isAnalyzedMapEntries(validator, config.options)
+                                                  ? config.options
+                                                  : Collections.emptyMap();
+            this.analyzerFactory = AbstractAnalyzer.fromOptions(columnName, validator, analyzerOptions);
+            this.queryAnalyzerFactory = AbstractAnalyzer.hasQueryAnalyzer(analyzerOptions)
+                                        ? AbstractAnalyzer.fromOptionsQueryAnalyzer(validator, analyzerOptions)
                                         : this.analyzerFactory;
             this.vectorSimilarityFunction = indexWriterConfig.getSimilarityFunction();
             this.hasEuclideanSimilarityFunc = vectorSimilarityFunction == VectorSimilarityFunction.EUCLIDEAN;
@@ -250,6 +277,7 @@ public class IndexContext
         {
             this.indexWriterConfig = IndexWriterConfig.emptyConfig();
             this.isAnalyzed = AbstractAnalyzer.isAnalyzed(Collections.emptyMap());
+            this.isNonTokenizingAnalyzed = false;
             this.analyzerFactory = AbstractAnalyzer.fromOptions(columnName, validator, Collections.EMPTY_MAP);
             this.queryAnalyzerFactory = this.analyzerFactory;
             this.vectorSimilarityFunction = null;
@@ -261,6 +289,8 @@ public class IndexContext
             this.indexMetrics = Optional.empty();
             this.columnQueryMetrics = null;
         }
+
+        this.sortKeyNormalizer = isAnalyzed ? analyzerFactory.create() : null;
 
         CassandraRelevantProperties maxTermSizeProperty;
         if (isVector())
@@ -290,7 +320,8 @@ public class IndexContext
         }
         this.maxTermSizeOverride = maxTermSizeOverride(maxTermSizeProperty);
         this.maxTermSizeWithoutGuardrail = maxTermSizeWithoutGuardrail(maxTermSizeProperty, isVector());
-
+        if (usesLiteralPrefix(version()))
+            literalPrefixBytes();
 
         logger.debug(logMessage("Initialized index context with index writer config: {}"), indexWriterConfig);
     }
@@ -364,7 +395,7 @@ public class IndexContext
         return liveMemtables.computeIfAbsent(memtable, mt -> {
             StorageAttachedIndexGroup group = StorageAttachedIndexGroup.getIndexGroup(cfs);
             Version version = group == null ? Version.current(keyspace) : group.memtableVersion(mt);
-            return MemtableIndex.createIndex(this, mt, version.canWrite(this) ? version : Version.LATEST);
+            return MemtableIndex.createIndex(this, mt, version.canWrite(this) ? version : Version.latestFor(getValidator()));
         });
     }
 
@@ -462,6 +493,101 @@ public class IndexContext
     }
 
     /**
+     * Maximum cumulative size in bytes of analyzed tokens indexed for a single value in the given version.
+     */
+    public static long maxAnalyzedSize(Version version)
+    {
+        if (SAI_MAX_ANALYZED_SIZE.isPresent())
+            return SAI_MAX_ANALYZED_SIZE.getInt() * 1024L;
+        return version.onOrAfter(Version.JA) ? DEFAULT_JA_MAX_ANALYZED_SIZE : MAX_ANALYZED_SIZE;
+    }
+
+    /**
+     * Maximum byte length of indexed prefixes for long non-analyzed and non-tokenizing text and ASCII literals on format JA.
+     */
+    public static int literalPrefixBytes()
+    {
+        int bytes = SAI_LITERAL_PREFIX_BYTES.getInt();
+        if (bytes < MIN_LITERAL_PREFIX_BYTES)
+            throw new IllegalArgumentException(SAI_LITERAL_PREFIX_BYTES.getKey() + " must be at least " + MIN_LITERAL_PREFIX_BYTES + ", got " + bytes);
+        return bytes;
+    }
+
+    /**
+     * Whether this index truncates long non-analyzed or non-tokenizing normalized text or ASCII values to
+     * UTF-8 prefixes in the given version.
+     */
+    public boolean usesLiteralPrefix(Version version)
+    {
+        return version.onOrAfter(Version.JA)
+               && !hasPositions()
+               && (!isAnalyzed || isNonTokenizingAnalyzed)
+               && TypeUtil.isUTF8OrAscii(getValidator());
+    }
+
+    /**
+     * Returns the largest length at or below {@code maxBytes} that ends on a UTF-8 codepoint boundary.
+     */
+    public static int truncatedUtf8Length(ByteBuffer value, int maxBytes)
+    {
+        int len = value.remaining();
+        if (len <= maxBytes)
+            return len;
+        int pos = value.position();
+        int cut = maxBytes;
+        int minCut = Math.max(0, maxBytes - 3);
+        while (cut > minCut && (value.get(pos + cut) & 0xC0) == 0x80)
+            cut--;
+        return cut;
+    }
+
+    /**
+     * Returns the largest length at or below {@code maxBytes} that ends on a UTF-8 codepoint boundary.
+     */
+    public static int truncatedUtf8Length(byte[] bytes, int off, int len, int maxBytes)
+    {
+        if (len <= maxBytes)
+            return len;
+        int cut = maxBytes;
+        int minCut = Math.max(0, maxBytes - 3);
+        while (cut > minCut && (bytes[off + cut] & 0xC0) == 0x80)
+            cut--;
+        return cut;
+    }
+
+    /**
+     * Returns {@code value} if its length is within {@code maxBytes}, or a zero-copy prefix slice ending
+     * on a UTF-8 codepoint boundary.
+     */
+    public static ByteBuffer truncateUtf8Prefix(ByteBuffer value, int maxBytes)
+    {
+        int cut = truncatedUtf8Length(value, maxBytes);
+        if (cut == value.remaining())
+            return value;
+        ByteBuffer dup = value.duplicate();
+        dup.limit(dup.position() + cut);
+        return dup;
+    }
+
+    /**
+     * Returns {@code bytes} if its length is within {@code maxBytes}, or a prefix copy ending on a UTF-8
+     * codepoint boundary.
+     */
+    public static byte[] truncateUtf8Prefix(byte[] bytes, int maxBytes)
+    {
+        int cut = truncatedUtf8Length(bytes, 0, bytes.length, maxBytes);
+        return cut == bytes.length ? bytes : Arrays.copyOf(bytes, cut);
+    }
+
+    /**
+     * Returns {@code bytes} if its length is within {@code maxBytes}, or a copy of its first {@code maxBytes} bytes.
+     */
+    public static byte[] rawPrefix(byte[] bytes, int maxBytes)
+    {
+        return bytes.length <= maxBytes ? bytes : Arrays.copyOf(bytes, maxBytes);
+    }
+
+    /**
      * Returns the maximum size of the terms of a vector index, see {@link #maxTermSize()}.
      */
     public static long maxVectorTermSize()
@@ -544,24 +670,39 @@ public class IndexContext
 
         // Only literal and vector terms have a max term size: the others are indexed with a fixed size (see
         // TypeUtil#asIndexBytes), whatever the size of the value, so only the guardrail applies to them.
+        Version version = version();
         long maxTermSize = maxTermSize();
+        long maxAnalyzedSize = maxAnalyzedSize(version);
+        boolean usesLiteralPrefix = usesLiteralPrefix(version);
+        int literalPrefixBytes = usesLiteralPrefix ? literalPrefixBytes() : 0;
         boolean hasMaxTermSize = (isLiteral() || isVector()) && (state == null || state.isOrdinaryUser());
         if (isAnalyzed)
         {
-            // An analyzer can make a term larger than the value, so its terms are checked unless it bounds them by the
-            // size of the value under every limit below. Analyzers with a bound only take text, whose on-disk size is
-            // its size.
-            long maxTermsBound = analyzerFactory.maxTermsSize(cellBuffer.remaining());
-            long maxTermBound = analyzerFactory.maxTermSize(cellBuffer.remaining());
-            if (maxTermsBound >= 0 && maxTermsBound < MAX_ANALYZED_SIZE
-                && (!hasMaxTermSize || maxTermBound <= maxTermSize)
-                && !termSizeGuardrail.triggersOn(maxTermBound, state))
-                return;
+            if (usesLiteralPrefix)
+            {
+                // A non-tokenizing analyzer produces at most one term, truncated to literalPrefixBytes.
+                if ((!hasMaxTermSize || literalPrefixBytes <= maxTermSize)
+                    && !termSizeGuardrail.triggersOn(literalPrefixBytes, state))
+                    return;
+            }
+            else
+            {
+                // An analyzer can make a term larger than the value, so its terms are checked unless it bounds them by the
+                // size of the value under every limit below. Analyzers with a bound only take text, whose on-disk size is
+                // its size.
+                long maxTermsBound = analyzerFactory.maxTermsSize(cellBuffer.remaining());
+                long maxTermBound = analyzerFactory.maxTermSize(cellBuffer.remaining());
+                if (maxTermsBound >= 0 && maxTermsBound < maxAnalyzedSize
+                    && (!hasMaxTermSize || maxTermBound <= maxTermSize)
+                    && !termSizeGuardrail.triggersOn(maxTermBound, state))
+                    return;
+            }
         }
         else
         {
-            boolean overMaxTermSize = hasMaxTermSize && !fitsMaxTermSize(cellBuffer, maxTermSize, version());
-            if (!overMaxTermSize && !termSizeGuardrail.triggersOn(cellBuffer.remaining(), state))
+            ByteBuffer checked = usesLiteralPrefix ? truncateUtf8Prefix(cellBuffer, literalPrefixBytes) : cellBuffer;
+            boolean overMaxTermSize = hasMaxTermSize && !fitsMaxTermSize(checked, maxTermSize, version);
+            if (!overMaxTermSize && !termSizeGuardrail.triggersOn(checked.remaining(), state))
                 return;
         }
 
@@ -574,6 +715,8 @@ public class IndexContext
             while (analyzer.hasNext())
             {
                 ByteBuffer term = analyzer.next();
+                if (usesLiteralPrefix)
+                    term = truncateUtf8Prefix(term, literalPrefixBytes);
                 int size = term.remaining();
                 termCount++;
                 termsSize += size;
@@ -582,11 +725,11 @@ public class IndexContext
                 // lowers it, if the guardrail is disabled, or if it's more than the sstable index writers can hold:
                 // reject it too, rather than not index it. The term may be larger than the value (lower-casing or
                 // normalizing can add bytes), so this doesn't depend on the size of the value.
-                if (hasMaxTermSize && !fitsMaxTermSize(term, maxTermSize, version()) && !termSizeGuardrail.failsOn(size, state))
+                if (hasMaxTermSize && !fitsMaxTermSize(term, maxTermSize, version) && !termSizeGuardrail.failsOn(size, state))
                     throw new InvalidRequestException(
                         String.format(TERM_OVERSIZE_ERROR_MESSAGE,
                                       column.name,
-                                      FBUtilities.prettyPrintMemory(Math.max(size, onDiskTermSize(term, version()))),
+                                      FBUtilities.prettyPrintMemory(Math.max(size, onDiskTermSize(term, version))),
                                       FBUtilities.prettyPrintMemory(maxTermSize)));
 
                 termSizeGuardrail.guard(size, getColumnName(), false, state);
@@ -594,7 +737,7 @@ public class IndexContext
 
             // A value whose analyzed terms add up to the max analyzed size is accepted, but not indexed (see
             // ByteLimitedMaterializer): tell the client, since we've analyzed the value anyway.
-            if (ByteLimitedMaterializer.exceedsMaxAnalyzedSize(termCount, termsSize))
+            if (ByteLimitedMaterializer.exceedsMaxAnalyzedSize(termCount, termsSize, maxAnalyzedSize))
                 warnNotIndexed(ANALYZED_VALUE_NOT_INDEXED_WARNING);
         }
         finally
@@ -672,6 +815,10 @@ public class IndexContext
         if (cellBuffer == null || cellBuffer.remaining() == 0)
             return;
 
+        Version version = version();
+        long maxAnalyzedSize = maxAnalyzedSize(version);
+        boolean usesLiteralPrefix = usesLiteralPrefix(version);
+        int literalPrefixBytes = usesLiteralPrefix ? literalPrefixBytes() : 0;
         analyzer.reset(cellBuffer);
         try
         {
@@ -682,22 +829,24 @@ public class IndexContext
             while (analyzer.hasNext())
             {
                 ByteBuffer term = analyzer.next();
+                if (usesLiteralPrefix)
+                    term = truncateUtf8Prefix(term, literalPrefixBytes);
                 int size = term.remaining();
-                if (!validateMaxTermSize(key, term, version()))
+                if (!validateMaxTermSize(key, term, version))
                 {
                     String error = String.format(TERM_OVERSIZE_ERROR_MESSAGE,
                                                  column.name,
-                                                 FBUtilities.prettyPrintMemory(Math.max(size, onDiskTermSize(term, version()))),
+                                                 FBUtilities.prettyPrintMemory(Math.max(size, onDiskTermSize(term, version))),
                                                  FBUtilities.prettyPrintMemory(maxTermSize()));
                     throw new InvalidRequestException(error);
                 }
 
                 tokenCount++;
                 bytesCount += size;
-                if (ByteLimitedMaterializer.exceedsMaxAnalyzedSize(tokenCount, bytesCount))
+                if (ByteLimitedMaterializer.exceedsMaxAnalyzedSize(tokenCount, bytesCount, maxAnalyzedSize))
                 {
                     String error = String.format(ANALYZED_TERM_OVERSIZE_ERROR_MESSAGE,
-                                                 column.name, FBUtilities.prettyPrintMemory(MAX_ANALYZED_SIZE));
+                                                 column.name, FBUtilities.prettyPrintMemory(maxAnalyzedSize));
                     throw new InvalidRequestException(error);
                 }
             }
@@ -887,6 +1036,7 @@ public class IndexContext
         if (!subtractMatches
             || TypeUtil.supportsRounding(expression.validator)
             || hasPartitionAwareIndex(memtables)
+            || hasTruncatedTerms(memtables)
             || expression.hasUnindexedEmptyValue()
             || !canSubtractMatches(expression))
         {
@@ -925,6 +1075,16 @@ public class IndexContext
         return false;
     }
 
+    private static boolean hasTruncatedTerms(Collection<MemtableIndex> memtables)
+    {
+        for (MemtableIndex memtable : memtables)
+        {
+            if (memtable instanceof TrieMemtableIndex && ((TrieMemtableIndex) memtable).hasTruncatedTerms())
+                return true;
+        }
+        return false;
+    }
+
     /**
      * Whether the rows an index matches with the negation of a non-equality expression can be subtracted from all its
      * rows. Not for collection element, key and entry indexes: their entries can be stale (expired by a TTL, shadowed
@@ -945,6 +1105,9 @@ public class IndexContext
      */
     public KeyRangeIterator searchMemtable(QueryContext context, Collection<MemtableIndex> memtables, Expression expression, AbstractBounds<PartitionPosition> keyRange, boolean subtractMatches)
     {
+        if (expression.getOp().isNullPredicate() || expression.getOp() == Expression.Op.NOT_MATCH)
+            return scanMemtable(keyRange, memtables);
+
         if (expression.getOp().isNonEquality())
         {
             return getNonEqIterator(context, memtables, expression, keyRange, subtractMatches);
@@ -1021,7 +1184,9 @@ public class IndexContext
                                                 Collection<SSTableContext> newContexts,
                                                 boolean validate)
     {
-        return viewManager.update(oldSSTables, newContexts, validate);
+        Set<SSTableContext> invalid = viewManager.update(oldSSTables, newContexts, validate);
+        failedMerges.removeIf(sstable -> !getView().containsSSTableIndex(sstable));
+        return invalid;
     }
 
     public ColumnMetadata getDefinition()
@@ -1054,12 +1219,32 @@ public class IndexContext
         return column.name.toString();
     }
 
+    @Override
+    public String temporaryFileName()
+    {
+        return getIndexName();
+    }
+
+    @Override
+    public Set<IndexComponentType> perIndexComponentTypes(Version version)
+    {
+        return version.onDiskFormat().perIndexComponentTypes(this);
+    }
+
+    @Override
+    public ByteOrder byteOrderFor(IndexComponentType component, Version version)
+    {
+        return version.onDiskFormat().byteOrderFor(component, this);
+    }
+
+    @Override
     public String getIndexName()
     {
         return this.config == null ? null : config.name;
     }
 
     @Nullable
+    @Override
     public IndexMetadata getIndexMetadata()
     {
         return config;
@@ -1095,11 +1280,6 @@ public class IndexContext
     public IndexWriterConfig getIndexWriterConfig()
     {
         return indexWriterConfig;
-    }
-
-    public boolean hasPositions()
-    {
-        return indexWriterConfig.positions;
     }
 
     public View getView()
@@ -1161,11 +1341,43 @@ public class IndexContext
     }
 
     /**
+     * @return whether a compaction that copied terms from the sstable failed, so that others don't try
+     */
+    public boolean hasFailedMerge(Descriptor sstable)
+    {
+        return failedMerges.contains(sstable);
+    }
+
+    public void onMergeFailure(Descriptor sstable)
+    {
+        failedMerges.add(sstable);
+    }
+
+    public void onMergeFailure(Collection<SSTableReader> sstables)
+    {
+        for (SSTableReader sstable : sstables)
+            failedMerges.add(sstable.descriptor);
+    }
+
+    public boolean hasPositions()
+    {
+        return indexWriterConfig.positions;
+    }
+
+    /**
      * @return whether the column is analyzed, meaning it uses an analyzer that isn't no-op.
      */
     public boolean isAnalyzed()
     {
         return isAnalyzed;
+    }
+
+    /**
+     * @return whether this index holds the terms that its analyzer makes of the values of map entries, with their keys
+     */
+    public boolean isAnalyzedMapEntries()
+    {
+        return isAnalyzedMapEntries;
     }
 
     /**
@@ -1210,9 +1422,8 @@ public class IndexContext
      * and the other patterns to automaton intersections with it.
      * <p>
      * Collections are not supported, frozen (the term is the whole serialized collection) or not: {@code LIKE}
-     * is a restriction on the value of a column, and CQL defines no element-wise semantics for it, as it does for
-     * {@code CONTAINS}/{@code CONTAINS KEY} (which {@code LIKE_KEY}/{@code LIKE_VALUE} operators and the
-     * corresponding post-filtering would have to introduce).
+     * is a restriction on the value of a column. {@code CONTAINS LIKE} and {@code CONTAINS KEY LIKE} are those on the
+     * elements and keys (see {@link #supportsElementQueries}).
      * <p>
      * Reversed (DESC clustering) string columns are supported: their terms are the raw, un-reversed value bytes.
      */
@@ -1227,9 +1438,58 @@ public class IndexContext
      */
     private boolean supportsLiteralRangeQueries()
     {
+        return hasOrderedLiteralTerms() && hasValuesAsTerms();
+    }
+
+    private boolean hasOrderedLiteralTerms()
+    {
         // a string or a boolean, whose raw bytes are in the order of the values: the serialized bytes of the frozen
         // collections, tuples and UDTs, and the composite terms of the map entries, are not
-        return (TypeUtil.isUTF8OrAscii(validator) || TypeUtil.isBoolean(validator)) && hasValuesAsTerms();
+        return TypeUtil.isUTF8OrAscii(validator) || TypeUtil.isBoolean(validator);
+    }
+
+    /**
+     * Whether this index serves the given condition on the elements of a non-frozen collection, or the keys of a map
+     * (see {@link Operator#isContainsElement()}). Its terms must be those elements or keys, not analyzed, of a string
+     * type for {@code LIKE} and in the order of the values for the ranges.
+     */
+    private boolean supportsElementQueries(Operator op)
+    {
+        IndexTarget.Type target = op.isContainsKeyElement() ? IndexTarget.Type.KEYS : IndexTarget.Type.VALUES;
+        if (!isNonFrozenCollection() || indexType != target || isAnalyzed)
+            return false;
+        if (op.elementOperator().isLike())
+            return TypeUtil.isUTF8OrAscii(validator);
+        return (!TypeUtil.isLiteral(validator) && !isVector()) || hasOrderedLiteralTerms();
+    }
+
+    /**
+     * Whether the analyzers of this index on map entries are valid, logging an error if they aren't. Earlier versions
+     * ignored them, so an existing index can have invalid ones, which mustn't stop the node or its schema changes.
+     */
+    private boolean hasValidMapEntriesAnalyzers(IndexMetadata config)
+    {
+        try
+        {
+            AbstractAnalyzer.validateOptions(column.name.toString(), validator, config.options);
+            return true;
+        }
+        catch (InvalidRequestException e)
+        {
+            logger.error("Index {}.{}.{} on the entries of map {} has an invalid analyzer and indexes the whole values " +
+                         "of the entries. Drop it, and create it again with a valid analyzer or without one.",
+                         keyspace, table, config.name, column.name, e);
+            return false;
+        }
+    }
+
+    /**
+     * Whether an index with the given options on terms of the given type analyzes the values of map entries, if its
+     * analyzers are valid.
+     */
+    public static boolean isAnalyzedMapEntries(AbstractType<?> validator, Map<String, String> options)
+    {
+        return AbstractAnalyzer.isAnalyzableMapEntry(validator) && AbstractAnalyzer.isAnalyzed(options);
     }
 
     /**
@@ -1247,13 +1507,60 @@ public class IndexContext
         return !isNonFrozenCollection() && !isAnalyzed;
     }
 
+    /**
+     * Returns the term that orders the row of the given cell, or {@code null} if there is no cell or the index doesn't
+     * hold its value, as the ordered scan of the index leaves out those rows too.
+     */
+    @Nullable
+    public ByteBuffer sortKey(@Nullable Cell<?> cell)
+    {
+        ByteBuffer value = cell == null ? null : cell.buffer();
+        return value == null || !TypeUtil.indexesValue(value, validator) ? null : sortKey(value);
+    }
+
+    /** The term used to order a live cell or compare it to a key read from the index. */
+    public ByteBuffer sortKey(ByteBuffer value)
+    {
+        if (sortKeyNormalizer == null)
+            return value;
+
+        return validator.fromString(sortKeyNormalizer.normalize(validator.getString(value)));
+    }
+
+    /** Whether a scalar {@code ORDER BY} can sort by a column of the given type. */
+    public static boolean supportsOrdering(AbstractType<?> type)
+    {
+        type = type.unwrap();
+        return StorageAttachedIndex.SUPPORTED_TYPES.contains(type.asCQL3Type()) // The terms of the other types don't sort in
+                                                                                // the type's order, or differ from the value
+               && !(type instanceof InetAddressType  // Possible, but need to add decoding logic based on
+                                                     // SAI's TypeUtil.encode method.
+                    || type instanceof DecimalType   // Currently truncates to 24 bytes
+                    || type instanceof IntegerType); // Currently truncates to 20 bytes
+    }
+
     public boolean supports(Operator op)
     {
-        if (op.isLike())
+        if (op.isNegatedPattern())
+            return !column.isPrimaryKeyColumn() && supports(op.withoutNegation());
+
+        if (op.isTokenPattern())
+            return isAnalyzed && TypeUtil.isUTF8OrAscii(column.type) && !column.isPrimaryKeyColumn();
+        if (op.isNormalized())
+            return isAnalyzed && TypeUtil.isUTF8OrAscii(column.type) && !column.isPrimaryKeyColumn()
+                   && !config.options.containsKey(LuceneAnalyzer.INDEX_ANALYZER)
+                   && (!op.isOrderBy() || column.isRegular());
+        if (op.isNullPredicate())
+            return !column.isPrimaryKeyColumn();
+        if (op == Operator.NOT_ANALYZER_MATCHES)
+            return isAnalyzed && !isCollection() && !column.isPrimaryKeyColumn();
+        if (op.isLike() || op == Operator.REGEX || op == Operator.FUZZY)
             return supportsLikeQueries();
+        if (op.isContainsElement())
+            return supportsElementQueries(op);
         // Analyzed columns store the indexed result, so we are unable to compute raw equality.
-        // The only supported operators are ANALYZER_MATCHES and BM25.
-        if (op == Operator.ANALYZER_MATCHES) return isAnalyzed;
+        // On a collection, ANALYZER_MATCHES is only a restriction of map entries.
+        if (op == Operator.ANALYZER_MATCHES) return isNonFrozenCollection() ? isAnalyzedMapEntries : isAnalyzed;
         // BM25 frequency calculations only work on non-collection columns because it assumes a 1:1 mapping from PrK
         // to frequency, but collections have mulitple documents.
         if (op == Operator.BM25) return isAnalyzed && !isCollection();
@@ -1276,12 +1583,7 @@ public class IndexContext
             return !isCollection()
                    && column.isRegular()
                    && !isAnalyzed
-                   && !(column.type instanceof InetAddressType  // Possible, but need to add decoding logic based on
-                                                                 // SAI's TypeUtil.encode method.
-                         || column.type instanceof DecimalType   // Currently truncates to 24 bytes
-                         || column.type instanceof IntegerType   // Currently truncates to 20 bytes
-                         || TypeUtil.isCompositeOrFrozen(column.type)); // Terms don't sort in the type's order,
-                                                                        // or differ from the cell value
+                   && supportsOrdering(column.type);
 
         Expression.Op operator = Expression.Op.valueOf(op);
         if (isNonFrozenCollection())
@@ -1292,6 +1594,9 @@ public class IndexContext
             if (indexType == IndexTarget.Type.VALUES)
                 return operator == Expression.Op.CONTAINS_VALUE
                        || operator == Expression.Op.NOT_CONTAINS_VALUE;
+            // the terms of analyzed entries don't tell the values that differ from another, nor their order
+            if (isAnalyzedMapEntries)
+                return operator == Expression.Op.EQ;
             return indexType == IndexTarget.Type.KEYS_AND_VALUES &&
                    (operator == Expression.Op.EQ || operator == Expression.Op.NOT_EQ || operator == Expression.Op.RANGE);
         }
@@ -1308,6 +1613,22 @@ public class IndexContext
         if (operator == Expression.Op.NOT_EQ)
             return !isAnalyzed && !TypeUtil.isBytes(validator);
         return operator != null;
+    }
+
+    @Nullable
+    public ByteBuffer primaryKeyValue(PrimaryKey pk)
+    {
+        switch (column.kind)
+        {
+            case PARTITION_KEY:
+                return partitionKeyType instanceof CompositeType
+                       ? CompositeType.extractComponent(pk.partitionKey().getKey(), column.position())
+                       : pk.partitionKey().getKey();
+            case CLUSTERING:
+                return pk.isStaticRow() || pk.clustering() == null ? null : pk.clustering().bufferAt(column.position());
+            default:
+                return null;
+        }
     }
 
     public ByteBuffer getValueOf(DecoratedKey key, Row row, long nowInSecs)
@@ -1482,7 +1803,7 @@ public class IndexContext
     {
         validateIndexableMapEntries(row);
 
-        // Validate the size of the inserted term.
+        // Validate the size of the inserted term
         if (validateMaxTermSize == null)
             guardTermSizeForRow(key, row, state);
         else if (validateMaxTermSize)
@@ -1502,7 +1823,7 @@ public class IndexContext
         // Only iterate over the top level expressions because that is where the ANN and BM25 expressions are located.
         for (RowFilter.Expression expression : rowFilter.root.expressions())
         {
-            if (!expression.column().equals(column))
+            if (expression.column().compareTo(column) != 0)
                 continue;
 
             Operator operator = expression.operator();
@@ -1513,7 +1834,12 @@ public class IndexContext
                 && rowFilter.indexHints.includes(config.name)
                 && rowFilter.indexHints.included.size() > 1)
             {
-                throw new InvalidRequestException(MULTIPLE_HINTS_WITH_ORDER_BY_ERROR_MESSAGE);
+                Set<IndexMetadata> normalizing = Orderer.normalizingIndexes(cfs.indexManager, expression, rowFilter.indexHints);
+                for (IndexMetadata included : rowFilter.indexHints.included)
+                {
+                    if (!included.name.equals(config.name) && !normalizing.contains(included))
+                        throw new InvalidRequestException(MULTIPLE_HINTS_WITH_ORDER_BY_ERROR_MESSAGE);
+                }
             }
 
             switch (operator)
@@ -1525,7 +1851,7 @@ public class IndexContext
                 case BM25:
                     if (version().onOrAfter(Version.BM25_EARLIEST))
                         return;
-                    throw new InvalidRequestException(String.format(INDEX_VERSION_DOES_NOT_SUPPORT_BM25, getIndexName()));
+                    throw new InvalidRequestException(QueryController.bm25VersionMessage(getIndexName(), Version.BM25_EARLIEST));
                 default:
                     return;
             }
@@ -1545,7 +1871,7 @@ public class IndexContext
         for (RowFilter.Expression expression : element.expressions())
         {
             if (!expression.isUserDefined()
-                && expression.column().equals(column)
+                && expression.column().compareTo(column) == 0
                 && supports(expression.operator())
                 && hasEmptyValue(expression))
                 throw new InvalidRequestException(String.format(UNINDEXED_EMPTY_VALUE_ERROR_MESSAGE, getIndexName(), column.name, ColumnIdentifier.maybeQuote(getIndexName())));
@@ -1563,6 +1889,8 @@ public class IndexContext
             case LTE:
             case CONTAINS:
             case CONTAINS_KEY:
+            case CONTAINS_LTE:
+            case CONTAINS_KEY_LTE:
                 return !value.hasRemaining();
             case IN:
                 // as in Operation#buildExpression
@@ -1749,6 +2077,30 @@ public class IndexContext
                         .stream()
                         .mapToLong(SSTableIndex::sizeOfPerColumnComponents)
                         .sum();
+    }
+
+    /**
+     * @return the live sstables that the index lacks. One that was just added can be among them for a moment
+     */
+    public List<SSTableReader> sstablesWithoutIndex()
+    {
+        // before the view, which then has what was flushed meanwhile
+        Set<SSTableReader> live = cfs.getLiveSSTables();
+        return sstablesWithoutIndex(live, getView());
+    }
+
+    List<SSTableReader> sstablesWithoutIndex(Set<SSTableReader> live, View view)
+    {
+        List<SSTableReader> without = new ArrayList<>();
+        // the view has nothing then
+        if (dropped)
+            return without;
+        for (SSTableReader sstable : live)
+        {
+            if (sstable.openReason != SSTableReader.OpenReason.EARLY && !view.containsSSTableIndex(sstable.descriptor) && !sstable.isMarkedCompacted())
+                without.add(sstable);
+        }
+        return without;
     }
 
     /**

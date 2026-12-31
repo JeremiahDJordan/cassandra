@@ -51,6 +51,12 @@ public class PartitionAwarePrimaryKeyFactory implements PrimaryKey.Factory
         return new PartitionAwarePrimaryKey(partitionKey.getToken(), partitionKey, null);
     }
 
+    @Override
+    public boolean hasCompatibleEncoding(PrimaryKey key)
+    {
+        return key instanceof PartitionAwarePrimaryKey;
+    }
+
     @NotThreadSafe
     private class PartitionAwarePrimaryKey implements PrimaryKey
     {

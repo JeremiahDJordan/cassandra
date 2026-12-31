@@ -21,11 +21,13 @@ package org.apache.cassandra.index.sai.plan;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Comparator;
-import java.util.EnumSet;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.stream.Collectors;
+import java.util.Optional;
+import java.util.Set;
 
 import javax.annotation.Nullable;
 
@@ -33,7 +35,9 @@ import io.github.jbellis.jvector.vector.VectorizationProvider;
 import io.github.jbellis.jvector.vector.types.VectorFloat;
 import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
 import org.apache.cassandra.cql3.Operator;
+import org.apache.cassandra.cql3.Ordering.NullPlacement;
 import org.apache.cassandra.db.filter.ANNOptions;
+import org.apache.cassandra.db.filter.IndexHints;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.marshal.Redaction;
 import org.apache.cassandra.db.marshal.RedactionUtil;
@@ -42,8 +46,17 @@ import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.disk.vector.VectorCompression;
 import org.apache.cassandra.index.sai.utils.DocBm25Stats;
+import org.apache.cassandra.index.sai.utils.BM25Utils;
+import org.apache.cassandra.index.sai.utils.PrimaryKey;
+import org.apache.cassandra.index.sai.utils.PrimaryKeyWithByteComparable;
+import org.apache.cassandra.index.sai.utils.PrimaryKeyWithScore;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithSortKey;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
+import org.apache.cassandra.schema.IndexMetadata;
+import org.apache.cassandra.service.pager.SortedPagingState;
+import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.bytecomparable.ByteComparable;
+import org.apache.cassandra.utils.bytecomparable.ByteSource;
 
 import static org.apache.cassandra.index.sai.disk.v3.V3OnDiskFormat.JVECTOR_USE_PRUNING_DEFAULT;
 
@@ -54,26 +67,35 @@ public class Orderer
 {
     private static final VectorTypeSupport vts = VectorizationProvider.getInstance().getVectorTypeSupport();
 
-    // The list of operators that are valid for order by clauses.
-    static final EnumSet<Operator> ORDER_BY_OPERATORS = EnumSet.of(Operator.ANN,
-                                                                   Operator.BM25,
-                                                                   Operator.ORDER_BY_ASC,
-                                                                   Operator.ORDER_BY_DESC);
+    // Descending score order, breaking equal-score ties by primary key ascending to match TopKProcessor
+    private static final Comparator<PrimaryKeyWithSortKey> BM25_COMPARATOR = (a, b) -> {
+        int cmp = Float.compare(((PrimaryKeyWithScore) b).indexScore, ((PrimaryKeyWithScore) a).indexScore);
+        return cmp != 0 ? cmp : a.primaryKey().compareTo(b.primaryKey());
+    };
 
     public final IndexContext context;
     public final Operator operator;
     public final ByteBuffer term;
+    private final NullPlacement nulls;
+    // Whether this orders a page of a sorted read, and the last row of the previous page, which is null on the first page.
+    // The value and term are those that the index orders the row by.
+    public final boolean paged;
+    public final ByteBuffer resumeValue;
+    public final byte[] resumeTerm;
+    public final PrimaryKey resumeKey;
+    // The orderings by the columns after the first one of a multi-column ORDER BY
+    private final List<RowFilter.Expression> tieBreakers;
 
-    // Vector search parameters
-    private float[] rawVector;
-    private VectorFloat<?> vector;
+    // Vector search parameters, volatile as the commands of several partitions share the orderer
+    private volatile float[] rawVector;
+    private volatile VectorFloat<?> vector;
     private final ANNOptions annOptions;
 
     // BM25 search parameter
-    private List<ByteBuffer> queryTerms;
+    private volatile List<ByteBuffer> queryTerms;
 
-    // BM25 aggregated statistics
-    public final DocBm25Stats bm25stats = new DocBm25Stats();
+    // BM25 aggregated statistics of the latest search, as a command can be executed more than once
+    public volatile DocBm25Stats bm25stats = new DocBm25Stats();
 
     /**
      * Create an orderer for the given index context, operator, and term.
@@ -84,11 +106,31 @@ public class Orderer
      */
     public Orderer(IndexContext context, Operator operator, ByteBuffer term, ANNOptions annOptions)
     {
+        this(context, operator, term, annOptions, false, null, List.of());
+    }
+
+    private Orderer(IndexContext context, Operator operator, ByteBuffer term, ANNOptions annOptions, boolean paged,
+                    @Nullable SortedPagingState cursor, List<RowFilter.Expression> tieBreakers)
+    {
+        this.paged = paged;
+        this.resumeKey = cursor == null ? null : context.keyFactory().create(cursor.partition, cursor.clustering);
+        this.resumeValue = cursor == null ? null : context.sortKey(cursor.value);
+        if (cursor == null)
+            resumeTerm = null;
+        else if (context.isLiteral())
+            resumeTerm = ByteBufferUtil.getArray(resumeValue);
+        else
+        {
+            resumeTerm = new byte[TypeUtil.fixedSizeOf(context.getValidator())];
+            TypeUtil.toComparableBytes(resumeValue, context.getValidator(), resumeTerm);
+        }
         this.context = context;
-        assert ORDER_BY_OPERATORS.contains(operator) : "Invalid operator for order by clause " + operator;
+        this.tieBreakers = tieBreakers;
+        assert operator.isOrderBy() : "Invalid operator for order by clause " + operator;
         this.operator = operator;
         this.annOptions = annOptions;
         this.term = term;
+        this.nulls = isANN() || isBM25() ? NullPlacement.DEFAULT : NullPlacement.decode(term);
     }
 
     public String getIndexName()
@@ -96,16 +138,94 @@ public class Orderer
         return context.getIndexName();
     }
 
+    public boolean includesNulls()
+    {
+        return nulls != NullPlacement.DEFAULT;
+    }
+
+    public boolean nullsFirst()
+    {
+        return nulls == NullPlacement.FIRST;
+    }
+
+    /**
+     * Whether other columns order the rows with the same value of the column of this orderer.
+     */
+    public boolean hasTieBreakers()
+    {
+        return !tieBreakers.isEmpty();
+    }
+
+    /**
+     * Whether the order of the rows with the same value of the column of this orderer matters, because other columns
+     * order them, or because a paged read returns them in primary key order and resumes after the last one.
+     */
+    public boolean ordersEqualValues()
+    {
+        return paged || hasTieBreakers();
+    }
+
     public boolean isAscending()
     {
         // Note: ANN is always descending.
-        return operator == Operator.ORDER_BY_ASC;
+        return operator.termOperator() == Operator.ORDER_BY_ASC;
     }
 
     public Comparator<? super PrimaryKeyWithSortKey> getComparator()
     {
-        // ANN/BM25's PrimaryKeyWithSortKey is always descending, so we use the natural order for the priority queue
-        return (isAscending() || isANN() || isBM25()) ? Comparator.naturalOrder() : Comparator.reverseOrder();
+        if (paged)
+        {
+            Comparator<PrimaryKeyWithSortKey> byValue = (a, b) -> compareTerms(((PrimaryKeyWithByteComparable) a).term(),
+                                                                               ((PrimaryKeyWithByteComparable) b).term());
+            return (isAscending() ? byValue : byValue.reversed()).thenComparing(PrimaryKeyWithSortKey::primaryKey);
+        }
+        if (isBM25())
+            return BM25_COMPARATOR;
+        // ANN's PrimaryKeyWithSortKey is always descending, so we use the natural order for the priority queue
+        return (isAscending() || isANN()) ? Comparator.naturalOrder() : Comparator.reverseOrder();
+    }
+
+    /**
+     * Compares two terms of the ordered column. The numeric terms of an sstable index are padded with zeros to the
+     * width of its tree, those of a memtable or a cell aren't, so numeric terms compare without their padding.
+     */
+    public int compareTerms(ByteComparable left, ByteComparable right)
+    {
+        ByteSource a = TypeUtil.termBytes(left);
+        ByteSource b = TypeUtil.termBytes(right);
+        if (isLiteral())
+            return ByteSource.compare(a, b);
+
+        while (true)
+        {
+            int x = a.next();
+            int y = b.next();
+            if (x == ByteSource.END_OF_STREAM && y == ByteSource.END_OF_STREAM)
+                return 0;
+            int cmp = Integer.compare(Math.max(x, 0), Math.max(y, 0));
+            if (cmp != 0)
+                return cmp;
+        }
+    }
+
+    public boolean isResumeTerm(ByteComparable term)
+    {
+        return resumeTerm != null && compareToResumeTerm(term) == 0;
+    }
+
+    private int compareToResumeTerm(ByteComparable term)
+    {
+        return compareTerms(term, ByteComparable.preencoded(TypeUtil.BYTE_COMPARABLE_VERSION, resumeTerm));
+    }
+
+    public boolean isAfterCursor(PrimaryKeyWithSortKey key)
+    {
+        if (resumeKey == null)
+            return true;
+        int cmp = compareToResumeTerm(((PrimaryKeyWithByteComparable) key).term());
+        if (cmp == 0)
+            return key.primaryKey().compareTo(resumeKey) > 0;
+        return isAscending() ? cmp > 0 : cmp < 0;
     }
 
     public boolean isLiteral()
@@ -163,22 +283,61 @@ public class Orderer
         return operator == Operator.BM25;
     }
 
+    public int queryTermCount()
+    {
+        return getQueryTerms().size();
+    }
+
     @Nullable
     public static Orderer from(SecondaryIndexManager indexManager, RowFilter filter)
     {
-        var expressions = filter.root.expressions().stream().filter(Orderer::isFilterExpressionOrderer).collect(Collectors.toList());
+        List<RowFilter.Expression> expressions = new ArrayList<>();
+        for (RowFilter.Expression expr : filter.root.expressions())
+        {
+            if (isFilterExpressionOrderer(expr))
+                expressions.add(expr);
+        }
         if (expressions.isEmpty())
             return null;
-        var orderExpression = expressions.get(0);
-        var index = indexManager.getBestIndexFor(orderExpression, filter.indexHints, StorageAttachedIndex.class)
-                                .orElseThrow(() -> new IllegalStateException("No index found for order by clause"));
+        RowFilter.Expression orderExpression = expressions.get(0);
+        StorageAttachedIndex index = indexManager.getBestIndexFor(orderExpression, filter.indexHints, StorageAttachedIndex.class)
+                                                 .orElseThrow(() -> new IllegalStateException("No index found for order by clause"));
 
-        return new Orderer(index.getIndexContext(), orderExpression.operator(), orderExpression.getIndexValue(), filter.annOptions());
+        IndexContext context = index.getIndexContext();
+        ByteBuffer cursor = filter.orderingCursor;
+        SortedPagingState state = cursor == null || !cursor.hasRemaining()
+                                  ? null
+                                  : SortedPagingState.decode(cursor, context.columnFamilyStore().metadata(), orderExpression);
+        return new Orderer(context, orderExpression.operator(), orderExpression.getIndexValue(), filter.annOptions(),
+                           cursor != null, state, orderExpression.tieBreakers());
+    }
+
+    /**
+     * The indexes whose analyzers normalize the values of the {@code NORMALIZED} columns after the first one of the
+     * given ordering. The query doesn't search them.
+     */
+    public static Set<IndexMetadata> normalizingIndexes(SecondaryIndexManager indexManager, RowFilter.Expression ordering, IndexHints hints)
+    {
+        Set<IndexMetadata> indexes = null;
+        for (RowFilter.Expression tieBreaker : ordering.tieBreakers())
+        {
+            if (!tieBreaker.operator().isNormalized())
+                continue;
+
+            Optional<StorageAttachedIndex> index = indexManager.getBestIndexFor(tieBreaker, hints, StorageAttachedIndex.class);
+            if (index.isEmpty())
+                continue;
+
+            if (indexes == null)
+                indexes = new HashSet<>();
+            indexes.add(index.get().getIndexMetadata());
+        }
+        return indexes == null ? Collections.emptySet() : indexes;
     }
 
     public static boolean isFilterExpressionOrderer(RowFilter.Expression expression)
     {
-        return ORDER_BY_OPERATORS.contains(expression.operator());
+        return expression.isOrderingExpression();
     }
 
     @Override
@@ -195,7 +354,12 @@ public class Orderer
             return context.getColumnName() + " ANN OF " + getVectorTermAsString(redaction) + ' ' + direction + annOptionsString;
         if (isBM25())
             return context.getColumnName() + " BM25 OF " + context.getValidator().toCQLString(term, redaction) + ' ' + direction;
-        return context.getColumnName() + ' ' + direction;
+        StringBuilder sb = new StringBuilder();
+        sb.append(operator.isNormalized() ? "NORMALIZED(" + context.getColumnName() + ')' : context.getColumnName())
+          .append(' ').append(direction).append(nulls.suffix());
+        for (RowFilter.Expression tieBreaker : tieBreakers)
+            sb.append(", ").append(tieBreaker.orderingToCQLString());
+        return sb.toString();
     }
 
     public String getVectorTermAsString(Redaction redaction)
@@ -227,14 +391,36 @@ public class Orderer
         return context.getIndexWriterConfig().getSimilarityFunction().compare(getVectorTerm(), floatVector);
     }
 
+    /**
+     * @return how many of the query terms a row has at least, in a search of one column for whole words
+     */
+    public int minimumTerms()
+    {
+        return getQueryTerms().size();
+    }
+
+    /**
+     * @return whether a document has the words of a search of one column for whole words
+     */
+    public boolean matches(BM25Utils.DocTF document)
+    {
+        List<ByteBuffer> terms = getQueryTerms();
+        for (int i = 0; i < terms.size(); i++)
+        {
+            if (document.getTermFrequency(terms.get(i)) == 0)
+                return false;
+        }
+        return true;
+    }
+
     public List<ByteBuffer> getQueryTerms()
     {
         if (queryTerms != null)
             return queryTerms;
 
         var queryAnalyzer = context.getQueryAnalyzerFactory().create();
-        // Split query into terms
-        var uniqueTerms = new HashSet<ByteBuffer>();
+        // Split query into unique terms in query order
+        Set<ByteBuffer> uniqueTerms = new LinkedHashSet<>();
         queryAnalyzer.reset(term);
         try
         {

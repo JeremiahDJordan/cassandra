@@ -19,6 +19,7 @@ package org.apache.cassandra.index.sai.iterators;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.List;
 
@@ -136,6 +137,48 @@ public class KeyRangeUnionIterator extends KeyRangeIterator
         // Instead, it is the responsibility of the child iterators to make skipTo fast when the iterator is exhausted.
         for (KeyRangeIterator range : ranges)
             range.skipTo(nextKey);
+    }
+
+    @Override
+    public boolean supportsContains()
+    {
+        if (ranges.isEmpty())
+            return false;
+        for (int i = 0; i < ranges.size(); i++)
+        {
+            if (!ranges.get(i).supportsContains())
+                return false;
+        }
+        return true;
+    }
+
+    @Override
+    public boolean canProbeKey(PrimaryKey key)
+    {
+        for (int i = 0; i < ranges.size(); i++)
+        {
+            if (!ranges.get(i).canProbeKey(key))
+                return false;
+        }
+        return !ranges.isEmpty();
+    }
+
+    @Override
+    public void containsKeys(PrimaryKey[] keys, int count, boolean[] matches)
+    {
+        Arrays.fill(matches, 0, count, false);
+        if (ranges.isEmpty() || count == 0)
+            return;
+        ranges.get(0).containsKeys(keys, count, matches);
+        if (ranges.size() == 1)
+            return;
+        boolean[] childMatches = new boolean[count];
+        for (int r = 1; r < ranges.size(); r++)
+        {
+            ranges.get(r).containsKeys(keys, count, childMatches);
+            for (int i = 0; i < count; i++)
+                matches[i] |= childMatches[i];
+        }
     }
 
     public void close() throws IOException

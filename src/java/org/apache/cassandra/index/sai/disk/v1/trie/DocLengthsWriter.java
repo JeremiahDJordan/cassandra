@@ -25,6 +25,7 @@ import org.apache.cassandra.index.sai.disk.format.IndexComponents;
 import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.io.IndexOutputWriter;
+import org.apache.cassandra.index.sai.disk.v10.postings.V10Bm25Impacts;
 import org.apache.cassandra.index.sai.utils.SAICodecUtils;
 
 /**
@@ -33,12 +34,14 @@ import org.apache.cassandra.index.sai.utils.SAICodecUtils;
 public class DocLengthsWriter implements Closeable
 {
     private final IndexOutputWriter output;
+    private final boolean smallFloatLengths;
 
     private final long startOffset;
 
     public DocLengthsWriter(IndexComponents.ForWrite components) throws IOException
     {
         this.output = components.addOrGet(IndexComponentType.DOC_LENGTHS).openOutput(true);
+        this.smallFloatLengths = components.version().onOrAfter(Version.JA);
 
         // Version EC skipped the header in the doc lengths component metadata.
         if (Version.EC.equals(components.version()))
@@ -57,7 +60,7 @@ public class DocLengthsWriter implements Closeable
     {
         // Calculate max row ID from doc lengths map
         int maxRowId = -1;
-        for (var keyIterator = lengths.keySet().iterator(); keyIterator.hasNext(); )
+        for (Int2IntHashMap.KeyIterator keyIterator = lengths.keySet().iterator(); keyIterator.hasNext(); )
         {
             int key = keyIterator.nextValue();
             if (key > maxRowId)
@@ -65,12 +68,38 @@ public class DocLengthsWriter implements Closeable
         }
 
         // write out the doc lengths in row order
-        for (int rowId = 0; rowId <= maxRowId; rowId++)
+        if (smallFloatLengths)
         {
-            final int length = lengths.get(rowId);
-            output.writeInt(length == lengths.missingValue() ? 0 : length);
+            for (int rowId = 0; rowId <= maxRowId; rowId++)
+            {
+                final int length = lengths.get(rowId);
+                output.writeByte(length == lengths.missingValue() ? 0 : V10Bm25Impacts.encodeNorm(length));
+            }
+        }
+        else
+        {
+            for (int rowId = 0; rowId <= maxRowId; rowId++)
+            {
+                final int length = lengths.get(rowId);
+                output.writeInt(length == lengths.missingValue() ? 0 : length);
+            }
         }
 
+        SAICodecUtils.writeFooter(output);
+    }
+
+    /**
+     * Writes pre-encoded 1-byte {@link org.apache.lucene.util.SmallFloat} document lengths directly
+     * for format JA and later segments.
+     */
+    public void writeEncodedDocLengths(byte[] encodedNorms, int count) throws IOException
+    {
+        if (!smallFloatLengths)
+            throw new IllegalStateException("Encoded 1-byte document lengths require format JA or later");
+        if (count < 0 || count > encodedNorms.length)
+            throw new IllegalArgumentException("Invalid encoded document length count " + count + " for array length " + encodedNorms.length);
+        if (count > 0)
+            output.writeBytes(encodedNorms, 0, count);
         SAICodecUtils.writeFooter(output);
     }
 

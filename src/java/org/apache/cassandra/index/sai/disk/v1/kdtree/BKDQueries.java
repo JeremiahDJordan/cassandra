@@ -19,6 +19,7 @@ package org.apache.cassandra.index.sai.disk.v1.kdtree;
 
 import java.nio.ByteBuffer;
 import java.util.Arrays;
+import javax.annotation.Nullable;
 
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.index.sai.plan.Expression;
@@ -66,6 +67,34 @@ public class BKDQueries
         }
 
         return new RangeQueryVisitor(numDim, bytesPerDim, lower, upper);
+    }
+
+    /** Restricts the query of a one-dimensional tree, null for all its terms, to the terms from the given one. */
+    public static BKDReader.IntersectVisitor atLeast(@Nullable BKDReader.IntersectVisitor query, byte[] term)
+    {
+        RangeQueryVisitor range = query instanceof RangeQueryVisitor ? (RangeQueryVisitor) query : null;
+        if (range != null && range.lower != null && Arrays.compareUnsigned(range.lower.bound, term) >= 0)
+            return range;
+        return new RangeQueryVisitor(1, term.length, new Bound(term, false), range == null ? null : range.upper);
+    }
+
+    /** Restricts the query of a one-dimensional tree, null for all its terms, to the terms up to the given one. */
+    public static BKDReader.IntersectVisitor atMost(@Nullable BKDReader.IntersectVisitor query, byte[] term, boolean exclusive)
+    {
+        RangeQueryVisitor range = query instanceof RangeQueryVisitor ? (RangeQueryVisitor) query : null;
+        if (range != null && range.upper != null)
+        {
+            int cmp = Arrays.compareUnsigned(range.upper.bound, term);
+            if (cmp < 0 || cmp == 0 && (range.upper.exclusive || !exclusive))
+                return range;
+        }
+        return new RangeQueryVisitor(1, term.length, range == null ? null : range.lower, new Bound(term, exclusive));
+    }
+
+    public static BKDReader.IntersectVisitor exactTerm(byte[] term)
+    {
+        Bound bound = new Bound(term, false);
+        return new RangeQueryVisitor(1, term.length, bound, bound);
     }
 
     private static byte[] toComparableBytes(int numDim, int bytesPerDim, ByteBuffer value, AbstractType<?> type)

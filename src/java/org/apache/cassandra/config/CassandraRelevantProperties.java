@@ -838,6 +838,10 @@ public enum CassandraRelevantProperties
     SAI_CURRENT_VERSION("cassandra.sai.latest.version", "ga"),
 
     SAI_CUSTOM_COMPONENTS_DISCOVERY_CLASS("cassandra.sai.custom_components_discovery_class"),
+    /** Build scalar JA indexes from SSTable rows at flush and allow local COUNT(*) from their dictionaries. */
+    SAI_ENABLE_COUNT_PUSHDOWN("cassandra.sai.enable_count_pushdown", "false"),
+    /** Page SAI queries ordered by a column, which can then return more rows than the top-K limit. */
+    SAI_ENABLE_DEEP_PAGING("cassandra.sai.enable_deep_paging", "false"),
     SAI_ENABLE_EDGES_CACHE("cassandra.sai.enable_edges_cache", "false"),
     SAI_ENABLE_GENERAL_ORDER_BY("cassandra.sai.general_order_by", "true"),
     SAI_ENABLE_JVECTOR_DELETES("cassandra.sai.enable_jvector_deletes", "true"),
@@ -852,7 +856,7 @@ public enum CassandraRelevantProperties
      * @deprecated Use {@link #SAI_VECTOR_COMPACTION_ENCODE_AND_WRITE_GRAPH_IN_PARALLEL_NUM_THREADS}, which falls back to this.
      */
     @Deprecated(since = "5.0.7")
-    SAI_ENCODE_AND_WRITE_VECTOR_GRAPH_IN_PARALLEL_NUM_THREADS("cassandra.sai.vector.encode_and_write_graph_in_parallel.num_threads", "0"),
+    SAI_ENCODE_AND_WRITE_VECTOR_GRAPH_IN_PARALLEL_NUM_THREADS("cassandra.sai.vector.encode_and_write_graph_in_parallel.num_threads"),
     /**
      * @deprecated Use {@link #SAI_VECTOR_COMPACTION_ENCODE_AND_WRITE_GRAPH_IN_PARALLEL_USE_DIRECT_BUFFERS}, which falls back to this.
      */
@@ -912,6 +916,17 @@ public enum CassandraRelevantProperties
     /** Latest version to be used for SAI index writing */
     SAI_LATEST_VERSION("cassandra.sai.latest_version", "dc"),
 
+    /**
+     * Maximum byte length of indexed prefixes for long non-analyzed and non-tokenizing normalized (without positions)
+     * text and ASCII literals on format JA and later. Values whose indexed term exceeds this limit are truncated at a
+     * UTF-8 codepoint boundary after normalization instead of being skipped. Must be at least 4.
+     */
+    SAI_LITERAL_PREFIX_BYTES("cassandra.sai.literal_prefix_bytes", "256"),
+
+    /**
+     * Maximum cumulative size in KiB of analyzed tokens indexed for a single value.
+     * Defaults to 8 KiB on formats before JA and 1024 KiB on format JA when unset.
+     */
     SAI_MAX_ANALYZED_SIZE("cassandra.sai.max_analyzed_size_kb", "8"),
     /**
      * Maximum number of primary keys that a replica collects for an SAI ORDER BY query executed as filter-then-sort.
@@ -920,8 +935,8 @@ public enum CassandraRelevantProperties
      * replica switches to sort-then-filter: it reads the ordering index in order and filters the rows with the WHERE
      * clause. The switch also happens when the query sets {@code hybrid_sort_order: filter_then_sort}.
      * <p>
-     * The cap applies to ANN ordering in any key range, and to other orderings only when the replica reads the whole
-     * ring as a single range.
+     * The cap applies to ANN ordering in any key range, to BM25 ordering on all non-single-partition reads, and to
+     * other orderings only when the replica reads the whole ring as a single range.
      * <p>
      * Default: an eighth of the maximum heap size, divided by 1 KiB per key and by {@code concurrent_reads}.
      * Zero or a negative value disables the switch.
@@ -1020,6 +1035,12 @@ public enum CassandraRelevantProperties
     SAI_REDUCE_TOPK_ACROSS_SSTABLES("cassandra.sai.reduce_topk_across_sstables", "true"),
 
     /**
+     * Whether format JA combines OR and IN posting lists within each SSTable segment on row IDs before materializing
+     * primary keys, using batched sorted-term dictionary lookups and exact counts.
+     */
+    SAI_SEGMENT_LOCAL_FILTER_COMBINATION("cassandra.sai.segment_local_filter_combination", "true"),
+
+    /**
      * Whether an ORDER BY query planned as an ordered scan of the ordering index falls back to filter-then-sort when it
      * reads many more rows than planned. The planner then also chooses the ordered scan for more queries with several
      * indexed conditions. ANN and BM25 ordering never fall back.
@@ -1058,10 +1079,11 @@ public enum CassandraRelevantProperties
     // parallel and subsequently use async io for writes. Defaults to false. When not set, the deprecated
     // cassandra.sai.vector.encode_and_write_graph_in_parallel.enabled is used.
     SAI_VECTOR_COMPACTION_ENCODE_AND_WRITE_GRAPH_IN_PARALLEL_ENABLED("cassandra.sai.vector.compaction.encode_and_write_graph_in_parallel.enabled", "false"),
-    // When parallel graph encoding is enabled, the number of threads to use for encoding. Defaults to 0, meaning
-    // use all available processors as reported by the JVM. When not set, the deprecated
-    // cassandra.sai.vector.encode_and_write_graph_in_parallel.num_threads is used.
-    SAI_VECTOR_COMPACTION_ENCODE_AND_WRITE_GRAPH_IN_PARALLEL_NUM_THREADS("cassandra.sai.vector.compaction.encode_and_write_graph_in_parallel.num_threads", "0"),
+    // The number of threads in the pool that runs the parallel writes of all graphs built from sstables, at least 1. 0
+    // means all the available processors. When not set, the deprecated
+    // cassandra.sai.vector.encode_and_write_graph_in_parallel.num_threads is used, and without that half the available
+    // processors.
+    SAI_VECTOR_COMPACTION_ENCODE_AND_WRITE_GRAPH_IN_PARALLEL_NUM_THREADS("cassandra.sai.vector.compaction.encode_and_write_graph_in_parallel.num_threads"),
     // When parallel graph encoding is enabled, whether to use direct buffers. Defaults to false, meaning heap
     // buffers are used. A buffer will be allocated per encoding thread. The size of each buffer is the size
     // of the encoded graph node at layer 0, which varies based on graph feature settings. When not set, the deprecated
@@ -1096,7 +1118,7 @@ public enum CassandraRelevantProperties
     // compaction setting so that each can be turned off on its own. Defaults to false.
     SAI_VECTOR_FLUSH_ENCODE_AND_WRITE_GRAPH_IN_PARALLEL_ENABLED("cassandra.sai.vector.flush.encode_and_write_graph_in_parallel.enabled", "false"),
     // The number of threads in the pool that runs the parallel graph writes of all memtable flushes, at least 1. 0 means
-    // all the available processors, as for compaction. When not set, half the available processors.
+    // all the available processors. When not set, half the available processors.
     SAI_VECTOR_FLUSH_ENCODE_AND_WRITE_GRAPH_IN_PARALLEL_NUM_THREADS("cassandra.sai.vector.flush.encode_and_write_graph_in_parallel.num_threads"),
     // Whether the parallel graph writer uses direct buffers at memtable flush. When not set, the compaction setting
     // is used.
@@ -1106,6 +1128,9 @@ public enum CassandraRelevantProperties
     SAI_VECTOR_FLUSH_PERIOD_IN_MILLIS("cassandra.sai.vector_flush_period_in_millis", "-1"),
     // Use non-positive value to disable it. When num of rows in SAI vector memtable index reaches the threshold, it triggers flush
     SAI_VECTOR_FLUSH_THRESHOLD_MAX_ROWS("cassandra.sai.vector_flush_threshold_max_rows", "-1"),
+
+    // Number of likely next nodes to read together on a disk graph. One leaves the search to read each node on demand.
+    SAI_VECTOR_GRAPH_READ_AHEAD("cassandra.sai.vector.graph_read_ahead", "1"),
 
     // NVQ number of subvectors. This isn't really expected to change much so we're only exposing
     // it as a global variable in case it's needed.

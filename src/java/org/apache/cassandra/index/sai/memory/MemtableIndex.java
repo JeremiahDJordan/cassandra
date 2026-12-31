@@ -132,7 +132,11 @@ public interface MemtableIndex extends MemtableOrdering
 
     static MemtableIndex createIndex(IndexContext indexContext, Memtable mt, Version version)
     {
-        return indexContext.isVector() ? new VectorMemtableIndex(indexContext, mt, version) : new TrieMemtableIndex(indexContext, mt, version);
+        if (indexContext.isVector())
+            return new VectorMemtableIndex(indexContext, mt, version);
+        if (CompactTextMemtableIndex.isEligible(indexContext, version))
+            return new CompactTextMemtableIndex(indexContext, mt, version);
+        return new TrieMemtableIndex(indexContext, mt, version);
     }
 
     /**
@@ -158,4 +162,11 @@ public interface MemtableIndex extends MemtableOrdering
      * @return total count of terms for indexes rows.
      */
     long getApproximateTermCount();
+
+    /**
+     * Whether a partition or range deletion was applied to this memtable.
+     */
+    boolean hasCoveringDeletions();
+
+    void markCoveringDeletion();
 }
