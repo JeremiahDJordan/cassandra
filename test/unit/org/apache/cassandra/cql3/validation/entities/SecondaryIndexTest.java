@@ -1724,6 +1724,32 @@ public class SecondaryIndexTest extends CQLTester
     }
 
     @Test
+    public void testTokenRestrictionWithFullPartitionKey() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, a int)");
+        createIndex("CREATE INDEX ON %s(a)");
+        execute("INSERT INTO %s (k, a) VALUES (0, 1)");
+        assertTokenRestrictions("SELECT a FROM %s WHERE k = 0 AND a = 1 AND token(k) ", "token(0)", "token(1)");
+        assertInvalidMessage("Invalid null token value", "SELECT a FROM %s WHERE k = 0 AND a = 1 AND token(k) > ?", (Object) null);
+        assertInvalidMessage("Invalid unset token value", "SELECT a FROM %s WHERE k = 0 AND a = 1 AND token(k) > ?", unset());
+        assertInvalidMessage("Invalid null token value", "SELECT a FROM %s WHERE k = 0 AND token(k) > ?", (Object) null);
+
+        createTable("CREATE TABLE %s (k1 int, k2 int, a int, PRIMARY KEY ((k1, k2)))");
+        createIndex("CREATE INDEX ON %s(a)");
+        execute("INSERT INTO %s (k1, k2, a) VALUES (0, 0, 1)");
+        assertTokenRestrictions("SELECT a FROM %s WHERE k1 = 0 AND k2 = 0 AND a = 1 AND token(k1, k2) ", "token(0, 0)", "token(0, 1)");
+    }
+
+    private void assertTokenRestrictions(String select, String token, String otherToken) throws Throwable
+    {
+        for (String matching : new String[]{ "= " + token, ">= " + token, "<= " + token })
+            assertRows(execute(select + matching), row(1));
+
+        for (String notMatching : new String[]{ "> " + token, "< " + token, "= " + otherToken })
+            assertEmpty(execute(select + notMatching));
+    }
+
+    @Test
     public void testIndexOnRegularColumnOverridingDeletedRow() throws Throwable
     {
         createTable("CREATE TABLE %s (pk int, ck int, v int, PRIMARY KEY (pk, ck))");
