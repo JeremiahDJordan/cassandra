@@ -162,4 +162,11 @@ public interface MemtableIndex extends MemtableOrdering
      * @return total count of terms for indexes rows.
      */
     long getApproximateTermCount();
+
+    /**
+     * Whether a partition or range deletion was applied to this memtable.
+     */
+    boolean hasCoveringDeletions();
+
+    void markCoveringDeletion();
 }

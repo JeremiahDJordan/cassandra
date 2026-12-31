@@ -28,6 +28,7 @@ import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.disk.PerSSTableWriter;
 import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
 import org.apache.cassandra.index.sai.disk.format.IndexComponents;
+import org.apache.cassandra.index.sai.disk.io.IndexOutput;
 import org.apache.cassandra.index.sai.disk.v1.MetadataWriter;
 import org.apache.cassandra.index.sai.disk.v1.bitpack.NumericValuesWriter;
 import org.apache.cassandra.index.sai.disk.v9.keystore.KeyStoreWriter;
@@ -67,6 +68,7 @@ public class V10SSTableComponentsWriter implements PerSSTableWriter
     private long partitionId = -1;
     private long rowCount;
     private PrimaryKey previousKey;
+    private boolean hasCoveringDeletions;
 
     @SuppressWarnings("resource")
     public V10SSTableComponentsWriter(IndexComponents.ForWrite perSSTableComponents) throws IOException
@@ -228,8 +230,21 @@ public class V10SSTableComponentsWriter implements PerSSTableWriter
     }
 
     @Override
+    public void recordCoveringDeletion()
+    {
+        hasCoveringDeletions = true;
+    }
+
+    @Override
     public void complete(Stopwatch stopwatch) throws IOException
     {
+        if (!hasCoveringDeletions)
+        {
+            try (IndexOutput out = metadataWriter.builder(V10OnDiskFormat.NO_COVERING_DELETIONS))
+            {
+                out.writeByte((byte) 1);
+            }
+        }
         IOUtils.close(tokenWriter, partitionStartRowWriter, rowToPartitionWriter,
                       partitionKeysWriter, clusteringKeysWriter, metadataWriter);
         perSSTableComponents.markComplete();

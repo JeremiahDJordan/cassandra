@@ -55,6 +55,12 @@ public interface SSTableFlushObserver
     default void partitionLevelDeletion(DeletionTime deletionTime) {}
 
     /**
+     * Called when the partition has a range tombstone for writers that do not pass range tombstone markers to
+     * {@link #nextUnfilteredCluster(Unfiltered)}.
+     */
+    default void rangeTombstone() {}
+
+    /**
      * Called when a static row is being written to the sstable. If static columns are present in the table, it is called
      * after {@link #startPartition(DecoratedKey, long, long)} and before any calls to {@link #nextUnfilteredCluster(Unfiltered)}.
      *

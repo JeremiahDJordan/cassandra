@@ -126,6 +126,8 @@ public class V10OnDiskFormat extends V9OnDiskFormat
 
     public static final V10OnDiskFormat instance = new V10OnDiskFormat();
     public static final String EXACT_COUNT = "exact_count";
+    public static final String NO_SHADOWED_ROWS = "no_shadowed_rows";
+    public static final String NO_COVERING_DELETIONS = "no_covering_deletions";
 
     public static boolean supportsCount(IndexContext context)
     {

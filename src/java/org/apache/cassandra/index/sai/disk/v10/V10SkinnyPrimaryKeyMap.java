@@ -69,6 +69,7 @@ public class V10SkinnyPrimaryKeyMap implements PrimaryKeyMap
         private final IPartitioner partitioner;
         private final V9RowAwarePrimaryKeyFactory primaryKeyFactory;
         private final long count;
+        private final boolean noCoveringDeletions;
 
         private final FileHandle rowToTokenFile;
         private final FileHandle partitionKeyBlocksFile;
@@ -84,6 +85,7 @@ public class V10SkinnyPrimaryKeyMap implements PrimaryKeyMap
             try
             {
                 MetadataSource metadataSource = MetadataSource.loadMetadata(perSSTableComponents);
+                this.noCoveringDeletions = metadataSource.has(V10OnDiskFormat.NO_COVERING_DELETIONS);
 
                 NumericValuesMeta tokensMeta = new NumericValuesMeta(metadataSource.get(perSSTableComponents.get(IndexComponentType.ROW_TO_TOKEN)));
                 rowToTokenFileLocal = perSSTableComponents.get(IndexComponentType.ROW_TO_TOKEN).createFileHandle();
@@ -138,6 +140,12 @@ public class V10SkinnyPrimaryKeyMap implements PrimaryKeyMap
         public long count()
         {
             return count;
+        }
+
+        @Override
+        public boolean hasNoCoveringDeletions()
+        {
+            return noCoveringDeletions;
         }
 
         @Override

@@ -72,6 +72,7 @@ public class V10WidePrimaryKeyMap implements PrimaryKeyMap
         private final ClusteringComparator clusteringComparator;
         private final ByteComparable.Version byteComparableVersion;
         private final long count;
+        private final boolean noCoveringDeletions;
 
         private final LongArray.Factory partitionToTokenReaderFactory;
         private final LongArray.Factory rowToPartitionReaderFactory;
@@ -101,6 +102,7 @@ public class V10WidePrimaryKeyMap implements PrimaryKeyMap
             try
             {
                 MetadataSource metadataSource = MetadataSource.loadMetadata(perSSTableComponents);
+                this.noCoveringDeletions = metadataSource.has(V10OnDiskFormat.NO_COVERING_DELETIONS);
 
                 NumericValuesMeta partitionTokensMeta = new NumericValuesMeta(metadataSource.get(perSSTableComponents.get(IndexComponentType.PARTITION_TO_TOKEN)));
                 partitionToTokenFileLocal = perSSTableComponents.get(IndexComponentType.PARTITION_TO_TOKEN).createFileHandle();
@@ -196,6 +198,12 @@ public class V10WidePrimaryKeyMap implements PrimaryKeyMap
         public long count()
         {
             return count;
+        }
+
+        @Override
+        public boolean hasNoCoveringDeletions()
+        {
+            return noCoveringDeletions;
         }
 
         @Override

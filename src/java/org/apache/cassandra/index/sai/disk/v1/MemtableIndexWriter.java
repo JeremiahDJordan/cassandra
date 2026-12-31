@@ -35,6 +35,7 @@ import org.slf4j.LoggerFactory;
 import org.agrona.collections.Int2IntHashMap;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.marshal.AbstractType;
+import org.apache.cassandra.db.memtable.TrieMemtable;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.disk.MemtableTermsIterator;
@@ -395,6 +396,15 @@ public class MemtableIndexWriter implements PerIndexWriter
                 && ((TrieMemtableIndex) memtableIndex).hasExactCount())
             {
                 indexMetas.get(IndexComponentType.TERMS_DATA).attributes.put(V10OnDiskFormat.EXACT_COUNT, "1");
+            }
+
+            if (perIndexComponents.version() == Version.JA
+                && !indexContext().isVector()
+                && indexContext().getDefinition().isRegular()
+                && !indexContext().isNonFrozenCollection()
+                && (memtableIndex.getMemtable() instanceof TrieMemtable || !memtableIndex.hasCoveringDeletions()))
+            {
+                indexMetas.get(IndexComponentType.TERMS_DATA).attributes.put(V10OnDiskFormat.NO_SHADOWED_ROWS, "1");
             }
 
             long minRowId = presentRows != null ? presentRows.nextSetBit(0) : minSSTableRowId.getAsLong();

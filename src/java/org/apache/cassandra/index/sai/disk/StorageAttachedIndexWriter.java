@@ -39,6 +39,7 @@ import org.slf4j.LoggerFactory;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ClusteringComparator;
 import org.apache.cassandra.db.DecoratedKey;
+import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.compaction.CompactionInterruptedException;
 import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.lifecycle.LifecycleNewTracker;
@@ -282,13 +283,31 @@ public class StorageAttachedIndexWriter implements SSTableFlushObserver
     }
 
     @Override
+    public void partitionLevelDeletion(DeletionTime deletionTime)
+    {
+        if (aborted || deletionTime.isLive())
+            return;
+        perSSTableWriter.recordCoveringDeletion();
+    }
+
+    @Override
+    public void rangeTombstone()
+    {
+        if (aborted)
+            return;
+        perSSTableWriter.recordCoveringDeletion();
+    }
+
+    @Override
     public void nextUnfilteredCluster(Unfiltered unfiltered)
     {
         if (aborted) return;
 
-        // Ignore range tombstones...
         if (!unfiltered.isRow())
+        {
+            perSSTableWriter.recordCoveringDeletion();
             return;
+        }
 
         Row row = (Row) unfiltered;
         if (skipRowsWithoutLiveData && !row.hasLiveData(nowInSeconds, false))

@@ -26,9 +26,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicReference;
 
 import com.datastax.driver.core.PreparedStatement;
 import com.datastax.driver.core.ResultSet;
@@ -39,6 +40,7 @@ import org.junit.Before;
 import org.junit.Test;
 
 import org.apache.cassandra.cache.ChunksInUse;
+import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.cql3.QueryProcessor;
@@ -46,16 +48,18 @@ import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.cql3.statements.SelectStatement;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
+import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.RowUpdateBuilder;
-import org.apache.cassandra.db.commitlog.CommitLogPosition;
 import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.filter.BM25Options;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.db.rows.BTreeRow;
 import org.apache.cassandra.db.rows.BufferCell;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.dht.Murmur3Partitioner;
+import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.FeatureNeedsIndexRebuildException;
 import org.apache.cassandra.index.json.text.RankedText;
@@ -74,10 +78,13 @@ import org.apache.cassandra.index.sai.StorageAttachedIndexGroup;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.v1.SegmentBuilder;
 import org.apache.cassandra.index.sai.json.SharedRows;
+import org.apache.cassandra.index.sai.plan.MultiColumnBM25Executor;
 import org.apache.cassandra.index.sai.plan.TopKProcessor;
 import org.apache.cassandra.index.sai.utils.MultiColumnBM25Query;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithMultiColumnScore;
+import org.apache.cassandra.inject.Injections;
+import org.apache.cassandra.inject.InvokePointBuilder;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.schema.ColumnMetadata;
@@ -88,6 +95,7 @@ import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.CloseableIterator;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
+import org.apache.cassandra.utils.concurrent.OpOrder;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -100,6 +108,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  */
 public class MultiColumnBM25Test extends SAITester
 {
+    private static final String[] MEMTABLES = { "skiplist", "trie" };
+
     private StorageCompatibilityMode savedMode;
 
     @Before
@@ -113,6 +123,7 @@ public class MultiColumnBM25Test extends SAITester
     @After
     public void tearDown()
     {
+        Injections.Hold.releaseAll();
         SegmentBuilder.updateLastValidSegmentRowId(-1L);
         SAIUtil.resetCurrentVersion();
         DatabaseDescriptor.setStorageCompatibilityMode(savedMode);
@@ -1868,14 +1879,14 @@ public class MultiColumnBM25Test extends SAITester
         ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
         assertThat(cfs.getLiveSSTables()).hasSize(4);
 
-        long readsBefore = cfs.metric.readLatency.tableOrKeyspaceMetric().latency.getCount();
+        long readsBefore = partitionReads();
         UntypedResultSet rs = execute("SELECT k, score() FROM %s ORDER BY (title ^ 3.0, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 10");
-        long readsDelta = cfs.metric.readLatency.tableOrKeyspaceMetric().latency.getCount() - readsBefore;
+        long readsDelta = partitionReads() - readsBefore;
 
         assertThat(rs.size()).isEqualTo(10);
         for (UntypedResultSet.Row r : rs)
             assertThat(r.getInt("k")).isBetween(0, 11);
-        assertThat(readsDelta).as("fast path must not read all 1,200 matching rows").isLessThanOrEqualTo(30L);
+        assertThat(readsDelta).as("fast path must not read all 1,200 matching rows").isBetween(1L, 30L);
     }
 
     /**
@@ -2013,9 +2024,9 @@ public class MultiColumnBM25Test extends SAITester
         ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
         assertThat(cfs.getLiveSSTables()).hasSize(4);
 
-        long readsBefore = cfs.metric.readLatency.tableOrKeyspaceMetric().latency.getCount();
+        long readsBefore = partitionReads();
         UntypedResultSet rs = execute("SELECT k, score() FROM %s ORDER BY (title ^ 3.0, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 10");
-        long readsDelta = cfs.metric.readLatency.tableOrKeyspaceMetric().latency.getCount() - readsBefore;
+        long readsDelta = partitionReads() - readsBefore;
 
         List<Integer> keys = new ArrayList<>();
         for (UntypedResultSet.Row r : rs)
@@ -2023,7 +2034,7 @@ public class MultiColumnBM25Test extends SAITester
         assertThat(keys).hasSize(10);
         assertThat(keys).doesNotContain(2, 4, 200, 202);
         assertThat(keys.get(0)).isEqualTo(3);
-        assertThat(readsDelta).as("fast path must stay active with two tombstone-only SSTables").isLessThanOrEqualTo(30L);
+        assertThat(readsDelta).as("fast path must stay active with two tombstone-only SSTables").isBetween(1L, 30L);
     }
 
     /**
@@ -2048,23 +2059,18 @@ public class MultiColumnBM25Test extends SAITester
         execute("INSERT INTO %s (k, title, body) VALUES (101, 'alpha alpha', 'beta')");
         execute("INSERT INTO %s (k, title, body) VALUES (102, 'alpha alpha alpha', 'beta beta')");
 
-        // Switch memtable without flushing so two dirty memtables are live concurrently.
-        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
-        cfs.getTracker().switchMemtable(false, cfs.createMemtable(new AtomicReference<>(CommitLogPosition.NONE)));
+        withFlushWaitingForWrites(() -> {
+            // Write split-column completion for 100 and delete 102 in the second live memtable.
+            execute("INSERT INTO %s (k, body) VALUES (100, 'beta beta')");
+            execute("DELETE FROM %s WHERE k = 102");
+            execute("INSERT INTO %s (k, title, body) VALUES (103, 'alpha', 'beta')");
+            assertTwoDirtyMemtables();
 
-        // Write split-column completion for 100 and delete 102 in the second live memtable.
-        execute("INSERT INTO %s (k, body) VALUES (100, 'beta beta')");
-        execute("DELETE FROM %s WHERE k = 102");
-        execute("INSERT INTO %s (k, title, body) VALUES (103, 'alpha', 'beta')");
-
-        String cql = "SELECT k, score() FROM %s ORDER BY (title ^ 3.0, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 10";
-        UntypedResultSet rs = execute(cql);
-        List<Integer> keys = new ArrayList<>();
-        for (UntypedResultSet.Row r : rs)
-            keys.add(r.getInt("k"));
-        assertThat(keys).contains(100, 101, 103);
-        assertThat(keys).doesNotContain(102);
-        assertThat(keys.get(0)).isEqualTo(100);
+            List<Integer> keys = keysOf(execute("SELECT k, score() FROM %s ORDER BY (title ^ 3.0, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 10"));
+            assertThat(keys).contains(100, 101, 103);
+            assertThat(keys).doesNotContain(102);
+            assertThat(keys.get(0)).isEqualTo(100);
+        });
     }
 
     /**
@@ -2109,13 +2115,13 @@ public class MultiColumnBM25Test extends SAITester
             txn.finish();
         }
 
-        long readsBefore = cfs.metric.readLatency.tableOrKeyspaceMetric().latency.getCount();
+        long readsBefore = partitionReads();
         List<Integer> afterCloneSwap = new ArrayList<>();
         for (UntypedResultSet.Row r : execute(cql))
             afterCloneSwap.add(r.getInt("k"));
-        long readsDelta = cfs.metric.readLatency.tableOrKeyspaceMetric().latency.getCount() - readsBefore;
+        long readsDelta = partitionReads() - readsBefore;
         assertThat(afterCloneSwap).isEqualTo(baseline);
-        assertThat(readsDelta).as("shared-row runs must stay cached across identical-Descriptor clone swap").isLessThanOrEqualTo(30L);
+        assertThat(readsDelta).as("shared-row runs must stay cached across identical-Descriptor clone swap").isBetween(1L, 30L);
 
         // Full compaction produces the same ranking.
         compactWithSavedMode();
@@ -2239,11 +2245,11 @@ public class MultiColumnBM25Test extends SAITester
         // A narrow single-partition query followed immediately by a full multi-SSTable query must
         // keep saved shared-row lists intact so the full query runs on the fast path right away.
         assertThat(execute("SELECT k FROM %s WHERE k = 0 ORDER BY (title ^ 2.0, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 5")).hasSize(1);
-        long readsBefore = cfs.metric.readLatency.tableOrKeyspaceMetric().latency.getCount();
+        long readsBefore = partitionReads();
         UntypedResultSet full = execute("SELECT k, score() FROM %s ORDER BY (title ^ 2.0, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 10");
-        long readsDelta = cfs.metric.readLatency.tableOrKeyspaceMetric().latency.getCount() - readsBefore;
+        long readsDelta = partitionReads() - readsBefore;
         assertThat(full).hasSize(10);
-        assertThat(readsDelta).as("saved shared-row lists must survive narrow initial query").isLessThanOrEqualTo(30L);
+        assertThat(readsDelta).as("saved shared-row lists must survive narrow initial query").isBetween(1L, 30L);
     }
 
     @Test
@@ -2534,6 +2540,500 @@ public class MultiColumnBM25Test extends SAITester
                 assertSameKeyScoreResults(actual, expected.get(i++));
             }
         }
+    }
+
+    /**
+     * Verifies sources with partition and range deletions over rows that were partially written again. A skiplist
+     * memtable leaves the postings of the deleted values, a compaction drops them, and hits of the compacted SSTable
+     * aren't read a second time.
+     */
+    @Test
+    public void testSkipListCoveringDeletionRescoreBeforeAndAfterCompaction() throws Throwable
+    {
+        createClusteredTable("skiplist");
+
+        long baseTs = FBUtilities.timestampMicros();
+        execute("INSERT INTO %s (pk, ck, title, body) VALUES (1, 1, 'ghost', 'init') USING TIMESTAMP ?", baseTs);
+        execute("DELETE FROM %s USING TIMESTAMP ? WHERE pk = 1", baseTs + 10L);
+        execute("INSERT INTO %s (pk, ck, body) VALUES (1, 1, 'live') USING TIMESTAMP ?", baseTs + 20L);
+
+        for (int ck = 1; ck <= 5; ck++)
+            execute("INSERT INTO %s (pk, ck, title, body) VALUES (2, ?, 'ghost', 'init') USING TIMESTAMP ?", ck, baseTs);
+        execute("DELETE FROM %s USING TIMESTAMP ? WHERE pk = 2 AND ck >= 1 AND ck <= 5", baseTs + 10L);
+        execute("INSERT INTO %s (pk, ck, body) VALUES (2, 3, 'live') USING TIMESTAMP ?", baseTs + 20L);
+
+        execute("INSERT INTO %s (pk, ck, title, body) VALUES (3, 1, 'ghost', 'live') USING TIMESTAMP ?", baseTs + 20L);
+        insertAlphaBetaPartitions(1000, 1100, baseTs + 20L);
+        flush();
+        assertGhostQueries("1:1", "2:3", "3:1");
+
+        insertAlphaBetaPartitions(2000, 2100, baseTs + 20L);
+        flush();
+        compactWithSavedMode();
+        assertGhostQueries("1:1", "2:3", "3:1");
+        assertHitsReadOnce();
+    }
+
+    /**
+     * Verifies hits of an SSTable with tombstones aren't read a second time if its postings have no deleted values. It
+     * comes from a trie memtable with all kinds of deletions, or a skiplist memtable with only cell and row deletions.
+     */
+    @Test
+    public void testTrieMemtableAndRowCellDeletionsSkipTombstoneRescore() throws Throwable
+    {
+        verifyDeletionsWithoutRescore("trie", true);
+        verifyDeletionsWithoutRescore("skiplist", false);
+    }
+
+    private void verifyDeletionsWithoutRescore(String memtable, boolean includeCoveringDeletions) throws Throwable
+    {
+        createClusteredTable(memtable);
+
+        long baseTs = FBUtilities.timestampMicros();
+        execute("INSERT INTO %s (pk, ck, title, body) VALUES (1, 1, 'ghost', 'live') USING TIMESTAMP ?", baseTs);
+        execute("DELETE title FROM %s USING TIMESTAMP ? WHERE pk = 1 AND ck = 1", baseTs + 10L);
+
+        execute("INSERT INTO %s (pk, ck, title, body) VALUES (1, 2, 'ghost', 'init') USING TIMESTAMP ?", baseTs);
+        execute("DELETE FROM %s USING TIMESTAMP ? WHERE pk = 1 AND ck = 2", baseTs + 10L);
+        execute("INSERT INTO %s (pk, ck, body) VALUES (1, 2, 'live') USING TIMESTAMP ?", baseTs + 20L);
+
+        List<String> live = new ArrayList<>(List.of("1:1", "1:2", "3:1"));
+        if (includeCoveringDeletions)
+        {
+            execute("INSERT INTO %s (pk, ck, title, body) VALUES (2, 1, 'ghost', 'init') USING TIMESTAMP ?", baseTs);
+            execute("DELETE FROM %s USING TIMESTAMP ? WHERE pk = 2", baseTs + 10L);
+            execute("INSERT INTO %s (pk, ck, body) VALUES (2, 1, 'live') USING TIMESTAMP ?", baseTs + 20L);
+            live.add("2:1");
+
+            for (int ck = 1; ck <= 4; ck++)
+                execute("INSERT INTO %s (pk, ck, title, body) VALUES (4, ?, 'ghost', 'init') USING TIMESTAMP ?", ck, baseTs);
+            execute("DELETE FROM %s USING TIMESTAMP ? WHERE pk = 4 AND ck >= 1 AND ck <= 4", baseTs + 10L);
+            execute("INSERT INTO %s (pk, ck, body) VALUES (4, 2, 'live') USING TIMESTAMP ?", baseTs + 20L);
+            live.add("4:2");
+        }
+        execute("INSERT INTO %s (pk, ck, title, body) VALUES (3, 1, 'ghost', 'live') USING TIMESTAMP ?", baseTs + 20L);
+        insertAlphaBetaPartitions(1000, 1100, baseTs + 20L);
+        flush();
+
+        String[] expected = live.toArray(new String[0]);
+        assertGhostQueries(expected);
+        assertHitsReadOnce();
+        compactWithSavedMode();
+        assertGhostQueries(expected);
+        assertHitsReadOnce();
+    }
+
+    private void createClusteredTable(String memtable)
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, other int, title text, body text, PRIMARY KEY (pk, ck)) " +
+                    "WITH memtable = '" + memtable + "' AND allow_multi_column_bm25 = true");
+        disableCompaction();
+        createTitleAndBodyIndexes();
+    }
+
+    private void createTitleAndBodyIndexes()
+    {
+        createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+        createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+    }
+
+    private void insertAlphaBetaPartitions(int first, int end, long timestamp)
+    {
+        for (int pk = first; pk < end; pk++)
+            execute("INSERT INTO %s (pk, ck, title, body) VALUES (?, 1, 'alpha filler', 'beta filler') USING TIMESTAMP ?", pk, timestamp);
+    }
+
+    /**
+     * Only row 3:1 still has the title 'ghost'.
+     */
+    private void assertGhostQueries(String... live)
+    {
+        assertThat(pkCkRows(execute("SELECT pk, ck FROM %s ORDER BY (title ^ 3.0, body ^ 1.0) BM25 OF 'ghost' LIMIT 20")))
+            .containsExactly("3:1");
+        assertThat(pkCkRows(execute("SELECT pk, ck FROM %s ORDER BY (title ^ 3.0, body ^ 1.0) BM25 OF 'ghost live' LIMIT 20")))
+            .containsExactly("3:1");
+        assertThat(pkCkRows(execute("SELECT pk, ck FROM %s ORDER BY (title ^ 3.0, body ^ 1.0) BM25 OF 'live' LIMIT 20")))
+            .containsExactlyInAnyOrder(live);
+    }
+
+    private void assertHitsReadOnce()
+    {
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        assertThat(cfs.getLiveSSTables()).hasSize(1);
+        assertThat(cfs.getLiveSSTables().iterator().next().mayHaveTombstones()).isTrue();
+        long readsBefore = partitionReads();
+        assertThat(execute("SELECT pk, ck FROM %s ORDER BY (title ^ 3.0, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 50")).hasSize(50);
+        assertThat(partitionReads() - readsBefore).isBetween(1L, 60L);
+    }
+
+    /**
+     * @return the number of partition reads so far, with those that queries make to score rows
+     */
+    private long partitionReads()
+    {
+        return getCurrentColumnFamilyStore().metric.sstablesPerReadHistogram.tableOrKeyspaceHistogram().getCount();
+    }
+
+    /**
+     * Verifies queries with a common word that matches more divided rows than the cap don't fall back to reading every
+     * matching row, across all scoring types under AND and minimum_should_match.
+     */
+    @Test
+    public void testDividedCollectionRarestFirstAvoidsCapFallback() throws Throwable
+    {
+        try (WithProperties props = new WithProperties().set(CassandraRelevantProperties.SAI_MAX_FILTER_THEN_SORT_KEYS, 1024))
+        {
+            createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text) WITH allow_multi_column_bm25 = true");
+            disableCompaction();
+            createTitleAndBodyIndexes();
+
+            // 1,250 divided rows match 'common', 300 rows of only the first SSTable match everything with a low score.
+            for (int k = 0; k < 1250; k++)
+                execute("INSERT INTO %s (k, title) VALUES (?, 'common filler one')", k);
+            Set<Integer> undivided = new HashSet<>();
+            for (int k = 3000; k < 3300; k++)
+            {
+                execute("INSERT INTO %s (k, title) VALUES (?, 'common rareone filler one two three four five six')", k);
+                undivided.add(k);
+            }
+            execute("INSERT INTO %s (k, title) VALUES (11, 'common rareone')");
+            execute("INSERT INTO %s (k, title) VALUES (14, 'rareone')");
+            execute("INSERT INTO %s (k, title) VALUES (15, 'common raretwo')");
+            flush();
+
+            for (int k = 0; k < 1250; k++)
+                execute("INSERT INTO %s (k, body) VALUES (?, 'common filler two')", k);
+            execute("INSERT INTO %s (k, body) VALUES (10, 'rareone')");
+            execute("INSERT INTO %s (k, body) VALUES (12, 'common rareone raretwo')");
+            flush();
+            awaitSharedRows();
+
+            execute("INSERT INTO %s (k, title) VALUES (13, 'common rareone')");
+            execute("INSERT INTO %s (k, body) VALUES (14, 'raretwo')");
+            execute("INSERT INTO %s (k, title, body) VALUES (2000, 'common rareone', 'common raretwo')");
+
+            for (String type : new String[]{ "best_fields_per_word", "cross_fields" })
+            {
+                assertMatchesWithoutFallback("common rareone", "{'type': '" + type + "'}", undivided, 10, 11, 12, 13, 2000);
+                assertMatchesWithoutFallback("common rareone raretwo", "{'minimum_should_match': '2', 'type': '" + type + "'}",
+                                             undivided, 10, 11, 12, 13, 14, 15, 2000);
+            }
+            for (String type : new String[]{ "best_fields", "most_fields" })
+            {
+                assertMatchesWithoutFallback("common rareone", "{'type': '" + type + "'}", undivided, 11, 12, 13, 2000);
+                assertMatchesWithoutFallback("common rareone raretwo", "{'minimum_should_match': '2', 'type': '" + type + "'}",
+                                             undivided, 11, 12, 13, 15, 2000);
+            }
+        }
+    }
+
+    private void assertMatchesWithoutFallback(String words, String options, Set<Integer> undivided, Integer... others)
+    {
+        String cql = "SELECT k FROM %s ORDER BY (title ^ 3.0, body ^ 1.0) BM25 OF '" + words + "' LIMIT ";
+        Set<Integer> expected = new HashSet<>(undivided);
+        Collections.addAll(expected, others);
+        assertThat(keysOf(execute(cql + "400 WITH bm25_options = " + options))).as(options).containsExactlyInAnyOrderElementsOf(expected);
+
+        long readsBefore = partitionReads();
+        assertThat(execute(cql + "5 WITH bm25_options = " + options)).hasSize(5);
+        assertThat(partitionReads() - readsBefore).as(options).isBetween(1L, 50L);
+    }
+
+    /**
+     * Verifies a divided row whose column starts later in the SSTable than the next column of the query.
+     */
+    @Test
+    public void testDividedRowBeforeFirstRowOfFirstColumn() throws Throwable
+    {
+        createClusteredTable("trie");
+        execute("INSERT INTO %s (pk, ck, body) VALUES (0, 0, 'beta')");
+        execute("INSERT INTO %s (pk, ck, title) VALUES (0, 1, 'alpha')");
+        flush();
+        execute("INSERT INTO %s (pk, ck, title) VALUES (0, 0, 'alpha')");
+        flush();
+        awaitSharedRows();
+
+        assertThat(pkCkRows(execute("SELECT pk, ck FROM %s ORDER BY (title, body) BM25 OF 'alpha beta' LIMIT 10"))).containsExactly("0:0");
+    }
+
+    /**
+     * Verifies rows whose words are split across two SSTables, one of them with TTLs or not, and a memtable, with other
+     * rows that have too few of the words.
+     */
+    @Test
+    public void testManyWordsSplitAcrossSources() throws Throwable
+    {
+        for (String ttl : new String[]{ "", " USING TTL 86400" })
+        {
+            createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text, tags text) WITH allow_multi_column_bm25 = true");
+            disableCompaction();
+            createTitleAndBodyIndexes();
+            createIndex("CREATE CUSTOM INDEX ON %s(tags) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+
+            // Words from the rarest to the most common: one, two, three, four
+            for (int k = 100; k < 140; k++)
+                execute("INSERT INTO %s (k, title) VALUES (?, ?)", k, k < 110 ? "two" : k < 120 ? "three four" : "four");
+            execute("INSERT INTO %s (k, title) VALUES (1, 'one')");
+            execute("INSERT INTO %s (k, title) VALUES (2, 'one two')");
+            execute("INSERT INTO %s (k, title) VALUES (3, 'four')");
+            execute("INSERT INTO %s (k, title) VALUES (4, 'one')");
+            execute("INSERT INTO %s (k, title) VALUES (5, 'two')");
+            execute("INSERT INTO %s (k, title, body) VALUES (6, 'one two', 'three four')");
+            flush();
+
+            for (int k = 110; k < 140; k++)
+                execute("INSERT INTO %s (k, body) VALUES (?, ?)" + ttl, k, k < 120 ? "three" : "four");
+            execute("INSERT INTO %s (k, body) VALUES (1, 'two')" + ttl);
+            execute("INSERT INTO %s (k, body) VALUES (2, 'four')" + ttl);
+            execute("INSERT INTO %s (k, body) VALUES (3, 'two three')" + ttl);
+            execute("INSERT INTO %s (k, body) VALUES (4, 'four')" + ttl);
+            execute("INSERT INTO %s (k, body) VALUES (5, 'three')" + ttl);
+            execute("INSERT INTO %s (k, title, body) VALUES (7, 'one three', 'two')" + ttl);
+            flush();
+            awaitSharedRows();
+
+            execute("INSERT INTO %s (k, tags) VALUES (1, 'three')");
+            execute("INSERT INTO %s (k, tags) VALUES (5, 'one')");
+            execute("INSERT INTO %s (k, tags) VALUES (4, 'one four')");
+
+            for (String type : new String[]{ "best_fields_per_word", "cross_fields" })
+            {
+                for (String tieBreaker : new String[]{ "0.0", "1.0" })
+                {
+                    String options = "'type': '" + type + "', 'tie_breaker': '" + tieBreaker + "'}";
+                    assertThat(keysOf(execute("SELECT k FROM %s ORDER BY (title ^ 3.0, body, tags) BM25 OF 'four three two one' LIMIT 20 " +
+                                              "WITH bm25_options = {'minimum_should_match': '3', " + options)))
+                        .as(options + ttl).containsExactlyInAnyOrder(1, 2, 3, 5, 6, 7);
+                    assertThat(keysOf(execute("SELECT k FROM %s ORDER BY (title ^ 3.0, body, tags) BM25 OF 'three two one' LIMIT 20 " +
+                                              "WITH bm25_options = {" + options)))
+                        .as(options + ttl).containsExactlyInAnyOrder(1, 5, 6, 7);
+                }
+            }
+        }
+    }
+
+    /**
+     * Verifies types that match each column by itself, with divided rows that match only a part of the words in the first
+     * column and all in the second, or all in both.
+     */
+    @Test
+    public void testPerColumnTypesWithColumnsSplitAcrossSources() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text) WITH allow_multi_column_bm25 = true");
+        disableCompaction();
+        createTitleAndBodyIndexes();
+
+        for (int k = 100; k < 130; k++)
+            execute("INSERT INTO %s (k, title, body) VALUES (?, 'filler one', 'filler one')", k);
+        execute("INSERT INTO %s (k, title) VALUES (1, 'alpha gamma')");
+        execute("INSERT INTO %s (k, title) VALUES (2, 'alpha beta')");
+        execute("INSERT INTO %s (k, title, body) VALUES (3, 'alpha alpha beta beta', 'filler one')");
+        execute("INSERT INTO %s (k, title) VALUES (4, 'alpha gamma')");
+        flush();
+        execute("INSERT INTO %s (k, body) VALUES (1, 'alpha beta')");
+        execute("INSERT INTO %s (k, body) VALUES (2, 'alpha beta')");
+        execute("INSERT INTO %s (k, body) VALUES (4, 'beta gamma')");
+        flush();
+        awaitSharedRows();
+
+        assertThat(keysOf(execute("SELECT k FROM %s ORDER BY title BM25 OF 'alpha beta' LIMIT 2"))).containsExactly(3, 2);
+        for (String options : new String[]{ "{'type': 'best_fields', 'tie_breaker': '0.5'}", "{'type': 'most_fields'}" })
+        {
+            String cql = "SELECT k FROM %s ORDER BY (title ^ 3.0, body) BM25 OF 'alpha beta' LIMIT ";
+            assertThat(keysOf(execute(cql + "10 WITH bm25_options = " + options))).as(options).containsExactly(2, 3, 1);
+            // The bound of the divided row has to include both columns to be above the score of the other.
+            assertThat(keysOf(execute(cql + "1 WITH bm25_options = " + options))).as(options).containsExactly(2);
+        }
+    }
+
+    /**
+     * Verifies concurrent dirty memtables on a clustered table reconcile shared rows, row deletions, range tombstones and
+     * partition deletions without reading the other rows of the same partition.
+     */
+    @Test
+    public void testMultiMemtableRowLevelExclusionOnClusteredTable() throws Throwable
+    {
+        for (String memtable : MEMTABLES)
+        {
+            createClusteredTable(memtable);
+            for (int ck = 1; ck <= 200; ck++)
+                execute("INSERT INTO %s (pk, ck, title, body) VALUES (1, ?, 'alpha filler', 'beta filler')", ck);
+            execute("INSERT INTO %s (pk, ck, title) VALUES (1, 500, 'alpha alpha alpha')");
+            execute("INSERT INTO %s (pk, ck, title, body) VALUES (1, 501, 'alpha alpha alpha', 'beta beta')");
+            for (int ck = 502; ck <= 505; ck++)
+                execute("INSERT INTO %s (pk, ck, title, body) VALUES (1, ?, 'alpha alpha', 'beta beta')", ck);
+            for (int ck = 1; ck <= 10; ck++)
+                execute("INSERT INTO %s (pk, ck, title, body) VALUES (2, ?, 'alpha alpha', 'beta beta')", ck);
+
+            withFlushWaitingForWrites(() -> {
+                execute("INSERT INTO %s (pk, ck, title, body) VALUES (1, 999, 'gamma', 'delta')");
+                execute("INSERT INTO %s (pk, ck, body) VALUES (1, 500, 'beta beta')");
+                execute("DELETE FROM %s WHERE pk = 1 AND ck = 501");
+                execute("DELETE FROM %s WHERE pk = 1 AND ck >= 502 AND ck <= 505");
+                execute("DELETE FROM %s WHERE pk = 2");
+                assertTwoDirtyMemtables();
+
+                long readsBefore = partitionReads();
+                List<String> top = pkCkRows(execute("SELECT pk, ck FROM %s ORDER BY (title ^ 3.0, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 10"));
+                long reads = partitionReads() - readsBefore;
+
+                assertThat(top).as(memtable).hasSize(10);
+                assertThat(top.get(0)).as(memtable).isEqualTo("1:500");
+                assertThat(top).as(memtable).doesNotContain("1:501", "1:502", "1:503", "1:504", "1:505");
+                assertThat(top).as(memtable).allMatch(row -> row.startsWith("1:"));
+                assertThat(reads).as(memtable).isBetween(1L, 40L);
+            });
+        }
+    }
+
+    /**
+     * Verifies a query with a word that matches more memtable rows than the cap reads the matching rows while there are
+     * two memtables, with the same results.
+     */
+    @Test
+    public void testCommonWordOverCapInTwoMemtables() throws Throwable
+    {
+        try (WithProperties props = new WithProperties().set(CassandraRelevantProperties.SAI_MAX_FILTER_THEN_SORT_KEYS, 1024))
+        {
+            createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text) WITH allow_multi_column_bm25 = true");
+            disableCompaction();
+            createTitleAndBodyIndexes();
+            for (int k = 100; k < 1200; k++)
+                execute("INSERT INTO %s (k, title, body) VALUES (?, 'common filler one', 'filler one two')", k);
+            execute("INSERT INTO %s (k, title) VALUES (1, 'common common')");
+            execute("INSERT INTO %s (k, title, body) VALUES (2, 'common common', 'filler one two')");
+            execute("INSERT INTO %s (k, title) VALUES (3, 'common common common')");
+
+            withFlushWaitingForWrites(() -> {
+                execute("INSERT INTO %s (k, body) VALUES (1, 'common common')");
+                execute("DELETE FROM %s WHERE k = 3");
+                assertTwoDirtyMemtables();
+
+                long readsBefore = partitionReads();
+                assertThat(keysOf(execute("SELECT k FROM %s ORDER BY (title, body) BM25 OF 'common' LIMIT 2 " +
+                                          "WITH bm25_options = {'type': 'most_fields'}"))).containsExactly(1, 2);
+                assertThat(partitionReads() - readsBefore).isGreaterThan(1100L);
+            });
+        }
+    }
+
+    /**
+     * Verifies the best row is returned if another memtable gets a write to it while the query looks for rows that are in
+     * several memtables, or after that.
+     */
+    @Test
+    public void testWriteToOtherMemtableDuringQuery() throws Throwable
+    {
+        InvokePointBuilder betweenWords = InvokePointBuilder.newInvokePoint()
+                                                            .onClass(MultiColumnBM25Executor.class.getName())
+                                                            .onMethod("collectDividedWordAcrossSources")
+                                                            .atExit();
+        InvokePointBuilder beforeScoring = InvokePointBuilder.newInvokePoint()
+                                                             .onClass(MultiColumnBM25Executor.class.getName() + "$CompactMemtableIterator")
+                                                             .onMethod("fillInitialBatch")
+                                                             .atEntry();
+        for (String memtable : MEMTABLES)
+        {
+            for (InvokePointBuilder point : new InvokePointBuilder[]{ betweenWords, beforeScoring })
+            {
+                createTable("CREATE TABLE %s (k int PRIMARY KEY, other int, title text, body text) " +
+                            "WITH memtable = '" + memtable + "' AND allow_multi_column_bm25 = true");
+                disableCompaction();
+                createTitleAndBodyIndexes();
+                execute("INSERT INTO %s (k, title, body) VALUES (1, 'alpha filler', 'beta filler')");
+                execute("INSERT INTO %s (k, title, body) VALUES (2, 'alpha filler', 'gamma filler')");
+                for (int k = 10; k < 50; k++)
+                    execute("INSERT INTO %s (k, title, body) VALUES (?, 'gamma filler', 'beta filler')", k);
+
+                assertThat(keysWithWriteDuringQuery("SELECT k FROM %s ORDER BY (title, body) BM25 OF 'alpha beta' LIMIT 1 " +
+                                                    "WITH bm25_options = {'operator': 'OR'}", point, 1))
+                    .as(memtable).containsExactly(1);
+            }
+        }
+    }
+
+    /**
+     * Verifies a row that only a second batch of the memtable's rows has is returned if another memtable gets a write to
+     * it after the first batch.
+     */
+    @Test
+    public void testWriteToOtherMemtableBeforeRefill() throws Throwable
+    {
+        for (String memtable : MEMTABLES)
+        {
+            createTable("CREATE TABLE %s (k int PRIMARY KEY, keep int, other int, title text, body text) " +
+                        "WITH memtable = '" + memtable + "' AND allow_multi_column_bm25 = true");
+            disableCompaction();
+            createIndex("CREATE CUSTOM INDEX ON %s(keep) USING 'StorageAttachedIndex'");
+            createTitleAndBodyIndexes();
+            for (int k = 1; k <= 80; k++)
+                execute("INSERT INTO %s (k, keep, title, body) VALUES (?, 0, 'alpha alpha alpha alpha', 'beta beta')", k);
+            execute("INSERT INTO %s (k, keep, title, body) VALUES (100, 1, 'alpha filler', 'beta filler')");
+            for (int k = 200; k < 450; k++)
+                execute("INSERT INTO %s (k, keep, title, body) VALUES (?, 1, 'filler one two three', 'alpha beta filler one two three four')", k);
+
+            InvokePointBuilder afterFirstBatch = InvokePointBuilder.newInvokePoint()
+                                                                   .onClass(MultiColumnBM25Executor.class.getName() + "$CompactMemtableIterator")
+                                                                   .onMethod("fillInitialBatch")
+                                                                   .atExit();
+            List<Integer> keys = keysWithWriteDuringQuery("SELECT k FROM %s WHERE keep = 1 ORDER BY (title ^ 3.0, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 3",
+                                                          afterFirstBatch, 100);
+            assertThat(keys).as(memtable).hasSize(3);
+            assertThat(keys.get(0)).as(memtable).isEqualTo(100);
+        }
+    }
+
+    /**
+     * @return the results of a query that waits at the point until the second of two memtables has the row
+     */
+    private List<Integer> keysWithWriteDuringQuery(String cql, InvokePointBuilder point, int k) throws Throwable
+    {
+        List<Integer> keys = new ArrayList<>();
+        withFlushWaitingForWrites(() -> {
+            execute("INSERT INTO %s (k, title, body) VALUES (999, 'gamma', 'gamma')");
+            assertTwoDirtyMemtables();
+            Injections.Hold hold = Injections.newHold("multi_column_bm25").add(point).build();
+            Injections.inject(hold);
+            CompletableFuture<UntypedResultSet> results = CompletableFuture.supplyAsync(() -> execute(cql));
+            hold.awaitHeld();
+            execute("INSERT INTO %s (k, other) VALUES (?, 1)", k);
+            hold.release();
+            keys.addAll(keysOf(results.get(60, TimeUnit.SECONDS)));
+        });
+        return keys;
+    }
+
+    /**
+     * Runs the action while a flush waits for an earlier write, so that its writes go to a second memtable.
+     */
+    private void withFlushWaitingForWrites(CheckedFunction action) throws Throwable
+    {
+        Future<?> flush;
+        try (OpOrder.Group write = Keyspace.writeOrder.start())
+        {
+            flush = getCurrentColumnFamilyStore().forceFlush(ColumnFamilyStore.FlushReason.UNIT_TESTS);
+            action.apply();
+        }
+        FBUtilities.waitOnFuture(flush);
+    }
+
+    private void assertTwoDirtyMemtables()
+    {
+        int dirty = 0;
+        for (Memtable memtable : getCurrentColumnFamilyStore().getTracker().getView().getAllMemtables())
+        {
+            if (!memtable.isClean())
+                dirty++;
+        }
+        assertThat(dirty).isEqualTo(2);
+    }
+
+    private static List<String> pkCkRows(UntypedResultSet rs)
+    {
+        List<String> rows = new ArrayList<>();
+        for (UntypedResultSet.Row r : rs)
+            rows.add(r.getInt("pk") + ":" + r.getInt("ck"));
+        return rows;
     }
 
     private static List<Integer> keysOf(UntypedResultSet rs)

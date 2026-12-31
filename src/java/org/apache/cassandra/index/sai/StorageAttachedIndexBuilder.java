@@ -57,6 +57,7 @@ import org.slf4j.LoggerFactory;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
+import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.compaction.CompactionInterruptedException;
 import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
@@ -1238,6 +1239,18 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
                 checkStopRequested(indexDescriptor);
                 bytesProcessed = bytesBefore + position;
                 indexWriter.startPartition(key, 0L, 0L);
+            }
+
+            @Override
+            public void partitionLevelDeletion(DeletionTime deletionTime)
+            {
+                indexWriter.partitionLevelDeletion(deletionTime);
+            }
+
+            @Override
+            public void rangeTombstone()
+            {
+                indexWriter.rangeTombstone();
             }
 
             @Override

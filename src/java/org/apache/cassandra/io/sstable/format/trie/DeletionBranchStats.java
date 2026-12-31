@@ -31,6 +31,7 @@ final class DeletionBranchStats
     int tombstoneCount;
     int flags;
     long maxTimestamp = Long.MIN_VALUE;
+    boolean hasRangeTombstone;
 
     /// Adds the marker at `path`.
     void add(TrieTombstoneMarker marker, TriePathReconstructor path, boolean onReturnPath)
@@ -44,6 +45,7 @@ final class DeletionBranchStats
             || isOfPartition(marker.leftDeletion())
             || isOfPartition(marker.rightDeletion()))
             flags |= TrieMemtable.PARTITION_FLAG_HAS_PARTITION_OR_STATIC_DELETION;
+        hasRangeTombstone |= isOfRange(marker);
         addTimestamp(marker.leftDeletion());
         addTimestamp(marker.rightDeletion());
         addTimestamp(marker.pointDeletion());
@@ -60,6 +62,19 @@ final class DeletionBranchStats
     private static boolean isOfPartition(@Nullable TrieTombstoneMarker.Covering deletion)
     {
         return deletion != null && deletion.deletionKind() == TrieTombstoneMarker.Kind.PARTITION;
+    }
+
+    /// Whether the marker is of a range tombstone.
+    static boolean isOfRange(TrieTombstoneMarker marker)
+    {
+        return isOfRange(marker.leftDeletion())
+               || isOfRange(marker.rightDeletion())
+               || isOfRange(marker.pointDeletion());
+    }
+
+    private static boolean isOfRange(@Nullable TrieTombstoneMarker.Covering deletion)
+    {
+        return deletion != null && deletion.deletionKind() == TrieTombstoneMarker.Kind.RANGE;
     }
 
     private static boolean startsDeletionOfRowOrMore(TrieTombstoneMarker marker, boolean isRoot)

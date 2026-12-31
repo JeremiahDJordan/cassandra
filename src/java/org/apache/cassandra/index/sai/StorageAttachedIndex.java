@@ -2281,14 +2281,14 @@ public class StorageAttachedIndex implements AttachedIndex
         public void partitionDelete(DeletionTime deletionTime)
         {
             // Initialize the memtable index to ensure proper SAI views of the data
-            indexContext.initializeMemtableIndex(mt);
+            indexContext.initializeMemtableIndex(mt).markCoveringDeletion();
         }
 
         @Override
         public void rangeTombstone(RangeTombstone tombstone)
         {
             // Initialize the memtable index to ensure proper SAI views of the data
-            indexContext.initializeMemtableIndex(mt);
+            indexContext.initializeMemtableIndex(mt).markCoveringDeletion();
         }
 
         @Override

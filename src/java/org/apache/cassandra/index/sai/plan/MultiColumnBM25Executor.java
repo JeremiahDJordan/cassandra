@@ -26,6 +26,7 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.PriorityQueue;
@@ -194,6 +195,7 @@ public final class MultiColumnBM25Executor
                                                                                consistentView,
                                                                                query,
                                                                                prepared,
+                                                                               fieldTermDfs,
                                                                                orderer,
                                                                                mergeRange,
                                                                                queryContext,
@@ -277,6 +279,7 @@ public final class MultiColumnBM25Executor
                                                                                ColumnFamilyStore.ViewFragment consistentView,
                                                                                MultiColumnBM25Query query,
                                                                                MultiColumnBM25Query.Prepared prepared,
+                                                                               Map<ByteBuffer, Long>[] fieldTermDfs,
                                                                                Orderer orderer,
                                                                                AbstractBounds<PartitionPosition> mergeRange,
                                                                                QueryContext queryContext,
@@ -388,9 +391,10 @@ public final class MultiColumnBM25Executor
 
             int maxDividedCandidates = Math.max(1024, controller.maxFilterThenSortKeys());
             Map<PrimaryKey, RowAccumulator> dividedUpperBounds = new HashMap<>();
+            List<ExcludedJaSstable> excludedJaSstables = new ArrayList<>();
 
             // 1. Score clean Format JA SSTables directly via V10MultiColumnBm25Scorer, skipping excluded
-            //    rows before heap.offer and skipping live memtable deletions/tombstones on top-K hits.
+            //    rows before heap.offer and checking live memtable/shadowed-row rescore on top-K hits.
             for (int i = 0; i < jaFastSstables.size(); i++)
             {
                 SSTableReader sstable = jaFastSstables.get(i);
@@ -419,79 +423,97 @@ public final class MultiColumnBM25Executor
 
                 if (hasSharedExclusions)
                 {
-                    if (!collectSstableDividedUpperBounds(sstable,
-                                                          fieldIndexes,
-                                                          sharedSnapshot,
-                                                          query,
-                                                          prepared,
-                                                          mergeRange,
-                                                          queryContext,
-                                                          candidateSet,
-                                                          maxDividedCandidates,
-                                                          dividedUpperBounds))
-                    {
+                    ExcludedJaSstable excluded = prepareExcludedJaSstable(sstable, fieldIndexes, sharedSnapshot, prepared, mergeRange);
+                    if (excluded == null)
                         return null;
-                    }
+                    if (excluded.hasAnySegment())
+                        excludedJaSstables.add(excluded);
                 }
             }
 
-            // 2. Collect upper bounds for fallback (TTL-bearing or non-JA) SSTables per SSTable.
+            // 2. Prepare fallback (TTL-bearing or non-JA) SSTables and dirty compact memtable sources.
+            List<FallbackSstable> fallbackSources = new ArrayList<>(fallbackSstables.size());
             for (int i = 0; i < fallbackSstables.size(); i++)
             {
                 SSTableReader sstable = fallbackSstables.get(i);
                 SSTableIndex[] fieldIndexes = new SSTableIndex[fieldCount];
                 for (int f = 0; f < fieldCount; f++)
                     fieldIndexes[f] = indexBySstable[f].get(sstable);
-
-                if (!collectFallbackSstableUpperBounds(sstable,
-                                                       fieldIndexes,
-                                                       query,
-                                                       prepared,
-                                                       mergeRange,
-                                                       queryContext,
-                                                       candidateSet,
-                                                       maxDividedCandidates,
-                                                       dividedUpperBounds))
-                {
-                    return null;
-                }
+                fallbackSources.add(prepareFallbackSstable(fieldIndexes, prepared, mergeRange));
             }
 
-            // 3. Score dirty memtables directly from CompactTextMemtableIndex.
             Set<PrimaryKey> memtableSharedKeys = sharedSnapshot == null
                                                  ? Collections.emptySet()
                                                  : sharedSnapshot.memtableSharedKeys();
-            if (!dirtyMemtables.isEmpty())
+            List<DirtyMemtableSource> memtableSources = new ArrayList<>(dirtyMemtables.size());
+            for (int m = 0; m < dirtyMemtables.size(); m++)
             {
-                for (int m = 0; m < dirtyMemtables.size(); m++)
-                {
-                    Memtable memtable = dirtyMemtables.get(m);
-                    MemtableIndex[] fieldIndexes = memtableIndexesByField.get(memtable);
-                    if (!scoreCompactMemtable(controller,
-                                              cfs,
-                                              command,
-                                              memtable,
-                                              dirtyMemtables,
-                                              fieldIndexes,
-                                              sharedSnapshot,
-                                              memtableSharedKeys,
-                                              query,
-                                              prepared,
-                                              mergeRange,
-                                              queryContext,
-                                              softLimit,
-                                              sortedCandidates,
-                                              maxDividedCandidates,
-                                              cleanIterators,
-                                              dividedUpperBounds))
-                    {
-                        return null;
-                    }
-                }
+                Memtable memtable = dirtyMemtables.get(m);
+                DirtyMemtableSource source = prepareDirtyMemtableSource(memtable,
+                                                                        memtableIndexesByField.get(memtable),
+                                                                        sharedSnapshot,
+                                                                        query,
+                                                                        prepared,
+                                                                        mergeRange);
+                if (source != null)
+                    memtableSources.add(source);
+            }
+
+            // 3. Collect divided upper bounds word-outer, rarest-first, gating creation to pigeonhole seed words.
+            MemtableOverlap memtableOverlap = dirtyMemtables.size() > 1
+                                              ? new MemtableOverlap(dirtyMemtables, cfs.metadata().hasClustering(), maxDividedCandidates)
+                                              : null;
+            if (!collectDividedCandidates(excludedJaSstables,
+                                          fallbackSources,
+                                          memtableSources,
+                                          memtableOverlap,
+                                          sharedSnapshot,
+                                          memtableSharedKeys,
+                                          query,
+                                          prepared,
+                                          fieldTermDfs,
+                                          mergeRange,
+                                          queryContext,
+                                          sortedCandidates,
+                                          candidateSet,
+                                          maxDividedCandidates,
+                                          dividedUpperBounds))
+            {
+                return null;
+            }
+
+            // 4. Score clean rows of each dirty memtable directly from CompactTextMemtableIndex. A clean match has
+            //    a seed word, so step 3 has classified it.
+            Set<PrimaryKey> multiMemtableExcluded = memtableOverlap == null ? Collections.emptySet() : memtableOverlap.excluded;
+            for (int m = 0; m < memtableSources.size(); m++)
+            {
+                DirtyMemtableSource source = memtableSources.get(m);
+                CompactMemtableIterator iter = new CompactMemtableIterator(controller,
+                                                                           cfs,
+                                                                           command,
+                                                                           source.memtable,
+                                                                           source.compact,
+                                                                           source.visibleRowsByField,
+                                                                           source.termBytes,
+                                                                           source.startPart,
+                                                                           source.endPart,
+                                                                           memtableSharedKeys,
+                                                                           multiMemtableExcluded,
+                                                                           query,
+                                                                           prepared,
+                                                                           mergeRange,
+                                                                           queryContext,
+                                                                           softLimit,
+                                                                           sortedCandidates);
+                iter.fillInitialBatch();
+                if (iter.hasBufferedRows())
+                    cleanIterators.add(iter);
+                else
+                    FileUtils.closeQuietly(iter);
             }
 
             // Build upper-bound max-heap for divided/TTL rows that can reach minimumShouldMatch.
-            PriorityQueue<DividedCandidate> dividedHeap = buildDividedHeap(dividedUpperBounds, prepared);
+            PriorityQueue<DividedCandidate> dividedHeap = buildDividedHeap(dividedUpperBounds);
 
             CloseableIterator<PrimaryKeyWithSortKey> cleanMerged;
             if (cleanIterators.isEmpty())
@@ -760,7 +782,10 @@ public final class MultiColumnBM25Executor
                     docLengthsReaders[f] = ((V10LiteralIndexSearcher) seg.indexSearcher()).openDocLengthsReader();
                 }
 
-                if (hasSharedExclusions || !dirtyMemtables.isEmpty() || sstable.mayHaveTombstones())
+                boolean sstableNeedsTombstoneRescore = sstable.mayHaveTombstones()
+                                                       && (cfs.metadata().enforceStrictLiveness()
+                                                           || anyFieldSegmentMayHaveShadowedRows(activeSegs));
+                if (hasSharedExclusions || !dirtyMemtables.isEmpty() || sstableNeedsTombstoneRescore)
                 {
                     exclusion = new SstableRowExclusion(controller,
                                                         cfs,
@@ -769,6 +794,7 @@ public final class MultiColumnBM25Executor
                                                         sstable,
                                                         hasSharedExclusions ? sharedSnapshot : null,
                                                         dirtyMemtables,
+                                                        sstableNeedsTombstoneRescore,
                                                         query,
                                                         prepared,
                                                         executionController);
@@ -889,132 +915,94 @@ public final class MultiColumnBM25Executor
         return null;
     }
 
-    /**
-     * Intersects one Format JA SSTable's shared/excluded row IDs with query word postings via
-     * leapfrog advance to record tight per-word upper-bound parts for divided candidates.
-     * Returns {@code false} if the divided-candidate memory cap is exceeded.
-     */
-    private static boolean collectSstableDividedUpperBounds(SSTableReader sstable,
-                                                            SSTableIndex[] fieldIndexes,
-                                                            SaiSharedRows.QuerySnapshot sharedSnapshot,
-                                                            MultiColumnBM25Query query,
-                                                            MultiColumnBM25Query.Prepared prepared,
-                                                            AbstractBounds<PartitionPosition> mergeRange,
-                                                            QueryContext queryContext,
-                                                            @Nullable Set<PrimaryKey> candidateSet,
-                                                            int maxDividedCandidates,
-                                                            Map<PrimaryKey, RowAccumulator> dividedUpperBounds) throws IOException
+    private static boolean anyFieldSegmentMayHaveShadowedRows(Segment[] activeSegs)
     {
-        int fieldCount = fieldIndexes.length;
-
-        for (int f = 0; f < fieldCount; f++)
+        for (int f = 0; f < activeSegs.length; f++)
         {
-            SSTableIndex idx = fieldIndexes[f];
-            if (idx == null || !prepared.isFieldMatchable(f))
-                continue;
-            List<Segment> segs = idx.getSegments();
-            int wordCount = prepared.fieldWordCount(f);
-            for (int s = 0; s < segs.size(); s++)
-            {
-                Segment seg = segs.get(s);
-                if (!seg.intersects(mergeRange))
-                    continue;
-                long minRow = seg.metadata.minSSTableRowId;
-                long maxRow = seg.metadata.maxSSTableRowId;
-                long segOffset = seg.metadata.segmentRowIdOffset;
-                if (maxRow >= Integer.MAX_VALUE)
-                    return false;
-
-                // Quick probe to skip segments containing zero excluded rows.
-                try (SharedRows.RowList probe = sharedSnapshot.openExclusions(sstable))
-                {
-                    if (probe == null)
-                        return true;
-                    int firstEx = probe.firstFrom((int) minRow);
-                    if (firstEx == DocIdSetIterator.NO_MORE_DOCS || firstEx > maxRow)
-                        continue;
-                }
-
-                V10LiteralIndexSearcher searcher = (V10LiteralIndexSearcher) seg.indexSearcher();
-                try (PrimaryKeyMap pkm = seg.sstableContext.primaryKeyMapFactory().newPerSSTablePrimaryKeyMap();
-                     DocLengthsReader docLengths = searcher.openDocLengthsReader())
-                {
-                    for (int w = 0; w < wordCount; w++)
-                    {
-                        List<ByteBuffer> terms = query.terms(f, w);
-                        if (terms.isEmpty())
-                            continue;
-                        for (int t = 0; t < terms.size(); t++)
-                        {
-                            queryContext.checkpoint();
-                            try (PostingList pl = searcher.openBM25TermPostings(terms.get(t), queryContext);
-                                 SharedRows.RowList ex = sharedSnapshot.openExclusions(sstable))
-                            {
-                                if (pl == null || ex == null)
-                                    continue;
-                                int exRow = ex.firstFrom((int) minRow);
-                                int localHit = PostingList.END_OF_STREAM;
-                                boolean havePl = false;
-                                int steps = 0;
-                                while (exRow != DocIdSetIterator.NO_MORE_DOCS && exRow <= maxRow)
-                                {
-                                    queryContext.checkpointPeriodically(++steps);
-                                    if (!havePl || localHit + segOffset < exRow)
-                                    {
-                                        localHit = pl.advance((int) (exRow - segOffset));
-                                        if (localHit == PostingList.END_OF_STREAM)
-                                            break;
-                                        havePl = true;
-                                    }
-                                    long absHit = localHit + segOffset;
-                                    if (absHit > maxRow)
-                                        break;
-                                    if (absHit == exRow)
-                                    {
-                                        PrimaryKey pk = pkm.primaryKeyFromRowId(absHit);
-                                        if (mergeRange.contains(pk.partitionKey())
-                                            && (candidateSet == null || candidateSet.contains(pk)))
-                                        {
-                                            RowAccumulator accumulator = dividedRow(dividedUpperBounds, pk, prepared, maxDividedCandidates);
-                                            if (accumulator == null)
-                                                return false;
-                                            accumulator.add(f, w, pl.frequency(), docLengths.get(localHit));
-                                        }
-                                        havePl = false;
-                                        if (exRow >= maxRow)
-                                            break;
-                                        exRow = ex.firstFrom(exRow + 1);
-                                    }
-                                    else
-                                    {
-                                        // pl is already positioned at absHit (> exRow), so advance ex to absHit.
-                                        exRow = ex.firstFrom((int) absHit);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            Segment seg = activeSegs[f];
+            if (seg != null && !((V10LiteralIndexSearcher) seg.indexSearcher()).hasNoShadowedRows())
+                return true;
         }
-        return true;
+        return false;
+    }
+
+    private static final class ExcludedJaSstable
+    {
+        final SSTableReader sstable;
+        final List<Segment>[] fieldSegments;
+
+        ExcludedJaSstable(SSTableReader sstable, List<Segment>[] fieldSegments)
+        {
+            this.sstable = sstable;
+            this.fieldSegments = fieldSegments;
+        }
+
+        boolean hasAnySegment()
+        {
+            for (int f = 0; f < fieldSegments.length; f++)
+            {
+                if (!fieldSegments[f].isEmpty())
+                    return true;
+            }
+            return false;
+        }
+    }
+
+    private static final class FallbackSstable
+    {
+        final SSTableIndex[] fieldIndexes;
+        final boolean[] fieldAllV10;
+        final List<Segment>[] fieldSegments;
+
+        FallbackSstable(SSTableIndex[] fieldIndexes, boolean[] fieldAllV10, List<Segment>[] fieldSegments)
+        {
+            this.fieldIndexes = fieldIndexes;
+            this.fieldAllV10 = fieldAllV10;
+            this.fieldSegments = fieldSegments;
+        }
+    }
+
+    private static final class DirtyMemtableSource
+    {
+        final Memtable memtable;
+        final CompactTextMemtableIndex[] compact;
+        final int[][] visibleRowsByField;
+        final byte[][][][] termBytes;
+        final int startPart;
+        final int endPart;
+
+        DirtyMemtableSource(Memtable memtable,
+                            CompactTextMemtableIndex[] compact,
+                            int[][] visibleRowsByField,
+                            byte[][][][] termBytes,
+                            int startPart,
+                            int endPart)
+        {
+            this.memtable = memtable;
+            this.compact = compact;
+            this.visibleRowsByField = visibleRowsByField;
+            this.termBytes = termBytes;
+            this.startPart = startPart;
+            this.endPart = endPart;
+        }
     }
 
     /**
-     * Collects upper-bound candidates from a single TTL-bearing or non-JA SSTable so all clean
-     * non-TTL Format JA SSTables still run on {@link V10MultiColumnBm25Scorer}.
+     * Collects intersecting segments with at least one excluded row ID for one Format JA SSTable.
+     * Returns {@code null} if a segment row ID exceeds {@link Integer#MAX_VALUE}.
      */
-    private static boolean collectFallbackSstableUpperBounds(SSTableReader sstable,
-                                                             SSTableIndex[] fieldIndexes,
-                                                             MultiColumnBM25Query query,
-                                                             MultiColumnBM25Query.Prepared prepared,
-                                                             AbstractBounds<PartitionPosition> mergeRange,
-                                                             QueryContext queryContext,
-                                                             @Nullable Set<PrimaryKey> candidateSet,
-                                                             int maxDividedCandidates,
-                                                             Map<PrimaryKey, RowAccumulator> dividedUpperBounds) throws IOException
+    @Nullable
+    @SuppressWarnings("unchecked")
+    private static ExcludedJaSstable prepareExcludedJaSstable(SSTableReader sstable,
+                                                              SSTableIndex[] fieldIndexes,
+                                                              SaiSharedRows.QuerySnapshot sharedSnapshot,
+                                                              MultiColumnBM25Query.Prepared prepared,
+                                                              AbstractBounds<PartitionPosition> mergeRange) throws IOException
     {
         int fieldCount = fieldIndexes.length;
+        List<Segment>[] fieldSegments = new List[fieldCount];
+        for (int f = 0; f < fieldCount; f++)
+            fieldSegments[f] = Collections.emptyList();
 
         for (int f = 0; f < fieldCount; f++)
         {
@@ -1022,142 +1010,79 @@ public final class MultiColumnBM25Executor
             if (idx == null || !prepared.isFieldMatchable(f))
                 continue;
             List<Segment> segs = idx.getSegments();
-            int wordCount = prepared.fieldWordCount(f);
-            boolean allV10 = idx.getVersion().onOrAfter(Version.JA) && !idx.hasTruncatedTerms();
-            if (allV10)
+            List<Segment> active = null;
+            // The cursor only moves forward, and the segments of each field start again from the first rows.
+            try (SharedRows.RowList probe = sharedSnapshot.openExclusions(sstable))
             {
-                for (int s = 0; s < segs.size(); s++)
-                {
-                    Segment seg = segs.get(s);
-                    if (seg.intersects(mergeRange)
-                        && (seg.metadata.totalTermCount == INVALID_TOTAL_TERM_COUNT
-                            || !(seg.indexSearcher() instanceof V10LiteralIndexSearcher)
-                            || ((V10LiteralIndexSearcher) seg.indexSearcher()).hasTruncatedTerms()))
-                    {
-                        allV10 = false;
-                        break;
-                    }
-                }
-            }
-            if (allV10)
-            {
+                if (probe == null)
+                    break;
                 for (int s = 0; s < segs.size(); s++)
                 {
                     Segment seg = segs.get(s);
                     if (!seg.intersects(mergeRange))
                         continue;
-                    long segOffset = seg.metadata.segmentRowIdOffset;
-                    V10LiteralIndexSearcher searcher = (V10LiteralIndexSearcher) seg.indexSearcher();
-                    try (PrimaryKeyMap pkm = seg.sstableContext.primaryKeyMapFactory().newPerSSTablePrimaryKeyMap();
-                         DocLengthsReader docLengths = searcher.openDocLengthsReader())
-                    {
-                        for (int w = 0; w < wordCount; w++)
-                        {
-                            List<ByteBuffer> terms = query.terms(f, w);
-                            if (terms.isEmpty())
-                                continue;
-                            for (int t = 0; t < terms.size(); t++)
-                            {
-                                queryContext.checkpoint();
-                                try (PostingList pl = searcher.openBM25TermPostings(terms.get(t), queryContext))
-                                {
-                                    if (pl == null)
-                                        continue;
-                                    int steps = 0;
-                                    for (long localHit = pl.nextPosting(); localHit != PostingList.END_OF_STREAM; localHit = pl.nextPosting())
-                                    {
-                                        queryContext.checkpointPeriodically(++steps);
-                                        PrimaryKey pk = pkm.primaryKeyFromRowId(localHit + segOffset);
-                                        if (!mergeRange.contains(pk.partitionKey()))
-                                            continue;
-                                        if (candidateSet != null && !candidateSet.contains(pk))
-                                            continue;
-                                        RowAccumulator accumulator = dividedRow(dividedUpperBounds, pk, prepared, maxDividedCandidates);
-                                        if (accumulator == null)
-                                            return false;
-                                        accumulator.add(f, w, pl.frequency(), docLengths.get((int) localHit));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            else
-            {
-                IndexContext ctx = query.context(f);
-                for (int w = 0; w < wordCount; w++)
-                {
-                    List<ByteBuffer> terms = query.terms(f, w);
-                    if (terms.isEmpty())
+                    if (seg.metadata.maxSSTableRowId >= Integer.MAX_VALUE)
+                        return null;
+                    int firstEx = probe.firstFrom((int) seg.metadata.minSSTableRowId);
+                    if (firstEx == DocIdSetIterator.NO_MORE_DOCS || firstEx > seg.metadata.maxSSTableRowId)
                         continue;
-                    for (int t = 0; t < terms.size(); t++)
-                    {
-                        Expression expr = new Expression(ctx).add(Operator.ANALYZER_MATCHES, terms.get(t));
-                        try (KeyRangeIterator it = idx.search(expr, mergeRange, queryContext, false))
-                        {
-                            int steps = 0;
-                            while (it.hasNext())
-                            {
-                                queryContext.checkpointPeriodically(++steps);
-                                PrimaryKey pk = it.next();
-                                if (!mergeRange.contains(pk.partitionKey()))
-                                    continue;
-                                if (candidateSet != null && !candidateSet.contains(pk))
-                                    continue;
-                                RowAccumulator accumulator = dividedRow(dividedUpperBounds, pk, prepared, maxDividedCandidates);
-                                if (accumulator == null)
-                                    return false;
-                                accumulator.addUpperBound(f, w);
-                            }
-                        }
-                    }
+                    if (active == null)
+                        active = new ArrayList<>(segs.size());
+                    active.add(seg);
                 }
             }
+            if (active != null)
+                fieldSegments[f] = active;
         }
-        return true;
+        return new ExcludedJaSstable(sstable, fieldSegments);
     }
 
-    /**
-     * @return {@code null} if the row isn't among the divided ones yet and there are too many of them already
-     */
-    @Nullable
-    private static RowAccumulator dividedRow(Map<PrimaryKey, RowAccumulator> dividedUpperBounds,
-                                             PrimaryKey pk,
-                                             MultiColumnBM25Query.Prepared prepared,
-                                             int maxDividedCandidates)
+    @SuppressWarnings("unchecked")
+    private static FallbackSstable prepareFallbackSstable(SSTableIndex[] fieldIndexes,
+                                                          MultiColumnBM25Query.Prepared prepared,
+                                                          AbstractBounds<PartitionPosition> mergeRange)
     {
-        RowAccumulator accumulator = dividedUpperBounds.get(pk);
-        if (accumulator == null && dividedUpperBounds.size() < maxDividedCandidates)
+        int fieldCount = fieldIndexes.length;
+        boolean[] fieldAllV10 = new boolean[fieldCount];
+        List<Segment>[] fieldSegments = new List[fieldCount];
+        for (int f = 0; f < fieldCount; f++)
         {
-            accumulator = new RowAccumulator(prepared);
-            dividedUpperBounds.put(pk, accumulator);
+            SSTableIndex idx = fieldIndexes[f];
+            if (idx == null || !prepared.isFieldMatchable(f))
+            {
+                fieldSegments[f] = Collections.emptyList();
+                continue;
+            }
+            List<Segment> segs = idx.getSegments();
+            boolean allV10 = idx.getVersion().onOrAfter(Version.JA) && !idx.hasTruncatedTerms();
+            List<Segment> intersecting = new ArrayList<>(segs.size());
+            for (int s = 0; s < segs.size(); s++)
+            {
+                Segment seg = segs.get(s);
+                if (!seg.intersects(mergeRange))
+                    continue;
+                intersecting.add(seg);
+                if (allV10
+                    && (seg.metadata.totalTermCount == INVALID_TOTAL_TERM_COUNT
+                        || !(seg.indexSearcher() instanceof V10LiteralIndexSearcher)
+                        || ((V10LiteralIndexSearcher) seg.indexSearcher()).hasTruncatedTerms()))
+                {
+                    allV10 = false;
+                }
+            }
+            fieldAllV10[f] = allV10;
+            fieldSegments[f] = intersecting;
         }
-        return accumulator;
+        return new FallbackSstable(fieldIndexes, fieldAllV10, fieldSegments);
     }
 
-    /**
-     * Scores one dirty memtable directly from its {@link CompactTextMemtableIndex} shards. Rows
-     * shared with SSTables or other memtables are excluded from clean memtable emission and instead
-     * contribute their upper-bound word parts to {@code dividedUpperBounds}.
-     */
-    private static boolean scoreCompactMemtable(QueryController controller,
-                                                ColumnFamilyStore cfs,
-                                                ReadCommand command,
-                                                Memtable memtable,
-                                                List<Memtable> allDirtyMemtables,
-                                                MemtableIndex[] fieldIndexes,
-                                                @Nullable SaiSharedRows.QuerySnapshot sharedSnapshot,
-                                                Set<PrimaryKey> memtableSharedKeys,
-                                                MultiColumnBM25Query query,
-                                                MultiColumnBM25Query.Prepared prepared,
-                                                AbstractBounds<PartitionPosition> mergeRange,
-                                                QueryContext queryContext,
-                                                int softLimit,
-                                                @Nullable List<PrimaryKey> sortedAllowedKeys,
-                                                int maxDividedCandidates,
-                                                List<CloseableIterator<PrimaryKeyWithSortKey>> cleanOut,
-                                                Map<PrimaryKey, RowAccumulator> dividedUpperBounds)
+    @Nullable
+    private static DirtyMemtableSource prepareDirtyMemtableSource(Memtable memtable,
+                                                                  MemtableIndex[] fieldIndexes,
+                                                                  @Nullable SaiSharedRows.QuerySnapshot sharedSnapshot,
+                                                                  MultiColumnBM25Query query,
+                                                                  MultiColumnBM25Query.Prepared prepared,
+                                                                  AbstractBounds<PartitionPosition> mergeRange)
     {
         int fieldCount = fieldIndexes.length;
         CompactTextMemtableIndex[] compact = new CompactTextMemtableIndex[fieldCount];
@@ -1182,11 +1107,9 @@ public final class MultiColumnBM25Executor
             }
         }
         if (firstCompact == null)
-            return true;
+            return null;
 
         int[] partBounds = firstCompact.partRange(mergeRange);
-        int startPart = partBounds[0];
-        int endPart = partBounds[1];
         byte[][][][] termBytes = new byte[fieldCount][][][];
         for (int f = 0; f < fieldCount; f++)
         {
@@ -1199,111 +1122,640 @@ public final class MultiColumnBM25Executor
                     termBytes[f][w][t] = ByteBufferUtil.getArray(terms.get(t));
             }
         }
+        return new DirtyMemtableSource(memtable, compact, visibleRowsByField, termBytes, partBounds[0], partBounds[1]);
+    }
 
-        // Capture a single frozen exclusion set for keys shared with SSTables or other dirty memtables
-        // so the divided pass and clean pass partition the exact same key set.
-        boolean multiMemtable = allDirtyMemtables.size() > 1;
-        Set<PrimaryKey> excludedForClean = memtableSharedKeys;
-        Set<PrimaryKey> multiMemtableExcluded = null;
-        if (!memtableSharedKeys.isEmpty() || multiMemtable)
+    /**
+     * Collects upper-bound candidates for divided and fallback rows in rarest-word-first order across
+     * all sources, allowing new candidate creation only on the pigeonhole seed words. Returns {@code false}
+     * if there are more than {@code maxDividedCandidates} candidates or classified memtable rows, or a concurrent write made the classification of a row ambiguous.
+     */
+    private static boolean collectDividedCandidates(List<ExcludedJaSstable> excludedJaSstables,
+                                                    List<FallbackSstable> fallbackSources,
+                                                    List<DirtyMemtableSource> memtableSources,
+                                                    @Nullable MemtableOverlap memtableOverlap,
+                                                    @Nullable SaiSharedRows.QuerySnapshot sharedSnapshot,
+                                                    Set<PrimaryKey> memtableSharedKeys,
+                                                    MultiColumnBM25Query query,
+                                                    MultiColumnBM25Query.Prepared prepared,
+                                                    Map<ByteBuffer, Long>[] fieldTermDfs,
+                                                    AbstractBounds<PartitionPosition> mergeRange,
+                                                    QueryContext queryContext,
+                                                    @Nullable List<PrimaryKey> sortedAllowedKeys,
+                                                    @Nullable Set<PrimaryKey> candidateSet,
+                                                    int maxDividedCandidates,
+                                                    Map<PrimaryKey, RowAccumulator> dividedUpperBounds) throws IOException
+    {
+        boolean hasMemtableDivided = !memtableSources.isEmpty() && (!memtableSharedKeys.isEmpty() || memtableOverlap != null);
+        if (excludedJaSstables.isEmpty() && fallbackSources.isEmpty() && !hasMemtableDivided)
+            return true;
+
+        List<DirtyMemtableSource> dividedMemtables = hasMemtableDivided ? memtableSources : Collections.emptyList();
+        int fieldCount = query.fieldCount();
+
+        if (!prepared.isPerFieldMode())
         {
-            boolean[] overflow = new boolean[]{ false };
-            Set<PrimaryKey> localMulti = multiMemtable ? new HashSet<>() : null;
-            for (int p = startPart; p <= endPart && !overflow[0]; p++)
+            int wordCount = query.wordCount();
+            int minimum = prepared.minimumShouldMatch();
+            long[] wordDfs = new long[wordCount];
+            for (int w = 0; w < wordCount; w++)
             {
-                for (int f = 0; f < fieldCount && !overflow[0]; f++)
+                long df = 0L;
+                for (int f = 0; f < fieldCount; f++)
                 {
-                    CompactTextMemtableIndex idx = compact[f];
-                    if (idx == null || !prepared.isFieldMatchable(f))
-                        continue;
-                    int vis = visibleRowsByField[f][p];
-                    if (vis <= 0)
-                        continue;
-                    int wordCount = prepared.fieldWordCount(f);
-                    final int fieldIdx = f;
-                    for (int w = 0; w < wordCount && !overflow[0]; w++)
+                    List<ByteBuffer> terms = query.terms(f, w);
+                    Map<ByteBuffer, Long> dfs = fieldTermDfs[f];
+                    for (int t = 0; t < terms.size(); t++)
                     {
-                        final int wordIdx = w;
-                        byte[][] terms = termBytes[f][w];
-                        for (int t = 0; t < terms.length && !overflow[0]; t++)
+                        Long termDf = dfs.get(terms.get(t));
+                        if (termDf != null)
+                            df += termDf.longValue();
+                    }
+                }
+                wordDfs[w] = df;
+            }
+            int[] wordOrder = byAscendingEstimate(wordDfs);
+            int seedWords = wordCount - minimum + 1;
+            for (int ord = 0; ord < wordCount; ord++)
+            {
+                boolean createAllowed = ord < seedWords;
+                if (!createAllowed && dividedUpperBounds.isEmpty())
+                    break;
+                int w = wordOrder[ord];
+                if (!collectDividedWordAcrossSources(w,
+                                                     0,
+                                                     fieldCount,
+                                                     createAllowed,
+                                                     excludedJaSstables,
+                                                     fallbackSources,
+                                                     dividedMemtables,
+                                                     memtableOverlap,
+                                                     sharedSnapshot,
+                                                     memtableSharedKeys,
+                                                     query,
+                                                     prepared,
+                                                     mergeRange,
+                                                     queryContext,
+                                                     sortedAllowedKeys,
+                                                     candidateSet,
+                                                     maxDividedCandidates,
+                                                     dividedUpperBounds))
+                {
+                    return false;
+                }
+                int remainingWords = wordCount - 1 - ord;
+                if (ord >= seedWords && remainingWords > 0 && !dividedUpperBounds.isEmpty())
+                {
+                    int neededSoFar = minimum - remainingWords;
+                    Iterator<Map.Entry<PrimaryKey, RowAccumulator>> it = dividedUpperBounds.entrySet().iterator();
+                    while (it.hasNext())
+                    {
+                        if (it.next().getValue().matchedWordCount() < neededSoFar)
+                            it.remove();
+                    }
+                }
+            }
+            return true;
+        }
+
+        for (int f = 0; f < fieldCount; f++)
+        {
+            if (!prepared.isFieldMatchable(f))
+                continue;
+            int wordCount = prepared.fieldWordCount(f);
+            int minimum = prepared.fieldMinimumShouldMatch(f);
+            long[] wordDfs = new long[wordCount];
+            Map<ByteBuffer, Long> dfs = fieldTermDfs[f];
+            for (int w = 0; w < wordCount; w++)
+            {
+                long df = 0L;
+                List<ByteBuffer> terms = query.terms(f, w);
+                for (int t = 0; t < terms.size(); t++)
+                {
+                    Long termDf = dfs.get(terms.get(t));
+                    if (termDf != null)
+                        df += termDf.longValue();
+                }
+                wordDfs[w] = df;
+            }
+            int[] wordOrder = byAscendingEstimate(wordDfs);
+            int seedWords = wordCount - minimum + 1;
+            for (int ord = 0; ord < wordCount; ord++)
+            {
+                boolean createAllowed = ord < seedWords;
+                int remainingWordsBefore = wordCount - ord;
+                if (!createAllowed && !anyCandidateCanMatchField(dividedUpperBounds, f, minimum - remainingWordsBefore))
+                    break;
+                int w = wordOrder[ord];
+                if (!collectDividedWordAcrossSources(w,
+                                                     f,
+                                                     f + 1,
+                                                     createAllowed,
+                                                     excludedJaSstables,
+                                                     fallbackSources,
+                                                     dividedMemtables,
+                                                     memtableOverlap,
+                                                     sharedSnapshot,
+                                                     memtableSharedKeys,
+                                                     query,
+                                                     prepared,
+                                                     mergeRange,
+                                                     queryContext,
+                                                     sortedAllowedKeys,
+                                                     candidateSet,
+                                                     maxDividedCandidates,
+                                                     dividedUpperBounds))
+                {
+                    return false;
+                }
+                int remainingWordsAfter = wordCount - 1 - ord;
+                if (ord >= seedWords - 1 && !dividedUpperBounds.isEmpty())
+                {
+                    int neededSoFar = minimum - remainingWordsAfter;
+                    if (neededSoFar > 0)
+                    {
+                        Iterator<Map.Entry<PrimaryKey, RowAccumulator>> it = dividedUpperBounds.entrySet().iterator();
+                        while (it.hasNext())
                         {
-                            idx.forEachPartTermMatch(p, vis, queryContext, terms[t], mergeRange, sortedAllowedKeys, (pk, tf, docLen) -> {
-                                if (overflow[0])
-                                    return;
-                                boolean isShared = memtableSharedKeys.contains(pk);
-                                if (!isShared && multiMemtable && existsInOtherMemtable(pk, memtable, allDirtyMemtables))
-                                {
-                                    isShared = true;
-                                    localMulti.add(pk);
-                                }
-                                if (!isShared)
-                                    return;
-                                RowAccumulator accumulator = dividedRow(dividedUpperBounds, pk, prepared, maxDividedCandidates);
-                                if (accumulator == null)
-                                    overflow[0] = true;
-                                else
-                                    accumulator.add(fieldIdx, wordIdx, tf, docLen);
-                            });
+                            RowAccumulator acc = it.next().getValue();
+                            if (acc.matchedFieldWordCount(f) < neededSoFar && !acc.hasMatchedFieldBefore(f))
+                                it.remove();
                         }
                     }
                 }
             }
-            if (overflow[0])
-                return false;
-            if (localMulti != null && !localMulti.isEmpty())
-            {
-                if (memtableSharedKeys.isEmpty())
-                {
-                    excludedForClean = localMulti;
-                }
-                else
-                {
-                    multiMemtableExcluded = new HashSet<>(memtableSharedKeys.size() + localMulti.size());
-                    multiMemtableExcluded.addAll(memtableSharedKeys);
-                    multiMemtableExcluded.addAll(localMulti);
-                    excludedForClean = multiMemtableExcluded;
-                }
-            }
         }
-
-        CompactMemtableIterator iter = new CompactMemtableIterator(controller,
-                                                                   cfs,
-                                                                   command,
-                                                                   memtable,
-                                                                   compact,
-                                                                   visibleRowsByField,
-                                                                   termBytes,
-                                                                   startPart,
-                                                                   endPart,
-                                                                   excludedForClean,
-                                                                   query,
-                                                                   prepared,
-                                                                   mergeRange,
-                                                                   queryContext,
-                                                                   softLimit,
-                                                                   sortedAllowedKeys);
-        iter.fillInitialBatch();
-        if (iter.hasBufferedRows())
-            cleanOut.add(iter);
-        else
-            FileUtils.closeQuietly(iter);
         return true;
     }
 
-    private static boolean existsInOtherMemtable(PrimaryKey pk, Memtable self, List<Memtable> allDirtyMemtables)
+    private static boolean anyCandidateCanMatchField(Map<PrimaryKey, RowAccumulator> dividedUpperBounds,
+                                                     int fieldIndex,
+                                                     int neededSoFar)
     {
-        DecoratedKey dk = pk.partitionKey();
-        for (int i = 0; i < allDirtyMemtables.size(); i++)
+        if (dividedUpperBounds.isEmpty())
+            return false;
+        if (neededSoFar <= 0)
+            return true;
+        for (RowAccumulator acc : dividedUpperBounds.values())
         {
-            Memtable other = allDirtyMemtables.get(i);
-            if (other != self && other.getPartition(dk) != null)
+            if (acc.matchedFieldWordCount(fieldIndex) >= neededSoFar)
                 return true;
         }
         return false;
     }
 
-    private static PriorityQueue<DividedCandidate> buildDividedHeap(Map<PrimaryKey, RowAccumulator> dividedUpperBounds,
-                                                                    MultiColumnBM25Query.Prepared prepared)
+    private static boolean collectDividedWordAcrossSources(int wordIndex,
+                                                           int fromField,
+                                                           int toField,
+                                                           boolean createAllowed,
+                                                           List<ExcludedJaSstable> excludedJaSstables,
+                                                           List<FallbackSstable> fallbackSources,
+                                                           List<DirtyMemtableSource> dividedMemtables,
+                                                           @Nullable MemtableOverlap memtableOverlap,
+                                                           @Nullable SaiSharedRows.QuerySnapshot sharedSnapshot,
+                                                           Set<PrimaryKey> memtableSharedKeys,
+                                                           MultiColumnBM25Query query,
+                                                           MultiColumnBM25Query.Prepared prepared,
+                                                           AbstractBounds<PartitionPosition> mergeRange,
+                                                           QueryContext queryContext,
+                                                           @Nullable List<PrimaryKey> sortedAllowedKeys,
+                                                           @Nullable Set<PrimaryKey> candidateSet,
+                                                           int maxDividedCandidates,
+                                                           Map<PrimaryKey, RowAccumulator> dividedUpperBounds) throws IOException
+    {
+        boolean[] overflow = new boolean[]{ false };
+
+        for (int i = 0; i < excludedJaSstables.size(); i++)
+        {
+            if (!collectSstableDividedWord(excludedJaSstables.get(i),
+                                           wordIndex,
+                                           fromField,
+                                           toField,
+                                           createAllowed,
+                                           sharedSnapshot,
+                                           query,
+                                           prepared,
+                                           mergeRange,
+                                           queryContext,
+                                           candidateSet,
+                                           maxDividedCandidates,
+                                           dividedUpperBounds,
+                                           overflow))
+            {
+                return false;
+            }
+        }
+
+        for (int i = 0; i < fallbackSources.size(); i++)
+        {
+            if (!collectFallbackSstableWord(fallbackSources.get(i),
+                                            wordIndex,
+                                            fromField,
+                                            toField,
+                                            createAllowed,
+                                            query,
+                                            prepared,
+                                            mergeRange,
+                                            queryContext,
+                                            candidateSet,
+                                            maxDividedCandidates,
+                                            dividedUpperBounds,
+                                            overflow))
+            {
+                return false;
+            }
+        }
+
+        for (int m = 0; m < dividedMemtables.size(); m++)
+        {
+            if (!collectMemtableDividedWord(dividedMemtables.get(m),
+                                            memtableOverlap,
+                                            memtableSharedKeys,
+                                            wordIndex,
+                                            fromField,
+                                            toField,
+                                            createAllowed,
+                                            prepared,
+                                            mergeRange,
+                                            queryContext,
+                                            sortedAllowedKeys,
+                                            maxDividedCandidates,
+                                            dividedUpperBounds,
+                                            overflow))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Intersects one Format JA SSTable's excluded row IDs with postings of {@code wordIndex} via
+     * leapfrog advance, creating new entries only when {@code createAllowed} is true.
+     */
+    private static boolean collectSstableDividedWord(ExcludedJaSstable source,
+                                                     int wordIndex,
+                                                     int fromField,
+                                                     int toField,
+                                                     boolean createAllowed,
+                                                     SaiSharedRows.QuerySnapshot sharedSnapshot,
+                                                     MultiColumnBM25Query query,
+                                                     MultiColumnBM25Query.Prepared prepared,
+                                                     AbstractBounds<PartitionPosition> mergeRange,
+                                                     QueryContext queryContext,
+                                                     @Nullable Set<PrimaryKey> candidateSet,
+                                                     int maxDividedCandidates,
+                                                     Map<PrimaryKey, RowAccumulator> dividedUpperBounds,
+                                                     boolean[] overflow) throws IOException
+    {
+        for (int f = fromField; f < toField; f++)
+        {
+            List<Segment> segs = source.fieldSegments[f];
+            if (segs.isEmpty())
+                continue;
+            List<ByteBuffer> terms = query.terms(f, wordIndex);
+            if (terms.isEmpty())
+                continue;
+
+            for (int s = 0; s < segs.size(); s++)
+            {
+                Segment seg = segs.get(s);
+                long minRow = seg.metadata.minSSTableRowId;
+                long maxRow = seg.metadata.maxSSTableRowId;
+                long segOffset = seg.metadata.segmentRowIdOffset;
+                V10LiteralIndexSearcher searcher = (V10LiteralIndexSearcher) seg.indexSearcher();
+
+                for (int t = 0; t < terms.size(); t++)
+                {
+                    queryContext.checkpoint();
+                    try (PostingList pl = searcher.openBM25TermPostings(terms.get(t), queryContext);
+                         SharedRows.RowList ex = sharedSnapshot.openExclusions(source.sstable))
+                    {
+                        if (pl == null || ex == null)
+                            continue;
+                        int exRow = ex.firstFrom((int) minRow);
+                        if (exRow == DocIdSetIterator.NO_MORE_DOCS || exRow > maxRow)
+                            continue;
+
+                        try (PrimaryKeyMap pkm = seg.sstableContext.primaryKeyMapFactory().newPerSSTablePrimaryKeyMap();
+                             DocLengthsReader docLengths = searcher.openDocLengthsReader())
+                        {
+                            int localHit = PostingList.END_OF_STREAM;
+                            boolean havePl = false;
+                            int steps = 0;
+                            while (exRow != DocIdSetIterator.NO_MORE_DOCS && exRow <= maxRow)
+                            {
+                                queryContext.checkpointPeriodically(++steps);
+                                if (!havePl || localHit + segOffset < exRow)
+                                {
+                                    localHit = pl.advance((int) (exRow - segOffset));
+                                    if (localHit == PostingList.END_OF_STREAM)
+                                        break;
+                                    havePl = true;
+                                }
+                                long absHit = localHit + segOffset;
+                                if (absHit > maxRow)
+                                    break;
+                                if (absHit == exRow)
+                                {
+                                    PrimaryKey pk = pkm.primaryKeyFromRowId(absHit);
+                                    if (mergeRange.contains(pk.partitionKey())
+                                        && (candidateSet == null || candidateSet.contains(pk)))
+                                    {
+                                        RowAccumulator accumulator = dividedRow(dividedUpperBounds,
+                                                                                pk,
+                                                                                prepared,
+                                                                                maxDividedCandidates,
+                                                                                createAllowed,
+                                                                                overflow);
+                                        if (overflow[0])
+                                            return false;
+                                        if (accumulator != null)
+                                            accumulator.add(f, wordIndex, pl.frequency(), docLengths.get(localHit));
+                                    }
+                                    havePl = false;
+                                    if (exRow >= maxRow)
+                                        break;
+                                    exRow = ex.firstFrom(exRow + 1);
+                                }
+                                else
+                                {
+                                    // pl is already positioned at absHit (> exRow), so advance ex to absHit.
+                                    exRow = ex.firstFrom((int) absHit);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Collects upper-bound candidates for {@code wordIndex} from a TTL-bearing or non-JA SSTable.
+     */
+    private static boolean collectFallbackSstableWord(FallbackSstable source,
+                                                      int wordIndex,
+                                                      int fromField,
+                                                      int toField,
+                                                      boolean createAllowed,
+                                                      MultiColumnBM25Query query,
+                                                      MultiColumnBM25Query.Prepared prepared,
+                                                      AbstractBounds<PartitionPosition> mergeRange,
+                                                      QueryContext queryContext,
+                                                      @Nullable Set<PrimaryKey> candidateSet,
+                                                      int maxDividedCandidates,
+                                                      Map<PrimaryKey, RowAccumulator> dividedUpperBounds,
+                                                      boolean[] overflow) throws IOException
+    {
+        for (int f = fromField; f < toField; f++)
+        {
+            SSTableIndex idx = source.fieldIndexes[f];
+            if (idx == null || !prepared.isFieldMatchable(f))
+                continue;
+            List<ByteBuffer> terms = query.terms(f, wordIndex);
+            if (terms.isEmpty())
+                continue;
+
+            if (source.fieldAllV10[f])
+            {
+                List<Segment> segs = source.fieldSegments[f];
+                for (int s = 0; s < segs.size(); s++)
+                {
+                    Segment seg = segs.get(s);
+                    long segOffset = seg.metadata.segmentRowIdOffset;
+                    V10LiteralIndexSearcher searcher = (V10LiteralIndexSearcher) seg.indexSearcher();
+                    for (int t = 0; t < terms.size(); t++)
+                    {
+                        queryContext.checkpoint();
+                        try (PostingList pl = searcher.openBM25TermPostings(terms.get(t), queryContext))
+                        {
+                            if (pl == null)
+                                continue;
+                            try (PrimaryKeyMap pkm = seg.sstableContext.primaryKeyMapFactory().newPerSSTablePrimaryKeyMap();
+                                 DocLengthsReader docLengths = searcher.openDocLengthsReader())
+                            {
+                                int steps = 0;
+                                for (long localHit = pl.nextPosting(); localHit != PostingList.END_OF_STREAM; localHit = pl.nextPosting())
+                                {
+                                    queryContext.checkpointPeriodically(++steps);
+                                    PrimaryKey pk = pkm.primaryKeyFromRowId(localHit + segOffset);
+                                    if (!mergeRange.contains(pk.partitionKey()))
+                                        continue;
+                                    if (candidateSet != null && !candidateSet.contains(pk))
+                                        continue;
+                                    RowAccumulator accumulator = dividedRow(dividedUpperBounds,
+                                                                            pk,
+                                                                            prepared,
+                                                                            maxDividedCandidates,
+                                                                            createAllowed,
+                                                                            overflow);
+                                    if (overflow[0])
+                                        return false;
+                                    if (accumulator != null)
+                                        accumulator.add(f, wordIndex, pl.frequency(), docLengths.get((int) localHit));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            else
+            {
+                IndexContext ctx = query.context(f);
+                for (int t = 0; t < terms.size(); t++)
+                {
+                    Expression expr = new Expression(ctx).add(Operator.ANALYZER_MATCHES, terms.get(t));
+                    try (KeyRangeIterator it = idx.search(expr, mergeRange, queryContext, false))
+                    {
+                        int steps = 0;
+                        while (it.hasNext())
+                        {
+                            queryContext.checkpointPeriodically(++steps);
+                            PrimaryKey pk = it.next();
+                            if (!mergeRange.contains(pk.partitionKey()))
+                                continue;
+                            if (candidateSet != null && !candidateSet.contains(pk))
+                                continue;
+                            RowAccumulator accumulator = dividedRow(dividedUpperBounds,
+                                                                    pk,
+                                                                    prepared,
+                                                                    maxDividedCandidates,
+                                                                    createAllowed,
+                                                                    overflow);
+                            if (overflow[0])
+                                return false;
+                            if (accumulator != null)
+                                accumulator.addUpperBound(f, wordIndex);
+                        }
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    private static boolean collectMemtableDividedWord(DirtyMemtableSource source,
+                                                      @Nullable MemtableOverlap memtableOverlap,
+                                                      Set<PrimaryKey> memtableSharedKeys,
+                                                      int wordIndex,
+                                                      int fromField,
+                                                      int toField,
+                                                      boolean createAllowed,
+                                                      MultiColumnBM25Query.Prepared prepared,
+                                                      AbstractBounds<PartitionPosition> mergeRange,
+                                                      QueryContext queryContext,
+                                                      @Nullable List<PrimaryKey> sortedAllowedKeys,
+                                                      int maxDividedCandidates,
+                                                      Map<PrimaryKey, RowAccumulator> dividedUpperBounds,
+                                                      boolean[] overflow)
+    {
+        for (int p = source.startPart; p <= source.endPart && !overflow[0]; p++)
+        {
+            for (int f = fromField; f < toField && !overflow[0]; f++)
+            {
+                CompactTextMemtableIndex idx = source.compact[f];
+                if (idx == null || !prepared.isFieldMatchable(f))
+                    continue;
+                int vis = source.visibleRowsByField[f][p];
+                if (vis <= 0)
+                    continue;
+                final int fieldIdx = f;
+                byte[][] terms = source.termBytes[f][wordIndex];
+                for (int t = 0; t < terms.length && !overflow[0]; t++)
+                {
+                    idx.forEachPartTermMatch(p, vis, queryContext, terms[t], mergeRange, sortedAllowedKeys, (pk, tf, docLen) -> {
+                        if (overflow[0])
+                            return;
+                        RowAccumulator accumulator = dividedUpperBounds.get(pk);
+                        if (accumulator == null)
+                        {
+                            if (!createAllowed)
+                                return;
+                            boolean isShared = memtableSharedKeys.contains(pk)
+                                               || (memtableOverlap != null && memtableOverlap.isExcluded(pk, source.memtable, overflow));
+                            if (!isShared)
+                                return;
+                            accumulator = dividedRow(dividedUpperBounds, pk, prepared, maxDividedCandidates, true, overflow);
+                            if (accumulator == null)
+                                return;
+                        }
+                        accumulator.add(fieldIdx, wordIndex, tf, docLen);
+                    });
+                }
+            }
+        }
+        return !overflow[0];
+    }
+
+    /**
+     * @return the existing accumulator, a newly created one when {@code createAllowed} and under the cap,
+     *         or {@code null} when creation is disallowed or the cap is exceeded (setting {@code overflow[0]})
+     */
+    @Nullable
+    private static RowAccumulator dividedRow(Map<PrimaryKey, RowAccumulator> dividedUpperBounds,
+                                             PrimaryKey pk,
+                                             MultiColumnBM25Query.Prepared prepared,
+                                             int maxDividedCandidates,
+                                             boolean createAllowed,
+                                             boolean[] overflow)
+    {
+        RowAccumulator accumulator = dividedUpperBounds.get(pk);
+        if (accumulator != null)
+            return accumulator;
+        if (!createAllowed)
+            return null;
+        if (dividedUpperBounds.size() >= maxDividedCandidates)
+        {
+            overflow[0] = true;
+            return null;
+        }
+        accumulator = new RowAccumulator(prepared);
+        dividedUpperBounds.put(pk, accumulator);
+        return accumulator;
+    }
+
+    private static int[] byAscendingEstimate(long[] wordEst)
+    {
+        int[] wordOrder = new int[wordEst.length];
+        for (int w = 0; w < wordEst.length; w++)
+        {
+            int j = w - 1;
+            while (j >= 0 && wordEst[wordOrder[j]] > wordEst[w])
+            {
+                wordOrder[j + 1] = wordOrder[j];
+                j--;
+            }
+            wordOrder[j + 1] = w;
+        }
+        return wordOrder;
+    }
+
+    /**
+     * Which rows are in more than one dirty memtable. Each row is looked up once per query, so that a concurrent write
+     * can't move it between the divided and the clean rows.
+     */
+    private static final class MemtableOverlap
+    {
+        private final List<Memtable> dirtyMemtables;
+        private final boolean hasClustering;
+        private final int maxRows;
+        private final Map<PrimaryKey, Memtable> onlyMemtable = new HashMap<>();
+        final Set<PrimaryKey> excluded = new HashSet<>();
+
+        MemtableOverlap(List<Memtable> dirtyMemtables, boolean hasClustering, int maxRows)
+        {
+            this.dirtyMemtables = dirtyMemtables;
+            this.hasClustering = hasClustering;
+            this.maxRows = maxRows;
+        }
+
+        /**
+         * Sets {@code overflow[0]} if there are more than {@code maxRows} rows in only one memtable, or if the row was
+         * found in {@code self} only after another memtable was taken as the only one that has it.
+         */
+        boolean isExcluded(PrimaryKey pk, Memtable self, boolean[] overflow)
+        {
+            if (excluded.contains(pk))
+                return true;
+            Memtable only = onlyMemtable.get(pk);
+            if (only != null)
+            {
+                if (only != self)
+                    overflow[0] = true;
+                return false;
+            }
+            if (existsInOther(pk, self))
+            {
+                excluded.add(pk);
+                return true;
+            }
+            if (onlyMemtable.size() >= maxRows)
+                overflow[0] = true;
+            else
+                onlyMemtable.put(pk, self);
+            return false;
+        }
+
+        private boolean existsInOther(PrimaryKey pk, Memtable self)
+        {
+            DecoratedKey dk = pk.partitionKey();
+            Clustering<?> clustering = hasClustering ? pk.clustering() : Clustering.EMPTY;
+            for (int i = 0; i < dirtyMemtables.size(); i++)
+            {
+                Memtable other = dirtyMemtables.get(i);
+                if (other == self)
+                    continue;
+                Partition part = other.getPartition(dk);
+                if (part != null && (!part.partitionLevelDeletion().isLive() || part.getRow(clustering) != null))
+                    return true;
+            }
+            return false;
+        }
+    }
+
+    private static PriorityQueue<DividedCandidate> buildDividedHeap(Map<PrimaryKey, RowAccumulator> dividedUpperBounds)
     {
         PriorityQueue<DividedCandidate> heap = new PriorityQueue<>(Math.max(1, dividedUpperBounds.size()), DividedCandidate.BEST_FIRST);
         for (Map.Entry<PrimaryKey, RowAccumulator> entry : dividedUpperBounds.entrySet())
@@ -1410,7 +1862,7 @@ public final class MultiColumnBM25Executor
         private final boolean enforceStrictLiveness;
         private final boolean hasClustering;
         private final long sstableMaxTimestamp;
-        private final boolean sstableHasTombstones;
+        private final boolean sstableNeedsTombstoneRescore;
 
         @Nullable
         private SharedRows.RowList rowList;
@@ -1427,6 +1879,7 @@ public final class MultiColumnBM25Executor
                             SSTableReader sstable,
                             @Nullable SaiSharedRows.QuerySnapshot snapshot,
                             List<Memtable> dirtyMemtables,
+                            boolean sstableNeedsTombstoneRescore,
                             MultiColumnBM25Query query,
                             MultiColumnBM25Query.Prepared prepared,
                             @Nullable ReadExecutionController executionController)
@@ -1444,7 +1897,7 @@ public final class MultiColumnBM25Executor
             this.enforceStrictLiveness = cfs.metadata().enforceStrictLiveness();
             this.hasClustering = cfs.metadata().hasClustering();
             this.sstableMaxTimestamp = sstable.getMaxTimestamp();
-            this.sstableHasTombstones = sstable.mayHaveTombstones();
+            this.sstableNeedsTombstoneRescore = sstableNeedsTombstoneRescore;
             this.rowList = snapshot == null ? null : snapshot.openExclusions(sstable);
         }
 
@@ -1464,7 +1917,7 @@ public final class MultiColumnBM25Executor
         @Override
         public boolean hasPrimaryKeyCheck()
         {
-            return sstableHasTombstones || !dirtyMemtables.isEmpty();
+            return sstableNeedsTombstoneRescore || !dirtyMemtables.isEmpty();
         }
 
         @Override
@@ -1526,7 +1979,7 @@ public final class MultiColumnBM25Executor
 
             if (singleMemtableFullDelete && touchingMemtables == 1 && dirtyMemtables.size() == 1)
                 return Float.NaN;
-            if (!touched && !sstableHasTombstones)
+            if (!touched && !sstableNeedsTombstoneRescore)
                 return sstableScore;
 
             if (bm25Columns == null)
@@ -1578,6 +2031,7 @@ public final class MultiColumnBM25Executor
         private final int startPart;
         private final int endPart;
         private final Set<PrimaryKey> excludedKeys;
+        private final Set<PrimaryKey> multiMemtableExcluded;
         private final MultiColumnBM25Query query;
         private final MultiColumnBM25Query.Prepared prepared;
         private final AbstractBounds<PartitionPosition> mergeRange;
@@ -1610,6 +2064,7 @@ public final class MultiColumnBM25Executor
                                 int startPart,
                                 int endPart,
                                 Set<PrimaryKey> excludedKeys,
+                                Set<PrimaryKey> multiMemtableExcluded,
                                 MultiColumnBM25Query query,
                                 MultiColumnBM25Query.Prepared prepared,
                                 AbstractBounds<PartitionPosition> mergeRange,
@@ -1626,6 +2081,7 @@ public final class MultiColumnBM25Executor
             this.startPart = startPart;
             this.endPart = endPart;
             this.excludedKeys = excludedKeys;
+            this.multiMemtableExcluded = multiMemtableExcluded;
             this.query = query;
             this.prepared = prepared;
             this.mergeRange = mergeRange;
@@ -1743,7 +2199,7 @@ public final class MultiColumnBM25Executor
                             RowAccumulator accumulator = rows.get(pk);
                             if (accumulator == null)
                             {
-                                if (!canCreate || excludedKeys.contains(pk))
+                                if (!canCreate || isExcludedFromClean(pk))
                                     return;
                                 accumulator = new RowAccumulator(prepared);
                                 rows.put(pk, accumulator);
@@ -1755,20 +2211,9 @@ public final class MultiColumnBM25Executor
             }
         }
 
-        private static int[] byAscendingEstimate(long[] wordEst)
+        private boolean isExcludedFromClean(PrimaryKey pk)
         {
-            int[] wordOrder = new int[wordEst.length];
-            for (int w = 0; w < wordEst.length; w++)
-            {
-                int j = w - 1;
-                while (j >= 0 && wordEst[wordOrder[j]] > wordEst[w])
-                {
-                    wordOrder[j + 1] = wordOrder[j];
-                    j--;
-                }
-                wordOrder[j + 1] = w;
-            }
-            return wordOrder;
+            return excludedKeys.contains(pk) || multiMemtableExcluded.contains(pk);
         }
 
         private boolean offerCandidate(PrimaryKey pk, float score, PriorityQueue<ScoredPrimaryKey> heap, int batchK)

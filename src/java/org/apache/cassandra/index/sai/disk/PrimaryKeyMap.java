@@ -78,6 +78,14 @@ public interface PrimaryKeyMap extends Closeable
             return null;
         }
 
+        /**
+         * Whether per-SSTable metadata verified that the SSTable has no partition-level deletions or range tombstones.
+         */
+        default boolean hasNoCoveringDeletions()
+        {
+            return false;
+        }
+
         @Override
         default void close() throws IOException
         {

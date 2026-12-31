@@ -1218,6 +1218,40 @@ public class FormatJASegmentMergeTest extends SAITester
         return barrier;
     }
 
+    @Test
+    public void testDirectMergeDropsSkipListShadowedPostings() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, title text, body text, PRIMARY KEY (pk, ck)) " +
+                    "WITH memtable = 'skiplist' AND allow_multi_column_bm25 = true AND " + NO_COMPACTION);
+        createIndex("CREATE INDEX ON %s (title)" + ANALYZED);
+        createIndex("CREATE INDEX ON %s (body)" + ANALYZED);
+
+        long baseTs = System.currentTimeMillis() * 1000L;
+        // Dirty SkipListMemtable flush with partition deletion + partial overwrite and range tombstone + partial overwrite.
+        execute("INSERT INTO %s (pk, ck, title, body) VALUES (1, 1, 'ghost', 'init') USING TIMESTAMP ?", baseTs);
+        execute("DELETE FROM %s USING TIMESTAMP ? WHERE pk = 1", baseTs + 10L);
+        execute("INSERT INTO %s (pk, ck, body) VALUES (1, 1, 'live') USING TIMESTAMP ?", baseTs + 20L);
+
+        execute("INSERT INTO %s (pk, ck, title, body) VALUES (2, 1, 'ghost', 'init') USING TIMESTAMP ?", baseTs);
+        execute("DELETE FROM %s USING TIMESTAMP ? WHERE pk = 2 AND ck >= 1 AND ck <= 2", baseTs + 10L);
+        execute("INSERT INTO %s (pk, ck, body) VALUES (2, 1, 'live') USING TIMESTAMP ?", baseTs + 20L);
+
+        for (int i = 0; i < 40; i++)
+            execute("INSERT INTO %s (pk, ck, title, body) VALUES (10, ?, 'red shoe blue stone', 'sand tree river') USING TIMESTAMP ?", i, baseTs + 20L);
+        flush();
+
+        // Second clean SSTable so compaction merges segments via V10SegmentSources.
+        for (int i = 0; i < 40; i++)
+            execute("INSERT INTO %s (pk, ck, title, body) VALUES (20, ?, 'red shoe blue stone', 'sand tree river') USING TIMESTAMP ?", i, baseTs + 20L);
+        flush();
+
+        long analyzedCount = compactTable();
+        assertThat(analyzedCount).as("compaction must copy terms via V10SegmentSources").isZero();
+
+        assertThat(execute("SELECT pk, ck FROM %s ORDER BY (title ^ 3.0, body ^ 1.0) BM25 OF 'ghost' LIMIT 10")).isEmpty();
+        assertThat(execute("SELECT pk, ck FROM %s ORDER BY (title ^ 3.0, body ^ 1.0) BM25 OF 'live' LIMIT 10")).hasSize(2);
+    }
+
     private String writeTwoSSTables(String compaction) throws Throwable
     {
         createTable("CREATE TABLE %s (pk int PRIMARY KEY, body text) WITH " + compaction);

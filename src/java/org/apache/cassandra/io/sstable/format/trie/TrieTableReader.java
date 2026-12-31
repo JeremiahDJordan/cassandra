@@ -57,6 +57,8 @@ import org.apache.cassandra.db.rows.UnfilteredRowIterators;
 import org.apache.cassandra.db.rows.UnpackedCellsTrie;
 import org.apache.cassandra.db.rows.WrappingUnfilteredRowIterator;
 import org.apache.cassandra.db.transform.Transformation;
+import org.apache.cassandra.db.tries.BasicCursor;
+import org.apache.cassandra.db.tries.Cursor;
 import org.apache.cassandra.db.tries.DeletionAwareCursor;
 import org.apache.cassandra.db.tries.DeletionAwareTrie;
 import org.apache.cassandra.db.tries.Direction;
@@ -64,6 +66,7 @@ import org.apache.cassandra.db.tries.OnDiskCursor;
 import org.apache.cassandra.db.tries.OnDiskDeletionAwareTrie;
 import org.apache.cassandra.db.tries.OnDiskTrie;
 import org.apache.cassandra.db.tries.RangeCursor;
+import org.apache.cassandra.db.tries.RangeTrie;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.dht.Bounds;
 import org.apache.cassandra.dht.Range;
@@ -1270,6 +1273,9 @@ public class TrieTableReader extends SSTableReaderWithFilter
         /// Called after [#startPartition] and before any rows when the partition has a non-live partition-level deletion.
         default void partitionLevelDeletion(DeletionTime deletionTime) {}
 
+        /// Called after [#startPartition] when the partition has a range tombstone.
+        default void rangeTombstone() {}
+
         void row(Row row);
 
         /// Called with the row and its pre-encoded OSS50 clustering byte path.
@@ -1305,6 +1311,8 @@ public class TrieTableReader extends SSTableReaderWithFilter
                     DeletionTime partitionDeletion = TrieTombstoneMarker.applicableDeletionOrLiveAtRoot(packed);
                     if (!partitionDeletion.isLive())
                         consumer.partitionLevelDeletion(partitionDeletion);
+                    if (hasRangeTombstone(packed.deletionBranchAtRoot()))
+                        consumer.rangeTombstone();
                 }
                 ++partitionsGiven;
                 DeletionAwareTrie<Object, TrieTombstoneMarker> normalized = needsNormalization
@@ -1337,6 +1345,24 @@ public class TrieTableReader extends SSTableReaderWithFilter
             if (dfile.file().equals(e.file) || partitionsFile.file().equals(e.file))
                 throw corrupt(e);
             throw e;
+        }
+    }
+
+    private static boolean hasRangeTombstone(@Nullable RangeTrie<TrieTombstoneMarker> branch)
+    {
+        if (branch == null)
+            return false;
+        try (RangeCursor<TrieTombstoneMarker> cursor = branch.cursor(Direction.FORWARD))
+        {
+            long pos = cursor.getPositionAndAssertFresh();
+            while (!Cursor.isExhausted(pos))
+            {
+                TrieTombstoneMarker marker = BasicCursor.content(cursor, pos);
+                if (marker != null && DeletionBranchStats.isOfRange(marker))
+                    return true;
+                pos = cursor.advance();
+            }
+            return false;
         }
     }
 

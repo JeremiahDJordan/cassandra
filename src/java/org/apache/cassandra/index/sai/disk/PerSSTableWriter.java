@@ -64,6 +64,12 @@ public interface PerSSTableWriter
     default void startPartition(DecoratedKey decoratedKey, long position) throws IOException
     {}
 
+    /**
+     * Records that the SSTable contains a partition-level deletion or range tombstone.
+     */
+    default void recordCoveringDeletion()
+    {}
+
     void nextRow(PrimaryKey primaryKey) throws IOException;
 
     /**

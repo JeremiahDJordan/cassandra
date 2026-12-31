@@ -583,6 +583,19 @@ public class SSTableIndexWriter implements PerIndexWriter
         if (missingPresence && perIndexComponents.version() == Version.JA && !indexContext.isVector())
             V10PresentRows.discard(segments.get(0).componentMetadatas);
 
+        if (perIndexComponents.version() == Version.JA
+            && !indexContext.isVector()
+            && indexContext.getDefinition().isRegular()
+            && !indexContext.isNonFrozenCollection())
+        {
+            for (SegmentMetadata segment : segments)
+            {
+                SegmentMetadata.ComponentMetadata termsMeta = segment.componentMetadatas.getOptional(IndexComponentType.TERMS_DATA);
+                if (termsMeta != null)
+                    termsMeta.attributes.put(V10OnDiskFormat.NO_SHADOWED_ROWS, "1");
+            }
+        }
+
         // A scalar cell supplies at most one term. Empty, oversized, or prefix-truncated values cannot use exact counts.
         if (checkCount)
         {

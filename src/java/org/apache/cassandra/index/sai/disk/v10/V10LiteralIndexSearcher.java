@@ -130,6 +130,7 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
     private final boolean isRawLiteral;
     private final int truncatedPrefixBytes;
     private final boolean hasCompletePostings;
+    private final boolean noShadowedRows;
     private final SSTableReader sstable;
     @Nullable
     private final SegmentMetadata.ComponentMetadata docLengthsMeta;
@@ -168,6 +169,10 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
         this.hasCompletePostings = hasCompletePostings(indexContext, segmentMetadata)
                                    && !hasTruncatedTerms()
                                    && openedReader.meta().postingCount >= segmentMetadata.numRows;
+        SegmentMetadata.ComponentMetadata termsMeta = segmentMetadata.componentMetadatas.getOptional(IndexComponentType.TERMS_DATA);
+        this.noShadowedRows = termsMeta != null
+                              && termsMeta.attributes != null
+                              && "1".equals(termsMeta.attributes.get(V10OnDiskFormat.NO_SHADOWED_ROWS));
     }
 
     public boolean hasTruncatedTerms()
@@ -178,6 +183,11 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
     public boolean hasCompletePostings()
     {
         return hasCompletePostings;
+    }
+
+    public boolean hasNoShadowedRows()
+    {
+        return noShadowedRows;
     }
 
     /**

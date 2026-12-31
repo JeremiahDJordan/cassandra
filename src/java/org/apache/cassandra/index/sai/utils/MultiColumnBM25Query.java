@@ -961,6 +961,63 @@ public final class MultiColumnBM25Query
         }
 
         /**
+         * @return the number of distinct query words matched so far under per-word scoring modes
+         */
+        public int matchedWordCount()
+        {
+            int fieldCount = prepared.fieldCount();
+            int matchedWords = 0;
+            for (int w = 0; w < bestParts.length; w++)
+            {
+                boolean matched = bestParts[w] > 0.0f;
+                if (!matched && shareParts != null)
+                {
+                    int base = w * fieldCount;
+                    for (int f = 0; f < fieldCount; f++)
+                    {
+                        if (shareParts[base + f] > 0.0f)
+                        {
+                            matched = true;
+                            break;
+                        }
+                    }
+                }
+                if (matched)
+                    matchedWords++;
+            }
+            return matchedWords;
+        }
+
+        /**
+         * @return the number of distinct query words matched so far for {@code fieldIndex} under per-field scoring modes
+         */
+        public int matchedFieldWordCount(int fieldIndex)
+        {
+            int wordCount = prepared.fieldWordCount(fieldIndex);
+            int offset = prepared.fieldWordOffsets[fieldIndex];
+            int matchedWords = 0;
+            for (int w = 0; w < wordCount; w++)
+            {
+                if (bestParts[offset + w] > 0.0f)
+                    matchedWords++;
+            }
+            return matchedWords;
+        }
+
+        /**
+         * @return whether any field before {@code fieldLimit} already reached its {@code minimum_should_match}
+         */
+        public boolean hasMatchedFieldBefore(int fieldLimit)
+        {
+            for (int f = 0; f < fieldLimit; f++)
+            {
+                if (prepared.isFieldMatchable(f) && matchedFieldWordCount(f) >= prepared.fieldMinimumShouldMatch(f))
+                    return true;
+            }
+            return false;
+        }
+
+        /**
          * @return {@link Float#NaN} if the row doesn't satisfy the query's matching rules
          */
         public float score()

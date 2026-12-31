@@ -198,6 +198,7 @@ public class TrieTableWriter extends SSTableWriter
     private DataPosition activeFrameMark;
     private DeletionTime activePartitionDeletion = DeletionTime.LIVE;
     private RangeTombstoneMarker activeOpenMarker;
+    private boolean lastPartitionHadRangeTombstone;
     /// The rows of the partition being appended, for the observers. Null if there are none or the partition is too large.
     @Nullable
     private List<Row> activeObserverRows;
@@ -398,7 +399,7 @@ public class TrieTableWriter extends SSTableWriter
             liveStats.keyToNotify = null;
         }
         if (!observers.isEmpty() && !notifiesRowsAsWritten)
-            notifyObserversOfPrimaryKeys(key, trie, metadata);
+            notifyObserversOfPrimaryKeys(key, trie, metadata, lastPartitionHadRangeTombstone);
         clearActive();
     }
 
@@ -428,12 +429,17 @@ public class TrieTableWriter extends SSTableWriter
         isNumberedAsTrie = true;
     }
 
-    private void notifyObserversOfPrimaryKeys(DecoratedKey key, DeletionAwareTrie<Object, TrieTombstoneMarker> partitionTrie, TableMetadata sourceMetadata)
+    private void notifyObserversOfPrimaryKeys(DecoratedKey key,
+                                              DeletionAwareTrie<Object, TrieTombstoneMarker> partitionTrie,
+                                              TableMetadata sourceMetadata,
+                                              boolean hadRangeTombstone)
     {
         DeletionTime partitionDeletion = partitionTrie.hasDeletionBranchAtRoot()
                                          ? TrieTombstoneMarker.applicableDeletionOrLiveAtRoot(partitionTrie)
                                          : DeletionTime.LIVE;
         notifyObserversOfPartition(key, 0, partitionDeletion);
+        if (hadRangeTombstone)
+            notifyObserversOfRangeTombstone();
         new TrieBackedPartition.RowWalker()
         {
             @Override
@@ -1073,9 +1079,10 @@ public class TrieTableWriter extends SSTableWriter
             DecoratedKey key = activeKey;
             long frameStart = activeFrameStart;
             long root = finishPartition(deletionBranch);
+            boolean hadRangeTombstone = lastPartitionHadRangeTombstone;
             clearActive();
             maybeCompleteEarlyOpen();
-            observeLater(key, frameStart, root);
+            observeLater(key, frameStart, root, hadRangeTombstone);
         }
         catch (IOException e)
         {
@@ -1097,6 +1104,7 @@ public class TrieTableWriter extends SSTableWriter
                 branchStats = collectDeletionBranchStats(cursor, writeMetadata.comparator);
             }
         }
+        lastPartitionHadRangeTombstone = branchStats.hasRangeTombstone;
         int columnDeletions = partitionWriter.columnDeletionCount();
         if (branch != null || columnDeletions > 0)
             liveStats.summary.addDeletions();
@@ -1264,7 +1272,7 @@ public class TrieTableWriter extends SSTableWriter
             contentSerDe.startPartition(key.getKey(), partitionData.encodingStats);
             long root = partitionWriter.writeRootOfCopy(partitionData);
             endFrame(key, frameStart, root, partitionData);
-            observeLater(key, frameStart, root);
+            observeLater(key, frameStart, root, partitionData.hasDeletionBranch());
         }
         catch (IOException e)
         {
@@ -1454,6 +1462,7 @@ public class TrieTableWriter extends SSTableWriter
         DeletionTime partitionDeletion = activePartitionDeletion;
         List<Row> observerRows = activeObserverRows;
         long root = finishPartition(null);
+        boolean hadRangeTombstone = lastPartitionHadRangeTombstone;
         clearActive();
         maybeCompleteEarlyOpen();
 
@@ -1463,12 +1472,14 @@ public class TrieTableWriter extends SSTableWriter
             if (observerRows != null)
             {
                 notifyObserversOfPartition(key, frameStart, partitionDeletion);
+                if (hadRangeTombstone)
+                    notifyObserversOfRangeTombstone();
                 for (Row row : observerRows)
                     notifyObservers(row);
             }
             else
             {
-                notifyObserversOfWrittenRows(Collections.singletonList(new WrittenPartition(key, frameStart, root)));
+                notifyObserversOfWrittenRows(Collections.singletonList(new WrittenPartition(key, frameStart, root, hadRangeTombstone)));
             }
         }
         return new TrieTableReader.TrieRowIndexEntry(frameStart);
@@ -1480,22 +1491,24 @@ public class TrieTableWriter extends SSTableWriter
         private final DecoratedKey key;
         private final long frameStart;
         private final long root;
+        private final boolean hadRangeTombstone;
 
-        private WrittenPartition(DecoratedKey key, long frameStart, long root)
+        private WrittenPartition(DecoratedKey key, long frameStart, long root, boolean hadRangeTombstone)
         {
             this.key = key;
             this.frameStart = frameStart;
             this.root = root;
+            this.hadRangeTombstone = hadRangeTombstone;
         }
     }
 
     /// Has the rows of a partition that is written given to the observers, with those of others once there is enough to read
     /// back.
-    private void observeLater(DecoratedKey key, long frameStart, long root)
+    private void observeLater(DecoratedKey key, long frameStart, long root, boolean hadRangeTombstone)
     {
         if (observers.isEmpty())
             return;
-        unobservedPartitions.add(new WrittenPartition(key, frameStart, root));
+        unobservedPartitions.add(new WrittenPartition(key, frameStart, root, hadRangeTombstone));
         keepsFrame = false;
         if (dataWriter.position() - unobservedPartitions.get(0).frameStart >= MAX_HELD_ROWS_BYTES)
             notifyObserversOfWrittenPartitions();
@@ -1568,6 +1581,12 @@ public class TrieTableWriter extends SSTableWriter
         }
     }
 
+    private void notifyObserversOfRangeTombstone()
+    {
+        for (SSTableFlushObserver observer : observers)
+            observer.rangeTombstone();
+    }
+
     private void clearUnobservedData()
     {
         unobservedData.clear();
@@ -1627,6 +1646,8 @@ public class TrieTableWriter extends SSTableWriter
                                              ? TrieTombstoneMarker.applicableDeletionOrLiveAtRoot(partitionTrie)
                                              : DeletionTime.LIVE;
             notifyObserversOfPartition(partition.key, partition.frameStart, partitionDeletion);
+            if (partition.hadRangeTombstone)
+                notifyObserversOfRangeTombstone();
             new TrieBackedPartition.RowWalker()
             {
                 @Override

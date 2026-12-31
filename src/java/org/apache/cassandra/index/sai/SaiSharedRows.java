@@ -108,6 +108,7 @@ public final class SaiSharedRows implements Closeable
         private final int rowCount;
         private final long firstToken;
         private final long lastToken;
+        private final boolean mayHaveCoveringDeletions;
         private final AtomicInteger refCount = new AtomicInteger(1);
         private volatile boolean removed;
 
@@ -123,12 +124,17 @@ public final class SaiSharedRows implements Closeable
             this.rowCount = count >= Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) count;
             this.firstToken = sstable.getFirst().getToken().getLongValue();
             this.lastToken = sstable.getLast().getToken().getLongValue();
+            boolean noCovering = retainedContext.primaryKeyMapFactory().hasNoCoveringDeletions()
+                                 || (!sstable.metadata().hasClustering()
+                                     && !retainedContext.usedPerSSTableComponents().version().isApache()
+                                     && !sstable.getSSTableMetadata().hasPartitionLevelDeletions);
+            this.mayHaveCoveringDeletions = sstable.mayHaveTombstones() && !noCovering;
             long checksum = 1125899906842597L;
             checksum = 31L * checksum + sstable.getTotalRows();
             checksum = 31L * checksum + sstable.onDiskLength();
             checksum = 31L * checksum + firstToken;
             checksum = 31L * checksum + lastToken;
-            checksum = 31L * checksum + (sstable.mayHaveTombstones() ? 1L : 0L);
+            checksum = 31L * checksum + (mayHaveCoveringDeletions ? 1L : 0L);
             this.key = id + ' ' + Long.toHexString(checksum) + ' ' + buildId;
         }
 
@@ -234,9 +240,9 @@ public final class SaiSharedRows implements Closeable
         {
             if (rowCount == 0 && other.rowCount == 0)
                 return false;
-            if (rowCount == 0 && !sstable.mayHaveTombstones())
+            if (rowCount == 0 && !mayHaveCoveringDeletions)
                 return false;
-            if (other.rowCount == 0 && !other.sstable.mayHaveTombstones())
+            if (other.rowCount == 0 && !other.mayHaveCoveringDeletions)
                 return false;
             return firstToken <= other.lastToken
                    && other.firstToken <= lastToken
@@ -303,7 +309,7 @@ public final class SaiSharedRows implements Closeable
                     try (PrimaryKeyMap fewPkm = context.primaryKeyMapFactory().newPerSSTablePrimaryKeyMap();
                          PrimaryKeyMap manyPkm = other.context.primaryKeyMapFactory().newPerSSTablePrimaryKeyMap())
                     {
-                        boolean otherHasTombstones = otherSstable != null && otherSstable.mayHaveTombstones();
+                        boolean otherMayHaveCoveringDeletions = otherSstable != null && other.mayHaveCoveringDeletions;
                         for (int row = first; row < last; row++)
                         {
                             if ((row - first & ROWS_BETWEEN_CHECKS - 1) == 0)
@@ -321,7 +327,7 @@ public final class SaiSharedRows implements Closeable
                             {
                                 sink.add(row, (int) found);
                             }
-                            else if (otherHasTombstones && otherSstable.getPosition(dk, SSTableReader.Operator.EQ) >= 0L)
+                            else if (otherMayHaveCoveringDeletions && otherSstable.getPosition(dk, SSTableReader.Operator.EQ) >= 0L)
                             {
                                 sink.addFewOnly(row);
                             }
@@ -346,7 +352,7 @@ public final class SaiSharedRows implements Closeable
         @Override
         public boolean hasExtraComparisons(SstableSegment other)
         {
-            return sstable.mayHaveTombstones() && other.rowCount > 0;
+            return mayHaveCoveringDeletions && other.rowCount > 0;
         }
 
         @Override
@@ -356,7 +362,7 @@ public final class SaiSharedRows implements Closeable
                                   SearchLimit work,
                                   BooleanSupplier isOver) throws IOException
         {
-            if (!sstable.mayHaveTombstones() || other.rowCount == 0)
+            if (!mayHaveCoveringDeletions || other.rowCount == 0)
                 return;
             if (!tryRetain())
                 return;
@@ -731,7 +737,7 @@ public final class SaiSharedRows implements Closeable
             for (int s = 0; s < sstables.size(); s++)
             {
                 SstableSegment segment = sstables.get(s);
-                if (segment.rowCount == 0 && !segment.sstable.mayHaveTombstones())
+                if (segment.rowCount == 0 && !segment.mayHaveCoveringDeletions)
                     continue;
                 int[][] synced = synced(segment, visible);
                 if (first == null && isPending(synced, visible))
@@ -851,7 +857,7 @@ public final class SaiSharedRows implements Closeable
                     long row = pkm == null ? -1L : pkm.exactRowIdOrInvertedCeiling(pk);
                     if (row >= 0)
                         shared.add((int) row, seq++);
-                    else if (!sstable.mayHaveTombstones() || sstable.getPosition(dk, SSTableReader.Operator.EQ) < 0L)
+                    else if (!segment.mayHaveCoveringDeletions || sstable.getPosition(dk, SSTableReader.Operator.EQ) < 0L)
                         continue;
                     for (int k = 0; k < equalKeys.size(); k++)
                     {
