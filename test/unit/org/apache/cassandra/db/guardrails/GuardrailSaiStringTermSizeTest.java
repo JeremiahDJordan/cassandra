@@ -25,9 +25,12 @@ import java.util.Collections;
 import org.junit.Test;
 
 import org.apache.cassandra.config.DataStorageSpec;
+import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.db.marshal.PolygonType;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.service.ClientWarn;
 import org.apache.cassandra.transport.messages.ResultMessage;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static java.lang.String.format;
 import static java.nio.ByteBuffer.allocate;
@@ -247,6 +250,32 @@ public class GuardrailSaiStringTermSizeTest extends ValueThresholdTester
         // verify that the oversized term isn't written on initial index build
         assertEquals(((ResultMessage.Rows) execute("SELECT * FROM %s WHERE v = ?", oversizedTerm)).result.size(), 0);
         assertEquals(((ResultMessage.Rows) execute("SELECT * FROM %s WHERE v = ?", smallTerm)).result.size(), 1);
+    }
+
+    /**
+     * The terms of a polygon are small, however large it is.
+     */
+    @Test
+    public void testPolygon() throws Throwable
+    {
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
+        try
+        {
+            createTable("CREATE TABLE %s (k int PRIMARY KEY, v 'PolygonType')");
+            createIndex("CREATE CUSTOM INDEX ON %s (v) USING 'StorageAttachedIndex'");
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(mode);
+        }
+
+        StringBuilder corners = new StringBuilder();
+        for (int i = 0; i < 1000; i++)
+            corners.append(Math.cos(i * Math.PI / 500)).append(' ').append(Math.sin(i * Math.PI / 500)).append(", ");
+        ByteBuffer polygon = PolygonType.instance.fromString("POLYGON((" + corners + "1 0))");
+        assertTrue(polygon.remaining() > FAIL_THRESHOLD);
+        assertValid("INSERT INTO %s (k, v) VALUES (0, ?)", polygon);
     }
 
     @Test

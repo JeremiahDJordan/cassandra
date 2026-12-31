@@ -37,13 +37,19 @@ import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.PartitionPosition;
+import org.apache.cassandra.db.RegularAndStaticColumns;
+import org.apache.cassandra.db.Slices;
+import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.memtable.AbstractShardedMemtable;
 import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.db.memtable.ShardBoundaries;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.Row;
+import org.apache.cassandra.db.rows.Unfiltered;
+import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.dht.AbstractBounds;
+import org.apache.cassandra.dht.Bounds;
 import org.apache.cassandra.index.json.pattern.Words;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.QueryContext;
@@ -51,6 +57,7 @@ import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.v10.V10OnDiskFormat;
 import org.apache.cassandra.index.sai.analyzer.AbstractAnalyzer;
 import org.apache.cassandra.index.sai.disk.vector.AbstractMemtableIndex;
+import org.apache.cassandra.index.sai.geo.GeoOrder;
 import org.apache.cassandra.index.sai.iterators.KeyRangeConcatIterator;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIntersectionIterator;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
@@ -62,8 +69,10 @@ import org.apache.cassandra.index.sai.plan.Orderer;
 import org.apache.cassandra.index.sai.utils.BM25Utils;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithByteComparable;
+import org.apache.cassandra.index.sai.utils.PrimaryKeyWithDistance;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithSortKey;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
+import org.apache.cassandra.io.sstable.SSTableReadsListener;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.sensors.Context;
@@ -503,12 +512,23 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
         }
         else
         {
+            if (orderer.isGeo() && keyRange instanceof Bounds && keyRange.left instanceof DecoratedKey && keyRange.left.equals(keyRange.right))
+            {
+                // The index walks past the places of other partitions, about limit * indexed rows / rows of the partition
+                double maxRows = Math.sqrt((double) limit * rangeIndexes[startShard].indexedRows());
+                CloseableIterator<PrimaryKeyWithSortKey> rows = orderPartitionByDistance(queryContext, orderer.geoOrder(), (DecoratedKey) keyRange.left, maxRows);
+                if (rows != null)
+                    return List.of(rows);
+            }
+
             List<CloseableIterator<PrimaryKeyWithSortKey>> iterators = new ArrayList<>(endShard - startShard + 1);
             ColumnMetadata column = indexContext.getDefinition();
             for (int shard = startShard; shard <= endShard; ++shard)
             {
                 assert rangeIndexes[shard] != null;
-                if (rangeIndexes[shard].hasTruncatedTerms())
+                if (orderer.isGeo())
+                    iterators.add(rangeIndexes[shard].nearest(orderer.geoOrder(), slice == null ? null : slice.getGeoPredicate(), queryContext));
+                else if (rangeIndexes[shard].hasTruncatedTerms())
                     iterators.add(rangeIndexes[shard].orderBy(orderer, slice, keyRange, queryContext, limit,
                                                               pk -> readFullMemtableValue(queryContext, pk, column)));
                 else
@@ -568,6 +588,7 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
             case RANGE:
             case PREFIX:
             case AUTOMATON:
+            case GEO:
                 return estimateNumRowsMatchingRange(expression);
             default:
                 throw new IllegalArgumentException("Unsupported expression: " + expression);
@@ -638,6 +659,9 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
                     ByteBuffer sortKey = indexContext.sortKey(getCellForKey(queryContext, key));
                     if (sortKey == null)
                         return null;
+                    if (orderer.isGeo())
+                        return PrimaryKeyWithDistance.create(indexContext, memtable, key, orderer.geoOrder(), sortKey);
+
                     // We do two kinds of encoding... it'd be great to make this more straight forward, but this is what
                     // we have for now. I leave it to the reader to inspect the two methods to see the nuanced differences.
                     ByteComparable encoding = encode(TypeUtil.asIndexBytes(sortKey, validator));
@@ -645,6 +669,42 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
                 },
                 Runnables.doNothing()
             );
+    }
+
+    /**
+     * Orders the rows of a partition without the index, or returns null if it has more than the given number of rows.
+     */
+    @Nullable
+    private CloseableIterator<PrimaryKeyWithSortKey> orderPartitionByDistance(QueryContext queryContext, GeoOrder order, DecoratedKey partitionKey, double maxRows)
+    {
+        ColumnMetadata column = indexContext.getDefinition();
+        List<PrimaryKeyWithSortKey> keys = new ArrayList<>();
+        try (UnfilteredRowIterator rows = memtable.rowIterator(partitionKey, Slices.ALL, ColumnFilter.selection(RegularAndStaticColumns.of(column)), false, SSTableReadsListener.NOOP_LISTENER))
+        {
+            // null if the memtable doesn't have the partition
+            for (int count = 0; rows != null && rows.hasNext(); count++)
+            {
+                if (count > maxRows)
+                    return null;
+                queryContext.checkpointPeriodically(count);
+                Unfiltered unfiltered = rows.next();
+                if (!unfiltered.isRow())
+                    continue;
+                Row row = (Row) unfiltered;
+                Cell<?> cell = row.getCell(column);
+                if (cell == null)
+                    continue;
+                ByteBuffer point = indexContext.indexedValue(cell.buffer());
+                if (point == null)
+                    continue;
+                PrimaryKey primaryKey = indexContext.keyFactory().create(partitionKey, row.clustering());
+                PrimaryKeyWithSortKey key = PrimaryKeyWithDistance.create(indexContext, memtable, primaryKey, order, point);
+                if (key != null)
+                    keys.add(key);
+            }
+        }
+        keys.sort(Comparator.naturalOrder());
+        return CloseableIterator.wrap(keys.iterator());
     }
 
     private CloseableIterator<PrimaryKeyWithSortKey> orderByBM25(QueryContext queryContext,

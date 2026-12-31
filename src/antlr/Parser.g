@@ -485,6 +485,7 @@ orderByClause[List<Ordering.Raw> orderings]
         boolean normalized = false;
     }
     : ( K_NORMALIZED '(' c=cident ')' { normalized = true; }
+      | K_GEO_DISTANCE '(' g=cident ',' p=term ')' { expr = new Ordering.Raw.GeoDistance(g, p); }
       | '(' cols=bm25WeightedColumns ')' K_BM25 K_OF t=term { expr = new Ordering.Raw.MultiColumnBm25(cols, t); }
       | c=cident
         ( K_ANN K_OF t=term { expr = new Ordering.Raw.Ann(c, t); }
@@ -1887,14 +1888,14 @@ relation[WhereClause.Builder clauses]
           ( ':' t=term { $clauses.add(new SingleColumnRelation(name, Operator.NOT_ANALYZER_MATCHES, t)); }
           | p=patternRelation[name] { if (p != null) $clauses.add(p.negatedPattern()); }
           )
+        | g=geoRelation { $clauses.add(g.negated()); }
         )
       ')'
     | name=cident K_IS K_NULL { $clauses.add(new SingleColumnRelation(name, Operator.IS_NULL, Constants.NULL_LITERAL)); }
     | name=cident K_IS K_NOT K_NULL { $clauses.add(new SingleColumnRelation(name, Operator.IS_NOT, Constants.NULL_LITERAL)); }
     | K_TOKEN l=tupleOfIdentifiers type=relationType t=term
         { $clauses.add(new TokenRelation(l, type, t)); }
-    | K_GEO_DISTANCE '(' name=cident ',' point=term ')' type=relationType distance=term
-        { $clauses.add(new GeoDistanceRelation(name, point, type, distance)); }
+    | g=geoRelation { $clauses.add(g); }
     | name=cident K_IN marker=inMarker
         { $clauses.add(new SingleColumnRelation(name, Operator.IN, marker)); }
     | name=cident K_NOT K_IN marker=inMarker
@@ -1942,6 +1943,19 @@ relation[WhereClause.Builder clauses]
       | type=relationType tupleMarker=markerForTuple /* (a, b, c) >= ? */
           { $clauses.add(MultiColumnRelation.createNonInRelation(ids, type, tupleMarker)); }
       )
+    ;
+
+geoRelation returns [GeoRelation relation]
+    : K_GEO_DISTANCE '(' name=cident ',' point=term ')' type=relationType distance=term
+        { $relation = new GeoDistanceRelation(name, point, type, distance); }
+    | K_GEO_WITHIN '(' name=cident ',' polygon=term ')'
+        { $relation = new GeoConditionRelation(name, GeoRestriction.Kind.WITHIN_POLYGON, List.of(polygon)); }
+    | K_GEO_WITHIN_BOX '(' name=cident ',' southwest=term ',' northeast=term ')'
+        { $relation = new GeoConditionRelation(name, GeoRestriction.Kind.WITHIN_BOX, List.of(southwest, northeast)); }
+    | K_GEO_INTERSECTS '(' name=cident ',' polygon=term ')'
+        { $relation = new GeoConditionRelation(name, GeoRestriction.Kind.INTERSECTS, List.of(polygon)); }
+    | K_GEO_CONTAINS '(' name=cident ',' point=term ')'
+        { $relation = new GeoConditionRelation(name, GeoRestriction.Kind.CONTAINS, List.of(point)); }
     ;
 
 patternRelation[ColumnIdentifier name] returns [SingleColumnRelation r]
@@ -2217,5 +2231,9 @@ name_keyword returns [String str]
         | K_REGEX
         | K_RLIKE
         | K_FUZZY
+        | K_GEO_WITHIN
+        | K_GEO_WITHIN_BOX
+        | K_GEO_INTERSECTS
+        | K_GEO_CONTAINS
         ) { $str = $k.text.toLowerCase(Locale.US); }
     ;

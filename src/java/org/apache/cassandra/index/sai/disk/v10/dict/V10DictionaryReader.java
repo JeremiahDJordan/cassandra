@@ -32,6 +32,7 @@ import javax.annotation.concurrent.NotThreadSafe;
 
 import com.google.common.base.Preconditions;
 import io.netty.util.concurrent.FastThreadLocal;
+import org.agrona.collections.LongArrayList;
 import org.apache.cassandra.index.json.pattern.StringPattern;
 import org.apache.cassandra.index.json.pattern.Words;
 import org.apache.cassandra.index.sai.IndexContext;
@@ -44,11 +45,19 @@ import org.apache.cassandra.index.sai.disk.v1.postings.MergePostingList;
 import org.apache.cassandra.index.sai.disk.v10.V10RebuffererPageSource;
 import org.apache.cassandra.index.sai.disk.v10.postings.V10PostingList;
 import org.apache.cassandra.index.sai.disk.v10.postings.V10PostingsWriter;
+import org.apache.cassandra.index.sai.geo.GeoKeyRanges;
+import org.apache.cassandra.index.sai.geo.GeoNearest;
+import org.apache.cassandra.index.sai.geo.GeoOrder;
+import org.apache.cassandra.index.sai.geo.GeoPredicate;
 import org.apache.cassandra.index.sai.metrics.QueryEventListener;
 import org.apache.cassandra.index.sai.utils.AutomatonQueries;
 import org.apache.cassandra.index.sai.utils.RowIdWithByteComparable;
+import org.apache.cassandra.index.sai.utils.RowIdWithDistance;
 import org.apache.cassandra.io.util.FileHandle;
 import org.apache.cassandra.io.util.FileUtils;
+import org.apache.cassandra.io.util.LoadedPages;
+import org.apache.cassandra.io.util.PageAware;
+import org.apache.cassandra.io.util.Prefetches;
 import org.apache.cassandra.utils.AbstractIterator;
 import org.apache.cassandra.utils.ByteArrayUtil;
 import org.apache.cassandra.utils.CloseableIterator;
@@ -1184,6 +1193,103 @@ public final class V10DictionaryReader implements Closeable
         return collector.buildPostingList(postingsFile, positionsFile, expectedPositionsPath, context, null, listener.postingListEventListener());
     }
 
+    /**
+     * The rows of the keys in the given ranges of a segment with 8-byte keys, where {@code edge} accepts the keys of the
+     * ranges that aren't {@link GeoKeyRanges#isInside}.
+     */
+    public PostingList numericRangesMatch(GeoKeyRanges ranges,
+                                          LongPredicate edge,
+                                          QueryContext context,
+                                          LazyMergePostingList.Rows rows,
+                                          QueryEventListener.BKDIndexEventListener listener) throws IOException
+    {
+        RangeCollector collector = new RangeCollector(rows);
+        collectRanges(ranges, edge, context, collector);
+        listener.postingListsHit(collector.postingListCount());
+        return collector.buildPostingList(postingsFile, positionsFile, expectedPositionsPath, context, null, listener.postingListEventListener());
+    }
+
+    /** Counts the rows of {@link #numericRangesMatch}, when each row contributes at most one key. */
+    public long numericRangesCount(GeoKeyRanges ranges, LongPredicate edge, QueryContext context) throws IOException
+    {
+        CountCollector collector = new CountCollector();
+        collectRanges(ranges, edge, context, collector);
+        return collector.count;
+    }
+
+    private void collectRanges(GeoKeyRanges ranges, LongPredicate edge, QueryContext context, RangeVisitor collector) throws IOException
+    {
+        assert meta.fixedValueLength == Long.BYTES;
+        byte[] lower = new byte[Long.BYTES];
+        byte[] upper = new byte[Long.BYTES];
+        V10NumericLeafBlock.TermCursor terms = new V10NumericLeafBlock.TermCursor();
+        long[] startPositions;
+        long[] endPositions;
+        try (BlockPositions positions = new BlockPositions(context))
+        {
+            startPositions = positions.of(ranges.first());
+            endPositions = positions.of(ranges.last());
+        }
+
+        try (RangesAhead ahead = loadsAhead ? new RangesAhead(startPositions, endPositions, context.prefetches().part()) : null;
+             V10RebuffererPageSource source = new V10RebuffererPageSource(termsFile);
+             V10BlockCodec.BlockView view = new V10BlockCodec.BlockView())
+        {
+            V10PageCursor cursor = new V10PageCursor(source);
+            // several ranges can be in the same block
+            long loadedPos = -1;
+            for (int range = 0; range < ranges.size(); range++)
+            {
+                ByteArrayUtil.putLong(lower, 0, ranges.first(range));
+                ByteArrayUtil.putLong(upper, 0, ranges.last(range));
+                long startPos = startPositions[range];
+                long endPos = endPositions[range];
+                if (startPos > endPos)
+                    throw new CorruptIndexException("Unexpected order of the leaf blocks at " + startPos + " and " + endPos, termsPath);
+                long pos = startPos;
+                while (true)
+                {
+                    context.checkpoint();
+                    if (ahead != null)
+                        ahead.beforeRead(range, pos);
+                    boolean isStart = pos == startPos;
+                    boolean isEnd = pos == endPos;
+                    if (ranges.isInside(range) && !isStart && !isEnd)
+                    {
+                        V10BlockCodec.readSectionBOnly(cursor, pos, meta.blocksEnd, view);
+                        loadedPos = -1;
+                        collector.collectBlock(view, 0, view.entryCount, termsPath);
+                    }
+                    else
+                    {
+                        if (pos != loadedPos)
+                        {
+                            V10BlockCodec.readBlock(cursor, pos, meta.blocksEnd, meta.compression, view);
+                            loadedPos = pos;
+                        }
+                        int from = isStart
+                                   ? V10NumericLeafBlock.findLowerBound(view.secABuf, view.secAOff, view.secALen, view.entryCount,
+                                                                        meta.fixedValueLength, lower, 0, true, termsPath)
+                                   : 0;
+                        int to = isEnd
+                                 ? V10NumericLeafBlock.findUpperBound(view.secABuf, view.secAOff, view.secALen, view.entryCount,
+                                                                      meta.fixedValueLength, upper, 0, true, termsPath)
+                                 : view.entryCount;
+                        if (ranges.isInside(range))
+                            collector.collectBlock(view, from, to, termsPath);
+                        else if (from < to)
+                            collectAccepted(view, from, to, terms, edge, collector);
+                    }
+                    if (isEnd)
+                        break;
+                    pos = view.nextBlockStart;
+                    if (pos > endPos)
+                        throw new CorruptIndexException("Unexpected start of a leaf block: " + pos, termsPath);
+                }
+            }
+        }
+    }
+
     private void collectAccepted(V10BlockCodec.BlockView view, int from, int to, V10NumericLeafBlock.TermCursor terms,
                                  LongPredicate edge, RangeVisitor collector) throws IOException
     {
@@ -1200,6 +1306,470 @@ public final class V10DictionaryReader implements Closeable
             }
         }
         collector.collectBlock(view, acceptedFrom, to, termsPath);
+    }
+
+    /**
+     * Loads the blocks of key ranges into the chunk cache while the ones before them are read, as far as a search may
+     * load ahead.
+     */
+    private final class RangesAhead implements Closeable
+    {
+        private final long[] startPositions;
+        private final long[] endPositions;
+        private final long chunkSize = termsFile.rebuffererFactory().chunkSize();
+        private final Prefetches prefetches;
+        private final long available;
+        private int range;
+        private long nextPosition;
+
+        private RangesAhead(long[] startPositions, long[] endPositions, Prefetches prefetches)
+        {
+            this.startPositions = startPositions;
+            this.endPositions = endPositions;
+            this.prefetches = prefetches;
+            this.available = prefetches.available();
+        }
+
+        /**
+         * Called before a block is read, to load more if at least half of what is allowed is free.
+         */
+        private void beforeRead(int range, long position)
+        {
+            if (this.range == startPositions.length || prefetches.available() < available / 2)
+                return;
+
+            this.range = Math.max(this.range, range);
+            // the reader loads the chunk of its block itself
+            nextPosition = Math.max(nextPosition, (position & -chunkSize) + chunkSize);
+            while (this.range < startPositions.length)
+            {
+                long from = Math.max(nextPosition, startPositions[this.range]);
+                // the end of the last block isn't known, and most end in the page they start in
+                long to = Math.min(meta.blocksEnd, PageAware.pageLimit(endPositions[this.range]));
+                nextPosition = Math.max(nextPosition, prefetches.ask(termsFile, from, to));
+                if (nextPosition < to)
+                    break;
+                this.range++;
+            }
+            prefetches.start();
+        }
+
+        @Override
+        public void close()
+        {
+            prefetches.close();
+        }
+    }
+
+    /**
+     * Finds the leaf blocks of 8-byte keys. The keys of a range are in the blocks from that of its first key to that of
+     * its last key. Loads the pages of the trie that several keys need at the same time.
+     */
+    public final class BlockPositions implements Closeable
+    {
+        /** Key ranges up to this size on disk are read instead of divided. */
+        public static final int SMALL_KEY_RANGE_BYTES = 4096;
+
+        // the trie has fewer pages on the way to most keys, and the others are found without loading ahead
+        private static final int MAX_ROUNDS = 8;
+
+        private final QueryContext context;
+        private final long chunkSize = termsFile.rebuffererFactory().chunkSize();
+        @Nullable
+        private final LoadedPages pages = loadsAhead ? new LoadedPages(termsFile) : null;
+        private final V10RebuffererPageSource source = loadsAhead ? new V10RebuffererPageSource(termsFile, pages) : new V10RebuffererPageSource(termsFile);
+        private final V10PageCursor cursor = new V10PageCursor(source);
+        private final V10UpperTrie.BlockLocation location = new V10UpperTrie.BlockLocation();
+        private final byte[] keyBytes = new byte[Long.BYTES];
+        // made when more than one page isn't in the cache
+        @Nullable
+        private Prefetches prefetches;
+
+        public BlockPositions(QueryContext context)
+        {
+            this.context = context;
+        }
+
+        /**
+         * @param keys in order
+         * @return the position in the file of the block that has the key, if any has, for each of the keys
+         */
+        public long[] of(long[] keys) throws IOException
+        {
+            long[] positions = new long[keys.length];
+            if (!loadsAhead)
+            {
+                for (int i = 0; i < keys.length; i++)
+                {
+                    context.checkpoint();
+                    positions[i] = find(keys[i]);
+                }
+                return positions;
+            }
+
+            Arrays.fill(positions, -1);
+            for (int next = 0; next < keys.length; )
+                next = find(keys, positions, next);
+            return positions;
+        }
+
+        /**
+         * Finds the blocks of the keys from the given one on, of as many as their missing pages may be loaded for at once.
+         *
+         * @return the first key that is left
+         */
+        private int find(long[] keys, long[] positions, int from) throws IOException
+        {
+            int to = keys.length;
+            boolean isAnyMissing = true;
+            for (int round = 0; round < MAX_ROUNDS && isAnyMissing; round++)
+            {
+                LongArrayList missing = null;
+                pages.setWaiting(false);
+                for (int i = from; i < to; i++)
+                {
+                    context.checkpointPeriodically(i - from);
+                    if (positions[i] >= 0)
+                        continue;
+                    try
+                    {
+                        positions[i] = find(keys[i]);
+                    }
+                    catch (LoadedPages.NotLoadedException e)
+                    {
+                        long chunk = e.position & -chunkSize;
+                        if (missing == null)
+                            missing = new LongArrayList(); // this thread loads the first one
+                        else if (missing.getLong(missing.size() - 1) == chunk)
+                            continue;
+                        else if (!ask(chunk))
+                        {
+                            to = i;
+                            continue;
+                        }
+                        missing.addLong(chunk);
+                    }
+                }
+
+                pages.setWaiting(true);
+                isAnyMissing = missing != null;
+                context.checkpoint();
+                if (isAnyMissing && missing.size() > 1)
+                    prefetches.start();
+                for (int i = 0; isAnyMissing && i < missing.size(); i++)
+                {
+                    context.checkpoint();
+                    source.contiguousOffset(missing.getLong(i), 1);
+                }
+            }
+
+            for (int i = from; i < to; i++)
+            {
+                if (positions[i] >= 0)
+                    continue;
+                context.checkpoint();
+                positions[i] = find(keys[i]);
+            }
+            return to;
+        }
+
+        /**
+         * @return for each of the ranges, bounds included, whether its blocks are few enough to read it instead of
+         * dividing it
+         */
+        public boolean[] areSmall(long[] first, long[] last)
+        {
+            try
+            {
+                long[] firstBlocks = of(first);
+                long[] lastBlocks = of(last);
+                boolean[] small = new boolean[first.length];
+                for (int i = 0; i < small.length; i++)
+                    small[i] = lastBlocks[i] - firstBlocks[i] <= SMALL_KEY_RANGE_BYTES;
+                return small;
+            }
+            catch (IOException e)
+            {
+                throw new UncheckedIOException(e);
+            }
+        }
+
+        private boolean ask(long chunk)
+        {
+            if (prefetches == null)
+                prefetches = context.prefetches().part();
+            return prefetches.ask(termsFile, chunk, chunk + 1) > chunk;
+        }
+
+        private long find(long key) throws IOException
+        {
+            ByteArrayUtil.putLong(keyBytes, 0, key);
+            floorBlock(cursor, keyBytes, 0, Long.BYTES, location);
+            return meta.blocksStart + location.relOffset;
+        }
+
+        @Override
+        public void close()
+        {
+            source.close();
+            if (prefetches != null)
+                prefetches.close();
+        }
+    }
+
+    /**
+     * The rows of a segment of {@link org.apache.cassandra.index.sai.geo.GeoKeys} by their distance, those at the same
+     * distance in the order of their ids.
+     *
+     * @param slice what the places have to match too, or null
+     * @param accepted which rows to return, or null for all
+     * @param segmentRows those that the read selects, no others are returned
+     */
+    public CloseableIterator<RowIdWithDistance> nearest(GeoOrder order,
+                                                        @Nullable GeoPredicate slice,
+                                                        @Nullable BitSet accepted,
+                                                        LazyMergePostingList.Rows segmentRows,
+                                                        QueryContext context)
+    {
+        return new NearestIterator(order, slice, accepted, segmentRows, context);
+    }
+
+    private final class NearestIterator extends AbstractIterator<RowIdWithDistance> implements GeoNearest.Keys<EntryRows>
+    {
+        private final GeoOrder order;
+        @Nullable
+        private final BitSet accepted;
+        private final LazyMergePostingList.Rows segmentRows;
+        private final int firstRow;
+        private final int lastRow;
+        private final QueryContext context;
+        private final GeoNearest<EntryRows> places;
+        private final BlockPositions positions;
+        private final V10RebuffererPageSource source = new V10RebuffererPageSource(termsFile);
+        private final V10PageCursor cursor = new V10PageCursor(source);
+        private final V10BlockCodec.BlockView view = new V10BlockCodec.BlockView();
+        private final V10NumericLeafBlock.TermCursor terms = new V10NumericLeafBlock.TermCursor();
+        private final V10SectionB.BlockCursor entries = new V10SectionB.BlockCursor();
+        private final V10SectionB.EntryDescriptor entry = new V10SectionB.EntryDescriptor();
+        private long loadedPos = -1;
+        private PostingList rows = PostingList.EMPTY;
+        private double distance;
+        private int skipped;
+
+        private NearestIterator(GeoOrder order,
+                                @Nullable GeoPredicate slice,
+                                @Nullable BitSet accepted,
+                                LazyMergePostingList.Rows segmentRows,
+                                QueryContext context)
+        {
+            this.order = order;
+            this.accepted = accepted;
+            this.segmentRows = segmentRows;
+            this.firstRow = segmentRows.firstRow();
+            this.lastRow = segmentRows.lastRow();
+            this.context = context;
+            this.positions = new BlockPositions(context);
+            this.places = new GeoNearest<>(order, slice, this);
+        }
+
+        @Override
+        protected RowIdWithDistance computeNext()
+        {
+            try
+            {
+                while (true)
+                {
+                    int rowId = nextRow();
+                    if (rowId != PostingList.END_OF_STREAM)
+                        return new RowIdWithDistance(rowId, order, distance);
+
+                    FileUtils.closeQuietly(rows);
+                    rows = PostingList.EMPTY;
+                    if (!places.hasNext())
+                        return endOfData();
+
+                    GeoNearest.Place<EntryRows> place = places.next();
+                    distance = place.distance;
+                    rows = open(place.rows);
+                }
+            }
+            catch (IOException e)
+            {
+                throw new UncheckedIOException(e);
+            }
+        }
+
+        private int nextRow() throws IOException
+        {
+            int rowId = rows.nextPosting();
+            while (rowId != PostingList.END_OF_STREAM && !isSelected(rowId))
+            {
+                context.checkpointPeriodically(++skipped);
+                int next = Math.max(rowId, firstRow);
+                if (accepted != null && next <= lastRow)
+                    next = accepted.nextSetBit(next);
+                if (next > lastRow)
+                    return PostingList.END_OF_STREAM;
+                rowId = rows.advance(next);
+            }
+            return rowId;
+        }
+
+        private boolean isSelected(int rowId)
+        {
+            return rowId >= firstRow && rowId <= lastRow && (accepted == null || accepted.get(rowId));
+        }
+
+        private PostingList open(List<EntryRows> places) throws IOException
+        {
+            if (places.size() == 1)
+                return places.get(0).open(postingsFile, positionsFile, expectedPositionsPath);
+
+            RangeCollector collector = new RangeCollector(segmentRows);
+            for (EntryRows place : places)
+                place.collectInto(collector);
+            return collector.buildPostingList(postingsFile, positionsFile, expectedPositionsPath, context, null, null);
+        }
+
+        @Override
+        public boolean[] areSmall(long[] first, long[] last)
+        {
+            return positions.areSmall(first, last);
+        }
+
+        @Override
+        public void read(long first, long last, GeoNearest.Visitor<EntryRows> places)
+        {
+            byte[] bound = new byte[Long.BYTES];
+            byte[] key = new byte[Long.BYTES];
+            try
+            {
+                long[] blocks = positions.of(new long[]{ first, last });
+                long pos = blocks[0];
+                while (true)
+                {
+                    context.checkpoint();
+                    if (pos != loadedPos)
+                    {
+                        loadedPos = -1;
+                        V10BlockCodec.readBlock(cursor, pos, meta.blocksEnd, meta.compression, view);
+                        loadedPos = pos;
+                    }
+                    int from = 0;
+                    int to = view.entryCount;
+                    if (pos == blocks[0])
+                    {
+                        ByteArrayUtil.putLong(bound, 0, first);
+                        from = V10NumericLeafBlock.findLowerBound(view.secABuf, view.secAOff, view.secALen, view.entryCount,
+                                                                  meta.fixedValueLength, bound, 0, true, termsPath);
+                    }
+                    if (pos == blocks[1])
+                    {
+                        ByteArrayUtil.putLong(bound, 0, last);
+                        to = V10NumericLeafBlock.findUpperBound(view.secABuf, view.secAOff, view.secALen, view.entryCount,
+                                                                meta.fixedValueLength, bound, 0, true, termsPath);
+                    }
+                    if (from < to)
+                    {
+                        terms.reset(view.secABuf, view.secAOff, view.secALen, view.entryCount, meta.fixedValueLength, termsPath);
+                        entries.reset(view.secBBuf, view.secBOff, view.secBLen, view.entryCount, view.flags, termsPath);
+                    }
+                    for (int i = from; i < to; i++)
+                    {
+                        terms.decodeAt(i, key);
+                        entries.readEntry(i, entry);
+                        EntryRows rows = new EntryRows(this::isSelected);
+                        entry.collectInto(rows);
+                        if (rows.count > 0)
+                            places.visit(ByteArrayUtil.getLong(key, 0), rows);
+                    }
+                    if (pos == blocks[1])
+                        return;
+                    pos = view.nextBlockStart;
+                    if (pos > blocks[1])
+                        throw new CorruptIndexException("Unexpected start of a leaf block: " + pos, termsPath);
+                }
+            }
+            catch (IOException e)
+            {
+                throw new UncheckedIOException(e);
+            }
+        }
+
+        @Override
+        public void checkpoint()
+        {
+            context.checkpoint();
+        }
+
+        @Override
+        public void close()
+        {
+            FileUtils.closeQuietly(rows, view, source, positions);
+        }
+    }
+
+    /**
+     * The rows of an entry, kept until they are needed: their ids if they are in its block, otherwise where they are.
+     */
+    private static final class EntryRows implements V10SectionB.RowCollector
+    {
+        private final IntPredicate isSelected;
+        private int[] rowIds = EMPTY;
+        private int count;
+        private int dirLen;
+        private long blocksStart;
+        private long footerOffset;
+        private boolean isExternal;
+        private boolean hasFrequencies;
+        private boolean hasPositions;
+
+        private static final int[] EMPTY = new int[0];
+
+        private EntryRows(IntPredicate isSelected)
+        {
+            this.isSelected = isSelected;
+        }
+
+        @Override
+        public void addRowId(int rowId)
+        {
+            if (!isSelected.test(rowId))
+                return;
+            if (count == rowIds.length)
+                rowIds = Arrays.copyOf(rowIds, Math.max(1, 2 * count));
+            rowIds[count++] = rowId;
+        }
+
+        @Override
+        public void addExternalList(long blocksStart, long footerOffset, int totalCount, int dirLen,
+                                    boolean hasFrequencies, boolean hasPositions)
+        {
+            this.isExternal = true;
+            this.blocksStart = blocksStart;
+            this.footerOffset = footerOffset;
+            this.count = totalCount;
+            this.dirLen = dirLen;
+            this.hasFrequencies = hasFrequencies;
+            this.hasPositions = hasPositions;
+        }
+
+        private void collectInto(RangeCollector collector)
+        {
+            if (isExternal)
+                collector.addExternalList(blocksStart, footerOffset, count, dirLen, hasFrequencies, hasPositions);
+            else
+                for (int i = 0; i < count; i++)
+                    collector.addRowId(rowIds[i]);
+        }
+
+        private PostingList open(FileHandle postingsFile, @Nullable FileHandle positionsFile, String expectedPositionsPath) throws IOException
+        {
+            return isExternal
+                   ? V10PostingList.openExternal(postingsFile, positionsFile, expectedPositionsPath, blocksStart, footerOffset, count, dirLen,
+                                                 hasFrequencies, hasPositions, false, null)
+                   : V10PostingList.ofArray(rowIds, count);
+        }
     }
 
     private static boolean isEmptyRange(@Nullable byte[] lower, boolean lowerInclusive, @Nullable byte[] upper, boolean upperInclusive)

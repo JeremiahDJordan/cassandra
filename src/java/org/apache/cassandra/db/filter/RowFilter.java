@@ -104,6 +104,8 @@ import org.apache.cassandra.index.IndexRegistry;
 import org.apache.cassandra.index.json.text.TextQuery;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.analyzer.LuceneAnalyzer;
+import org.apache.cassandra.index.sai.geo.GeoPredicate;
+import org.apache.cassandra.index.sai.geo.GeoText;
 import org.apache.cassandra.index.sai.utils.GeoUtil;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.io.util.DataInputPlus;
@@ -286,7 +288,8 @@ public class RowFilter
     public Expression scalarOrdering()
     {
         for (Expression expression : root.expressions())
-            if (expression.isOrderingExpression() && expression.operator != Operator.ANN && expression.operator != Operator.BM25)
+            if (expression.isOrderingExpression() && expression.operator != Operator.ANN && expression.operator != Operator.BM25
+                && expression.operator != Operator.GEO_ORDER)
                 return expression;
         return null;
     }
@@ -1708,6 +1711,11 @@ public class RowFilter
             }
         }
 
+        public void addGeoExpression(ColumnMetadata def, GeoPredicate predicate, boolean isNegated)
+        {
+            add(new GeoExpression(def, predicate, isNegated));
+        }
+
         public void addCustomIndexExpression(TableMetadata metadata, IndexMetadata targetIndex, ByteBuffer value)
         {
             CustomExpression expression = CustomExpression.build(metadata, targetIndex, value);
@@ -2304,7 +2312,8 @@ public class RowFilter
                     return expressions;
 
                 Expression first = orderings.get(0);
-                if (!(first instanceof SimpleExpression) || first.operator == Operator.ANN || first.operator == Operator.BM25)
+                if (!(first instanceof SimpleExpression) || first.operator == Operator.ANN || first.operator == Operator.BM25
+                    || first.operator == Operator.GEO_ORDER)
                     return expressions;
                 List<Expression> tieBreakers = orderings.subList(1, orderings.size());
                 List<Expression> grouped = new ArrayList<>(expressions.size());
@@ -2581,7 +2590,7 @@ public class RowFilter
         // VECTOR
         protected enum Kind
         {
-            SIMPLE(0), MAP_COMPARISON(1), UNUSED1(2), CUSTOM(3), USER(4), VECTOR_RADIUS(100), MULTI_BM25(102);
+            SIMPLE(0), MAP_COMPARISON(1), UNUSED1(2), CUSTOM(3), USER(4), VECTOR_RADIUS(100), GEO(101), MULTI_BM25(102);
             private final int val;
             Kind(int v) { val = v; }
             public int getVal() { return val; }
@@ -2595,6 +2604,7 @@ public class RowFilter
                     case 3: return CUSTOM;
                     case 4: return USER;
                     case 100: return VECTOR_RADIUS;
+                    case 101: return GEO;
                     case 102: return MULTI_BM25;
                     default: throw new IllegalArgumentException("Unknown index expression kind: " + val);
                 }
@@ -2668,6 +2678,10 @@ public class RowFilter
 
             if (expression.kind() == Kind.MULTI_BM25)
                 return "ORDER BY BM25 on several columns";
+
+            if (expression.kind() == Kind.GEO)
+                return (operator == Operator.NOT_GEO ? "NOT " : "") + ((GeoExpression) expression).predicate.function()
+                       + (GeoText.isText(expression.column.type) ? " on a text column" : " on a geometric column");
 
             if (expression.kind() == Kind.MAP_COMPARISON)
             {
@@ -3087,6 +3101,9 @@ public class RowFilter
                         ByteBufferUtil.writeWithShortLength(gexpr.distance, out);
                         ByteBufferUtil.writeWithShortLength(gexpr.value, out);
                         break;
+                    case GEO:
+                        ByteBufferUtil.writeWithVIntLength(expression.value, out);
+                        break;
                     case MULTI_BM25:
                         MultiColumnBm25Expression mbm25 = (MultiColumnBm25Expression) expression;
                         ByteBufferUtil.writeWithShortLength(mbm25.value, out);
@@ -3152,6 +3169,11 @@ public class RowFilter
                         ByteBuffer distance = ByteBufferUtil.readWithShortLength(in);
                         ByteBuffer searchVector = ByteBufferUtil.readWithShortLength(in);
                         return new GeoDistanceExpression(column, searchVector, boundaryOperator, distance);
+                    case GEO:
+                        GeoExpression expression = new GeoExpression(column, GeoPredicate.deserialize(ByteBufferUtil.readWithVIntLength(in)), operator == Operator.NOT_GEO);
+                        if (operator != expression.operator())
+                            throw new IOException("Unexpected operator of a geo function: " + operator);
+                        return expression;
                     case MULTI_BM25:
                         if (operator != Operator.BM25)
                             throw new IOException("Unexpected operator of a multi-column BM25 expression: " + operator);
@@ -3223,6 +3245,9 @@ public class RowFilter
                         size += ByteBufferUtil.serializedSizeWithShortLength(geoDistanceRelation.distance)
                                 + ByteBufferUtil.serializedSizeWithShortLength(geoDistanceRelation.value)
                                 + geoDistanceRelation.distanceOperator.serializedSize();
+                        break;
+                    case GEO:
+                        size += ByteBufferUtil.serializedSizeWithVIntLength(expression.value);
                         break;
                     case MULTI_BM25:
                         MultiColumnBm25Expression mbm25 = (MultiColumnBm25Expression) expression;
@@ -4001,6 +4026,46 @@ public class RowFilter
         protected Kind kind()
         {
             return Kind.VECTOR_RADIUS;
+        }
+    }
+
+    /**
+     * A function of the place in a geometric column, such as GEO_WITHIN, or the distance the rows are ordered by.
+     */
+    public static final class GeoExpression extends Expression
+    {
+        private final GeoPredicate predicate;
+
+        private GeoExpression(ColumnMetadata column, GeoPredicate predicate, boolean isNegated)
+        {
+            super(column, predicate.order() != null ? Operator.GEO_ORDER : isNegated ? Operator.NOT_GEO : Operator.GEO, predicate.serialized());
+            this.predicate = predicate;
+        }
+
+        public GeoPredicate predicate()
+        {
+            return predicate;
+        }
+
+        @Override
+        public boolean isSatisfiedBy(TableMetadata metadata, DecoratedKey partitionKey, Row row, long nowInSec)
+        {
+            ByteBuffer foundValue = getValue(metadata, partitionKey, row, nowInSec);
+            boolean matches = foundValue != null && foundValue.hasRemaining() && predicate.matches(column.type, foundValue);
+            return matches != (operator == Operator.NOT_GEO);
+        }
+
+        @Override
+        public String toCQLString(Redaction redaction)
+        {
+            String condition = predicate.toCQLString(column.name, redaction);
+            return operator == Operator.NOT_GEO ? "NOT (" + condition + ')' : condition;
+        }
+
+        @Override
+        protected Kind kind()
+        {
+            return Kind.GEO;
         }
     }
 
