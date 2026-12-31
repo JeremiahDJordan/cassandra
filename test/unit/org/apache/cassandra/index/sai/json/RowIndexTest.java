@@ -2006,6 +2006,32 @@ public class RowIndexTest extends JsonIndexTester
     }
 
     /**
+     * One condition leaves few rows to read, and the other one, which was left out, rules out nearly all of these.
+     */
+    @Test
+    public void testSortWithCandidatesAndWideCondition() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, s int, a int, b int, d int)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        for (int id = 0; id < 20_000; id++)
+        {
+            execute("INSERT INTO %s (id, s, a, b) VALUES (?, ?, ?, ?)", id, id, id < 400 ? 1 : 0, id >= 397 ? 1 : 0);
+            if (id % 5000 == 4999)
+                flush();
+        }
+        for (int id = 0; id < 1000; id++)
+            execute("UPDATE %s SET d = 1 WHERE id = ?", id);
+        assertThat(count("{\"d\": 1}")).isEqualTo(1000);
+        DividedRows.minMatches = 450;
+        beforeAndAfterFlush(() -> {
+            long read = rowsRead();
+            assertRows(searchFew("{\"filter\": {\"a\": 1, \"b\": 1}, \"sort\": {\"s\": 1}}"), row(397), row(398), row(399));
+            assertThat(rowsRead() - read).isLessThan(50);
+        });
+    }
+
+    /**
      * Each first value has one row, and those that match come last. After the look-ups both walks leave out the others.
      */
     @Test
@@ -2025,6 +2051,35 @@ public class RowIndexTest extends JsonIndexTester
             long read = rowsRead();
             assertRows(searchFew("{\"filter\": {\"c\": 1}, \"sort\": {\"votes\": 1, \"created\": 1}}"), row(5800), row(5801), row(5802));
             assertThat(rowsRead() - read).isLessThan(100);
+        });
+    }
+
+    /**
+     * Each of the conditions matches half of the rows, and both together the last three. To find that out costs less than to look up all that match one of them.
+     */
+    @Test
+    public void testSortWithConditionsThatExcludeEachOther() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, votes int, created int, a int, b int)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        for (int id = 0; id < 6000; id++)
+        {
+            execute("INSERT INTO %s (id, votes, created, a, b) VALUES (?, ?, ?, ?, ?)", id, id, id, id % 2, id < 5994 ? 1 - id % 2 : 1);
+            if (id % 1000 == 999)
+                flush();
+        }
+        for (int id = 0; id < 6000; id++)
+            execute("UPDATE %s SET created = ? WHERE id = ?", -id, id);
+        assertThat(count("{\"a\": 1, \"b\": 1}")).isEqualTo(3);
+        DividedRows.minMatches = 50;
+        beforeAndAfterFlush(() -> {
+            for (String sort : new String[]{ "{\"votes\": 1}", "{\"votes\": 1, \"created\": 1}" })
+            {
+                long read = rowsRead();
+                assertRows(searchFew("{\"filter\": {\"a\": 1, \"b\": 1}, \"sort\": " + sort + '}'), row(5995), row(5997), row(5999));
+                assertThat(rowsRead() - read).as(sort).isLessThan(150);
+            }
         });
     }
 
