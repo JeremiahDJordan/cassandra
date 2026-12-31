@@ -58,6 +58,9 @@ public class CastFctsTest extends CQLTester
                                    "SELECT * FROM %s WHERE a = CAST (? AS INT)", 1, 2.0);
 
         assertInvalidMessage("a cannot be cast to boolean", "SELECT CAST(a AS boolean) FROM %s");
+        assertInvalidMessage("b cannot be cast to uuid", "SELECT a, CAST(b AS uuid) FROM %s");
+        assertInvalidMessage("now() cannot be cast to time", "SELECT CAST(now() AS time) FROM %s");
+        assertInvalidMessage("(int)1 cannot be cast to uuid", "SELECT CAST((int) 1 AS uuid) FROM %s");
     }
 
     @Test
