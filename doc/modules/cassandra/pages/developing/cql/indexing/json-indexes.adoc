@@ -1,0 +1,1267 @@
+= JSON indexes
+:description: Index and query JSON documents stored in text columns with CQL path conditions, OpenSearch queries, or Data API filters.
+
+A JSON index finds JSON documents stored in a regular `text` column by the values at their paths.
+You can query it with CQL path conditions, or pass a whole search as one JSON value to `expr()` in OpenSearch's language or the Data API's language.
+See <<conditions,operators>>, <<word-and-pattern-operators,word and pattern operators>>, <<index-options,index options>>, and <<limits,limits>> for quick reference.
+
+== Quick start
+
+Create a `books` table, add a JSON index on `doc`, and insert five rows.
+Every example on this page runs in order against this table.
+Use the `cqlsh` that comes with this server, because older versions refuse syntax such as `~1` and `^2`.
+
+[source,cql]
+----
+CREATE TABLE books (
+    id text PRIMARY KEY,
+    category text,
+    doc text,
+    embedding vector<float, 4>
+);
+
+CREATE CUSTOM INDEX books_by_doc ON books (doc)
+USING 'org.apache.cassandra.index.sai.json.JsonIndex'
+WITH OPTIONS = {'text_paths': 'title, summary'};
+
+INSERT INTO books (id, category, doc, embedding) VALUES (
+    'walk',
+    'guide',
+    '{"title": "River Walks", "summary": "Short walks by the river", "price": 18.5, "tags": ["walk", "river"], "inStock": true, "edition": {"year": 2025, "pages": 96}, "sizes": [38, 44], "attributes": {"cover": "soft"}, "place": {"lat": 52.3731, "lon": 4.8932}}',
+    [1.0, 0.0, 0.0, 0.0]
+);
+
+INSERT INTO books (id, category, doc, embedding) VALUES (
+    'night',
+    'fiction',
+    '{"title": "Night trains", "summary": "A river of light", "price": 25, "tags": "night", "inStock": false, "sale": null, "sizes": [36, 40], "place": {"type": "Point", "coordinates": [5.1214, 52.0907]}}',
+    [0.8, 0.6, 0.0, 0.0]
+);
+
+INSERT INTO books (id, category, doc, embedding) VALUES (
+    'maps',
+    'guide',
+    '{"title": "Maps", "price": "free", "tags": [], "a.b": 7, "a b": 1, "sale": 15, "place": {"type": "Point", "coordinates": [2.2945, 48.8584]}}',
+    [0.0, 1.0, 0.0, 0.0]
+);
+
+INSERT INTO books (id, category, doc, embedding) VALUES (
+    'odd',
+    'reference',
+    '{"price": 2, "tags": [null, "walk"], "Price": 1, "at": {"$date": 1700000000000}, "key": {"$uuid": "5b6962dd-3f90-4c93-8f61-eabfa4a803e2"}, "ref": {"$objectId": "507f1f77bcf86cd799439011"}}',
+    [0.0, 0.0, 1.0, 0.0]
+);
+
+INSERT INTO books (id, category, doc) VALUES (
+    'empty',
+    null,
+    '{}'
+);
+----
+
+Find up to ten books with the tag `walk` and a price under 20, ordered by price, in any of the three query forms:
+
+.CQL path conditions
+[source,cql]
+----
+SELECT id FROM books
+WHERE doc.tags = 'walk' AND doc.price < 20
+ORDER BY doc.price LIMIT 10;
+----
+
+.OpenSearch language in `expr()`
+[source,cql]
+----
+SELECT id FROM books
+WHERE expr(books_by_doc,
+    '{"query": {"bool": {"filter": [{"term": {"tags": "walk"}}, {"range": {"price": {"lt": 20}}}]}}, "sort": [{"price": "asc"}]}')
+LIMIT 10;
+----
+
+.Data API language in `expr()`
+[source,cql]
+----
+SELECT id FROM books
+WHERE expr(books_by_doc,
+    '{"filter": {"tags": "walk", "price": {"$lt": 20}}, "sort": {"price": 1}}')
+LIMIT 10;
+----
+
+All three queries return the same rows:
+
+[source,results]
+----
+ id
+------
+  odd
+ walk
+
+(2 rows)
+----
+
+CQL path conditions can combine with conditions on the full partition key, token ranges, or one `expr()` in a top-level `AND`.
+A query on a JSON index cannot combine document conditions with a condition on another regular column, even if that column has an index or `ALLOW FILTERING` is added.
+An `expr()` cannot appear inside `OR` or `NOT`.
+If several JSON indexes on the same column could find different words for the queried paths, a word search fails unless `included_indexes` names one index.
+See xref:cassandra:developing/cql/dml.adoc#index-hints[Index hints].
+
+== Paths, values, types, and markers
+
+=== Paths
+
+Write a document path as the column name followed by member names or bracketed steps.
+Paths work in `WHERE` and `ORDER BY`, not in the selection. Select the whole document column instead.
+Names after the column name keep their capital letters, whether or not they are quoted.
+Put double quotes or single-quoted brackets around names that contain a dot, a dash, a space, or another special character, or that start with a digit or an underscore, as in `doc."a.b"`, `doc."_code"`, or `doc['a b']`.
+
+Array positions must use non-negative integers in brackets starting at 0 without leading zeros, as in `doc.tags[0]` (writing `doc.tags.0` is an error).
+The path `doc.tags[0]` matches the same place as `doc.tags['0']`.
+
+Some paths are refused or not supported yet:
+
+* `doc._id` is refused because the partition key column has its own name in CQL. Use a condition on that key column instead.
+* Member names that begin with `$` are refused everywhere, in documents, CQL paths, index options, and both `expr()` languages.
+* Array wildcards such as `[*]` are not supported yet.
+* Whole-value conditions look through arrays only at the end of a path. A dotted path such as `doc.variants.color` does not match objects inside a `variants` array. Word searches on `text_paths` do look inside arrays of objects.
+
+[source,cql]
+----
+SELECT id FROM books WHERE doc.edition.year = 2025;
+-- walk
+SELECT id FROM books WHERE doc.Price = 1;
+-- odd
+SELECT id FROM books WHERE doc."a.b" = 7;
+-- maps
+SELECT id FROM books WHERE doc['a b'] = 1;
+-- maps
+SELECT id FROM books WHERE doc.tags[0] = 'walk';
+-- walk
+----
+
+=== Values, types, and bind markers
+
+Every path condition compares values strictly by type.
+Values are never coerced, so `doc.price = '18.5'` does not match the number `18.5`.
+
+Numbers hold 64-bit signed integers and double-precision floating-point values, and `0.0` equals `-0.0`.
+Numbers with more digits than a 64-bit integer or a `double` can hold are refused. Store longer numbers as text.
+`NaN` and infinite numbers are refused.
+
+Extended JSON `$date`, `$uuid`, and `$objectId` values are distinct types and do not equal strings.
+A `$date` takes whole milliseconds since 1970, as in `{"$date": 1762768800000}`. Text such as `2025-11-10T10:00:00Z` is refused there, and stays a string without `$date`.
+In CQL, write timestamps with a cast such as `(timestamp) 1700000000000`, and write UUIDs without quotes.
+
+A bind marker `?` needs a CQL type cast unless the operator implies `text`, `int`, or a geo type.
+Write casts such as `doc.price < (double) ?` or `doc.tags IN (list<text>) ?`.
+A named bind marker after the `:` operator needs a space before it, as in `doc.title : :words`.
+Null and unset bind values are refused.
+
+[source,cql]
+----
+SELECT id FROM books WHERE doc.price = '18.5';
+-- (none)
+SELECT id FROM books WHERE doc.at = (timestamp) 1700000000000;
+-- odd
+SELECT id FROM books WHERE doc.key = 5b6962dd-3f90-4c93-8f61-eabfa4a803e2;
+-- odd
+SELECT id FROM books WHERE doc.price < (double) ?;
+-- with 20.0: walk, odd
+SELECT id FROM books WHERE doc.tags IN (list<text>) ?;
+-- with ['river', 'night']: walk, night
+----
+
+[[conditions]]
+== Conditions
+
+=== Comparison and boolean operators
+
+Conditions inside `OR` or `NOT` must all belong to the same document column.
+`NOT` always needs parentheses around its condition, as in `NOT (doc.inStock = true)`.
+Object equality compares member names and their order, so `{'year': 2025, 'pages': 96}` matches while `{'pages': 96, 'year': 2025}` does not.
+
+[cols="1,2,3,2",options="header"]
+|===
+| Operator | What it finds | Example | Result
+
+| `=`
+| Documents where the path equals the value, or is an array containing it.
+| `SELECT id FROM books WHERE doc.price = 25;`
+| `night`
+
+| `!=`
+| Documents with a non-null value at the path that differs from the given value.
+| `SELECT id FROM books WHERE doc.price != 25;`
+| `walk`, `maps`, `odd`
+
+| `<`, `<=`, `>`, `>=`
+| Documents with a value of the same ordered type within the bound. Does not look inside arrays.
+| `SELECT id FROM books WHERE doc.price < 20;`
+| `walk`, `odd`
+
+| `BETWEEN`
+| Documents with a value between both inclusive bounds.
+| `SELECT id FROM books WHERE doc.price BETWEEN 18.5 AND 25;`
+| `walk`, `night`
+
+| `IN`
+| Documents where the path equals any listed value, or is an array containing one.
+| `SELECT id FROM books WHERE doc.price IN (25, 'free');`
+| `night`, `maps`
+
+| `NOT IN`
+| Documents with a non-null value at the path that matches none of the listed values.
+| `SELECT id FROM books WHERE doc.price NOT IN (25, 'free');`
+| `walk`, `odd`
+
+| `AND`, `OR`, `NOT`
+| Boolean combinations of path conditions on one column. `AND` also combines with partition key conditions.
+| `SELECT id FROM books WHERE (doc.price = 25 OR doc.tags = 'walk') AND NOT (doc.inStock = true);`
+| `night`, `odd`
+|===
+
+[source,cql]
+----
+SELECT id FROM books WHERE doc.edition = {'year': 2025, 'pages': 96};
+-- walk
+SELECT id FROM books WHERE id IN ('walk', 'maps') AND doc.price IS NOT NULL;
+-- walk, maps
+----
+
+=== Missing paths and null values
+
+Separate operators tell an absent path apart from an explicit JSON `null`.
+
+[cols="2,^1,^1,^1,3,2",options="header"]
+|===
+| Condition | Explicit `null` | Missing path | Non-null value | Example | Result
+
+| `= null`
+| Yes
+| No
+| No
+| `SELECT id FROM books WHERE doc.sale = null;`
+| `night`
+
+| `!= null`
+| No
+| No
+| Yes
+| `SELECT id FROM books WHERE doc.sale != null;`
+| `maps`
+
+| `IS NULL`
+| Yes
+| Yes
+| No
+| `SELECT id FROM books WHERE doc.sale IS NULL;`
+| `walk`, `night`, `odd`, `empty`
+
+| `IS NOT NULL`
+| No
+| No
+| Yes
+| `SELECT id FROM books WHERE doc.sale IS NOT NULL;`
+| `maps`
+
+| `IS MISSING`
+| No
+| Yes
+| No
+| `SELECT id FROM books WHERE doc.sale IS MISSING;`
+| `walk`, `odd`, `empty`
+
+| `IS NOT MISSING`
+| Yes
+| No
+| Yes
+| `SELECT id FROM books WHERE doc.sale IS NOT MISSING;`
+| `night`, `maps`
+
+| `!= <value>`, `NOT IN (...)`
+| No
+| No
+| If different
+| `SELECT id FROM books WHERE doc.sale != 15;`
+| (none)
+
+| `NOT (<condition>)`
+| If inner is false
+| If inner is false
+| If inner is false
+| `SELECT id FROM books WHERE NOT (doc.sale = 15);`
+| `walk`, `night`, `odd`, `empty`
+|===
+
+=== Arrays
+
+`NOT CONTAINS` takes a single value only. For a negated range on array elements, write `NOT (doc.sizes CONTAINS > 40)`.
+
+[cols="2,^1,^1,^1,3,2",options="header"]
+|===
+| Operator | Plain value | Array elements | Missing or non-array | Example | Result
+
+| `= <value>`
+| Yes
+| Yes
+| No
+| `SELECT id FROM books WHERE doc.tags = 'walk';`
+| `walk`, `odd`
+
+| `= [...]`
+| No
+| Whole array only
+| No
+| `SELECT id FROM books WHERE doc.tags = ['walk', 'river'];`
+| `walk`
+
+| `CONTAINS`
+| No
+| Yes (including `null`)
+| No
+| `SELECT id FROM books WHERE doc.tags CONTAINS 'walk';`
+| `walk`, `odd`
+
+| `NOT CONTAINS`
+| Yes
+| If absent
+| Yes
+| `SELECT id FROM books WHERE doc.tags NOT CONTAINS 'walk';`
+| `night`, `maps`, `empty`
+
+| `<`, `<=`, `>`, `>=`
+| Yes
+| No
+| No
+| `SELECT id FROM books WHERE doc.sizes > 40;`
+| (none)
+
+| `CONTAINS <`, `<=`, `>`, `>=`
+| No
+| Yes
+| No
+| `SELECT id FROM books WHERE doc.sizes CONTAINS > 40;`
+| `walk`
+
+| `collection_count(path)` with `=`, `!=`, `<`, `<=`, `>`, `>=`
+| No
+| Array length
+| No
+| `SELECT id FROM books WHERE collection_count(doc.tags) = 2;`
+| `walk`, `odd`
+|===
+
+[source,cql]
+----
+SELECT id FROM books WHERE doc.tags CONTAINS null;
+-- odd
+SELECT id FROM books WHERE collection_count(doc.tags) < 2;
+-- maps
+SELECT id FROM books WHERE NOT (doc.sizes CONTAINS > 40);
+-- night, maps, odd, empty
+----
+
+== Words, phrases, and patterns
+
+=== Analyzed paths and options
+
+The `text_paths` option lists the paths whose text is split into words.
+The options `index_analyzer` and `query_analyzer` set analyzers for all `text_paths`, and per-path options such as `index_analyzer.title` and `query_analyzer.title` override them.
+A path with its own `index_analyzer` does not inherit the global `query_analyzer`.
+
+A text path can end with a wildcard such as `attributes.*` to index every member of an object.
+The `typing_paths` option adds a second `standard`-analyzed field for prefix typing beside a custom analyzer.
+
+Use `sources.<path>` to make a text path collect values from other paths.
+A collecting path indexes strings, numbers as written, booleans, ISO-8601 timestamps, UUIDs, and object ids, and its words count again toward write limits.
+A collecting path cannot be a source, use `typing_paths`, end in a wildcard, or use a wildcard that covers another source or collecting path.
+If a document also has a member with the collecting path's name, whole-value conditions compare that member while word searches use the collected text.
+
+The `phrase_paths` option stores word positions at extra write and disk cost.
+The `pattern_paths` option stores character trigrams to speed up `LIKE` and `REGEX` patterns that have three fixed characters in a row.
+See <<index-options>> and <<limits>> for defaults and size limits.
+
+The example below adds a second index with custom options, queries `doc.title` using `included_indexes` (required because both indexes analyze `title`), queries the collecting path `doc.all`, and drops the second index:
+
+[source,cql]
+----
+CREATE CUSTOM INDEX books_en ON books (doc)
+USING 'org.apache.cassandra.index.sai.json.JsonIndex'
+WITH OPTIONS = {
+    'text_paths': 'title, summary, all',
+    'phrase_paths': 'title',
+    'index_analyzer.title': 'english',
+    'typing_paths': 'title',
+    'sources.all': 'title, summary, attributes.*',
+    'pattern_paths': 'title'
+};
+
+SELECT id FROM books WHERE doc.title : 'walking' WITH included_indexes = {books_en};
+-- walk
+SELECT id FROM books WHERE doc.all : 'soft';
+-- walk
+
+DROP INDEX books_en;
+----
+
+[[word-and-pattern-operators]]
+=== Word and pattern operators
+
+Word operators (`:`, `TOKEN_LIKE`, `TOKEN_REGEX`, `TOKEN_RLIKE`, `TOKEN_FUZZY`) require the path to be in `text_paths`.
+Whole-string operators (`LIKE`, `NOT LIKE`, `REGEX`, `RLIKE`, `FUZZY`) work on any path and match strings and string arrays as written, never `$date`, `$uuid`, or `$objectId` values.
+The `:` operator reads double quotes and `~` in its text. For text that people type into a search box, use `BM25 OF` or OpenSearch's `match`, which read all of it as words.
+A phrase is analyzed like any other text. With the `english` analyzer, `'"in ten minutes"'` also finds `Ten Minutes in Paris`, as the analyzer drops `in`.
+Leading wildcards scan every word or value at the path unless `pattern_paths` accelerates a whole-string `LIKE` or `REGEX`.
+
+[cols="2,3,3,2",options="header"]
+|===
+| Operator | Behavior | Example | Result
+
+| `:` (words)
+| Requires all analyzed words by default. A multi-path search analyzes with each path's analyzer, and a stop word dropped by any analyzer is not required.
+| `SELECT id FROM books WHERE (doc.title, doc.summary) : 'river';`
+| `walk`, `night`
+
+| `:` (phrase)
+| Double-quoted phrase with optional `~<slop>` from 0 to 100.
+| `SELECT id FROM books WHERE doc.title : '"trains night"~2';`
+| `night`
+
+| `TOKEN_LIKE` (optional `ESCAPE`)
+| Matches one word. Normalizes letters without stemming.
+| `SELECT id FROM books WHERE doc.title TOKEN_LIKE 'WALK%';`
+| `walk`
+
+| `TOKEN_REGEX` / `TOKEN_RLIKE`
+| Matches one indexed token as stored.
+| `SELECT id FROM books WHERE doc.title TOKEN_REGEX 'tr.*';`
+| `night`
+
+| `TOKEN_FUZZY`
+| Matches one word within `~0` to `~2` edits (default 2, even on short words).
+| `SELECT id FROM books WHERE doc.title TOKEN_FUZZY 'rivre'~1;`
+| `walk`
+
+| `LIKE` (optional `ESCAPE`)
+| Matches whole strings as written.
+| `SELECT id FROM books WHERE doc.title LIKE 'River%';`
+| `walk`
+
+| `NOT LIKE` (optional `ESCAPE`)
+| Matches whole strings that do not match, and missing paths.
+| `SELECT id FROM books WHERE doc.title NOT LIKE '%s';`
+| `odd`, `empty`
+
+| `REGEX` / `RLIKE`
+| Matches whole strings as written.
+| `SELECT id FROM books WHERE doc.title REGEX '[RM].*';`
+| `walk`, `maps`
+
+| `FUZZY`
+| Matches whole strings within `~0` to `~2` edits (default 2, even on short strings).
+| `SELECT id FROM books WHERE doc.title FUZZY 'Mops'~1;`
+| `maps`
+|===
+
+[source,cql]
+----
+SELECT id FROM books WHERE doc.title : 'river';
+-- walk
+SELECT id FROM books WHERE doc.title : '"night trains"';
+-- night
+----
+
+=== Phrases and slop
+
+Write a phrase inside double quotes after `:` on a text path.
+Add `~` and a slop from `0` to `100` to allow word movement.
+Stop words dropped by the analyzer act as single-word gaps.
+A phrase never crosses from one string in an array to the next.
+A phrase is found in the index if the path stores positions, also inside `NOT`.
+Without positions, or if the word span plus slop is 256 or more, the candidate documents are read.
+Inside `NOT` these are all documents that the other conditions let through.
+
+== Sorting and ranking
+
+=== Sorting by paths and keys
+
+`ORDER BY` accepts up to eight document paths and primary key columns.
+Ties are broken by token and primary key.
+Clustering columns sort ascending for `ASC` regardless of their storage order.
+Sorting first by a primary key column requires named partitions with `=` or `IN`.
+
+Missing paths, `null`, objects, and arrays sort last in either direction unless `NULLS FIRST` is written.
+Strings sort by their first 256 UTF-8 bytes.
+Different non-null scalar types sort in a fixed order: numbers, strings, UUIDs, object ids, booleans, dates.
+
+A sorted query reads at the requested consistency level and refuses `SERIAL` and `LOCAL_SERIAL` on named partitions.
+A page ends at `page_weight_fail_threshold`, so an unpaged query can return fewer rows.
+
+[source,cql]
+----
+SELECT id FROM books WHERE doc.price > 0 ORDER BY doc.price LIMIT 5;
+-- odd, walk, night
+SELECT id FROM books WHERE doc.price > 0 ORDER BY doc.title DESC NULLS FIRST LIMIT 5;
+-- odd, walk, night
+SELECT id FROM books WHERE doc.price > 0 ORDER BY doc.inStock DESC, id LIMIT 5;
+-- walk, night, odd
+----
+
+=== Ranking by word relevance
+
+Use `ORDER BY ... BM25 OF ?` across one or more `text_paths` to rank documents by word relevance.
+Give a path a weight from `0.01` to `100` (default `1`) with `^`, as in `(doc.title^2, doc.summary)`.
+A ranked query needs a `LIMIT` of at most 1,000 rows.
+
+Selecting xref:cassandra:developing/cql/dml.adoc#score-function[`score()`] returns the relevance score, which stays the same across pages.
+If a prefix or fuzzy search falls back to words beyond `max_expansions`, those rows follow with their own order and scores.
+
+Pass `WITH bm25_options` to control how a ranked search matches and scores words:
+
+[cols="2,2,1,3",options="header"]
+|===
+| Option | Allowed values | Default | Meaning and refused combinations
+
+| `operator`
+| `AND`, `OR`
+| `AND`
+| `AND` requires all words and `OR` requires any word. Refused as `AND` with `minimum_should_match`.
+
+| `minimum_should_match`
+| Positive integer or `1%` to `100%`
+| None
+| Required word count or percentage rounded down (at least 1; repeated words count twice). A number above the words of the query finds nothing (for `best_fields` and `most_fields`, on a path with fewer words). Implies `OR`. Refused with `operator: 'AND'`.
+
+| `type`
+| `best_fields_per_word`, `cross_fields`, `best_fields`, `most_fields`
+| `best_fields_per_word`
+| `best_fields_per_word` takes each word's best path. `cross_fields` shares word counts across paths. `best_fields` takes the score of the best path, and `most_fields` adds up the scores of the paths. With both, each path needs the words by itself, as its own query analyzer cuts them.
+
+| `tie_breaker`
+| `0.0` to `1.0`
+| `0.0`
+| Share of non-best path scores added beside the best path. Refused with `most_fields`.
+
+| `fuzziness`
+| `AUTO`, `0`, `1`, `2`
+| `0`
+| Maximum edit distance. `AUTO` allows 0 edits under 3 characters, 1 under 6, and 2 on longer words.
+
+| `prefix_length`
+| `0` to `20`
+| `0`
+| Leading characters that must match exactly. Refused without non-zero or `AUTO` `fuzziness`.
+
+| `prefix`
+| `true`, `false`
+| `false`
+| Matches an unfinished last word as a prefix.
+
+| `max_expansions`
+| `1` to `200` (fuzzy), `1` to `1000` (prefix)
+| `50` (fuzzy), `200` (prefix)
+| Caps expanded words per query word, within 8,000 word-path lists total. Refused without `fuzziness` or `prefix: 'true'`.
+|===
+
+[source,cql]
+----
+SELECT id, score() FROM books
+ORDER BY (doc.title^2, doc.summary) BM25 OF 'river' LIMIT 5;
+-- walk, night
+
+SELECT id FROM books
+ORDER BY doc.title BM25 OF 'river trains' LIMIT 5
+WITH bm25_options = {'operator': 'OR'};
+-- walk, night
+
+SELECT id FROM books
+ORDER BY doc.title BM25 OF 'rivre' LIMIT 5
+WITH bm25_options = {'fuzziness': 'AUTO'};
+-- walk
+
+SELECT id FROM books
+ORDER BY doc.title BM25 OF 'night tra' LIMIT 5
+WITH bm25_options = {'prefix': 'true'};
+-- night
+----
+
+== Vectors, places, counts, and facets
+
+=== Vector search
+
+You can filter documents and rank by similarity to a `vector<float, n>` column that has a storage-attached index (xref:cassandra:developing/cql/create-custom-index.adoc[SAI]).
+If a table has several vector columns, set the `vector_column` option on the JSON index.
+
+Vector searches work in three forms:
+
+* CQL path conditions or `expr()` with `ORDER BY embedding ANN OF ? LIMIT 10`, which accepts xref:cassandra:developing/cql/dml.adoc#ann-options[`ann_options`] `rerank_k` and `use_pruning`.
+* OpenSearch `knn` in `expr()`, with `k` from 1 to 10,000 and at least `LIMIT`, and filters placed inside `knn.filter`.
+* Data API `"sort": {"$vector": [...]}` or a base64 `{"$binary": "..."}` value in `expr()`.
+
+Every form requires a `LIMIT` of at most 1,000, returns one page, allows ties in any order, and supports `score()`.
+Vector searches read one replica without reconciliation, reject `SERIAL` and `LOCAL_SERIAL`, warn when lowering consistency to `ONE` or `LOCAL_ONE`, and count in table SAI metrics.
+
+[source,cql]
+----
+CREATE CUSTOM INDEX books_by_embedding ON books (embedding) USING 'sai';
+
+SELECT id, score() FROM books
+WHERE doc.inStock = true
+ORDER BY embedding ANN OF [1.0, 0.0, 0.0, 0.0] LIMIT 5
+WITH ann_options = {'rerank_k': 10, 'use_pruning': true};
+-- walk
+
+SELECT id, score() FROM books
+WHERE expr(books_by_doc,
+    '{"query": {"knn": {"embedding": {"vector": [1.0, 0.0, 0.0, 0.0], "k": 5, "filter": {"range": {"price": {"lt": 30}}}}}}}')
+LIMIT 2;
+-- walk, night
+
+SELECT id, score() FROM books
+WHERE expr(books_by_doc,
+    '{"filter": {"price": {"$lt": 30}}, "sort": {"$vector": [1.0, 0.0, 0.0, 0.0]}}')
+LIMIT 2;
+-- walk, night
+----
+
+=== Places (geographic queries)
+
+Geographic functions find points inside a circle, box, or polygon on any JSON index without extra options.
+Documents can store points as `{"lat": 52.37, "lon": 4.9}`, as GeoJSON `Point` objects (`{"type": "Point", "coordinates": [lon, lat]}`), or as arrays of points.
+Invalid coordinates are stored and never match.
+
+Use `GEO_DISTANCE(doc.place, ?) < ?` or `<= ?` (radius in meters), `GEO_WITHIN(doc.place, ?)`, and `GEO_WITHIN_BOX(doc.place, ?, ?)` (southwest corner, then northeast corner).
+Distances use a sphere and can differ from true distance by up to 0.6%.
+Boxes can cross the date line, while polygons can have holes but cannot cross it.
+All polygons in a query hold about 2,000 corners within the 65,501-byte query limit.
+`GEO_INTERSECTS`, `GEO_CONTAINS`, and `ORDER BY GEO_DISTANCE` are refused.
+Array paths or `NOT` around a geo condition read candidate documents.
+
+[source,cql]
+----
+SELECT id FROM books WHERE GEO_DISTANCE(doc.place, 'POINT(4.8932 52.3731)') < 50000;
+-- walk, night
+SELECT id FROM books WHERE GEO_WITHIN_BOX(doc.place, 'POINT(2 48)', 'POINT(5 53)');
+-- walk, maps
+SELECT id FROM books WHERE GEO_WITHIN(doc.place, 'POLYGON((4 51, 6 51, 6 53, 4 53, 4 51))');
+-- walk, night
+----
+
+=== Counts
+
+`SELECT count(*)` and other order-independent aggregates work with document filters and ranked text searches.
+With a ranked text order, they count all matching documents regardless of `LIMIT` and without `max_expansions`, so fuzzy or prefix counts can exceed the ranked rows.
+`count(*)` with `knn` or `$vector` is refused.
+
+With only document conditions, `SELECT count(*)` can count from index lists at `ONE`, `LOCAL_ONE`, and `NODE_LOCAL`.
+List counting covers equality, ranges, analyzed words (including fuzzy and word patterns), and indexed phrases under 256 positions.
+The system property `cassandra.index.json.count_from_lists` controls list counting, `CountedFromLists` and `CountedByReading` record both paths, and tracing explains fallbacks.
+
+`SELECT count(*)` falls back to reading rows when index lists alone cannot decide the count:
+
+* Tables with clustering columns, static columns, strict liveness, a default TTL, masked columns, or a dropped indexed column.
+* Any memtable or SSTable on that replica that holds a TTL cell, even after the cell expires.
+* Whole-string `LIKE`, `REGEX`, or `FUZZY` with edits, geo conditions, `_id` or `ids`, and unindexed or wide phrases.
+* Higher consistency levels, and initial version comparisons after writes or flushes.
+
+[source,cql]
+----
+SELECT count(*) FROM books WHERE doc.tags = 'walk';
+-- 2
+----
+
+=== Facets
+
+`SELECT FACET(...)` and `FACET BY` count table columns over rows filtered by a JSON index.
+Document paths cannot be used inside facets yet.
+Both `SELECT FACET(...)` and `FACET BY` refuse queries ordered by text relevance score and refuse `knn`.
+
+[source,cql]
+----
+SELECT FACET(category) FROM books WHERE doc.price IS NOT NULL;
+-- guide: 2, fiction: 1, reference: 1
+SELECT id FROM books WHERE doc.price < 30 ORDER BY doc.price LIMIT 2 FACET BY category;
+-- odd, walk (facets: fiction: 1, guide: 1, reference: 1)
+----
+
+== Querying with `expr()`
+
+Pass one JSON object to `expr(index_name, ?)` in OpenSearch's language or the Data API's language.
+An empty object `{}` matches every document.
+The keys `"query"` and `"filter"` cannot appear together.
+A `"sort"` without `"query"` or `"filter"` selects the Data API language when its values are `1`, `-1`, or `$vector` (or `{}`), and OpenSearch's language otherwise.
+
+`"sort"` in `expr()` cannot combine with CQL `ORDER BY`.
+`LIMIT`, `OFFSET`, `FACET`, `count(*)`, and column selection stay in CQL.
+Unsupported clauses or options fail with their path in the JSON value.
+
+=== OpenSearch language
+
+Top-level keys are `"query"` and `"sort"` (plus `"track_scores": false`).
+Every query clause also accepts `_name` and `boost` of `1`.
+
+[cols="2,3,1,3",options="header"]
+|===
+| Clause | Parameters | Ranks? | Notes
+
+| `bool`
+| `must`, `filter`, `must_not`, `should`, `minimum_should_match` (`0` or `1`), `adjust_pure_negative` (`true`)
+| Via `must` or sole `should`
+| Beside `must` or `filter`, `should` needs `minimum_should_match` of `1`.
+
+| `match`
+| `query` (or shorthand), `operator`, `minimum_should_match`, `fuzziness`, `prefix_length`, `max_expansions`, `fuzzy_transpositions` (`true`), `lenient` (`false`), `zero_terms_query` (`none`), `auto_generate_synonyms_phrase_query` (`true`)
+| Yes (on `text_paths`)
+| Matches by exact equality on fields outside `text_paths`.
+
+| `match_phrase`
+| `query` (or shorthand), `slop` (`0` to `100`), `zero_terms_query` (`none`)
+| Yes
+| Phrase search on `text_paths`.
+
+| `match_bool_prefix`
+| `query` (or shorthand), `operator`, `minimum_should_match`, `fuzziness`, `prefix_length`, `max_expansions`, `fuzzy_transpositions` (`true`)
+| Yes
+| Matches the last word as a prefix.
+
+| `multi_match`
+| `query`, `fields` (up to 16, optional `^weight`), `type` (`best_fields`, `most_fields`, `cross_fields`, `best_fields_per_word`, `phrase`, `bool_prefix`), `tie_breaker`, `operator`, `minimum_should_match`, `slop`, `fuzziness`, `prefix_length`, `max_expansions`, `prefix` (with `best_fields_per_word`), `fuzzy_transpositions`, `lenient`, `zero_terms_query`, `auto_generate_synonyms_phrase_query`
+| Yes
+| `fuzziness` is refused with `cross_fields` and `phrase`.
+
+| `term`
+| `value` or `term` (or shorthand), `case_insensitive` (`false`)
+| Yes (on `text_paths`)
+| Exact value on non-text paths; exact token on `text_paths`.
+
+| `terms`
+| `<field>: [...]`, `value_type` (`default`)
+| No
+| Up to 1,000 values (512 on `text_paths`).
+
+| `range`
+| `gt`, `gte`, `lt`, `lte`, `relation` (`INTERSECTS`)
+| No
+| Use `<path>.keyword` on `text_paths`. `from` and `to` are refused.
+
+| `exists`
+| `field`
+| No
+| Wildcards in `field` are refused.
+
+| `ids`
+| `values`
+| No
+| Matches a single-column partition key without clustering columns.
+
+| `prefix`
+| `value` or `prefix` (or shorthand), `case_insensitive` (`false`), `rewrite` (`constant_score_blended`)
+| No
+| Token prefix on `text_paths`; whole-string prefix elsewhere.
+
+| `wildcard`
+| `value` or `wildcard` (or shorthand), `case_insensitive` (`false`), `rewrite` (`constant_score_blended`)
+| No
+| Uses `*` and `?` wildcards.
+
+| `regexp`
+| `value` (or shorthand), `case_insensitive` (`false`), `rewrite`, `flags` (`ALL`), `flags_value` (`255`), `max_determinized_states` (`10000`)
+| No
+| Operators `~`, `&`, `@`, `#`, `<`, and `>` are refused.
+
+| `fuzzy`
+| `value` or `term` (or shorthand), `fuzziness` (`AUTO`, `0`, `1`, `2`), `prefix_length`, `transpositions` (`true`)
+| No
+| Cannot rank. Move it to `filter` or add a `sort`.
+
+| `geo_distance`
+| `<field>`, `distance`, `unit`, `distance_type` (`arc`), `validation_method` (`STRICT`), `ignore_unmapped` (`false`)
+| No
+| Units: `m`, `km`, `mi`, `yd`, `ft`, `in`, `cm`, `mm`, `nmi`/`NM`.
+
+| `geo_bounding_box`
+| `<field>` (`top_left`/`bottom_right`, `top_right`/`bottom_left`, or `left`/`right`/`bottom`/`top`), `type` (`memory`), `validation_method` (`STRICT`), `ignore_unmapped` (`false`)
+| No
+| Boxes can cross the date line.
+
+| `geo_polygon`
+| `<field>: {"points": [...]}`, `validation_method` (`STRICT`), `ignore_unmapped` (`false`)
+| No
+| At least 3 points; holes are not supported here.
+
+| `knn`
+| `<vector_column>: {"vector": [...], "k": 1..10000, "filter": {...}, "expand_nested_docs": false, "ignore_unmapped": false}`
+| Yes (vector similarity)
+| Requires CQL `LIMIT` at most `k` (and at most 1,000); refused with `count(*)` and `FACET`.
+
+| `match_all`, `match_none`
+| None
+| No
+| Matches all documents or none.
+|===
+
+In `match` and `multi_match`, `operator` is `or` by default, as in OpenSearch. In CQL, `:` and `BM25 OF` need all words by default.
+In `expr()`, `minimum_should_match` can also be `0` or negative, as in `-1` or `-50%` for all words but one or half. A document always needs at least one word.
+In `expr()`, `tie_breaker` is also allowed with `most_fields` and `bool_prefix`, overriding their default of `1.0`.
+
+At most one clause can rank: `match`, `match_phrase`, `match_bool_prefix`, `multi_match`, `term` on a text path, or `knn`.
+Ranking by a phrase requires stored positions (`phrase_paths`) and a word span plus slop under 256.
+`sort` accepts `order` (`asc` or `desc`), `missing` (`_last` by default or `_first`), and `_score` descending alone.
+
+The same search finds the same documents in `SELECT id` and in `SELECT count(*)`, but only the first one ranks them.
+To read some rows of a search in no order, put the clause into `filter`.
+
+Paths in `text_paths` act as analyzed text while other strings act as keywords.
+Use `<path>.keyword` on a text path for whole-value equality, ranges, and sorting.
+OpenSearch's language in `expr()` splits field names on every dot and cannot reach a member whose name contains a dot. Use CQL or the Data API's `&.` escape for such fields.
+The server sends a client warning if `term` or a pattern on a text path cannot match analyzed tokens.
+Additions to OpenSearch are `$date`, `$uuid`, and `$objectId` values, and `best_fields_per_word` with `prefix` in `multi_match`.
+
+Some queries differ from OpenSearch itself:
+
+[cols="1,3",options="header"]
+|===
+| Area | Difference from OpenSearch
+
+| Values and dates
+| Values are never coerced, string dates compare as strings, and `0.0` equals `-0.0`.
+
+| Nested arrays
+| Dotted paths go through arrays of objects only for word searches and never through arrays inside arrays.
+
+| Document points
+| Bare `[lon, lat]` arrays in documents are not treated as geographic points.
+
+| Phrase positions
+| The array phrase gap is 256 positions instead of 100, and phrases never cross array elements.
+
+| Sorting
+| Arrays have no sort value, strings sort by their first 256 UTF-8 bytes, and ties break by token and primary key.
+
+| `max_expansions`
+| Does not limit `count(*)` or narrow searches.
+
+| Fuzziness
+| A word of more than 64 characters is looked for without typing errors.
+
+| Starts of words
+| Words that begin with the last one of `match_bool_prefix` or `bool_prefix` add a part of their own score, less than a whole word. In OpenSearch each adds 1, so the order can differ.
+|===
+
+[source,cql]
+----
+SELECT id, score() FROM books
+WHERE expr(books_by_doc, '{"query": {"match_phrase": {"title": "night trains"}}}')
+LIMIT 5;
+-- night
+
+SELECT id, score() FROM books
+WHERE expr(books_by_doc,
+    '{"query": {"multi_match": {"query": "river", "fields": ["title^2", "summary"], "type": "best_fields_per_word"}}}')
+LIMIT 5;
+-- walk, night
+
+SELECT id FROM books
+WHERE expr(books_by_doc,
+    '{"query": {"range": {"title.keyword": {"gte": "M", "lt": "R"}}}, "sort": [{"title.keyword": {"order": "asc", "missing": "_last"}}]}')
+LIMIT 5;
+-- maps, night
+
+SELECT id FROM books
+WHERE expr(books_by_doc,
+    '{"query": {"bool": {"filter": [{"ids": {"values": ["walk", "night", "maps"]}}, {"geo_distance": {"distance": "50km", "place": {"lat": 52.3731, "lon": 4.8932}}}]}}}')
+LIMIT 5;
+-- walk, night
+----
+
+=== Data API language
+
+Top-level keys are `"filter"` and `"sort"`.
+Escape a dot in a field name with `&.` and an ampersand with `&&`.
+The field `_id` refers to a single-column partition key, cannot be sorted, and does not accept `$size`, `$all`, `null`, or container values.
+The `"sort"` object takes `1` or `-1` per path (up to eight paths), or `"$vector"` alone.
+
+[cols="2,2,3",options="header"]
+|===
+| Operator | Parameter | What it finds
+
+| `$eq` (or bare value)
+| Any JSON value
+| Documents where the path equals the value, or is an array containing it.
+
+| `$ne`
+| Any JSON value
+| Documents where the path does not equal the value (including missing paths).
+
+| `$gt`, `$gte`, `$lt`, `$lte`
+| Non-null scalar
+| Documents with a value of the same ordered type within the bound.
+
+| `$in`, `$nin`
+| Array of up to 1,000 values
+| Documents matching any listed value (`$in`) or none (`$nin`).
+
+| `$exists`
+| Boolean
+| Documents where the path is present (`true`) or absent (`false`).
+
+| `$all`
+| Non-empty array of values
+| Documents whose array at the path contains every listed value.
+
+| `$size`
+| Non-negative integer
+| Documents whose array at the path has the given length.
+
+| `$and`, `$or`
+| Non-empty array of filters
+| Documents matching all (`$and`) or any (`$or`) of the nested filters.
+
+| `$not`
+| Non-empty filter object
+| Negation of the nested filter.
+|===
+
+Some filters and sorts differ from the Data API itself:
+
+[cols="1,3",options="header"]
+|===
+| Area | Difference from the Data API
+
+| Bare arrays
+| A bare array without `$eq` is accepted and compared as a whole.
+
+| Null values
+| Explicit `$eq: null` matches only `null` (not missing), while `$in` with `null` also matches arrays containing `null`.
+
+| `$not` around ranges
+| `$not` around a range inverts the range and still requires a value of the right type.
+
+| Empty groups and `$in`
+| Empty `$and`, `$or`, `$not`, and `$all` are refused. An empty `$in` matches nothing even inside `$or`.
+
+| Types
+| String ranges compare only strings, and `$uuid` and `$objectId` are distinct types from strings.
+
+| Sorting
+| Ties follow token and key order, strings sort by their first 256 UTF-8 bytes instead of UTF-16, and objects sort before arrays in ascending order.
+
+| Unsupported operators
+| `$lexical` and `$vectorize` are not supported.
+|===
+
+[source,cql]
+----
+SELECT id FROM books WHERE expr(books_by_doc, '{"filter": {"a&.b": 7}}');
+-- maps
+
+SELECT id FROM books
+WHERE expr(books_by_doc, '{"filter": {"tags": {"$all": ["walk", "river"], "$size": 2}}}');
+-- walk
+
+SELECT id FROM books
+WHERE expr(books_by_doc, '{"filter": {"_id": {"$in": ["walk", "maps"]}, "sale": {"$exists": true}}}');
+-- maps
+
+SELECT id FROM books
+WHERE expr(books_by_doc, '{"filter": {"price": {"$gt": 1}}}') AND doc.tags = 'walk'
+ORDER BY doc.price DESC LIMIT 5;
+-- walk, odd
+----
+
+== Table schemas and special modes
+
+=== Clustering columns and static columns
+
+A table with clustering columns and static columns can have a JSON index on a regular `text` column.
+Each regular row can hold a document, and static columns can be selected but not filtered.
+A partition with only a static row has no documents.
+
+Queries can cover the whole table, token ranges, or partitions named with `=` or `IN`, and may `ORDER BY` clustering columns.
+Clustering restrictions, `DISTINCT`, `GROUP BY`, `PER PARTITION LIMIT`, and `_id` or `ids` are refused.
+A batch cannot delete a partition or range and write a row in it at the same or an earlier timestamp.
+Empty tuple or user-type values in clustering keys and `ALTER TYPE ... ADD` on clustering types are refused, as with SAI.
+
+=== Masked columns
+
+Queries on tables with xref:cassandra:developing/cql/dynamic-data-masking.adoc[masked columns] check masking permissions on every column they touch:
+
+* A query needs `SELECT_MASKED` or `UNMASK` for each masked column named in the filter or order, including key and vector columns.
+* Selecting `score()` needs `UNMASK` for each masked column that it uses.
+* Sorted paging on a masked column or masked primary key requires `UNMASK`. Without `UNMASK`, a sorted query with `LIMIT` up to 1,000 returns one page, and a larger `LIMIT` that needs paging is refused.
+
+=== Whole-row JSON indexes
+
+Operators can enable whole-row JSON indexes by setting `-Dcassandra.index.json.rows=true`.
+Create one with no column target, as in `CREATE CUSTOM INDEX ON books () USING 'org.apache.cassandra.index.sai.json.JsonIndex'`.
+
+A whole-row index indexes the partition key and regular columns of supported CQL types (text, ascii, integers, `varint`, `decimal`, `float`, `double`, `boolean`, `timestamp`, `date`, `time`, UUID types, `inet`, `blob`, `PointType`, collections, tuples, and user-defined types built from supported types).
+Queries use `expr(...)` with column names directly.
+
+Rules for whole-row indexes:
+
+* The table cannot have clustering columns or static columns.
+* A column named `_id` must be the sole partition key and cannot be `float` or `double`.
+* The `sources.<path>` option is refused.
+* Sorted searches read one replica and warn when lowering consistency to `ONE` or `LOCAL_ONE`. All searches reject `SERIAL` and `LOCAL_SERIAL`.
+* Masked columns that a query does not name need no masking permission.
+
+== Reference
+
+[[index-options]]
+=== Index options
+
+[cols="2,2,4",options="header"]
+|===
+| Option | Default | Meaning
+
+| `text_paths`
+| None
+| Comma-separated paths split into words. A path may end with `.*` to index all members of an object.
+
+| `index_analyzer`
+| `standard`
+| Default analyzer used when indexing all `text_paths`.
+
+| `query_analyzer`
+| Same as `index_analyzer`
+| Default analyzer used when querying `text_paths`. Requires `index_analyzer`.
+
+| `index_analyzer.<path>`
+| `index_analyzer`
+| Indexing analyzer for one path in `text_paths`. Does not inherit the global `query_analyzer`.
+
+| `query_analyzer.<path>`
+| Path's index analyzer
+| Query analyzer for one path in `text_paths`.
+
+| `phrase_paths`
+| All `text_paths` without `sources`
+| Text paths that store word positions for phrase searches. An empty string stores none.
+
+| `typing_paths`
+| None
+| Paths in `text_paths` that add a second `standard`-analyzed field for prefix typing beside a custom analyzer.
+
+| `sources.<path>`
+| None
+| Comma-separated paths whose values a collecting text path indexes.
+
+| `pattern_paths`
+| None
+| Paths indexed with character trigrams to speed up whole-string `LIKE` and `REGEX`.
+
+| `vector_column`
+| Sole `vector<float, n>` column
+| Vector column searched by `knn` or `$vector` when a table has several.
+
+| `compression`
+| Uncompressed
+| JSON object of table compression settings. Defaults to 4 KB chunks, allows chunks up to 32 KB, and refuses encryption.
+|===
+
+[[limits]]
+=== Limits
+
+JSON indexes require `Murmur3Partitioner` and count toward the `sai_indexes_per_table` and `sai_indexes_total` guardrails.
+
+[cols="2,2,3",options="header"]
+|===
+| Limit | Value | Notes
+
+| Document size
+| 4,000,000 bytes
+| Validated on write.
+
+| Document nesting depth
+| 16 levels
+| Validated on write (100 when indexing existing rows).
+
+| Object members per document
+| 2,000
+| Validated on write.
+
+| Array length
+| 1,000 elements
+| Validated on write.
+
+| Path length
+| 1,000 characters
+| Validated on write.
+
+| Number literal length
+| 100 characters
+| Validated on write.
+
+| Indexed values per document
+| 10,000
+| Validated on write (100,000 when indexing existing rows).
+
+| Parsed values per document
+| 100,000
+| Validated on write.
+
+| Distinct words and trigrams per document
+| 1,000,000 or 32,000,000 bytes
+| Words in `sources.<path>` count again.
+
+| Word length
+| 1,024 bytes
+| Longer words are skipped with a client warning. Includes member name on wildcard paths.
+
+| Wildcard member name for patterns or fuzzy
+| 499 bytes
+| Applies to `.*` text paths.
+
+| Text fields per index
+| 64
+| Counts `text_paths` plus `typing_paths`.
+
+| Query conditions
+| 64
+| Combined across CQL path conditions and `expr()`.
+
+| Query nesting depth
+| 16
+| Nested `AND`, `OR`, `NOT`, or `bool`.
+
+| `IN` or `terms` values
+| 1,000
+| 512 for `terms` on `text_paths`.
+
+| Query expression size
+| 65,501 bytes
+| Serialized expression limit (holds about 2,000 polygon corners).
+
+| `ORDER BY` sort fields
+| 8
+| Document paths and primary key columns combined.
+
+| String sort prefix
+| 256 UTF-8 bytes
+| Longer strings with equal prefixes tie.
+
+| Ranked text or vector `LIMIT`
+| 1,000 rows
+| Required for `BM25 OF`, `ANN OF`, `knn`, and `$vector`.
+
+| `knn` `k`
+| 1 to 10,000
+| Must be at least `LIMIT`.
+
+| Phrase slop
+| 0 to 100
+| Span plus slop of 256 or more reads documents and cannot rank.
+
+| Text query words and paths
+| 512 words, 16 paths
+| Expanded word-path lists are capped at 8,000.
+
+| Pattern and fuzzy word length
+| 1,000 characters (pattern), 64 characters (fuzzy)
+| Applies to `LIKE`, `REGEX`, and fuzzy searches.
+|===
+
+=== System properties
+
+[cols="3,2,4",options="header"]
+|===
+| Property | Default | Meaning
+
+| `cassandra.index.json.count_from_lists`
+| `true`
+| Count matching documents from index lists when lists alone give the exact count.
+
+| `cassandra.index.json.mapped`
+| `true`
+| Memory-map JSON index files on local storage. Word files follow `disk_access_mode`, and remote storage providers decide for themselves.
+
+| `cassandra.index.json.rows`
+| `false`
+| Allow whole-row JSON indexes created with no column target.
+
+| `cassandra.index.json.concurrent_row_reads`
+| `concurrent_reads`
+| Threads reading rows in parallel for JSON index searches (`0` reads sequentially).
+
+| `cassandra.index.json.max_memory_of_filters`
+| 1/8 of heap
+| Memory limit on a node for filter sets, terms, and open word lists across JSON queries.
+
+| `cassandra.index.json.max_ranked_searches`
+| CPU cores
+| Concurrent ranked search slots on a node (one slot per 1,000 open lists).
+
+| `cassandra.index.json.max_reads_of_differences`
+| `1000`
+| Key reads per token range for replica differences during sorted paging before switching replicas and failing.
+
+| `cassandra.index.json.search_step_limit`
+| 80% of range timeout (2.7 billion at 10 s)
+| Work limit per page on a node (1 per list entry, 5,000 per row read).
+
+| `cassandra.index.json.statistics_validity_in_ms`
+| `10000`
+| How long a coordinator reuses word statistics for equal ranked searches.
+|===
+
+=== Virtual tables
+
+JSON indexes appear in the same virtual tables as SAI indexes, with `null` in columns that do not apply:
+
+[cols="2,4",options="header"]
+|===
+| Virtual table | Details
+
+| `system_views.indexes`
+| Lists JSON and SAI indexes. `sstable_count` excludes early-opened compaction results.
+
+| `system_views.sai_column_indexes`
+| Lists per-column metadata for JSON and SAI indexes.
+
+| `system_views.sstable_indexes`
+| Lists per-SSTable index metadata for both index kinds, including the `status` column (`ready`, `missing`, `damaged`, or `refused`).
+
+| `system_views.sai_sstable_indexes`
+| Lists per-SSTable metadata for JSON and SAI indexes.
+|===
+
+=== Metrics
+
+Sorted searches are also recorded in the slow query log.
+
+[cols="2,3,3",options="header"]
+|===
+| Metric group | Metric names | Notes
+
+| `IndexMetrics` (per index)
+| `DiskUsedBytes`, `SSTableCellCount`, `MemtableOnHeapIndexBytes`, `MemtableOffHeapIndexBytes`, `SSTablesWithoutIndex`, `SSTableRowsInParts`, `SkippedPartsBytes`
+| `SSTablesWithoutIndex` can rise briefly after flushes or compactions. `SSTableRowsInParts` and `SkippedPartsBytes` apply only to whole-row indexes.
+
+| Query metrics (per index)
+| `QueryLatency`, `RowsFetched`, `RowsReturned`, `SSTableIndexesHit`, `TotalRowsFetched`, `TotalRowsReturned`, `TotalQueriesCompleted`, `TotalQueryTimeouts`, `CountedFromLists`, `CountedByReading`
+| `CountedFromLists` and `CountedByReading` track `SELECT count(*)` execution paths.
+
+| `JsonSearch` (node-wide)
+| `EndedByLimit`, `EndedLate`, `TurnedAway`, `NotCompared`, `UnusedRows`, `BestWordsOfPrefix`, `BestWordsOfFuzzy`
+| Tracks search limits, slot rejections, divided-row refusals, prefetched rows, and capped prefix or fuzzy expansions.
+|===
+
+=== Building an index on existing data
+
+Creating an index on a table that already has data builds the index for several SSTables at the same time.
+`concurrent_index_builders` in `cassandra.yaml` sets how many builds run at once on a node. It is `2` by default and applies to all indexes of the node.
+The build of one index is also split into at most `concurrent_compactors` parts, so more builders only help with at least as many compactors, and with several SSTables in the table.
+More builders take processor time and memory from reads and writes until the build has finished.
+
+The attribute `ConcurrentIndexBuilders` of the `StorageService` MBean changes the number while the node runs, until its next restart.
+A higher number starts waiting builds at once. With a lower number the running builds finish first.
+
+=== Files, streaming, rebuilds, and downgrade
+
+JSON index files are SSTable components.
+They stream with entire-SSTable streaming and are checked by `nodetool import` when index components are required.
+On network storage, they read through `StorageProvider` and the chunk cache without memory mapping.
+
+Rebuilds keep the previous files until the new ones are active, so they need double the index disk space.
+Creating a JSON index requires `storage_compatibility_mode` set to `UPGRADING` or `NONE` and all peers on messaging version DS 24.
+Drop all JSON indexes before downgrading to an earlier release.
