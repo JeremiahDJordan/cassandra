@@ -276,30 +276,80 @@ selectStatement returns [SelectStatement.RawStatement expr]
         Term.Raw offset = null;
         List<Ordering.Raw> orderings = new ArrayList<>();
         List<Selectable.Raw> groups = new ArrayList<>();
+        List<Facet.Raw> facets = new ArrayList<>();
+        List<Facet.Raw> rowFacets = new ArrayList<>();
         boolean allowFiltering = false;
         boolean isJson = false;
         SelectOptions options = new SelectOptions();
     }
     : K_SELECT
+        // facet is a valid function name. By consequence, FACET followed by a parenthesis is always the facets
+      ( (K_FACET '(')=> facetClause[facets] ( ',' facetClause[facets] )*
         // json is a valid column name. By consequence, we need to resolve the ambiguity for "json - json"
-      ( (K_JSON selectClause)=> K_JSON { isJson = true; } )? sclause=selectClause
+      | ( (K_JSON selectClause)=> K_JSON { isJson = true; } )? sclause=selectClause
+      )
       K_FROM cf=columnFamilyName
       ( K_WHERE wclause=whereClause )?
       ( K_GROUP K_BY groupByClause[groups] ( ',' groupByClause[groups] )* )?
       ( K_ORDER K_BY orderByClause[orderings] ( ',' orderByClause[orderings] )* )?
       ( K_PER K_PARTITION K_LIMIT rows=intValue { perPartitionLimit = rows; } )?
       ( K_LIMIT rows=intValue { limit = rows; } ( K_OFFSET rows=intValue { offset = rows; } )? )?
+      ( K_FACET K_BY facet[rowFacets] ( ',' facet[rowFacets] )* )?
       ( K_ALLOW K_FILTERING  { allowFiltering = true; } )?
       ( K_WITH properties[options] )?
       {
+          if (!facets.isEmpty() && !rowFacets.isEmpty())
+              addRecognitionError("FACET BY is not supported with SELECT FACET");
           SelectStatement.Parameters params = new SelectStatement.Parameters(orderings,
                                                                              groups,
                                                                              $sclause.isDistinct,
                                                                              allowFiltering,
                                                                              isJson);
           WhereClause where = wclause == null ? WhereClause.empty() : wclause.build();
-          $expr = new SelectStatement.RawStatement(cf, params, $sclause.selectors, where, limit, perPartitionLimit, offset, options);
+          $expr = new SelectStatement.RawStatement(cf, params, $sclause.selectors, where, limit, perPartitionLimit, offset, options, facets.isEmpty() ? rowFacets : facets);
       }
+    ;
+
+facetClause[List<Facet.Raw> facets]
+    : K_FACET '(' facet[facets] ( ',' facet[facets] )* ')'
+    ;
+
+/**
+ * column [TOP n] [AS name]
+ * column RANGES ( >= 10 AND < 20 [AS name], ... ) [AS name]
+ * QUERIES ( condition [AS name], ... ) [AS name]
+ */
+facet[List<Facet.Raw> facets]
+    @init {
+        Facet.Raw f = null;
+        Term.Raw top = null;
+        QueryFacet.Raw queries = new QueryFacet.Raw();
+        List<RangeFacet.RawRange> ranges = new ArrayList<>();
+    }
+    : ( (K_QUERIES '(')=> K_QUERIES '(' facetQuery[queries] ( ',' facetQuery[queries] )* ')' { f = queries; }
+      | c=cident
+        // optional, as a parser of its own for the statement can't tell all that may follow a column
+        ( K_RANGES '(' facetRange[ranges] ( ',' facetRange[ranges] )* ')' { f = new RangeFacet.Raw(c, ranges); }
+        | K_TOP n=intValue { top = n; }
+        )?
+        { if (f == null) f = new FieldFacet.Raw(c, top); }
+      )
+      ( K_AS a=noncol_ident { f.setAlias(a); } )?
+      { facets.add(f); }
+    ;
+
+facetRange[List<RangeFacet.RawRange> ranges]
+    @init { RangeFacet.RawRange range = new RangeFacet.RawRange(); }
+    : facetBound[range] ( K_AND facetBound[range] )? ( K_AS a=noncol_ident { range.setAlias(a); } )? { ranges.add(range); }
+    ;
+
+facetBound[RangeFacet.RawRange range]
+    : op=relationType t=term { range.add(op, t); }
+    ;
+
+facetQuery[QueryFacet.Raw queries]
+    @init { ColumnIdentifier alias = null; }
+    : condition=whereClause ( K_AS a=noncol_ident { alias = a; } )? { queries.add(condition.build(), alias); }
     ;
 
 selectClause returns [boolean isDistinct, List<RawSelector> selectors]
@@ -2219,7 +2269,11 @@ basic_unreserved_keyword returns [String str]
 // Unreserved keywords that are also names of users and identities. They are in lowercase, as the names of functions keep
 // the case of the other keywords.
 name_keyword returns [String str]
-    : k=( K_TOKEN_LIKE
+    : k=( K_FACET
+        | K_RANGES
+        | K_QUERIES
+        | K_TOP
+        | K_TOKEN_LIKE
         | K_TOKEN_REGEX
         | K_TOKEN_RLIKE
         | K_TOKEN_FUZZY

@@ -981,6 +981,8 @@ public class Config
     public volatile DataStorageSpec.LongBytesBound column_value_size_fail_threshold = null;
     public volatile DataStorageSpec.LongBytesBound collection_size_warn_threshold = null;
     public volatile DataStorageSpec.LongBytesBound collection_size_fail_threshold = null;
+    public volatile DataStorageSpec.LongBytesBound facet_buckets_size_warn_threshold = null;
+    public volatile DataStorageSpec.LongBytesBound facet_buckets_size_fail_threshold = null;
     public volatile int items_per_collection_warn_threshold = -1;
     public volatile int items_per_collection_fail_threshold = -1;
     public volatile int fields_per_udt_warn_threshold = -1;
@@ -1271,8 +1273,8 @@ public class Config
      * How the requests using a feature that older nodes don't support check the messaging versions of the other nodes
      * (see {@code org.apache.cassandra.gms.DataStaxFeatureSupport}): the DataStax-only filters, ANN options, index
      * hints, SAI optimizer options and GROUP BY functions, which every node that the query can contact must read, and
-     * LIKE restrictions, which it must evaluate the same way, and CREATE INDEX on blob values, which every node must
-     * support.
+     * LIKE restrictions and partition key restrictions under OR, which it must evaluate the same way, and CREATE INDEX
+     * on blob values, which every node must support.
      */
     public enum NewFeaturePeerVersionCheck
     {
