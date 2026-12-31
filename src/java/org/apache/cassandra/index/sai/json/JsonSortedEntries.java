@@ -428,7 +428,6 @@ final class JsonSortedEntries extends BatchedEntries
             return;
         if (sortKey == null)
         {
-            work.readRows(1);
             ImmutableBTreePartition partition = read(hit.key);
             Row row = row(partition, hit.key);
             RowDocument document = row == null ? null : documents.documentOf(hit.key.partitionKey, row);
@@ -628,10 +627,9 @@ final class JsonSortedEntries extends BatchedEntries
                 break;
             if (!JsonIndexView.isIn(ranges, hit.key.partitionKey))
                 continue;
-            work.readRows(1);
             ImmutableBTreePartition partition = read(hit.key);
             Row row = row(partition, hit.key);
-            // an expiring document counts, as it does for all entries
+            // a document that has expired since the query began counts, as it does for all entries
             SortedPlace place = row == null ? null : expression.place(hit.key, row, 0, work);
             if (place == null || !Arrays.equals(typedValue(place.sortKey), value))
                 rejected(hit.found(value), partition.partitionLevelDeletion(), row);
@@ -691,7 +689,6 @@ final class JsonSortedEntries extends BatchedEntries
     @Nullable
     private byte[] readSortKey(RowKey key)
     {
-        work.readRows(1);
         Row row = row(read(key), key);
         RowDocument document = row == null ? null : documents.documentOf(key.partitionKey, row);
         return document != null && !document.isDeletion() ? expression.sortKey(key, document) : null;

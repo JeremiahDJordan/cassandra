@@ -738,6 +738,26 @@ public class SinglePartitionReadCommand extends ReadCommand implements SinglePar
         return queryMemtableAndDisk(cfs, view, null, executionController);
     }
 
+    /**
+     * Reads the partition as a part of another read, which has the metrics and limits of all its parts by {@link ReadCommand#countAsRead}. Those of the index of a partition
+     * are the ones of this command.
+     *
+     * @return the rows with purgeable tombstones
+     */
+    public ImmutableBTreePartition readMerged(ColumnFamilyStore cfs, ReadExecutionController executionController)
+    {
+        ReadCommand outer = COMMAND.get();
+        COMMAND.set(this);
+        try (UnfilteredRowIterator partition = queryMemtableAndDisk(cfs, executionController))
+        {
+            return ImmutableBTreePartition.create(partition);
+        }
+        finally
+        {
+            COMMAND.set(outer);
+        }
+    }
+
     public UnfilteredRowIterator queryMemtableAndDisk(ColumnFamilyStore cfs,
                                                       ColumnFamilyStore.ViewFragment view,
                                                       Function<CellSourceIdentifier, Transformation<BaseRowIterator<?>>> rowTransformer,

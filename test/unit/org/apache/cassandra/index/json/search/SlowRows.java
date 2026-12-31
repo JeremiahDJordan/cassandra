@@ -61,9 +61,9 @@ public final class SlowRows
         inject();
         Expression onRead = Expression.expr(SlowRows.class.getName()).method("onRead").args();
         Expression onEnd = Expression.expr(SlowRows.class.getName()).method("onEnd").args();
-        for (Class<?> reader : new Class<?>[]{ ReplicaSearch.class, UnorderedRows.class })
+        for (Class<?> reader : new Class<?>[]{ CountedRows.class, UnorderedRows.class })
         {
-            String method = reader == ReplicaSearch.class ? "read" : "readRow";
+            String method = reader == CountedRows.class ? "read" : "readRow";
             Injections.inject(Injections.newCustom("delay_" + method)
                                         .add(InvokePointBuilder.newInvokePoint().onClass(reader).onMethod(method).atEntry())
                                         .add(ActionBuilder.newActionBuilder().actions().doAction(onRead))

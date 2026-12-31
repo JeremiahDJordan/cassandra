@@ -162,7 +162,7 @@ public class SlowRowsTest extends JsonCQLTester
     public void testStoppedPageDoesNotReadRows()
     {
         write(0, 0, "a");
-        PartitionRangeReadCommand command = PartitionRangeReadCommand.allDataRead(currentTableMetadata(), FBUtilities.nowInSeconds());
+        PartitionRangeReadCommand command = (PartitionRangeReadCommand) searchCommand("SELECT * FROM %s WHERE expr(" + index + ", '{\"sort\": {\"price\": 1}}')");
         RowKey key = RowKey.of(getCurrentColumnFamilyStore().decorateKey(ByteBufferUtil.bytes("k0")));
         RowsRequest request = new RowsRequest(command, List.of(key), -1, 0);
         NodeSearches.instance.stop(FBUtilities.getBroadcastAddressAndPort(), request.page);
@@ -175,7 +175,7 @@ public class SlowRowsTest extends JsonCQLTester
     {
         for (int i = 0; i < 40; i++)
             write(i, i, "a");
-        PartitionRangeReadCommand command = PartitionRangeReadCommand.allDataRead(currentTableMetadata(), FBUtilities.nowInSeconds());
+        PartitionRangeReadCommand command = (PartitionRangeReadCommand) searchCommand("SELECT * FROM %s WHERE expr(" + index + ", '{\"sort\": {\"price\": 1}}')");
         List<RowKey> keys = new ArrayList<>();
         for (String id : keys(0, 40))
             keys.add(RowKey.of(getCurrentColumnFamilyStore().decorateKey(ByteBufferUtil.bytes(id))));

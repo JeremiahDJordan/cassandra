@@ -31,6 +31,7 @@ import java.util.function.LongPredicate;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 import java.util.function.Supplier;
+import java.util.function.UnaryOperator;
 
 import javax.annotation.Nullable;
 
@@ -163,7 +164,7 @@ public abstract class ReadCommand extends AbstractReadQuery
 
     // Expose the active command running so transitive calls can lookup this command.
     // This is useful for a few reasons, but mainly because the CQL query is here.
-    private static final FastThreadLocal<ReadCommand> COMMAND = new FastThreadLocal<>();
+    static final FastThreadLocal<ReadCommand> COMMAND = new FastThreadLocal<>();
 
     private final Kind kind;
 
@@ -728,27 +729,6 @@ public abstract class ReadCommand extends AbstractReadQuery
                                   // iterators created inside the try as long as we do close the original resultIterator), or by closing the result.
     public UnfilteredPartitionIterator executeLocally(ReadExecutionController executionController)
     {
-        return executeLocally(executionController, true);
-    }
-
-    /**
-     * Executes a part of another read on the local host, without metrics and limits. The other read has those of the rows it takes by {@link #countAsRead}.
-     */
-    public UnfilteredPartitionIterator executePartLocally(ReadExecutionController executionController)
-    {
-        return executeLocally(executionController, false);
-    }
-
-    /**
-     * Applies the metrics and limits of one local read of this command to rows that are read in parts.
-     */
-    public UnfilteredPartitionIterator countAsRead(UnfilteredPartitionIterator rows)
-    {
-        return withMetricsRecording(withQuerySizeTracking(rows), Keyspace.openAndGetStore(metadata()).metric, nanoTime());
-    }
-
-    private UnfilteredPartitionIterator executeLocally(ReadExecutionController executionController, boolean isWholeRead)
-    {
         long startTimeNanos = nanoTime();
 
         COMMAND.set(this);
@@ -796,14 +776,12 @@ public abstract class ReadCommand extends AbstractReadQuery
 
             try
             {
-                if (isWholeRead)
-                    iterator = withQuerySizeTracking(iterator);
+                iterator = withQuerySizeTracking(iterator);
                 iterator = maybeSlowDownForTesting(iterator);
                 iterator = withQueryCancellation(iterator);
                 iterator = withReadObserver(iterator);
                 iterator = RTBoundValidator.validate(withoutPurgeableTombstones(iterator, cfs, executionController), Stage.PURGED, false);
-                if (isWholeRead)
-                    iterator = withMetricsRecording(iterator, cfs.metric, startTimeNanos);
+                iterator = withMetricsRecording(iterator, cfs.metric, startTimeNanos);
                 if (executionInfo != null)
                     iterator = executionInfo.countFetched(iterator, nowInSec());
 
@@ -1483,9 +1461,9 @@ public abstract class ReadCommand extends AbstractReadQuery
     // Skip purgeable tombstones. We do this because it's safe to do (post-merge of the memtable and sstable at least), it
     // can save us some bandwith, and avoid making us throw a TombstoneOverwhelmingException for purgeable tombstones (which
     // are to some extend an artefact of compaction lagging behind and hence counting them is somewhat unintuitive).
-    protected UnfilteredPartitionIterator withoutPurgeableTombstones(UnfilteredPartitionIterator iterator,
-                                                                     ColumnFamilyStore cfs,
-                                                                     ReadExecutionController controller)
+    public UnfilteredPartitionIterator withoutPurgeableTombstones(UnfilteredPartitionIterator iterator,
+                                                                  ColumnFamilyStore cfs,
+                                                                  ReadExecutionController controller)
     {
         class WithoutPurgeableTombstones extends PurgeFunction
         {
@@ -1509,6 +1487,20 @@ public abstract class ReadCommand extends AbstractReadQuery
             }
         }
         return Transformation.apply(iterator, new WithoutPurgeableTombstones());
+    }
+
+    /**
+     * Makes rows that are read in another way than by {@link #executeLocally} one local read of this command, which the metrics of the table, the guardrail for tombstones, the
+     * thresholds for the size of a local read, the sensors and the observer of reads have once for all rows. A sorted search in a JSON index reads each row that it looks at by
+     * itself, see {@link SinglePartitionReadCommand#readMerged}.
+     *
+     * @param rows with purgeable tombstones, which have a size as well
+     * @param purge leaves these out, before the others are counted
+     */
+    public UnfilteredPartitionIterator countAsRead(UnfilteredPartitionIterator rows, UnaryOperator<UnfilteredPartitionIterator> purge)
+    {
+        rows = withQuerySizeTracking(Transformation.apply(rows, new TrackingRowIterator(Context.from(this))));
+        return withMetricsRecording(purge.apply(withReadObserver(rows)), Keyspace.openAndGetStore(metadata()).metric, nanoTime());
     }
 
     /**

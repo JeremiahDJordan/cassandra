@@ -31,11 +31,9 @@ import org.apache.cassandra.db.ClusteringComparator;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.PartitionPosition;
-import org.apache.cassandra.db.ReadExecutionController;
 import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.db.partitions.ImmutableBTreePartition;
 import org.apache.cassandra.db.rows.Row;
-import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.index.json.DocumentSource;
 import org.apache.cassandra.index.json.JsonExpression;
@@ -45,6 +43,7 @@ import org.apache.cassandra.index.json.SortedPlace;
 import org.apache.cassandra.index.json.query.Filter;
 import org.apache.cassandra.index.json.RowKey;
 import org.apache.cassandra.index.json.text.SearchLimit;
+import org.apache.cassandra.index.json.text.SearchSteps;
 import org.apache.cassandra.index.sai.disk.json.SegmentCondition;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.concurrent.OpOrder;
@@ -380,7 +379,6 @@ abstract class BatchedEntries implements SortedEntries
         RowKey key = source.rowKey(row);
         if (!JsonIndexView.isIn(ranges, key.partitionKey))
             return null;
-        work.readRows(1);
         Row current = row(read(key), key);
         // the caller tests whether it is still alive
         SortedPlace place = current == null ? null : expression.place(key, current, 0, work);
@@ -413,11 +411,8 @@ abstract class BatchedEntries implements SortedEntries
         SinglePartitionReadCommand command = comparator.size() == 0
                                              ? SinglePartitionReadCommand.fullPartitionRead(cfs.metadata(), FBUtilities.nowInSeconds(), key.partitionKey)
                                              : SinglePartitionReadCommand.create(cfs.metadata(), FBUtilities.nowInSeconds(), key.partitionKey, key.clustering(comparator));
-        try (ReadExecutionController controller = command.executionController();
-             UnfilteredRowIterator partition = command.queryMemtableAndDisk(cfs, controller))
-        {
-            return ImmutableBTreePartition.create(partition);
-        }
+        work.spend(SearchSteps.ROW_READ);
+        return work.read(command);
     }
 
     @Nullable

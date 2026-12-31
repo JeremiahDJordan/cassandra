@@ -37,15 +37,12 @@ import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadCommand;
-import org.apache.cassandra.db.ReadExecutionController;
 import org.apache.cassandra.db.ReadResponse;
 import org.apache.cassandra.db.RepairedDataInfo;
 import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.db.partitions.ImmutableBTreePartition;
 import org.apache.cassandra.db.partitions.SingletonUnfilteredPartitionIterator;
-import org.apache.cassandra.db.partitions.UnfilteredPartitionIterators;
 import org.apache.cassandra.db.rows.Row;
-import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.index.IndexNotAvailableException;
 import org.apache.cassandra.index.json.AbstractJsonIndex;
@@ -150,12 +147,11 @@ final class ReplicaSearch
     /**
      * @return the read that a search is for the metrics and limits of the table
      */
-    private static ReadCommand localRead(SearchRequest request)
+    static ReadCommand localRead(PartitionRangeReadCommand command, List<AbstractBounds<PartitionPosition>> ranges)
     {
-        PartitionRangeReadCommand command = request.command;
-        if (!NamedPartitions.areNamed(request.ranges))
+        if (!NamedPartitions.areNamed(ranges))
             return command;
-        DecoratedKey key = NamedPartitions.key(request.ranges.get(0));
+        DecoratedKey key = NamedPartitions.key(ranges.get(0));
         return trackingAs(command, SinglePartitionReadCommand.create(command.metadata(), command.nowInSec(), key, command.columnFilter(), command.clusteringIndexFilter(key)));
     }
 
@@ -196,7 +192,7 @@ final class ReplicaSearch
         int rejected = 0;
         int limit = command.limits().count();
         // the entries are of a moment before any row is read, so a row that moves meanwhile was at the place of its entry
-        try (CountedRows counted = new CountedRows(localRead(request));
+        try (CountedRows counted = work.countIn(new CountedRows(localRead(command, request.ranges), work)).begin();
              SortedEntries entries = entries(index, expression, request, work);
              EntryRows rows = new EntryRows(command, expression, entries, hitKeys, work))
         {
@@ -218,7 +214,6 @@ final class ReplicaSearch
                 }
 
                 hitKeys.add(key);
-                counted.countHit(partition);
                 boolean isWanted = hasAllRows || !areRowsOver && request.wantsRow(key);
                 long size = isWanted ? (long) rows.row.dataSize() + RowReads.staticRowBytes(partition) : 0;
                 areRowsOver |= !hasAllRows && bytes + size > request.maxRowBytes;
@@ -276,18 +271,17 @@ final class ReplicaSearch
         RowReads.Source source = () -> {
             if (!keys.hasNext())
                 return null;
-            work.readRows(1);
+            work.spend(SearchSteps.ROW_READ);
             return request.read(keys.next());
         };
-        try (CountedRows counted = new CountedRows(request.read(request.keys.get(0)));
-             RowReads.Rows reads = RowReads.instance.rows(table.id, source, ReplicaSearch::read, work::isOver))
+        try (CountedRows counted = work.countIn(new CountedRows(request.read(request.keys.get(0)), work)).begin();
+             RowReads.Rows reads = RowReads.instance.rows(table.id, source, work::read, work::isOver))
         {
             for (RowKey key : request.keys)
             {
                 if (bytes >= MAX_BATCH_BYTES)
                     break;
                 ImmutableBTreePartition partition = reads.next(wanted(request.keys.size(), rows.size(), bytes));
-                counted.count(partition);
                 Row row = partition.getRow(key.clustering(table.comparator));
                 bytes += RowReads.staticRowBytes(partition);
                 bytes += row == null ? 0 : row.dataSize();
@@ -298,6 +292,10 @@ final class ReplicaSearch
         catch (IOException e)
         {
             throw new UncheckedIOException(e);
+        }
+        finally
+        {
+            request.onRowsFetched(work.rowsRead());
         }
         work.countRowsFound(found);
         return new RowsBatch(rows, work.usedSteps());
@@ -320,18 +318,6 @@ final class ReplicaSearch
     {
         // the digest of the row doesn't depend on others
         return trackingAs(command, SinglePartitionReadCommand.create(command.metadata(), command.nowInSec(), key.partitionKey, command.columnFilter(), key.filter(command.metadata().comparator)));
-    }
-
-    /**
-     * Reads a row that a request looks at. In the metrics and limits of the table are only its {@link CountedRows}.
-     */
-    static ImmutableBTreePartition read(SinglePartitionReadCommand read)
-    {
-        try (ReadExecutionController controller = read.executionController();
-             UnfilteredRowIterator partition = UnfilteredPartitionIterators.getOnlyElement(read.executePartLocally(controller), read))
-        {
-            return ImmutableBTreePartition.create(partition);
-        }
     }
 
     private static ReadResponse response(ImmutableBTreePartition partition, SinglePartitionReadCommand read, boolean isLocal, boolean onlyReplica)
@@ -408,7 +394,7 @@ final class ReplicaSearch
             this.entries = entries;
             this.hitKeys = hitKeys;
             this.work = work;
-            this.rows = RowReads.instance.rows(command.metadata().id, this, ReplicaSearch::read, work::isOver);
+            this.rows = RowReads.instance.rows(command.metadata().id, this, work::read, work::isOver);
         }
 
         @Override
@@ -431,10 +417,7 @@ final class ReplicaSearch
                 lastKey = key;
                 asked.add(new Asked(next, read));
                 if (read != null)
-                {
-                    work.countRowsRead(1);
                     return read;
-                }
             }
             return null;
         }
