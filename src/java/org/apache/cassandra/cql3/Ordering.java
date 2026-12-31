@@ -472,6 +472,73 @@ public class Ordering
             }
         }
 
+        /**
+         * The value at a place in the document of a column.
+         */
+        public static class DocumentField implements Expression
+        {
+            public final DocumentPath path;
+            public final NullPlacement nulls;
+
+            DocumentField(DocumentPath path, NullPlacement nulls)
+            {
+                this.path = path;
+                this.nulls = nulls;
+            }
+
+            @Override
+            public Ordering.Expression bind(TableMetadata table, VariableSpecifications boundNames, Ordering.Direction direction)
+            {
+                path.checkIsInDocument(table);
+                throw invalidRequest(PathRelation.PATHS_NOT_SUPPORTED, path);
+            }
+        }
+
+        /**
+         * The score of the words at places in the document of a column.
+         */
+        public static class DocumentWords implements Expression
+        {
+            public final List<DocumentPath> paths;
+            /** With a {@code null} for each path without one. */
+            public final List<Term.Raw> weights;
+            public final Term.Raw query;
+
+            DocumentWords(List<DocumentPath> paths, List<Term.Raw> weights, Term.Raw query)
+            {
+                this.paths = paths;
+                this.weights = weights;
+                this.query = query;
+            }
+
+            @Override
+            public Ordering.Expression bind(TableMetadata table, VariableSpecifications boundNames, Ordering.Direction direction)
+            {
+                paths.get(0).checkIsInDocument(table);
+                throw invalidRequest(PathRelation.PATHS_NOT_SUPPORTED, paths.get(0));
+            }
+        }
+
+        /**
+         * {@code ORDER BY GEO_DISTANCE(doc.place, point)}, parsed to give a clear error.
+         */
+        public static class DocumentGeoDistance implements Expression
+        {
+            public final DocumentPath path;
+
+            DocumentGeoDistance(DocumentPath path)
+            {
+                this.path = path;
+            }
+
+            @Override
+            public Ordering.Expression bind(TableMetadata table, VariableSpecifications boundNames, Ordering.Direction direction)
+            {
+                path.checkIsInDocument(table);
+                throw invalidRequest("ORDER BY %s is not supported on document paths", GeoPredicate.GEO_DISTANCE);
+            }
+        }
+
         public static class Ann implements Expression
         {
             final ColumnIdentifier columnId;

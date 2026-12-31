@@ -79,6 +79,8 @@ import org.apache.cassandra.cql3.facets.Facet;
 import org.apache.cassandra.cql3.facets.FacetValueCounter;
 import org.apache.cassandra.cql3.facets.Facets;
 import org.apache.cassandra.cql3.functions.Function;
+import org.apache.cassandra.cql3.restrictions.CustomIndexExpression;
+import org.apache.cassandra.cql3.restrictions.DocumentSearch;
 import org.apache.cassandra.cql3.restrictions.ExternalRestriction;
 import org.apache.cassandra.cql3.restrictions.IndexRestrictions;
 import org.apache.cassandra.cql3.restrictions.Restrictions;
@@ -954,11 +956,12 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
         // The filters of a query with facets are guarded together with the conditions of the facets. A read of facets does
         // that when it binds them. The read of their rows does it here, as it is the first of the two.
         boolean guardFilters = facets == null && facetCounts == null;
-        boolean ignoresOrder = aggregationSpec == AggregationSpecification.AGGREGATE_EVERYTHING && selection.ignoresOrder();
-        RowFilter restrictionsFilter = restrictions.getRowFilter(indexRegistry, options, state, boundOptions, guardFilters);
+        boolean countsDocuments = aggregationSpec == AggregationSpecification.AGGREGATE_EVERYTHING && selection.ignoresOrder();
+        int limit = userOffset == NO_OFFSET ? userLimit : IntMath.saturatedAdd(userLimit, userOffset);
+        RowFilter restrictionsFilter = restrictions.getRowFilter(indexRegistry, options, state, boundOptions, guardFilters, limit, countsDocuments);
         if ((facetStatement != null || facets != null) && restrictionsFilter.customExpression != null)
             restrictionsFilter.customExpression.validateForFacets();
-        if (facets != null || ignoresOrder && isOrderedByValues(restrictionsFilter))
+        if (facets != null || countsDocuments && isOrderedByValues(restrictionsFilter))
             restrictionsFilter = restrictionsFilter.withoutOrder();
         if (facets == null && facetCounts != null)
         {
@@ -2254,7 +2257,8 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
 
     public RowFilter getRowFilter(QueryOptions options, ClientState state, IndexRegistry indexRegistry) throws InvalidRequestException
     {
-        RowFilter filter = restrictions.getRowFilter(indexRegistry, options, state, selectOptions.bind(options), true);
+        boolean countsDocuments = getAggregationSpec(options) == AggregationSpecification.AGGREGATE_EVERYTHING && selection.ignoresOrder();
+        RowFilter filter = restrictions.getRowFilter(indexRegistry, options, state, selectOptions.bind(options), true, getLimit(options), countsDocuments);
         guardIntersectFiltering(filter, options.getConsistency(), state);
         return SystemKeyspacesFiltering.filter(filter, table, state);
     }
@@ -2513,6 +2517,9 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
         public final Term.Raw offset;
         public final SelectOptions options;
         public final List<Facet.Raw> facets;
+        /** The one of {@link #withSearch}, as long as the text of the statement lacks it. */
+        @Nullable
+        private CustomIndexExpression addedSearch;
 
         public RawStatement(QualifiedName cfName,
                             Parameters parameters,
@@ -2548,6 +2555,13 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
         }
 
         @Override
+        public void setRawCQLStatement(String queryString)
+        {
+            super.setRawCQLStatement(queryString);
+            addedSearch = null;
+        }
+
+        @Override
         public SelectStatement prepare(ClientState state, UnaryOperator<String> keyspaceMapper)
         {
             setKeyspace(state);
@@ -2559,11 +2573,24 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
             String ks = keyspaceMapper.apply(keyspace());
             TableMetadata table = Schema.instance.validateTable(ks, name());
 
+            String comment = addedSearch == null || rawCQLStatement == null ? null : addedSearch.toRedactedComment(table);
+            if (comment != null)
+            {
+                RawStatement shown = with(whereClause, parameters.orderings);
+                shown.rawCQLStatement = rawCQLStatement + ' ' + comment;
+                return shown.prepare(state, forView, keyspaceMapper);
+            }
+
             // Besides actual restrictions (where clauses), prepareRestrictions will include the user-provided index hints,
             // which are needed to determine what indexes to use for the query and to validate whether filtering is needed.
             IndexHints indexHints = options.parseIndexHints(table, IndexRegistry.obtain(table));
 
             checkTrue(selectClause != null || parameters.orderings.isEmpty(), "ORDER BY is not supported with SELECT FACET");
+            // a view has no index to answer them, and refuses them with its other conditions
+            DocumentSearch.Rest rest = forView ? null : DocumentSearch.extract(table, whereClause, parameters.orderings, IndexRegistry.obtain(table), indexHints);
+            if (rest != null)
+                return with(rest.where, rest.orderings).prepare(state, false, keyspaceMapper);
+
             if (selectClause == null)
             {
                 checkTrue(parameters.groups.isEmpty(), "GROUP BY is not supported with SELECT FACET");
@@ -2654,6 +2681,35 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                                        options.prepare(table, bindVariables),
                                        null,
                                        facets.isEmpty() ? null : prepareFacetsOfRows(state, table, indexHints));
+        }
+
+        /**
+         * Adds a search in a JSON index to the conditions, as {@code expr()} does. For callers in the server, which prepare and execute the result like the statement of a
+         * client, with its permissions, limit and consistency level. The text of the prepared statement has the search as a comment without its
+         * values, for the logs that show this text. A text that is set after this call stays as it is.
+         *
+         * @param index the name of the index
+         * @param expression with a filter and an order, see {@link org.apache.cassandra.index.json.query.SearchWriter}
+         */
+        public RawStatement withSearch(String index, ByteBuffer expression)
+        {
+            CustomIndexExpression search = CustomIndexExpression.search(index, expression);
+            List<WhereClause.ExpressionElement> elements = List.of(whereClause.root(), new WhereClause.CustomIndexExpressionElement(search));
+            RawStatement statement = with(WhereClause.ofAll(elements), parameters.orderings);
+            statement.addedSearch = search;
+            return statement;
+        }
+
+        /**
+         * @return this statement with other conditions and orders
+         */
+        private RawStatement with(WhereClause where, List<Ordering.Raw> orderings)
+        {
+            Parameters others = new Parameters(orderings, parameters.groups, parameters.isDistinct, parameters.allowFiltering, parameters.isJson);
+            RawStatement statement = new RawStatement(qualifiedName, others, selectClause, where, limit, perPartitionLimit, offset, options, facets);
+            statement.bindVariables = bindVariables;
+            statement.rawCQLStatement = rawCQLStatement;
+            return statement;
         }
 
         /**

@@ -75,6 +75,7 @@ import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.IndexRegistry;
 import org.apache.cassandra.index.NoopIndex;
+import org.apache.cassandra.index.json.AbstractJsonIndex;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.StorageAttachedIndexGroup;
 import org.apache.cassandra.schema.ColumnMetadata;
@@ -454,6 +455,9 @@ public class StatementRestrictions
         {
             assert element instanceof WhereClause.AndElement || nestingLevel > 0:
                     "Root of the WHERE clause expression tree must be a conjunction";
+            // a SELECT has none left, see DocumentSearch
+            checkFalse(element.exists(WhereClause.NotElement.class::isInstance), "NOT is not supported in %s. It can only be around conditions of a SELECT on paths of a text column", element);
+
             PartitionKeySingleRestrictionSet.Builder partitionKeyRestrictionSet = PartitionKeySingleRestrictionSet.builder(table.partitionKeyAsClusteringComparator());
             ClusteringColumnRestrictions.Builder clusteringColumnsRestrictionSet = ClusteringColumnRestrictions.builder(table, allowFiltering, indexRegistry, indexHints);
             RestrictionSet.Builder nonPrimaryKeyRestrictionSet = RestrictionSet.builder();
@@ -1063,6 +1067,7 @@ public class StatementRestrictions
                 throw new InvalidRequestException(IndexRestrictions.MULTIPLE_EXPRESSIONS);
 
             Index index = customIndex(expressions.get(0), indexRegistry);
+            checkFalse(index instanceof AbstractJsonIndex && indexHints.excludes(index), "The index %s of expr() is in excluded_indexes", index.getIndexMetadata().name);
             boolean isFilterOfOrdering = !orderings.isEmpty() && index.isFilterOfOrdering(orderings.get(0).expression);
             CustomIndexExpression expression = expressions.get(0).copy(isFilterOfOrdering);
 
@@ -1176,6 +1181,9 @@ public class StatementRestrictions
 
     public void throwRequiresAllowFilteringError(TableMetadata table, ClientState state)
     {
+        // filtering doesn't make it possible either
+        if (documentSearch() != null)
+            throw invalidRequest(DocumentSearch.OTHER_RESTRICTION);
         if (hasIndexBasedOrdering())
             throw invalidRequest(StatementRestrictions.NON_CLUSTER_ORDERING_REQUIRES_ALL_RESTRICTED_NON_PARTITION_KEY_COLUMNS_INDEXED_MESSAGE);
 
@@ -1550,6 +1558,17 @@ public class StatementRestrictions
         return getRowFilter(indexRegistry, options, clientState, selectOptions, true);
     }
 
+    @Nullable
+    private DocumentSearch documentSearch()
+    {
+        for (ExternalRestriction expression : filterRestrictions.getExternalExpressions())
+        {
+            if (expression instanceof DocumentSearch)
+                return (DocumentSearch) expression;
+        }
+        return null;
+    }
+
     /**
      * @param guardFilters whether to check the {@code query_filters} guardrail, or leave that to the caller
      */
@@ -1559,7 +1578,20 @@ public class StatementRestrictions
                                   SelectOptions selectOptions,
                                   boolean guardFilters)
     {
-        if (selectOptions.hasProperty(SelectOptions.BM25_OPTIONS) && !hasBm25Ordering())
+        return getRowFilter(indexRegistry, options, clientState, selectOptions, guardFilters, Integer.MAX_VALUE, false);
+    }
+
+    public RowFilter getRowFilter(IndexRegistry indexRegistry,
+                                  QueryOptions options,
+                                  ClientState clientState,
+                                  SelectOptions selectOptions,
+                                  boolean guardFilters,
+                                  int limit,
+                                  boolean countsDocuments)
+    {
+        DocumentSearch documents = documentSearch();
+        boolean areWordsInDocuments = documents != null && documents.isRanked();
+        if (selectOptions.hasProperty(SelectOptions.BM25_OPTIONS) && !areWordsInDocuments && !hasBm25Ordering())
             throw new InvalidRequestException("bm25_options requires ORDER BY ... BM25 OF ...");
 
         boolean hasAnnOptions = selectOptions.hasANNOptions();
@@ -1582,12 +1614,13 @@ public class StatementRestrictions
 
         ANNOptions annOptions = selectOptions.parseANNOptions();
         BM25Options bm25Options = selectOptions.parseBM25Options();
-        bm25Options.validateForColumns(hasMultiColumnBm25Ordering());
+        BM25Options optionsOfColumns = areWordsInDocuments ? BM25Options.NONE : bm25Options;
+        optionsOfColumns.validateForColumns(hasMultiColumnBm25Ordering());
         OptimizerOptions optimizerOptions = selectOptions.parseOptimizerOptions();
 
-        RowFilter.Builder filterBuilder = new RowFilter.Builder(needsReconciliation, indexRegistry, indexHints, optimizerOptions);
+        RowFilter.Builder filterBuilder = new RowFilter.Builder(needsReconciliation, indexRegistry, indexHints, optimizerOptions).withDocumentOptions(bm25Options, limit, countsDocuments);
         return filterBuilder.buildFromRestrictions(this, table, options, clientState, annOptions, guardFilters)
-                            .withBM25Options(bm25Options)
+                            .withBM25Options(optionsOfColumns)
                             .withReplicaFilteringStrictness(table.keyspace, options.getConsistency());
     }
 

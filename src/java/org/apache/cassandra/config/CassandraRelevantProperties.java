@@ -624,6 +624,40 @@ public enum CassandraRelevantProperties
     /** Java Virtual Machine implementation name */
     JAVA_VM_NAME("java.vm.name"),
     JOIN_RING("cassandra.join_ring", "true"),
+    /**
+     * The threads that read rows for the searches on JSON indexes of a node at the same time when the storage is slow, beside
+     * those that search. By default as many as concurrent_reads. With 0 each search reads its rows one after the other.
+     */
+    JSON_INDEX_CONCURRENT_ROW_READS("cassandra.index.json.concurrent_row_reads"),
+    /**
+     * What the filters of all queries on JSON indexes can hold on a node, such as 2GiB, by default an eighth of the heap. The terms
+     * and open lists for the words of a $match count, the rows that a filter collects for a range or for words, and in memtables
+     * the sets of rows that match a condition. A query can use an equal part of it for each thread that reads and each place of a
+     * ranked search.
+     */
+    JSON_INDEX_MAX_MEMORY_OF_FILTERS("cassandra.index.json.max_memory_of_filters"),
+    /**
+     * The places for ranked searches on JSON indexes that a node runs at the same time, by default as many as it has cores.
+     * A search takes one for each 1,000 lists that it opens.
+     */
+    JSON_INDEX_MAX_RANKED_SEARCHES("cassandra.index.json.max_ranked_searches"),
+    /**
+     * The reads by key that a page of a sorted query on a JSON index can make in one token range for rows that only a
+     * part of the replicas has found, before it reads the range from another replica, and then fails.
+     */
+    JSON_INDEX_MAX_READS_OF_DIFFERENCES("cassandra.index.json.max_reads_of_differences", "1000"),
+    /** Whether a JSON index can have the whole rows of a table, whose searches can miss rows of which some cells have expired. */
+    JSON_INDEX_ROWS("cassandra.index.json.rows", "false"),
+    /**
+     * The steps that one page of a query on a JSON index can use on a node: an entry of a list of rows is one, a
+     * row that is read and judged 5,000. By default those of 80% of the range request timeout, 2.7 billion at 10 s,
+     * and without an order those of 80% of the read request timeout if that is shorter. A page that has used a fiftieth
+     * of them when 80% of its time are over is refused, too, unless it has waited for so long that it has run for less than
+     * half of it.
+     */
+    JSON_INDEX_SEARCH_STEP_LIMIT("cassandra.index.json.search_step_limit"),
+    /** How long a coordinator uses the counts of the words of a ranked search again for equal searches. */
+    JSON_INDEX_STATISTICS_VALIDITY_IN_MS("cassandra.index.json.statistics_validity_in_ms", "10000"),
     /** startup checks properties */
     LIBJEMALLOC("cassandra.libjemalloc"),
     /** Line separator ("\n" on UNIX). */
