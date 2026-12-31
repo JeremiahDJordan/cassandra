@@ -309,6 +309,12 @@ Upgrading
     - A counter update that isn't coordinated by one of its replicas fails if its result doesn't reach the consistency
       level. Before, the client was told that it had succeeded. As with any counter update that fails, it may have been
       counted, so repeating it can count it twice. (CASSANDRA-XXXXX)
+    - SELECT, UPDATE and DELETE with an IN on a partition key column reach each partition that it names, also when two
+      values are equal for their type but have different bytes, such as the decimals 1.1 and 1.10. Earlier releases read
+      or changed only one of these partitions. Each of them counts for the guardrail partition_keys_in_select. Without
+      paging, such a SELECT at SERIAL or LOCAL_SERIAL is refused on tables that use Paxos, which reads one partition
+      only. A paged one can end early, or skip or repeat rows, without an error if nodes of both versions serve its
+      pages during a rolling upgrade, and has to be started again from its first page. (CASSANDRA-XXXXX)
     - Do not set the UnifiedCompactionStrategy table option max_sstables_per_shard_factor until every node runs
       6.0-alpha3 or later, or 5.0.10 or later. Earlier versions, including 6.0-alpha1 and 6.0-alpha2, do not
       recognize the option. When one of them coordinates a schema change that validates the whole table definition,

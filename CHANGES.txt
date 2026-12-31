@@ -468,6 +468,7 @@ Merged from 4.1:
  * Fix races deleting CDC files and commit log segments (CASSANDRA-19039)
  * PreV5Handlers.toFlushItem may leak memory on disconnected channel (CASSANDRA-21766)
 Merged from 4.0:
+ * Reach each partition of an IN on the partition key when equal values have different bytes (CASSANDRA-XXXXX)
  * Refuse an empty partition key in an index query (CASSANDRA-XXXXX)
  * Apply the token restriction to an index query with a full partition key (CASSANDRA-XXXXX)
  * Name the argument in the error of an unsupported cast (CASSANDRA-XXXXX)
