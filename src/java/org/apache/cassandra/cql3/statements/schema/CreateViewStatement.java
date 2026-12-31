@@ -370,6 +370,8 @@ public final class CreateViewStatement extends AlterSchemaStatement
                       "the corresponding data in the parent table.");
         }
 
+        if (attrs.asNewTableParams(keyspaceName).allowMultiColumnBm25())
+            throw ire("Cannot set allow_multi_column_bm25 on a materialized view");
     }
 
     /*

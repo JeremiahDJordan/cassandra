@@ -1162,7 +1162,7 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
         boolean isOldFormat = metadata.totalTermCount == INVALID_TOTAL_TERM_COUNT
                               || orderer.bm25stats.hasOldFormatIndex();
         double avgDocLength = orderer.bm25stats.getAvgDocLength();
-        if (isOldFormat || limit <= 0 || limit == Integer.MAX_VALUE || avgDocLength <= 0.0 || !Double.isFinite(avgDocLength))
+        if (orderer.isDisjunctiveBM25() || isOldFormat || limit <= 0 || limit == Integer.MAX_VALUE || avgDocLength <= 0.0 || !Double.isFinite(avgDocLength))
         {
             if (keys != null)
                 return InvertedIndexSearcher.orderResultsByBM25(sstable, indexContext, metadata, docLengthsMeta, queryContext, keys, orderer);

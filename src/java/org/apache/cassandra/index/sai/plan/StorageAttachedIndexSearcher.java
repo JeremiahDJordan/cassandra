@@ -95,6 +95,7 @@ import org.apache.cassandra.index.sai.utils.BM25Utils;
 import org.apache.cassandra.index.sai.utils.CellWithSource;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithByteComparable;
+import org.apache.cassandra.index.sai.utils.PrimaryKeyWithMultiColumnScore;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithScore;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithSortKey;
 import org.apache.cassandra.index.sai.utils.RangeUtil;
@@ -296,14 +297,18 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
 
         int numReferencedIndexes = filterTree.maxSSTableIndexesPerExpression(controller);
         Orderer orderer = controller.getOrderer();
-        // Explicit null placement has no existence check in the filter tree.
-        if (orderer != null && orderer.includesNulls())
+        // Explicit null placement and multi-column BM25 have no existence check in the filter tree.
+        if (orderer != null && (orderer.includesNulls() || orderer.isMultiColumnBM25()))
         {
-            int count = 0;
-            for (SSTableIndex index : orderer.context.getView().getIndexes())
-                if (controller.indexInRange(index))
-                    count++;
-            numReferencedIndexes = Math.max(count, numReferencedIndexes);
+            List<IndexContext> contexts = orderer.isMultiColumnBM25() ? orderer.bm25Contexts() : Collections.singletonList(orderer.context);
+            for (int i = 0; i < contexts.size(); i++)
+            {
+                int count = 0;
+                for (SSTableIndex index : contexts.get(i).getView().getIndexes())
+                    if (controller.indexInRange(index))
+                        count++;
+                numReferencedIndexes = Math.max(count, numReferencedIndexes);
+            }
         }
 
         if (Guardrails.saiSSTableIndexesPerQuery.failsOn(numReferencedIndexes, null))
@@ -1242,6 +1247,10 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
         private @Nullable PrimaryKeyWithSortKey currentSortKey(PrimaryKey pk, Row row)
         {
             Orderer orderer = controller.getOrderer();
+            // it scores the current values of the rows itself
+            if (orderer.isBM25() && controller.usesMultiColumnBM25Executor())
+                return null;
+
             IndexContext context = orderer.context;
             Cell<?> cell = row.getCell(context.getDefinition());
             if (cell == null || !cell.isLive(nowInSec) || !(cell instanceof CellWithSource))
@@ -1340,8 +1349,11 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
                 // older timestamp, a row deletion that the row's data supersedes (a row deleted and written again)
                 // would shadow the score, and the coordinator would drop it when it deserializes the row.
                 float score = ((PrimaryKeyWithScore) primaryKeyWithSortKey).getExactScore(orderer, originalRow);
+                long scoreTimestamp = orderer.isMultiColumnBM25()
+                                      ? PrimaryKeyWithMultiColumnScore.maxLiveColumnTimestamp(originalRow, orderer.bm25Contexts(), nowInSec)
+                                      : originalRow.getCell(orderer.context.getDefinition()).timestamp();
                 columnData.add(BufferCell.live(syntheticScoreColumn,
-                                               originalRow.getCell(orderer.context.getDefinition()).timestamp(),
+                                               scoreTimestamp,
                                                FloatType.instance.decompose(score)));
 
                 Unfiltered row = BTreeRow.create(originalRow.clustering(),

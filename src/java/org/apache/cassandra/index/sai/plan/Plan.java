@@ -44,6 +44,7 @@ import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIntersectionIterator;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
 import org.apache.cassandra.index.sai.iterators.KeyRangeUnionIterator;
+import org.apache.cassandra.index.sai.utils.MultiColumnBM25Query;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.index.sai.utils.TreeFormatter;
 import org.apache.cassandra.io.util.FileUtils;
@@ -1259,6 +1260,8 @@ abstract public class Plan
             assert predicate != null || ordering != null;
             if (predicate != null)
                 consumer.accept(predicate.context);
+            else if (ordering.isMultiColumnBM25())
+                ordering.bm25Contexts().forEach(consumer);
             else
                 consumer.accept(ordering.context);
         }
@@ -1669,6 +1672,13 @@ abstract public class Plan
         {
             if (ordering.isBM25())
             {
+                if (ordering.usesMultiColumnBM25Engine() || ordering.isDisjunctiveBM25())
+                {
+                    double bm25Selectivity = factory.costEstimator.estimateBM25Selectivity(ordering);
+                    if (sourceMatchesQueryTerm())
+                        return min(source.selectivity(), bm25Selectivity);
+                    return min(source.selectivity() * bm25Selectivity, bm25Selectivity);
+                }
                 CostEstimator.OrderedSSTables tables = factory.costEstimator.v10Bm25SSTables(ordering);
                 if (tables.v10Filtered > 0 || factory.tableMetrics.sstables == 0)
                     return conjunctiveBm25Selectivity(factory.costEstimator.estimateBM25Selectivity(ordering));
@@ -1714,7 +1724,7 @@ abstract public class Plan
 
         private boolean isSingleColumnBm25QueryTermScan(Plan node)
         {
-            if (!(node instanceof IndexScan))
+            if (ordering.usesMultiColumnBM25Engine() || !(node instanceof IndexScan))
                 return false;
             IndexScan scan = (IndexScan) node;
             String indexName = ordering.getIndexName();
@@ -1732,6 +1742,50 @@ abstract public class Plan
             return !queryTerms.isEmpty()
                    && (queryTerms.contains(scan.predicate.lower.value.raw)
                        || queryTerms.contains(scan.predicate.lower.value.encoded));
+        }
+
+        private boolean isMultiColumnBm25QueryTermScan(Plan node, MultiColumnBM25Query query)
+        {
+            if (!(node instanceof IndexScan))
+                return false;
+            IndexScan scan = (IndexScan) node;
+            String scanIndex = scan.getIndexName();
+            if (scanIndex == null
+                || scan.predicate == null
+                || scan.predicate.phrase() != null
+                || scan.predicate.lower == null
+                || scan.predicate.lower.value == null)
+                return false;
+            Expression.Op op = scan.predicate.getOp();
+            if (op != Expression.Op.MATCH && op != Expression.Op.EQ)
+                return false;
+            ByteBuffer raw = scan.predicate.lower.value.raw;
+            ByteBuffer encoded = scan.predicate.lower.value.encoded;
+            int fieldCount = query.fieldCount();
+            for (int f = 0; f < fieldCount; f++)
+            {
+                if (!scanIndex.equals(query.context(f).getIndexName()))
+                    continue;
+                if (query.containsFieldTerm(f, raw) || query.containsFieldTerm(f, encoded))
+                    return true;
+            }
+            return false;
+        }
+
+        private boolean sourceMatchesQueryTerm()
+        {
+            if (ordering.isPatternBM25())
+                return false;
+            if (ordering.isMultiColumnBM25())
+            {
+                MultiColumnBM25Query query = ordering.getMultiColumnBM25Query();
+                if (!query.hasAnyMatchableField())
+                    return false;
+                return source.contains(node -> isMultiColumnBm25QueryTermScan(node, query));
+            }
+            if (ordering.getIndexName() == null || ordering.getQueryTerms().isEmpty())
+                return false;
+            return source.contains(this::isSingleColumnBm25QueryTermScan);
         }
 
         @Override
@@ -1938,6 +1992,13 @@ abstract public class Plan
         }
 
         @Override
+        protected void visitIndexes(Consumer<IndexContext> consumer)
+        {
+            if (ordering.usesMultiColumnBM25Engine())
+                ordering.bm25Contexts().forEach(consumer);
+        }
+
+        @Override
         protected String description(Redaction redaction)
         {
             return ordering.toString(redaction);
@@ -2025,7 +2086,10 @@ abstract public class Plan
         @Override
         protected void visitIndexes(Consumer<IndexContext> consumer)
         {
-            consumer.accept(ordering.context);
+            if (ordering.isMultiColumnBM25())
+                ordering.bm25Contexts().forEach(consumer);
+            else
+                consumer.accept(ordering.context);
         }
 
         @Override
@@ -2100,7 +2164,10 @@ abstract public class Plan
         @Override
         protected void visitIndexes(Consumer<IndexContext> consumer)
         {
-            consumer.accept(ordering.context);
+            if (ordering.isMultiColumnBM25())
+                ordering.bm25Contexts().forEach(consumer);
+            else
+                consumer.accept(ordering.context);
         }
 
         @Override
@@ -2654,7 +2721,7 @@ abstract public class Plan
 
         private static boolean matchesSingleBm25QueryTerm(IndexScan indexScan, Orderer ordering)
         {
-            if (indexScan.predicate == null || indexScan.predicate.phrase() != null)
+            if (ordering.usesMultiColumnBM25Engine() || indexScan.predicate == null || indexScan.predicate.phrase() != null)
                 return false;
             Expression.Op op = indexScan.predicate.getOp();
             if ((op != Expression.Op.MATCH && op != Expression.Op.EQ)

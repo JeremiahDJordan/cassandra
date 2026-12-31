@@ -249,6 +249,8 @@ public abstract class RestrictionSet implements Restrictions
             for (Map.Entry<ColumnMetadata, SingleRestriction> entry : restrictionsMap.entries())
             {
                 SingleRestriction restriction = entry.getValue();
+                if (restriction instanceof MultiColumnBm25Restriction && !entry.getKey().equals(restriction.getFirstColumn()))
+                    continue;
                 rowFilter.addAllAsConjunction(b -> restriction.addToRowFilter(b, indexRegistry, options, annOptions, indexHints));
             }
         }

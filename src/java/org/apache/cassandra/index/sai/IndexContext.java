@@ -1823,7 +1823,9 @@ public class IndexContext implements ComponentsContext
         // Only iterate over the top level expressions because that is where the ANN and BM25 expressions are located.
         for (RowFilter.Expression expression : rowFilter.root.expressions())
         {
-            if (expression.column().compareTo(column) != 0)
+            boolean isMultiBm25 = expression instanceof RowFilter.MultiColumnBm25Expression;
+            if (expression.column().compareTo(column) != 0
+                && (!isMultiBm25 || !((RowFilter.MultiColumnBm25Expression) expression).columns().contains(column)))
                 continue;
 
             Operator operator = expression.operator();
@@ -1849,9 +1851,10 @@ public class IndexContext implements ComponentsContext
                     VectorValidation.validateIndexable(value, vectorSimilarityFunction);
                     return;
                 case BM25:
-                    if (version().onOrAfter(Version.BM25_EARLIEST))
+                    Version required = Orderer.minimumBM25Version(rowFilter.bm25Options, isMultiBm25);
+                    if (version().onOrAfter(required))
                         return;
-                    throw new InvalidRequestException(QueryController.bm25VersionMessage(getIndexName(), Version.BM25_EARLIEST));
+                    throw new InvalidRequestException(QueryController.bm25VersionMessage(getIndexName(), required));
                 default:
                     return;
             }

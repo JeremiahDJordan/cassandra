@@ -378,7 +378,16 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
         ColumnMetadata scoreColumn = selection.scoreColumn();
         if (scoreColumn != null && scoreColumn.sythenticSourceColumn != null)
         {
-            authorizeScore(state, table.getColumn(scoreColumn.sythenticSourceColumn));
+            List<ColumnMetadata> multiColumns = restrictions.multiColumnBm25Columns();
+            if (multiColumns != null)
+            {
+                for (int i = 0; i < multiColumns.size(); i++)
+                    authorizeScore(state, multiColumns.get(i));
+            }
+            else
+            {
+                authorizeScore(state, table.getColumn(scoreColumn.sythenticSourceColumn));
+            }
         }
     }
 
@@ -751,6 +760,15 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                               int userOffset,
                               AggregationSpecification aggregationSpec)
     {
+        if (restrictions.multiColumnBm25Columns() != null)
+        {
+            TableMetadata current = Schema.instance.getTableMetadata(table.id);
+            TableMetadata effective = current != null ? current : table;
+            if (!effective.params.allowMultiColumnBm25())
+                throw new InvalidRequestException(String.format(StatementRestrictions.MULTI_COLUMN_BM25_NOT_ALLOWED_MESSAGE,
+                                                                effective, effective));
+        }
+
         IndexRegistry indexRegistry = IndexRegistry.obtain(table);
         SelectOptions boundOptions = selectOptions.bind(options);
         boolean ignoresOrder = aggregationSpec == AggregationSpecification.AGGREGATE_EVERYTHING && selection.ignoresOrder();
