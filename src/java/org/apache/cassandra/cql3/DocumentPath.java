@@ -25,6 +25,7 @@ import com.google.common.base.Ascii;
 
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.index.json.model.EscapedPaths;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 
@@ -58,13 +59,17 @@ public final class DocumentPath
     }
 
     /**
-     * @return the names of the members and places in a document, without escapes. Upper case stays, whether or not a name is quoted
+     * @return the steps in a document as {@link EscapedPaths} has them without escapes, where a name of digits and a place differ. Upper case stays, whether or not a name is quoted
      */
     public List<String> names()
     {
         List<String> names = new ArrayList<>(steps.size());
         for (Step step : steps)
-            names.add(step.name != null ? step.name : nameOrPlace(step.term));
+        {
+            String name = step.name != null ? step.name : nameOrPlace(step.term);
+            // a document is an object, so its first step is a member
+            names.add(names.isEmpty() && EscapedPaths.isEither(name) || EscapedPaths.memberName(name) == null ? name : EscapedPaths.member(name));
+        }
         if (names.get(0).equals(ID))
             throw new InvalidRequestException(String.format("%s.%s can't be searched, as the index has the key of the row under this name. Use a condition on the key column", column.toCQLString(), ID));
         return names;
@@ -84,10 +89,35 @@ public final class DocumentPath
                 String place = literal.getRawText();
                 if (place.startsWith("-") || place.length() > 1 && place.startsWith("0"))
                     throw new InvalidRequestException(String.format("Invalid place [%s] in %s. The first place is 0, and a place has no leading zeros", place, this));
-                return place;
+                return EscapedPaths.position(position(place));
             }
         }
         throw new InvalidRequestException(String.format("Invalid [%s] in %s. A name between quotes or a place must be in the brackets", term.getText(), this));
+    }
+
+    private int position(String place)
+    {
+        int position = EscapedPaths.arrayPosition(place);
+        if (position < 0)
+            throw new InvalidRequestException(String.format("Invalid place [%s] in %s. It is more than an array can have", place, this));
+        return position;
+    }
+
+    /**
+     * @throws InvalidRequestException if an order by the path isn't possible, because it goes through another element of an array than the first one
+     */
+    public void checkCanOrder()
+    {
+        List<Step> first = new ArrayList<>(steps.size());
+        boolean isOther = false;
+        for (Step step : steps)
+        {
+            boolean isPlace = step.name == null && (step.term == null || step.term instanceof Constants.Literal && ((Constants.Literal) step.term).type == Constants.Type.INTEGER);
+            isOther |= isPlace && (step.term == null || !step.term.getText().equals("0"));
+            first.add(isPlace ? Step.inBrackets(Constants.Literal.integer("0")) : step);
+        }
+        if (isOther)
+            throw new InvalidRequestException(String.format("ORDER BY %s isn't supported. An order by an element is only possible for the first one, as in %s", this, new DocumentPath(column, first)));
     }
 
     DocumentPath withColumn(ColumnIdentifier other)

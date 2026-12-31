@@ -303,7 +303,7 @@ public class JsonIndex extends AbstractJsonIndex implements AttachedIndex, KeyFi
     }
 
     /**
-     * @return the paths that a document has no value at if it matches
+     * @return the paths of keys that a document has no value at if it matches
      */
     static List<String> missingPaths(Filter filter)
     {
@@ -313,7 +313,7 @@ public class JsonIndex extends AbstractJsonIndex implements AttachedIndex, KeyFi
             for (Filter member : ((Filter.Group) filter).members())
                 paths.addAll(missingPaths(member));
         }
-        else if (filter.kind() == Filter.Kind.CONDITION && ((Filter.Condition) filter).operator() == Operator.NOT_EXISTS)
+        else if (filter.kind() == Filter.Kind.CONDITION && ((Filter.Condition) filter).operator() == Operator.NOT_EXISTS && !((Filter.Condition) filter).isAtLaterPosition())
             paths.add(((Filter.Condition) filter).path());
         return paths;
     }

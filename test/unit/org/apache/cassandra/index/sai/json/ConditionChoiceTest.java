@@ -90,6 +90,11 @@ public class ConditionChoiceTest extends JsonSAITester
 
     private void withChoice(String filter, int wanted, Check check) throws IOException
     {
+        withChoice(filter, wanted, ConditionChoice.Read.IN_ORDER, check);
+    }
+
+    private void withChoice(String filter, int wanted, ConditionChoice.Read read, Check check) throws IOException
+    {
         ColumnFamilyStore table = getCurrentColumnFamilyStore();
         JsonIndex ofTable = (JsonIndex) table.indexManager.getIndexByName(index);
         JsonExpression expression = ofTable.customExpressionFor(table.metadata(), ByteBufferUtil.bytes("{\"filter\": " + filter + '}'));
@@ -97,7 +102,7 @@ public class ConditionChoiceTest extends JsonSAITester
         List<SegmentCondition> conditions = FilterConditions.of(expression.query().filter(), Set.of(), steps -> {});
         try (JsonIndexView view = group.view(DataRange.allData(table.getPartitioner()).keyRange()))
         {
-            check.of(new ConditionChoice(view, conditions, wanted, ConditionChoice.Read.IN_ORDER, steps -> {}));
+            check.of(new ConditionChoice(view, conditions, wanted, read, steps -> {}));
         }
     }
 
@@ -254,6 +259,58 @@ public class ConditionChoiceTest extends JsonSAITester
             }
             for (int pageSize : new int[]{ 1, 7, 50, 120, 5000 })
                 assertThat(ids("{\"filter\": {\"name\": {\"$like\": \"%abcd%\"}}}", pageSize)).as("%d%%, pages of %d", percent, pageSize).containsExactlyInAnyOrderElementsOf(expected);
+        }
+    }
+
+    /**
+     * All rows have an element in the range, and the documents refuse those that have it at another position. A search goes on with the range from any row on.
+     */
+    @Test
+    public void testPagesWithAndWithoutARangeInArrays() throws Exception
+    {
+        int rows = 6000;
+        String wide = "{\"items.&1.n\": {\"$gt\": 3}}";
+        for (int percent : new int[]{ 2, 30 })
+        {
+            createTable("CREATE TABLE %s (id text PRIMARY KEY, doc text)");
+            disableCompaction();
+            index = createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + JsonIndex.class.getName() + '\'');
+            Set<String> expected = new HashSet<>();
+            for (int i = 0; i < rows; i++)
+            {
+                boolean isMatch = i * 37 % 100 < percent;
+                execute("INSERT INTO %s (id, doc) VALUES (?, ?)", "k" + i, "{\"n\": [5, 1], \"m\": [[7], [7, 1]], \"items\": [{\"n\": 5}, {\"n\": " + (isMatch ? 4 : 1) + ", \"k\": " + i + "}]}");
+                if (isMatch)
+                    expected.add("k" + i);
+                if (i == 700)
+                    flush();
+            }
+            for (int pageSize : new int[]{ 1, 50, 5000 })
+            {
+                assertThat(ids("{\"filter\": " + wide + '}', pageSize)).as("%d%%, pages of %d", percent, pageSize).containsExactlyInAnyOrderElementsOf(expected);
+                assertThat(ids("{\"filter\": " + wide + ", \"sort\": {\"n.0\": 1}}", pageSize)).as("%d%%, sorted, pages of %d", percent, pageSize).containsExactlyInAnyOrderElementsOf(expected);
+            }
+            flush();
+        }
+        for (ConditionChoice.Read read : ConditionChoice.Read.values())
+        {
+            for (String range : new String[]{ wide, "{\"n.&1\": {\"$gt\": 0}}", "{\"m.&1.&1\": {\"$gt\": 0}}" })
+            {
+                withChoice(range, 1, read, choice -> {
+                    assertThat(choice.looksUpAll()).as("%s, %s", read, range).isEqualTo(read == ConditionChoice.Read.RANKED);
+                    int reads = 0;
+                    while (!choice.looksUpAll())
+                    {
+                        choice.read();
+                        reads++;
+                    }
+                    assertThat(reads).as("%s, %s", read, range).isLessThan(rows / 100);
+                });
+            }
+            // to collect these takes less than to read the rows of a page, or needn't be done
+            for (String other : new String[]{ "{\"items.&1.k\": {\"$gt\": " + (rows - 10) + "}}", "{\"items.&0.n\": {\"$gt\": 3}}", "{\"n\": {\"$elemMatch\": {\"$gt\": 3}}}" })
+                withChoice(other, 1, read, choice -> assertThat(choice.looksUpAll()).as("%s, %s", read, other).isTrue());
+            withChoice(wide, 100, read, choice -> assertThat(choice.looksUpAll()).as("%s", read).isTrue());
         }
     }
 

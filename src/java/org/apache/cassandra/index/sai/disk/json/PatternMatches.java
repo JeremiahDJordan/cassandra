@@ -26,6 +26,8 @@ import java.util.List;
 import java.util.Set;
 import javax.annotation.Nullable;
 
+import com.google.common.annotations.VisibleForTesting;
+
 import org.apache.cassandra.index.json.pattern.StringPattern;
 import org.apache.cassandra.index.json.text.SearchSteps;
 import org.apache.cassandra.index.sai.disk.PostingList;
@@ -48,7 +50,8 @@ final class PatternMatches implements Closeable
     private static final int KEYS_OF_SAMPLE = 32;
     /** So many are looked for in one segment, about. */
     private static final int ROWS_FOR_A_PAGE = 64;
-    private static final int MIN_ROWS_KEPT = 1024;
+    @VisibleForTesting
+    static volatile int minRowsKept = 1024;
     /** So many rows that have the rarest key of a pattern are read in the time of a block. */
     private static final int ROWS_OF_GRAM_FOR_A_BLOCK = 128;
     /** Of the blocks of the strings about one in so many is read if only some letters can be the first ones. */
@@ -411,7 +414,7 @@ final class PatternMatches implements Closeable
     private final class Walk
     {
         private final SegmentCursor cursor;
-        private final int maxRows = Math.max(MIN_ROWS_KEPT, segment.rowCount() / Integer.SIZE);
+        private final int maxRows = Math.max(minRowsKept, segment.rowCount() / Integer.SIZE);
         private int[] rows = new int[64];
         private int size;
         private int[] ranks = new int[64];
@@ -478,9 +481,9 @@ final class PatternMatches implements Closeable
                     count += cursor.count();
                     if (manyRanks == null && addRows())
                         continue;
-                    // which arrays have the elements isn't kept, so the documents of all of them have to be looked at
+                    // which arrays have the elements isn't kept, so the documents of all of them have to be looked at. A path through arrays has one entry without a value for all
                     keepRanks();
-                    byte[] array = SegmentKeys.key(prefix, SegmentKeys.ARRAY);
+                    byte[] array = SegmentKeys.isOfAny(prefix) ? prefix : SegmentKeys.key(prefix, SegmentKeys.ARRAY);
                     if (cursor.find(array, array.length))
                     {
                         manyRanks.set(rank());
@@ -578,6 +581,9 @@ final class PatternMatches implements Closeable
                 column.seek(cursor, rank);
                 lastRank = rank;
             }
+            // the only value of a path through arrays tells that some element has it
+            if (cursor.length() == prefix.length)
+                return hasElements;
             byte type = cursor.key()[prefix.length];
             if (type == SegmentKeys.ARRAY)
                 return hasElements;

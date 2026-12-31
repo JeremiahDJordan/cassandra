@@ -293,6 +293,19 @@ public abstract class Filter
         }
 
         /**
+         * @return whether the path goes through an element of an array that isn't the first one
+         */
+        public boolean isAtLaterPosition()
+        {
+            for (int i = 1; i < segments.size(); i++)
+            {
+                if (EscapedPaths.arrayPosition(segments.get(i)) > 0)
+                    return true;
+            }
+            return false;
+        }
+
+        /**
          * @return the segments of the path, without escapes
          */
         public List<String> segments()

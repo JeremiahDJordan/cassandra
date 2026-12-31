@@ -82,7 +82,9 @@ public class RandomRowIndexTest extends JsonIndexTester
                                                                               Map.entry("sold timestamp", new Object[]{ -1L, 0L, 1000L, 1766966400000L }),
                                                                               Map.entry("ok boolean", new Object[]{ true, false }),
                                                                               Map.entry("tags set<text>", new Object[]{ Set.of("x"), Set.of("x", "y"), Set.of("z") }),
-                                                                              Map.entry("attr map<text, int>", new Object[]{ Map.of("w", 1), Map.of("w", 2, "h", 1), Map.of("h", 3) }),
+                                                                              Map.entry("attr map<text, int>", new Object[]{ Map.of("w", 1), Map.of("w", 2, "h", 1), Map.of("h", 3, "5", 2), Map.of("5", 1, "0", 3) }),
+                                                                              // keys that look like places in a list
+                                                                              Map.entry("counts map<int, int>", new Object[]{ Map.of(0, 3), Map.of(0, 1, 5, 2), Map.of(5, 3, 7, 1) }),
                                                                               // a new value replaces all of the old one
                                                                               Map.entry("fixed frozen<map<text, int>>", new Object[]{ Map.of("w", 1), Map.of("w", 2, "h", 1), Map.of("h", 3) }),
                                                                               Map.entry("pair frozen<list<int>>", new Object[]{ List.of(1), List.of(1, 2), List.of(3, 1) }),
@@ -91,7 +93,7 @@ public class RandomRowIndexTest extends JsonIndexTester
                                                                               Map.entry("v vector<float, 2>", new Object[]{ List.of(1, 2), List.of(3, 4) }),
                                                                               Map.entry("nums list<int>", new Object[]{ List.of(1), List.of(1, 2), List.of(3, 1), List.of(2) })));
     /** The paths that have one value, for ranges and sorts. */
-    private static final String[] SCALARS = { "dept", "price", "size", "sold", "attr.w", "attr.h", "tags.0", "nums.0", "fixed.w", "fixed.h", "pair.1", "deep.a.w", "deep.a.h" };
+    private static final String[] SCALARS = { "dept", "price", "size", "sold", "attr.w", "attr.h", "attr.5", "counts.0", "counts.5", "tags.0", "tags.1", "nums.0", "nums.1", "nums.2", "fixed.w", "fixed.h", "pair.1", "deep.a.w", "deep.a.h" };
 
     private static final String FLUSH = "-- flush";
     private static final String COMPACT = "-- flush and compact";
@@ -436,7 +438,8 @@ public class RandomRowIndexTest extends JsonIndexTester
         {
             String order = anyOf("1", "-1", "{\"order\": \"asc\", \"missing\": \"_last\"}", "{\"order\": \"desc\", \"missing\": \"_first\"}", "{\"order\": \"desc\", \"missing\": \"_last\"}");
             String path = order.contains("missing") && random.nextInt(3) == 0 ? anyOf("tags", "attr", "fixed", "pair", "nums", "deep.a") : anyOf(SCALARS);
-            sort.put(path, order);
+            // an order is only possible by the first element of an array
+            sort.put(path.matches("(tags|nums|pair)\\..*") ? path.replaceAll("\\.[1-9]\\b", ".0") : path, order);
         }
         int limit = random.nextInt(3) == 0 ? 1 + random.nextInt(10) : Integer.MAX_VALUE;
         int pageSize = PAGE_SIZES[random.nextInt(PAGE_SIZES.length)];
@@ -532,6 +535,7 @@ public class RandomRowIndexTest extends JsonIndexTester
             putIfPresent(values, "ok", row.has("ok") ? row.getBoolean("ok") : null);
             putIfPresent(values, "tags", row.has("tags") ? new TreeSet<>(row.getSet("tags", UTF8Type.instance)) : null);
             putIfPresent(values, "attr", row.has("attr") ? withValues(row.getMap("attr", UTF8Type.instance, Int32Type.instance)) : null);
+            putIfPresent(values, "counts", row.has("counts") ? withTexts(row.getMap("counts", Int32Type.instance, Int32Type.instance)) : null);
             putIfPresent(values, "fixed", row.has("fixed") ? new TreeMap<>(row.getFrozenMap("fixed", UTF8Type.instance, Int32Type.instance)) : null);
             putIfPresent(values, "pair", row.has("pair") ? row.getFrozenList("pair", Int32Type.instance) : null);
             putIfPresent(values, "deep", row.has("deep") ? new TreeMap<>(row.getMap("deep", UTF8Type.instance, MapType.getInstance(UTF8Type.instance, Int32Type.instance, false))) : null);
@@ -547,6 +551,13 @@ public class RandomRowIndexTest extends JsonIndexTester
         Map<String, Integer> all = new TreeMap<>(map);
         all.values().removeIf(Objects::isNull);
         return all.isEmpty() ? null : all;
+    }
+
+    private static Map<String, Integer> withTexts(Map<Integer, Integer> map)
+    {
+        Map<String, Integer> texts = new TreeMap<>();
+        map.forEach((key, value) -> texts.put(key.toString(), value));
+        return texts;
     }
 
     private static void putIfPresent(Map<String, Object> values, String column, @Nullable Object value)
@@ -595,7 +606,7 @@ public class RandomRowIndexTest extends JsonIndexTester
         }
         if (kind == 2)
         {
-            String path = anyOf("dept", "title", "price", "size", "sold", "ok", "tags", "attr", "attr.h", "nums", "fixed", "fixed.w", "pair.1", "deep.a", "deep.a.w");
+            String path = anyOf("dept", "title", "price", "size", "sold", "ok", "tags", "attr", "attr.h", "counts", "counts.5", "nums", "fixed", "fixed.w", "pair.1", "deep.a", "deep.a.w");
             boolean exists = random.nextBoolean();
             return new Condition("{\"" + path + "\": {\"" + anyOf("$exists", "$hasValue") + "\": " + exists + "}}", row -> row.has(path) == exists, row -> row.has(path) != exists);
         }
@@ -660,7 +671,7 @@ public class RandomRowIndexTest extends JsonIndexTester
 
     private Object anyValue(String path)
     {
-        if (path.equals("tags.0"))
+        if (path.startsWith("tags."))
             return anyOf("x", "y", "z");
         if (path.contains("."))
             return random.nextInt(4);

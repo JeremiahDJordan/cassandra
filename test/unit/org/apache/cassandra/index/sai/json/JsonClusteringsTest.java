@@ -885,11 +885,11 @@ public class JsonClusteringsTest extends JsonClusteringsTester
             if (!build)
                 index = createIndex(create);
             for (int c = 1; c <= 3; c++)
-                execute("INSERT INTO %s (k, c, body, s) VALUES (1, ?, ?, 1)", c, "{\"price\": " + c + ", \"title\": \"red" + " shoe".repeat(c) + "\"}");
+                execute("INSERT INTO %s (k, c, body, s) VALUES (1, ?, ?, 1)", c, "{\"price\": " + c + ", \"items\": [{\"n\": 0}, {\"n\": " + c + "}], \"title\": \"red" + " shoe".repeat(c) + "\"}");
             execute("UPDATE %s SET s = 3 WHERE k = 3");
             if (build)
                 flush();
-            execute("INSERT INTO %s (k, c, body, s) VALUES (2, 4, '{\"price\": 4, \"title\": \"red shoe shoe shoe shoe\"}', 2)");
+            execute("INSERT INTO %s (k, c, body, s) VALUES (2, 4, '{\"price\": 4, \"items\": [{\"n\": 0}, {\"n\": 4}], \"title\": \"red shoe shoe shoe shoe\"}', 2)");
             execute("INSERT INTO %s (k, c, body, s) VALUES (4, 5, null, 4)");
             if (build)
                 index = createIndex(create);
@@ -921,9 +921,12 @@ public class JsonClusteringsTest extends JsonClusteringsTester
         Object[][] expected = getRows(execute(select + "body IS NOT NULL ALLOW FILTERING"));
         assertThat(expected).hasNumberOfRows(4);
         String filter = "expr(" + index + ", '{\"filter\": {\"$not\": {\"price\": 0}}}')";
-        assertRowsNet(executeNet("SELECT count(*) FROM %s WHERE " + filter), row(4L));
-        for (int size : new int[]{ 1, 2, 10 })
-            assertRowsNet(executeNetWithPaging(select + filter, size), expected);
+        for (String all : List.of(filter, "expr(" + index + ", '{\"filter\": {\"items.1.n\": {\"$gt\": 0}}}')"))
+        {
+            assertRowsNet(executeNet("SELECT count(*) FROM %s WHERE " + all), row(4L));
+            for (int size : new int[]{ 1, 2, 10 })
+                assertRowsNet(executeNetWithPaging(select + all, size), expected);
+        }
 
         // Higher prices have longer titles with a single occurrence of red.
         Arrays.sort(expected, (a, b) -> Integer.compare((int) a[1], (int) b[1]));

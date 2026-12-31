@@ -124,6 +124,32 @@ public enum Operator
         }
     }
 
+    public boolean isNegation()
+    {
+        switch (this)
+        {
+            case NE:
+            case NOT_GT:
+            case NOT_GTE:
+            case NOT_LT:
+            case NOT_LTE:
+            case NOT_IN:
+            case NOT_ALL:
+            case NOT_EXISTS:
+            case NOT_NULL:
+            case NOT_HAS_VALUE:
+            case NOT_SIZE:
+            case NOT_ELEM_MATCH:
+            case NOT_LIKE:
+            case NOT_FUZZY:
+            case NOT_REGEXP:
+            case NOT_GEO_WITHIN:
+                return true;
+            default:
+                return false;
+        }
+    }
+
     public boolean isRange()
     {
         return this == GT || this == GTE || this == LT || this == LTE;

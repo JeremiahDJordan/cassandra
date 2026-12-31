@@ -52,7 +52,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  */
 public class PlacesOfDividedRowsTest extends JsonIndexTester
 {
-    private static final String[] PATHS = { "a", "b", "tags.0", "tags.1", "nums.0", "nums.1", "attr.x", "title" };
+    private static final String[] PATHS = { "a", "b", "tags.0", "nums.0", "attr.x", "title" };
     private Random random;
 
     @BeforeClass
@@ -76,7 +76,7 @@ public class PlacesOfDividedRowsTest extends JsonIndexTester
     {
         random = new Random(3);
         String[] orders = { "1", "-1", "{\"order\": \"asc\", \"missing\": \"_last\"}", "{\"order\": \"desc\", \"missing\": \"_first\"}" };
-        for (String[] paths : new String[][]{ { "attr.x" }, { "a" }, { "nums.1" }, { "a", "attr.x" }, { "attr.x", "b" } })
+        for (String[] paths : new String[][]{ { "attr.x" }, { "a" }, { "nums.0" }, { "a", "attr.x" }, { "attr.x", "b" } })
         {
             for (String order : orders)
             {

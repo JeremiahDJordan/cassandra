@@ -195,7 +195,7 @@ final class SegmentMatches implements Closeable
                         continue;
                     this.key = key;
                     KeyRows rows = new KeyRows(cursor, segment.rowCount());
-                    (key[condition.prefix.length - 1] == SegmentKeys.VALUE ? lists : elements).add(rows);
+                    (SegmentKeys.kind(key) == SegmentKeys.VALUE ? lists : elements).add(rows);
                     entries += rows.count;
                 }
                 count = Math.min(entries, segment.documents());

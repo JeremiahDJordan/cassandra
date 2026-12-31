@@ -152,6 +152,18 @@ public class ExpensiveSearchTest extends JsonCQLTester
         assertRefused("NOT (doc.code CONTAINS > 1)", "a range of elements", text);
     }
 
+    @Test
+    public void testPositionsInArrays()
+    {
+        createTableWithIndex();
+        String later = "The documents with such an element at '%s' may be too many, as each is read to know its place" + CONDITION;
+        assertRefused("doc.items[2].price > 1", "a position in an array", String.format(later, "items[2].price"));
+        assertRefused("NOT (doc.items[2]['1'] LIKE 'a%')", "a position in an array", String.format(later, "items[2]['1']"));
+        String like = "The pattern '%%4410%%' at '%s' may have to be compared with too many strings. Give it more letters in a row, best at its beginning";
+        assertRefused("doc.code[0] LIKE '%4410%'", "a pattern", String.format(like, "code[0]") + CONDITION);
+        assertRefused("doc.items[0].sku LIKE '%4410%'", "a pattern", String.format(like, "items[0].sku") + ". To have 'items.sku' in the pattern_paths of the index helps" + CONDITION);
+    }
+
     /**
      * An order goes through the rows that the filter leaves out as well.
      */

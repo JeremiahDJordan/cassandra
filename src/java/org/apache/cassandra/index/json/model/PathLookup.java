@@ -28,7 +28,8 @@ import org.apache.cassandra.index.json.model.JsonValue.ObjectValue;
  */
 public final class PathLookup
 {
-    private final String[] segments;
+    /** The member that each segment addresses, or {@code null}. */
+    private final String[] names;
     /** The array position that each segment addresses, or -1. */
     private final int[] positions;
 
@@ -37,10 +38,13 @@ public final class PathLookup
      */
     public PathLookup(List<String> segments)
     {
-        this.segments = segments.toArray(new String[0]);
-        positions = new int[this.segments.length];
-        for (int i = 0; i < positions.length; i++)
-            positions[i] = EscapedPaths.arrayPosition(this.segments[i]);
+        names = new String[segments.size()];
+        positions = new int[names.length];
+        for (int i = 0; i < names.length; i++)
+        {
+            names[i] = EscapedPaths.memberName(segments.get(i));
+            positions[i] = EscapedPaths.arrayPosition(segments.get(i));
+        }
     }
 
     /**
@@ -50,10 +54,10 @@ public final class PathLookup
     public JsonValue find(@Nullable JsonValue document)
     {
         JsonValue value = document;
-        for (int i = 0; i < segments.length && value != null; i++)
+        for (int i = 0; i < names.length && value != null; i++)
         {
-            if (value.kind() == JsonValue.Kind.OBJECT)
-                value = ((ObjectValue) value).get(segments[i]);
+            if (value.kind() == JsonValue.Kind.OBJECT && names[i] != null)
+                value = ((ObjectValue) value).get(names[i]);
             else if (value.kind() == JsonValue.Kind.ARRAY && positions[i] >= 0 && positions[i] < value.size())
                 value = ((ArrayValue) value).element(positions[i]);
             else
@@ -75,10 +79,10 @@ public final class PathLookup
 
     private boolean anyMatch(@Nullable JsonValue value, int from, Predicate<JsonValue> test)
     {
-        for (int i = from; i < segments.length && value != null; i++)
+        for (int i = from; i < names.length && value != null; i++)
         {
             if (value.kind() == JsonValue.Kind.OBJECT)
-                value = ((ObjectValue) value).get(segments[i]);
+                value = names[i] == null ? null : ((ObjectValue) value).get(names[i]);
             else if (value.kind() == JsonValue.Kind.ARRAY)
             {
                 ArrayValue array = (ArrayValue) value;
@@ -91,7 +95,7 @@ public final class PathLookup
                         JsonValue element = array.element(j);
                         if (element.kind() == JsonValue.Kind.OBJECT)
                         {
-                            JsonValue member = ((ObjectValue) element).get(segments[i]);
+                            JsonValue member = ((ObjectValue) element).get(names[i]);
                             if (member != null && anyMatch(member, i + 1, test))
                                 return true;
                         }

@@ -238,8 +238,10 @@ public final class ExpensiveSearch extends InvalidRequestException
                 break;
             case CONDITION:
                 Filter.Condition condition = (Filter.Condition) filter;
-                if (condition.operator().isPattern())
-                    causes.add("a " + kindOfPattern(condition), ofPattern(condition, index.hasPatternPath(condition.path())));
+                if (condition.isAtLaterPosition())
+                    causes.add("a position in an array", String.format("The documents with such an element at %s may be too many, as each is read to know its place", EscapedPaths.quote(condition.path())));
+                else if (condition.operator().isPattern())
+                    causes.add("a " + kindOfPattern(condition), ofPattern(condition, index.hasPatternPath(EscapedPaths.withoutPositions(condition.path()))));
                 else if ((condition.operator() == Operator.SIZE || condition.operator() == Operator.NOT_SIZE) && !condition.ranges().isEmpty())
                     causes.add("a range of lengths", String.format("The arrays with a length in the range at %s may be too many. Make the range narrower", EscapedPaths.quote(condition.path())));
                 else if ((condition.operator() == Operator.ELEM_MATCH || condition.operator() == Operator.NOT_ELEM_MATCH) && !condition.ranges().isEmpty())
@@ -287,7 +289,7 @@ public final class ExpensiveSearch extends InvalidRequestException
         cause += kind.equals("fuzzy text") ? "Allow fewer edits" + (hasPrefixLength ? ", or give it a longer prefix_length" : "") : "Give it more letters in a row, best at its beginning";
         // a pattern with a fixed beginning is looked up by that, and the option helps only one that has parts of three characters
         if (!isPatternPath && condition.pattern().prefix().length == 0 && !condition.pattern().grams().isEmpty())
-            cause += ". To have " + path + " in the " + AbstractJsonIndex.PATTERN_PATHS_OPTION + " of the index helps";
+            cause += ". To have " + EscapedPaths.quote(EscapedPaths.withoutPositions(condition.path())) + " in the " + AbstractJsonIndex.PATTERN_PATHS_OPTION + " of the index helps";
         return cause;
     }
 
