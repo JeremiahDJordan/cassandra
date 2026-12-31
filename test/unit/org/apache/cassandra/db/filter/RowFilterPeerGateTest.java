@@ -41,6 +41,8 @@ import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.gms.EndpointState;
 import org.apache.cassandra.gms.FailureDetector;
 import org.apache.cassandra.gms.Gossiper;
+import org.apache.cassandra.index.sai.SAIUtil;
+import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.DseCompat;
@@ -248,6 +250,95 @@ public class RowFilterPeerGateTest extends CQLTester
     }
 
     /**
+     * IS NULL is rejected while a node that the query can contact is on a DataStax version without it.
+     */
+    @Test
+    public void testNullPredicateBelowDS23() throws Throwable
+    {
+        String query = "SELECT k FROM %s WHERE a IS NULL ALLOW FILTERING";
+        InetAddressAndPort peer = InetAddressAndPort.getByName("127.0.0.8");
+        addToRing(peer);
+        try
+        {
+            for (int version : new int[]{ MessagingService.VERSION_DS_12, MessagingService.VERSION_DS_22, MessagingService.VERSION_DS_30 })
+            {
+                MessagingService.instance().versions.set(peer, version);
+                assertThatThrownBy(() -> execute(query)).isInstanceOf(InvalidRequestException.class)
+                                                        .hasMessageContaining("IS NULL is not supported")
+                                                        .hasMessageContaining(peer.toString());
+                assertAccepted();
+            }
+            MessagingService.instance().versions.set(peer, MessagingService.VERSION_DS_23);
+            assertEmpty(execute(query));
+        }
+        finally
+        {
+            StorageService.instance.getTokenMetadata().removeEndpoint(peer);
+            MessagingService.instance().versions.reset(peer);
+        }
+    }
+
+    /**
+     * BM25 options that don't require all the terms are rejected while a node that the query can contact doesn't
+     * support them.
+     */
+    @Test
+    public void testBM25Options() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, body text)");
+        createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+        String and = "SELECT k FROM %s ORDER BY body BM25 OF 'red green' LIMIT 5";
+        InetAddressAndPort peer = InetAddressAndPort.getByName("127.0.0.8");
+        addToRing(peer);
+        try
+        {
+            for (String options : new String[]{ " WITH bm25_options = {'operator': 'OR'}", " WITH bm25_options = {'minimum_should_match': '50%%'}" })
+            {
+                MessagingService.instance().versions.set(peer, MessagingService.VERSION_DS_23);
+                getQuery(and + options, ConsistencyLevel.LOCAL_ONE);
+                for (int version : new int[]{ MessagingService.VERSION_DS_22, MessagingService.VERSION_DS_30 })
+                {
+                    MessagingService.instance().versions.set(peer, version);
+                    assertThatThrownBy(() -> getQuery(and + options, ConsistencyLevel.LOCAL_ONE)).isInstanceOf(InvalidRequestException.class)
+                                                                                               .hasMessageContaining("A BM25 search with the operator OR or a minimum_should_match is not supported");
+                    getQuery(and + options, ConsistencyLevel.NODE_LOCAL);
+                }
+            }
+            MessagingService.instance().versions.set(peer, MessagingService.VERSION_DS_22);
+            getQuery(and, ConsistencyLevel.LOCAL_ONE);
+            getQuery(and + " WITH bm25_options = {'operator': 'AND'}", ConsistencyLevel.LOCAL_ONE);
+
+            // Fuzzy and prefix options require DS 23 and JA indexes.
+            SAIUtil.setCurrentVersion(Version.JA);
+            try
+            {
+                createTable("CREATE TABLE %s (k int PRIMARY KEY, body text)");
+                createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+                for (String[] pair : new String[][]{ { " WITH bm25_options = {'fuzziness': 'AUTO'}", "A BM25 search with fuzziness" },
+                                                     { " WITH bm25_options = {'prefix': 'true'}", "A BM25 search with prefix" } })
+                {
+                    MessagingService.instance().versions.set(peer, MessagingService.VERSION_DS_23);
+                    getQuery(and + pair[0], ConsistencyLevel.LOCAL_ONE);
+                    MessagingService.instance().versions.set(peer, MessagingService.VERSION_DS_22);
+                    assertThatThrownBy(() -> getQuery(and + pair[0], ConsistencyLevel.LOCAL_ONE))
+                        .isInstanceOf(InvalidRequestException.class)
+                        .hasMessageContaining(pair[1]);
+                    getQuery(and + pair[0], ConsistencyLevel.NODE_LOCAL);
+                }
+            }
+            finally
+            {
+                SAIUtil.resetCurrentVersion();
+            }
+        }
+        finally
+        {
+            StorageService.instance.getTokenMetadata().removeEndpoint(peer);
+            MessagingService.instance().versions.reset(peer);
+        }
+    }
+
+    /**
      * In a DSE mode, a DSE node of the ring counts as below DS 10.
      */
     @Test
@@ -295,9 +386,51 @@ public class RowFilterPeerGateTest extends CQLTester
         }
     }
 
+    /**
+     * A partition key restriction under OR is rejected while the query can contact a node below DS 23 or a DataStax 6.0
+     * node, unless new_feature_peer_version_check is none. An OR of other columns isn't.
+     */
+    @Test
+    public void testPartitionKeyUnderOrBelowDS23() throws Throwable
+    {
+        String query = "SELECT k FROM %s WHERE k = 1 OR a = 5 ALLOW FILTERING";
+        InetAddressAndPort peer = InetAddressAndPort.getByName("127.0.0.8");
+        Config.NewFeaturePeerVersionCheck previous = DatabaseDescriptor.getNewFeaturePeerVersionCheck();
+        addToRing(peer);
+        try
+        {
+            MessagingService.instance().versions.set(peer, MessagingService.VERSION_DS_23);
+            assertEquals(1, execute(query).size());
+
+            for (int version : new int[]{ MessagingService.VERSION_DS_10, MessagingService.VERSION_DS_22, MessagingService.VERSION_DS_30 })
+            {
+                DatabaseDescriptor.setNewFeaturePeerVersionCheck(Config.NewFeaturePeerVersionCheck.messaging);
+                MessagingService.instance().versions.set(peer, version);
+                assertInvalidMessage("A partition key restriction under OR is not supported while the query can contact nodes", query);
+                assertInvalidMessage("A partition key restriction under OR is not supported while the query can contact nodes", "SELECT k FROM %s WHERE a = 1 AND (k = 1 OR b = 5) ALLOW FILTERING");
+                assertAccepted();
+                getQuery(query, ConsistencyLevel.NODE_LOCAL);
+
+                DatabaseDescriptor.setNewFeaturePeerVersionCheck(Config.NewFeaturePeerVersionCheck.none);
+                assertEquals(1, execute(query).size());
+            }
+        }
+        finally
+        {
+            DatabaseDescriptor.setNewFeaturePeerVersionCheck(previous);
+            StorageService.instance.getTokenMetadata().removeEndpoint(peer);
+            MessagingService.instance().versions.reset(peer);
+        }
+    }
+
     private void getQuery(ConsistencyLevel consistency)
     {
-        SelectStatement select = (SelectStatement) parseStatement(OR);
+        getQuery(OR, consistency);
+    }
+
+    private void getQuery(String query, ConsistencyLevel consistency)
+    {
+        SelectStatement select = (SelectStatement) parseStatement(query);
         select.getQuery(QueryOptions.forInternalCalls(consistency, Collections.emptyList()), FBUtilities.nowInSeconds());
     }
 
