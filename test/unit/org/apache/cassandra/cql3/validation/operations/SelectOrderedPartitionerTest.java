@@ -266,6 +266,8 @@ public class SelectOrderedPartitionerTest extends CQLTester
         assertEmpty(execute("SELECT * FROM %s WHERE token(a) >= token(?) AND token(a) < token(?) AND a = ?;", 2, 2, 2));
         assertEmpty(execute("SELECT * FROM %s WHERE token(a) > token(?) AND token(a) <= token(?) AND a = ?;", 2, 2, 2));
         assertEmpty(execute("SELECT * FROM %s WHERE token(a) > token(?) AND token(a) < token(?) AND a = ?;", 2, 2, 2));
+        assertInvalidMessage("Invalid null token value", "SELECT * FROM %s WHERE token(a) > ? AND a = 1", (Object) null);
+        assertInvalidMessage("Invalid unset token value", "SELECT * FROM %s WHERE token(a) > ? AND a = 1", unset());
     }
 
     @Test
