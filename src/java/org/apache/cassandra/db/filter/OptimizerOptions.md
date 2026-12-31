@@ -75,15 +75,15 @@ SELECT * FROM products
 
 Controls how the optimizer estimates the number of rows matched by a predicate.
 
-When `true`, the estimate is computed from in-memory per-term histograms (available in index format
-`EB` and later). This is very cheap, but the estimate is less accurate.  When `false`, the optimizer
+When `true`, the estimate is computed from term histograms that are read from the index metadata (available
+in index format `EB` and later). This is very cheap, but the estimate is less accurate.  When `false`, the optimizer
 runs the index search and counts the matching rows, which is exact but more costly.  The search
 results are reused if the index ends up in the final plan, but the work is wasted if the optimizer
 discards the index.
 
 | Value   | Meaning |
 |---------|---------|
-| `true`  | Estimate from in-memory term statistics when available: fast but less accurate. |
+| `true`  | Estimate from term statistics when available: fast but less accurate. |
 | `false` | Run the index search to count matching rows: exact but slower. |
 
 The cluster-wide default is controlled by the system property

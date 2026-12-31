@@ -282,7 +282,7 @@ public class NumericRangeEstimatesTest extends SAITester
         else
         {
             for (SSTableIndex sstableIndex : index.getIndexContext().getView().getIndexes())
-                estimate += sstableIndex.estimateMatchingRowsCount(expression);
+                estimate += sstableIndex.estimateMatchingRowsCount(expression, () -> {});
         }
         return estimate;
     }

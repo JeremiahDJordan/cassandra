@@ -92,5 +92,5 @@ public interface SearchableIndex extends Closeable
 
     void populateSystemView(SimpleDataSet dataSet, SSTableReader sstable);
 
-    long estimateMatchingRowsCount(Expression predicate);
+    long estimateMatchingRowsCount(Expression predicate, Runnable beforeSegment);
 }

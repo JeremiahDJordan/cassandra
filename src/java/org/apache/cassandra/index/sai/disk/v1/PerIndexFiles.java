@@ -25,8 +25,10 @@ import javax.annotation.Nullable;
 
 import org.slf4j.Logger;
 
+import org.apache.cassandra.index.sai.disk.format.IndexComponent;
 import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
 import org.apache.cassandra.index.sai.disk.format.IndexComponents;
+import org.apache.cassandra.io.storage.StorageProvider;
 import org.apache.cassandra.io.util.FileHandle;
 import org.apache.cassandra.io.util.FileUtils;
 
@@ -36,6 +38,8 @@ public class PerIndexFiles implements Closeable
 
     private final Map<IndexComponentType, FileHandle> files = new EnumMap<>(IndexComponentType.class);
     private final IndexComponents.ForRead perIndexComponents;
+    private final long metadataLength;
+    private FileHandle metadata;
 
     public PerIndexFiles(IndexComponents.ForRead perIndexComponents)
     {
@@ -45,6 +49,7 @@ public class PerIndexFiles implements Closeable
     public PerIndexFiles(IndexComponents.ForRead perIndexComponents, @Nullable MetadataSource metadataSource)
     {
         this.perIndexComponents = perIndexComponents;
+        this.metadataLength = metadataSource == null ? -1 : metadataSource.fileLength();
         this.files.putAll(perIndexComponents.onDiskFormat().openPerIndexFiles(perIndexComponents, metadataSource));
 
         logger.info("Components present for {} are {}", perIndexComponents.indexDescriptor(), files.keySet());
@@ -108,6 +113,24 @@ public class PerIndexFiles implements Closeable
         return getFile(IndexComponentType.DOC_LENGTHS).sharedCopy();
     }
 
+    /**
+     * Returns the metadata file, which is only opened for the first search that needs it, as the segments have most of
+     * it in memory. It is closed with the other files.
+     */
+    public synchronized FileHandle metadata()
+    {
+        if (metadata == null)
+        {
+            IndexComponent.ForRead component = perIndexComponents.get(perIndexComponents.metadataComponent());
+            FileHandle.Builder builder = StorageProvider.instance.fileHandleBuilderFor(component).order(component.byteOrder());
+            // a mapping past the end of the file would fail
+            if (!builder.isMmapped())
+                builder.withLengthOverride(metadataLength);
+            metadata = builder.complete();
+        }
+        return metadata;
+    }
+
     public FileHandle getFile(IndexComponentType indexComponentType)
     {
         FileHandle file = files.get(indexComponentType);
@@ -120,8 +143,9 @@ public class PerIndexFiles implements Closeable
     }
 
     @Override
-    public void close()
+    public synchronized void close()
     {
+        FileUtils.closeQuietly(metadata);
         FileUtils.closeQuietly(files.values());
     }
 }
