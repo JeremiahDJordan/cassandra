@@ -596,6 +596,19 @@ public class RowFilter
     }
 
     /**
+     * Returns a copy of this filter but without the first level expressions with the provided column and operator, and any
+     * of the provided values. The expressions of a disjunction are kept, because the filter would mean something else
+     * without one of them.
+     */
+    public RowFilter withoutFirstLevelExpressions(ColumnMetadata column, Operator operator, Set<ByteBuffer> values)
+    {
+        if (root.isDisjunction())
+            return this;
+
+        return restrictFirstLevel(e -> !e.column.equals(column) || e.operator() != operator || !values.contains(e.value));
+    }
+
+    /**
      * Returns a copy of this filter but without the first level expressions that follow from the provided bound of a
      * column, such as the bound itself. The expressions of a disjunction are kept, because the filter would mean
      * something else without one of them.
@@ -2326,14 +2339,18 @@ public class RowFilter
                     break;
                 case IN:
                 case NOT_IN:
-                    type = ListType.getInstance(type.freeze(), false);
-                    break;
+                    String list = ListType.getInstance(type.freeze(), false).toCQLString(value, redaction);
+                    if (!redaction.shouldRedact())
+                        list = '(' + list.substring(1, list.length() - 1) + ')';
+                    return String.format("%s %s %s", column.name.toCQLString(), operator, truncateValue(list));
                 case ORDER_BY_ASC:
                 case ORDER_BY_DESC:
                     // These don't have a value, so we return here to prevent an error calling type.getString(value)
                     return String.format("ORDER BY %s %s", column.name.toCQLString(), operator);
                 case ANN:
                     return String.format("ORDER BY %s ANN OF %s", column.name.toCQLString(), truncateValue(type.toCQLString(value, redaction)));
+                case BM25:
+                    return String.format("ORDER BY %s BM25 OF %s", column.name.toCQLString(), truncateValue(type.toCQLString(value, redaction)));
                 case LIKE_PREFIX:
                     return likeToCQLString("'%s%%'", type, redaction, true);
                 case LIKE_SUFFIX:
@@ -2357,7 +2374,7 @@ public class RowFilter
             String term = type.getString(value);
             if (literal)
                 term = LikePatterns.escape(term);
-            String stringValue = String.format(pattern, term);
+            String stringValue = String.format(pattern, term.replace("'", "''"));
             String escape = term.indexOf(LikePatterns.ESCAPE) >= 0 ? " ESCAPE '" + LikePatterns.ESCAPE + '\'' : "";
             return String.format("%s LIKE %s%s", column.name.toCQLString(), truncateValue(stringValue), escape);
         }
