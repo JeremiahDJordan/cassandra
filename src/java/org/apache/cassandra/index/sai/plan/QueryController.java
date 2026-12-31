@@ -78,6 +78,7 @@ import org.apache.cassandra.db.RegularAndStaticColumns;
 import org.apache.cassandra.db.ReplicatedRanges;
 import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.db.Slices;
+import org.apache.cassandra.db.SortedReadCommand;
 import org.apache.cassandra.db.filter.ClusteringIndexFilter;
 import org.apache.cassandra.db.filter.ClusteringIndexNamesFilter;
 import org.apache.cassandra.db.filter.ClusteringIndexSliceFilter;
@@ -476,9 +477,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     {
         Token first = sstable.first.getToken();
         Token last = sstable.last.getToken();
-        ReplicatedRanges replicatedRanges = command instanceof PartitionRangeReadCommand
-                                            ? ((PartitionRangeReadCommand) command).replicatedRanges()
-                                            : null;
+        ReplicatedRanges replicatedRanges = command.replicatedRanges();
         if (replicatedRanges != null && !replicatedRanges.intersects(first, last))
             return false;
 
@@ -679,7 +678,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         Plan.RowsIteration rowsIteration = planFactory.fetch(keysIterationPlan);
 
         rowsIteration = planFactory.recheckFilter(command.rowFilter().withoutOrderingExpressions(), rowsIteration);
-        rowsIteration = planFactory.limit(rowsIteration, command.limits().rows());
+        rowsIteration = planFactory.limit(rowsIteration, command.rowLimit());
 
         // Limit the number of intersected clauses before optimizing so we reduce the size of the
         // plan given to the optimizer and hence reduce the plan search space and speed up optimization.
@@ -698,12 +697,13 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
             plan = origPlan.optimize();
 
             // Removing the leaves one by one can stop at a filter-then-sort plan whose leaves each cost more on their own
-            // than together, so compare it with sort-then-filter as well. Not for a single partition, because the ordered
-            // scan reads the whole index, and the plan is costed as if the partition had all the rows of its sstables,
+            // than together, so compare it with sort-then-filter as well. Not for named partitions, because the ordered
+            // scan reads the whole index, and the plan is costed as if they had all the rows of their sstables,
             // and not when an incomplete literal ordering index could omit oversized values that cell reads would find.
             if (canFallBackToFilterThenSort()
                 && hasCompleteLiteralIndex(orderer.context)
-                && !(command instanceof SinglePartitionReadCommand))
+                && !(command instanceof SinglePartitionReadCommand)
+                && !(command instanceof SortedReadCommand && ranges.get(0).isSinglePartition()))
             {
                 Plan.RowsIteration sortThenFilter = origPlan.withSortThenFilter();
                 if (sortThenFilter != null && sortThenFilter.fullCost() < plan.fullCost() && fallbackOf(sortThenFilter) != null)
@@ -1033,7 +1033,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
 
     private boolean isFormatJABm25Only()
     {
-        int rowLimit = command.limits().rows();
+        int rowLimit = command.rowLimit();
         if (orderer == null
             || !orderer.isBM25()
             || orderer.usesMultiColumnBM25Engine()
@@ -2827,6 +2827,10 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         {
             MultiRangeReadCommand cmd = (MultiRangeReadCommand) command;
             return cmd.ranges();
+        }
+        else if (command instanceof SortedReadCommand)
+        {
+            return ((SortedReadCommand) command).ranges();
         }
         else
         {
