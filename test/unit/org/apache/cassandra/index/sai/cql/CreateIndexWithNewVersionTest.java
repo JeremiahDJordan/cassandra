@@ -232,7 +232,7 @@ public class CreateIndexWithNewVersionTest extends SAITester
             for (Segment segment : index.getSegments())
             {
                 assertThat(segment.metadata).isNotNull();
-                assertThat(segment.metadata.termsDistribution.indexVersion).isEqualTo(version);
+                assertThat(segment.metadata.readTermsDistribution(segment.indexFiles).indexVersion).isEqualTo(version);
             }
         }
     }

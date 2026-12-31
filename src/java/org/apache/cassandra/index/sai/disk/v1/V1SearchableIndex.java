@@ -325,11 +325,12 @@ public class V1SearchableIndex implements SearchableIndex
     }
 
     @Override
-    public long estimateMatchingRowsCount(Expression predicate)
+    public long estimateMatchingRowsCount(Expression predicate, Runnable beforeSegment)
     {
         long rowCount = 0;
         for (Segment segment: segments)
         {
+            beforeSegment.run();
             long c = segment.estimateMatchingRowsCount(predicate);
             assert c >= 0 : "Estimated row count must not be negative: " + c + " (predicate: " + predicate + ')';
             rowCount += c;

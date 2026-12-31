@@ -137,8 +137,9 @@ public class EmptyIndex implements SearchableIndex
     }
 
     @Override
-    public long estimateMatchingRowsCount(Expression predicate)
+    public long estimateMatchingRowsCount(Expression predicate, Runnable beforeSegment)
     {
+        beforeSegment.run();
         return 0;
     }
 

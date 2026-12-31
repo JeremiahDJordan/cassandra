@@ -65,7 +65,7 @@ import org.apache.cassandra.utils.bytecomparable.ByteSource;
 public abstract class IndexSearcher implements Closeable, SegmentOrdering
 {
     protected final PrimaryKeyMap.Factory primaryKeyMapFactory;
-    final PerIndexFiles indexFiles;
+    protected final PerIndexFiles indexFiles;
     protected final SegmentMetadata metadata;
     protected final IndexContext indexContext;
 

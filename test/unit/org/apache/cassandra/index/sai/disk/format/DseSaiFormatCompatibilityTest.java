@@ -1238,7 +1238,7 @@ public class DseSaiFormatCompatibilityTest extends CQLTester
                 facts.put(name + "minSSTableRowId", Long.toString(segment.minSSTableRowId));
                 facts.put(name + "maxSSTableRowId", Long.toString(segment.maxSSTableRowId));
                 facts.put(name + "totalTermCount", Long.toString(segment.totalTermCount));
-                facts.put(name + "termsDistribution", String.valueOf(segment.termsDistribution));
+                facts.put(name + "termsDistribution", Boolean.toString(segment.hasTermsDistribution()));
                 facts.put(name + "minKey", key(segment.minKey));
                 facts.put(name + "maxKey", key(segment.maxKey));
                 facts.put(name + "storedMinKey", key(stored.get(i).minKey));
