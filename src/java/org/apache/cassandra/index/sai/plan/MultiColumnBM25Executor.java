@@ -55,6 +55,10 @@ import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.dht.AbstractBounds;
+import org.apache.cassandra.index.json.pattern.Expansions;
+import org.apache.cassandra.index.json.pattern.Expansions.Expansion;
+import org.apache.cassandra.index.json.pattern.StringPattern;
+import org.apache.cassandra.index.json.pattern.Words;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.SSTableIndex;
@@ -69,21 +73,25 @@ import org.apache.cassandra.index.sai.disk.v1.Segment;
 import org.apache.cassandra.index.sai.disk.v10.V10LiteralIndexSearcher;
 import org.apache.cassandra.index.sai.disk.v10.V10MultiColumnBm25Scorer;
 import org.apache.cassandra.index.sai.disk.v10.V10MultiColumnBm25Scorer.FieldPosting;
+import org.apache.cassandra.index.sai.disk.v10.dict.V10DictionaryReader;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIntersectionIterator;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
 import org.apache.cassandra.index.sai.iterators.KeyRangeUnionIterator;
 import org.apache.cassandra.index.sai.json.SharedRows;
 import org.apache.cassandra.index.sai.memory.CompactTextMemtableIndex;
 import org.apache.cassandra.index.sai.memory.MemtableIndex;
+import org.apache.cassandra.index.sai.memory.TrieMemtableIndex;
 import org.apache.cassandra.index.sai.utils.MultiColumnBM25Query;
+import org.apache.cassandra.index.sai.utils.MultiColumnBM25Query.Form;
+import org.apache.cassandra.index.sai.utils.MultiColumnBM25Query.PatternExpansions;
 import org.apache.cassandra.index.sai.utils.MultiColumnBM25Query.RowAccumulator;
+import org.apache.cassandra.index.sai.utils.MultiColumnBM25Query.WeightedTerm;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithMultiColumnScore;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithSortKey;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.utils.AbstractIterator;
-import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.CloseableIterator;
 import org.apache.cassandra.utils.MergeIterator;
 import org.apache.lucene.search.DocIdSetIterator;
@@ -183,7 +191,22 @@ public final class MultiColumnBM25Executor
         if (totalDocs == 0L)
             return CloseableIterator.emptyIterator();
 
-        MultiColumnBM25Query.Prepared prepared = query.prepare(docCounts, totalTermCounts, fieldTermDfs);
+        MultiColumnBM25Query.Prepared prepared;
+        if (query.hasAnyPattern())
+        {
+            try
+            {
+                prepared = prepareWithExpansions(query, views, docCounts, totalTermCounts, fieldTermDfs, queryContext);
+            }
+            catch (IOException e)
+            {
+                throw new UncheckedIOException(e);
+            }
+        }
+        else
+        {
+            prepared = query.prepare(docCounts, totalTermCounts, fieldTermDfs);
+        }
 
         ColumnFamilyStore.ViewFragment consistentView = consistentViewFragment(views);
         if (consistentView != null && softLimit > 0 && softLimit != Integer.MAX_VALUE)
@@ -217,6 +240,158 @@ public final class MultiColumnBM25Executor
                                      executionController,
                                      softLimit,
                                      candidates);
+    }
+
+    private static MultiColumnBM25Query.Prepared prepareWithExpansions(MultiColumnBM25Query query,
+                                                                       QueryView[] views,
+                                                                       long[] docCounts,
+                                                                       long[] totalTermCounts,
+                                                                       Map<ByteBuffer, Long>[] fieldTermDfs,
+                                                                       QueryContext queryContext) throws IOException
+    {
+        Map<Form, PatternExpansions> expansions = new HashMap<>();
+        for (Form form : query.patternForms())
+            expansions.put(form, collectPatternExpansions(form, query, views, fieldTermDfs, queryContext));
+        return query.prepare(docCounts, totalTermCounts, fieldTermDfs, expansions);
+    }
+
+    private static PatternExpansions collectPatternExpansions(Form form,
+                                                              MultiColumnBM25Query query,
+                                                              QueryView[] views,
+                                                              Map<ByteBuffer, Long>[] fieldTermDfs,
+                                                              QueryContext queryContext) throws IOException
+    {
+        StringPattern pattern = form.pattern();
+        if (pattern.isOneString())
+            return PatternExpansions.EMPTY;
+
+        long fieldMask = form.fieldMask();
+        int limit = query.maxExpansions(form.kind());
+        int fieldCount = query.fieldCount();
+        List<Words> sources = new ArrayList<>();
+        List<V10DictionaryReader.CloseableWords> toClose = new ArrayList<>();
+        List<Expansion> found;
+        try
+        {
+            for (int f = 0; f < fieldCount; f++)
+            {
+                if ((fieldMask & (1L << f)) == 0L)
+                    continue;
+                QueryView view = views[f];
+                for (MemtableIndex idx : view.memtableIndexes)
+                {
+                    if (idx instanceof CompactTextMemtableIndex)
+                        ((CompactTextMemtableIndex) idx).addWordLists(sources, queryContext);
+                    else if (idx instanceof TrieMemtableIndex)
+                        ((TrieMemtableIndex) idx).addWordLists(sources, queryContext);
+                }
+                for (SSTableIndex idx : view.sstableIndexes)
+                {
+                    List<Segment> segments = idx.getSegments();
+                    for (int s = 0; s < segments.size(); s++)
+                    {
+                        V10LiteralIndexSearcher searcher = (V10LiteralIndexSearcher) segments.get(s).indexSearcher();
+                        V10DictionaryReader.CloseableWords words = searcher.wordList(queryContext);
+                        toClose.add(words);
+                        sources.add(words);
+                    }
+                }
+            }
+            if (sources.isEmpty())
+                return PatternExpansions.EMPTY;
+            found = Expansions.best(pattern, sources, limit + 1);
+        }
+        finally
+        {
+            FileUtils.closeQuietly(toClose);
+        }
+
+        if (found.isEmpty())
+            return PatternExpansions.EMPTY;
+
+        boolean isCut = found.size() > limit;
+        List<Expansion> chosen = isCut ? found.subList(0, limit) : found;
+
+        if (Long.bitCount(fieldMask) == 1)
+        {
+            int onlyField = Long.numberOfTrailingZeros(fieldMask);
+            Map<ByteBuffer, Long> dfs = fieldTermDfs[onlyField];
+            for (int i = 0; i < chosen.size(); i++)
+            {
+                Expansion exp = chosen.get(i);
+                dfs.putIfAbsent(ByteBuffer.wrap(exp.word), Long.valueOf(exp.documents));
+            }
+        }
+        else
+        {
+            for (int f = 0; f < fieldCount; f++)
+            {
+                if ((fieldMask & (1L << f)) == 0L)
+                    continue;
+                Map<ByteBuffer, Long> dfs = fieldTermDfs[f];
+                List<ByteBuffer> missing = null;
+                for (int i = 0; i < chosen.size(); i++)
+                {
+                    ByteBuffer termBuf = ByteBuffer.wrap(chosen.get(i).word);
+                    if (!dfs.containsKey(termBuf))
+                    {
+                        if (missing == null)
+                            missing = new ArrayList<>(chosen.size());
+                        missing.add(termBuf);
+                    }
+                }
+                if (missing != null)
+                    addFieldTermDfs(query.context(f), views[f], missing, dfs, queryContext);
+            }
+        }
+
+        return new PatternExpansions(chosen, isCut);
+    }
+
+    private static void addFieldTermDfs(IndexContext context,
+                                        QueryView view,
+                                        List<ByteBuffer> terms,
+                                        Map<ByteBuffer, Long> termDfs,
+                                        QueryContext queryContext) throws IOException
+    {
+        int count = terms.size();
+        List<Expression> expressions = new ArrayList<>(count);
+        long[] totals = new long[count];
+        for (int i = 0; i < count; i++)
+            expressions.add(new Expression(context).add(Operator.ANALYZER_MATCHES, terms.get(i)));
+
+        for (MemtableIndex index : view.memtableIndexes)
+        {
+            long rows = index.getRowCount();
+            if (rows == 0L)
+                continue;
+            for (int i = 0; i < count; i++)
+            {
+                queryContext.checkpointPeriodically(i);
+                totals[i] += Math.min(index.estimateMatchingRowsCount(expressions.get(i)), rows);
+            }
+        }
+
+        for (SSTableIndex index : view.sstableIndexes)
+        {
+            long rows = index.getRowCount();
+            if (rows == 0L)
+                continue;
+            List<Segment> segments = index.getSegments();
+            long[] perSstable = new long[count];
+            for (int s = 0; s < segments.size(); s++)
+            {
+                V10LiteralIndexSearcher searcher = (V10LiteralIndexSearcher) segments.get(s).indexSearcher();
+                long[] segCounts = searcher.countBatch(expressions, queryContext);
+                for (int i = 0; i < count; i++)
+                    perSstable[i] += segCounts[i];
+            }
+            for (int i = 0; i < count; i++)
+                totals[i] += Math.min(perSstable[i], rows);
+        }
+
+        for (int i = 0; i < count; i++)
+            termDfs.put(terms.get(i), Long.valueOf(totals[i]));
     }
 
     /**
@@ -362,7 +537,8 @@ public final class MultiColumnBM25Executor
         if (!allSstables.isEmpty() && !dirtyMemtables.isEmpty() && !allMemtablesCompact)
             return null;
 
-        boolean needSharedRows = allSstables.size() >= 2 || (!allSstables.isEmpty() && !dirtyMemtables.isEmpty());
+        boolean needSharedRows = fieldCount > 1
+                                 && (allSstables.size() >= 2 || (!allSstables.isEmpty() && !dirtyMemtables.isEmpty()));
         SaiSharedRows.QuerySnapshot sharedSnapshot = null;
         if (needSharedRows)
         {
@@ -494,7 +670,7 @@ public final class MultiColumnBM25Executor
                                                                            source.memtable,
                                                                            source.compact,
                                                                            source.visibleRowsByField,
-                                                                           source.termBytes,
+                                                                           source.wordTerms,
                                                                            source.startPart,
                                                                            source.endPart,
                                                                            memtableSharedKeys,
@@ -743,13 +919,13 @@ public final class MultiColumnBM25Executor
                     {
                         if (activeSegs[f] == null || !prepared.isFieldMatchable(f))
                             continue;
-                        fieldWordPostings[f] = openWordPostings(query, activeSegs, f, f + 1, prepared.fieldMinimumShouldMatch(f), openedPostings, queryContext);
+                        fieldWordPostings[f] = openWordPostings(prepared, activeSegs, f, f + 1, prepared.fieldMinimumShouldMatch(f), openedPostings, queryContext);
                         fieldUsed[f] = fieldWordPostings[f] != null;
                     }
                 }
                 else
                 {
-                    wordPostings = openWordPostings(query, activeSegs, 0, fieldCount, prepared.minimumShouldMatch(), openedPostings, queryContext);
+                    wordPostings = openWordPostings(prepared, activeSegs, 0, fieldCount, prepared.minimumShouldMatch(), openedPostings, queryContext);
                     for (int w = 0; wordPostings != null && w < wordPostings.length; w++)
                     {
                         for (int i = 0; wordPostings[w] != null && i < wordPostings[w].length; i++)
@@ -866,7 +1042,7 @@ public final class MultiColumnBM25Executor
      * @return by word, {@code null} for one without postings, or {@code null} if fewer than {@code minimum} have some
      */
     @Nullable
-    private static FieldPosting[][] openWordPostings(MultiColumnBM25Query query,
+    private static FieldPosting[][] openWordPostings(MultiColumnBM25Query.Prepared prepared,
                                                      Segment[] segments,
                                                      int fromField,
                                                      int toField,
@@ -875,7 +1051,7 @@ public final class MultiColumnBM25Executor
                                                      QueryContext queryContext) throws IOException
     {
         int alreadyOpened = opened.size();
-        int wordCount = query.fieldWordCount(fromField);
+        int wordCount = prepared.fieldWordCount(fromField);
         FieldPosting[][] wordPostings = new FieldPosting[wordCount][];
         int wordsWithPostings = 0;
         for (int w = 0; w < wordCount && wordsWithPostings + (wordCount - w) >= minimum; w++)
@@ -886,18 +1062,19 @@ public final class MultiColumnBM25Executor
                 if (segments[f] == null)
                     continue;
                 V10LiteralIndexSearcher searcher = (V10LiteralIndexSearcher) segments[f].indexSearcher();
-                List<ByteBuffer> terms = query.terms(f, w);
-                for (int t = 0; t < terms.size(); t++)
+                WeightedTerm[] terms = prepared.wordTerms(f, w);
+                for (int t = 0; t < terms.length; t++)
                 {
                     queryContext.checkpoint();
-                    PostingList postings = searcher.openBM25TermPostings(terms.get(t), queryContext);
+                    WeightedTerm wt = terms[t];
+                    PostingList postings = searcher.openBM25TermPostings(wt.term, queryContext);
                     if (postings == null)
                         continue;
                     opened.add(postings);
                     if (postings.isEmpty())
                         FileUtils.closeQuietly(opened.remove(opened.size() - 1));
                     else
-                        ofWord.add(new FieldPosting(f, postings));
+                        ofWord.add(new FieldPosting(f, postings, wt.weight));
                 }
             }
             if (!ofWord.isEmpty())
@@ -967,21 +1144,21 @@ public final class MultiColumnBM25Executor
         final Memtable memtable;
         final CompactTextMemtableIndex[] compact;
         final int[][] visibleRowsByField;
-        final byte[][][][] termBytes;
+        final WeightedTerm[][][] wordTerms;
         final int startPart;
         final int endPart;
 
         DirtyMemtableSource(Memtable memtable,
                             CompactTextMemtableIndex[] compact,
                             int[][] visibleRowsByField,
-                            byte[][][][] termBytes,
+                            WeightedTerm[][][] wordTerms,
                             int startPart,
                             int endPart)
         {
             this.memtable = memtable;
             this.compact = compact;
             this.visibleRowsByField = visibleRowsByField;
-            this.termBytes = termBytes;
+            this.wordTerms = wordTerms;
             this.startPart = startPart;
             this.endPart = endPart;
         }
@@ -1110,19 +1287,15 @@ public final class MultiColumnBM25Executor
             return null;
 
         int[] partBounds = firstCompact.partRange(mergeRange);
-        byte[][][][] termBytes = new byte[fieldCount][][][];
+        WeightedTerm[][][] wordTerms = new WeightedTerm[fieldCount][][];
         for (int f = 0; f < fieldCount; f++)
         {
-            termBytes[f] = new byte[prepared.fieldWordCount(f)][][];
-            for (int w = 0; w < termBytes[f].length; w++)
-            {
-                List<ByteBuffer> terms = query.terms(f, w);
-                termBytes[f][w] = new byte[terms.size()][];
-                for (int t = 0; t < terms.size(); t++)
-                    termBytes[f][w][t] = ByteBufferUtil.getArray(terms.get(t));
-            }
+            int wordCount = prepared.fieldWordCount(f);
+            wordTerms[f] = new WeightedTerm[wordCount][];
+            for (int w = 0; w < wordCount; w++)
+                wordTerms[f][w] = prepared.wordTerms(f, w);
         }
-        return new DirtyMemtableSource(memtable, compact, visibleRowsByField, termBytes, partBounds[0], partBounds[1]);
+        return new DirtyMemtableSource(memtable, compact, visibleRowsByField, wordTerms, partBounds[0], partBounds[1]);
     }
 
     /**
@@ -1163,11 +1336,11 @@ public final class MultiColumnBM25Executor
                 long df = 0L;
                 for (int f = 0; f < fieldCount; f++)
                 {
-                    List<ByteBuffer> terms = query.terms(f, w);
+                    WeightedTerm[] terms = prepared.wordTerms(f, w);
                     Map<ByteBuffer, Long> dfs = fieldTermDfs[f];
-                    for (int t = 0; t < terms.size(); t++)
+                    for (int t = 0; t < terms.length; t++)
                     {
-                        Long termDf = dfs.get(terms.get(t));
+                        Long termDf = dfs.get(terms[t].term);
                         if (termDf != null)
                             df += termDf.longValue();
                     }
@@ -1229,10 +1402,10 @@ public final class MultiColumnBM25Executor
             for (int w = 0; w < wordCount; w++)
             {
                 long df = 0L;
-                List<ByteBuffer> terms = query.terms(f, w);
-                for (int t = 0; t < terms.size(); t++)
+                WeightedTerm[] terms = prepared.wordTerms(f, w);
+                for (int t = 0; t < terms.length; t++)
                 {
-                    Long termDf = dfs.get(terms.get(t));
+                    Long termDf = dfs.get(terms[t].term);
                     if (termDf != null)
                         df += termDf.longValue();
                 }
@@ -1413,8 +1586,8 @@ public final class MultiColumnBM25Executor
             List<Segment> segs = source.fieldSegments[f];
             if (segs.isEmpty())
                 continue;
-            List<ByteBuffer> terms = query.terms(f, wordIndex);
-            if (terms.isEmpty())
+            WeightedTerm[] terms = prepared.wordTerms(f, wordIndex);
+            if (terms.length == 0)
                 continue;
 
             for (int s = 0; s < segs.size(); s++)
@@ -1425,10 +1598,11 @@ public final class MultiColumnBM25Executor
                 long segOffset = seg.metadata.segmentRowIdOffset;
                 V10LiteralIndexSearcher searcher = (V10LiteralIndexSearcher) seg.indexSearcher();
 
-                for (int t = 0; t < terms.size(); t++)
+                for (int t = 0; t < terms.length; t++)
                 {
                     queryContext.checkpoint();
-                    try (PostingList pl = searcher.openBM25TermPostings(terms.get(t), queryContext);
+                    WeightedTerm wt = terms[t];
+                    try (PostingList pl = searcher.openBM25TermPostings(wt.term, queryContext);
                          SharedRows.RowList ex = sharedSnapshot.openExclusions(source.sstable))
                     {
                         if (pl == null || ex == null)
@@ -1471,7 +1645,7 @@ public final class MultiColumnBM25Executor
                                         if (overflow[0])
                                             return false;
                                         if (accumulator != null)
-                                            accumulator.add(f, wordIndex, pl.frequency(), docLengths.get(localHit));
+                                            accumulator.add(f, wordIndex, wt.weight, pl.frequency(), docLengths.get(localHit));
                                     }
                                     havePl = false;
                                     if (exRow >= maxRow)
@@ -1514,8 +1688,8 @@ public final class MultiColumnBM25Executor
             SSTableIndex idx = source.fieldIndexes[f];
             if (idx == null || !prepared.isFieldMatchable(f))
                 continue;
-            List<ByteBuffer> terms = query.terms(f, wordIndex);
-            if (terms.isEmpty())
+            WeightedTerm[] terms = prepared.wordTerms(f, wordIndex);
+            if (terms.length == 0)
                 continue;
 
             if (source.fieldAllV10[f])
@@ -1526,10 +1700,11 @@ public final class MultiColumnBM25Executor
                     Segment seg = segs.get(s);
                     long segOffset = seg.metadata.segmentRowIdOffset;
                     V10LiteralIndexSearcher searcher = (V10LiteralIndexSearcher) seg.indexSearcher();
-                    for (int t = 0; t < terms.size(); t++)
+                    for (int t = 0; t < terms.length; t++)
                     {
                         queryContext.checkpoint();
-                        try (PostingList pl = searcher.openBM25TermPostings(terms.get(t), queryContext))
+                        WeightedTerm wt = terms[t];
+                        try (PostingList pl = searcher.openBM25TermPostings(wt.term, queryContext))
                         {
                             if (pl == null)
                                 continue;
@@ -1554,7 +1729,7 @@ public final class MultiColumnBM25Executor
                                     if (overflow[0])
                                         return false;
                                     if (accumulator != null)
-                                        accumulator.add(f, wordIndex, pl.frequency(), docLengths.get((int) localHit));
+                                        accumulator.add(f, wordIndex, wt.weight, pl.frequency(), docLengths.get((int) localHit));
                                 }
                             }
                         }
@@ -1564,9 +1739,9 @@ public final class MultiColumnBM25Executor
             else
             {
                 IndexContext ctx = query.context(f);
-                for (int t = 0; t < terms.size(); t++)
+                for (int t = 0; t < terms.length; t++)
                 {
-                    Expression expr = new Expression(ctx).add(Operator.ANALYZER_MATCHES, terms.get(t));
+                    Expression expr = new Expression(ctx).add(Operator.ANALYZER_MATCHES, terms[t].term);
                     try (KeyRangeIterator it = idx.search(expr, mergeRange, queryContext, false))
                     {
                         int steps = 0;
@@ -1622,10 +1797,11 @@ public final class MultiColumnBM25Executor
                 if (vis <= 0)
                     continue;
                 final int fieldIdx = f;
-                byte[][] terms = source.termBytes[f][wordIndex];
+                WeightedTerm[] terms = source.wordTerms[f][wordIndex];
                 for (int t = 0; t < terms.length && !overflow[0]; t++)
                 {
-                    idx.forEachPartTermMatch(p, vis, queryContext, terms[t], mergeRange, sortedAllowedKeys, (pk, tf, docLen) -> {
+                    WeightedTerm wt = terms[t];
+                    idx.forEachPartTermMatch(p, vis, queryContext, wt.bytes, mergeRange, sortedAllowedKeys, (pk, tf, docLen) -> {
                         if (overflow[0])
                             return;
                         RowAccumulator accumulator = dividedUpperBounds.get(pk);
@@ -1641,7 +1817,7 @@ public final class MultiColumnBM25Executor
                             if (accumulator == null)
                                 return;
                         }
-                        accumulator.add(fieldIdx, wordIndex, tf, docLen);
+                        accumulator.add(fieldIdx, wordIndex, wt.weight, tf, docLen);
                     });
                 }
             }
@@ -2027,7 +2203,7 @@ public final class MultiColumnBM25Executor
         private final CompactTextMemtableIndex[] compact;
         private final int[][] visibleRowsByField;
         // By field and word
-        private final byte[][][][] termBytes;
+        private final WeightedTerm[][][] wordTerms;
         private final int startPart;
         private final int endPart;
         private final Set<PrimaryKey> excludedKeys;
@@ -2060,7 +2236,7 @@ public final class MultiColumnBM25Executor
                                 Memtable memtable,
                                 CompactTextMemtableIndex[] compact,
                                 int[][] visibleRowsByField,
-                                byte[][][][] termBytes,
+                                WeightedTerm[][][] wordTerms,
                                 int startPart,
                                 int endPart,
                                 Set<PrimaryKey> excludedKeys,
@@ -2077,7 +2253,7 @@ public final class MultiColumnBM25Executor
             this.memtable = memtable;
             this.compact = compact;
             this.visibleRowsByField = visibleRowsByField;
-            this.termBytes = termBytes;
+            this.wordTerms = wordTerms;
             this.startPart = startPart;
             this.endPart = endPart;
             this.excludedKeys = excludedKeys;
@@ -2121,6 +2297,8 @@ public final class MultiColumnBM25Executor
             ceilingScore = entry.score;
             ceilingKey = entry.primaryKey;
             hasCeiling = true;
+            if (contexts.size() == 1)
+                return new PrimaryKeyWithMultiColumnScore(primaryContext, contexts, memtable, entry.primaryKey, entry.score, prepared);
             return new PrimaryKeyWithMultiColumnScore(primaryContext, contexts, entry.primaryKey, entry.score, prepared);
         }
 
@@ -2172,8 +2350,8 @@ public final class MultiColumnBM25Executor
             {
                 for (int f = fromField; f < toField; f++)
                 {
-                    for (int t = 0; compact[f] != null && t < termBytes[f][w].length; t++)
-                        wordEst[w] += compact[f].estimatePartTermCount(p, termBytes[f][w][t]);
+                    for (int t = 0; compact[f] != null && t < wordTerms[f][w].length; t++)
+                        wordEst[w] += compact[f].estimatePartTermCount(p, wordTerms[f][w][t].bytes);
                 }
             }
             int[] wordOrder = byAscendingEstimate(wordEst);
@@ -2192,10 +2370,11 @@ public final class MultiColumnBM25Executor
                     if (compact[f] == null || visibleRowsByField[f][p] <= 0)
                         continue;
                     final int fieldIdx = f;
-                    byte[][] terms = termBytes[f][w];
+                    WeightedTerm[] terms = wordTerms[f][w];
                     for (int t = 0; t < terms.length; t++)
                     {
-                        compact[f].forEachPartTermMatch(p, visibleRowsByField[f][p], queryContext, terms[t], mergeRange, sortedAllowedKeys, (pk, tf, docLen) -> {
+                        WeightedTerm wt = terms[t];
+                        compact[f].forEachPartTermMatch(p, visibleRowsByField[f][p], queryContext, wt.bytes, mergeRange, sortedAllowedKeys, (pk, tf, docLen) -> {
                             RowAccumulator accumulator = rows.get(pk);
                             if (accumulator == null)
                             {
@@ -2204,7 +2383,7 @@ public final class MultiColumnBM25Executor
                                 accumulator = new RowAccumulator(prepared);
                                 rows.put(pk, accumulator);
                             }
-                            accumulator.add(fieldIdx, w, tf, docLen);
+                            accumulator.add(fieldIdx, w, wt.weight, tf, docLen);
                         });
                     }
                 }
@@ -2326,7 +2505,7 @@ public final class MultiColumnBM25Executor
         @Nullable
         private PrimaryKeyWithSortKey peekedClean;
         @Nullable
-        private PrimaryKey lastEmittedKey;
+        private PrimaryKey lastReconciledKey;
         private boolean closed;
 
         CoordinatedMultiColumnIterator(QueryController controller,
@@ -2432,7 +2611,7 @@ public final class MultiColumnBM25Executor
                     winner = clean;
                     peekedClean = null;
                 }
-                else if (comparator.compare(clean, reconciled) <= 0)
+                else if (comparator.compare(clean, reconciled) < 0)
                 {
                     winner = clean;
                     peekedClean = null;
@@ -2442,9 +2621,9 @@ public final class MultiColumnBM25Executor
                     winner = reconciledHeap.poll();
                 }
 
-                if (lastEmittedKey != null && lastEmittedKey.equals(winner.primaryKey()))
+                if (lastReconciledKey != null && lastReconciledKey.equals(winner.primaryKey()))
                     continue;
-                lastEmittedKey = winner.primaryKey();
+                lastReconciledKey = winner.sourceTable() == null ? winner.primaryKey() : null;
                 return winner;
             }
         }
@@ -2733,7 +2912,7 @@ public final class MultiColumnBM25Executor
                 return;
             }
 
-            KeyRangeIterator candidateIterator = buildCandidateIterator(controller, query, queryContext);
+            KeyRangeIterator candidateIterator = buildCandidateIterator(controller, query, prepared, queryContext);
             try
             {
                 if (!mergeRange.left.isMinimum())
@@ -2777,10 +2956,13 @@ public final class MultiColumnBM25Executor
         }
     }
 
-    private static KeyRangeIterator buildCandidateIterator(QueryController controller, MultiColumnBM25Query query, QueryContext queryContext)
+    private static KeyRangeIterator buildCandidateIterator(QueryController controller,
+                                                           MultiColumnBM25Query query,
+                                                           MultiColumnBM25Query.Prepared prepared,
+                                                           QueryContext queryContext)
     {
         if (!query.isPerFieldMode())
-            return buildWordsIterator(controller, query, 0, query.fieldCount(), query.minimumShouldMatch(), queryContext);
+            return buildWordsIterator(controller, query, prepared, 0, query.fieldCount(), query.minimumShouldMatch(), queryContext);
 
         List<KeyRangeIterator> fieldIterators = new ArrayList<>(query.fieldCount());
         try
@@ -2788,7 +2970,7 @@ public final class MultiColumnBM25Executor
             for (int f = 0; f < query.fieldCount(); f++)
             {
                 if (query.isFieldMatchable(f))
-                    addNonEmpty(fieldIterators, buildWordsIterator(controller, query, f, f + 1, query.fieldMinimumShouldMatch(f), queryContext));
+                    addNonEmpty(fieldIterators, buildWordsIterator(controller, query, prepared, f, f + 1, query.fieldMinimumShouldMatch(f), queryContext));
             }
             return atLeast(1, fieldIterators, queryContext);
         }
@@ -2804,6 +2986,7 @@ public final class MultiColumnBM25Executor
      */
     private static KeyRangeIterator buildWordsIterator(QueryController controller,
                                                        MultiColumnBM25Query query,
+                                                       MultiColumnBM25Query.Prepared prepared,
                                                        int fromField,
                                                        int toField,
                                                        int minimum,
@@ -2813,14 +2996,14 @@ public final class MultiColumnBM25Executor
         List<KeyRangeIterator> termIterators = new ArrayList<>();
         try
         {
-            for (int w = 0; w < query.fieldWordCount(fromField); w++)
+            for (int w = 0; w < prepared.fieldWordCount(fromField); w++)
             {
                 for (int f = fromField; f < toField; f++)
                 {
-                    List<ByteBuffer> terms = query.terms(f, w);
-                    for (int t = 0; t < terms.size(); t++)
+                    WeightedTerm[] terms = prepared.wordTerms(f, w);
+                    for (int t = 0; t < terms.length; t++)
                     {
-                        Expression expr = new Expression(query.context(f)).add(Operator.ANALYZER_MATCHES, terms.get(t));
+                        Expression expr = new Expression(query.context(f)).add(Operator.ANALYZER_MATCHES, terms[t].term);
                         addNonEmpty(termIterators, controller.buildIterator(expr, Plan.DataScope.ALL));
                     }
                 }

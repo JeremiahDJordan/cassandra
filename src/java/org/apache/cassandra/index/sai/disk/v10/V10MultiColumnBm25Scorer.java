@@ -68,11 +68,13 @@ public final class V10MultiColumnBm25Scorer
     {
         public final int fieldIndex;
         public final PostingList postings;
+        public final float weight;
 
-        public FieldPosting(int fieldIndex, PostingList postings)
+        public FieldPosting(int fieldIndex, PostingList postings, float weight)
         {
             this.fieldIndex = fieldIndex;
             this.postings = postings;
+            this.weight = weight;
         }
     }
 
@@ -483,7 +485,7 @@ public final class V10MultiColumnBm25Scorer
             for (int c = 0; c < cursors.length; c++)
             {
                 int f = postings[c].fieldIndex;
-                float weight = prepared.wordWeight(w, f);
+                float weight = postings[c].weight;
                 cursors[c] = new FieldTermCursor(f,
                                                  postings[c].postings,
                                                  fieldRowShifts[f],

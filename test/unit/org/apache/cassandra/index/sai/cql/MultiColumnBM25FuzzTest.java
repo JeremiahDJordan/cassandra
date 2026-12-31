@@ -568,6 +568,326 @@ public class MultiColumnBM25FuzzTest extends SAITester
         }
     }
 
+    /**
+     * Randomized bit-for-bit {@link TextScorer} parity for fuzzy and prefix BM25 options
+     * ({@code fuzziness}, {@code prefix_length}, {@code max_expansions}, {@code prefix}) across
+     * single-column and multi-column queries over multiple Format JA SSTables and a live memtable.
+     */
+    @Test
+    public void testRandomizedFuzzyAndPrefixParity() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, bucket int, title text, body text, tags text) WITH allow_multi_column_bm25 = true");
+        disableCompaction();
+        createIndex("CREATE CUSTOM INDEX ON %s(bucket) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+        createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+        createIndex("CREATE CUSTOM INDEX ON %s(tags) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+
+        String[] patternVocab = {
+            "cat", "cats", "cart", "car", "cta", "caterpillar", "catalog", "cast", "coat",
+            "dog", "dogs", "dig", "dot", "dodge", "doggy",
+            "search", "searching", "searcher", "serch", "sarch", "searc",
+            "alpha", "alpa", "alpb", "alpine", "alphabets", "beta", "bata", "betta", "gamma", "gama",
+            "red", "read", "ready", "reed", "blue", "blur", "bluer", "run", "running", "runner", "ran"
+        };
+        String[] queryPool = {
+            "cat", "catt", "cta", "car", "dog", "dgo", "search", "serch", "sear",
+            "alpha", "alpa", "alph", "beta", "bta", "red", "blu", "run", "runn", "absent"
+        };
+
+        Random rng = new Random(SEED ^ 0xF0221E55L);
+        int sstableDocs = 400;
+        int memDocs = 120;
+        int totalDocs = sstableDocs + memDocs;
+        Map<Integer, Doc> liveDocs = new HashMap<>(totalDocs);
+        long[] fieldDocCounts = new long[3];
+        long[] fieldTotalTerms = new long[3];
+        List<TextDocument> indexed = new ArrayList<>();
+
+        for (int s = 0; s < 2; s++)
+        {
+            Map<Integer, Doc> batch = new HashMap<>();
+            for (int i = 0; i < sstableDocs / 2; i++)
+            {
+                int k = s * (sstableDocs / 2) + i;
+                Doc doc = new Doc(k, k % 4);
+                for (int f = 0; f < 3; f++)
+                {
+                    if (rng.nextDouble() < 0.90)
+                    {
+                        int len = 3 + rng.nextInt(10);
+                        String[] toks = new String[len];
+                        for (int j = 0; j < len; j++)
+                            toks[j] = patternVocab[rng.nextInt(patternVocab.length)];
+                        setFieldTokens(doc, f, toks);
+                    }
+                }
+                insertWithoutTombstones(doc);
+                liveDocs.put(k, doc);
+                batch.put(k, doc);
+            }
+            if (s == 1)
+            {
+                // Apply overwrites and deletes across SSTables to exercise divided rows and isCut scoreRow parity.
+                for (int u = 0; u < 25; u++)
+                {
+                    int target = rng.nextInt(sstableDocs / 2);
+                    Doc existing = liveDocs.get(target);
+                    if (existing == null || batch.containsKey(target))
+                        continue;
+                    if (rng.nextBoolean())
+                    {
+                        execute("DELETE FROM %s WHERE k = ?", target);
+                        liveDocs.remove(target);
+                    }
+                    else
+                    {
+                        int col = rng.nextInt(3);
+                        Doc delta = new Doc(target, existing.bucket);
+                        String[] toks = { patternVocab[rng.nextInt(patternVocab.length)], patternVocab[rng.nextInt(patternVocab.length)], patternVocab[rng.nextInt(patternVocab.length)] };
+                        setFieldTokens(delta, col, toks);
+                        execute("INSERT INTO %s (k, " + COLUMNS[col] + ") VALUES (?, ?)", target, delta.text[col]);
+                        existing.text[col] = delta.text[col];
+                        existing.length[col] = delta.length[col];
+                        existing.tf[col] = delta.tf[col];
+                        batch.put(target, delta);
+                    }
+                }
+            }
+            flush();
+            for (Doc doc : batch.values())
+            {
+                for (int f = 0; f < 3; f++)
+                {
+                    if (doc.text[f] != null)
+                    {
+                        fieldDocCounts[f]++;
+                        fieldTotalTerms[f] += doc.length[f];
+                    }
+                }
+                indexed.add(doc.toTextDocument());
+            }
+        }
+
+        StorageAttachedIndexGroup group = StorageAttachedIndexGroup.getIndexGroup(getCurrentColumnFamilyStore());
+        SaiSharedRows sharedRows = group == null ? null : group.getOrCreateSharedRows();
+        assertThat(sharedRows).isNotNull();
+        sharedRows.awaitBackgroundCompare();
+
+        for (int k = sstableDocs; k < totalDocs; k++)
+        {
+            Doc doc = new Doc(k, k % 4);
+            for (int f = 0; f < 3; f++)
+            {
+                if (rng.nextDouble() < 0.90)
+                {
+                    int len = 3 + rng.nextInt(10);
+                    String[] toks = new String[len];
+                    for (int j = 0; j < len; j++)
+                        toks[j] = patternVocab[rng.nextInt(patternVocab.length)];
+                    setFieldTokens(doc, f, toks);
+                }
+            }
+            insertWithoutTombstones(doc);
+            liveDocs.put(k, doc);
+            for (int f = 0; f < 3; f++)
+            {
+                if (doc.text[f] != null)
+                {
+                    fieldDocCounts[f]++;
+                    fieldTotalTerms[f] += doc.length[f];
+                }
+            }
+            indexed.add(doc.toTextDocument());
+        }
+
+        List<Doc> liveList = new ArrayList<>(liveDocs.values());
+        List<TextDocument> liveTexts = new ArrayList<>(liveList.size());
+        for (Doc doc : liveList)
+            liveTexts.add(doc.toTextDocument());
+
+        Texts.CountedWords counted = new Texts.CountedWords(indexed)
+        {
+            @Override
+            public void addPath(TextStatistics statistics, int i, int path)
+            {
+                statistics.addPath(i, fieldDocCounts[path], fieldTotalTerms[path]);
+            }
+        };
+
+        for (int q = 0; q < 40; q++)
+        {
+            int colCount = (q % 3 == 0) ? 1 : (rng.nextBoolean() ? 2 : 3);
+            List<Integer> colOrder = new ArrayList<>(List.of(0, 1, 2));
+            Collections.shuffle(colOrder, rng);
+            int[] cols = new int[colCount];
+            float[] weights = new float[colCount];
+            for (int c = 0; c < colCount; c++)
+            {
+                cols[c] = colOrder.get(c);
+                weights[c] = colCount == 1 ? 1.0f : pickWeight(rng);
+            }
+
+            // Pick distinct query words so minimum_should_match aligns directly with TextScorer.
+            int wordCount = 1 + rng.nextInt(3);
+            List<String> pool = new ArrayList<>(List.of(queryPool));
+            Collections.shuffle(pool, rng);
+            String queryText = String.join(" ", pool.subList(0, wordCount));
+
+            int patternMode = q % 4;
+            int maxEdits = 0;
+            boolean areEditsExact = false;
+            String fuzzStr = null;
+            if (patternMode == 0 || patternMode == 2 || patternMode == 3)
+            {
+                int fuzzChoice = rng.nextInt(3);
+                if (fuzzChoice == 0)
+                {
+                    fuzzStr = "AUTO";
+                    maxEdits = 2;
+                    areEditsExact = false;
+                }
+                else
+                {
+                    fuzzStr = Integer.toString(fuzzChoice);
+                    maxEdits = fuzzChoice;
+                    areEditsExact = true;
+                }
+            }
+            int prefixLength = maxEdits > 0 ? rng.nextInt(3) : 0;
+            boolean hasPrefix = patternMode == 1 || patternMode == 2 || patternMode == 3;
+            Integer maxExpansions = null;
+            int meChoice = rng.nextInt(4);
+            if (meChoice == 1)
+                maxExpansions = 2;
+            else if (meChoice == 2)
+                maxExpansions = 5;
+            else if (meChoice == 3)
+                maxExpansions = 20;
+
+            BM25Options.Type type = BM25Options.Type.BEST_FIELDS_PER_WORD;
+            float tieBreaker = 0.0f;
+            boolean isCrossFields = false;
+            boolean isOfOnePath = false;
+            float shareOfOtherPaths = 0.0f;
+            int minWords = rng.nextBoolean() ? 0 : 1; // AND (0) or OR (1)
+            if (colCount > 1)
+            {
+                int tChoice = (q / 4) % 4;
+                if (tChoice == 0)
+                {
+                    type = BM25Options.Type.BEST_FIELDS_PER_WORD;
+                    tieBreaker = rng.nextBoolean() ? 0.0f : 0.3f;
+                    shareOfOtherPaths = tieBreaker;
+                }
+                else if (tChoice == 1)
+                {
+                    type = BM25Options.Type.CROSS_FIELDS;
+                    isCrossFields = true;
+                    tieBreaker = rng.nextBoolean() ? 0.0f : 0.5f;
+                    shareOfOtherPaths = tieBreaker;
+                }
+                else if (tChoice == 2)
+                {
+                    type = BM25Options.Type.BEST_FIELDS;
+                    isOfOnePath = true;
+                }
+                else
+                {
+                    type = BM25Options.Type.MOST_FIELDS;
+                    minWords = 1;
+                    shareOfOtherPaths = 1.0f;
+                }
+            }
+
+            int limit = new int[]{ 3, 10, 30 }[rng.nextInt(3)];
+            int filterBucket = (q % 5 == 0) ? rng.nextInt(4) : -1;
+
+            StringBuilder sb = new StringBuilder("SELECT k, score() FROM %s");
+            if (filterBucket >= 0)
+                sb.append(" WHERE bucket = ").append(filterBucket);
+            sb.append(" ORDER BY ");
+            if (colCount == 1)
+            {
+                sb.append(COLUMNS[cols[0]]);
+            }
+            else
+            {
+                sb.append('(');
+                for (int i = 0; i < colCount; i++)
+                {
+                    if (i > 0)
+                        sb.append(", ");
+                    sb.append(COLUMNS[cols[i]]);
+                    if (weights[i] != 1.0f)
+                        sb.append(String.format(Locale.ROOT, " ^ %.2f", weights[i]));
+                }
+                sb.append(')');
+            }
+            sb.append(" BM25 OF '").append(queryText).append("' LIMIT ").append(limit);
+
+            List<String> optParts = new ArrayList<>();
+            if (minWords == 1)
+                optParts.add("'operator': 'OR'");
+            if (colCount > 1 && type != BM25Options.Type.BEST_FIELDS_PER_WORD)
+                optParts.add("'type': '" + type.cqlName + '\'');
+            if (colCount > 1 && tieBreaker > 0.0f)
+                optParts.add("'tie_breaker': '" + tieBreaker + '\'');
+            if (fuzzStr != null)
+            {
+                optParts.add("'fuzziness': '" + fuzzStr + '\'');
+                if (prefixLength > 0)
+                    optParts.add("'prefix_length': '" + prefixLength + '\'');
+            }
+            if (hasPrefix)
+                optParts.add("'prefix': 'true'");
+            if (maxExpansions != null)
+                optParts.add("'max_expansions': '" + maxExpansions + '\'');
+            sb.append(" WITH bm25_options = {").append(String.join(", ", optParts)).append('}');
+            String cql = sb.toString();
+
+            Map<String, Float> pathWeights = new LinkedHashMap<>();
+            for (int c = 0; c < colCount; c++)
+                pathWeights.put(COLUMNS[cols[c]], weights[c]);
+            int effectiveMinWords = minWords;
+            TextQuery.Options tqOpts = new TextQuery.Options(effectiveMinWords == 0,
+                                                             effectiveMinWords == 0 ? null : words -> effectiveMinWords,
+                                                             maxEdits, prefixLength, areEditsExact, hasPrefix, maxExpansions,
+                                                             isCrossFields, shareOfOtherPaths, isOfOnePath);
+            TextQuery tq = PATHS.query(queryText, pathWeights, tqOpts);
+            TextStatistics stats = TextStatistics.of(tq, Collections.singletonList(counted), steps -> {});
+            TextScorer scorer = new TextScorer(RankedText.of(tq, stats, false));
+
+            List<ScoredDoc> expected = new ArrayList<>();
+            for (int i = 0; i < liveList.size(); i++)
+            {
+                Doc doc = liveList.get(i);
+                if (filterBucket >= 0 && doc.bucket != filterBucket)
+                    continue;
+                float score = scorer.score(liveTexts.get(i));
+                if (!Float.isNaN(score))
+                    expected.add(new ScoredDoc(doc.key, doc.decoratedKey, score));
+            }
+            expected.sort(ScoredDoc.COMPARATOR);
+            if (expected.size() > limit)
+                expected = expected.subList(0, limit);
+
+            UntypedResultSet actual = execute(cql);
+            assertThat(actual.size()).as("pattern fuzz #" + q + " " + cql).isEqualTo(expected.size());
+            int rank = 0;
+            for (UntypedResultSet.Row row : actual)
+            {
+                ScoredDoc exp = expected.get(rank++);
+                assertThat(row.getInt("k"))
+                    .as("pattern fuzz #%d rank %d (%s)", q, rank, cql)
+                    .isEqualTo(exp.key);
+                assertThat(Float.floatToIntBits(row.getFloat("score()")))
+                    .as("pattern fuzz #%d rank %d key %d (%s)", q, rank, exp.key, cql)
+                    .isEqualTo(Float.floatToIntBits(exp.score));
+            }
+        }
+    }
+
     private static void addDocStats(Doc doc,
                                     long[] fieldDocCounts,
                                     long[] fieldTotalTerms,

@@ -49,6 +49,7 @@ import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.dht.AbstractBounds;
+import org.apache.cassandra.index.json.pattern.Words;
 import org.apache.cassandra.index.json.text.MemoryText;
 import org.apache.cassandra.index.json.text.RowIterator;
 import org.apache.cassandra.index.json.text.WordCollector;
@@ -1277,6 +1278,79 @@ final class CompactTextShard
         if (complete)
             return countedRows;
         return Math.min(Math.max(countedRows, liveRowCount / 2L), liveRowCount);
+    }
+
+    @Nullable
+    Words wordList(@Nullable QueryContext queryContext)
+    {
+        MemoryText current = text;
+        if (current == null)
+            return null;
+        int visibleRows = current.rows();
+        if (visibleRows == 0)
+            return null;
+        return new ShardWordList(current, visibleRows, queryContext);
+    }
+
+    private final class ShardWordList implements Words
+    {
+        private final MemoryText.SortedWords words;
+        private final int visibleRows;
+        @Nullable
+        private final QueryContext queryContext;
+        @Nullable
+        private BytesRef currentTerm;
+        private int steps;
+
+        private ShardWordList(MemoryText current, int visibleRows, @Nullable QueryContext queryContext)
+        {
+            this.words = current.words(0, ByteArrayUtil.EMPTY_BYTE_ARRAY, visibleRows);
+            this.visibleRows = visibleRows;
+            this.queryContext = queryContext;
+        }
+
+        @Override
+        public boolean seek(ByteBuffer from)
+        {
+            words.seek(from);
+            return next();
+        }
+
+        @Override
+        public boolean next()
+        {
+            if (queryContext != null)
+                queryContext.checkpointPeriodically(++steps);
+            currentTerm = words.next();
+            return currentTerm != null;
+        }
+
+        @Override
+        public ByteBuffer word()
+        {
+            return ByteBuffer.wrap(currentTerm.bytes, currentTerm.offset, currentTerm.length);
+        }
+
+        @Override
+        public long documents()
+        {
+            return Math.min(words.rows().expectedRows(), visibleRows);
+        }
+
+        @Override
+        public long documentsCounted()
+        {
+            if (supersededPages == null)
+                return documents();
+            MemoryText.Rows rows = words.rows();
+            long count = 0L;
+            for (int memRow = rows.next(); memRow != RowIterator.END; memRow = rows.next())
+            {
+                if (isLive(memRow, visibleRows))
+                    count++;
+            }
+            return count;
+        }
     }
 
     int visibleRows()

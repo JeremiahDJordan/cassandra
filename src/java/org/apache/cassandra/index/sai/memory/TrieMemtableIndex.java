@@ -50,6 +50,7 @@ import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.dht.Bounds;
+import org.apache.cassandra.index.json.pattern.Words;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.disk.format.Version;
@@ -758,6 +759,16 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
         PartitionPosition position = bounds.right;
         return position.isMinimum() ? boundaries.shardCount() - 1
                                     : boundaries.getShardForToken(position.getToken());
+    }
+
+    public void addWordLists(List<Words> out, @Nullable QueryContext queryContext)
+    {
+        for (int i = 0; i < rangeIndexes.length; i++)
+        {
+            Words words = rangeIndexes[i].wordList(queryContext);
+            if (words != null)
+                out.add(words);
+        }
     }
 
     /**

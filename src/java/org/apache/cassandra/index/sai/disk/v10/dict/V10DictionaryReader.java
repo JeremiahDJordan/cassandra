@@ -19,6 +19,7 @@ package org.apache.cassandra.index.sai.disk.v10.dict;
 import java.io.Closeable;
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -32,6 +33,8 @@ import javax.annotation.concurrent.NotThreadSafe;
 import com.google.common.base.Preconditions;
 import io.netty.util.concurrent.FastThreadLocal;
 import org.agrona.collections.LongArrayList;
+import org.apache.cassandra.index.json.pattern.StringPattern;
+import org.apache.cassandra.index.json.pattern.Words;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.disk.PostingList;
@@ -47,6 +50,7 @@ import org.apache.cassandra.index.sai.geo.GeoNearest;
 import org.apache.cassandra.index.sai.geo.GeoOrder;
 import org.apache.cassandra.index.sai.geo.GeoPredicate;
 import org.apache.cassandra.index.sai.metrics.QueryEventListener;
+import org.apache.cassandra.index.sai.utils.AutomatonQueries;
 import org.apache.cassandra.index.sai.utils.RowIdWithByteComparable;
 import org.apache.cassandra.index.sai.utils.RowIdWithDistance;
 import org.apache.cassandra.io.util.FileHandle;
@@ -814,7 +818,7 @@ public final class V10DictionaryReader implements Closeable
         V10UpperTrie.collectAutomatonBlocks(termsFile, meta.trieRoot,
                                             meta.lastBlockStart - meta.blocksStart,
                                             meta.blocksEnd - meta.blocksStart,
-                                            lower, upper, dfaTable, context, collector);
+                                            lower, upper, dfaTable, context, false, collector);
         int count = collector.count;
         if (count == 0)
             return;
@@ -2205,6 +2209,299 @@ public final class V10DictionaryReader implements Closeable
                                            resumeTerm, resumeRow, matchingRows, maxWalkedPostings);
     }
 
+    /**
+     * Read-only {@link Words} cursor backed by chunk-cached dictionary reads; must be closed after use.
+     */
+    public interface CloseableWords extends Words, Closeable
+    {
+        @Override
+        void close();
+    }
+
+    /**
+     * Returns a read-only seekable and pattern-walkable word list over this literal dictionary, reading
+     * document frequencies from Section B without decoding posting lists.
+     */
+    public CloseableWords wordList(@Nullable QueryContext context)
+    {
+        if (meta.isNumeric)
+            throw new UnsupportedOperationException("Word list iteration is only supported on literal dictionaries");
+        return new DictionaryWordList(context);
+    }
+
+    private final class DictionaryWordList implements CloseableWords
+    {
+        @Nullable
+        private final QueryContext queryContext;
+        private final V10RebuffererPageSource source = new V10RebuffererPageSource();
+        private final V10PageCursor cursor;
+        private final V10UpperTrie.BlockLocation loc = new V10UpperTrie.BlockLocation();
+        private final V10BlockCodec.BlockView view = new V10BlockCodec.BlockView();
+        private final V10StringLeafBlock.TermCursor termCursor = new V10StringLeafBlock.TermCursor();
+        private final V10SectionB.BlockCursor secBCursor = new V10SectionB.BlockCursor();
+        private final V10SectionB.EntryDescriptor entry = new V10SectionB.EntryDescriptor();
+        private final V10UpperTrie.BlockOffsetCollector patternBlocks = new V10UpperTrie.BlockOffsetCollector();
+
+        private byte[] keyBuf = new byte[128];
+        private long currentBlockStart = -1L;
+        private boolean secBReady;
+        private boolean valid;
+        private boolean inPatternWalk;
+        private StringPattern walkPattern;
+        private int nextBlockIdx;
+        private int[] matchEntries = new int[64];
+        private int[] matchStarts = new int[64];
+        private int[] matchLens = new int[64];
+        private byte[] matchWords = new byte[512];
+        private int matchWordsLen;
+        private int matchCount;
+        private int matchPos;
+        private int steps;
+        private boolean closed;
+
+        private DictionaryWordList(@Nullable QueryContext queryContext)
+        {
+            this.queryContext = queryContext;
+            this.source.attach(termsFile);
+            this.cursor = new V10PageCursor(source);
+        }
+
+        @Override
+        public boolean seek(ByteBuffer from) throws IOException
+        {
+            inPatternWalk = false;
+            valid = false;
+            secBReady = false;
+            if (meta.numBlocks == 0)
+                return false;
+            if (queryContext != null)
+                queryContext.checkpoint();
+
+            int len = from.remaining();
+            if (keyBuf.length < len)
+                keyBuf = new byte[Math.max(len, keyBuf.length * 2)];
+            if (len > 0)
+                from.duplicate().get(keyBuf, 0, len);
+
+            long blockStart;
+            if (meta.numBlocks == 1)
+            {
+                blockStart = meta.blocksStart;
+            }
+            else
+            {
+                floorBlock(cursor, keyBuf, 0, len, loc);
+                blockStart = meta.blocksStart + loc.relOffset;
+            }
+
+            V10BlockCodec.readSectionAOnly(cursor, blockStart, meta.blocksEnd, meta.compression, view);
+            int res = V10StringLeafBlock.search(view.secABuf, view.secAOff, view.secALen, view.entryCount, view.flags,
+                                                keyBuf, 0, len, termsPath);
+            int idx = res >= 0 ? res : ~res;
+            if (idx >= view.entryCount)
+            {
+                if (view.nextBlockStart >= meta.blocksEnd)
+                {
+                    termCursor.clear();
+                    view.clearBuffers();
+                    return false;
+                }
+                blockStart = view.nextBlockStart;
+                V10BlockCodec.readSectionAOnly(cursor, blockStart, meta.blocksEnd, meta.compression, view);
+                idx = 0;
+            }
+            currentBlockStart = blockStart;
+            termCursor.reset(view.secABuf, view.secAOff, view.secALen, view.entryCount, view.flags, idx, termsPath);
+            valid = termCursor.hasCurrent();
+            return valid;
+        }
+
+        @Override
+        public boolean next() throws IOException
+        {
+            inPatternWalk = false;
+            if (!valid)
+                return false;
+            if (queryContext != null)
+                queryContext.checkpointPeriodically(++steps);
+            if (termCursor.next())
+                return true;
+            if (view.nextBlockStart >= meta.blocksEnd)
+            {
+                valid = false;
+                termCursor.clear();
+                view.clearBuffers();
+                return false;
+            }
+            currentBlockStart = view.nextBlockStart;
+            secBReady = false;
+            if (queryContext != null)
+                queryContext.checkpoint();
+            V10BlockCodec.readSectionAOnly(cursor, currentBlockStart, meta.blocksEnd, meta.compression, view);
+            termCursor.reset(view.secABuf, view.secAOff, view.secALen, view.entryCount, view.flags, 0, termsPath);
+            valid = termCursor.hasCurrent();
+            return valid;
+        }
+
+        @Override
+        public boolean supportsPatternWalk(StringPattern pattern)
+        {
+            return !pattern.isOneString() && pattern.liveTable() != null;
+        }
+
+        @Override
+        public boolean startMatching(StringPattern pattern, IntPredicate spendSteps) throws IOException
+        {
+            inPatternWalk = true;
+            valid = false;
+            secBReady = false;
+            walkPattern = pattern;
+            nextBlockIdx = 0;
+            matchCount = 0;
+            matchPos = 0;
+
+            V10UpperTrie.DfaLiveTable dfaTable = pattern.liveTable();
+            if (meta.numBlocks == 0 || dfaTable == null || !dfaTable.isStartLive())
+                return false;
+
+            if (queryContext != null)
+                queryContext.checkpoint();
+
+            if (meta.numBlocks == 1)
+            {
+                patternBlocks.reset();
+                patternBlocks.add(0L);
+            }
+            else
+            {
+                byte[] prefix = pattern.prefix();
+                byte[] lower = prefix.length == 0 ? null : prefix;
+                byte[] upper = prefix.length == 0 ? null : AutomatonQueries.prefixUpperBound(prefix);
+                V10UpperTrie.collectAutomatonBlocks(termsFile,
+                                                    meta.trieRoot,
+                                                    meta.lastBlockStart - meta.blocksStart,
+                                                    meta.blocksEnd - meta.blocksStart,
+                                                    lower,
+                                                    upper,
+                                                    dfaTable,
+                                                    queryContext,
+                                                    true,
+                                                    patternBlocks);
+            }
+            return advanceMatchBlock();
+        }
+
+        @Override
+        public boolean nextMatch(IntPredicate spendSteps) throws IOException
+        {
+            if (!inPatternWalk || !valid)
+                return false;
+            if (++matchPos < matchCount)
+                return true;
+            return advanceMatchBlock();
+        }
+
+        private boolean advanceMatchBlock() throws IOException
+        {
+            valid = false;
+            for (long blockStart = nextPatternBlock(); blockStart >= 0L; blockStart = nextPatternBlock())
+            {
+                if (queryContext != null)
+                    queryContext.checkpoint();
+                currentBlockStart = blockStart;
+                secBReady = false;
+                V10BlockCodec.readSectionAOnly(cursor, blockStart, meta.blocksEnd, meta.compression, view);
+                termCursor.reset(view.secABuf, view.secAOff, view.secALen, view.entryCount, view.flags, 0, termsPath);
+                matchWordsLen = 0;
+                matchCount = 0;
+                matchPos = 0;
+                while (termCursor.hasCurrent())
+                {
+                    byte[] buf = termCursor.currentBuffer();
+                    int len = termCursor.currentLength();
+                    if (walkPattern.matches(buf, 0, len))
+                        appendMatch(buf, len, termCursor.currentEntryIdx());
+                    if (!termCursor.next())
+                        break;
+                }
+                if (matchCount > 0)
+                {
+                    valid = true;
+                    return true;
+                }
+            }
+            termCursor.clear();
+            view.clearBuffers();
+            return false;
+        }
+
+        /**
+         * @return -1 after the last one
+         */
+        private long nextPatternBlock()
+        {
+            if (nextBlockIdx < patternBlocks.count)
+                return meta.blocksStart + patternBlocks.offsets[nextBlockIdx++];
+            boolean hasNext = patternBlocks.fallbackSequential && view.nextBlockStart <= meta.blocksStart + patternBlocks.endRel;
+            return hasNext ? view.nextBlockStart : -1L;
+        }
+
+        private void appendMatch(byte[] buf, int len, int entryIdx)
+        {
+            if (matchCount == matchEntries.length)
+            {
+                int nextCap = matchEntries.length * 2;
+                matchEntries = Arrays.copyOf(matchEntries, nextCap);
+                matchStarts = Arrays.copyOf(matchStarts, nextCap);
+                matchLens = Arrays.copyOf(matchLens, nextCap);
+            }
+            if (matchWords.length < matchWordsLen + len)
+                matchWords = Arrays.copyOf(matchWords, Math.max(matchWordsLen + len, matchWords.length * 2));
+            System.arraycopy(buf, 0, matchWords, matchWordsLen, len);
+            matchEntries[matchCount] = entryIdx;
+            matchStarts[matchCount] = matchWordsLen;
+            matchLens[matchCount] = len;
+            matchWordsLen += len;
+            matchCount++;
+        }
+
+        @Override
+        public ByteBuffer word()
+        {
+            if (inPatternWalk)
+                return ByteBuffer.wrap(matchWords, matchStarts[matchPos], matchLens[matchPos]).slice();
+            return ByteBuffer.wrap(termCursor.currentBuffer(), 0, termCursor.currentLength()).slice();
+        }
+
+        @Override
+        public long documents() throws IOException
+        {
+            if ((view.flags & V10BlockCodec.FLAG_ALL_SINGLETONS) != 0)
+                return 1L;
+            if (!secBReady)
+            {
+                V10BlockCodec.ensureSectionBLoaded(cursor, currentBlockStart, view);
+                secBCursor.reset(view.secBBuf, view.secBOff, view.secBLen, view.entryCount, view.flags, termsPath);
+                secBReady = true;
+            }
+            int entryIdx = inPatternWalk ? matchEntries[matchPos] : termCursor.currentEntryIdx();
+            secBCursor.readEntry(entryIdx, entry);
+            return entry.docFreq();
+        }
+
+        @Override
+        public void close()
+        {
+            if (closed)
+                return;
+            closed = true;
+            entry.clear();
+            secBCursor.clear();
+            termCursor.clear();
+            FileUtils.closeQuietly(view, source);
+        }
+    }
+
     @Override
     public void close()
     {
@@ -2656,7 +2953,7 @@ public final class V10DictionaryReader implements Closeable
                         V10UpperTrie.collectAutomatonBlocks(termsFile, meta.trieRoot,
                                                             meta.lastBlockStart - meta.blocksStart,
                                                             meta.blocksEnd - meta.blocksStart,
-                                                            lower, upper, dfaTable, context, collector);
+                                                            lower, upper, dfaTable, context, false, collector);
                         if (collector.count == 0)
                         {
                             this.firstBlockPos = -1L;

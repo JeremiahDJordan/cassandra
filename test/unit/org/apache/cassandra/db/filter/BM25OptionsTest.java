@@ -57,7 +57,7 @@ public class BM25OptionsTest extends SAITester
     @Before
     public void setUpVersion()
     {
-        SAIUtil.setCurrentVersion(Version.ED);
+        SAIUtil.setCurrentVersion(Version.JA);
     }
 
     @After
@@ -188,22 +188,29 @@ public class BM25OptionsTest extends SAITester
         assertThatThrownBy(() -> BM25Options.fromMap(Map.of("fuzziness", "0", "prefix_length", "0")))
             .isInstanceOf(InvalidRequestException.class)
             .hasMessageContaining("prefix_length requires a non-zero fuzziness");
-        for (String badPl : new String[]{ "-1", "+1", "1.5", "" })
+        for (String badPl : new String[]{ "-1", "+1", "1.5", "", "21", "100" })
         {
             assertThatThrownBy(() -> BM25Options.fromMap(Map.of("fuzziness", "1", "prefix_length", badPl)))
+                .as("prefix_length=" + badPl)
                 .isInstanceOf(InvalidRequestException.class)
                 .hasMessageContaining("prefix_length");
         }
+        assertThat(BM25Options.fromMap(Map.of("fuzziness", "1", "prefix_length", "20")).prefixLength()).isEqualTo(20);
 
         // prefix and max_expansions
         BM25Options prefixTrue = BM25Options.fromMap(Map.of("prefix", "TRUE", "max_expansions", "100"));
         assertThat(prefixTrue.isPrefix()).isTrue();
+        assertThat(prefixTrue.hasPatternOptions()).isTrue();
         assertThat(prefixTrue.maxExpansions()).isEqualTo(100);
+        assertThat(BM25Options.fromMap(Map.of("prefix", "true", "max_expansions", "1000")).maxExpansions()).isEqualTo(1000);
         BM25Options prefixFalse = BM25Options.fromMap(Map.of("prefix", "false"));
         assertThat(prefixFalse).isEqualTo(BM25Options.NONE).hasSameHashCodeAs(BM25Options.NONE);
+        assertThat(prefixFalse.hasPatternOptions()).isFalse();
         assertThat(prefixFalse.toCQLString()).isEmpty();
         BM25Options fuzzyExpansions = BM25Options.fromMap(Map.of("fuzziness", "1", "max_expansions", "25"));
         assertThat(fuzzyExpansions.maxExpansions()).isEqualTo(25);
+        assertThat(fuzzyExpansions.hasPatternOptions()).isTrue();
+        assertThat(BM25Options.fromMap(Map.of("fuzziness", "AUTO", "max_expansions", "200")).maxExpansions()).isEqualTo(200);
 
         assertThatThrownBy(() -> BM25Options.fromMap(Map.of("max_expansions", "50")))
             .isInstanceOf(InvalidRequestException.class)
@@ -211,12 +218,16 @@ public class BM25OptionsTest extends SAITester
         assertThatThrownBy(() -> BM25Options.fromMap(Map.of("fuzziness", "0", "prefix", "false", "max_expansions", "50")))
             .isInstanceOf(InvalidRequestException.class)
             .hasMessageContaining("max_expansions requires fuzziness or prefix");
-        for (String badMe : new String[]{ "0", "-5", "+10", "abc", "" })
+        for (String badMe : new String[]{ "0", "-5", "+10", "abc", "", "1001" })
         {
             assertThatThrownBy(() -> BM25Options.fromMap(Map.of("prefix", "true", "max_expansions", badMe)))
+                .as("prefix max_expansions=" + badMe)
                 .isInstanceOf(InvalidRequestException.class)
                 .hasMessageContaining("max_expansions");
         }
+        assertThatThrownBy(() -> BM25Options.fromMap(Map.of("fuzziness", "AUTO", "max_expansions", "201")))
+            .isInstanceOf(InvalidRequestException.class)
+            .hasMessageContaining("max_expansions");
         assertThatThrownBy(() -> BM25Options.fromMap(Map.of("prefix", "yes")))
             .isInstanceOf(InvalidRequestException.class)
             .hasMessageContaining("prefix must be true or false");
@@ -268,15 +279,17 @@ public class BM25OptionsTest extends SAITester
                              QUERY + " WITH bm25_options = {'tie_breaker': '0.3'}");
         assertInvalidMessage("bm25_options tie_breaker is only supported for multi-column BM25 ordering",
                              QUERY + " WITH bm25_options = {'tie_breaker': '0.0'}");
+        assertThat(command(" WITH bm25_options = {'fuzziness': '0'}").toCQLString(Redaction.NONE)).doesNotContain("bm25_options");
+        assertThat(command(" WITH bm25_options = {'prefix': 'false'}").toCQLString(Redaction.NONE)).doesNotContain("bm25_options");
         for (String options : new String[]{ "{'fuzziness': 'AUTO'}",
-                                            "{'fuzziness': '0'}",
                                             "{'fuzziness': '1', 'prefix_length': '1', 'max_expansions': '10'}",
-                                            "{'prefix': 'true', 'max_expansions': '20'}",
-                                            "{'prefix': 'false'}" })
+                                            "{'prefix': 'true'}",
+                                            "{'fuzziness': '2', 'prefix_length': '2', 'max_expansions': '250', 'prefix': 'true'}" })
         {
-            for (String query : new String[]{ QUERY, MULTI_QUERY })
-                assertInvalidMessage("Fuzzy and prefix options in bm25_options are not yet supported on column BM25 indexes",
-                                     query + " WITH bm25_options = " + options);
+            assertThat(command(" WITH bm25_options = " + options).toCQLString(Redaction.NONE)).endsWith("WITH bm25_options = " + options);
+            assertThat(command(" WITH bm25_options = " + options).toCQLString(Redaction.REDACT)).endsWith("WITH bm25_options = " + options);
+            assertThat(multiCommand(" WITH bm25_options = " + options).toCQLString(Redaction.NONE)).endsWith("WITH bm25_options = " + options);
+            assertThat(multiCommand(" WITH bm25_options = " + options).toCQLString(Redaction.REDACT)).endsWith("WITH bm25_options = " + options);
         }
 
         for (String options : new String[]{ "{'operator': 'OR'}",
@@ -345,6 +358,18 @@ public class BM25OptionsTest extends SAITester
         assertMultiTransport("{'operator': 'or', 'type': 'most_fields'}", mostFieldsOr);
 
         assertThat(cross).isNotEqualTo(BM25Options.NONE).isNotEqualTo(bestFields).isNotEqualTo(mostFields).isNotEqualTo(bfpwTb);
+
+        // DS 24 round-trip for fuzzy and prefix options on single-column and multi-column commands.
+        assertSingleTransportDS24("{'fuzziness': 'AUTO'}", BM25Options.fromMap(Map.of("fuzziness", "AUTO")));
+        assertSingleTransportDS24("{'fuzziness': '1', 'prefix_length': '2', 'max_expansions': '40'}",
+                                  BM25Options.fromMap(Map.of("fuzziness", "1", "prefix_length", "2", "max_expansions", "40")));
+        assertSingleTransportDS24("{'fuzziness': '2', 'prefix_length': '0', 'prefix': 'true', 'max_expansions': '500'}",
+                                  BM25Options.fromMap(Map.of("fuzziness", "2", "prefix", "true", "max_expansions", "500")));
+        assertSingleTransportDS24("{'operator': 'OR', 'prefix': 'true'}",
+                                  BM25Options.fromMap(Map.of("operator", "OR", "prefix", "true")));
+        assertMultiTransport("{'minimum_should_match': '75%', 'type': 'cross_fields', 'tie_breaker': '0.4', 'fuzziness': 'AUTO', 'prefix_length': '1', 'max_expansions': '150', 'prefix': 'true'}",
+                             BM25Options.fromMap(Map.of("minimum_should_match", "75%", "type", "cross_fields", "tie_breaker", "0.4",
+                                                        "fuzziness", "AUTO", "prefix_length", "1", "max_expansions", "150", "prefix", "true")));
     }
 
     @Test
@@ -369,11 +394,37 @@ public class BM25OptionsTest extends SAITester
             }
         }
 
+        // VERSION_DS_23 must refuse single-column fuzzy and prefix options with descriptive messages.
+        for (String opts : new String[]{ " WITH bm25_options = {'fuzziness': 'AUTO'}",
+                                         " WITH bm25_options = {'fuzziness': '1', 'prefix_length': '1'}",
+                                         " WITH bm25_options = {'prefix': 'true'}",
+                                         " WITH bm25_options = {'fuzziness': '2', 'prefix': 'true', 'max_expansions': '50'}" })
+        {
+            ReadCommand cmd = command(opts);
+            try (DataOutputBuffer out = new DataOutputBuffer())
+            {
+                assertThatThrownBy(() -> ReadCommand.serializer.serialize(cmd, out, MessagingService.VERSION_DS_23))
+                    .as(opts)
+                    .hasMessageContaining("DS 24");
+            }
+        }
+
         // Corrupt extended BM25Options bytes on the wire must be rejected.
+        // Reserved bit 7 set
         try (DataOutputBuffer out = new DataOutputBuffer())
         {
-            out.writeByte(99);
-            out.writeFloat(0.0f);
+            out.writeByte(0x80);
+            try (DataInputBuffer in = new DataInputBuffer(out.buffer(), true))
+            {
+                assertThatThrownBy(() -> BM25Options.deserialize(in, false, true))
+                    .isInstanceOf(IOException.class)
+                    .hasMessageContaining("Unknown bm25_options flags");
+            }
+        }
+        // Invalid type ordinal in bits 0..2
+        try (DataOutputBuffer out = new DataOutputBuffer())
+        {
+            out.writeByte(5);
             try (DataInputBuffer in = new DataInputBuffer(out.buffer(), true))
             {
                 assertThatThrownBy(() -> BM25Options.deserialize(in, false, true))
@@ -381,11 +432,12 @@ public class BM25OptionsTest extends SAITester
                     .hasMessageContaining("Invalid bm25_options type ordinal");
             }
         }
-        for (float badTb : new float[]{ -0.1f, 1.1f, Float.NaN, Float.POSITIVE_INFINITY })
+        // Invalid tie_breaker values when bit 3 is set
+        for (float badTb : new float[]{ 0.0f, -0.1f, 1.1f, Float.NaN, Float.POSITIVE_INFINITY })
         {
             try (DataOutputBuffer out = new DataOutputBuffer())
             {
-                out.writeByte(BM25Options.Type.BEST_FIELDS.ordinal());
+                out.writeByte(BM25Options.Type.BEST_FIELDS.ordinal() | 0x08);
                 out.writeFloat(badTb);
                 try (DataInputBuffer in = new DataInputBuffer(out.buffer(), true))
                 {
@@ -395,15 +447,85 @@ public class BM25OptionsTest extends SAITester
                 }
             }
         }
+        // tie_breaker combined with most_fields
         try (DataOutputBuffer out = new DataOutputBuffer())
         {
-            out.writeByte(BM25Options.Type.MOST_FIELDS.ordinal());
+            out.writeByte(BM25Options.Type.MOST_FIELDS.ordinal() | 0x08);
             out.writeFloat(0.25f);
             try (DataInputBuffer in = new DataInputBuffer(out.buffer(), true))
             {
                 assertThatThrownBy(() -> BM25Options.deserialize(in, false, true))
                     .isInstanceOf(IOException.class)
                     .hasMessageContaining("most_fields");
+            }
+        }
+        // Invalid fuzziness code when bit 4 is set
+        try (DataOutputBuffer out = new DataOutputBuffer())
+        {
+            out.writeByte(0x10);
+            out.writeByte(3);
+            out.writeUnsignedVInt32(0);
+            try (DataInputBuffer in = new DataInputBuffer(out.buffer(), true))
+            {
+                assertThatThrownBy(() -> BM25Options.deserialize(in, false, true))
+                    .isInstanceOf(IOException.class)
+                    .hasMessageContaining("Invalid bm25_options fuzziness code");
+            }
+        }
+        // Out-of-range prefix_length when bit 4 is set
+        try (DataOutputBuffer out = new DataOutputBuffer())
+        {
+            out.writeByte(0x10);
+            out.writeByte(0);
+            out.writeUnsignedVInt32(BM25Options.MAX_PREFIX_LENGTH + 1);
+            try (DataInputBuffer in = new DataInputBuffer(out.buffer(), true))
+            {
+                assertThatThrownBy(() -> BM25Options.deserialize(in, false, true))
+                    .isInstanceOf(IOException.class)
+                    .hasMessageContaining("prefix_length");
+            }
+        }
+        // max_expansions without fuzziness or prefix
+        try (DataOutputBuffer out = new DataOutputBuffer())
+        {
+            out.writeByte(0x40);
+            out.writeUnsignedVInt32(10);
+            try (DataInputBuffer in = new DataInputBuffer(out.buffer(), true))
+            {
+                assertThatThrownBy(() -> BM25Options.deserialize(in, false, true))
+                    .isInstanceOf(IOException.class)
+                    .hasMessageContaining("max_expansions requires fuzziness or prefix");
+            }
+        }
+        // Out-of-range max_expansions for fuzzy-only and prefix
+        for (int badExpansions : new int[]{ 0, BM25Options.MAX_FUZZY_EXPANSIONS + 1 })
+        {
+            try (DataOutputBuffer out = new DataOutputBuffer())
+            {
+                out.writeByte(0x10 | 0x40);
+                out.writeByte(1);
+                out.writeUnsignedVInt32(0);
+                out.writeUnsignedVInt32(badExpansions);
+                try (DataInputBuffer in = new DataInputBuffer(out.buffer(), true))
+                {
+                    assertThatThrownBy(() -> BM25Options.deserialize(in, false, true))
+                        .isInstanceOf(IOException.class)
+                        .hasMessageContaining("max_expansions");
+                }
+            }
+        }
+        for (int badExpansions : new int[]{ 0, BM25Options.MAX_PREFIX_EXPANSIONS + 1 })
+        {
+            try (DataOutputBuffer out = new DataOutputBuffer())
+            {
+                out.writeByte(0x20 | 0x40);
+                out.writeUnsignedVInt32(badExpansions);
+                try (DataInputBuffer in = new DataInputBuffer(out.buffer(), true))
+                {
+                    assertThatThrownBy(() -> BM25Options.deserialize(in, false, true))
+                        .isInstanceOf(IOException.class)
+                        .hasMessageContaining("max_expansions");
+                }
             }
         }
 
@@ -445,6 +567,8 @@ public class BM25OptionsTest extends SAITester
 
         RowFilter filter = command("").rowFilter();
         assertThat(Orderer.from(indexManager, filter.withBM25Options(BM25Options.fromMap(Map.of("operator", "OR")))).isBM25()).isTrue();
+        assertThat(Orderer.from(indexManager, filter.withBM25Options(BM25Options.fromMap(Map.of("fuzziness", "AUTO")))).isBM25()).isTrue();
+        assertThat(Orderer.from(indexManager, filter.withBM25Options(BM25Options.fromMap(Map.of("prefix", "true")))).isBM25()).isTrue();
         for (Map<String, String> options : List.of(Map.of("type", "cross_fields"),
                                                    Map.of("type", "best_fields"),
                                                    Map.of("type", "most_fields"),
@@ -504,6 +628,23 @@ public class BM25OptionsTest extends SAITester
             try (DataInputBuffer in = new DataInputBuffer(out.buffer(), true))
             {
                 assertThat(ReadCommand.serializer.deserialize(in, MessagingService.VERSION_DS_23).rowFilter().bm25Options).isEqualTo(expected);
+            }
+        }
+    }
+
+    private void assertSingleTransportDS24(String options, BM25Options expected) throws Exception
+    {
+        ReadCommand command = command(" WITH bm25_options = " + options);
+        assertThat(command.rowFilter().bm25Options).isEqualTo(expected).hasSameHashCodeAs(expected);
+
+        try (DataOutputBuffer out = new DataOutputBuffer())
+        {
+            long expectedSize = ReadCommand.serializer.serializedSize(command, MessagingService.VERSION_DS_24);
+            ReadCommand.serializer.serialize(command, out, MessagingService.VERSION_DS_24);
+            assertThat(out.getLength()).isEqualTo((int) expectedSize);
+            try (DataInputBuffer in = new DataInputBuffer(out.buffer(), true))
+            {
+                assertThat(ReadCommand.serializer.deserialize(in, MessagingService.VERSION_DS_24).rowFilter().bm25Options).isEqualTo(expected);
             }
         }
     }

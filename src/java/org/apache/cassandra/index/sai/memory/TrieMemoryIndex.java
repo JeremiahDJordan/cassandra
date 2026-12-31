@@ -47,6 +47,7 @@ import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.Function;
+import java.util.function.IntPredicate;
 import java.util.function.LongConsumer;
 import javax.annotation.Nullable;
 
@@ -72,6 +73,8 @@ import org.apache.cassandra.db.tries.Direction;
 import org.apache.cassandra.db.tries.Trie;
 import org.apache.cassandra.db.tries.TrieSpaceExhaustedException;
 import org.apache.cassandra.dht.AbstractBounds;
+import org.apache.cassandra.index.json.pattern.StringPattern;
+import org.apache.cassandra.index.json.pattern.Words;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.analyzer.ByteLimitedMaterializer;
@@ -1433,6 +1436,105 @@ public class TrieMemoryIndex extends MemoryIndex
             }
         }
         return iterateSubtrie(getSubtrie(expression, true), expression, keyRange);
+    }
+
+    @Nullable
+    Words wordList(@Nullable QueryContext queryContext)
+    {
+        if (data.isEmpty())
+            return null;
+        if (!TypeUtil.isLiteral(indexContext.getValidator()) || TypeUtil.isComposite(indexContext.getValidator()))
+            throw new IllegalStateException("Word list iteration is only supported on non-composite literal indexes");
+        return new TrieWordList(queryContext);
+    }
+
+    private final class TrieWordList implements Words
+    {
+        @Nullable
+        private final QueryContext queryContext;
+        @Nullable
+        private Iterator<Map.Entry<ByteComparable.Preencoded, PrimaryKeys>> iter;
+        private StringPattern walkPattern;
+        private byte[] currentWord;
+        private long currentCount;
+        private int steps;
+
+        private TrieWordList(@Nullable QueryContext queryContext)
+        {
+            this.queryContext = queryContext;
+        }
+
+        @Override
+        public boolean seek(ByteBuffer from)
+        {
+            Trie<PrimaryKeys> slice = from.hasRemaining()
+                                      ? data.slice(asByteComparable(from.duplicate()), true, null, false)
+                                      : data;
+            iter = slice.entrySet().iterator();
+            return next();
+        }
+
+        @Override
+        public boolean next()
+        {
+            return advanceEntry(null, null);
+        }
+
+        @Override
+        public boolean supportsPatternWalk(StringPattern pattern)
+        {
+            return pattern.isPrefix();
+        }
+
+        @Override
+        public boolean startMatching(StringPattern pattern, IntPredicate spendSteps)
+        {
+            walkPattern = pattern;
+            iter = prefixSubtrie(pattern.prefix()).entrySet().iterator();
+            return advanceEntry(pattern, spendSteps);
+        }
+
+        @Override
+        public boolean nextMatch(IntPredicate spendSteps)
+        {
+            return advanceEntry(walkPattern, spendSteps);
+        }
+
+        private boolean advanceEntry(@Nullable StringPattern pattern, @Nullable IntPredicate spendSteps)
+        {
+            if (iter == null)
+                return false;
+            while (iter.hasNext())
+            {
+                if (queryContext != null)
+                    queryContext.checkpointPeriodically(++steps);
+                if (spendSteps != null && !spendSteps.test(1))
+                    return false;
+                Map.Entry<ByteComparable.Preencoded, PrimaryKeys> entry = iter.next();
+                byte[] word = ByteSourceInverse.readBytes(entry.getKey().getPreencodedBytes());
+                if (pattern != null && !pattern.matches(word))
+                    continue;
+                int count = entry.getValue().size();
+                if (count <= 0)
+                    continue;
+                currentWord = word;
+                currentCount = count;
+                return true;
+            }
+            return false;
+        }
+
+        @Override
+        public ByteBuffer word()
+        {
+            return ByteBuffer.wrap(currentWord);
+        }
+
+        @Override
+        public long documents()
+        {
+            return currentCount;
+        }
     }
 
     /**

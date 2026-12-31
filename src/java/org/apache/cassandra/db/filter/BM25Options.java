@@ -22,7 +22,9 @@ import java.util.Objects;
 import java.util.regex.Pattern;
 import javax.annotation.Nullable;
 
+import org.apache.cassandra.db.TypeSizes;
 import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.index.json.text.TextQuery;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.commons.lang3.StringUtils;
@@ -59,9 +61,21 @@ public final class BM25Options
     }
 
     public static final int DEFAULT_PREFIX_LENGTH = 0;
+    public static final int MAX_PREFIX_LENGTH = TextQuery.MAX_PREFIX_LENGTH;
+    public static final int MAX_FUZZY_EXPANSIONS = TextQuery.MAX_EXPANSIONS_OF_FUZZY;
+    public static final int MAX_PREFIX_EXPANSIONS = TextQuery.MAX_EXPANSIONS;
     public static final BM25Options NONE = new BM25Options(0, Type.BEST_FIELDS_PER_WORD, false, 0.0f, false, false, 0, false, DEFAULT_PREFIX_LENGTH, false, null, false, false);
 
-    static final int EXTENDED_SERIALIZED_SIZE = Byte.BYTES + Float.BYTES;
+    private static final int EXT_TYPE_MASK = 0x07;
+    private static final int EXT_HAS_TIE_BREAKER_FLAG = 0x08;
+    private static final int EXT_HAS_FUZZINESS_FLAG = 0x10;
+    private static final int EXT_PREFIX_FLAG = 0x20;
+    private static final int EXT_HAS_MAX_EXPANSIONS_FLAG = 0x40;
+    private static final int EXT_RESERVED_FLAG = 0x80;
+
+    private static final int FUZZY_CODE_AUTO = 0;
+    private static final int FUZZY_CODE_1 = 1;
+    private static final int FUZZY_CODE_2 = 2;
 
     private static final String OPERATOR = "operator";
     private static final String MINIMUM = "minimum_should_match";
@@ -79,8 +93,9 @@ public final class BM25Options
     private static final String INVALID_MINIMUM = "minimum_should_match must be a positive integer or a percentage from 1% to 100%";
     private static final String INVALID_TIE_BREAKER = "bm25_options tie_breaker must be a number between 0.0 and 1.0";
     private static final String INVALID_FUZZINESS = "bm25_options fuzziness must be AUTO, 0, 1, or 2";
-    private static final String INVALID_PREFIX_LENGTH = "bm25_options prefix_length must be a non-negative integer";
-    private static final String INVALID_MAX_EXPANSIONS = "bm25_options max_expansions must be a positive integer";
+    private static final String INVALID_PREFIX_LENGTH = "bm25_options prefix_length must be an integer from 0 to " + MAX_PREFIX_LENGTH;
+    private static final String INVALID_FUZZY_MAX_EXPANSIONS = "bm25_options max_expansions must be an integer from 1 to " + MAX_FUZZY_EXPANSIONS;
+    private static final String INVALID_PREFIX_MAX_EXPANSIONS = "bm25_options max_expansions must be an integer from 1 to " + MAX_PREFIX_EXPANSIONS;
 
     // Zero denotes AND. Negative values encode percentages so replicas can apply them after analysis.
     private final int minimum;
@@ -204,6 +219,8 @@ public final class BM25Options
             if (!hasFuzziness)
                 throw new InvalidRequestException("bm25_options prefix_length requires a non-zero fuzziness");
             prefixLength = parseNonNegativeInt(prefixLengthValue, INVALID_PREFIX_LENGTH);
+            if (prefixLength > MAX_PREFIX_LENGTH)
+                throw new InvalidRequestException(INVALID_PREFIX_LENGTH);
         }
 
         boolean prefix = false;
@@ -223,9 +240,11 @@ public final class BM25Options
         {
             if (!hasFuzziness && !prefix)
                 throw new InvalidRequestException("bm25_options max_expansions requires fuzziness or prefix");
-            int parsed = parseNonNegativeInt(maxExpansionsValue, INVALID_MAX_EXPANSIONS);
-            if (parsed < 1)
-                throw new InvalidRequestException(INVALID_MAX_EXPANSIONS);
+            int maxAllowed = prefix ? MAX_PREFIX_EXPANSIONS : MAX_FUZZY_EXPANSIONS;
+            String errorMessage = prefix ? INVALID_PREFIX_MAX_EXPANSIONS : INVALID_FUZZY_MAX_EXPANSIONS;
+            int parsed = parseNonNegativeInt(maxExpansionsValue, errorMessage);
+            if (parsed < 1 || parsed > maxAllowed)
+                throw new InvalidRequestException(errorMessage);
             maxExpansions = Integer.valueOf(parsed);
         }
 
@@ -248,13 +267,10 @@ public final class BM25Options
     }
 
     /**
-     * Refuses the options that column BM25 indexes don't support, even when they are set to their default value.
+     * Refuses multi-column-only options on single-column BM25 ordering, even when set to their default values.
      */
     public void validateForColumns(boolean isMultiColumn)
     {
-        // prefix_length and max_expansions need one of these two
-        if (explicitFuzziness || explicitPrefix)
-            throw new InvalidRequestException("Fuzzy and prefix options in bm25_options are not yet supported on column BM25 indexes");
         if (isMultiColumn)
             return;
         if (explicitType)
@@ -404,6 +420,11 @@ public final class BM25Options
         return prefix;
     }
 
+    public boolean hasPatternOptions()
+    {
+        return hasFuzziness() || prefix;
+    }
+
     public int minimumShouldMatch(int uniqueTerms)
     {
         if (minimum == 0)
@@ -413,7 +434,24 @@ public final class BM25Options
 
     boolean hasExtendedWireOptions()
     {
-        return type != Type.BEST_FIELDS_PER_WORD || tieBreaker > 0.0f;
+        return type != Type.BEST_FIELDS_PER_WORD
+               || tieBreaker > 0.0f
+               || hasFuzziness()
+               || prefix
+               || prefixLength != DEFAULT_PREFIX_LENGTH
+               || maxExpansions != null;
+    }
+
+    int extendedSerializedSize()
+    {
+        int size = Byte.BYTES;
+        if (tieBreaker > 0.0f)
+            size += Float.BYTES;
+        if (hasFuzziness())
+            size += Byte.BYTES + TypeSizes.sizeofUnsignedVInt(prefixLength);
+        if (maxExpansions != null)
+            size += TypeSizes.sizeofUnsignedVInt(maxExpansions.intValue());
+        return size;
     }
 
     public String toCQLString()
@@ -495,8 +533,26 @@ public final class BM25Options
 
     void serializeExtended(DataOutputPlus out) throws IOException
     {
-        out.writeByte(type.ordinal());
-        out.writeFloat(tieBreaker);
+        int flags = type.ordinal();
+        if (tieBreaker > 0.0f)
+            flags |= EXT_HAS_TIE_BREAKER_FLAG;
+        if (hasFuzziness())
+            flags |= EXT_HAS_FUZZINESS_FLAG;
+        if (prefix)
+            flags |= EXT_PREFIX_FLAG;
+        if (maxExpansions != null)
+            flags |= EXT_HAS_MAX_EXPANSIONS_FLAG;
+        out.writeByte(flags);
+        if (tieBreaker > 0.0f)
+            out.writeFloat(tieBreaker);
+        if (hasFuzziness())
+        {
+            int fuzzinessCode = fuzzyAuto ? FUZZY_CODE_AUTO : (fuzzinessEdits == 1 ? FUZZY_CODE_1 : FUZZY_CODE_2);
+            out.writeByte(fuzzinessCode);
+            out.writeUnsignedVInt32(prefixLength);
+        }
+        if (maxExpansions != null)
+            out.writeUnsignedVInt32(maxExpansions.intValue());
     }
 
     static BM25Options deserialize(DataInputPlus in, boolean hasMinimum, boolean hasExtended) throws IOException
@@ -511,34 +567,96 @@ public final class BM25Options
 
         Type type = Type.BEST_FIELDS_PER_WORD;
         float tieBreaker = 0.0f;
+        boolean fuzzyAuto = false;
+        int fuzzinessEdits = 0;
+        boolean hasFuzziness = false;
+        int prefixLength = DEFAULT_PREFIX_LENGTH;
+        boolean prefix = false;
+        Integer maxExpansions = null;
+
         if (hasExtended)
         {
-            int ordinal = in.readUnsignedByte();
+            int flags = in.readUnsignedByte();
+            if ((flags & EXT_RESERVED_FLAG) != 0)
+                throw new IOException("Unknown bm25_options flags " + flags);
+
+            int ordinal = flags & EXT_TYPE_MASK;
             Type[] values = Type.values();
             if (ordinal >= values.length)
                 throw new IOException("Invalid bm25_options type ordinal " + ordinal);
             type = values[ordinal];
-            tieBreaker = withoutNegativeZero(in.readFloat());
-            if (!Float.isFinite(tieBreaker) || tieBreaker < 0.0f || tieBreaker > 1.0f)
-                throw new IOException(INVALID_TIE_BREAKER);
-            if (type == Type.MOST_FIELDS && tieBreaker > 0.0f)
-                throw new IOException("Cannot combine tie_breaker with type most_fields");
+
+            if ((flags & EXT_HAS_TIE_BREAKER_FLAG) != 0)
+            {
+                tieBreaker = withoutNegativeZero(in.readFloat());
+                if (!Float.isFinite(tieBreaker) || tieBreaker <= 0.0f || tieBreaker > 1.0f)
+                    throw new IOException(INVALID_TIE_BREAKER);
+                if (type == Type.MOST_FIELDS)
+                    throw new IOException("Cannot combine tie_breaker with type most_fields");
+            }
+
+            if ((flags & EXT_HAS_FUZZINESS_FLAG) != 0)
+            {
+                int fuzzinessCode = in.readUnsignedByte();
+                if (fuzzinessCode == FUZZY_CODE_AUTO)
+                {
+                    fuzzyAuto = true;
+                    fuzzinessEdits = 2;
+                }
+                else if (fuzzinessCode == FUZZY_CODE_1)
+                {
+                    fuzzinessEdits = 1;
+                }
+                else if (fuzzinessCode == FUZZY_CODE_2)
+                {
+                    fuzzinessEdits = 2;
+                }
+                else
+                {
+                    throw new IOException("Invalid bm25_options fuzziness code " + fuzzinessCode);
+                }
+                hasFuzziness = true;
+                prefixLength = in.readUnsignedVInt32();
+                if (prefixLength < 0 || prefixLength > MAX_PREFIX_LENGTH)
+                    throw new IOException(INVALID_PREFIX_LENGTH);
+            }
+
+            prefix = (flags & EXT_PREFIX_FLAG) != 0;
+
+            if ((flags & EXT_HAS_MAX_EXPANSIONS_FLAG) != 0)
+            {
+                if (!hasFuzziness && !prefix)
+                    throw new IOException("bm25_options max_expansions requires fuzziness or prefix");
+                int maxAllowed = prefix ? MAX_PREFIX_EXPANSIONS : MAX_FUZZY_EXPANSIONS;
+                int parsed = in.readUnsignedVInt32();
+                if (parsed < 1 || parsed > maxAllowed)
+                    throw new IOException(prefix ? INVALID_PREFIX_MAX_EXPANSIONS : INVALID_FUZZY_MAX_EXPANSIONS);
+                maxExpansions = Integer.valueOf(parsed);
+            }
         }
 
-        if (minimum == 0 && type == Type.BEST_FIELDS_PER_WORD && tieBreaker == 0.0f)
+        if (minimum == 0
+            && type == Type.BEST_FIELDS_PER_WORD
+            && tieBreaker == 0.0f
+            && !hasFuzziness
+            && !prefix
+            && prefixLength == DEFAULT_PREFIX_LENGTH
+            && maxExpansions == null)
+        {
             return NONE;
+        }
         return new BM25Options(minimum,
                                type,
                                type != Type.BEST_FIELDS_PER_WORD,
                                tieBreaker,
                                tieBreaker > 0.0f,
-                               false,
-                               0,
-                               false,
-                               DEFAULT_PREFIX_LENGTH,
-                               false,
-                               null,
-                               false,
-                               false);
+                               fuzzyAuto,
+                               fuzzinessEdits,
+                               hasFuzziness,
+                               prefixLength,
+                               prefixLength != DEFAULT_PREFIX_LENGTH,
+                               maxExpansions,
+                               prefix,
+                               prefix);
     }
 }

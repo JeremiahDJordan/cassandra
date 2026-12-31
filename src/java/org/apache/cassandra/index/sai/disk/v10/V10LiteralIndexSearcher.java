@@ -1384,6 +1384,13 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
         return lookupBM25Term(term, listener);
     }
 
+    public V10DictionaryReader.CloseableWords wordList(@Nullable QueryContext queryContext)
+    {
+        if (!isRawLiteral)
+            throw new IllegalStateException(indexContext.logMessage("Word list iteration is only supported on non-composite literal indexes"));
+        return reader.wordList(queryContext);
+    }
+
     /**
      * Scores candidate rows on a truncated format JA segment against their live cells while keeping the
      * {@link PrimaryKeyMap} and {@link CellReader} open until exhausted or closed, streaming merged postings

@@ -705,6 +705,10 @@ public class StorageAttachedIndexQueryPlan implements Index.CountingQueryPlan
 
         if (!isOrderingSupported() && allIndexesQueryable())
             throw new InvalidRequestException(orderingNotSupportedMessage());
+
+        // Analyzes the query, which refuses one with too many words or expansions.
+        if (orderer != null && orderer.usesMultiColumnBM25Engine())
+            orderer.getMultiColumnBM25Query();
     }
 
     /**

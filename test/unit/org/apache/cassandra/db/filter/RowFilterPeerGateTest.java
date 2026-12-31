@@ -41,6 +41,8 @@ import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.gms.EndpointState;
 import org.apache.cassandra.gms.FailureDetector;
 import org.apache.cassandra.gms.Gossiper;
+import org.apache.cassandra.index.sai.SAIUtil;
+import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.DseCompat;
@@ -305,6 +307,29 @@ public class RowFilterPeerGateTest extends CQLTester
             MessagingService.instance().versions.set(peer, MessagingService.VERSION_DS_22);
             getQuery(and, ConsistencyLevel.LOCAL_ONE);
             getQuery(and + " WITH bm25_options = {'operator': 'AND'}", ConsistencyLevel.LOCAL_ONE);
+
+            // Fuzzy and prefix options require DS 24 and JA indexes.
+            SAIUtil.setCurrentVersion(Version.JA);
+            try
+            {
+                createTable("CREATE TABLE %s (k int PRIMARY KEY, body text)");
+                createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+                for (String[] pair : new String[][]{ { " WITH bm25_options = {'fuzziness': 'AUTO'}", "A BM25 search with fuzziness" },
+                                                     { " WITH bm25_options = {'prefix': 'true'}", "A BM25 search with prefix" } })
+                {
+                    MessagingService.instance().versions.set(peer, MessagingService.VERSION_DS_24);
+                    getQuery(and + pair[0], ConsistencyLevel.LOCAL_ONE);
+                    MessagingService.instance().versions.set(peer, MessagingService.VERSION_DS_23);
+                    assertThatThrownBy(() -> getQuery(and + pair[0], ConsistencyLevel.LOCAL_ONE))
+                        .isInstanceOf(InvalidRequestException.class)
+                        .hasMessageContaining(pair[1]);
+                    getQuery(and + pair[0], ConsistencyLevel.NODE_LOCAL);
+                }
+            }
+            finally
+            {
+                SAIUtil.resetCurrentVersion();
+            }
         }
         finally
         {

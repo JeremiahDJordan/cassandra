@@ -48,6 +48,7 @@ import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.dht.Murmur3Partitioner.LongToken;
 import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.index.json.pattern.Words;
 import org.apache.cassandra.index.json.text.MemoryText;
 import org.apache.cassandra.index.json.text.RowIterator;
 import org.apache.cassandra.index.sai.IndexContext;
@@ -839,6 +840,16 @@ public final class CompactTextMemtableIndex extends AbstractMemtableIndex
     public PrimaryKey partPrimaryKeyOrNull(int part, int row)
     {
         return parts[part].primaryKeyOrNull(row);
+    }
+
+    public void addWordLists(List<Words> out, @Nullable QueryContext queryContext)
+    {
+        for (int i = 0; i < parts.length; i++)
+        {
+            Words words = parts[i].wordList(queryContext);
+            if (words != null)
+                out.add(words);
+        }
     }
 
     public long estimatePartTermCount(int part, byte[] termBytes)

@@ -161,7 +161,7 @@ public final class TrieReadEligibility
             return command.rowFilter().isStrict();
         // The trie top-k resolver requires a live sort cell in every result, and sorts by a single column.
         Orderer orderer = ((StorageAttachedIndexQueryPlan) indexQueryPlan).orderer();
-        if (orderer != null && (orderer.includesNulls() || orderer.hasTieBreakers() || orderer.isMultiColumnBM25()))
+        if (orderer != null && (orderer.includesNulls() || orderer.hasTieBreakers() || orderer.usesMultiColumnBM25Engine()))
             return false;
         if (command.rowFilter().orderingCursor != null || command.limits().perPartitionCount() != DataLimits.NO_LIMIT)
             return false;

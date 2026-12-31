@@ -792,8 +792,19 @@ New features
       summing the BM25 scores of all matching columns). `'tie_breaker'` is a float in `[0.0, 1.0]` (default `0.0`)
       that adds that fraction of non-best columns' scores in `'best_fields_per_word'`, `'cross_fields'`, and
       `'best_fields'`, and is refused with `'most_fields'`. `'type'` and `'tie_breaker'` are rejected on single-column
-      BM25 queries, and `FACET BY` is refused on multi-column BM25 queries. Multi-column BM25 queries require messaging
-      version DS 24 in the 5.0 family on every node the read can contact and SAI index version ED or later.
+      BM25 queries, and `FACET BY` is refused on multi-column BM25 queries and on BM25 queries using `'fuzziness'` or
+      `'prefix'`. Single-column and multi-column BM25 queries also accept `'fuzziness'` (`'AUTO'`, `'0'`, `'1'`, or
+      `'2'`), `'prefix_length'` (from `0` to `20`, requiring non-zero `'fuzziness'`), `'prefix'` (`'true'` or
+      `'false'`, matching the last analyzed query term as a prefix), and `'max_expansions'` (`1` to `200` for
+      fuzzy-only queries, `1` to `1000` when `'prefix'` is `'true'`, requiring `'fuzziness'` or `'prefix'`).
+      These queries and multi-column BM25 queries can have at most 512 words. A query whose `'max_expansions'` allows
+      more than 8000 expanded terms, summed over its words and columns, is refused. Each replica chooses the expansions
+      and computes the BM25 statistics from its own data. With `'best_fields_per_word'` and `'cross_fields'`, a word that
+      only some of the columns' analyzers drop, such as a stop word, isn't counted under `AND` or a
+      `minimum_should_match` other than 1.
+      Multi-column BM25 queries require messaging version DS 24 in the 5.0 family on every node the read can contact
+      and SAI index version ED or later. Fuzzy and prefix BM25 queries require messaging version DS 24 across
+      contacted nodes and SAI index version JA or later on every participating index.
     - `score()` in a `SELECT` returns the score by which a query with `ORDER BY ... BM25 OF` or `ORDER BY ... ANN OF`
       orders each row, as in `SELECT id, score() AS relevance FROM docs ORDER BY body BM25 OF 'red shoe' LIMIT 10`.
       It is a `float`, and higher is better. It can be used in other functions, in casts and in arithmetic, and together

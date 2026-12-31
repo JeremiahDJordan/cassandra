@@ -351,7 +351,8 @@ The options are:
 * `minimum_should_match`: the number of distinct terms that are required, as a positive integer or as a percentage of
 the terms of the query from `1%` to `100%`. A percentage is rounded down, but at least one term is required. If the
 number is greater than the number of terms of the query, no rows are returned. This option implies `OR`, and can't be
-combined with `AND`.
+combined with `AND`. With `best_fields_per_word` and `cross_fields`, a word that the analyzer of only some of the columns
+drops, such as a stop word, isn't counted under `AND` or a `minimum_should_match` other than `1`.
 * `type`: for multi-column BM25 queries (`ORDER BY (title ^ 2.0, body) BM25 OF 'query'`), selects
 `best_fields_per_word` (the default, per-column IDF with the best-scoring column per aligned word), `cross_fields`
 (shared IDF across participating columns for the same term form, with the best-scoring column per aligned word),
@@ -364,6 +365,25 @@ multi-column BM25 queries. Multi-column BM25 requires messaging version `DS_24` 
 * `tie_breaker`: for multi-column BM25 queries, a float in `[0.0, 1.0]` (default `0.0`) that adds that share of the
 other matching columns' scores alongside the best column. Allowed with `best_fields_per_word`, `cross_fields`, and
 `best_fields`, and refused with `most_fields` or on single-column BM25 queries.
+* `fuzziness`: for single-column and multi-column BM25 queries on SAI format `JA` indexes, allows Damerau-Levenshtein
+edit matching on analyzed query words without digits (`0`, `1`, `2`, or `AUTO`, which allows 0 edits for 1-2 code
+points, 1 edit for 3-5, and 2 edits for 6 or more). A word of more than 64 code points only matches exactly. Requires
+messaging version `DS_24` across contacted nodes.
+* `prefix_length`: number of leading code points that must match exactly for fuzzy matching, from `0` to `20` (default
+`0`). Requires a non-zero `fuzziness`.
+* `prefix`: `'true'` or `'false'` (default `'false'`). When `'true'`, matches the last analyzed query word as a prefix
+(taking precedence over `fuzziness` on that last word) and omits a trailing single non-CJK letter after a multi-character
+word. Requires SAI format `JA` indexes and messaging version `DS_24` across contacted nodes.
+* `max_expansions`: maximum number of expanded index terms per pattern word (`1` to `200` for fuzzy-only queries, `1` to
+`1000` when `prefix` is `'true'`; defaults are `50` for fuzzy and `200` for prefix). When `prefix` is `'true'`, the
+fuzzy words before the last one still have at most `200`. The expansions of all words, times the columns that are
+searched for them, can't be more than `8000`, and count twice if a `tie_breaker` or `most_fields` makes a search read
+them twice. A query that sets a larger `max_expansions` is refused, and the defaults are lowered to fit. Requires
+`fuzziness` or `prefix`. `FACET BY` is refused with `fuzziness` or `prefix`.
+
+A query on several columns, or with `fuzziness` or `prefix`, can have at most `512` words. Each replica chooses the
+expansions and counts the documents and terms for the scores from its own data, so the same row can have another score
+on another replica.
 
 [[index-hints]]
 === Index hints

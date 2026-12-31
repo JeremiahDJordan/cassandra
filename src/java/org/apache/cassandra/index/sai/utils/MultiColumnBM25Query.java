@@ -17,16 +17,17 @@
 package org.apache.cassandra.index.sai.utils;
 
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.TreeSet;
 import javax.annotation.Nullable;
 
 import org.apache.cassandra.db.DecoratedKey;
@@ -34,27 +35,42 @@ import org.apache.cassandra.db.filter.BM25Options;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.Row;
+import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.index.json.pattern.Expansions.Expansion;
+import org.apache.cassandra.index.json.pattern.StringPattern;
 import org.apache.cassandra.index.json.text.RankedText;
 import org.apache.cassandra.index.json.text.TextPaths;
+import org.apache.cassandra.index.json.text.TextQuery;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.analyzer.AbstractAnalyzer;
 import org.apache.cassandra.index.sai.analyzer.ByteLimitedMaterializer;
+import org.apache.cassandra.index.sai.analyzer.LuceneAnalyzer;
+import org.apache.cassandra.index.sai.analyzer.NonTokenizingOptions;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.v10.postings.V10Bm25Impacts;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.Pair;
 
 /**
- * Analyzed multi-column BM25 query and its {@link RankedText}-aligned prepared scoring tables.
+ * Analyzed BM25 query and its {@link RankedText}-aligned prepared scoring tables for multi-column
+ * and fuzzy/prefix column SAI queries.
  * <p>
- * For {@link BM25Options.Type#BEST_FIELDS_PER_WORD} and {@link BM25Options.Type#CROSS_FIELDS},
- * query words are aligned across participating columns through {@link TextPaths#alignTerms(List)}.
- * For {@link BM25Options.Type#BEST_FIELDS} and {@link BM25Options.Type#MOST_FIELDS}, each column
- * evaluates its own analyzed query words against {@code operator} and {@code minimum_should_match}
- * independently and combines the matching columns' BM25 scores.
+ * Query words are aligned across participating columns through {@link TextPaths#alignTerms}, and the columns
+ * with the same form of a word share its expansions. For {@link BM25Options.Type#BEST_FIELDS} and
+ * {@link BM25Options.Type#MOST_FIELDS}, each column evaluates its own analyzed query words against
+ * {@code operator} and {@code minimum_should_match} independently and combines the matching columns' BM25 scores.
  */
 public final class MultiColumnBM25Query
 {
+    public enum WordKind
+    {
+        EXACT,
+        FUZZY,
+        FUZZY_EXACT,
+        PREFIX
+    }
+
     /**
      * One distinct analyzed form of a query word and the bitmask of participating fields that produced it.
      */
@@ -62,11 +78,21 @@ public final class MultiColumnBM25Query
     {
         private final List<ByteBuffer> terms;
         private final long fieldMask;
+        private final WordKind kind;
+        @Nullable
+        private final StringPattern pattern;
 
-        private Form(List<ByteBuffer> terms, long fieldMask)
+        private Form(List<ByteBuffer> terms, long fieldMask, WordKind kind, @Nullable StringPattern pattern)
         {
             this.terms = terms;
             this.fieldMask = fieldMask;
+            this.kind = kind;
+            this.pattern = pattern;
+        }
+
+        private Form withFields(long newFieldMask)
+        {
+            return new Form(terms, newFieldMask, kind, pattern);
         }
 
         public List<ByteBuffer> terms()
@@ -74,9 +100,30 @@ public final class MultiColumnBM25Query
             return terms;
         }
 
+        public long fieldMask()
+        {
+            return fieldMask;
+        }
+
         public boolean appliesTo(int fieldIndex)
         {
             return (fieldMask & (1L << fieldIndex)) != 0L;
+        }
+
+        public WordKind kind()
+        {
+            return kind;
+        }
+
+        public boolean hasPattern()
+        {
+            return pattern != null;
+        }
+
+        @Nullable
+        public StringPattern pattern()
+        {
+            return pattern;
         }
 
         @Override
@@ -87,13 +134,16 @@ public final class MultiColumnBM25Query
             if (!(o instanceof Form))
                 return false;
             Form other = (Form) o;
-            return fieldMask == other.fieldMask && terms.equals(other.terms);
+            return fieldMask == other.fieldMask && kind == other.kind && terms.equals(other.terms);
         }
 
         @Override
         public int hashCode()
         {
-            return 31 * terms.hashCode() + Long.hashCode(fieldMask);
+            int result = terms.hashCode();
+            result = 31 * result + Long.hashCode(fieldMask);
+            result = 31 * result + kind.hashCode();
+            return result;
         }
     }
 
@@ -124,6 +174,18 @@ public final class MultiColumnBM25Query
         public List<ByteBuffer> terms(int fieldIndex)
         {
             return fieldTerms.get(fieldIndex);
+        }
+
+        @Nullable
+        public Form formForField(int fieldIndex)
+        {
+            for (int i = 0; i < forms.size(); i++)
+            {
+                Form form = forms.get(i);
+                if (form.appliesTo(fieldIndex))
+                    return form;
+            }
+            return null;
         }
 
         public int multiplicity()
@@ -164,18 +226,28 @@ public final class MultiColumnBM25Query
      */
     public static final class FieldWord
     {
-        private final List<ByteBuffer> terms;
+        private final Form form;
         private final int multiplicity;
 
-        private FieldWord(List<ByteBuffer> terms, int multiplicity)
+        private FieldWord(Form form, int multiplicity)
         {
-            this.terms = terms;
+            this.form = form;
             this.multiplicity = multiplicity;
+        }
+
+        public Form form()
+        {
+            return form;
         }
 
         public List<ByteBuffer> terms()
         {
-            return terms;
+            return form.terms;
+        }
+
+        public WordKind kind()
+        {
+            return form.kind;
         }
 
         public int multiplicity()
@@ -185,7 +257,7 @@ public final class MultiColumnBM25Query
 
         FieldWord withMultiplicity(int newMultiplicity)
         {
-            return new FieldWord(terms, newMultiplicity);
+            return new FieldWord(form, newMultiplicity);
         }
 
         @Override
@@ -195,13 +267,48 @@ public final class MultiColumnBM25Query
                 return true;
             if (!(o instanceof FieldWord))
                 return false;
-            return terms.equals(((FieldWord) o).terms);
+            FieldWord other = (FieldWord) o;
+            return form.kind == other.form.kind && form.terms.equals(other.form.terms);
         }
 
         @Override
         public int hashCode()
         {
-            return terms.hashCode();
+            return 31 * form.terms.hashCode() + form.kind.hashCode();
+        }
+    }
+
+    /**
+     * Chosen pattern expansions and truncation state for one pattern form.
+     */
+    public static final class PatternExpansions
+    {
+        public static final PatternExpansions EMPTY = new PatternExpansions(Collections.emptyList(), false);
+
+        public final List<Expansion> chosen;
+        public final boolean isCut;
+
+        public PatternExpansions(List<Expansion> chosen, boolean isCut)
+        {
+            this.chosen = chosen;
+            this.isCut = isCut;
+        }
+    }
+
+    /**
+     * One index term and its precomputed BM25 weight for a specific {@code (field, word)} slot.
+     */
+    public static final class WeightedTerm
+    {
+        public final ByteBuffer term;
+        public final byte[] bytes;
+        public final float weight;
+
+        WeightedTerm(ByteBuffer term, byte[] bytes, float weight)
+        {
+            this.term = term;
+            this.bytes = bytes;
+            this.weight = weight;
         }
     }
 
@@ -230,6 +337,9 @@ public final class MultiColumnBM25Query
     @Nullable
     private final int[] fieldMinimumShouldMatch;
     private final BM25Options options;
+    private final Set<Form> patternForms;
+    private final long maxLists;
+    private final double shareOfDefaults;
 
     private MultiColumnBM25Query(List<IndexContext> contexts,
                                  float[] weights,
@@ -244,133 +354,236 @@ public final class MultiColumnBM25Query
         this.fieldWords = fieldWords;
         this.fieldMinimumShouldMatch = fieldMinimumShouldMatch;
         this.options = options;
+
+        Set<Form> patterns = new LinkedHashSet<>();
+        long ofTerms = 0L;
+        long ofFuzzy = 0L;
+        long ofPrefixes = 0L;
+        for (int f = 0; f < contexts.size(); f++)
+        {
+            for (int w = 0; w < fieldWordCount(f); w++)
+            {
+                Form form = fieldWords == null ? words.get(w).formForField(f) : fieldWords.get(f).get(w).form;
+                if (form == null)
+                    continue;
+                int multiplicity = fieldWords == null ? words.get(w).multiplicity : fieldWords.get(f).get(w).multiplicity;
+                if (form.hasPattern())
+                    patterns.add(form);
+                if (form.kind == WordKind.EXACT)
+                    ofTerms += (long) form.terms.size() * multiplicity;
+                else if (form.kind == WordKind.PREFIX)
+                    ofPrefixes += multiplicity;
+                else
+                    ofFuzzy += multiplicity;
+            }
+        }
+        this.patternForms = Collections.unmodifiableSet(patterns);
+
+        boolean countsWords;
+        if (fieldWords == null)
+        {
+            countsWords = !options.isDisjunctive() || options.minimumShouldMatch(words.size()) > 1;
+        }
+        else
+        {
+            countsWords = !options.isDisjunctive();
+            for (int f = 0; !countsWords && f < fieldMinimumShouldMatch.length; f++)
+            {
+                if (fieldMinimumShouldMatch[f] > 1 && fieldMinimumShouldMatch[f] < Integer.MAX_VALUE)
+                    countsWords = true;
+            }
+        }
+        float shareOfOtherPaths;
+        if (contexts.size() <= 1 || options.type() == BM25Options.Type.BEST_FIELDS)
+            shareOfOtherPaths = 0.0f;
+        else if (options.type() == BM25Options.Type.MOST_FIELDS)
+            shareOfOtherPaths = 1.0f;
+        else
+            shareOfOtherPaths = options.tieBreaker();
+        int listsOfTerm = TextQuery.listsOfTerm(countsWords, shareOfOtherPaths);
+        long ofPatterns = ofFuzzy * TextQuery.defaultExpansions(false) + ofPrefixes * TextQuery.defaultExpansions(true);
+        this.shareOfDefaults = TextQuery.shareOfDefaults(listsOfTerm, ofTerms, ofPatterns);
+        this.maxLists = listsOfTerm * (ofTerms + ofFuzzy * maxExpansions(WordKind.FUZZY) + ofPrefixes * maxExpansions(WordKind.PREFIX));
     }
 
+    private static WordKind kindOf(List<byte[]> terms, boolean isPrefix, BM25Options options)
+    {
+        if (isPrefix)
+            return WordKind.PREFIX;
+        if (options.hasFuzziness() && terms.size() == 1 && TextQuery.canHaveEdits(new String(terms.get(0), StandardCharsets.UTF_8)))
+            return options.isFuzzyAuto() ? WordKind.FUZZY : WordKind.FUZZY_EXACT;
+        return WordKind.EXACT;
+    }
+
+    @Nullable
+    private static StringPattern patternOf(List<byte[]> terms, WordKind kind, BM25Options options)
+    {
+        if (kind == WordKind.EXACT)
+            return null;
+        String word = new String(terms.get(0), StandardCharsets.UTF_8);
+        if (kind == WordKind.PREFIX)
+            return StringPattern.startingWith(word);
+        return StringPattern.fuzzy(word, options.fuzzinessEdits(), options.prefixLength(), kind == WordKind.FUZZY_EXACT, true, "");
+    }
+
+    private static List<TextPaths.FieldTerms> toFieldTerms(long fields, List<RawPosition> raw, ByteBuffer queryTerm)
+    {
+        List<TextPaths.FieldTerms> placed = new ArrayList<>(raw.size());
+        int count = raw.size();
+        int queryCharLen = -1;
+        for (int i = 0; i < count; i++)
+        {
+            RawPosition pos = raw.get(i);
+            int start = pos.start;
+            int end = pos.end;
+            if (!pos.hasOffsets)
+            {
+                if (queryCharLen < 0)
+                    queryCharLen = Math.max(1, UTF8Type.instance.getString(queryTerm).length());
+                int span = Math.max(count, queryCharLen);
+                start = (int) ((long) i * span / count);
+                end = Math.max(start + 1, (int) ((long) (i + 1) * span / count));
+            }
+            placed.add(new TextPaths.FieldTerms(start, end, fields, pos.terms));
+        }
+        return placed;
+    }
+
+    /**
+     * @throws InvalidRequestException if the query has too many words, or too many terms can stand for them
+     */
     public static MultiColumnBM25Query analyze(List<IndexContext> contexts,
                                                float[] weights,
                                                ByteBuffer queryTerm,
                                                BM25Options options)
     {
         int fieldCount = contexts.size();
-        BM25Options.Type type = options.type();
-        if (type == BM25Options.Type.BEST_FIELDS || type == BM25Options.Type.MOST_FIELDS)
+        Map<Object, Long> fieldsByAnalyzer = new LinkedHashMap<>();
+        for (int f = 0; f < fieldCount; f++)
+            fieldsByAnalyzer.merge(queryAnalyzerOf(contexts.get(f)), 1L << f, (some, other) -> some | other);
+        List<List<TextPaths.FieldTerms>> perAnalyzer = new ArrayList<>(fieldsByAnalyzer.size());
+        for (long fields : fieldsByAnalyzer.values())
         {
-            List<List<FieldWord>> perFieldWords = new ArrayList<>(fieldCount);
-            int[] fieldMin = new int[fieldCount];
-            for (int f = 0; f < fieldCount; f++)
-            {
-                List<RawPosition> raw = tokenizeField(contexts.get(f), queryTerm);
-                Map<FieldWord, FieldWord> merged = new LinkedHashMap<>(raw.size() * 2);
-                for (int i = 0; i < raw.size(); i++)
-                {
-                    RawPosition pos = raw.get(i);
-                    TreeSet<byte[]> sorted = new TreeSet<>(Arrays::compareUnsigned);
-                    sorted.addAll(pos.terms);
-                    List<ByteBuffer> bufTerms = new ArrayList<>(sorted.size());
-                    for (byte[] bytes : sorted)
-                        bufTerms.add(ByteBuffer.wrap(bytes));
-                    FieldWord fw = new FieldWord(Collections.unmodifiableList(bufTerms), 1);
-                    FieldWord existing = merged.get(fw);
-                    if (existing == null)
-                        merged.put(fw, fw);
-                    else
-                        merged.put(existing, existing.withMultiplicity(existing.multiplicity() + 1));
-                }
-                List<FieldWord> list = merged.isEmpty()
-                                       ? Collections.emptyList()
-                                       : Collections.unmodifiableList(new ArrayList<>(merged.values()));
-                perFieldWords.add(list);
-                fieldMin[f] = list.isEmpty() ? Integer.MAX_VALUE : options.minimumShouldMatch(list.size());
-            }
-            return new MultiColumnBM25Query(contexts,
-                                            weights.clone(),
-                                            Collections.emptyList(),
-                                            Collections.unmodifiableList(perFieldWords),
-                                            fieldMin,
-                                            options);
+            IndexContext context = contexts.get(Long.numberOfTrailingZeros(fields));
+            perAnalyzer.add(toFieldTerms(fields, tokenizeField(context, queryTerm), queryTerm));
         }
 
-        int queryCharLen = -1;
-        List<List<TextPaths.FieldTerms>> perField = new ArrayList<>(fieldCount);
+        boolean isPerField = options.type() == BM25Options.Type.BEST_FIELDS || options.type() == BM25Options.Type.MOST_FIELDS;
+        // A minimum of 1 is the same as the operator OR.
+        boolean areCounted = !options.isDisjunctive() || options.minimum() != 1;
+        List<TextPaths.AlignedWord> aligned = TextPaths.alignTerms(perAnalyzer, options.isPrefix(), areCounted && !isPerField, areCounted);
+        if (aligned.size() > TextQuery.MAX_WORDS)
+            throw tooManyWords();
+
+        List<Word> words = new ArrayList<>(aligned.size());
+        for (int i = 0; i < aligned.size(); i++)
+            words.add(toWord(aligned.get(i), fieldCount, options));
+
+        MultiColumnBM25Query query = isPerField
+                                     ? perField(contexts, weights, aligned, words, options)
+                                     : new MultiColumnBM25Query(contexts, weights.clone(), distinct(words), null, null, options);
+        // The defaults are lowered instead.
+        if (options.maxExpansions() != null && query.maxLists > TextQuery.MAX_LISTS)
+            throw new InvalidRequestException("The terms that a BM25 query searches for, times the columns, are more than " + TextQuery.MAX_LISTS +
+                                              ". Use fewer words or columns, or a smaller max_expansions");
+        return query;
+    }
+
+    private static InvalidRequestException tooManyWords()
+    {
+        return new InvalidRequestException("A BM25 query on several columns, or with fuzziness or prefix, can't have more than " + TextQuery.MAX_WORDS + " words");
+    }
+
+    private static List<Word> distinct(List<Word> words)
+    {
+        Map<Word, Word> merged = new LinkedHashMap<>(words.size() * 2);
+        for (int i = 0; i < words.size(); i++)
+            merged.merge(words.get(i), words.get(i), (existing, same) -> existing.withMultiplicity(existing.multiplicity + 1));
+        return Collections.unmodifiableList(new ArrayList<>(merged.values()));
+    }
+
+    private static MultiColumnBM25Query perField(List<IndexContext> contexts,
+                                                 float[] weights,
+                                                 List<TextPaths.AlignedWord> aligned,
+                                                 List<Word> words,
+                                                 BM25Options options)
+    {
+        int fieldCount = contexts.size();
+        // A repeated word can have the same form as another word of only some columns, in any order.
+        Map<FieldWord, Long> fieldsOfForms = new HashMap<>();
+        for (int w = 0; w < words.size(); w++)
+        {
+            List<Form> forms = words.get(w).forms;
+            for (int i = 0; i < forms.size(); i++)
+                fieldsOfForms.merge(new FieldWord(forms.get(i), 1), forms.get(i).fieldMask, (some, other) -> some | other);
+        }
+        List<List<FieldWord>> perFieldWords = new ArrayList<>(fieldCount);
+        int[] fieldMin = new int[fieldCount];
         for (int f = 0; f < fieldCount; f++)
         {
-            List<RawPosition> raw = tokenizeField(contexts.get(f), queryTerm);
-            List<TextPaths.FieldTerms> placed = new ArrayList<>(raw.size());
-            int count = raw.size();
-            for (int i = 0; i < count; i++)
+            Map<FieldWord, FieldWord> merged = new LinkedHashMap<>(words.size() * 2);
+            for (int w = 0; w < words.size(); w++)
             {
-                RawPosition pos = raw.get(i);
-                int start = pos.start;
-                int end = pos.end;
-                if (!pos.hasOffsets)
+                List<Form> forms = words.get(w).forms;
+                for (int i = 0; i < forms.size(); i++)
                 {
-                    if (queryCharLen < 0)
-                        queryCharLen = Math.max(1, UTF8Type.instance.getString(queryTerm).length());
-                    int span = Math.max(count, queryCharLen);
-                    start = (int) ((long) i * span / count);
-                    end = Math.max(start + 1, (int) ((long) (i + 1) * span / count));
+                    // A word that covers several ones of another column counts once.
+                    long isOfWordBefore = aligned.get(w).forms().get(i).fieldsOfWordBefore() >>> f & 1L;
+                    if (!forms.get(i).appliesTo(f) || isOfWordBefore != 0L)
+                        continue;
+                    FieldWord word = new FieldWord(forms.get(i), 1);
+                    // Starts of words have their own expansions for each analyzer.
+                    if (word.kind() != WordKind.PREFIX)
+                        word = new FieldWord(word.form.withFields(fieldsOfForms.get(word)), 1);
+                    merged.merge(word, word, (existing, same) -> existing.withMultiplicity(existing.multiplicity + 1));
                 }
-                placed.add(new TextPaths.FieldTerms(start, end, f, pos.terms));
             }
-            perField.add(placed);
-        }
-
-        List<TextPaths.AlignedWord> aligned = TextPaths.alignTerms(perField);
-        boolean anyInAll = false;
-        for (int i = 0; i < aligned.size(); i++)
-            anyInAll |= aligned.get(i).isInAll();
-
-        boolean dropPartialStopwords = !options.isDisjunctive() && anyInAll;
-        Map<Word, Word> merged = new LinkedHashMap<>(aligned.size() * 2);
-        for (int i = 0; i < aligned.size(); i++)
-        {
-            TextPaths.AlignedWord aw = aligned.get(i);
-            if (dropPartialStopwords && !aw.isInAll())
-                continue;
-            Word word = toWord(aw, fieldCount);
-            Word existing = merged.get(word);
-            if (existing == null)
-                merged.put(word, word);
-            else
-                merged.put(existing, existing.withMultiplicity(existing.multiplicity() + 1));
+            List<FieldWord> list = Collections.unmodifiableList(new ArrayList<>(merged.values()));
+            perFieldWords.add(list);
+            fieldMin[f] = list.isEmpty() ? Integer.MAX_VALUE : options.minimumShouldMatch(list.size());
         }
         return new MultiColumnBM25Query(contexts,
                                         weights.clone(),
-                                        Collections.unmodifiableList(new ArrayList<>(merged.values())),
-                                        null,
-                                        null,
+                                        Collections.emptyList(),
+                                        Collections.unmodifiableList(perFieldWords),
+                                        fieldMin,
                                         options);
     }
 
-    private static Word toWord(TextPaths.AlignedWord aligned, int fieldCount)
+    /**
+     * @return what tells the query analyzers of two columns apart
+     */
+    private static Object queryAnalyzerOf(IndexContext context)
+    {
+        Map<String, String> options = context.getIndexMetadata().options;
+        String analyzer = options.getOrDefault(LuceneAnalyzer.QUERY_ANALYZER, options.get(LuceneAnalyzer.INDEX_ANALYZER));
+        if (analyzer != null)
+            return analyzer;
+        // Only these analyzers read the query as a value of the column.
+        return Pair.create(context.getValidator(), NonTokenizingOptions.fromMap(options));
+    }
+
+    private static Word toWord(TextPaths.AlignedWord aligned, int fieldCount, BM25Options options)
     {
         List<TextPaths.AlignedForm> srcForms = aligned.forms();
         List<Form> forms = new ArrayList<>(srcForms.size());
-        List<Set<ByteBuffer>> perField = new ArrayList<>(fieldCount);
-        for (int f = 0; f < fieldCount; f++)
-            perField.add(new LinkedHashSet<>());
-
+        List<List<ByteBuffer>> fieldTerms = new ArrayList<>(Collections.nCopies(fieldCount, Collections.emptyList()));
         for (int i = 0; i < srcForms.size(); i++)
         {
             TextPaths.AlignedForm af = srcForms.get(i);
             List<byte[]> rawTerms = af.terms();
+            WordKind kind = kindOf(rawTerms, af.isPrefix(), options);
+            StringPattern pattern = patternOf(rawTerms, kind, options);
             List<ByteBuffer> bufTerms = new ArrayList<>(rawTerms.size());
             for (int t = 0; t < rawTerms.size(); t++)
                 bufTerms.add(ByteBuffer.wrap(rawTerms.get(t)));
-            Form form = new Form(Collections.unmodifiableList(bufTerms), af.fields());
+            Form form = new Form(Collections.unmodifiableList(bufTerms), af.fields(), kind, pattern);
             forms.add(form);
             for (int f = 0; f < fieldCount; f++)
             {
                 if (form.appliesTo(f))
-                    perField.get(f).addAll(bufTerms);
+                    fieldTerms.set(f, form.terms);
             }
-        }
-
-        List<List<ByteBuffer>> fieldTerms = new ArrayList<>(fieldCount);
-        for (int f = 0; f < fieldCount; f++)
-        {
-            Set<ByteBuffer> set = perField.get(f);
-            fieldTerms.add(set.isEmpty() ? Collections.emptyList() : Collections.unmodifiableList(new ArrayList<>(set)));
         }
         return new Word(Collections.unmodifiableList(forms), Collections.unmodifiableList(fieldTerms), aligned.isInAll(), 1);
     }
@@ -403,6 +616,8 @@ public final class MultiColumnBM25Query
                     }
                     continue;
                 }
+                if (placed.size() == TextQuery.MAX_WORDS)
+                    throw tooManyWords();
                 placed.add(new RawPosition(start, end, hasOffsets, bytes));
             }
         }
@@ -421,6 +636,25 @@ public final class MultiColumnBM25Query
     public float tieBreaker()
     {
         return options.tieBreaker();
+    }
+
+    public boolean hasAnyPattern()
+    {
+        return !patternForms.isEmpty();
+    }
+
+    /**
+     * @return each different form with a pattern, with the fields that share its expansions
+     */
+    public Set<Form> patternForms()
+    {
+        return patternForms;
+    }
+
+    public int maxExpansions(WordKind kind)
+    {
+        Integer explicit = options.maxExpansions();
+        return TextQuery.maxExpansions(kind == WordKind.PREFIX, explicit == null ? 0 : explicit.intValue(), shareOfDefaults);
     }
 
     public boolean isPerFieldMode()
@@ -472,7 +706,7 @@ public final class MultiColumnBM25Query
     }
 
     /**
-     * @return the terms of the word in the field, none if the field's analyzer drops the word
+     * @return the exact analyzed terms of the word in the field, none if the field's analyzer drops the word
      */
     public List<ByteBuffer> terms(int fieldIndex, int wordIndex)
     {
@@ -540,7 +774,8 @@ public final class MultiColumnBM25Query
         Set<ByteBuffer> result = new LinkedHashSet<>();
         if (fieldWords != null)
         {
-            if (!isFieldMatchable(fieldIndex))
+            // The other fields need its counts for the expansions that they share.
+            if (!hasAnyPattern() && !isFieldMatchable(fieldIndex))
                 return result;
             List<FieldWord> list = fieldWords.get(fieldIndex);
             for (int w = 0; w < list.size(); w++)
@@ -553,10 +788,21 @@ public final class MultiColumnBM25Query
     }
 
     /**
-     * Builds the {@link RankedText}-aligned prepared scoring tables from per-field document counts,
-     * total token counts, and per-field term document frequencies.
+     * Builds the {@link RankedText}-aligned prepared scoring tables for exact-only queries.
      */
     public Prepared prepare(long[] docCounts, long[] totalTermCounts, Map<ByteBuffer, Long>[] fieldTermDfs)
+    {
+        return prepare(docCounts, totalTermCounts, fieldTermDfs, Collections.emptyMap());
+    }
+
+    /**
+     * Builds the {@link RankedText}-aligned prepared scoring tables from per-field document counts,
+     * total token counts, per-field term document frequencies, and any collected pattern expansions.
+     */
+    public Prepared prepare(long[] docCounts,
+                            long[] totalTermCounts,
+                            Map<ByteBuffer, Long>[] fieldTermDfs,
+                            Map<Form, PatternExpansions> expansions)
     {
         int fieldCount = contexts.size();
         float[] averageLengths = new float[fieldCount];
@@ -573,75 +819,226 @@ public final class MultiColumnBM25Query
 
         if (fieldWords != null)
         {
-            float[][] fieldWordWeights = new float[fieldCount][];
+            Map<Form, PreparedWordField[]> ofForms = new HashMap<>();
+            PreparedWordField[][] preparedWords = new PreparedWordField[fieldCount][];
             int[] fieldWordOffsets = new int[fieldCount];
             int totalFieldWords = 0;
             for (int f = 0; f < fieldCount; f++)
             {
-                fieldWordOffsets[f] = totalFieldWords;
                 List<FieldWord> list = fieldWords.get(f);
-                int count = list.size();
-                totalFieldWords += count;
-                float[] wts = new float[count];
-                Map<ByteBuffer, Long> dfs = fieldTermDfs[f];
-                for (int w = 0; w < count; w++)
+                fieldWordOffsets[f] = totalFieldWords;
+                totalFieldWords += list.size();
+                preparedWords[f] = new PreparedWordField[list.size()];
+                for (int w = 0; w < list.size(); w++)
                 {
-                    List<ByteBuffer> terms = list.get(w).terms();
-                    long bestDf = 0L;
-                    for (int t = 0; t < terms.size(); t++)
+                    Form form = list.get(w).form;
+                    PreparedWordField[] ofForm = ofForms.get(form);
+                    if (ofForm == null)
                     {
-                        Long df = dfs.get(terms.get(t));
-                        if (df != null && df.longValue() > bestDf)
-                            bestDf = df.longValue();
+                        ofForm = prepareForm(form, docCounts, maxDocs, fieldTermDfs, expansions);
+                        ofForms.put(form, ofForm);
                     }
-                    wts[w] = RankedText.wordWeight(bestDf, docCounts[f], weights[f]);
+                    preparedWords[f][w] = ofForm[f];
                 }
-                fieldWordWeights[f] = wts;
             }
-            return new Prepared(this, null, fieldWordWeights, fieldWordOffsets, totalFieldWords, lengthFactors, 0);
+            return new Prepared(this, fieldWordOffsets, totalFieldWords, preparedWords, lengthFactors, 0);
         }
 
         int wordCount = words.size();
-        boolean crossFields = options.isCrossFields();
-        float[][] wordWeights = new float[wordCount][fieldCount];
+        PreparedWordField[][] preparedWords = new PreparedWordField[fieldCount][wordCount];
+        for (int f = 0; f < fieldCount; f++)
+            Arrays.fill(preparedWords[f], PreparedWordField.EMPTY);
         for (int w = 0; w < wordCount; w++)
         {
-            Word word = words.get(w);
-            List<Form> forms = word.forms();
-            for (int fi = 0; fi < forms.size(); fi++)
+            List<Form> forms = words.get(w).forms();
+            for (int i = 0; i < forms.size(); i++)
             {
-                Form form = forms.get(fi);
-                List<ByteBuffer> formTerms = form.terms();
-                long[] perFieldFormDf = new long[fieldCount];
-                long crossDf = 0L;
+                PreparedWordField[] ofForm = prepareForm(forms.get(i), docCounts, maxDocs, fieldTermDfs, expansions);
                 for (int f = 0; f < fieldCount; f++)
                 {
-                    if (!form.appliesTo(f))
-                        continue;
-                    Map<ByteBuffer, Long> dfs = fieldTermDfs[f];
-                    long bestDf = 0L;
-                    for (int t = 0; t < formTerms.size(); t++)
-                    {
-                        Long df = dfs.get(formTerms.get(t));
-                        if (df != null && df.longValue() > bestDf)
-                            bestDf = df.longValue();
-                    }
-                    perFieldFormDf[f] = bestDf;
-                    if (bestDf > crossDf)
-                        crossDf = bestDf;
-                }
-                for (int f = 0; f < fieldCount; f++)
-                {
-                    if (!form.appliesTo(f))
-                        continue;
-                    long df = crossFields ? crossDf : perFieldFormDf[f];
-                    long docs = crossFields ? maxDocs : docCounts[f];
-                    wordWeights[w][f] = RankedText.wordWeight(df, docs, weights[f]);
+                    if (ofForm[f] != null)
+                        preparedWords[f][w] = ofForm[f];
                 }
             }
         }
+        return new Prepared(this, null, 0, preparedWords, lengthFactors, options.minimumShouldMatch(wordCount));
+    }
 
-        return new Prepared(this, wordWeights, null, null, 0, lengthFactors, options.minimumShouldMatch(wordCount));
+    /**
+     * @return by field, {@code null} for one without the form
+     */
+    private PreparedWordField[] prepareForm(Form form,
+                                            long[] docCounts,
+                                            long maxDocs,
+                                            Map<ByteBuffer, Long>[] fieldTermDfs,
+                                            Map<Form, PatternExpansions> expansions)
+    {
+        int fieldCount = contexts.size();
+        PatternExpansions ofForm = expansions.getOrDefault(form, PatternExpansions.EMPTY);
+        long[] exactCounts = new long[fieldCount];
+        long[] mostCounts = new long[fieldCount];
+        long maxExact = 0L;
+        long maxMost = 0L;
+        for (int f = 0; f < fieldCount; f++)
+        {
+            if (!form.appliesTo(f))
+                continue;
+            exactCounts[f] = bestDf(form.terms, fieldTermDfs[f]);
+            mostCounts[f] = exactCounts[f];
+            for (int e = 0; e < ofForm.chosen.size(); e++)
+                mostCounts[f] = Math.max(mostCounts[f], lookupDf(fieldTermDfs[f], ofForm.chosen.get(e).word));
+            maxExact = Math.max(maxExact, exactCounts[f]);
+            maxMost = Math.max(maxMost, mostCounts[f]);
+        }
+
+        boolean crossFields = options.isCrossFields();
+        boolean isUsual = RankedText.isUsual(maxExact, maxMost);
+        PreparedWordField[] prepared = new PreparedWordField[fieldCount];
+        for (int f = 0; f < fieldCount; f++)
+        {
+            if (!form.appliesTo(f))
+                continue;
+            long docs = crossFields ? maxDocs : docCounts[f];
+            float exactWeight = RankedText.wordWeight(crossFields ? maxExact : exactCounts[f], docs, weights[f]);
+            if (!form.hasPattern())
+            {
+                prepared[f] = PreparedWordField.exact(form.terms, exactWeight);
+                continue;
+            }
+            float otherWeight = RankedText.otherWeight(crossFields ? maxMost : mostCounts[f], docs, weights[f], isUsual);
+            prepared[f] = PreparedWordField.pattern(form.terms.get(0), exactWeight, otherWeight, form.pattern, ofForm);
+        }
+        return prepared;
+    }
+
+    private static long bestDf(List<ByteBuffer> terms, Map<ByteBuffer, Long> dfs)
+    {
+        long best = 0L;
+        for (int t = 0; t < terms.size(); t++)
+        {
+            Long df = dfs.get(terms.get(t));
+            if (df != null && df.longValue() > best)
+                best = df.longValue();
+        }
+        return best;
+    }
+
+    private static long lookupDf(Map<ByteBuffer, Long> dfs, byte[] word)
+    {
+        Long df = dfs.get(ByteBuffer.wrap(word));
+        return df == null ? 0L : df.longValue();
+    }
+
+    private static final class PreparedWordField
+    {
+        static final PreparedWordField EMPTY = new PreparedWordField(new WeightedTerm[0], 0.0f, null, false, null, 0, 0.0f, 0.0f);
+
+        final WeightedTerm[] terms;
+        final float maxWeight;
+        @Nullable
+        final StringPattern openPattern;
+        final boolean isPrefix;
+        @Nullable
+        final byte[] exactBytes;
+        final int exactCodePoints;
+        final float exactWeight;
+        final float otherWeight;
+
+        private PreparedWordField(WeightedTerm[] terms,
+                                  float maxWeight,
+                                  @Nullable StringPattern openPattern,
+                                  boolean isPrefix,
+                                  @Nullable byte[] exactBytes,
+                                  int exactCodePoints,
+                                  float exactWeight,
+                                  float otherWeight)
+        {
+            this.terms = terms;
+            this.maxWeight = maxWeight;
+            this.openPattern = openPattern;
+            this.isPrefix = isPrefix;
+            this.exactBytes = exactBytes;
+            this.exactCodePoints = exactCodePoints;
+            this.exactWeight = exactWeight;
+            this.otherWeight = otherWeight;
+        }
+
+        static PreparedWordField exact(List<ByteBuffer> exactTerms, float weight)
+        {
+            WeightedTerm[] arr = new WeightedTerm[exactTerms.size()];
+            for (int i = 0; i < exactTerms.size(); i++)
+            {
+                ByteBuffer buf = exactTerms.get(i);
+                arr[i] = new WeightedTerm(buf, ByteBufferUtil.getArray(buf), weight);
+            }
+            return new PreparedWordField(arr, weight, null, false, null, 0, weight, 0.0f);
+        }
+
+        static PreparedWordField pattern(ByteBuffer exactBuf,
+                                         float exactWeight,
+                                         float otherWeight,
+                                         StringPattern pattern,
+                                         PatternExpansions expansions)
+        {
+            byte[] exactBytes = ByteBufferUtil.getArray(exactBuf);
+            int typedCp = RankedText.characters(exactBuf);
+            boolean isPrefix = pattern.isPrefix();
+            List<WeightedTerm> list = new ArrayList<>(1 + expansions.chosen.size());
+            list.add(new WeightedTerm(exactBuf, exactBytes, exactWeight));
+            float maxWeight = exactWeight;
+            for (int i = 0; i < expansions.chosen.size(); i++)
+            {
+                Expansion exp = expansions.chosen.get(i);
+                if (Arrays.equals(exp.word, exactBytes))
+                    continue;
+                float weight = expandedWeight(typedCp, exp.word, exp.distance, isPrefix, otherWeight);
+                list.add(new WeightedTerm(ByteBuffer.wrap(exp.word), exp.word, weight));
+                if (weight > maxWeight)
+                    maxWeight = weight;
+            }
+            if (!expansions.isCut && otherWeight > maxWeight)
+                maxWeight = otherWeight;
+            return new PreparedWordField(list.toArray(new WeightedTerm[0]),
+                                         maxWeight,
+                                         expansions.isCut ? null : pattern,
+                                         isPrefix,
+                                         exactBytes,
+                                         typedCp,
+                                         exactWeight,
+                                         otherWeight);
+        }
+
+        boolean hasOpenPattern()
+        {
+            return openPattern != null;
+        }
+
+        /**
+         * @return 0 if the term doesn't stand for the word
+         */
+        float weightOf(ByteBuffer term)
+        {
+            if (openPattern == null)
+            {
+                for (int t = 0; t < terms.length; t++)
+                {
+                    if (terms[t].term.equals(term))
+                        return terms[t].weight;
+                }
+                return 0.0f;
+            }
+            byte[] bytes = ByteBufferUtil.getArray(term);
+            if (!openPattern.matches(bytes))
+                return 0.0f;
+            if (Arrays.equals(bytes, exactBytes))
+                return exactWeight;
+            return expandedWeight(exactCodePoints, bytes, isPrefix ? 0 : openPattern.distance(bytes), isPrefix, otherWeight);
+        }
+
+        private static float expandedWeight(int typed, byte[] found, int distance, boolean isPrefix, float otherWeight)
+        {
+            return (float) (otherWeight * RankedText.near(isPrefix, typed, RankedText.characters(ByteBuffer.wrap(found)), distance));
+        }
     }
 
     /**
@@ -651,37 +1048,52 @@ public final class MultiColumnBM25Query
     {
         private final MultiColumnBM25Query query;
         @Nullable
-        private final float[][] wordWeights;
-        @Nullable
-        private final float[][] fieldWordWeights;
-        @Nullable
         private final int[] fieldWordOffsets;
         private final int totalFieldWords;
+        private final PreparedWordField[][] preparedWords;
         private final float[][] lengthFactors;
         private final int minimumShouldMatch;
-        private final Set<ByteBuffer>[] fieldQueryTerms;
+        private final Set<ByteBuffer>[] fieldWantedTerms;
+        private final List<StringPattern>[] fieldOpenPatterns;
 
         @SuppressWarnings("unchecked")
         private Prepared(MultiColumnBM25Query query,
-                         @Nullable float[][] wordWeights,
-                         @Nullable float[][] fieldWordWeights,
                          @Nullable int[] fieldWordOffsets,
                          int totalFieldWords,
+                         PreparedWordField[][] preparedWords,
                          float[][] lengthFactors,
                          int minimumShouldMatch)
         {
             this.query = query;
-            this.wordWeights = wordWeights;
-            this.fieldWordWeights = fieldWordWeights;
             this.fieldWordOffsets = fieldWordOffsets;
             this.totalFieldWords = totalFieldWords;
+            this.preparedWords = preparedWords;
             this.lengthFactors = lengthFactors;
             this.minimumShouldMatch = minimumShouldMatch;
 
             int fieldCount = query.fieldCount();
-            this.fieldQueryTerms = new Set[fieldCount];
+            this.fieldWantedTerms = new Set[fieldCount];
+            this.fieldOpenPatterns = new List[fieldCount];
             for (int f = 0; f < fieldCount; f++)
-                this.fieldQueryTerms[f] = query.fieldTerms(f);
+            {
+                Set<ByteBuffer> wanted = new HashSet<>();
+                List<StringPattern> open = null;
+                PreparedWordField[] ofField = preparedWords[f];
+                for (int w = 0; w < ofField.length; w++)
+                {
+                    PreparedWordField pw = ofField[w];
+                    for (int t = 0; t < pw.terms.length; t++)
+                        wanted.add(pw.terms[t].term);
+                    if (pw.hasOpenPattern())
+                    {
+                        if (open == null)
+                            open = new ArrayList<>(2);
+                        open.add(pw.openPattern);
+                    }
+                }
+                this.fieldWantedTerms[f] = wanted;
+                this.fieldOpenPatterns[f] = open == null ? Collections.emptyList() : open;
+            }
         }
 
         public BM25Options.Type type()
@@ -718,11 +1130,19 @@ public final class MultiColumnBM25Query
         }
 
         /**
-         * @return the weight of the word in the field, whose number is one of {@link #fieldWordCount}
+         * @return the maximum weight across all exact and expanded terms of the word in the field
          */
-        public float wordWeight(int wordIndex, int fieldIndex)
+        public float maxWordWeight(int wordIndex, int fieldIndex)
         {
-            return wordWeights == null ? fieldWordWeights[fieldIndex][wordIndex] : wordWeights[wordIndex][fieldIndex];
+            return preparedWords[fieldIndex][wordIndex].maxWeight;
+        }
+
+        /**
+         * @return the exact and chosen expanded terms with their precomputed BM25 weights for {@code (fieldIndex, wordIndex)}
+         */
+        public WeightedTerm[] wordTerms(int fieldIndex, int wordIndex)
+        {
+            return preparedWords[fieldIndex][wordIndex].terms;
         }
 
         public boolean isFieldMatchable(int fieldIndex)
@@ -808,8 +1228,21 @@ public final class MultiColumnBM25Query
             return analyzers;
         }
 
+        private static boolean matchesAny(List<StringPattern> patterns, ByteBuffer token)
+        {
+            if (patterns.isEmpty())
+                return false;
+            byte[] bytes = ByteBufferUtil.getArray(token);
+            for (int i = 0; i < patterns.size(); i++)
+            {
+                if (patterns.get(i).matches(bytes))
+                    return true;
+            }
+            return false;
+        }
+
         /**
-         * Scores a reconciled live {@link Row} using the active multi-column scoring type while applying
+         * Scores a reconciled live {@link Row} using the active scoring mode while applying
          * the same {@link ByteLimitedMaterializer#exceedsMaxAnalyzedSize} and
          * {@link IndexContext#validateMaxTermSize} limits used at index time. Returns {@link Float#NaN}
          * if the row does not satisfy the query's matching rules.
@@ -820,8 +1253,9 @@ public final class MultiColumnBM25Query
             RowAccumulator accumulator = null;
             for (int f = 0; f < fieldCount; f++)
             {
-                Set<ByteBuffer> wanted = fieldQueryTerms[f];
-                if (wanted.isEmpty())
+                Set<ByteBuffer> wanted = fieldWantedTerms[f];
+                List<StringPattern> openPatterns = fieldOpenPatterns[f];
+                if (wanted.isEmpty() && openPatterns.isEmpty())
                     continue;
                 IndexContext ctx = query.context(f);
                 ColumnMetadata col = ctx.getDefinition();
@@ -839,6 +1273,8 @@ public final class MultiColumnBM25Query
                 int indexedTokenCount = 0;
                 boolean dropped = false;
                 Map<ByteBuffer, Integer> freqs = null;
+                // The index has the start of a long value as its only term, which is what the start of a word matches there.
+                ByteBuffer truncatedToken = null;
                 analyzer.reset(cell.buffer());
                 try
                 {
@@ -858,7 +1294,9 @@ public final class MultiColumnBM25Query
                         if (!ctx.validateMaxTermSize(partitionKey, checkedToken, version))
                             continue;
                         indexedTokenCount++;
-                        if (wanted.contains(token))
+                        if (checkedToken != token)
+                            truncatedToken = ByteBufferUtil.clone(checkedToken);
+                        if (wanted.contains(token) || matchesAny(openPatterns, token))
                         {
                             if (freqs == null)
                                 freqs = new HashMap<>();
@@ -872,19 +1310,42 @@ public final class MultiColumnBM25Query
                 {
                     analyzer.end();
                 }
-                if (!dropped && freqs != null && indexedTokenCount > 0)
+                if (!dropped && (freqs != null || truncatedToken != null))
                 {
                     if (accumulator == null)
                         accumulator = new RowAccumulator(this);
-                    int wordCount = query.fieldWordCount(f);
-                    for (int w = 0; w < wordCount; w++)
+                    PreparedWordField[] ofField = preparedWords[f];
+                    for (int w = 0; w < ofField.length; w++)
                     {
-                        List<ByteBuffer> terms = query.terms(f, w);
-                        for (int t = 0; t < terms.size(); t++)
+                        PreparedWordField pw = ofField[w];
+                        // Only the whole value tells whether it begins with more than the index has of it.
+                        if (truncatedToken != null && pw.isPrefix && pw.exactBytes.length <= literalPrefixBytes)
                         {
-                            Integer tf = freqs.get(terms.get(t));
-                            if (tf != null)
-                                accumulator.add(f, w, tf.intValue(), indexedTokenCount);
+                            float weight = pw.weightOf(truncatedToken);
+                            if (weight > 0.0f)
+                                accumulator.add(f, w, weight, 1, indexedTokenCount);
+                            continue;
+                        }
+                        if (freqs == null)
+                            continue;
+                        if (pw.hasOpenPattern())
+                        {
+                            for (Map.Entry<ByteBuffer, Integer> entry : freqs.entrySet())
+                            {
+                                float weight = pw.weightOf(entry.getKey());
+                                if (weight > 0.0f)
+                                    accumulator.add(f, w, weight, entry.getValue().intValue(), indexedTokenCount);
+                            }
+                        }
+                        else
+                        {
+                            for (int t = 0; t < pw.terms.length; t++)
+                            {
+                                WeightedTerm wt = pw.terms[t];
+                                Integer tf = freqs.get(wt.term);
+                                if (tf != null)
+                                    accumulator.add(f, w, wt.weight, tf.intValue(), indexedTokenCount);
+                            }
                         }
                     }
                 }
@@ -922,9 +1383,9 @@ public final class MultiColumnBM25Query
             }
         }
 
-        public void add(int fieldIndex, int wordIndex, int tf, int docLength)
+        public void add(int fieldIndex, int wordIndex, float weight, int tf, int docLength)
         {
-            addParts(fieldIndex, wordIndex, tf, prepared.lengthFactors[fieldIndex][V10Bm25Impacts.encodeNorm(docLength) & 0xFF]);
+            addParts(fieldIndex, wordIndex, weight, tf, prepared.lengthFactors[fieldIndex][V10Bm25Impacts.encodeNorm(docLength) & 0xFF]);
         }
 
         /**
@@ -932,12 +1393,11 @@ public final class MultiColumnBM25Query
          */
         public void addUpperBound(int fieldIndex, int wordIndex)
         {
-            addParts(fieldIndex, wordIndex, Integer.MAX_VALUE / 2, prepared.lengthFactors[fieldIndex][1]);
+            addParts(fieldIndex, wordIndex, prepared.maxWordWeight(wordIndex, fieldIndex), Integer.MAX_VALUE / 2, prepared.lengthFactors[fieldIndex][1]);
         }
 
-        private void addParts(int fieldIndex, int wordIndex, int tf, float lengthFactor)
+        private void addParts(int fieldIndex, int wordIndex, float weight, int tf, float lengthFactor)
         {
-            float weight = prepared.wordWeight(wordIndex, fieldIndex);
             if (prepared.isPerFieldMode())
             {
                 addTo(bestParts, prepared.fieldWordOffsets[fieldIndex] + wordIndex, prepared.partForPerField(weight, tf, lengthFactor));

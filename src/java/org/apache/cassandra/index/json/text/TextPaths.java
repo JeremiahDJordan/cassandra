@@ -1265,20 +1265,23 @@ public final class TextPaths implements AutoCloseable
     }
 
     /**
-     * Input token position from a single field's analyzer for {@link #alignTerms(List)}.
+     * Input token position from the analyzer of one or more fields for {@link #alignTerms}.
      */
     public static final class FieldTerms
     {
         private final int start;
         private final int end;
-        private final long fieldBit;
+        private final long fields;
         private final List<byte[]> terms;
 
-        public FieldTerms(int start, int end, int fieldIndex, List<byte[]> terms)
+        /**
+         * @param fields a bit for each field with the analyzer
+         */
+        public FieldTerms(int start, int end, long fields, List<byte[]> terms)
         {
             this.start = start;
             this.end = end;
-            this.fieldBit = 1L << fieldIndex;
+            this.fields = fields;
             this.terms = terms;
         }
     }
@@ -1290,11 +1293,15 @@ public final class TextPaths implements AutoCloseable
     {
         private final List<byte[]> terms;
         private final long fields;
+        private final long fieldsOfWordBefore;
+        private final boolean isPrefix;
 
-        private AlignedForm(List<byte[]> terms, long fields)
+        private AlignedForm(List<byte[]> terms, long fields, long fieldsOfWordBefore, boolean isPrefix)
         {
             this.terms = terms;
             this.fields = fields;
+            this.fieldsOfWordBefore = fieldsOfWordBefore;
+            this.isPrefix = isPrefix;
         }
 
         public List<byte[]> terms()
@@ -1305,6 +1312,22 @@ public final class TextPaths implements AutoCloseable
         public long fields()
         {
             return fields;
+        }
+
+        /**
+         * @return the fields whose analyzer has one word for this text and that of the word before
+         */
+        public long fieldsOfWordBefore()
+        {
+            return fieldsOfWordBefore;
+        }
+
+        /**
+         * @return whether all words that begin with the term match
+         */
+        public boolean isPrefix()
+        {
+            return isPrefix;
         }
     }
 
@@ -1334,19 +1357,25 @@ public final class TextPaths implements AutoCloseable
     }
 
     /**
-     * Aligns analyzed query terms across fields using the same overlap and form-joining rules as JSON text search.
+     * Aligns analyzed query terms across fields using the same overlap, trailing-word typing, trailing single-letter
+     * omission, and form-joining rules as JSON text search.
+     *
+     * @param perAnalyzer the terms of each different analyzer, in the order of the text
      */
-    public static List<AlignedWord> alignTerms(List<List<FieldTerms>> perField)
+    public static List<AlignedWord> alignTerms(List<List<FieldTerms>> perAnalyzer,
+                                               boolean hasPrefix,
+                                               boolean dropPartialStopwords,
+                                               boolean areCounted)
     {
-        List<List<PlacedTerms>> all = new ArrayList<>(perField.size());
-        for (int f = 0; f < perField.size(); f++)
+        List<List<PlacedTerms>> all = new ArrayList<>(perAnalyzer.size());
+        for (int a = 0; a < perAnalyzer.size(); a++)
         {
-            List<FieldTerms> src = perField.get(f);
+            List<FieldTerms> src = perAnalyzer.get(a);
             List<PlacedTerms> dst = new ArrayList<>(src.size());
             for (int i = 0; i < src.size(); i++)
             {
                 FieldTerms ft = src.get(i);
-                PlacedTerms pt = new PlacedTerms(ft.start, ft.end, ft.fieldBit);
+                PlacedTerms pt = new PlacedTerms(ft.start, ft.end, ft.fields);
                 for (int t = 0; t < ft.terms.size(); t++)
                     pt.terms.add(ft.terms.get(t));
                 if (!pt.terms.isEmpty())
@@ -1355,33 +1384,52 @@ public final class TextPaths implements AutoCloseable
             all.add(dst);
         }
 
+        markTyped(all);
         List<WordInForms> raw = new ArrayList<>();
         align(all, Collections.emptyList(), true, raw);
 
+        boolean isAnyInAll = false;
+        for (int i = 0; i < raw.size(); i++)
+            isAnyInAll |= raw.get(i).isInAll;
+
         List<AlignedWord> aligned = new ArrayList<>(raw.size());
+        List<PlacedTerms> before = Collections.emptyList();
+        List<PlacedTerms> previous = Collections.emptyList();
         for (int i = 0; i < raw.size(); i++)
         {
             WordInForms wif = raw.get(i);
-            List<AlignedForm> joinedForms = new ArrayList<>(wif.forms.size());
-            for (int j = 0; j < wif.forms.size(); j++)
+            if (dropPartialStopwords && isAnyInAll && !wif.isInAll)
+                continue;
+            List<PlacedTerms> forms = wif.forms;
+            if (hasPrefix && !before.isEmpty())
+                forms = withoutLetter(forms, before, previous, areCounted);
+            if (forms.isEmpty())
+                continue;
+            List<AlignedForm> joinedForms = new ArrayList<>(forms.size());
+            for (int j = 0; j < forms.size(); j++)
             {
-                PlacedTerms pt = wif.forms.get(j);
+                PlacedTerms pt = forms.get(j);
                 List<byte[]> ptTerms = new ArrayList<>(pt.terms);
+                boolean isPrefix = hasPrefix && pt.isTyped && ptTerms.size() == 1;
+                long ofWordBefore = previous.contains(pt) ? pt.places : 0;
                 boolean merged = false;
-                for (int k = 0; k < joinedForms.size(); k++)
+                for (int k = 0; k < joinedForms.size() && !isPrefix; k++)
                 {
                     AlignedForm existing = joinedForms.get(k);
-                    if (sameTerms(existing.terms, ptTerms))
+                    if (!existing.isPrefix && sameTerms(existing.terms, ptTerms))
                     {
-                        joinedForms.set(k, new AlignedForm(existing.terms, existing.fields | pt.places));
+                        joinedForms.set(k, new AlignedForm(existing.terms, existing.fields | pt.places, existing.fieldsOfWordBefore | ofWordBefore, false));
                         merged = true;
                         break;
                     }
                 }
                 if (!merged)
-                    joinedForms.add(new AlignedForm(Collections.unmodifiableList(ptTerms), pt.places));
+                    joinedForms.add(new AlignedForm(Collections.unmodifiableList(ptTerms), pt.places, ofWordBefore, isPrefix));
             }
             aligned.add(new AlignedWord(Collections.unmodifiableList(joinedForms), wif.isInAll));
+            if (wif.isInAll || !isAnyInAll)
+                before = forms;
+            previous = forms;
         }
         return aligned;
     }

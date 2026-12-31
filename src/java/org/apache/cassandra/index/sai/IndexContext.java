@@ -1907,7 +1907,7 @@ public class IndexContext implements ComponentsContext
                     VectorValidation.validateIndexable(value, vectorSimilarityFunction);
                     return;
                 case BM25:
-                    Version required = isMultiBm25 ? Version.ED : Version.BM25_EARLIEST;
+                    Version required = Orderer.minimumBM25Version(rowFilter.bm25Options, isMultiBm25);
                     if (version().onOrAfter(required))
                         return;
                     throw new InvalidRequestException(QueryController.bm25VersionMessage(getIndexName(), required));

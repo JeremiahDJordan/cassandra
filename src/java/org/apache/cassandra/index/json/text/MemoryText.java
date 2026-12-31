@@ -29,6 +29,7 @@ import com.google.common.annotations.VisibleForTesting;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.io.util.DataOutputBuffer;
+import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.MSBRadixSorter;
@@ -987,6 +988,11 @@ public final class MemoryText implements TextSource, RowText
 
         @Override
         Rows rows();
+
+        /**
+         * Goes before the first word from this one on.
+         */
+        void seek(ByteBuffer from);
     }
 
     /**
@@ -1337,25 +1343,28 @@ public final class MemoryText implements TextSource, RowText
             this.runs = sortedWords();
             this.places = new int[runs.length];
             this.order = new int[runs.length];
-            seek(from);
+            seek(from, 0, from.length);
         }
 
-        /**
-         * Goes before the first word from this one on.
-         */
-        private void seek(ByteBuffer from)
+        @Override
+        public void seek(ByteBuffer from)
         {
-            byte[] bytes = new byte[from.remaining()];
-            from.duplicate().get(bytes);
-            seek(bytes);
+            if (from.hasArray())
+            {
+                int start = from.arrayOffset() + from.position();
+                seek(from.array(), start, start + from.remaining());
+                return;
+            }
+            byte[] bytes = ByteBufferUtil.getArray(from);
+            seek(bytes, 0, bytes.length);
         }
 
-        private void seek(byte[] bytes)
+        private void seek(byte[] bytes, int start, int end)
         {
             runsLeft = 0;
             for (int run = 0; run < runs.length; run++)
             {
-                places[run] = firstFrom(runs[run], bytes);
+                places[run] = firstFrom(runs[run], bytes, start, end);
                 if (!hasWord(run))
                     continue;
                 int i = runsLeft++;
@@ -1365,7 +1374,7 @@ public final class MemoryText implements TextSource, RowText
             }
         }
 
-        private int firstFrom(int[] numbers, byte[] bytes)
+        private int firstFrom(int[] numbers, byte[] bytes, int start, int end)
         {
             int low = 0;
             int high = numbers.length;
@@ -1377,7 +1386,7 @@ public final class MemoryText implements TextSource, RowText
                 int place = address & BLOCK_MASK;
                 int order = Integer.compare(block[place + 2] & 0xFF, path);
                 if (order == 0)
-                    order = Arrays.compareUnsigned(block, place + 3, place + 2 + length(block, place), bytes, 0, bytes.length);
+                    order = Arrays.compareUnsigned(block, place + 3, place + 2 + length(block, place), bytes, start, end);
                 if (order < 0)
                     low = middle + 1;
                 else

@@ -428,6 +428,10 @@ public class RowFilter
             return "A BM25 search with type " + bm25Options.type().cqlName;
         if (bm25Options.tieBreaker() > 0.0f)
             return "A BM25 search with tie_breaker";
+        if (bm25Options.hasFuzziness())
+            return "A BM25 search with fuzziness";
+        if (bm25Options.isPrefix())
+            return "A BM25 search with prefix";
         return null;
     }
 
@@ -4563,7 +4567,7 @@ public class RowFilter
                    + OptimizerOptions.serializer.serializedSize(filter.optimizerOptions, version)
                    + (filter.orderingCursor == null ? 0 : ByteBufferUtil.serializedSizeWithVIntLength(filter.orderingCursor))
                    + (filter.bm25Options.isDisjunctive() ? Integer.BYTES : 0)
-                   + (filter.bm25Options.hasExtendedWireOptions() ? BM25Options.EXTENDED_SERIALIZED_SIZE : 0);
+                   + (filter.bm25Options.hasExtendedWireOptions() ? filter.bm25Options.extendedSerializedSize() : 0);
         }
     }
 }

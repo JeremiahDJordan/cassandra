@@ -18,6 +18,7 @@ package org.apache.cassandra.index.sai.utils;
 
 import java.util.List;
 
+import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.index.sai.IndexContext;
@@ -47,6 +48,20 @@ public final class PrimaryKeyWithMultiColumnScore extends PrimaryKeyWithScore
                                           MultiColumnBM25Query.Prepared prepared)
     {
         super(primaryContext, source, primaryKey, indexScore, false);
+        this.contexts = contexts;
+        this.prepared = prepared;
+        this.validatedScore = indexScore;
+    }
+
+    /** Creates a key scored directly from a single memtable. */
+    public PrimaryKeyWithMultiColumnScore(IndexContext primaryContext,
+                                          List<IndexContext> contexts,
+                                          Memtable source,
+                                          PrimaryKey primaryKey,
+                                          float indexScore,
+                                          MultiColumnBM25Query.Prepared prepared)
+    {
+        super(primaryContext, source, primaryKey, indexScore);
         this.contexts = contexts;
         this.prepared = prepared;
         this.validatedScore = indexScore;

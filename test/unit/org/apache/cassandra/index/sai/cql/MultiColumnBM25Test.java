@@ -1452,7 +1452,7 @@ public class MultiColumnBM25Test extends SAITester
         assertInvalidMessage("is too large to be sent to the replicas",
                              "SELECT pk FROM %s ORDER BY (title, body) BM25 OF ? LIMIT 5", maxQuery.toString());
 
-        // Direction, options, single-column type/tie_breaker refusal, fuzzy/prefix refusal, empty/stopword query, combining orderings, and FACET BY.
+        // Direction, options, single-column type/tie_breaker refusal, fuzzy/prefix option rules, empty/stopword query, combining orderings, and FACET BY.
         assertInvalidMessage("Descending BM25 ordering is not supported",
                              "SELECT pk FROM %s ORDER BY (title, body) BM25 OF 'hello' DESC LIMIT 5");
         assertInvalidMessage("bm25_options type must be best_fields_per_word, best_fields, most_fields, or cross_fields",
@@ -1463,14 +1463,14 @@ public class MultiColumnBM25Test extends SAITester
                              "SELECT pk FROM %s ORDER BY title BM25 OF 'hello' LIMIT 5 WITH bm25_options = {'type': 'cross_fields'}");
         assertInvalidMessage("bm25_options tie_breaker is only supported for multi-column BM25 ordering",
                              "SELECT pk FROM %s ORDER BY title BM25 OF 'hello' LIMIT 5 WITH bm25_options = {'tie_breaker': '0.3'}");
-        assertInvalidMessage("Fuzzy and prefix options in bm25_options are not yet supported on column BM25 indexes",
-                             "SELECT pk FROM %s ORDER BY (title, body) BM25 OF 'hello' LIMIT 5 WITH bm25_options = {'fuzziness': 'AUTO'}");
-        assertInvalidMessage("Fuzzy and prefix options in bm25_options are not yet supported on column BM25 indexes",
-                             "SELECT pk FROM %s ORDER BY (title, body) BM25 OF 'hello' LIMIT 5 WITH bm25_options = {'fuzziness': '1', 'prefix_length': '1'}");
-        assertInvalidMessage("Fuzzy and prefix options in bm25_options are not yet supported on column BM25 indexes",
-                             "SELECT pk FROM %s ORDER BY (title, body) BM25 OF 'hello' LIMIT 5 WITH bm25_options = {'prefix': 'true', 'max_expansions': '10'}");
-        assertInvalidMessage("Fuzzy and prefix options in bm25_options are not yet supported on column BM25 indexes",
-                             "SELECT pk FROM %s ORDER BY title BM25 OF 'hello' LIMIT 5 WITH bm25_options = {'fuzziness': '2'}");
+        assertInvalidMessage("bm25_options prefix_length requires a non-zero fuzziness",
+                             "SELECT pk FROM %s ORDER BY (title, body) BM25 OF 'hello' LIMIT 5 WITH bm25_options = {'prefix_length': '1'}");
+        assertInvalidMessage("bm25_options max_expansions requires fuzziness or prefix",
+                             "SELECT pk FROM %s ORDER BY title BM25 OF 'hello' LIMIT 5 WITH bm25_options = {'max_expansions': '10'}");
+        assertInvalidMessage("FACET BY is not supported with fuzziness or prefix in bm25_options",
+                             "SELECT pk FROM %s ORDER BY title BM25 OF 'hello' LIMIT 5 FACET BY cat WITH bm25_options = {'fuzziness': 'AUTO'}");
+        assertInvalidMessage("FACET BY is not supported with fuzziness or prefix in bm25_options",
+                             "SELECT pk FROM %s ORDER BY title BM25 OF 'hello' LIMIT 5 FACET BY cat WITH bm25_options = {'prefix': 'true'}");
         assertInvalidMessage("Unknown bm25_options key 'mode'",
                              "SELECT pk FROM %s ORDER BY (title, body) BM25 OF 'hello' LIMIT 5 WITH bm25_options = {'mode': 'cross_fields'}");
         execute("INSERT INTO %s (pk, ck, title, body) VALUES ('p', 'c', 'hello world', 'hello world')");
@@ -3026,6 +3026,663 @@ public class MultiColumnBM25Test extends SAITester
                 dirty++;
         }
         assertThat(dirty).isEqualTo(2);
+    }
+
+    @Test
+    public void testSingleColumnFuzzyAndPrefixRankedTextParity() throws Throwable
+    {
+        // Default allow_multi_column_bm25 = false must allow single-column fuzzy and prefix BM25.
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, body text)");
+        createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+
+        String longWord65 = "a".repeat(65);
+        String longWord65Neighbor = "a".repeat(64) + "b";
+        String[] docs = {
+            "cat dog bird",                  // k=0: exact 'cat'
+            "cats cart caterpillar",         // k=1: prefix + fuzzy + multiple expansions of 'cat' (MAX not sum)
+            "cta from bird",                 // k=2: transposition 'cta'->'cat', 'from'->'form'
+            "car bat hat",                   // k=3: edit distance 1 from 'cat'
+            "at an in a s",                  // k=4: short 1/2-char words
+            "abc123 abc124 a1b a2b",         // k=5: digits (fuzzy skipped)
+            "cafe café naïve naive",         // k=6: multi-byte accented UTF-8
+            "red shoe red shirt red 中",     // k=7: trailing single letter vs CJK
+            "search searching searcher",     // k=8: 6-char word + prefix expansions
+            "serch sarch sxxxch",            // k=9: edit distance 1 and 2 from 'search'
+            "🚀🔥⭐ 🚀🔥🌟 検索 検索エンジン",   // k=10: emoji and CJK
+            longWord65 + " " + longWord65Neighbor, // k=11: > 64 code points (fuzzy skipped)
+            "cat filler one two",            // k=12: boost exact DF of 'cat'
+            "cat filler three four",         // k=13: boost exact DF of 'cat'
+            "caterpillar filler five",       // k=14
+            "form normal text"               // k=15
+        };
+
+        TextPaths paths = Texts.paths("standard", "body");
+        List<TextDocument> textDocs = new ArrayList<>(docs.length);
+        for (int k = 0; k < docs.length; k++)
+        {
+            execute("INSERT INTO %s (k, body) VALUES (?, ?)", k, docs[k]);
+            textDocs.add(Texts.document(paths, "{\"body\": \"" + docs[k] + "\"}"));
+        }
+
+        beforeAndAfterFlush(() -> {
+            // fuzziness = 0 behaves like exact BM25 (returns only rows with exact 'cat').
+            assertThat(keysOf(execute("SELECT k FROM %s ORDER BY body BM25 OF 'cat' LIMIT 20 WITH bm25_options = {'fuzziness': '0'}")))
+                .containsExactlyInAnyOrder(0, 12, 13);
+
+            // Bit-for-bit RankedText parity across fuzziness modes, transpositions, prefix_length, digits, UTF-8, short words, and prefix.
+            assertSinglePatternParity(paths, textDocs, "cat", 0, 2, 0, false, false, null, "{'fuzziness': 'AUTO'}");
+            assertSinglePatternParity(paths, textDocs, "cat", 0, 1, 0, true, false, null, "{'fuzziness': '1'}");
+            assertSinglePatternParity(paths, textDocs, "cat", 0, 2, 0, true, false, null, "{'fuzziness': '2'}");
+            assertSinglePatternParity(paths, textDocs, "cat", 0, 2, 1, false, false, null, "{'fuzziness': 'AUTO', 'prefix_length': '1'}");
+            assertSinglePatternParity(paths, textDocs, "cat", 0, 2, 2, false, false, null, "{'fuzziness': 'AUTO', 'prefix_length': '2'}");
+            assertSinglePatternParity(paths, textDocs, "cat", 0, 2, 5, false, false, null, "{'fuzziness': 'AUTO', 'prefix_length': '5'}");
+            assertSinglePatternParity(paths, textDocs, "cta", 0, 2, 0, false, false, null, "{'fuzziness': 'AUTO'}");
+            assertSinglePatternParity(paths, textDocs, "form", 0, 2, 0, false, false, null, "{'fuzziness': 'AUTO'}");
+            assertSinglePatternParity(paths, textDocs, "search", 0, 2, 0, false, false, null, "{'fuzziness': 'AUTO'}");
+            assertSinglePatternParity(paths, textDocs, "search", 0, 1, 0, true, false, null, "{'fuzziness': '1'}");
+            assertSinglePatternParity(paths, textDocs, "search", 0, 2, 2, false, false, null, "{'fuzziness': 'AUTO', 'prefix_length': '2'}");
+
+            // Short words: 1-char 'a' and 2-char 'at' preserve distance < Math.min(typed, found).
+            assertSinglePatternParity(paths, textDocs, "a", 0, 2, 0, true, false, null, "{'fuzziness': '2'}");
+            assertSinglePatternParity(paths, textDocs, "at", 0, 2, 0, false, false, null, "{'fuzziness': 'AUTO'}");
+            assertSinglePatternParity(paths, textDocs, "at", 0, 1, 0, true, false, null, "{'fuzziness': '1'}");
+            assertSinglePatternParity(paths, textDocs, "at", 0, 2, 0, true, false, null, "{'fuzziness': '2'}");
+
+            // Digits skipped for fuzzy: 'abc123' only matches exact 'abc123' (k=5), not 'abc124'; 'abc125' matches nothing.
+            assertSinglePatternParity(paths, textDocs, "abc123", 0, 2, 0, false, false, null, "{'fuzziness': 'AUTO'}");
+            assertSinglePatternParity(paths, textDocs, "abc125", 0, 2, 0, false, false, null, "{'fuzziness': 'AUTO'}");
+
+            // > 64 code points stays EXACT.
+            assertSinglePatternParity(paths, textDocs, longWord65, 0, 2, 0, false, false, null, "{'fuzziness': 'AUTO'}");
+            assertThat(keysOf(execute("SELECT k FROM %s ORDER BY body BM25 OF ? LIMIT 10 WITH bm25_options = {'fuzziness': 'AUTO'}", longWord65 + "x")))
+                .isEmpty();
+
+            // Multi-byte UTF-8, accented characters, emoji, CJK.
+            assertSinglePatternParity(paths, textDocs, "café", 0, 2, 0, false, false, null, "{'fuzziness': 'AUTO'}");
+            assertSinglePatternParity(paths, textDocs, "naïve", 0, 2, 0, false, false, null, "{'fuzziness': 'AUTO'}");
+            assertSinglePatternParity(paths, textDocs, "🚀🔥⭐", 0, 2, 0, false, false, null, "{'fuzziness': 'AUTO'}");
+            assertSinglePatternParity(paths, textDocs, "検索", 0, 0, 0, false, true, null, "{'prefix': 'true'}");
+
+            // Prefix only (last token) and combined fuzziness + prefix (earlier fuzzy, last prefix).
+            assertSinglePatternParity(paths, textDocs, "cat", 0, 0, 0, false, true, null, "{'prefix': 'true'}");
+            assertSinglePatternParity(paths, textDocs, "bird cat", 0, 0, 0, false, true, null, "{'prefix': 'true'}");
+            assertSinglePatternParity(paths, textDocs, "birt cat", 0, 2, 0, false, true, null, "{'fuzziness': 'AUTO', 'prefix': 'true'}");
+            assertSinglePatternParity(paths, textDocs, "sarch sear", 0, 2, 0, false, true, null, "{'fuzziness': 'AUTO', 'prefix': 'true'}");
+
+            // Trailing single-letter omission under prefix: 'red s' drops 's', 'red 中' keeps '中', standalone 's' and 'a s' keep 's'.
+            assertSinglePatternParity(paths, textDocs, "red s", 0, 0, 0, false, true, null, "{'prefix': 'true'}");
+            assertSinglePatternParity(paths, textDocs, "red 中", 0, 0, 0, false, true, null, "{'prefix': 'true'}");
+            assertSinglePatternParity(paths, textDocs, "s", 0, 0, 0, false, true, null, "{'prefix': 'true'}");
+            assertSinglePatternParity(paths, textDocs, "a s", 0, 0, 0, false, true, null, "{'prefix': 'true'}");
+
+            // Repeated word with prefix: word 0 is EXACT, word 1 is PREFIX (not collapsed).
+            assertSinglePatternParity(paths, textDocs, "cat cat", 0, 0, 0, false, true, null, "{'prefix': 'true'}");
+            assertSinglePatternParity(paths, textDocs, "cat cat", 1, 0, 0, false, true, null, "{'operator': 'OR', 'prefix': 'true'}");
+
+            // Multiple expanded terms of one word ('cat cats cart' in k=1) count as at most 1 toward minimum_should_match.
+            assertSinglePatternParity(paths, textDocs, "cat nonexistent", 2, 2, 0, false, false, null, "{'minimum_should_match': '2', 'fuzziness': 'AUTO'}");
+            assertThat(keysOf(execute("SELECT k FROM %s ORDER BY body BM25 OF 'cat nonexistent' LIMIT 10 WITH bm25_options = {'minimum_should_match': '2', 'fuzziness': 'AUTO'}")))
+                .isEmpty();
+
+            // Rare / absent exact word ('catt' has DF=0) gets 1.0x otherWeight vs usual exact word ('cat' has DF=3, most=3) getting 0.25x.
+            assertSinglePatternParity(paths, textDocs, "catt", 0, 2, 0, false, false, null, "{'fuzziness': 'AUTO'}");
+            UntypedResultSet usual = execute("SELECT k, score() FROM %s ORDER BY body BM25 OF 'cat' LIMIT 10 WITH bm25_options = {'fuzziness': 'AUTO'}");
+            UntypedResultSet absent = execute("SELECT k, score() FROM %s ORDER BY body BM25 OF 'catt' LIMIT 10 WITH bm25_options = {'fuzziness': 'AUTO'}");
+            float scoreK1Usual = scoreOfKey(usual, 1);
+            float scoreK1Absent = scoreOfKey(absent, 1);
+            assertThat(scoreK1Absent).isGreaterThan(scoreK1Usual * 3.0f);
+        });
+    }
+
+    @Test
+    public void testMultiColumnFuzzyAndPrefixAllTypesAndTieBreakerParity() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text) WITH allow_multi_column_bm25 = true");
+        createTitleAndBodyIndexes();
+
+        String[][] rows = {
+            { "cat", "dog running" },
+            { "cats", "dogs runner" },
+            { "car", "cat run" },
+            { "cart", "doggy ran" },
+            { "cat dog", "cat dog" },
+            { "filler one", "cat running fast" },
+            { "caterpillar", "filler two" },
+            { "filler three", "filler four" },
+            { "filler five", "filler six" },
+            { "filler seven", "filler eight" }
+        };
+
+        TextPaths paths = Texts.paths("standard", "title", "body");
+        List<TextDocument> textDocs = new ArrayList<>(rows.length);
+        for (int k = 0; k < rows.length; k++)
+        {
+            execute("INSERT INTO %s (k, title, body) VALUES (?, ?, ?)", k, rows[k][0], rows[k][1]);
+            textDocs.add(Texts.document(paths, "{\"title\": \"" + rows[k][0] + "\", \"body\": \"" + rows[k][1] + "\"}"));
+        }
+
+        beforeAndAfterFlush(() -> {
+            // best_fields_per_word and cross_fields with and without tie_breaker
+            assertMultiPatternParity(paths, textDocs, "cat run", 0, 2, 0, false, true, null, false, 0.0f, false,
+                                     "{'type': 'best_fields_per_word', 'fuzziness': 'AUTO', 'prefix': 'true'}");
+            assertMultiPatternParity(paths, textDocs, "cat run", 1, 2, 0, false, true, null, false, 0.35f, false,
+                                     "{'operator': 'OR', 'type': 'best_fields_per_word', 'tie_breaker': '0.35', 'fuzziness': 'AUTO', 'prefix': 'true'}");
+            assertMultiPatternParity(paths, textDocs, "cat run", 0, 2, 1, false, true, null, true, 0.0f, false,
+                                     "{'type': 'cross_fields', 'fuzziness': 'AUTO', 'prefix_length': '1', 'prefix': 'true'}");
+            assertMultiPatternParity(paths, textDocs, "cat run", 1, 2, 0, false, false, null, true, 0.5f, false,
+                                     "{'operator': 'OR', 'type': 'cross_fields', 'tie_breaker': '0.5', 'fuzziness': 'AUTO'}");
+            // best_fields with tie_breaker = 0.0 (direct TextScorer isOfOnePath parity)
+            assertMultiPatternParity(paths, textDocs, "cat dog", 0, 2, 0, false, false, null, false, 0.0f, true,
+                                     "{'type': 'best_fields', 'fuzziness': 'AUTO'}");
+            assertMultiPatternParity(paths, textDocs, "cat dog", 1, 2, 0, false, false, null, false, 0.0f, true,
+                                     "{'operator': 'OR', 'type': 'best_fields', 'fuzziness': 'AUTO'}");
+            // most_fields under OR (direct TextScorer shareOfOtherPaths = 1.0 parity)
+            assertMultiPatternParity(paths, textDocs, "cat dog", 1, 2, 0, false, false, null, false, 1.0f, false,
+                                     "{'operator': 'OR', 'type': 'most_fields', 'fuzziness': 'AUTO'}");
+
+            // best_fields with non-zero tie_breaker and most_fields under AND: k=4 matches both columns and leads.
+            assertThat(keysOf(execute("SELECT k FROM %s ORDER BY (title ^ 2.0, body ^ 1.0) BM25 OF 'cat dog' LIMIT 10 " +
+                                      "WITH bm25_options = {'type': 'best_fields', 'tie_breaker': '0.4', 'fuzziness': 'AUTO'}")))
+                .startsWith(4);
+            assertThat(keysOf(execute("SELECT k FROM %s ORDER BY (title ^ 2.0, body ^ 1.0) BM25 OF 'cat dog' LIMIT 10 " +
+                                      "WITH bm25_options = {'type': 'most_fields', 'fuzziness': 'AUTO'}")))
+                .startsWith(4);
+        });
+    }
+
+    @Test
+    public void testMaxExpansionsTieBreakingAndIsCutConsistency() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text) WITH allow_multi_column_bm25 = true");
+        disableCompaction();
+        createTitleAndBodyIndexes();
+
+        // Prefix 'pre' matches:
+        //   'preb' -> DF 3 (keys 1, 2, 3)
+        //   'prea' -> DF 2 (keys 4, 5)
+        //   'prec' -> DF 2 (keys 6, 7)  -- tied DF with 'prea', loses byte-order tiebreak
+        //   'pred' -> DF 1 (key 8)
+        // With max_expansions = 2, chosen set MUST be ['preb', 'prea'] (+ exact 'pre').
+        // Keys 6, 7 ('prec') and 8 ('pred') MUST NOT match, even when divided across SSTables so scoreRow runs!
+        execute("INSERT INTO %s (k, title, body) VALUES (1, 'preb', 'noise')");
+        execute("INSERT INTO %s (k, title, body) VALUES (2, 'preb', 'noise')");
+        execute("INSERT INTO %s (k, title, body) VALUES (3, 'preb', 'noise')");
+        execute("INSERT INTO %s (k, title, body) VALUES (4, 'prea', 'noise')");
+        execute("INSERT INTO %s (k, title, body) VALUES (5, 'prea', 'noise')");
+        execute("INSERT INTO %s (k, title, body) VALUES (6, 'prec', 'noise')");
+        execute("INSERT INTO %s (k, title, body) VALUES (7, 'prec', 'noise')");
+        execute("INSERT INTO %s (k, title, body) VALUES (8, 'pred', 'noise')");
+        // Key 9 has exact 'pre' (always included alongside chosen expansions).
+        execute("INSERT INTO %s (k, title, body) VALUES (9, 'pre', 'noise')");
+        flush();
+
+        // Write a second SSTable updating body of keys 4 and 6 so both become divided rows scored by scoreRow.
+        execute("INSERT INTO %s (k, body) VALUES (4, 'extra')");
+        execute("INSERT INTO %s (k, body) VALUES (6, 'extra')");
+        flush();
+        awaitSharedRows();
+
+        // Multi-column check: exact 'pre' (9), 'preb' (1,2,3), 'prea' (4,5) match; 'prec' (6,7) and 'pred' (8) excluded.
+        assertThat(keysOf(execute("SELECT k FROM %s ORDER BY (title ^ 2.0, body ^ 1.0) BM25 OF 'pre' LIMIT 20 " +
+                                  "WITH bm25_options = {'prefix': 'true', 'max_expansions': '2'}")))
+            .containsExactlyInAnyOrder(1, 2, 3, 4, 5, 9);
+
+        // Single-column check on title: same deterministic top-2 chosen set + exact 'pre'.
+        assertThat(keysOf(execute("SELECT k FROM %s ORDER BY title BM25 OF 'pre' LIMIT 20 " +
+                                  "WITH bm25_options = {'prefix': 'true', 'max_expansions': '2'}")))
+            .containsExactlyInAnyOrder(1, 2, 3, 4, 5, 9);
+    }
+
+    @Test
+    public void testFuzzyAndPrefixWithPositionsTrieMemtableIndex() throws Throwable
+    {
+        // positions = true uses TrieMemtableIndex instead of CompactTextMemtableIndex.
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text) WITH allow_multi_column_bm25 = true");
+        createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard', 'positions': 'true'}");
+        createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard', 'positions': 'true'}");
+
+        String[][] docs = {
+            { "cassandra", "search engine" },
+            { "cassndra", "searching guide" },
+            { "cassiopeia", "starry sky" },
+            { "database", "filler text" },
+            { "other", "noise words" }
+        };
+        TextPaths paths = Texts.paths("standard", "title", "body");
+        List<TextDocument> textDocs = new ArrayList<>(docs.length);
+        for (int k = 0; k < docs.length; k++)
+        {
+            execute("INSERT INTO %s (k, title, body) VALUES (?, ?, ?)", k, docs[k][0], docs[k][1]);
+            textDocs.add(Texts.document(paths, "{\"title\": \"" + docs[k][0] + "\", \"body\": \"" + docs[k][1] + "\"}"));
+        }
+
+        beforeAndAfterFlush(() -> {
+            assertMultiPatternParity(paths, textDocs, "casandra sear", 0, 2, 1, false, true, null, false, 0.0f, false,
+                                     "{'fuzziness': 'AUTO', 'prefix_length': '1', 'prefix': 'true'}");
+            assertThat(keysOf(execute("SELECT k FROM %s ORDER BY title BM25 OF 'cass' LIMIT 10 WITH bm25_options = {'prefix': 'true'}")))
+                .containsExactlyInAnyOrder(0, 1, 2);
+            assertThat(keysOf(execute("SELECT k FROM %s ORDER BY title BM25 OF 'cassandra' LIMIT 10 WITH bm25_options = {'fuzziness': 'AUTO'}")))
+                .containsExactly(0, 1);
+        });
+
+        // Update and delete in TrieMemtableIndex after flush.
+        execute("INSERT INTO %s (k, title, body) VALUES (2, 'cassandra', 'search')");
+        execute("DELETE FROM %s WHERE k = 0");
+        assertThat(keysOf(execute("SELECT k FROM %s ORDER BY title BM25 OF 'cassandra' LIMIT 10 WITH bm25_options = {'fuzziness': 'AUTO'}")))
+            .containsExactly(2, 1);
+    }
+
+    @Test
+    public void testSingleColumnFuzzyPrefixLifecycleOverwritesDeletesTTLsWhereAndRefill() throws Throwable
+    {
+        // Single-column without allow_multi_column_bm25 = true.
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, cat int, body text)");
+        disableCompaction();
+        createIndex("CREATE CUSTOM INDEX ON %s(cat) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+
+        // SSTable 1: initial rows (1..60 in cat=0, 61..100 in cat=1).
+        for (int k = 1; k <= 60; k++)
+            execute("INSERT INTO %s (k, cat, body) VALUES (?, 0, 'cat cat cat')", k);
+        for (int k = 61; k <= 100; k++)
+            execute("INSERT INTO %s (k, cat, body) VALUES (?, 1, ?)", k, (k % 2 == 0) ? "cats filler" : "car filler");
+        flush();
+
+        // SSTable 2: overwrites and deletions of SSTable 1 rows.
+        execute("INSERT INTO %s (k, cat, body) VALUES (62, 1, 'cat')");       // score rises
+        execute("INSERT INTO %s (k, cat, body) VALUES (64, 1, 'unrelated')"); // no longer matches
+        execute("DELETE FROM %s WHERE k = 66");                               // deleted
+        flush();
+
+        // SSTable 3: TTL-bearing rows (one expired quickly, one live).
+        execute("INSERT INTO %s (k, cat, body) VALUES (200, 1, 'cat') USING TTL 1");
+        execute("INSERT INTO %s (k, cat, body) VALUES (201, 1, 'cat') USING TTL 3600");
+        flush();
+        Thread.sleep(1500L);
+
+        // Live memtable: overwrite an SSTable row, delete another, add a fresh match.
+        execute("INSERT INTO %s (k, cat, body) VALUES (68, 1, 'unrelated')");
+        execute("DELETE FROM %s WHERE k = 70");
+        execute("INSERT INTO %s (k, cat, body) VALUES (300, 1, 'cat')");
+
+        // Sort-then-filter (lazy refill past the 60 cat=0 higher-scoring rows) and filter-then-sort must agree.
+        UntypedResultSet sortThenFilter = execute(
+            "SELECT k, score() FROM %s WHERE cat = 1 ORDER BY body BM25 OF 'cat' LIMIT 5 " +
+            "WITH bm25_options = {'fuzziness': 'AUTO'} AND optimizer_options = {'hybrid_sort_order': 'sort_then_filter'}");
+        UntypedResultSet filterThenSort = execute(
+            "SELECT k, score() FROM %s WHERE cat = 1 ORDER BY body BM25 OF 'cat' LIMIT 5 " +
+            "WITH bm25_options = {'fuzziness': 'AUTO'} AND optimizer_options = {'hybrid_sort_order': 'filter_then_sort'}");
+
+        List<Integer> stfKeys = keysOf(sortThenFilter);
+        List<Integer> ftsKeys = keysOf(filterThenSort);
+        assertThat(stfKeys).hasSize(5).isEqualTo(ftsKeys);
+        // Exact 'cat' live matches in cat=1 (62, 201, 300) must all rank in the top 3; expired 200 and deleted/overwritten 64, 66, 68, 70 must not appear.
+        assertThat(stfKeys.subList(0, 3)).containsExactlyInAnyOrder(62, 201, 300);
+        assertThat(stfKeys).doesNotContain(64, 66, 68, 70, 200);
+
+        // WHERE body : 'cat' MUST NOT be collapsed into fuzzy/prefix ORDER BY body BM25 OF 'cat'.
+        UntypedResultSet exactWhereWithPrefixOrder = execute(
+            "SELECT k FROM %s WHERE body : 'cat' ORDER BY body BM25 OF 'cat' LIMIT 100 WITH bm25_options = {'prefix': 'true'}");
+        List<Integer> exactWhereKeys = keysOf(exactWhereWithPrefixOrder);
+        assertThat(exactWhereKeys).contains(62, 201, 300).doesNotContain(61, 63, 64, 66, 68, 70, 200);
+    }
+
+    @Test
+    public void testFuzzyAndPrefixPreJaVersionRejected() throws Throwable
+    {
+        for (Version preJa : new Version[]{ Version.ED, Version.GA })
+        {
+            SAIUtil.setCurrentVersion(preJa);
+            createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text) WITH allow_multi_column_bm25 = true");
+            disableCompaction();
+            String titleIdx = createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+            createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+            execute("INSERT INTO %s (k, title, body) VALUES (1, 'alpha', 'beta')");
+
+            beforeAndAfterFlush(() -> {
+                for (String q : new String[]{
+                    "SELECT k FROM %s ORDER BY title BM25 OF 'alpha' LIMIT 5 WITH bm25_options = {'fuzziness': 'AUTO'}",
+                    "SELECT k FROM %s ORDER BY title BM25 OF 'alph' LIMIT 5 WITH bm25_options = {'prefix': 'true'}",
+                    "SELECT k FROM %s ORDER BY (title ^ 2.0, body) BM25 OF 'alpha' LIMIT 5 WITH bm25_options = {'fuzziness': '1'}",
+                    "SELECT k FROM %s ORDER BY (title ^ 2.0, body) BM25 OF 'alph' LIMIT 5 WITH bm25_options = {'prefix': 'true'}"
+                })
+                {
+                    assertThatThrownBy(() -> execute(q))
+                        .as(preJa + " " + q)
+                        .isInstanceOf(InvalidRequestException.class)
+                        .hasMessageContaining("older than ja")
+                        .hasMessageContaining("Select version ja");
+                }
+            });
+
+            // After raising version to JA with a pre-JA SSTable still on disk, replica execution must throw FeatureNeedsIndexRebuildException.
+            SAIUtil.setCurrentVersion(Version.JA);
+            execute("INSERT INTO %s (k, title, body) VALUES (2, 'alpha', 'beta')");
+            flush();
+
+            for (String q : new String[]{
+                "SELECT k FROM %s ORDER BY title BM25 OF 'alpha' LIMIT 5 WITH bm25_options = {'fuzziness': 'AUTO'}",
+                "SELECT k FROM %s ORDER BY title BM25 OF 'alph' LIMIT 5 WITH bm25_options = {'prefix': 'true'}",
+                "SELECT k FROM %s ORDER BY (title ^ 2.0, body) BM25 OF 'alpha' LIMIT 5 WITH bm25_options = {'fuzziness': 'AUTO'}",
+                "SELECT k FROM %s ORDER BY (title ^ 2.0, body) BM25 OF 'alph' LIMIT 5 WITH bm25_options = {'prefix': 'true'}"
+            })
+            {
+                SelectStatement stmt = (SelectStatement) QueryProcessor.parseStatement(formatQuery(q))
+                                                                       .prepare(ClientState.forInternalCalls());
+                assertThatThrownBy(() -> stmt.executeLocally(QueryState.forInternalCalls(), QueryOptions.DEFAULT))
+                    .as(preJa + " rebuild " + q)
+                    .isInstanceOf(FeatureNeedsIndexRebuildException.class)
+                    .hasMessageContaining(titleIdx)
+                    .hasMessageContaining("older than ja")
+                    .hasMessageContaining("Select version ja");
+            }
+        }
+    }
+
+    @Test
+    public void testTooManyWordsOrExpansionsRefused() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text) WITH allow_multi_column_bm25 = true");
+        createTitleAndBodyIndexes();
+        execute("INSERT INTO %s (k, title, body) VALUES (1, 'aa ab', 'aa')");
+
+        String single = "SELECT k FROM %s ORDER BY title BM25 OF ? LIMIT 5 WITH bm25_options = ";
+        String multi = "SELECT k FROM %s ORDER BY (title, body) BM25 OF ? LIMIT 5 WITH bm25_options = ";
+        String tooManyTerms = "are more than 8000";
+
+        assertRows(execute(single + "{'operator': 'OR', 'fuzziness': '1', 'max_expansions': '200'}", distinctWords(40)), row(1));
+        assertInvalidMessage(tooManyTerms, single + "{'operator': 'OR', 'fuzziness': '1', 'max_expansions': '200'}", distinctWords(41));
+        assertInvalidMessage(tooManyTerms, single + "{'operator': 'OR', 'fuzziness': '1', 'prefix': 'true', 'max_expansions': '1000'}", distinctWords(37));
+        for (String type : new String[]{ "best_fields_per_word", "best_fields" })
+        {
+            String options = "{'operator': 'OR', 'type': '" + type + "', 'fuzziness': '1', 'max_expansions': '200'}";
+            assertRows(execute(multi + options, distinctWords(20)), row(1));
+            assertInvalidMessage(tooManyTerms, multi + options, distinctWords(21));
+        }
+        // The default expansions are lowered instead.
+        assertRows(execute(multi + "{'operator': 'OR', 'fuzziness': '1'}", distinctWords(300)), row(1));
+
+        assertRows(execute(multi + "{'operator': 'OR'}", distinctWords(512)), row(1));
+        assertInvalidMessage("can't have more than 512 words", multi + "{'operator': 'OR'}", distinctWords(513));
+        assertInvalidMessage("can't have more than 512 words", single + "{'operator': 'OR', 'prefix': 'true'}", distinctWords(513));
+        // The last letter counts, although the search leaves it out.
+        assertInvalidMessage("can't have more than 512 words", single + "{'operator': 'OR', 'prefix': 'true'}", distinctWords(512) + 'z');
+    }
+
+    private static String distinctWords(int count)
+    {
+        StringBuilder words = new StringBuilder();
+        for (int i = 0; i < count; i++)
+            words.append((char) ('a' + i / 26)).append((char) ('a' + i % 26)).append(' ');
+        return words.toString();
+    }
+
+    @Test
+    public void testExpansionsSharedAcrossAsymmetricColumns() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text) WITH allow_multi_column_bm25 = true");
+        createTitleAndBodyIndexes();
+
+        // The title never has 'cat', which the body often has, and the frequent expansions of each column are rare in the other one.
+        String[][] rows = {
+            { "cats", "cat" }, { "cats dig", "cat dog" }, { "cats", "cat" }, { "cats dog", "cat" },
+            { "cart", "cat dogs" }, { "cart", "bat" }, { "car", "bat" }, { "filler", "bat dot" },
+            { "cast", "bat" }, { "coat", "cats" }, { "filler one", "cart cat" }, { "catalog", "filler two" },
+            { "category", "catalog" }, { "dogs", "catalog" }, { "dig", "catalog" }, { "filler", "filler" }
+        };
+        assertMixedPatternParity("standard", "standard", rows, new String[]{ "cat", "cat dog", "ca", "dog cat" });
+    }
+
+    @Test
+    public void testFuzzyAndPrefixWithMixedAnalyzers() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text) WITH allow_multi_column_bm25 = true");
+        createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'english'}");
+        createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+
+        String[][] rows = {
+            { "cas", "the cas" }, { "case", "theory" }, { "casing", "cas then" }, { "castle", "case the" },
+            { "running", "run" }, { "run", "running" }, { "runner", "runner runs" }, { "rung", "run the race" },
+            { "cat runs", "the cat" }, { "cats", "running cats" }, { "other", "the" }, { "filler", "theme" },
+            { "rune", "run" }, { "filler", "run" }, { "filler", "run" }, { "filler", "filler" }
+        };
+        assertMixedPatternParity("english", "standard", rows, new String[]{ "cas the", "run", "running", "the run", "cat run", "the running cat" });
+
+        // A stop word of one column isn't one of the words that a row needs across the columns.
+        TextPaths paths = mixedPaths("english", "standard");
+        List<TextDocument> textDocs = buildJsonDocs(paths, new String[]{ "title", "body" }, rows);
+        for (int minWords : new int[]{ 0, 2 })
+        {
+            String minimum = minWords == 0 ? "" : ", 'minimum_should_match': '2'";
+            assertMultiPatternParity(paths, textDocs, "the running cat", minWords, 2, 0, false, false, null, false, 0.0f, false, "{'fuzziness': 'AUTO'" + minimum + '}');
+            assertMultiPatternParity(paths, textDocs, "the running cat", minWords, 0, 0, false, true, null, true, 0.0f, false, "{'type': 'cross_fields', 'prefix': 'true'" + minimum + '}');
+        }
+    }
+
+    @Test
+    public void testExpansionsDontDependOnOrderOfWords() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text) WITH allow_multi_column_bm25 = true");
+        createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'english'}");
+        createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+
+        // The english analyzer makes 'cat' of both words. Its best expansion is 'car' in the title and 'cap' in both columns.
+        String[][] rows = {
+            { "car", "filler" }, { "car", "filler" }, { "car", "filler" }, { "cap", "filler" },
+            { "filler", "cap" }, { "filler", "cap" }, { "filler", "cap" }, { "filler", "cap" }, { "filler", "bats" }
+        };
+        for (int k = 0; k < rows.length; k++)
+            execute("INSERT INTO %s (k, title, body) VALUES (?, ?, ?)", k, rows[k][0], rows[k][1]);
+
+        beforeAndAfterFlush(() -> {
+            for (String type : new String[]{ "best_fields", "most_fields" })
+            {
+                String query = "SELECT k, score() FROM %s ORDER BY (title ^ 2.0, body) BM25 OF ? LIMIT 20 WITH bm25_options = " +
+                               "{'operator': 'OR', 'type': '" + type + "', 'fuzziness': '1', 'max_expansions': '1'}";
+                UntypedResultSet results = execute(query, "cats cat");
+                assertThat(keysOf(results)).containsExactlyInAnyOrder(3, 4, 5, 6, 7, 8);
+                assertSameKeyScoreResults(execute(query, "cat cats"), results);
+            }
+        });
+    }
+
+    @Test
+    public void testPrefixWithDefaultsInIndexOptions() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text) WITH allow_multi_column_bm25 = true");
+        createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'case_sensitive': 'false'}");
+        createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'case_sensitive': 'FALSE', 'normalize': 'false'}");
+        execute("INSERT INTO %s (k, title, body) VALUES (1, 'abx', 'other')");
+        execute("INSERT INTO %s (k, title, body) VALUES (2, 'abx', 'other')");
+        execute("INSERT INTO %s (k, title, body) VALUES (3, 'aby', 'aby')");
+        execute("INSERT INTO %s (k, title, body) VALUES (4, 'other', 'aby')");
+
+        // The same analyzer on both columns gives one group of expansions, with 'aby' as the best one.
+        beforeAndAfterFlush(() -> assertRowsIgnoringOrder(execute("SELECT k FROM %s ORDER BY (title, body) BM25 OF 'ab' LIMIT 10 " +
+                                                                  "WITH bm25_options = {'prefix': 'true', 'max_expansions': '1'}"),
+                                                          row(3), row(4)));
+    }
+
+    @Test
+    public void testNonAsciiQueryOnAsciiAndTextColumns() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, code ascii, title text) WITH allow_multi_column_bm25 = true");
+        createIndex("CREATE CUSTOM INDEX ON %s(code) USING 'StorageAttachedIndex' WITH OPTIONS = {'case_sensitive': 'false'}");
+        createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'case_sensitive': 'false'}");
+        execute("INSERT INTO %s (k, code, title) VALUES (1, 'cafe', 'Café')");
+        execute("INSERT INTO %s (k, code, title) VALUES (2, 'cafe', 'cafe')");
+        execute("INSERT INTO %s (k, code, title) VALUES (3, 'cafe', 'cafés')");
+
+        beforeAndAfterFlush(() -> {
+            for (String columns : new String[]{ "(code, title)", "(title, code)" })
+            {
+                String query = "SELECT k FROM %s ORDER BY " + columns + " BM25 OF 'café' LIMIT 10";
+                assertRows(execute(query), row(1));
+                assertRowsIgnoringOrder(execute(query + " WITH bm25_options = {'prefix': 'true'}"), row(1), row(3));
+            }
+        });
+    }
+
+    private static TextPaths mixedPaths(String titleAnalyzer, String bodyAnalyzer)
+    {
+        return new TextPaths(List.of(new TextPaths.Definition("title", titleAnalyzer, null),
+                                     new TextPaths.Definition("body", bodyAnalyzer, null)));
+    }
+
+    private void assertMixedPatternParity(String titleAnalyzer, String bodyAnalyzer, String[][] rows, String[] queries) throws Throwable
+    {
+        TextPaths paths = mixedPaths(titleAnalyzer, bodyAnalyzer);
+        List<TextDocument> textDocs = buildJsonDocs(paths, new String[]{ "title", "body" }, rows);
+        for (int k = 0; k < rows.length; k++)
+            execute("INSERT INTO %s (k, title, body) VALUES (?, ?, ?)", k, rows[k][0], rows[k][1]);
+
+        beforeAndAfterFlush(() -> {
+            for (String query : queries)
+            {
+                for (Integer maxExpansions : new Integer[]{ null, 1, 2, 3 })
+                {
+                    String limit = maxExpansions == null ? "" : ", 'max_expansions': '" + maxExpansions + '\'';
+                    for (boolean hasPrefix : new boolean[]{ false, true })
+                    {
+                        String options = "{'operator': 'OR', 'fuzziness': 'AUTO', 'prefix': '" + hasPrefix + '\'' + limit;
+                        assertMultiPatternParity(paths, textDocs, query, 1, 2, 0, false, hasPrefix, maxExpansions, false, 0.0f, false, options + '}');
+                        assertMultiPatternParity(paths, textDocs, query, 1, 2, 0, false, hasPrefix, maxExpansions, false, 0.0f, true, options + ", 'type': 'best_fields'}");
+                        assertMultiPatternParity(paths, textDocs, query, 1, 2, 0, false, hasPrefix, maxExpansions, false, 1.0f, false, options + ", 'type': 'most_fields'}");
+                    }
+                }
+            }
+        });
+    }
+
+    @Test
+    public void testPrefixOnTruncatedValues() throws Throwable
+    {
+        try (WithProperties props = new WithProperties().set(CassandraRelevantProperties.SAI_LITERAL_PREFIX_BYTES, 32))
+        {
+            createTable("CREATE TABLE %s (k int PRIMARY KEY, v text)");
+            createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex' WITH OPTIONS = {'case_sensitive': 'false'}");
+
+            String cut = "abc" + "x".repeat(29);
+            String typed = cut + "yy";
+            execute("INSERT INTO %s (k, v) VALUES (1, ?)", typed + "one");
+            execute("INSERT INTO %s (k, v) VALUES (2, ?)", typed.toUpperCase() + "TWO THREE");
+            execute("INSERT INTO %s (k, v) VALUES (3, ?)", "abc" + "z".repeat(29));
+            execute("INSERT INTO %s (k, v) VALUES (4, 'abc')");
+            execute("INSERT INTO %s (k, v) VALUES (5, 'abd')");
+
+            String query = "SELECT k, score() FROM %s ORDER BY v BM25 OF ? LIMIT 10 WITH bm25_options = ";
+            beforeAndAfterFlush(() -> {
+                // A long value is as near as the 32 bytes that the index has of it.
+                UntypedResultSet all = execute(query + "{'prefix': 'true'}", "abc");
+                assertThat(keysOf(all)).containsExactlyInAnyOrder(1, 2, 3, 4);
+                assertThat(scoreOfKey(all, 1)).isEqualTo(scoreOfKey(all, 3));
+                assertThat(scoreOfKey(all, 2)).isEqualTo(scoreOfKey(all, 3));
+
+                assertThat(keysOf(execute(query + "{'prefix': 'true', 'max_expansions': '1'}", "abc"))).containsExactlyInAnyOrder(1, 2, 4);
+
+                assertThat(keysOf(execute(query + "{'prefix': 'true'}", typed))).containsExactlyInAnyOrder(1, 2);
+
+                // Without the prefix option the whole value has to match.
+                assertThat(keysOf(execute(query + "{'fuzziness': '1'}", cut))).isEmpty();
+                assertThat(keysOf(execute(query + "{'fuzziness': '1'}", typed + "one"))).containsExactly(1);
+            });
+        }
+    }
+
+    private void assertSinglePatternParity(TextPaths paths,
+                                           List<TextDocument> textDocs,
+                                           String queryText,
+                                           int minWords,
+                                           int maxEdits,
+                                           int prefixLength,
+                                           boolean areEditsExact,
+                                           boolean hasPrefix,
+                                           Integer maxExpansions,
+                                           String cqlOptions) throws Throwable
+    {
+        TextQuery.Options opts = new TextQuery.Options(minWords == 0, minWords == 0 ? null : words -> minWords,
+                                                       maxEdits, prefixLength, areEditsExact, hasPrefix, maxExpansions,
+                                                       false, 0.0f, false);
+        TextQuery tq = paths.query(queryText, Collections.singletonMap("body", 1.0f), opts);
+        TextStatistics stats = TextStatistics.of(tq, Collections.singletonList(new Texts.CountedWords(textDocs)), steps -> {});
+        TextScorer scorer = new TextScorer(RankedText.of(tq, stats, false));
+
+        List<ScoredDoc> expected = new ArrayList<>();
+        for (int k = 0; k < textDocs.size(); k++)
+        {
+            float score = scorer.score(textDocs.get(k));
+            if (!Float.isNaN(score))
+                expected.add(new ScoredDoc(k, score));
+        }
+        expected.sort(ScoredDoc.COMPARATOR);
+
+        UntypedResultSet actual = execute("SELECT k, score() FROM %s ORDER BY body BM25 OF ? LIMIT 50 WITH bm25_options = " + cqlOptions, queryText);
+        assertThat(actual.size()).as(queryText + " " + cqlOptions).isEqualTo(expected.size());
+        int rank = 0;
+        for (UntypedResultSet.Row row : actual)
+        {
+            ScoredDoc exp = expected.get(rank++);
+            assertThat(row.getInt("k")).as(queryText + " " + cqlOptions + " rank " + rank).isEqualTo(exp.k);
+            assertThat(Float.floatToIntBits(row.getFloat("score()")))
+                .as(queryText + " " + cqlOptions + " key " + exp.k)
+                .isEqualTo(Float.floatToIntBits(exp.score));
+        }
+    }
+
+    private void assertMultiPatternParity(TextPaths paths,
+                                          List<TextDocument> textDocs,
+                                          String queryText,
+                                          int minWords,
+                                          int maxEdits,
+                                          int prefixLength,
+                                          boolean areEditsExact,
+                                          boolean hasPrefix,
+                                          Integer maxExpansions,
+                                          boolean isCrossFields,
+                                          float shareOfOtherPaths,
+                                          boolean isOfOnePath,
+                                          String cqlOptions) throws Throwable
+    {
+        Map<String, Float> pathWeights = new LinkedHashMap<>();
+        pathWeights.put("title", 2.0f);
+        pathWeights.put("body", 1.0f);
+        TextQuery.Options opts = new TextQuery.Options(minWords == 0, minWords <= 1 ? null : words -> minWords,
+                                                       maxEdits, prefixLength, areEditsExact, hasPrefix, maxExpansions,
+                                                       isCrossFields, shareOfOtherPaths, isOfOnePath);
+        TextQuery tq = paths.query(queryText, pathWeights, opts);
+        TextStatistics stats = TextStatistics.of(tq, Collections.singletonList(new Texts.CountedWords(textDocs)), steps -> {});
+        TextScorer scorer = new TextScorer(RankedText.of(tq, stats, false));
+
+        List<ScoredDoc> expected = new ArrayList<>();
+        for (int k = 0; k < textDocs.size(); k++)
+        {
+            float score = scorer.score(textDocs.get(k));
+            if (!Float.isNaN(score))
+                expected.add(new ScoredDoc(k, score));
+        }
+        expected.sort(ScoredDoc.COMPARATOR);
+
+        UntypedResultSet actual = execute("SELECT k, score() FROM %s ORDER BY (title ^ 2.0, body ^ 1.0) BM25 OF ? LIMIT 50 WITH bm25_options = " + cqlOptions, queryText);
+        assertThat(actual.size()).as(queryText + " " + cqlOptions).isEqualTo(expected.size());
+        int rank = 0;
+        for (UntypedResultSet.Row row : actual)
+        {
+            ScoredDoc exp = expected.get(rank++);
+            assertThat(row.getInt("k")).as(queryText + " " + cqlOptions + " rank " + rank).isEqualTo(exp.k);
+            assertThat(Float.floatToIntBits(row.getFloat("score()")))
+                .as(queryText + " " + cqlOptions + " key " + exp.k)
+                .isEqualTo(Float.floatToIntBits(exp.score));
+        }
+    }
+
+    private static float scoreOfKey(UntypedResultSet rs, int targetKey)
+    {
+        for (UntypedResultSet.Row r : rs)
+        {
+            if (r.getInt("k") == targetKey)
+                return r.getFloat("score()");
+        }
+        throw new AssertionError("Key " + targetKey + " not found in result set");
     }
 
     private static List<String> pkCkRows(UntypedResultSet rs)

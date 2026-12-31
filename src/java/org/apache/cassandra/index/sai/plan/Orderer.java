@@ -45,6 +45,7 @@ import org.apache.cassandra.db.marshal.RedactionUtil;
 import org.apache.cassandra.index.SecondaryIndexManager;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
+import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.vector.VectorCompression;
 import org.apache.cassandra.index.sai.geo.GeoOrder;
 import org.apache.cassandra.index.sai.geo.GeoPredicate;
@@ -334,6 +335,29 @@ public class Orderer
         return bm25Contexts != null;
     }
 
+    /**
+     * @return whether this is a BM25 query with fuzziness or prefix
+     */
+    public boolean isPatternBM25()
+    {
+        return isBM25() && bm25Options.hasPatternOptions();
+    }
+
+    public boolean usesMultiColumnBM25Engine()
+    {
+        return isMultiColumnBM25() || isPatternBM25();
+    }
+
+    /**
+     * @return the earliest version that an index needs for a BM25 query with these options
+     */
+    public static Version minimumBM25Version(BM25Options options, boolean isMultiColumn)
+    {
+        if (options.hasPatternOptions())
+            return Version.JA;
+        return isMultiColumn ? Version.ED : Version.BM25_EARLIEST;
+    }
+
     public List<IndexContext> bm25Contexts()
     {
         return bm25Contexts != null ? bm25Contexts : Collections.singletonList(context);
@@ -343,14 +367,15 @@ public class Orderer
     {
         if (multiColumnBM25Query != null)
             return multiColumnBM25Query;
-        MultiColumnBM25Query analyzed = MultiColumnBM25Query.analyze(bm25Contexts, bm25Weights, term, bm25Options);
+        float[] weights = bm25Weights != null ? bm25Weights : new float[]{ 1.0f };
+        MultiColumnBM25Query analyzed = MultiColumnBM25Query.analyze(bm25Contexts(), weights, term, bm25Options);
         multiColumnBM25Query = analyzed;
         return analyzed;
     }
 
     public int queryTermCount()
     {
-        return isMultiColumnBM25() ? getMultiColumnBM25Query().wordCount() : getQueryTerms().size();
+        return usesMultiColumnBM25Engine() ? getMultiColumnBM25Query().wordCount() : getQueryTerms().size();
     }
 
     @Nullable
@@ -494,8 +519,8 @@ public class Orderer
 
     public int minimumShouldMatch()
     {
-        return isMultiColumnBM25() ? getMultiColumnBM25Query().minimumShouldMatch()
-                                   : bm25Options.minimumShouldMatch(getQueryTerms().size());
+        return usesMultiColumnBM25Engine() ? getMultiColumnBM25Query().minimumShouldMatch()
+                                           : bm25Options.minimumShouldMatch(getQueryTerms().size());
     }
 
     public List<ByteBuffer> getQueryTerms()

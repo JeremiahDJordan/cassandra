@@ -219,9 +219,8 @@ public final class RankedText
         {
             if (isItself(term))
                 return weights[i];
-            double typed = word.characters(word.terms().get(0));
-            double found = word.characters(term);
-            double near = word.pattern().isPrefix() ? typed / found : 1 - word.pattern().distance(term) / Math.min(typed, found);
+            boolean isPrefix = word.pattern().isPrefix();
+            double near = near(isPrefix, word.characters(word.terms().get(0)), word.characters(term), isPrefix ? 0 : word.pattern().distance(term));
             return (float) (otherWeights[i] * near);
         }
 
@@ -473,12 +472,12 @@ public final class RankedText
                 others.add(expansion.word);
         }
         others.sort(Arrays::compareUnsigned);
-        boolean isUsual = found.count > 0 && MUCH_RARER * found.count >= found.most;
+        boolean isUsual = isUsual(found.count, found.most);
         float[] otherWeights = new float[size];
         for (int i = 0; i < size; i++)
         {
             long most = query.isCrossFields() ? found.most : found.mosts[places[i]];
-            otherWeights[i] = (float) (idf(most, documents[places[i]]) * query.weight(places[i]) * (isUsual ? BESIDE_THE_WORD : 1));
+            otherWeights[i] = otherWeight(most, documents[places[i]], query.weight(places[i]), isUsual);
         }
         return new Word(word, pathsOf, fields, weights, otherWeights, found.isChosen ? others : null, null);
     }
@@ -492,6 +491,33 @@ public final class RankedText
     public static float wordWeight(long count, long documents, float fieldWeight)
     {
         return (float) (idf(count, documents) * fieldWeight);
+    }
+
+    /**
+     * @param count of the word itself, at the path that has the most
+     * @param most of the word and all terms that stand for it, at the path that has the most
+     */
+    public static boolean isUsual(long count, long most)
+    {
+        return count > 0 && MUCH_RARER * count >= most;
+    }
+
+    /**
+     * @return what a term that stands for a word weighs if it is as near as the word itself
+     */
+    public static float otherWeight(long most, long documents, float fieldWeight, boolean isUsual)
+    {
+        return (float) (idf(most, documents) * fieldWeight * (isUsual ? BESIDE_THE_WORD : 1));
+    }
+
+    /**
+     * @param typed the characters of the word
+     * @param found those of the term that stands for it
+     * @param distance the edits between them, not used for the start of a word
+     */
+    public static double near(boolean isPrefix, double typed, double found, int distance)
+    {
+        return isPrefix ? typed / found : 1 - distance / Math.min(typed, found);
     }
 
     private static long largest(long[] counts)
@@ -795,7 +821,7 @@ public final class RankedText
         return characters;
     }
 
-    static int characters(ByteBuffer utf8)
+    public static int characters(ByteBuffer utf8)
     {
         int characters = 0;
         for (int i = utf8.position(); i < utf8.limit(); i++)

@@ -1034,6 +1034,9 @@ public final class V10UpperTrie
      * trie node level and collecting every leaf block relative offset in {@code [lower, upper]}
      * that can contain an accepted term in ascending offset order. Also writes the resolved
      * {@code startRel} and {@code endRel} boundary offsets into {@code out.startRel} and {@code out.endRel}.
+     *
+     * @param isBounded whether to stop after {@link BlockOffsetCollector#MAX_OFFSETS} offsets and set
+     *                  {@code out.fallbackSequential} for a caller that reads the blocks after them one by one
      */
     static void collectAutomatonBlocks(FileHandle termsFile,
                                        long trieRoot,
@@ -1043,6 +1046,7 @@ public final class V10UpperTrie
                                        @Nullable byte[] upper,
                                        DfaLiveTable table,
                                        @Nullable QueryContext context,
+                                       boolean isBounded,
                                        BlockOffsetCollector out) throws IOException
     {
         out.reset();
@@ -1050,7 +1054,7 @@ public final class V10UpperTrie
             return;
         try (AutomatonWalker walker = new AutomatonWalker(termsFile.instantiateRebufferer(null, ReadPattern.RANDOM),
                                                           trieRoot, lastBlockRel, blocksSpan,
-                                                          lower, upper, table, context, out, termsFile.path()))
+                                                          lower, upper, table, context, isBounded, out, termsFile.path()))
         {
             walker.collect();
         }
@@ -1067,6 +1071,7 @@ public final class V10UpperTrie
         private final DfaLiveTable table;
         @Nullable
         private final QueryContext context;
+        private final boolean isBounded;
         private final BlockOffsetCollector out;
         private final String filePath;
 
@@ -1083,6 +1088,7 @@ public final class V10UpperTrie
                         @Nullable byte[] upper,
                         DfaLiveTable table,
                         @Nullable QueryContext context,
+                        boolean isBounded,
                         BlockOffsetCollector out,
                         String filePath)
         {
@@ -1093,6 +1099,7 @@ public final class V10UpperTrie
             this.upper = upper;
             this.table = table;
             this.context = context;
+            this.isBounded = isBounded;
             this.out = out;
             this.filePath = filePath;
         }
@@ -1375,6 +1382,11 @@ public final class V10UpperTrie
                 return;
             lastEmitted = rel;
             out.add(rel);
+            if (isBounded && out.count >= BlockOffsetCollector.MAX_OFFSETS && rel < maxRel)
+            {
+                out.fallbackSequential = true;
+                stopped = true;
+            }
         }
 
         private long readCurrentRelOffset() throws CorruptIndexException

@@ -59,7 +59,7 @@ public final class TextQuery
     public static final int MAX_EXPANSIONS = 1000;
     /** Of a ranked search, which has a list of rows open for each word that it searches for at each path. */
     public static final int MAX_LISTS = 8000;
-    private static final int MAX_EXPANSIONS_OF_FUZZY = 200;
+    public static final int MAX_EXPANSIONS_OF_FUZZY = 200;
     private static final int DEFAULT_EXPANSIONS_OF_FUZZY = 50;
     /** The start of a word matches many more words than one with typing errors. */
     private static final int DEFAULT_EXPANSIONS_OF_PREFIX = 200;
@@ -324,8 +324,6 @@ public final class TextQuery
         }
 
         /**
-         * A word with a digit, as a part number, is another one after an edit.
-         *
          * @param isLast whether somebody may still be typing it
          */
         static Word of(List<byte[]> terms, Options options, boolean isLast, long places)
@@ -333,13 +331,9 @@ public final class TextQuery
             Kind kind = Kind.EXACT;
             if (terms.size() == 1)
             {
-                String word = new String(terms.get(0), StandardCharsets.UTF_8);
-                boolean hasDigit = false;
-                for (int i = 0; i < word.length(); i += Character.charCount(word.codePointAt(i)))
-                    hasDigit |= Character.isDigit(word.codePointAt(i));
                 if (options.hasPrefix && isLast)
                     kind = Kind.PREFIX;
-                else if (options.maxEdits > 0 && !hasDigit && word.codePointCount(0, word.length()) <= StringPattern.MAX_WORD_CHARACTERS)
+                else if (options.maxEdits > 0 && canHaveEdits(new String(terms.get(0), StandardCharsets.UTF_8)))
                     kind = options.areEditsExact ? Kind.FUZZY_WITH_EXACT_EDITS : Kind.FUZZY;
             }
             return new Word(terms, NO_KEY, kind, options.maxEdits, options.prefixLength, places, false);
@@ -614,12 +608,39 @@ public final class TextQuery
             ofTerms += word.kind == Kind.EXACT ? (long) word.terms.size() * Long.bitCount(word.places) : 0;
             ofPatterns += word.kind == Kind.EXACT ? 0 : (long) defaultExpansions(word) * Long.bitCount(word.places);
         }
-        shareOfDefaults = Math.min(1, Math.max(0, MAX_LISTS / listsOfTerm(isAll || minWords > 1, shareOfOtherPaths) - ofTerms) / (double) Math.max(1, ofPatterns));
+        shareOfDefaults = shareOfDefaults(listsOfTerm(isAll || minWords > 1, shareOfOtherPaths), ofTerms, ofPatterns);
     }
 
     private static int defaultExpansions(Word word)
     {
-        return word.kind == Kind.PREFIX ? DEFAULT_EXPANSIONS_OF_PREFIX : DEFAULT_EXPANSIONS_OF_FUZZY;
+        return defaultExpansions(word.kind == Kind.PREFIX);
+    }
+
+    public static int defaultExpansions(boolean isPrefix)
+    {
+        return isPrefix ? DEFAULT_EXPANSIONS_OF_PREFIX : DEFAULT_EXPANSIONS_OF_FUZZY;
+    }
+
+    /**
+     * @param ofTerms the lists of all words without a pattern
+     * @param ofPatterns those of the others, with the default number of expansions for each
+     */
+    public static double shareOfDefaults(int listsOfTerm, long ofTerms, long ofPatterns)
+    {
+        return Math.min(1, Math.max(0, MAX_LISTS / listsOfTerm - ofTerms) / (double) Math.max(1, ofPatterns));
+    }
+
+    /**
+     * A word with a digit, as a part number, is another one after an edit.
+     */
+    public static boolean canHaveEdits(String word)
+    {
+        for (int i = 0; i < word.length(); i += Character.charCount(word.codePointAt(i)))
+        {
+            if (Character.isDigit(word.codePointAt(i)))
+                return false;
+        }
+        return word.codePointCount(0, word.length()) <= StringPattern.MAX_WORD_CHARACTERS;
     }
 
     /**
@@ -737,7 +758,7 @@ public final class TextQuery
      * @return how often the rows of a term are read: for the best path of the word and for the share of its own one. If all paths count in full, only a search that
      * counts the words of a document needs the best one too
      */
-    static int listsOfTerm(boolean countsWords, float shareOfOtherPaths)
+    public static int listsOfTerm(boolean countsWords, float shareOfOtherPaths)
     {
         return shareOfOtherPaths > 0 && (shareOfOtherPaths < 1 || countsWords) ? 2 : 1;
     }
@@ -748,9 +769,17 @@ public final class TextQuery
      */
     public int maxExpansions(Word word)
     {
+        return maxExpansions(word.kind == Kind.PREFIX, maxExpansions, shareOfDefaults);
+    }
+
+    /**
+     * @param maxExpansions 0 for the default
+     */
+    public static int maxExpansions(boolean isPrefix, int maxExpansions, double shareOfDefaults)
+    {
         if (maxExpansions == 0)
-            return Math.max(1, (int) (defaultExpansions(word) * shareOfDefaults));
-        return word.kind == Kind.PREFIX ? maxExpansions : Math.min(maxExpansions, MAX_EXPANSIONS_OF_FUZZY);
+            return Math.max(1, (int) (defaultExpansions(isPrefix) * shareOfDefaults));
+        return isPrefix ? maxExpansions : Math.min(maxExpansions, MAX_EXPANSIONS_OF_FUZZY);
     }
 
     /**

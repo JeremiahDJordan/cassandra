@@ -259,4 +259,73 @@ public class MultiColumnBM25DistributedTest extends TestBaseImpl
         cluster.forEach(n -> n.flush(KS_RF3));
         verify.run();
     }
+
+    @Test
+    public void testSingleAndMultiColumnFuzzyAndPrefixAcrossNodes()
+    {
+        // Single-column table without allow_multi_column_bm25 = true (default false) at RF=1 so remote reads occur.
+        String singleTbl = KS_RF1 + ".t_single_" + seq.getAndIncrement();
+        cluster.schemaChange("CREATE TABLE " + singleTbl + " (k int PRIMARY KEY, body text)");
+        cluster.schemaChange("CREATE CUSTOM INDEX ON " + singleTbl + "(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+        SAIUtil.waitForIndexQueryableOnFirstNode(cluster, KS_RF1);
+
+        cluster.coordinator(1).execute("INSERT INTO " + singleTbl + " (k, body) VALUES (1, 'cassandra search')", ConsistencyLevel.ALL);
+        cluster.coordinator(1).execute("INSERT INTO " + singleTbl + " (k, body) VALUES (2, 'cassndra engine')", ConsistencyLevel.ALL);
+        cluster.coordinator(1).execute("INSERT INTO " + singleTbl + " (k, body) VALUES (3, 'cassiopeia star')", ConsistencyLevel.ALL);
+        cluster.coordinator(1).execute("INSERT INTO " + singleTbl + " (k, body) VALUES (4, 'searching database')", ConsistencyLevel.ALL);
+        for (int k = 10; k < 25; k++)
+            cluster.coordinator(1).execute("INSERT INTO " + singleTbl + " (k, body) VALUES (?, 'unrelated filler text')", ConsistencyLevel.ALL, k);
+
+        // Multi-column table at RF=3.
+        String multiTbl = createTable(KS_RF3);
+        cluster.coordinator(1).execute("INSERT INTO " + multiTbl + " (k, title, body, cat) VALUES (1, 'cassandra', 'search engine', 1)", ConsistencyLevel.QUORUM);
+        cluster.coordinator(1).execute("INSERT INTO " + multiTbl + " (k, title, body, cat) VALUES (2, 'cassndra', 'searching guide', 1)", ConsistencyLevel.QUORUM);
+        cluster.coordinator(1).execute("INSERT INTO " + multiTbl + " (k, title, body, cat) VALUES (3, null, 'cassiopeia search', 1)", ConsistencyLevel.QUORUM);
+        for (int k = 10; k < 25; k++)
+            cluster.coordinator(1).execute("INSERT INTO " + multiTbl + " (k, title, body, cat) VALUES (?, 'other', 'noise text', 2)", ConsistencyLevel.QUORUM, k);
+
+        Runnable verify = () -> {
+            for (int node = 1; node <= NUM_NODES; node++)
+            {
+                // Single-column fuzzy AUTO with prefix_length and score() projection.
+                Object[][] singleFuzzy = cluster.coordinator(node).execute(
+                    "SELECT k, score() FROM " + singleTbl + " ORDER BY body BM25 OF 'cassandra' LIMIT 10 " +
+                    "WITH bm25_options = {'fuzziness': 'AUTO', 'prefix_length': '2', 'max_expansions': '20'}",
+                    ConsistencyLevel.ALL);
+                assertThat(singleFuzzy).hasNumberOfRows(2);
+                assertThat((Integer) singleFuzzy[0][0]).isEqualTo(1);
+                assertThat((Integer) singleFuzzy[1][0]).isEqualTo(2);
+                assertThat((Float) singleFuzzy[0][1]).isGreaterThan((Float) singleFuzzy[1][1]).isGreaterThan(0.0f);
+
+                // Single-column prefix matching 'cass*' -> keys 1, 2, 3.
+                Object[][] singlePrefix = cluster.coordinator(node).execute(
+                    "SELECT k, score() FROM " + singleTbl + " ORDER BY body BM25 OF 'cass' LIMIT 10 " +
+                    "WITH bm25_options = {'prefix': 'true', 'max_expansions': '50'}",
+                    ConsistencyLevel.ALL);
+                assertThat(singlePrefix).hasNumberOfRows(3);
+                float prev = Float.POSITIVE_INFINITY;
+                for (Object[] r : singlePrefix)
+                {
+                    float s = (Float) r[1];
+                    assertThat(s).isGreaterThan(0.0f).isLessThanOrEqualTo(prev);
+                    prev = s;
+                }
+
+                // Multi-column combined fuzziness + prefix: 'casandra' (fuzzy) + 'search' (prefix).
+                Object[][] multiCombined = cluster.coordinator(node).execute(
+                    "SELECT k, score() FROM " + multiTbl + " ORDER BY (title ^ 2.0, body ^ 1.0) BM25 OF 'casandra search' LIMIT 10 " +
+                    "WITH bm25_options = {'fuzziness': 'AUTO', 'prefix_length': '1', 'prefix': 'true', 'max_expansions': '50'}",
+                    ConsistencyLevel.QUORUM);
+                assertThat(multiCombined).hasNumberOfRows(2);
+                assertThat((Integer) multiCombined[0][0]).isEqualTo(1);
+                assertThat((Integer) multiCombined[1][0]).isEqualTo(2);
+                assertThat((Float) multiCombined[0][1]).isGreaterThan((Float) multiCombined[1][1]).isGreaterThan(0.0f);
+            }
+        };
+
+        verify.run();
+        cluster.forEach(n -> n.flush(KS_RF1));
+        cluster.forEach(n -> n.flush(KS_RF3));
+        verify.run();
+    }
 }

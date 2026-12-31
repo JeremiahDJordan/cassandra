@@ -1673,7 +1673,7 @@ abstract public class Plan
         {
             if (ordering.isBM25())
             {
-                if (ordering.isMultiColumnBM25() || ordering.minimumShouldMatch() < ordering.queryTermCount())
+                if (ordering.usesMultiColumnBM25Engine() || ordering.minimumShouldMatch() < ordering.queryTermCount())
                 {
                     double bm25Selectivity = factory.costEstimator.estimateBM25Selectivity(ordering);
                     if (sourceMatchesQueryTerm())
@@ -1725,7 +1725,7 @@ abstract public class Plan
 
         private boolean isSingleColumnBm25QueryTermScan(Plan node)
         {
-            if (!(node instanceof IndexScan))
+            if (ordering.usesMultiColumnBM25Engine() || !(node instanceof IndexScan))
                 return false;
             IndexScan scan = (IndexScan) node;
             String indexName = ordering.getIndexName();
@@ -1775,6 +1775,8 @@ abstract public class Plan
 
         private boolean sourceMatchesQueryTerm()
         {
+            if (ordering.isPatternBM25())
+                return false;
             if (ordering.isMultiColumnBM25())
             {
                 MultiColumnBM25Query query = ordering.getMultiColumnBM25Query();
@@ -2010,7 +2012,7 @@ abstract public class Plan
         @Override
         protected void visitIndexes(Consumer<IndexContext> consumer)
         {
-            if (ordering.isMultiColumnBM25())
+            if (ordering.usesMultiColumnBM25Engine())
                 ordering.bm25Contexts().forEach(consumer);
         }
 
@@ -2737,7 +2739,7 @@ abstract public class Plan
 
         private static boolean matchesSingleBm25QueryTerm(IndexScan indexScan, Orderer ordering)
         {
-            if (ordering.isMultiColumnBM25() || indexScan.predicate == null || indexScan.predicate.phrase() != null)
+            if (ordering.usesMultiColumnBM25Engine() || indexScan.predicate == null || indexScan.predicate.phrase() != null)
                 return false;
             Expression.Op op = indexScan.predicate.getOp();
             if ((op != Expression.Op.MATCH && op != Expression.Op.EQ)

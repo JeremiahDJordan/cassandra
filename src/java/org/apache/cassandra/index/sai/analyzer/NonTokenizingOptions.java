@@ -20,6 +20,7 @@ package org.apache.cassandra.index.sai.analyzer;
 
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Objects;
 
 import com.google.common.base.Strings;
 
@@ -66,6 +67,23 @@ public class NonTokenizingOptions
     void setNormalized(boolean normalized)
     {
         this.normalized = normalized;
+    }
+
+    @Override
+    public boolean equals(Object o)
+    {
+        if (this == o)
+            return true;
+        if (!(o instanceof NonTokenizingOptions))
+            return false;
+        NonTokenizingOptions other = (NonTokenizingOptions) o;
+        return caseSensitive == other.caseSensitive && normalized == other.normalized && ascii == other.ascii;
+    }
+
+    @Override
+    public int hashCode()
+    {
+        return Objects.hash(caseSensitive, normalized, ascii);
     }
 
     public static class OptionsBuilder

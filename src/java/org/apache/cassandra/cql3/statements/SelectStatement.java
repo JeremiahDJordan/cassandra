@@ -117,6 +117,7 @@ import org.apache.cassandra.db.Slice;
 import org.apache.cassandra.db.Slices;
 import org.apache.cassandra.db.aggregation.AggregationSpecification;
 import org.apache.cassandra.db.aggregation.GroupMaker;
+import org.apache.cassandra.db.filter.BM25Options;
 import org.apache.cassandra.db.filter.ClusteringIndexFilter;
 import org.apache.cassandra.db.filter.ClusteringIndexNamesFilter;
 import org.apache.cassandra.db.filter.ClusteringIndexSliceFilter;
@@ -227,6 +228,9 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
 
     public static final String FACET_BY_DISJUNCTIVE_BM25_ERROR = "FACET BY is not supported with the operator OR or a minimum_should_match in " +
                                                                  "bm25_options, as its facets only count the rows with all the terms.";
+
+    public static final String FACET_BY_PATTERN_BM25_ERROR = "FACET BY is not supported with fuzziness or prefix in " +
+                                                             "bm25_options, as its facets only count the rows with the exact terms.";
 
     public static final String FACET_BY_MULTI_COLUMN_BM25_ERROR = "FACET BY is not supported with multi-column BM25 ordering";
 
@@ -2725,7 +2729,9 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
             checkFalse(parameters.isDistinct, "FACET BY is not supported with SELECT DISTINCT");
             checkTrue(parameters.groups.isEmpty(), "FACET BY is not supported with GROUP BY");
 
-            checkFalse(options.parseBM25Options().isDisjunctive(), FACET_BY_DISJUNCTIVE_BM25_ERROR);
+            BM25Options bm25Options = options.parseBM25Options();
+            checkFalse(bm25Options.isDisjunctive(), FACET_BY_DISJUNCTIVE_BM25_ERROR);
+            checkFalse(bm25Options.hasPatternOptions(), FACET_BY_PATTERN_BM25_ERROR);
 
             WhereClause where = whereClause;
             for (Ordering.Raw ordering : parameters.orderings)
