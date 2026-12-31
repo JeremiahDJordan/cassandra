@@ -55,6 +55,7 @@ import org.apache.cassandra.index.sai.iterators.KeyRangeConcatIterator;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIntersectionIterator;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
 import org.apache.cassandra.index.sai.iterators.KeyRangeLazyIterator;
+import org.apache.cassandra.index.sai.iterators.KeyRangeUnionIterator;
 import org.apache.cassandra.index.sai.memory.MemoryIndex.PkWithFrequency;
 import org.apache.cassandra.index.sai.plan.Expression;
 import org.apache.cassandra.index.sai.plan.Orderer;
@@ -487,7 +488,9 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
                 termIterators.add(iterator);
             }
             // The cell read checks the timeout and counts distinct terms even for stale postings.
-            KeyRangeIterator candidates = KeyRangeIntersectionIterator.builder(termIterators).withTimeoutChecks(queryContext).build();
+            KeyRangeIterator candidates = orderer.isDisjunctiveBM25()
+                                          ? KeyRangeUnionIterator.build(termIterators)
+                                          : KeyRangeIntersectionIterator.builder(termIterators).withTimeoutChecks(queryContext).build();
             try
             {
                 // the scores hold the keys, not the iterator

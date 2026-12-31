@@ -284,12 +284,13 @@ public class InvertedIndexSearcher extends IndexSearcher
         Map<ByteBuffer, PostingList> postingLists = new LinkedHashMap<>(queryTerms.size() * 2);
         try
         {
+            boolean isDisjunctive = orderer.isDisjunctiveBM25();
             // find documents that match each term
             for (int i = 0; i < queryTerms.size(); i++)
             {
                 ByteBuffer term = queryTerms.get(i);
                 PostingList postings = termLookup.lookup(term, listener);
-                if (earlyExitOnMiss && (postings == null || postings.isEmpty()))
+                if (earlyExitOnMiss && !isDisjunctive && (postings == null || postings.isEmpty()))
                 {
                     FileUtils.closeQuietly(postings);
                     return CloseableIterator.emptyIterator();
@@ -390,8 +391,16 @@ public class InvertedIndexSearcher extends IndexSearcher
                     termSlots.put(entry.getKey(), Integer.valueOf(slot));
                     orderedLists[slot++] = entry.getValue();
                 }
-                IntersectingPostingList merged = IntersectingPostingList.intersect(postingLists, queryContext);
-                documents = multiTermDocumentsIterator(merged, termSlots, orderedLists, pkm, rowIdOffset, docLengthsReader, queryContext);
+                if (orderer.isDisjunctiveBM25())
+                {
+                    documents = unionDocumentsIterator(orderer, termSlots, orderedLists, pkm,
+                                                       rowIdOffset, docLengthsReader, queryContext);
+                }
+                else
+                {
+                    IntersectingPostingList merged = IntersectingPostingList.intersect(postingLists, queryContext);
+                    documents = multiTermDocumentsIterator(merged, termSlots, orderedLists, pkm, rowIdOffset, docLengthsReader, queryContext);
+                }
             }
 
             CloseableIterator<PrimaryKeyWithSortKey> scores = BM25Utils.computeScores(queryContext,
@@ -437,6 +446,55 @@ public class InvertedIndexSearcher extends IndexSearcher
                     int freq = postings.frequency();
                     int docLength = docLengthsReader.get(rowId);
                     return new SingleTermDocTF(pkm, segmentRowIdOffset + rowId, docLength, term, freq);
+                }
+                catch (IOException e)
+                {
+                    throw new UncheckedIOException(e);
+                }
+            }
+        };
+    }
+
+    private static Iterator<BM25Utils.DocTF> unionDocumentsIterator(Orderer orderer,
+                                                                    Map<ByteBuffer, Integer> termSlots,
+                                                                    PostingList[] lists,
+                                                                    PrimaryKeyMap pkm,
+                                                                    long segmentRowIdOffset,
+                                                                    DocLengthsReader docLengthsReader,
+                                                                    QueryContext queryContext) throws IOException
+    {
+        int[] rows = new int[lists.length];
+        for (int i = 0; i < lists.length; i++)
+            rows[i] = lists[i].nextPosting();
+
+        return new AbstractIterator<BM25Utils.DocTF>()
+        {
+            @Override
+            protected BM25Utils.DocTF computeNext()
+            {
+                try
+                {
+                    while (true)
+                    {
+                        queryContext.checkpoint();
+                        int rowId = PostingList.END_OF_STREAM;
+                        for (int row : rows)
+                            rowId = Math.min(rowId, row);
+                        if (rowId == PostingList.END_OF_STREAM)
+                            return endOfData();
+
+                        int[] frequencies = new int[lists.length];
+                        for (int i = 0; i < lists.length; i++)
+                        {
+                            if (rows[i] != rowId)
+                                continue;
+                            frequencies[i] = lists[i].frequency();
+                            rows[i] = lists[i].nextPosting();
+                        }
+                        BM25Utils.DocTF document = new IndexedDocTF(pkm, segmentRowIdOffset + rowId, docLengthsReader.get(rowId), termSlots, frequencies);
+                        if (orderer.matches(document))
+                            return document;
+                    }
                 }
                 catch (IOException e)
                 {

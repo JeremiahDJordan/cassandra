@@ -64,6 +64,7 @@ import org.apache.cassandra.index.sai.iterators.KeyRangeConcatIterator;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIntersectionIterator;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
 import org.apache.cassandra.index.sai.iterators.KeyRangeLazyIterator;
+import org.apache.cassandra.index.sai.iterators.KeyRangeUnionIterator;
 import org.apache.cassandra.index.sai.memory.MemoryIndex.PkWithFrequency;
 import org.apache.cassandra.index.sai.plan.Expression;
 import org.apache.cassandra.index.sai.plan.Orderer;
@@ -704,14 +705,15 @@ public final class CompactTextMemtableIndex extends AbstractMemtableIndex
         List<ByteBuffer> queryTerms = orderer.getQueryTerms();
         if (queryTerms.isEmpty())
             return 0L;
-        long cost = Long.MAX_VALUE;
+        boolean isConjunction = !orderer.isDisjunctiveBM25();
+        long cost = isConjunction ? Long.MAX_VALUE : 0L;
         for (int i = 0; i < queryTerms.size(); i++)
         {
             byte[] termBytes = ByteBufferUtil.getArray(queryTerms.get(i));
             long termRows = 0L;
             for (int p = startPart; p <= endPart; p++)
                 termRows += parts[p].rawPostingCount(termBytes);
-            cost = Math.min(cost, termRows);
+            cost = isConjunction ? Math.min(cost, termRows) : cost + termRows;
         }
         return cost;
     }
@@ -727,7 +729,9 @@ public final class CompactTextMemtableIndex extends AbstractMemtableIndex
             Expression expr = new Expression(indexContext).add(Operator.ANALYZER_MATCHES, queryTerms.get(i));
             termIterators.add(search(queryContext, expr, keyRange));
         }
-        KeyRangeIterator candidates = KeyRangeIntersectionIterator.builder(termIterators).withTimeoutChecks(queryContext).build();
+        KeyRangeIterator candidates = orderer.isDisjunctiveBM25()
+                                      ? KeyRangeUnionIterator.build(termIterators)
+                                      : KeyRangeIntersectionIterator.builder(termIterators).withTimeoutChecks(queryContext).build();
         try
         {
             return orderByBm25FromCells(queryContext, candidates, orderer);
@@ -786,11 +790,14 @@ public final class CompactTextMemtableIndex extends AbstractMemtableIndex
         for (int i = 0; i < queryTerms.size(); i++)
             queryTermBytes[i] = ByteBufferUtil.getArray(queryTerms.get(i));
 
+        boolean isDisjunctive = orderer.isDisjunctiveBM25();
         List<BM25Utils.DocTF> docs = new ArrayList<>();
         for (int p = startPart; p <= endPart; p++)
         {
             forEachPartRowMatch(p, partVisibleRows(p), queryContext, queryTermBytes, orderer.minimumTerms(), keyRange, sortedAllowedKeys, (pk, tfs, docLength) -> {
-                docs.add(new IndexedDocTF(pk, docLength, queryTerms, tfs));
+                BM25Utils.DocTF document = new IndexedDocTF(pk, docLength, queryTerms, tfs);
+                if (!isDisjunctive || orderer.matches(document))
+                    docs.add(document);
             });
         }
 
