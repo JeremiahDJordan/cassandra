@@ -32,7 +32,7 @@ import org.apache.cassandra.sensors.Type;
 import org.apache.cassandra.tracing.Tracing;
 
 /**
- * Checks that this node is ready for a request that reads a table, and tells the coordinator what the read has used.
+ * The read of a table for a coordinator that is another node or this one, which gets the answer with what the read has used.
  */
 public final class ReplicaRead
 {
@@ -49,6 +49,8 @@ public final class ReplicaRead
 
     /**
      * To be called in the thread that reads, or that hands its {@link org.apache.cassandra.concurrent.ExecutorLocals} to it.
+     * The {@link MessageParams} aren't among those. A thread that reads for this one resets its own first, and gives them
+     * back with what it has read.
      */
     public static ReplicaRead start(Message<?> request, TableMetadata metadata)
     {
