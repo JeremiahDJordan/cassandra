@@ -406,6 +406,40 @@ public class FilterThenSortBoundsTest extends SAITester
     }
 
     @Test
+    public void testOrderedScanWithSeveralConditions()
+    {
+        CassandraRelevantProperties.SAI_SORT_THEN_FILTER_FALLBACK.setBoolean(false);
+        String rIndex = insertCorrelatedRows();
+        String query = "SELECT spread FROM %s WHERE r < 1500 AND r2 < 1500 ORDER BY spread LIMIT 5";
+        Object[][] rows = { row(0), row(2), row(3), row(6), row(7) };
+        assertSwitch(false, query, rows);
+
+        // each condition alone matches more rows than the planner expects of both
+        CassandraRelevantProperties.SAI_SORT_THEN_FILTER_FALLBACK.setBoolean(true);
+        assertSwitch(true, query, rows);
+        assertSwitch(false, query + " WITH included_indexes = {" + rIndex + '}', rows);
+        // the ordered scan reads the keys of the whole index
+        assertSwitch(false, "SELECT spread FROM %s WHERE pk = 0 AND r < 1500 AND r2 < 1500 ORDER BY spread LIMIT 5", rows);
+
+        // the planner expects 800 of the 100 matching keys, so the ordered scan could not fall back
+        CassandraRelevantProperties.SAI_MAX_FILTER_THEN_SORT_KEYS.setInt(700);
+        assertSwitch(false, "SELECT r FROM %s WHERE r < 1500 AND r2 >= 1400 ORDER BY last LIMIT 2", row(1499), row(1498));
+    }
+
+    @Test
+    public void testFallBackThatExceedsTheCap() throws Throwable
+    {
+        CassandraRelevantProperties.SAI_SORT_THEN_FILTER_FALLBACK.setBoolean(true);
+        insertCorrelatedRows();
+        Injections.Counter rowReads = countOrderedRowReads();
+
+        // the planner expects 120 of the 600 matching keys, so the filter-then-sort goes back to the ordered scan
+        CassandraRelevantProperties.SAI_MAX_FILTER_THEN_SORT_KEYS.setInt(200);
+        assertSwitch(true, "SELECT r FROM %s WHERE r < 600 AND r2 < 600 ORDER BY last LIMIT 5", row(0), row(1), row(2), row(599), row(598));
+        assertThat(rowReads.get()).isGreaterThan(1024 + 2400);
+    }
+
+    @Test
     public void testNoFallBackForKeysOfPartitions() throws Throwable
     {
         CassandraRelevantProperties.SAI_SORT_THEN_FILTER_FALLBACK.setBoolean(true);
