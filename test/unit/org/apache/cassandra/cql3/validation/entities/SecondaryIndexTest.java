@@ -1723,6 +1723,22 @@ public class SecondaryIndexTest extends CQLTester
     }
 
     @Test
+    public void testEmptyPartitionKey() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k text PRIMARY KEY, a int)");
+        createIndex("CREATE INDEX ON %s(a)");
+        execute("INSERT INTO %s (k, a) VALUES ('key', 1)");
+        assertInvalidMessage("Key may not be empty", "SELECT k FROM %s WHERE k = '' AND a = 1");
+
+        // a composite key isn't empty if its components are
+        createTable("CREATE TABLE %s (k1 text, k2 text, a int, PRIMARY KEY ((k1, k2)))");
+        createIndex("CREATE INDEX ON %s(a)");
+        execute("INSERT INTO %s (k1, k2, a) VALUES ('', '', 1)");
+        execute("INSERT INTO %s (k1, k2, a) VALUES ('key', '', 1)");
+        assertRows(execute("SELECT k1, k2 FROM %s WHERE k1 = '' AND k2 = '' AND a = 1"), row("", ""));
+    }
+
+    @Test
     public void testTokenRestrictionWithFullPartitionKey() throws Throwable
     {
         createTable("CREATE TABLE %s (k int PRIMARY KEY, a int)");
