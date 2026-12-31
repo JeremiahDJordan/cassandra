@@ -134,7 +134,7 @@ public class JsonIndexOnRemoteStorageTest
         }
 
         /**
-         * A search looks for all parts of the rows that match.
+         * The first search after many updates looks for the rows in the SSTables, and later ones for all parts of those that match.
          */
         @Test
         public void testLookUpsOfUpdatedRows() throws Exception
@@ -170,8 +170,11 @@ public class JsonIndexOnRemoteStorageTest
                 }
                 for (int i = 0; i < 4000; i += 8)
                     execute("UPDATE %s SET b = 1 WHERE id = ?", start + i);
-                flush();
                 // reads overlap only if they take some time
+                storage.setReadTime(NetworkFileSystem.Layer.SLOW, 3, TimeUnit.MILLISECONDS);
+                assertWaitsForKeys(index, "{\"filter\": {\"a\": 8, \"b\": 1}}", 20);
+                storage.setReadTime(NetworkFileSystem.Layer.SLOW, 0, TimeUnit.MILLISECONDS);
+                flush();
                 storage.setReadTime(NetworkFileSystem.Layer.SLOW, 3, TimeUnit.MILLISECONDS);
                 // these rows are looked up before the sort begins
                 assertWaitsForKeys(index, "{\"filter\": {\"a\": {\"$lt\": 50}}, \"sort\": {\"b\": -1}}", 100);

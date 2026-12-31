@@ -80,6 +80,14 @@ final class VersionPairs
             return true;
         }
 
+        /**
+         * @return how many of the rows can be looked up in a segment, at least one
+         */
+        int rows(int most, int steps)
+        {
+            return (int) Math.min(most, left / steps + 1);
+        }
+
         boolean take(int steps, int row, int end)
         {
             if (steps > left)
@@ -309,6 +317,85 @@ final class VersionPairs
         }
     }
 
+    /**
+     * What a segment has of the next rows of a shard that aren't compared with it yet.
+     */
+    static final class RowsInSegment
+    {
+        /** Of one that the Bloom filter doesn't rule out. */
+        static final int BYTES_OF_A_ROW = 2 * Integer.BYTES + 2 * Long.BYTES;
+
+        final Shard shard;
+        final Segment segment;
+        final InMemory pair;
+        private final int first;
+        private int end;
+        /** Which of the rows the Bloom filter doesn't rule out, from the first one on. */
+        private final IntArrayList numbers = new IntArrayList(0);
+        private int[] found;
+        private long[] timestamps;
+        private long[] hashes;
+
+        RowsInSegment(Shard shard, Segment segment, InMemory pair)
+        {
+            this.shard = shard;
+            this.segment = segment;
+            this.pair = pair;
+            first = Math.min(pair.next, shard.end);
+            end = first;
+        }
+
+        /**
+         * @param mostRows how many rows to go through
+         * @param mostLookUps how many of them can be looked up
+         */
+        void take(int mostRows, int mostLookUps)
+        {
+            int last = (int) Math.min(shard.end, (long) first + mostRows);
+            for (; end < last && numbers.size() < mostLookUps; end++)
+            {
+                if (segment.mayContain(shard.documents.key(end)))
+                    numbers.add(end - first);
+            }
+        }
+
+        boolean isCompared()
+        {
+            return pair.next >= shard.end;
+        }
+
+        int rows()
+        {
+            return end - first;
+        }
+
+        int lookUps()
+        {
+            return numbers.size();
+        }
+
+        /**
+         * To be called before the first {@link #find}.
+         */
+        void allocate()
+        {
+            found = new int[numbers.size()];
+            timestamps = new long[numbers.size()];
+            hashes = new long[numbers.size()];
+        }
+
+        void find(int lookUp) throws IOException
+        {
+            int row = segment.findInKeys(shard.documents.rowKey(first + numbers.get(lookUp)));
+            if (row >= 0)
+            {
+                timestamps[lookUp] = segment.timestamp(row);
+                hashes[lookUp] = segment.hash(row);
+            }
+            found[lookUp] = row;
+        }
+    }
+
     /** A shard against itself, a frozen shard or an sstable. Only ties need a list. */
     static final class InMemory
     {
@@ -367,9 +454,13 @@ final class VersionPairs
                 memtable.markExtraOnHeapUsed(-bytes, null);
         }
 
-        boolean compare(Shard shard, JsonIndexView.Source source, VersionRule rule, Budget budget) throws IOException
+        /**
+         * @param inSegment if the source is one
+         */
+        boolean compare(Shard shard, JsonIndexView.Source source, @Nullable RowsInSegment inSegment, VersionRule rule, Budget budget) throws IOException
         {
-            if (next >= shard.end)
+            int end = inSegment == null ? shard.end : inSegment.end;
+            if (next >= end)
                 return true;
             SearchLimit work = budget.work;
             if (!budget.enter(advancing))
@@ -381,7 +472,8 @@ final class VersionPairs
                 MemtableDocuments.Shard rows = shard.documents;
                 VersionRule.Document left = new VersionRule.Document();
                 VersionRule.Document right = new VersionRule.Document();
-                while (next < shard.end)
+                int lookUp = 0;
+                while (next < end)
                 {
                     int row = next;
                     // the rows of merged documents aren't read then, only their keys
@@ -390,13 +482,15 @@ final class VersionPairs
                         return false;
                     int size = count;
                     left.set(rows.timestamp(row), rows.hash(row));
-                    if (source instanceof Segment)
+                    if (inSegment != null)
                     {
-                        Segment segment = (Segment) source;
-                        int found = segment.find(rows.rowKey(row));
+                        while (lookUp < inSegment.lookUps() && inSegment.numbers.get(lookUp) < row - inSegment.first)
+                            lookUp++;
+                        boolean isLookedUp = lookUp < inSegment.lookUps() && inSegment.numbers.get(lookUp) == row - inSegment.first;
+                        int found = isLookedUp ? inSegment.found[lookUp] : -1;
                         if (found >= 0)
                         {
-                            right.set(segment.timestamp(found), segment.hash(found));
+                            right.set(inSegment.timestamps[lookUp], inSegment.hashes[lookUp]);
                             Relation relation = rule.compare(left, right);
                             if (relation == Relation.SECOND_REPLACES_FIRST && right.isDeletion() && !left.isDeletion())
                                 firstDeleted = Math.min(firstDeleted, row);
@@ -435,7 +529,7 @@ final class VersionPairs
                     count = size;
                     next = row + 1;
                     // a search needn't wait for all that another thread compares
-                    if ((next & ROWS_BETWEEN_WAITERS - 1) == 0 && advancing.hasQueuedThreads())
+                    if (next < end && (next & ROWS_BETWEEN_WAITERS - 1) == 0 && advancing.hasQueuedThreads())
                     {
                         advancing.unlock();
                         isLocked = false;

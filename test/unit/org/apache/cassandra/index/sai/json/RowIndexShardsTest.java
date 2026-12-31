@@ -70,6 +70,8 @@ public class RowIndexShardsTest extends JsonIndexTester
     public void testRowsOfAllShardsStartComparison() throws Throwable
     {
         createTableOfRows();
+        // the flush starts one, too
+        Util.spinAssertEquals(0, () -> JsonIndexGroup.memtableComparer.getActiveTaskCount() + JsonIndexGroup.memtableComparer.getPendingTaskCount(), 60);
         JsonIndexGroup group = (JsonIndexGroup) getCurrentColumnFamilyStore().indexManager.listIndexGroups().iterator().next();
         Injections.Counter comparisons = Injections.newCounter("comparisons").add(InvokePointBuilder.newInvokePoint().onClass(JsonIndexGroup.class.getName()).onMethod("compareMemtablesNow").atEntry()).build();
         Injections.inject(comparisons);

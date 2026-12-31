@@ -141,7 +141,8 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
     /** Searches don't wait for these, so they don't take the threads of the comparisons. */
     private static final LocalAwareExecutorPlus lister = SharedExecutorPool.SHARED.newExecutor(1, "internal", "JsonIndexLists");
     /** Nor do they wait for these. The lists of another table can take long. */
-    private static final LocalAwareExecutorPlus memtableComparer = SharedExecutorPool.SHARED.newExecutor(Math.max(1, FBUtilities.getAvailableProcessors() / 8), "internal", "JsonIndexMemtables");
+    @VisibleForTesting
+    static final LocalAwareExecutorPlus memtableComparer = SharedExecutorPool.SHARED.newExecutor(Math.max(1, FBUtilities.getAvailableProcessors() / 8), "internal", "JsonIndexMemtables");
     private static final long MAX_NANOS_FOR_LISTS = TimeUnit.SECONDS.toNanos(1);
     private static final long MAX_NANOS_FOR_LISTS_OF_COMPACTION = TimeUnit.SECONDS.toNanos(10);
     private static final long NANOS_BETWEEN_FAILED_COMPARISONS = TimeUnit.SECONDS.toNanos(10);
@@ -1071,7 +1072,7 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
                     if (isCompared)
                     {
                         view.complete(mode);
-                        if (!needsParts || view.findDividedRows(work))
+                        if (!needsParts || view.findDividedRows(mode, work))
                             return view;
                     }
                     waits++;
@@ -1477,7 +1478,7 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
                 SSTableSegment added = snapshot.get(descriptor).segment;
                 for (SSTableSegment segment : snapshot.all())
                     view.add(snapshot.get(segment.descriptor), null, view.ranges());
-                if (added.keys.isEmpty() || !view.findSharedRows(JsonIndexView.Mode.SSTABLES_ONLY, work) || !view.findDividedRows(work))
+                if (added.keys.isEmpty() || !view.findSharedRows(JsonIndexView.Mode.SSTABLES_ONLY, work) || !view.findDividedRows(JsonIndexView.Mode.SSTABLES_ONLY, work))
                     return;
                 DividedRows divided = new DividedRows(view, Collections.emptyList(), work);
                 for (PartsWithoutPlace parts : withoutPlace.used())

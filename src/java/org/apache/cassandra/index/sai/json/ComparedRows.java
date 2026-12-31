@@ -50,6 +50,9 @@ import org.apache.cassandra.index.sai.json.JsonIndexView.Source;
  */
 final class ComparedRows
 {
+    /** Of the memtables, that are looked up in the segments together. */
+    private static final int LOOK_UPS_AT_ONCE = 4096;
+
     private static final int[] NONE = new int[0];
     private final JsonIndexView view;
     private final Map<Source, Part> parts = new IdentityHashMap<>();
@@ -283,6 +286,8 @@ final class ComparedRows
     static final class Comparisons
     {
         private final ReentrantLock lock = new ReentrantLock();
+        /** For searches that compare the rows of memtables with segments, as several would look up the same ones. In turns, as one can need many rounds. The background doesn't take it. */
+        private final ReentrantLock comparingMemtables = new ReentrantLock(true);
         private final VersionRule rule;
 
         Comparisons(VersionRule rule)
@@ -308,7 +313,7 @@ final class ComparedRows
             if (!disk.canUse(segments))
                 return null;
             ComparedRows result = new ComparedRows(view);
-            return result.compare(disk, rule, budget) ? result : null;
+            return result.compare(disk, rule, budget, comparingMemtables) ? result : null;
         }
 
         /**
@@ -317,12 +322,12 @@ final class ComparedRows
          * @return what the memtables of the view share with each other and with the segments, {@code null} if a write has to come to its end first
          */
         @Nullable
-        ComparedRows compareMemtables(JsonIndexView view, SearchLimit work) throws IOException
+        ComparedRows compareMemtables(JsonIndexView view, boolean isOfSearch, SearchLimit work) throws IOException
         {
             if (!view.canCompareMemtables())
                 return null;
             ComparedRows result = new ComparedRows(view);
-            return result.compare(OnDisk.EMPTY, rule, new VersionPairs.Budget(work, Long.MAX_VALUE)) ? result : null;
+            return result.compare(OnDisk.EMPTY, rule, new VersionPairs.Budget(work, Long.MAX_VALUE), isOfSearch ? comparingMemtables : null) ? result : null;
         }
 
         @Nullable
@@ -429,7 +434,7 @@ final class ComparedRows
         }
     }
 
-    private boolean compare(OnDisk disk, VersionRule rule, VersionPairs.Budget budget) throws IOException
+    private boolean compare(OnDisk disk, VersionRule rule, VersionPairs.Budget budget, @Nullable ReentrantLock comparingMemtables) throws IOException
     {
         SearchLimit work = budget.work;
         Groups groups = new Groups(work, disk.groupCount);
@@ -437,6 +442,10 @@ final class ComparedRows
             parts.put(segment, new Part(groups, segment.rowCount(), disk.parts.get(segment.segment)));
         List<Runnable> divisions = new ArrayList<>();
         List<Shard> shards = view.shards();
+        List<VersionPairs.RowsInSegment> compared = compareWithSegments(rule, budget, comparingMemtables);
+        if (compared == null)
+            return false;
+        int number = 0;
         int earlier = 0;
         for (int i = 0; i < shards.size(); i++)
         {
@@ -446,11 +455,12 @@ final class ComparedRows
             parts.put(shard, new Part(groups, shard.end, null));
             if (shard.end == 0)
                 continue;
-            for (Segment segment : view.segments())
+            for (; number < compared.size() && compared.get(number).shard == shard; number++)
             {
-                if (segment.segment.overlaps(shard.documents.bounds) &&
-                    !compare(shard, segment, segment.segment.descriptor, rule, budget, divisions))
+                VersionPairs.RowsInSegment ofSegment = compared.get(number);
+                if (ofSegment.pair.deletedBefore(shard.end) && ofSegment.segment.mayHavePurgedDeletions())
                     return false;
+                apply(ofSegment.pair, shard, ofSegment.segment, divisions, work);
             }
             for (int j = 0; j < earlier; j++)
             {
@@ -470,20 +480,103 @@ final class ComparedRows
         return true;
     }
 
+    /**
+     * Compares the rows of all shards with the segments that weren't yet.
+     *
+     * @return the pairs in the order of the shards, or {@code null} if that isn't possible now
+     */
+    @Nullable
+    private List<VersionPairs.RowsInSegment> compareWithSegments(VersionRule rule, VersionPairs.Budget budget, @Nullable ReentrantLock comparing) throws IOException
+    {
+        List<VersionPairs.RowsInSegment> pairs = new ArrayList<>();
+        for (Shard shard : view.shards())
+        {
+            for (Segment segment : view.segments())
+            {
+                if (shard.end > 0 && segment.segment.overlaps(shard.documents.bounds))
+                    pairs.add(new VersionPairs.RowsInSegment(shard, segment, shard.comparison(segment, segment.segment.descriptor)));
+            }
+        }
+        for (int i = 0; i < pairs.size(); )
+        {
+            if (pairs.get(i).isCompared())
+            {
+                i++;
+                continue;
+            }
+            if (comparing != null && !budget.enter(comparing))
+                return null;
+            try
+            {
+                if (!compareNextRows(pairs.subList(i, pairs.size()), rule, budget))
+                    return null;
+            }
+            finally
+            {
+                budget.work.release(this, view);
+                if (comparing != null)
+                    comparing.unlock();
+            }
+        }
+        return pairs;
+    }
+
+    private boolean compareNextRows(List<VersionPairs.RowsInSegment> pairs, VersionRule rule, VersionPairs.Budget budget) throws IOException
+    {
+        int rowsLeft = budget.rows(Integer.MAX_VALUE, view.documents().areMerged() ? SearchSteps.LOOKUP_IN_ORDER : SearchSteps.LOOKUP);
+        List<VersionPairs.RowsInSegment> next = new ArrayList<>();
+        int size = 0;
+        for (int i = 0; i < pairs.size() && size < LOOK_UPS_AT_ONCE && rowsLeft > 0; i++)
+        {
+            VersionPairs.RowsInSegment pair = pairs.get(i);
+            if (pair.isCompared())
+                continue;
+            budget.work.spend(0);
+            VersionPairs.RowsInSegment rows = new VersionPairs.RowsInSegment(pair.shard, pair.segment, pair.pair);
+            // what is done isn't lost with the search if each round is short
+            rows.take(Math.min(rowsLeft, LOOK_UPS_AT_ONCE), LOOK_UPS_AT_ONCE - size);
+            next.add(rows);
+            rowsLeft -= rows.rows();
+            size += rows.lookUps();
+        }
+        budget.work.hold(this, view, (long) (VersionPairs.RowsInSegment.BYTES_OF_A_ROW + 2 * Integer.BYTES) * size);
+        int[] numbers = new int[size];
+        int[] places = new int[size];
+        for (int i = 0, place = 0; place < next.size(); place++)
+        {
+            next.get(place).allocate();
+            for (int lookUp = 0; lookUp < next.get(place).lookUps(); lookUp++)
+            {
+                places[i] = place;
+                numbers[i++] = lookUp;
+            }
+        }
+        view.lookUp(size, i -> next.get(places[i]).find(numbers[i]), budget.work);
+        for (VersionPairs.RowsInSegment rows : next)
+        {
+            if (!rows.pair.compare(rows.shard, rows.segment, rows, rule, budget))
+                return false;
+        }
+        return true;
+    }
+
     private boolean compare(Shard shard, Source source, Object key, VersionRule rule, VersionPairs.Budget budget, List<Runnable> divisions) throws IOException
     {
         SearchLimit work = budget.work;
         VersionPairs.InMemory pair = shard.comparison(source, key);
-        if (!pair.compare(shard, source, rule, budget))
+        if (!pair.compare(shard, source, null, rule, budget))
             return false;
-        if (source instanceof Segment && pair.deletedBefore(shard.end) && ((Segment) source).mayHavePurgedDeletions())
-            return false;
+        apply(pair, shard, source, divisions, work);
+        return true;
+    }
+
+    private void apply(VersionPairs.InMemory pair, Shard shard, Source source, List<Runnable> divisions, SearchLimit work)
+    {
         Part left = parts.get(shard);
         Part right = parts.get(source);
         pair.apply(shard.end, left, right);
         if (pair.hasDivisions())
             divisions.add(() -> pair.divide(shard.end, left, right, work));
-        return true;
     }
 
     private static final class Prefix

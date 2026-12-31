@@ -289,7 +289,7 @@ final class JsonIndexView implements Closeable
      *
      * @return false if the view can't be searched, as not all rows of its memtables could be compared
      */
-    boolean findDividedRows(SearchLimit work)
+    boolean findDividedRows(Mode mode, SearchLimit work)
     {
         for (Shard shard : shards)
         {
@@ -299,7 +299,7 @@ final class JsonIndexView implements Closeable
         }
         try
         {
-            dividedRows = group.comparisons.compareMemtables(this, work);
+            dividedRows = group.comparisons.compareMemtables(this, mode.isOfSearch(), work);
         }
         catch (IOException e)
         {

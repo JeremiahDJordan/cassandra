@@ -172,6 +172,26 @@ public class JsonCountTest extends JsonSAITester
         assertCount("{}", 2000, 0);
     }
 
+    /**
+     * The memtable has keys that the SSTable lacks, each before one of which the SSTable has a newer version.
+     */
+    @Test
+    public void testNewKeysBetweenOlderVersions()
+    {
+        create("standard");
+        for (int key = 0; key < 200; key++)
+            write("k" + key, 20, "{\"n\": 1}");
+        flush();
+        for (int key = 0; key < 200; key++)
+        {
+            write("new" + key, 10, "{\"n\": 2}");
+            write("k" + key, 10, "{\"n\": 2}");
+        }
+        assertCount("{\"n\": 1}", 200, 0);
+        assertCount("{\"n\": 2}", 200, 0);
+        assertCount("{}", 400, 0);
+    }
+
     @Test
     public void testConditionWithManyKeysAfterEstimate()
     {
