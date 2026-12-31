@@ -30,6 +30,7 @@ import com.google.common.collect.Range;
 import com.google.common.collect.RangeSet;
 
 import org.apache.cassandra.cql3.QueryOptions;
+import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.cql3.functions.Function;
 import org.apache.cassandra.db.ClusteringComparator;
 import org.apache.cassandra.db.ClusteringPrefix;
@@ -185,6 +186,8 @@ final class PartitionKeyRestrictions extends RestrictionSetWrapper
         if (partitionKeys.isEmpty())
             return null;
 
+        // the bounds of an empty key are those of the whole ring
+        QueryProcessor.validateKey(partitionKeys.get(0));
         PartitionPosition position = PartitionPosition.ForKey.get(partitionKeys.get(0), partitioner);
         return new Bounds<>(position, position);
     }
