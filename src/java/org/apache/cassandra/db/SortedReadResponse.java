@@ -1,0 +1,207 @@
+/*
+ * Copyright IBM Corp.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package org.apache.cassandra.db;
+
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import javax.annotation.Nullable;
+
+import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
+import org.apache.cassandra.io.IVersionedSerializer;
+import org.apache.cassandra.io.util.CheckedInput;
+import org.apache.cassandra.io.util.DataInputPlus;
+import org.apache.cassandra.io.util.DataOutputPlus;
+import org.apache.cassandra.service.reads.sorted.SortedPlace;
+import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.FBUtilities;
+
+/**
+ * What a replica gives for a {@link SortedReadCommand}: its next hits in their order, or the rows of the first ones of
+ * the keys that it was asked for.
+ */
+public final class SortedReadResponse extends ReadResponse
+{
+    public static final IVersionedSerializer<ReadResponse> serializer = new Serializer();
+
+    private static final int IS_ROWS = 1;
+    private static final int IS_LAST = 2;
+    // 4 is kept for the number of all matches
+
+    static final SortedReadResponse EMPTY = new SortedReadResponse(Collections.emptyList(), false, Collections.emptyList());
+
+    /**
+     * A row of the replica that matches the query.
+     */
+    public static final class Hit
+    {
+        private static final int HAS_DIGEST = 1;
+        private static final int HAS_ROW = 2;
+        // 4 is kept for a partition that has more rows
+
+        public final SortedPlace place;
+        /** Of what the replica has for the row, with its deletions and timestamps. */
+        @Nullable
+        public final ByteBuffer digest;
+        /** {@code null} if it wasn't asked for, or if it is too large with those before it. */
+        @Nullable
+        public final ReadResponse row;
+
+        public Hit(SortedPlace place, @Nullable ByteBuffer digest, @Nullable ReadResponse row)
+        {
+            this.place = place;
+            this.digest = digest;
+            this.row = row;
+        }
+    }
+
+    public final List<Hit> hits;
+    /** Whether the replica has no hit after these. */
+    public final boolean isLast;
+    /** The partitions of the first ones of the asked keys, each with its row if there is one, and with the deletions that cover it. */
+    public final List<ReadResponse> rows;
+
+    private SortedReadResponse(List<Hit> hits, boolean isLast, List<ReadResponse> rows)
+    {
+        this.hits = hits;
+        this.isLast = isLast;
+        this.rows = rows;
+    }
+
+    public static SortedReadResponse ofHits(List<Hit> hits, boolean isLast)
+    {
+        return new SortedReadResponse(hits, isLast, Collections.emptyList());
+    }
+
+    public static SortedReadResponse ofRows(List<ReadResponse> rows)
+    {
+        return new SortedReadResponse(Collections.emptyList(), false, rows);
+    }
+
+    private int flags()
+    {
+        return !rows.isEmpty() ? IS_ROWS : isLast ? IS_LAST : 0;
+    }
+
+    @Override
+    public UnfilteredPartitionIterator makeIterator(ReadCommand command)
+    {
+        throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public ByteBuffer digest(ReadCommand command)
+    {
+        throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public ByteBuffer repairedDataDigest()
+    {
+        throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public boolean isRepairedDigestConclusive()
+    {
+        throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public boolean mayIncludeRepairedDigest()
+    {
+        return false;
+    }
+
+    @Override
+    public boolean isDigestResponse()
+    {
+        return false;
+    }
+
+    private static final class Serializer implements IVersionedSerializer<ReadResponse>
+    {
+        @Override
+        public void serialize(ReadResponse response, DataOutputPlus out, int version) throws IOException
+        {
+            SortedReadResponse sorted = (SortedReadResponse) response;
+            out.writeUnsignedVInt32(sorted.flags());
+            if (!sorted.rows.isEmpty())
+            {
+                out.writeUnsignedVInt32(sorted.rows.size());
+                for (ReadResponse row : sorted.rows)
+                    ReadResponse.serializer.serialize(row, out, version);
+                return;
+            }
+            out.writeUnsignedVInt32(sorted.hits.size());
+            for (Hit hit : sorted.hits)
+            {
+                hit.place.serialize(out);
+                out.writeByte((hit.digest == null ? 0 : Hit.HAS_DIGEST) | (hit.row == null ? 0 : Hit.HAS_ROW));
+                if (hit.digest != null)
+                    ByteBufferUtil.writeWithVIntLength(hit.digest, out);
+                if (hit.row != null)
+                    ReadResponse.serializer.serialize(hit.row, out, version);
+            }
+        }
+
+        @Override
+        public ReadResponse deserialize(DataInputPlus in, int version) throws IOException
+        {
+            int answerFlags = in.readUnsignedVInt32();
+            if (answerFlags != 0 && answerFlags != IS_ROWS && answerFlags != IS_LAST)
+                throw new IOException("Unknown flags of a sorted answer: " + answerFlags);
+            int count = CheckedInput.readCount(in, Integer.MAX_VALUE);
+            if (answerFlags == IS_ROWS)
+            {
+                List<ReadResponse> rows = new ArrayList<>();
+                for (int i = 0; i < count; i++)
+                    rows.add(ReadResponse.serializer.deserialize(in, version));
+                return ofRows(rows);
+            }
+            List<Hit> hits = new ArrayList<>();
+            for (int i = 0; i < count; i++)
+            {
+                SortedPlace place = SortedPlace.deserialize(in);
+                int flags = in.readByte();
+                if ((flags & ~(Hit.HAS_DIGEST | Hit.HAS_ROW)) != 0)
+                    throw new IOException("Unknown flags of a hit: " + flags);
+                ByteBuffer digest = (flags & Hit.HAS_DIGEST) == 0 ? null : ByteBuffer.wrap(CheckedInput.readBytes(in, FBUtilities.MAX_UNSIGNED_SHORT));
+                ReadResponse row = (flags & Hit.HAS_ROW) == 0 ? null : ReadResponse.serializer.deserialize(in, version);
+                hits.add(new Hit(place, digest, row));
+            }
+            return ofHits(hits, answerFlags == IS_LAST);
+        }
+
+        @Override
+        public long serializedSize(ReadResponse response, int version)
+        {
+            SortedReadResponse sorted = (SortedReadResponse) response;
+            long size = TypeSizes.sizeofUnsignedVInt(sorted.flags()) + TypeSizes.sizeofUnsignedVInt(sorted.rows.isEmpty() ? sorted.hits.size() : sorted.rows.size());
+            for (Hit hit : sorted.hits)
+            {
+                size += hit.place.serializedSize() + 1; // flags
+                size += hit.digest == null ? 0 : ByteBufferUtil.serializedSizeWithVIntLength(hit.digest);
+                size += hit.row == null ? 0 : ReadResponse.serializer.serializedSize(hit.row, version);
+            }
+            for (ReadResponse row : sorted.rows)
+                size += ReadResponse.serializer.serializedSize(row, version);
+            return size;
+        }
+    }
+}
