@@ -20,6 +20,7 @@ package org.apache.cassandra.db;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.List;
 import java.util.NavigableSet;
 
@@ -170,7 +171,18 @@ public abstract class MultiCBuilder
      *
      * @return the clusterings
      */
-    public abstract NavigableSet<Clustering<?>> build();
+    public NavigableSet<Clustering<?>> build()
+    {
+        return build(comparator);
+    }
+
+    /**
+     * Builds the <code>clusterings</code> in the order of the specified comparator.
+     *
+     * @param comparator the comparator that sorts the clusterings, and tells which of them are repeated
+     * @return the clusterings
+     */
+    public abstract NavigableSet<Clustering<?>> build(Comparator<? super Clustering<?>> comparator);
 
     /**
      * Builds the <code>ClusteringBound</code>s for slice restrictions.
@@ -265,7 +277,7 @@ public abstract class MultiCBuilder
             return hasMissingElements ? 0 : 1;
         }
 
-        public NavigableSet<Clustering<?>> build()
+        public NavigableSet<Clustering<?>> build(Comparator<? super Clustering<?>> comparator)
         {
             built = true;
 
@@ -416,19 +428,19 @@ public abstract class MultiCBuilder
             return hasMissingElements ? 0 : elementsList.size();
         }
 
-        public NavigableSet<Clustering<?>> build()
+        public NavigableSet<Clustering<?>> build(Comparator<? super Clustering<?>> comparator)
         {
             built = true;
 
             if (hasMissingElements)
                 return BTreeSet.empty(comparator);
 
-            CBuilder builder = CBuilder.create(comparator);
+            CBuilder builder = CBuilder.create(this.comparator);
 
             if (elementsList.isEmpty())
-                return BTreeSet.of(builder.comparator(), builder.build());
+                return BTreeSet.of(comparator, builder.build());
 
-            BTreeSet.Builder<Clustering<?>> set = BTreeSet.builder(builder.comparator());
+            BTreeSet.Builder<Clustering<?>> set = BTreeSet.builder(comparator);
             for (int i = 0, m = elementsList.size(); i < m; i++)
             {
                 List<ByteBuffer> elements = elementsList.get(i);
