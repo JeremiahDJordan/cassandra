@@ -161,6 +161,8 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     private final IndexFeatureSet indexFeatureSet;
     private final List<DataRange> ranges;
     private final AbstractBounds<PartitionPosition> mergeRange;
+    @Nullable
+    private final QueryView.KeyInFilters keyInFilters;
 
     private final PrimaryKey.Factory keyFactory;
     private final PrimaryKey firstPrimaryKey;
@@ -246,6 +248,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         }
         this.ranges = dataRanges(command);
         this.mergeRange = merge(ranges);
+        this.keyInFilters = QueryView.Builder.isSingleKey(mergeRange) ? new QueryView.KeyInFilters((DecoratedKey) mergeRange.left) : null;
 
         this.keyFactory = PrimaryKey.factory(cfs.metadata().comparator, indexFeatureSet);
         this.firstPrimaryKey = keyFactory.createTokenOnly(mergeRange.left.getToken());
@@ -320,14 +323,12 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     }
 
     /**
-     * Note: merged range may contain subrange that no longer belongs to the local node after range movement.
-     * It should only be used as an optimization to reduce search space. Use {@link #dataRanges()} instead to filter data.
-     *
-     * @return merged token range
+     * @return whether the given SSTable index holds data in the key ranges of the query, as the query view of its column
+     * would include it
      */
-    AbstractBounds<PartitionPosition> mergeRange()
+    boolean indexInRange(SSTableIndex index)
     {
-        return mergeRange;
+        return QueryView.Builder.indexInRange(index, mergeRange, keyInFilters) && isInRanges(index.getSSTable());
     }
 
     /**
@@ -799,7 +800,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         QueryView view = queryViews.get(context);
         while (view == null)
         {
-            QueryView taken = new QueryView.Builder(context, mergeRange, this::isInRanges).build();
+            QueryView taken = new QueryView.Builder(context, mergeRange, this::isInRanges, keyInFilters).build();
             try
             {
                 if (isUsable(taken, context))
