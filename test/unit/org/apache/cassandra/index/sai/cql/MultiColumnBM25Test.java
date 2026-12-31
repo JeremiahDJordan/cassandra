@@ -957,6 +957,48 @@ public class MultiColumnBM25Test extends SAITester
                          "SELECT k, score() FROM %s ORDER BY (title ^ 3.0, body ^ 1.0) BM25 OF 'alpha beta gamma' LIMIT 20 WITH bm25_options = {'operator': 'OR', 'type': 'cross_fields'}");
     }
 
+    /**
+     * The first SSTable has 16 good rows, one for its share of a LIMIT of 20 and the row that the merge reads ahead. After them, each block has better rows than the one before.
+     * The second one has the best rows, more than its share.
+     */
+    @Test
+    public void testShareOfEachSSTable() throws Throwable
+    {
+        Map<String, UntypedResultSet> expected = new LinkedHashMap<>();
+        for (boolean isFlushed : new boolean[]{ false, true })
+        {
+            createTable("CREATE TABLE %s (p int, k int, title text, body text, PRIMARY KEY (p, k)) WITH allow_multi_column_bm25 = true");
+            disableCompaction();
+            createTitleAndBodyIndexes();
+            for (int k = 0; k < 4000; k++)
+            {
+                int length = k < 16 ? 30 : k < 3000 ? 400 - k / 10 : k < 3020 ? k - 2998 : 200;
+                String text = "alpha beta" + " other".repeat(length - 2);
+                execute("INSERT INTO %s (p, k, title, body) VALUES (0, ?, ?, ?)", k, text, text);
+                if (isFlushed && (k == 2999 || k == 3999))
+                    flush();
+            }
+            awaitSharedRows();
+            // per word, and per column
+            for (String order : new String[]{ "body BM25 OF 'alpha beta' LIMIT 20 WITH bm25_options = {'operator': 'OR'}",
+                                              "(title, body) BM25 OF 'alpha beta' LIMIT 20 WITH bm25_options = {'type': 'best_fields'}" })
+            {
+                UntypedResultSet rows = execute("SELECT k, score() FROM %s ORDER BY " + order);
+                if (isFlushed)
+                    assertSameKeyScoreResults(rows, expected.get(order));
+                else
+                    expected.put(order, rows);
+            }
+        }
+        assertThat(StorageAttachedIndexGroup.getIndexGroup(getCurrentColumnFamilyStore())
+                                            .queryMetrics()
+                                            .perQueryMetrics
+                                            .get(TableQueryMetrics.QueryKind.ALL)
+                                            .postingsDecodes
+                                            .getSnapshot()
+                                            .getMax()).isBetween(1L, 3000L);
+    }
+
     @Test
     public void testDroppedSecondaryIndexAfterPrepare() throws Throwable
     {
