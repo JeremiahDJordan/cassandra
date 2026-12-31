@@ -18,6 +18,7 @@
 package org.apache.cassandra.db;
 
 import java.nio.ByteBuffer;
+import java.util.Comparator;
 import java.util.List;
 import java.util.NavigableSet;
 import java.util.Set;
@@ -185,28 +186,46 @@ public final class MultiCBuilder
      */
     public NavigableSet<Clustering<?>> build()
     {
+        return build(comparator);
+    }
+
+    /**
+     * Builds the <code>clusterings</code> in the order of the specified comparator.
+     *
+     * @param order the comparator that sorts the clusterings, and tells which of them are repeated
+     * @return the clusterings
+     */
+    public NavigableSet<Clustering<?>> build(Comparator<? super Clustering<?>> order)
+    {
         assert clusteringsRanges == null;
         built = true;
 
         if (hasMissingElements)
-            return BTreeSet.empty(comparator);
+            return BTreeSet.empty(order);
 
-        return build(comparator, clusterings);
+        return build(comparator, order, clusterings);
     }
 
     public static NavigableSet<Clustering<?>> build(ClusteringComparator comparator, List<ClusteringElements> clusterings)
     {
+        return build(comparator, comparator, clusterings);
+    }
+
+    private static NavigableSet<Clustering<?>> build(ClusteringComparator comparator,
+                                                     Comparator<? super Clustering<?>> order,
+                                                     List<ClusteringElements> clusterings)
+    {
         if (clusterings.isEmpty())
-            return BTreeSet.of(comparator, Clustering.EMPTY);
+            return BTreeSet.of(order, Clustering.EMPTY);
 
         // If we have one clustering, avoid unnecessary builder and iterator allocations that would otherwise follow.
         // This is a very hot path, touched by both reads and writes.
         if (clusterings.size() == 1)
-            return BTreeSet.of(comparator, Clustering.make(clusterings.get(0).toArray(new ByteBuffer[comparator.size()])));
+            return BTreeSet.of(order, Clustering.make(clusterings.get(0).toArray(new ByteBuffer[comparator.size()])));
 
         CBuilder builder = CBuilder.create(comparator);
 
-        BTreeSet.Builder<Clustering<?>> set = BTreeSet.builder(builder.comparator());
+        BTreeSet.Builder<Clustering<?>> set = BTreeSet.builder(order);
         for (ClusteringElements clustering : clusterings)
         {
             set.add(builder.buildWith(clustering));
