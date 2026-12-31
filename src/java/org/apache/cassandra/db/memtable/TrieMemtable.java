@@ -171,13 +171,17 @@ public class TrieMemtable extends AbstractShardedMemtable
     @Unmetered
     private final TableMetadata tableMetadataAtCreation;
 
+    /// Set to true before any shard begins a deletion or expiring write; guards the fast path in
+    /// [#partitionWriteEpoch] and [#totalWriteEpoch].
+    private volatile boolean hasDeletionOrExpiringWrites;
+
     TrieMemtable(AtomicReference<CommitLogPosition> commitLogLowerBound, TableMetadataRef metadataRef, Owner owner, Integer shardCountOption)
     {
         super(commitLogLowerBound, metadataRef, owner, shardCountOption != null ? shardCountOption : getDefaultShardCount());
         this.metrics = TrieMemtableMetricsView.getOrCreate(metadataRef.keyspace, metadataRef.name);
         this.tableMetadataAtCreation = metadataRef.get();
         this.actualMetadata = TrieBackedPartition.withDroppedColumns(tableMetadataAtCreation);
-        this.shards = generatePartitionShards(boundaries.shardCount(), actualMetadata, metrics, owner.readOrdering());
+        this.shards = generatePartitionShards(this, boundaries.shardCount(), actualMetadata, metrics, owner.readOrdering());
         this.mergedTrie = makeMergedTrie(shards);
         logger.trace("Created memtable with {} shards", this.shards.length);
     }
@@ -194,17 +198,18 @@ public class TrieMemtable extends AbstractShardedMemtable
                : super.shardBoundaries(metadata, owner, shardCount);
     }
 
-    private static MemtableShard[] generatePartitionShards(int splits,
+    private static MemtableShard[] generatePartitionShards(TrieMemtable owner,
+                                                           int splits,
                                                            TableMetadata metadata,
                                                            TrieMemtableMetricsView metrics,
                                                            OpOrder opOrder)
     {
         if (splits == 1)
-            return new MemtableShard[] { new MemtableShard(metadata, metrics, opOrder) };
+            return new MemtableShard[] { new MemtableShard(owner, metadata, metrics, opOrder) };
 
         MemtableShard[] partitionMapContainer = new MemtableShard[splits];
         for (int i = 0; i < splits; i++)
-            partitionMapContainer[i] = new MemtableShard(metadata, metrics, opOrder);
+            partitionMapContainer[i] = new MemtableShard(owner, metadata, metrics, opOrder);
 
         return partitionMapContainer;
     }
@@ -575,8 +580,12 @@ public class TrieMemtable extends AbstractShardedMemtable
     /// owning shard.
     public long partitionWriteEpoch(DecoratedKey key)
     {
+        if (!hasDeletionOrExpiringWrites)
+            return 0L;
         MemtableShard shard = shards[boundaries.getShardForKey(key)];
         long e1 = shard.writeEpoch();
+        if (e1 == 0L)
+            return 0L;
         if ((e1 & 1L) != 0L)
             return UNSTABLE_WRITE_EPOCH;
         Object root = shard.data.get(key);
@@ -591,6 +600,8 @@ public class TrieMemtable extends AbstractShardedMemtable
     /// currently has a deletion or expiring write in flight.
     public long totalWriteEpoch()
     {
+        if (!hasDeletionOrExpiringWrites)
+            return 0L;
         long total = 0L;
         for (MemtableShard shard : shards)
         {
@@ -1052,6 +1063,10 @@ public class TrieMemtable extends AbstractShardedMemtable
         @Unmetered
         private final TrieMemtableMetricsView metrics;
 
+        @Unmetered
+        @Nullable
+        private final TrieMemtable owner;
+
         private final TableMetadata metadata;
 
         /// Made for the first update built with a version of the table's metadata, and kept for the next.
@@ -1061,14 +1076,20 @@ public class TrieMemtable extends AbstractShardedMemtable
         private TriePartitionUpdater noIndexUpdater;
         private TriePartitionUpdaterLegacyIndex legacyIndexUpdater;
 
-        MemtableShard(TableMetadata metadata, TrieMemtableMetricsView metrics, OpOrder opOrder)
+        MemtableShard(@Nullable TrieMemtable owner, TableMetadata metadata, TrieMemtableMetricsView metrics, OpOrder opOrder)
         {
-            this(metadata, AbstractAllocatorMemtable.MEMORY_POOL.newAllocator(metadata.toString()), metrics, opOrder);
+            this(owner, metadata, AbstractAllocatorMemtable.MEMORY_POOL.newAllocator(metadata.toString()), metrics, opOrder);
         }
 
         @VisibleForTesting
         MemtableShard(TableMetadata metadata, MemtableAllocator allocator, TrieMemtableMetricsView metrics, OpOrder opOrder)
         {
+            this(null, metadata, allocator, metrics, opOrder);
+        }
+
+        private MemtableShard(@Nullable TrieMemtable owner, TableMetadata metadata, MemtableAllocator allocator, TrieMemtableMetricsView metrics, OpOrder opOrder)
+        {
+            this.owner = owner;
             this.metadata = metadata;
             this.allocator = allocator;
             if (this.allocator instanceof NativeAllocator)
@@ -1210,6 +1231,8 @@ public class TrieMemtable extends AbstractShardedMemtable
 
         private void beginWriteEpoch()
         {
+            if (owner != null && !owner.hasDeletionOrExpiringWrites)
+                owner.hasDeletionOrExpiringWrites = true;
             // Mark shard write in-flight (odd epoch) before mutating or publishing any trie data.
             writeEpochUpdater.lazySet(this, writeEpoch + 1L);
             VarHandle.storeStoreFence();

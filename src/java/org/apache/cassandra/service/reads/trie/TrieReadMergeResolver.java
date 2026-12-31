@@ -32,8 +32,6 @@ import com.dynatrace.hash4j.hashing.ByteAccess;
 import com.dynatrace.hash4j.hashing.HashStream128;
 import com.dynatrace.hash4j.hashing.HashValue128;
 import com.dynatrace.hash4j.hashing.Hashing;
-import com.github.benmanes.caffeine.cache.Caffeine;
-import com.github.benmanes.caffeine.cache.LoadingCache;
 import org.agrona.collections.Int2IntHashMap;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Columns;
@@ -70,8 +68,6 @@ public final class TrieReadMergeResolver implements DeletionAwareTrie.Collection
 
     private static final ByteAccess<ByteBuffer> BB_BE = ByteAccess.forByteBuffer(ByteOrder.BIG_ENDIAN);
     private static final ByteAccess<ByteBuffer> BB_LE = ByteAccess.forByteBuffer(ByteOrder.LITTLE_ENDIAN);
-    private static final LoadingCache<TableMetadata, UUID> SCHEMA_VERSION_CACHE =
-        Caffeine.newBuilder().weakKeys().build(TrieReadMergeResolver::computeTableSchemaVersion);
 
     private final Direction direction;
 
@@ -153,13 +149,13 @@ public final class TrieReadMergeResolver implements DeletionAwareTrie.Collection
     }
 
     /// Computes a deterministic per-table schema UUID covering table ID, PK/clustering columns, regular/static columns
-    /// and their types/indices, and dropped columns. Cached weakly per [TableMetadata] instance.
+    /// and their types/indices, and dropped columns. Cached on the immutable [TableMetadata] instance.
     public static UUID tableSchemaVersion(TableMetadata metadata)
     {
-        return SCHEMA_VERSION_CACHE.get(metadata);
+        return metadata.trieSchemaVersion();
     }
 
-    private static UUID computeTableSchemaVersion(TableMetadata metadata)
+    public static UUID computeTableSchemaVersion(TableMetadata metadata)
     {
         HashStream128 h = Hashing.xxh3_128().hashStream();
         h.putLong(metadata.id.asUUID().getMostSignificantBits());

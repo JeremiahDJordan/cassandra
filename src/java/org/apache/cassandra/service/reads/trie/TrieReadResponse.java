@@ -32,6 +32,7 @@ import com.dynatrace.hash4j.hashing.HashStream128;
 import com.dynatrace.hash4j.hashing.HashValue128;
 import com.dynatrace.hash4j.hashing.Hashing;
 import com.google.common.base.Predicates;
+import io.netty.util.concurrent.FastThreadLocal;
 import org.agrona.collections.Int2IntHashMap;
 
 import org.apache.cassandra.db.LivenessInfo;
@@ -67,6 +68,8 @@ import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.UUIDSerializer;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
+import org.apache.cassandra.utils.memory.LittleEndianMemoryUtil;
+import org.apache.cassandra.utils.memory.MemoryUtil;
 import org.apache.cassandra.utils.vint.VIntCoding;
 
 /// Wire response for `TRIE_READ_REQ` and `TRIE_RANGE_REQ`, carrying either a [TrieDigestResponse] or a
@@ -974,8 +977,53 @@ public abstract class TrieReadResponse implements SharedMessagePayload
 
         private static final ByteAccess<ByteBuffer> BB_BE = ByteAccess.forByteBuffer(ByteOrder.BIG_ENDIAN);
         private static final ByteAccess<ByteBuffer> BB_LE = ByteAccess.forByteBuffer(ByteOrder.LITTLE_ENDIAN);
+        private static final ByteAccess<ByteBuffer> DIRECT_BYTE_ACCESS = new ByteAccess<ByteBuffer>()
+        {
+            @Override
+            public byte getByte(ByteBuffer buf, long idx)
+            {
+                return MemoryUtil.getByte(MemoryUtil.getReadAddress(buf) + idx);
+            }
 
-        private final HashStream128 h;
+            @Override
+            public int getByteAsUnsignedInt(ByteBuffer buf, long idx)
+            {
+                return MemoryUtil.getByte(MemoryUtil.getReadAddress(buf) + idx) & 0xFF;
+            }
+
+            @Override
+            public long getByteAsUnsignedLong(ByteBuffer buf, long idx)
+            {
+                return MemoryUtil.getByte(MemoryUtil.getReadAddress(buf) + idx) & 0xFFL;
+            }
+
+            @Override
+            public int getInt(ByteBuffer buf, long idx)
+            {
+                return LittleEndianMemoryUtil.getInt(MemoryUtil.getReadAddress(buf) + idx);
+            }
+
+            @Override
+            public long getIntAsUnsignedLong(ByteBuffer buf, long idx)
+            {
+                return LittleEndianMemoryUtil.getInt(MemoryUtil.getReadAddress(buf) + idx) & 0xFFFFFFFFL;
+            }
+
+            @Override
+            public long getLong(ByteBuffer buf, long idx)
+            {
+                return LittleEndianMemoryUtil.getLong(MemoryUtil.getReadAddress(buf) + idx);
+            }
+
+            @Override
+            public void copyToByteArray(ByteBuffer buf, long idx, byte[] dest, int destOffset, int len)
+            {
+                MemoryUtil.getBytes(MemoryUtil.getReadAddress(buf) + idx, dest, destOffset, len);
+            }
+        };
+        private static final FastThreadLocal<HashStream128> HASH_STREAM_POOL = new FastThreadLocal<>();
+
+        private HashStream128 h;
         /// The lengths of the keys of the current partition and row.
         private int partitionLength;
         private int rowLength;
@@ -985,7 +1033,25 @@ public abstract class TrieReadResponse implements SharedMessagePayload
 
         public LiveDigestAccumulator()
         {
-            this.h = Hashing.xxh3_128().hashStream();
+            this.h = acquireHashStream();
+        }
+
+        private static HashStream128 acquireHashStream()
+        {
+            HashStream128 stream = HASH_STREAM_POOL.get();
+            if (stream != null)
+            {
+                HASH_STREAM_POOL.set(null);
+                stream.reset();
+                return stream;
+            }
+            return Hashing.xxh3_128().hashStream();
+        }
+
+        private static void releaseHashStream(HashStream128 stream)
+        {
+            if (HASH_STREAM_POOL.get() == null)
+                HASH_STREAM_POOL.set(stream);
         }
 
         /// Adds the entry with key `prefix || body[0, bodyLength)` (`prefix` may be null) and the given content, which
@@ -1158,15 +1224,26 @@ public abstract class TrieReadResponse implements SharedMessagePayload
         /// The version of the schema stands for the columns and their indexes.
         public HashValue128 finish(UUID tableSchemaVersion, boolean hasMoreData, int rowCount, DeletionSummary deletionSummary)
         {
-            h.putByte((byte) 0xFF);
-            h.putLong(tableSchemaVersion.getMostSignificantBits());
-            h.putLong(tableSchemaVersion.getLeastSignificantBits());
-            h.putByte(deletionSummary.mode.code);
-            h.putByte((byte) (hasMoreData ? 1 : 0));
-            h.putInt(rowCount);
-            if (deletionSummary.mode == TrieSummaryMode.EXACT)
-                updateExactDeletionDigest(h, deletionSummary);
-            return h.get();
+            HashStream128 stream = this.h;
+            if (stream == null)
+                throw new IllegalStateException("LiveDigestAccumulator already finished");
+            this.h = null;
+            try
+            {
+                stream.putByte((byte) 0xFF);
+                stream.putLong(tableSchemaVersion.getMostSignificantBits());
+                stream.putLong(tableSchemaVersion.getLeastSignificantBits());
+                stream.putByte(deletionSummary.mode.code);
+                stream.putByte((byte) (hasMoreData ? 1 : 0));
+                stream.putInt(rowCount);
+                if (deletionSummary.mode == TrieSummaryMode.EXACT)
+                    updateExactDeletionDigest(stream, deletionSummary);
+                return stream.get();
+            }
+            finally
+            {
+                releaseHashStream(stream);
+            }
         }
 
         static void putBufferWithLength(HashStream128 h, ByteBuffer buf)
@@ -1179,7 +1256,16 @@ public abstract class TrieReadResponse implements SharedMessagePayload
 
         private static void putBytes(HashStream128 h, ByteBuffer buf, int start, int length)
         {
-            h.putBytes(buf, start, length, buf.order() == ByteOrder.BIG_ENDIAN ? BB_BE : BB_LE);
+            if (start < 0 || length < 0 || start > buf.limit() - length)
+                throw new IndexOutOfBoundsException("start=" + start + ", length=" + length + ", limit=" + buf.limit());
+            if (length == 0)
+                return;
+            if (buf.hasArray())
+                h.putBytes(buf.array(), buf.arrayOffset() + start, length);
+            else if (MemoryUtil.isDirectByteBuffer(buf))
+                h.putBytes(buf, start, length, DIRECT_BYTE_ACCESS);
+            else
+                h.putBytes(buf, start, length, buf.order() == ByteOrder.BIG_ENDIAN ? BB_BE : BB_LE);
         }
     }
 

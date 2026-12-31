@@ -115,6 +115,7 @@ import org.apache.cassandra.io.sstable.metadata.StatsMetadata;
 import org.apache.cassandra.io.util.CompressedChunkReader;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.io.util.File;
+import org.apache.cassandra.io.util.PageAware;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.ByteBufferUtil;
@@ -2612,12 +2613,10 @@ public class TrieTableLayoutTest extends CQLTester
                 assertEquals("Scanner must bypass ChunkCache", 0, ChunkCache.instance.sizeOfFile(dataFile));
                 assertEquals("Scanner must bypass ChunkCache for Partitions.db", 0, ChunkCache.instance.sizeOfFile(partitionsFile));
 
-                // Point reads on flushed SSTables must cache Data.db (and Partitions.db when non-mmap) when ChunkCache is enabled.
+                // Point reads on flushed SSTables must cache Data.db when ChunkCache is enabled.
                 assertEquals(ChunkCache.instance, new TrieTableWriter.Builder(reader.descriptor).getChunkCache());
                 assertEquals(150, rowCount(reader, cfs.decorateKey(Int32Type.instance.decompose(1))));
                 assertTrue("Point read must cache Data.db", ChunkCache.instance.sizeOfFile(dataFile) > 0);
-                if (DatabaseDescriptor.getIndexAccessMode() != Config.DiskAccessMode.mmap)
-                    assertTrue("Point read must cache Partitions.db", ChunkCache.instance.sizeOfFile(partitionsFile) > 0);
                 ChunkCache.instance.invalidateFileNow(dataFile);
                 ChunkCache.instance.invalidateFileNow(partitionsFile);
             }
@@ -2659,21 +2658,44 @@ public class TrieTableLayoutTest extends CQLTester
     {
         Assume.assumeTrue(ChunkCache.instance != null);
         boolean wasEnabled = ChunkCache.instance.isEnabled();
+        Config.DiskAccessMode indexAccessMode = DatabaseDescriptor.getIndexAccessMode();
         try
         {
             ChunkCache.instance.enable(true);
-            // An unencrypted index is not cached when it is mapped.
+            // A small index fits in the cached root page and avoids ChunkCache.
             createTable("CREATE TABLE %s (pk int PRIMARY KEY, v int) WITH memtable = 'trie' AND compression = " + ENCRYPTION);
             execute("INSERT INTO %s (pk, v) VALUES (1, 1)");
             flush();
             assertRows(execute("SELECT v FROM %s WHERE pk = 1"), row(1));
-            SSTableReader flushed = getCurrentColumnFamilyStore().getLiveSSTables().iterator().next();
-            assertTrue(ChunkCache.instance.sizeOfFile(flushed.descriptor.fileFor(TrieTableFormat.Components.PARTITION_INDEX)) > 0);
+            TrieTableReader small = (TrieTableReader) getCurrentColumnFamilyStore().getLiveSSTables().iterator().next();
+            assertTrue(small.footer().rootPosition <= PageAware.PAGE_SIZE);
+            assertEquals(0, ChunkCache.instance.sizeOfFile(small.descriptor.fileFor(TrieTableFormat.Components.PARTITION_INDEX)));
+
+            // The pages of a larger index before the cached root page are in ChunkCache, unless the index is mapped. An
+            // encrypted one never is.
+            testReadsCachePartitionIndexOfManyPages(ENCRYPTION);
+            DatabaseDescriptor.setIndexAccessMode(Config.DiskAccessMode.standard);
+            testReadsCachePartitionIndexOfManyPages("{'enabled': false}");
         }
         finally
         {
+            DatabaseDescriptor.setIndexAccessMode(indexAccessMode);
             ChunkCache.instance.enable(wasEnabled);
         }
+    }
+
+    private void testReadsCachePartitionIndexOfManyPages(String compression) throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, v int) WITH memtable = 'trie' AND compression = " + compression);
+        disableCompaction();
+        for (int pk = 0; pk < 1000; pk++)
+            execute("INSERT INTO %s (pk, v) VALUES (?, ?)", pk, pk);
+        flush();
+        TrieTableReader reader = (TrieTableReader) getCurrentColumnFamilyStore().getLiveSSTables().iterator().next();
+        assertTrue(reader.footer().rootPosition > PageAware.PAGE_SIZE);
+        for (int pk = 0; pk < 20; pk++)
+            assertRows(execute("SELECT v FROM %s WHERE pk = ?", pk), row(pk));
+        assertTrue(ChunkCache.instance.sizeOfFile(reader.descriptor.fileFor(TrieTableFormat.Components.PARTITION_INDEX)) > 0);
     }
 
     @Test

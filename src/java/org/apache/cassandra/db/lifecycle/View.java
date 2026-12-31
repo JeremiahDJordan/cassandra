@@ -134,7 +134,7 @@ public class View
      */
     public Iterable<Memtable> getAllMemtables()
     {
-        return concat(flushingMemtables, liveMemtables);
+        return flushingMemtables.isEmpty() ? liveMemtables : concat(flushingMemtables, liveMemtables);
     }
 
     // shortcut for all live sstables, so can efficiently use it for size, etc

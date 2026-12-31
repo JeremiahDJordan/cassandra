@@ -153,7 +153,7 @@ public final class TrieLocalReadExecutor
                                             ResponseUse use,
                                             UUID schemaVersion)
     {
-        assert controller != null;
+        assert controller != null && controller.validForReadOn(cfs);
         boolean isSinglePartition = command instanceof SinglePartitionReadCommand;
         (isSinglePartition ? cfs.metric.readRequests : cfs.metric.rangeRequests).inc();
         long startNanos = Clock.Global.nanoTime();
@@ -208,56 +208,56 @@ public final class TrieLocalReadExecutor
         TableMetadata currentMeta = cfs.metadata();
         Slices forwardSlices = command.clusteringIndexFilter().getSlices(currentMeta);
 
-        try (ColumnFamilyStore.RefViewFragment view = cfs.selectAndReference(View.select(SSTableSet.LIVE, key)))
+        ColumnFamilyStore.ViewFragment view = cfs.select(View.select(SSTableSet.LIVE, key));
+        long tokenBefore = viewToken(cfs, view, key, digestOnly, use);
+        long truncGen = cfs.getTrieTruncateGeneration();
+        RequestedRows requestedRows = RequestedRows.of(command, currentMeta, use == ResponseUse.MERGED || use == ResponseUse.COMPARED);
+        List<TrieSourceCollector.PartitionSource> sources = TrieSourceCollector.collectPartitionSources(
+            key, forwardSlices, command.columnFilter(), command, requestedRows, view, currentMeta, !command.isReversed(), false);
+        try (ExecutionContext ctx = new ExecutionContext(command, cfs, controller, currentMeta, tokenBefore, truncGen,
+                                                         true, key, requestedRows, view, sources, digestOnly, true, use, schemaVersion))
         {
-            long tokenBefore = viewToken(cfs, view, key, use);
-            long truncGen = cfs.getTrieTruncateGeneration();
-            RequestedRows requestedRows = RequestedRows.of(command, currentMeta, use == ResponseUse.MERGED || use == ResponseUse.COMPARED);
-            List<TrieSourceCollector.PartitionSource> sources = TrieSourceCollector.collectPartitionSources(
-                key, forwardSlices, command.columnFilter(), command, requestedRows, view, currentMeta, !command.isReversed(), false);
-            try (ExecutionContext ctx = new ExecutionContext(command, cfs, controller, currentMeta, tokenBefore, truncGen,
-                                                             true, key, requestedRows, view, sources, digestOnly, true, use, schemaVersion))
+            try
             {
-                try
+                int sstablesRead = TrieSourceCollector.countSSTables(sources);
+                if (!sources.isEmpty())
                 {
-                    int sstablesRead = TrieSourceCollector.countSSTables(sources);
-                    if (!sources.isEmpty())
-                    {
-                        cfs.metric.topReadPartitionFrequency.addSample(key.getKey(), 1);
-                        cfs.metric.topReadPartitionSSTableCount.addSample(key.getKey(), sstablesRead);
-                        ctx.processPartition(key, EMPTY_BYTES, command.clusteringIndexFilter(), sources);
-                    }
-                    cfs.metric.updateSSTableIterated(sstablesRead, view.sstables.size(), Clock.Global.nanoTime() - startNanos);
-                    controller.updateSstablesIteratedPerRow(sstablesRead);
-                    long tokenAfter = viewToken(cfs, view, key, use);
-                    if (tokenBefore == TrieReadMergeResolver.UNSTABLE_VIEW_TOKEN
-                        || tokenAfter == TrieReadMergeResolver.UNSTABLE_VIEW_TOKEN
-                        || tokenBefore != tokenAfter)
-                    {
+                    cfs.metric.topReadPartitionFrequency.addSample(key.getKey(), 1);
+                    cfs.metric.topReadPartitionSSTableCount.addSample(key.getKey(), sstablesRead);
+                    ctx.processPartition(key, EMPTY_BYTES, command.clusteringIndexFilter(), sources);
+                }
+                cfs.metric.updateSSTableIterated(sstablesRead, view.sstables.size(), Clock.Global.nanoTime() - startNanos);
+                controller.updateSstablesIteratedPerRow(sstablesRead);
+                if (tokenBefore != TrieReadMergeResolver.UNSTABLE_VIEW_TOKEN)
+                {
+                    long tokenAfter = viewToken(cfs, view, key, digestOnly, use);
+                    if (tokenAfter == TrieReadMergeResolver.UNSTABLE_VIEW_TOKEN || tokenBefore != tokenAfter)
                         ctx.markViewTokenUnstable();
-                    }
-                    return ctx.buildResponse();
                 }
-                finally
-                {
-                    ctx.limitTracker.recordLocalReadSizeMetric();
-                }
+                return ctx.buildResponse();
             }
             finally
             {
-                TrieSourceCollector.closeSources(sources);
+                ctx.limitTracker.recordLocalReadSizeMetric();
             }
+        }
+        finally
+        {
+            TrieSourceCollector.closeSources(sources);
         }
     }
 
     /// The token that shows whether a later read sees the same view and memtable deletions (see
-    /// [TrieReadMergeResolver#computeViewToken]). It is only of use if the response is merged.
+    /// [TrieReadMergeResolver#computeViewToken]). It is only of use if a data response is merged.
     private static long viewToken(ColumnFamilyStore cfs,
                                   ColumnFamilyStore.ViewFragment view,
                                   @Nullable DecoratedKey key,
+                                  boolean digestOnly,
                                   ResponseUse use)
     {
-        return use == ResponseUse.MERGED ? TrieReadMergeResolver.computeViewToken(cfs, view, key) : TrieReadMergeResolver.UNSTABLE_VIEW_TOKEN;
+        return !digestOnly && use == ResponseUse.MERGED
+               ? TrieReadMergeResolver.computeViewToken(cfs, view, key)
+               : TrieReadMergeResolver.UNSTABLE_VIEW_TOKEN;
     }
 
     private static TrieReadResponse executeRange(PartitionRangeReadCommand command,
@@ -271,100 +271,97 @@ public final class TrieLocalReadExecutor
         AbstractBounds<PartitionPosition> keyRange = dataRange.keyRange();
         TableMetadata currentMeta = cfs.metadata();
 
-        try (ColumnFamilyStore.RefViewFragment view = cfs.selectAndReference(View.selectLive(keyRange)))
+        ColumnFamilyStore.ViewFragment view = cfs.select(View.selectLive(keyRange));
+        long tokenBefore = viewToken(cfs, view, null, digestOnly, use);
+        long truncGen = cfs.getTrieTruncateGeneration();
+        try (ExecutionContext ctx = new ExecutionContext(command, cfs, controller, currentMeta, tokenBefore, truncGen,
+                                                         false, null, null, view, null, digestOnly, true, use, schemaVersion))
         {
-            long tokenBefore = viewToken(cfs, view, null, use);
-            long truncGen = cfs.getTrieTruncateGeneration();
-            try (ExecutionContext ctx = new ExecutionContext(command, cfs, controller, currentMeta, tokenBefore, truncGen,
-                                                             false, null, null, view, null, digestOnly, true, use, schemaVersion))
+            List<TrieSourceCollector.RangeSourceCursor> cursors = TrieSourceCollector.openRangeSourceCursors(command, keyRange, view, currentMeta);
+            cfs.metric.updateSSTableIteratedInRangeRead(cursors.size() - Iterables.size(view.memtables));
+            Throwable closeError = null;
+            try
             {
-                List<TrieSourceCollector.RangeSourceCursor> cursors = TrieSourceCollector.openRangeSourceCursors(command, keyRange, view, currentMeta);
-                cfs.metric.updateSSTableIteratedInRangeRead(cursors.size() - Iterables.size(view.memtables));
-                Throwable closeError = null;
-                try
-                {
-                    PriorityQueue<TrieSourceCollector.RangeSourceCursor> heap = new PriorityQueue<>(
-                        Math.max(1, cursors.size()),
-                        Comparator.comparing(TrieSourceCollector.RangeSourceCursor::currentKey));
+                PriorityQueue<TrieSourceCollector.RangeSourceCursor> heap = new PriorityQueue<>(
+                    Math.max(1, cursors.size()),
+                    Comparator.comparing(TrieSourceCollector.RangeSourceCursor::currentKey));
 
-                    for (int i = 0; i < cursors.size(); i++)
+                for (int i = 0; i < cursors.size(); i++)
+                {
+                    TrieSourceCollector.RangeSourceCursor rc = cursors.get(i);
+                    if (rc.advanceToNext())
+                        heap.add(rc);
+                }
+
+                List<TrieSourceCollector.RangeSourceCursor> matching = new ArrayList<>(cursors.size());
+                List<TrieSourceCollector.PartitionSource> sources = new ArrayList<>(cursors.size());
+                int partitionsVisited = 0;
+
+                while (!heap.isEmpty() && !ctx.limitTracker.stopAll)
+                {
+                    if ((++partitionsVisited & 0xFF) == 0)
+                        controller.checkForCancellation();
+
+                    TrieSourceCollector.RangeSourceCursor first = heap.poll();
+                    DecoratedKey dk = first.currentKey();
+                    matching.clear();
+                    matching.add(first);
+                    while (!heap.isEmpty() && heap.peek().currentKey().equals(dk))
+                        matching.add(heap.poll());
+
+                    sources.clear();
+                    for (int i = 0; i < matching.size(); i++)
                     {
-                        TrieSourceCollector.RangeSourceCursor rc = cursors.get(i);
+                        TrieSourceCollector.PartitionSource ps = matching.get(i).currentPartitionSource(currentMeta);
+                        if (ps != null)
+                            sources.add(ps);
+                    }
+
+                    if (!sources.isEmpty())
+                    {
+                        ClusteringIndexFilter filter = dataRange.clusteringIndexFilter(dk);
+                        byte[] pkOss50 = TrieReadMergeResolver.toOss50Bytes(dk);
+                        ctx.processPartition(dk, pkOss50, filter, sources);
+                    }
+
+                    for (int i = 0; i < matching.size(); i++)
+                    {
+                        TrieSourceCollector.RangeSourceCursor rc = matching.get(i);
                         if (rc.advanceToNext())
                             heap.add(rc);
                     }
+                }
 
-                    List<TrieSourceCollector.RangeSourceCursor> matching = new ArrayList<>(cursors.size());
-                    List<TrieSourceCollector.PartitionSource> sources = new ArrayList<>(cursors.size());
-                    int partitionsVisited = 0;
-
-                    while (!heap.isEmpty() && !ctx.limitTracker.stopAll)
-                    {
-                        if ((++partitionsVisited & 0xFF) == 0)
-                            controller.checkForCancellation();
-
-                        TrieSourceCollector.RangeSourceCursor first = heap.poll();
-                        DecoratedKey dk = first.currentKey();
-                        matching.clear();
-                        matching.add(first);
-                        while (!heap.isEmpty() && heap.peek().currentKey().equals(dk))
-                            matching.add(heap.poll());
-
-                        sources.clear();
-                        for (int i = 0; i < matching.size(); i++)
-                        {
-                            TrieSourceCollector.PartitionSource ps = matching.get(i).currentPartitionSource(currentMeta);
-                            if (ps != null)
-                                sources.add(ps);
-                        }
-
-                        if (!sources.isEmpty())
-                        {
-                            ClusteringIndexFilter filter = dataRange.clusteringIndexFilter(dk);
-                            byte[] pkOss50 = TrieReadMergeResolver.toOss50Bytes(dk);
-                            ctx.processPartition(dk, pkOss50, filter, sources);
-                        }
-
-                        for (int i = 0; i < matching.size(); i++)
-                        {
-                            TrieSourceCollector.RangeSourceCursor rc = matching.get(i);
-                            if (rc.advanceToNext())
-                                heap.add(rc);
-                        }
-                    }
-
-                    long tokenAfter = viewToken(cfs, view, null, use);
-                    if (tokenBefore == TrieReadMergeResolver.UNSTABLE_VIEW_TOKEN
-                        || tokenAfter == TrieReadMergeResolver.UNSTABLE_VIEW_TOKEN
-                        || tokenBefore != tokenAfter)
-                    {
+                if (tokenBefore != TrieReadMergeResolver.UNSTABLE_VIEW_TOKEN)
+                {
+                    long tokenAfter = viewToken(cfs, view, null, digestOnly, use);
+                    if (tokenAfter == TrieReadMergeResolver.UNSTABLE_VIEW_TOKEN || tokenBefore != tokenAfter)
                         ctx.markViewTokenUnstable();
-                    }
-                    return ctx.buildResponse();
                 }
-                catch (Throwable t)
+                return ctx.buildResponse();
+            }
+            catch (Throwable t)
+            {
+                closeError = t;
+                throw t;
+            }
+            finally
+            {
+                for (int i = 0; i < cursors.size(); i++)
                 {
-                    closeError = t;
-                    throw t;
-                }
-                finally
-                {
-                    for (int i = 0; i < cursors.size(); i++)
+                    try
                     {
-                        try
-                        {
-                            cursors.get(i).close();
-                        }
-                        catch (Throwable t)
-                        {
-                            if (closeError != null)
-                                closeError.addSuppressed(t);
-                            else
-                                closeError = t;
-                        }
+                        cursors.get(i).close();
                     }
-                    ctx.limitTracker.recordLocalReadSizeMetric();
+                    catch (Throwable t)
+                    {
+                        if (closeError != null)
+                            closeError.addSuppressed(t);
+                        else
+                            closeError = t;
+                    }
                 }
+                ctx.limitTracker.recordLocalReadSizeMetric();
             }
         }
     }
@@ -447,6 +444,7 @@ public final class TrieLocalReadExecutor
         @Nullable
         private final QueriedPaths queriedRegulars;
 
+        private final UUID localSchemaVersion;
         /// Whether the coordinator has the schema of this node.
         private final boolean isSchemaMatched;
         /// Whether the live trie has a static row.
@@ -539,7 +537,8 @@ public final class TrieLocalReadExecutor
             this.allFetchedQueriedAndWholeColumns = allQueried && allWhole;
             this.skipsValuesOfComplexColumns = !allComplexQueried;
 
-            this.isSchemaMatched = schemaVersion.equals(TrieReadMergeResolver.tableSchemaVersion(currentMeta));
+            this.localSchemaVersion = currentMeta.trieSchemaVersion();
+            this.isSchemaMatched = schemaVersion.equals(localSchemaVersion);
             this.limitTracker = new TrieReadLimitTracker(command, cfs, currentMeta, singlePartition);
             EncodingStats streamStats = allowStreaming && !digestOnly
                                         ? TrieSourceCollector.streamingStatsLowerBound(view, singlePartitionSources)
@@ -2072,7 +2071,7 @@ public final class TrieLocalReadExecutor
             {
                 limitTracker.recordMetricsAndWarnings();
                 TrieReadResponse.DeletionSummary summary = deletionSummaryBuilder.build();
-                HashValue128 digest = sink.finishDigest(TrieReadMergeResolver.tableSchemaVersion(currentMeta),
+                HashValue128 digest = sink.finishDigest(localSchemaVersion,
                                                         limitTracker.hasMoreData,
                                                         limitTracker.rowCount,
                                                         summary);
@@ -2108,7 +2107,7 @@ public final class TrieLocalReadExecutor
                 else
                     describeColumns(builder);
                 return builder.flags(flags)
-                              .tableSchemaVersion(TrieReadMergeResolver.tableSchemaVersion(currentMeta))
+                              .tableSchemaVersion(localSchemaVersion)
                               .generations(viewGen, truncGen)
                               .rowCount(limitTracker.rowCount)
                               .logicalLiveDataSize(limitTracker.logicalLiveDataSize)

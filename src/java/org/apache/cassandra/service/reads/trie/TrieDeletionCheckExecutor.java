@@ -174,18 +174,16 @@ public final class TrieDeletionCheckExecutor
                                                                         @Nullable Int2IntHashMap regularMap,
                                                                         List<TrieDeletionCheckResponse.Result> results)
     {
-        try (ColumnFamilyStore.RefViewFragment view = cfs.selectAndReference(View.select(SSTableSet.LIVE, dk)))
+        ColumnFamilyStore.ViewFragment view = cfs.select(View.select(SSTableSet.LIVE, dk));
+        try
         {
-            try
-            {
-                return checkPartitionGroup(cfs, view, currentMeta, dk, isSinglePartition, expectedViewToken, candidates,
-                                           nowInSec, includeRepair, staticMap, regularMap, results);
-            }
-            catch (Throwable t)
-            {
-                TrieSourceCollector.throwIfDamaged(dk, view, t);
-                throw t;
-            }
+            return checkPartitionGroup(cfs, view, currentMeta, dk, isSinglePartition, expectedViewToken, candidates,
+                                       nowInSec, includeRepair, staticMap, regularMap, results);
+        }
+        catch (Throwable t)
+        {
+            TrieSourceCollector.throwIfDamaged(dk, view, t);
+            throw t;
         }
     }
 

@@ -19,6 +19,7 @@ package org.apache.cassandra.db.memtable;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.Collections;
+import java.util.concurrent.atomic.AtomicLong;
 
 import org.junit.Test;
 
@@ -30,6 +31,8 @@ import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.LivenessInfo;
 import org.apache.cassandra.db.RangeTombstone;
+import org.apache.cassandra.db.lifecycle.SSTableSet;
+import org.apache.cassandra.db.lifecycle.View;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.partitions.BTreePartitionUpdate;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
@@ -46,6 +49,7 @@ import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.service.reads.trie.TrieReadMergeResolver;
 import org.apache.cassandra.utils.concurrent.OpOrder;
 
 import static org.junit.Assert.assertEquals;
@@ -83,7 +87,7 @@ public class TrieMemtablePartitionMetadataTest extends CQLTester
         assertTrue(update.mayHaveDeletionOrExpiring());
         try (OpOrder.Group group = Keyspace.writeOrder.start())
         {
-            mt.put(update, new FailingCommitTransaction(), group);
+            mt.put(update, new CommitTransaction(() -> { throw new IllegalStateException("index commit failed"); }), group);
             fail("Expected the index commit to fail");
         }
         catch (IllegalStateException e)
@@ -218,6 +222,54 @@ public class TrieMemtablePartitionMetadataTest extends CQLTester
         assertEpochAdvanced(mt, key2, key2Part, key2Total);
     }
 
+    @Test
+    public void testViewTokenChangesOnlyForDeletionsAndExpiringWrites() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, v int, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        TrieMemtable mt = currentTrieMemtable();
+        DecoratedKey key1 = cfs.decorateKey(Int32Type.instance.decompose(1));
+        DecoratedKey key2 = cfs.decorateKey(Int32Type.instance.decompose(2));
+        assertEquals(0L, mt.partitionWriteEpoch(key1));
+        assertEquals(0L, mt.totalWriteEpoch());
+        long cleanToken = viewToken(cfs, key1);
+
+        execute("INSERT INTO %s (pk, ck, v) VALUES (1, 1, 10)");
+        execute("INSERT INTO %s (pk, ck, v) VALUES (1, 2, 20)");
+        execute("INSERT INTO %s (pk, ck, v) VALUES (2, 1, 10)");
+        assertEquals(0L, mt.partitionWriteEpoch(key1));
+        assertEquals(0L, mt.partitionWriteEpoch(key2));
+        assertEquals(0L, mt.totalWriteEpoch());
+        assertEquals(cleanToken, viewToken(cfs, key1));
+
+        // The token is unstable while the first deletion is being written.
+        PartitionUpdate.SimpleBuilder builder = PartitionUpdate.simpleBuilder(currentTableMetadata(), 1);
+        builder.row(1).delete();
+        AtomicLong tokenDuringWrite = new AtomicLong();
+        try (OpOrder.Group group = Keyspace.writeOrder.start())
+        {
+            mt.put(builder.build(), new CommitTransaction(() -> tokenDuringWrite.set(viewToken(cfs, key1))), group);
+        }
+        assertEquals(TrieReadMergeResolver.UNSTABLE_VIEW_TOKEN, tokenDuringWrite.get());
+        long deletionEpoch = mt.partitionWriteEpoch(key1);
+        long deletionTotal = mt.totalWriteEpoch();
+        long deletionToken = viewToken(cfs, key1);
+        assertTrue(deletionEpoch > 0L);
+        assertTrue(deletionTotal > 0L);
+        assertNotEquals(TrieReadMergeResolver.UNSTABLE_VIEW_TOKEN, deletionToken);
+        assertNotEquals(cleanToken, deletionToken);
+
+        execute("INSERT INTO %s (pk, ck, v) VALUES (1, 2, 30) USING TTL 60");
+        assertEpochAdvanced(mt, key1, deletionEpoch, deletionTotal);
+        assertNotEquals(deletionToken, viewToken(cfs, key1));
+        assertEquals(0L, mt.partitionWriteEpoch(key2));
+    }
+
+    private static long viewToken(ColumnFamilyStore cfs, DecoratedKey key)
+    {
+        return TrieReadMergeResolver.computeViewToken(cfs, cfs.select(View.select(SSTableSet.LIVE, key)), key);
+    }
+
     private static long assertEpochAdvanced(TrieMemtable mt, DecoratedKey key, long prevPart, long prevTotal)
     {
         long part = mt.partitionWriteEpoch(key);
@@ -242,8 +294,15 @@ public class TrieMemtablePartitionMetadataTest extends CQLTester
         }
     }
 
-    private static class FailingCommitTransaction implements UpdateTransaction
+    private static class CommitTransaction implements UpdateTransaction
     {
+        private final Runnable onCommit;
+
+        CommitTransaction(Runnable onCommit)
+        {
+            this.onCommit = onCommit;
+        }
+
         public void start() {}
         public void onPartitionDeletion(DeletionTime deletionTime) {}
         public void onRangeTombstone(RangeTombstone rangeTombstone) {}
@@ -255,7 +314,7 @@ public class TrieMemtablePartitionMetadataTest extends CQLTester
 
         public void commit()
         {
-            throw new IllegalStateException("index commit failed");
+            onCommit.run();
         }
     }
 }

@@ -87,6 +87,18 @@ public abstract class MemoryUtil
         return unsafe.getLong(buffer, DIRECT_BYTE_BUFFER_ADDRESS_OFFSET);
     }
 
+    public static boolean isDirectByteBuffer(ByteBuffer buffer)
+    {
+        Class<?> clazz = buffer.getClass();
+        return clazz == DIRECT_BYTE_BUFFER_CLASS || clazz == RO_DIRECT_BYTE_BUFFER_CLASS;
+    }
+
+    public static long getReadAddress(ByteBuffer buffer)
+    {
+        assert isDirectByteBuffer(buffer);
+        return unsafe.getLong(buffer, DIRECT_BYTE_BUFFER_ADDRESS_OFFSET);
+    }
+
     public static long allocate(long size)
     {
         memoryAllocated.addAndGet(size);

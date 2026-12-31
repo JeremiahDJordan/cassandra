@@ -132,6 +132,45 @@ public final class TrieTablePartitionIndex
         return layout.isPlain() ? file : new ContentRebuffererFactory(file, layout);
     }
 
+    /// Reads `length` content bytes starting at `start` into a read-only heap buffer without populating the chunk cache.
+    static ByteBuffer readContentRange(FileHandle partitionsFile, long start, int length)
+    {
+        assert start >= 0 && length > 0;
+        RebuffererFactory content = contentOf(partitionsFile);
+        byte[] bytes = new byte[length];
+        Rebufferer rebufferer = content.instantiateUncachedRebufferer();
+        try
+        {
+            int copied = 0;
+            while (copied < length)
+            {
+                long pos = start + copied;
+                Rebufferer.BufferHolder holder = rebufferer.rebuffer(pos);
+                try
+                {
+                    ByteBuffer buf = holder.buffer();
+                    int offset = (int) (pos - holder.offset());
+                    int available = buf.limit() - offset;
+                    if (available <= 0)
+                        throw new CorruptSSTableException(new IOException("Unexpected end of Partitions.db at " + pos), partitionsFile.path());
+                    int toCopy = Math.min(length - copied, available);
+                    buf.position(offset);
+                    buf.get(bytes, copied, toCopy);
+                    copied += toCopy;
+                }
+                finally
+                {
+                    holder.release();
+                }
+            }
+        }
+        finally
+        {
+            rebufferer.closeReader();
+        }
+        return ByteBuffer.wrap(bytes).asReadOnlyBuffer();
+    }
+
     /// What the index has for a partition.
     static final class Entry
     {
@@ -560,6 +599,150 @@ public final class TrieTablePartitionIndex
         public long fileLength()
         {
             return cutoff + tail.limit();
+        }
+    }
+
+    /// `Partitions.db` with its content from `cutoff` to the root, `rootPage`, read from memory. The file has the same
+    /// bytes there.
+    static final class RootPageRebuffererFactory extends PartitionsView
+    {
+        private final ByteBuffer rootPage;
+        private final long cutoff;
+        private final Rebufferer.BufferHolder rootPageHolder;
+        /// Used by all readers. Null if each one needs its own rebufferer of the file.
+        @Nullable
+        private final Rebufferer shared;
+
+        RootPageRebuffererFactory(RebuffererFactory file, ByteBuffer rootPage, long rootPosition)
+        {
+            super(file);
+            this.rootPage = rootPage;
+            this.cutoff = rootPosition - rootPage.limit();
+            this.rootPageHolder = new Rebufferer.BufferHolder()
+            {
+                @Override
+                public ByteBuffer buffer()
+                {
+                    return rootPage.duplicate();
+                }
+
+                @Override
+                public long offset()
+                {
+                    return cutoff;
+                }
+
+                @Override
+                public void release()
+                {
+                }
+            };
+            if (cutoff == 0)
+                this.shared = new RootPageRebufferer(this, null);
+            else
+                this.shared = file.supportsConcurrentHolders(false) ? new RootPageRebufferer(this, file.instantiateRebufferer(false)) : null;
+        }
+
+        @Override
+        public Rebufferer instantiateRebufferer(boolean isScan)
+        {
+            if (shared != null && (cutoff == 0 || !isScan))
+                return shared;
+            return new RootPageRebufferer(this, file.instantiateRebufferer(isScan));
+        }
+
+        @Override
+        public Rebufferer instantiateUncachedRebufferer()
+        {
+            return cutoff == 0 ? shared : new RootPageRebufferer(this, file.instantiateUncachedRebufferer());
+        }
+
+        @Override
+        public boolean supportsConcurrentHolders(boolean isScan)
+        {
+            return cutoff == 0 || file.supportsConcurrentHolders(isScan);
+        }
+
+        @Override
+        public long fileLength()
+        {
+            return cutoff + rootPage.limit();
+        }
+    }
+
+    private static final class RootPageRebufferer implements Rebufferer
+    {
+        private final RootPageRebuffererFactory factory;
+        /// Reads what is before the root page. Null if there is nothing.
+        @Nullable
+        private final Rebufferer file;
+
+        RootPageRebufferer(RootPageRebuffererFactory factory, @Nullable Rebufferer file)
+        {
+            this.factory = factory;
+            this.file = file;
+        }
+
+        @Override
+        public BufferHolder rebuffer(long position)
+        {
+            return position >= factory.cutoff ? factory.rootPageHolder : file.rebuffer(position);
+        }
+
+        @Override
+        public boolean supportsConcurrentHolders()
+        {
+            return file == null || file.supportsConcurrentHolders();
+        }
+
+        @Override
+        public void closeReader()
+        {
+            if (file != null)
+                file.closeReader();
+        }
+
+        @Override
+        public void close()
+        {
+            if (file != null)
+                file.close();
+        }
+
+        @Override
+        public ChannelProxy channel()
+        {
+            return factory.channel();
+        }
+
+        @Override
+        public long fileLength()
+        {
+            return factory.fileLength();
+        }
+
+        @Override
+        public double getCrcCheckChance()
+        {
+            return factory.getCrcCheckChance();
+        }
+
+        @Override
+        public long adjustPosition(long position)
+        {
+            return factory.adjustPosition(position);
+        }
+
+        @Override
+        public long positionForSkip(long currentPosition, int bytesToSkip)
+        {
+            return factory.positionForSkip(currentPosition, bytesToSkip);
+        }
+
+        @Override
+        public long remainingBytes(long position)
+        {
+            return factory.remainingBytes(position);
         }
     }
 

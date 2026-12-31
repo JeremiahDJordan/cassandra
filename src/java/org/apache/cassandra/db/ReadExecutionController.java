@@ -194,7 +194,7 @@ public class ReadExecutionController implements AutoCloseable
         return cfs.onlyPurgeRepairedTombstones() ? Math.min(gcBefore, oldestUnrepairedTombstone(view)) : gcBefore;
     }
 
-    boolean validForReadOn(ColumnFamilyStore cfs)
+    public boolean validForReadOn(ColumnFamilyStore cfs)
     {
         return baseOp != null && cfs.metadata.id.equals(baseMetadata.id);
     }

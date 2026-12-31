@@ -29,6 +29,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
 import java.util.stream.Collectors;
 import javax.annotation.Nullable;
 
@@ -65,6 +66,7 @@ import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.sensors.Context;
 import org.apache.cassandra.service.reads.SpeculativeRetryPolicy;
+import org.apache.cassandra.service.reads.trie.TrieReadMergeResolver;
 import org.apache.cassandra.utils.AbstractIterator;
 import org.github.jamm.Unmetered;
 
@@ -188,6 +190,7 @@ public class TableMetadata implements SchemaElement
     public final DataResource resource;
     // built on first use, as the metadata is only validated after it is built
     private Context sensorsContext;
+    private UUID trieSchemaVersion;
 
     protected TableMetadata(Builder builder)
     {
@@ -234,6 +237,14 @@ public class TableMetadata implements SchemaElement
         if (context == null)
             sensorsContext = context = new Context(keyspace, name, id.toString());
         return context;
+    }
+
+    public UUID trieSchemaVersion()
+    {
+        UUID version = trieSchemaVersion;
+        if (version == null)
+            trieSchemaVersion = version = TrieReadMergeResolver.computeTableSchemaVersion(this);
+        return version;
     }
 
     public static Builder builder(String keyspace, String table)

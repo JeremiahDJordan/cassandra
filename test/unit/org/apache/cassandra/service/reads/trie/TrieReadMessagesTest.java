@@ -18,22 +18,28 @@ package org.apache.cassandra.service.reads.trie;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.EnumSet;
 import java.util.List;
+import java.util.Random;
 import java.util.UUID;
 
+import com.dynatrace.hash4j.hashing.HashValue128;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
 import org.apache.cassandra.SchemaLoader;
+import org.apache.cassandra.db.LivenessInfo;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.Redaction;
 import org.apache.cassandra.db.partitions.TrieBackedPartition;
+import org.apache.cassandra.db.rows.BufferCellData;
+import org.apache.cassandra.db.rows.CellData;
 import org.apache.cassandra.db.rows.EncodingStats;
 import org.apache.cassandra.db.rows.TrieTombstoneMarker;
 import org.apache.cassandra.db.tries.ForwardOnDiskTrieWriter;
@@ -425,6 +431,123 @@ public class TrieReadMessagesTest
         {
             decoded.release();
         }
+    }
+
+    @Test
+    public void testLiveDigestAccumulatorBufferParityAndReentrancy()
+    {
+        UUID schemaVersion = UUID.randomUUID();
+        int[] sizes = new int[]{ 0, 1, 7, 8, 15, 16, 31, 32, 63, 64, 128, 255, 256, 257, 512, 1024 };
+        Random random = new Random(0x5EED1234L);
+
+        for (int size : sizes)
+        {
+            byte[] payload = new byte[size];
+            random.nextBytes(payload);
+            int padLeft = 13;
+            int padRight = 11;
+
+            ByteBuffer heapBe = ByteBuffer.wrap(payload).order(ByteOrder.BIG_ENDIAN);
+            ByteBuffer heapLe = ByteBuffer.wrap(payload).order(ByteOrder.LITTLE_ENDIAN);
+
+            byte[] paddedHeap = new byte[padLeft + size + padRight];
+            random.nextBytes(paddedHeap);
+            System.arraycopy(payload, 0, paddedHeap, padLeft, size);
+            ByteBuffer slicedHeapBe = ByteBuffer.wrap(paddedHeap, padLeft, size).slice().order(ByteOrder.BIG_ENDIAN);
+            ByteBuffer slicedHeapLe = ByteBuffer.wrap(paddedHeap, padLeft, size).slice().order(ByteOrder.LITTLE_ENDIAN);
+            ByteBuffer offsetHeapRoBe = ByteBuffer.wrap(paddedHeap, padLeft, size).asReadOnlyBuffer().order(ByteOrder.BIG_ENDIAN);
+            ByteBuffer offsetHeapRoLe = ByteBuffer.wrap(paddedHeap, padLeft, size).asReadOnlyBuffer().order(ByteOrder.LITTLE_ENDIAN);
+
+            ByteBuffer directBe = ByteBuffer.allocateDirect(size).order(ByteOrder.BIG_ENDIAN);
+            directBe.put(payload).flip();
+            ByteBuffer directLe = directBe.duplicate().order(ByteOrder.LITTLE_ENDIAN);
+            ByteBuffer directRoBe = directBe.asReadOnlyBuffer().order(ByteOrder.BIG_ENDIAN);
+            ByteBuffer directRoLe = directBe.asReadOnlyBuffer().order(ByteOrder.LITTLE_ENDIAN);
+
+            ByteBuffer paddedDirect = ByteBuffer.allocateDirect(padLeft + size + padRight);
+            paddedDirect.put(paddedHeap).flip();
+            paddedDirect.position(padLeft).limit(padLeft + size);
+            ByteBuffer slicedDirectBe = paddedDirect.slice().order(ByteOrder.BIG_ENDIAN);
+            ByteBuffer slicedDirectLe = paddedDirect.slice().order(ByteOrder.LITTLE_ENDIAN);
+            ByteBuffer slicedDirectRoBe = paddedDirect.slice().asReadOnlyBuffer().order(ByteOrder.BIG_ENDIAN);
+            ByteBuffer slicedDirectRoLe = paddedDirect.slice().asReadOnlyBuffer().order(ByteOrder.LITTLE_ENDIAN);
+
+            HashValue128 expected = digestSingleCell(schemaVersion, heapBe);
+            ByteBuffer[] variants = new ByteBuffer[]{
+                heapLe, slicedHeapBe, slicedHeapLe, offsetHeapRoBe, offsetHeapRoLe,
+                directBe, directLe, directRoBe, directRoLe,
+                slicedDirectBe, slicedDirectLe, slicedDirectRoBe, slicedDirectRoLe
+            };
+            for (int v = 0; v < variants.length; v++)
+            {
+                assertEquals("Digest mismatch for size=" + size + " variant=" + v,
+                             expected,
+                             digestSingleCell(schemaVersion, variants[v]));
+            }
+        }
+
+        // Reentrant nested accumulators on the same thread must produce independent, exact digests.
+        byte[] outerVal1 = new byte[73];
+        byte[] outerVal2 = new byte[129];
+        byte[] innerVal = new byte[300];
+        random.nextBytes(outerVal1);
+        random.nextBytes(outerVal2);
+        random.nextBytes(innerVal);
+
+        TrieReadResponse.LiveDigestAccumulator expectedOuterAcc = new TrieReadResponse.LiveDigestAccumulator();
+        addRowAndCells(expectedOuterAcc, new byte[]{ 0x40, 0x01 }, outerVal1, outerVal2);
+        HashValue128 expectedOuter = expectedOuterAcc.finish(schemaVersion, false, 1, TrieReadResponse.DeletionSummary.NONE);
+
+        HashValue128 expectedInner = digestSingleCell(schemaVersion, ByteBuffer.wrap(innerVal));
+
+        TrieReadResponse.LiveDigestAccumulator outer = new TrieReadResponse.LiveDigestAccumulator();
+        outer.add(null, new byte[0], 0, TrieBackedPartition.PARTITION_MARKER);
+        outer.add(null, new byte[]{ 0x40, 0x01 }, 2, LivenessInfo.create(100L, 1000L));
+        outer.add(null, new byte[]{ 0x40, 0x01, 0x00 }, 3, liveCell(100L, ByteBuffer.wrap(outerVal1)));
+
+        TrieReadResponse.LiveDigestAccumulator inner = new TrieReadResponse.LiveDigestAccumulator();
+        inner.add(null, new byte[0], 0, TrieBackedPartition.PARTITION_MARKER);
+        inner.add(null, new byte[]{ 0x40, 0x02 }, 2, LivenessInfo.create(200L, 2000L));
+        inner.add(null, new byte[]{ 0x40, 0x02, 0x00 }, 3, liveCell(200L, ByteBuffer.wrap(innerVal)));
+        HashValue128 actualInner = inner.finish(schemaVersion, false, 1, TrieReadResponse.DeletionSummary.NONE);
+
+        outer.add(null, new byte[]{ 0x40, 0x01, 0x01 }, 3, liveCell(101L, ByteBuffer.wrap(outerVal2)));
+        HashValue128 actualOuter = outer.finish(schemaVersion, false, 1, TrieReadResponse.DeletionSummary.NONE);
+
+        assertEquals(expectedInner, actualInner);
+        assertEquals(expectedOuter, actualOuter);
+
+        // Abandoning an accumulator before finish() must not pollute subsequent accumulators on this thread.
+        TrieReadResponse.LiveDigestAccumulator abandoned = new TrieReadResponse.LiveDigestAccumulator();
+        abandoned.add(null, new byte[0], 0, TrieBackedPartition.PARTITION_MARKER);
+        abandoned.add(null, new byte[]{ 0x40, 0x09 }, 2, LivenessInfo.create(999L, 999L));
+        assertEquals(expectedInner, digestSingleCell(schemaVersion, ByteBuffer.wrap(innerVal)));
+    }
+
+    private static BufferCellData liveCell(long timestamp, ByteBuffer value)
+    {
+        return new BufferCellData(value, timestamp, CellData.NO_DELETION_TIME, CellData.NO_TTL, false);
+    }
+
+    private static HashValue128 digestSingleCell(UUID schemaVersion, ByteBuffer value)
+    {
+        TrieReadResponse.LiveDigestAccumulator acc = new TrieReadResponse.LiveDigestAccumulator();
+        acc.add(null, new byte[0], 0, TrieBackedPartition.PARTITION_MARKER);
+        acc.add(null, new byte[]{ 0x40, 0x02 }, 2, LivenessInfo.create(200L, 2000L));
+        acc.add(null, new byte[]{ 0x40, 0x02, 0x00 }, 3, liveCell(200L, value));
+        return acc.finish(schemaVersion, false, 1, TrieReadResponse.DeletionSummary.NONE);
+    }
+
+    private static void addRowAndCells(TrieReadResponse.LiveDigestAccumulator acc, byte[] rowKey, byte[] v1, byte[] v2)
+    {
+        acc.add(null, new byte[0], 0, TrieBackedPartition.PARTITION_MARKER);
+        acc.add(null, rowKey, rowKey.length, LivenessInfo.create(100L, 1000L));
+        byte[] c1 = Arrays.copyOf(rowKey, rowKey.length + 1);
+        c1[rowKey.length] = 0x00;
+        byte[] c2 = Arrays.copyOf(rowKey, rowKey.length + 1);
+        c2[rowKey.length] = 0x01;
+        acc.add(null, c1, c1.length, liveCell(100L, ByteBuffer.wrap(v1)));
+        acc.add(null, c2, c2.length, liveCell(101L, ByteBuffer.wrap(v2)));
     }
 
     private static TrieReadResponse roundTrip(TrieReadResponse rsp, int version) throws IOException

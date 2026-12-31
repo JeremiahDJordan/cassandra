@@ -22,6 +22,9 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.atomic.AtomicLongFieldUpdater;
+import java.util.concurrent.locks.LockSupport;
 import javax.annotation.Nullable;
 
 import org.slf4j.Logger;
@@ -88,6 +91,23 @@ final class TrieReadRequest
     private static final List<MessageFlag> READ_FLAGS_WITH_WARNINGS =
         Collections.unmodifiableList(Arrays.asList(MessageFlag.CALL_BACK_ON_FAILURE, MessageFlag.TRACK_WARNINGS));
 
+    // Packed state layout: [63: finished][48..62: activeWriters][32..47: received][16..31: dataReceived][0..15: failed]
+    private static final long FINISHED_BIT = 1L << 63;
+    private static final int ACTIVE_SHIFT = 48;
+    private static final long ACTIVE_MASK = 0x7FFFL;
+    private static final long ACTIVE_ONE = 1L << ACTIVE_SHIFT;
+    private static final int RECEIVED_SHIFT = 32;
+    private static final long RECEIVED_MASK = 0xFFFFL;
+    private static final long RECEIVED_ONE = 1L << RECEIVED_SHIFT;
+    private static final int DATA_SHIFT = 16;
+    private static final long DATA_MASK = 0xFFFFL;
+    private static final long DATA_ONE = 1L << DATA_SHIFT;
+    private static final long FAILED_MASK = 0xFFFFL;
+    private static final long FAILED_ONE = 1L;
+
+    private static final AtomicLongFieldUpdater<TrieReadRequest> STATE_UPDATER =
+        AtomicLongFieldUpdater.newUpdater(TrieReadRequest.class, "state");
+
     enum SpeculationMode
     {
         NONE,
@@ -135,22 +155,33 @@ final class TrieReadRequest
     @Nullable
     private final ReplicaPlan.ForTokenRead tokenPlan;
     private final ReadCommand baseCommand;
+    private final UUID schemaVersion;
     private final SpeculationMode speculationMode;
     private final Dispatcher.RequestTime requestTime;
     private final long deadlineNanos;
 
-    // Guarded by `this`.
+    // Each slot is written at most once by its callback while activeWriters > 0, and drained once after
+    // finished is set and activeWriters reaches 0.
     private final TrieReadResponse[] results;
-    private final Map<InetAddressAndPort, RequestFailureReason> failures = new HashMap<>();
-    private int received;
-    private int failed;
-    private int dataReceived;
-    private int dispatched;
-    private boolean finished;
+    private volatile long state;
+    private volatile int dispatched;
+    /// The coordinator thread while it is in [#awaitUntil]. No other thread waits there.
+    @Nullable
+    private volatile Thread waiter;
+    /// The thread that marked the request finished, while it waits for the active writers.
+    @Nullable
+    private volatile Thread drainWaiter;
+
+    // Entered only on failures or coordinator warnings, never on the normal success path.
+    private final Object errorLock = new Object();
+    @Nullable
+    private Map<InetAddressAndPort, RequestFailureReason> failures;
     @Nullable
     private Throwable localError;
     @Nullable
     private WarningContext warningContext;
+
+    // Accessed only by the single coordinator thread.
     private boolean speculated;
     private boolean speculationChecked;
 
@@ -173,6 +204,7 @@ final class TrieReadRequest
     {
         int initialCount = initialReplicas.size();
         int maxSlots = initialCount + (speculationMode == SpeculationMode.DYNAMIC ? 1 : 0);
+        assert maxSlots <= ACTIVE_MASK : "Too many replicas for TrieReadRequest: " + maxSlots;
         this.replicas = new ArrayList<>(maxSlots);
         this.replicas.addAll(initialReplicas);
         this.initialCommands = initialCommands;
@@ -186,6 +218,7 @@ final class TrieReadRequest
         this.cfs = cfs;
         this.tokenPlan = tokenPlan;
         this.baseCommand = baseCommand;
+        this.schemaVersion = baseCommand.metadata().trieSchemaVersion();
         this.speculationMode = speculationMode;
         this.requestTime = requestTime;
         this.deadlineNanos = deadlineNanos;
@@ -245,16 +278,11 @@ final class TrieReadRequest
     /// Cancels this request and releases any pooled responses already received.
     void cancelAndRelease()
     {
-        TrieReadResponse[] toRelease;
-        synchronized (this)
-        {
-            if (finished)
-                return;
-            finished = true;
-            toRelease = Arrays.copyOf(results, results.length);
-            Arrays.fill(results, null);
-            notifyAll();
-        }
+        if (!tryMarkFinished())
+            return;
+        awaitWritersDrained();
+        TrieReadResponse[] toRelease = Arrays.copyOf(results, results.length);
+        Arrays.fill(results, null);
         releaseArray(toRelease);
     }
 
@@ -265,12 +293,7 @@ final class TrieReadRequest
         if (speculationChecked)
             return;
         speculationChecked = true;
-        boolean alreadySatisfied;
-        synchronized (this)
-        {
-            alreadySatisfied = isSatisfiedLocked();
-        }
-        if (!alreadySatisfied && cfs != null
+        if (!isSatisfied(state) && cfs != null
             && (speculationMode == SpeculationMode.DYNAMIC || speculationMode == SpeculationMode.LOG_INSUFFICIENT))
         {
             try
@@ -293,12 +316,7 @@ final class TrieReadRequest
         {
             maybeSpeculateBeforeAwait();
 
-            boolean alreadySatisfied;
-            synchronized (this)
-            {
-                alreadySatisfied = isSatisfiedLocked();
-            }
-            if (!alreadySatisfied)
+            if (!isSatisfied(state))
                 awaitUntil(deadlineNanos, false);
         }
         catch (Throwable t)
@@ -307,23 +325,20 @@ final class TrieReadRequest
             throw t;
         }
 
-        int finalReceived;
-        boolean hasData;
-        Map<InetAddressAndPort, RequestFailureReason> failureSnapshot;
-        Throwable unexpectedLocalErr;
-        WarningContext warnings;
-        TrieReadResponse[] snapshot;
-        synchronized (this)
+        if (!tryMarkFinished())
         {
-            finished = true;
-            finalReceived = received;
-            hasData = dataReceived > 0;
-            failureSnapshot = new HashMap<>(failures);
-            unexpectedLocalErr = localError;
-            warnings = warningContext;
-            snapshot = Arrays.copyOf(results, replicas.size());
-            Arrays.fill(results, null);
+            long s = state;
+            throw new ReadTimeoutException(cl, received(s), blockFor, dataReceived(s) > 0);
         }
+        long finalState = awaitWritersDrained();
+
+        int finalReceived = received(finalState);
+        boolean hasData = dataReceived(finalState) > 0;
+        Map<InetAddressAndPort, RequestFailureReason> failureSnapshot = failures != null ? failures : Collections.emptyMap();
+        Throwable unexpectedLocalErr = localError;
+        WarningContext warnings = warningContext;
+        TrieReadResponse[] snapshot = Arrays.copyOf(results, replicas.size());
+        Arrays.fill(results, null);
 
         WarningsSnapshot warningsSnapshot = null;
         if (warnings != null)
@@ -373,15 +388,10 @@ final class TrieReadRequest
         boolean dynamic = speculationMode == SpeculationMode.DYNAMIC;
         awaitUntil(Math.min(specDeadline, deadlineNanos), dynamic);
 
-        boolean needMore;
-        boolean haveData;
-        boolean stillPossibleWithExtra;
-        synchronized (this)
-        {
-            needMore = !isSatisfiedLocked();
-            haveData = dataReceived > 0;
-            stillPossibleWithExtra = (dispatched + (dynamic ? 1 : 0) - failed) >= required;
-        }
+        long s = state;
+        boolean needMore = s >= 0L && !isSatisfied(s);
+        boolean haveData = dataReceived(s) > 0;
+        boolean stillPossibleWithExtra = (dispatched + (dynamic ? 1 : 0) - failed(s)) >= required;
 
         if (!needMore || !stillPossibleWithExtra || Clock.Global.nanoTime() >= deadlineNanos)
             return;
@@ -409,54 +419,154 @@ final class TrieReadRequest
         ReadCommand retryCmd = haveData
                                ? (extra.isTransient() ? baseCommand.copyAsTransientQuery(extra) : baseCommand.copyAsDigestQuery(extra))
                                : baseCommand;
-        int extraSlot;
-        synchronized (this)
-        {
-            extraSlot = replicas.size();
-            replicas.add(extra);
-        }
+        int extraSlot = replicas.size();
+        replicas.add(extra);
         dispatchSlot(extraSlot, extra, retryCmd, false);
     }
 
-    private boolean isSatisfiedLocked()
+    private static int activeWriters(long s)
     {
-        return received >= required && dataReceived > 0;
+        return (int) ((s >>> ACTIVE_SHIFT) & ACTIVE_MASK);
+    }
+
+    private static int received(long s)
+    {
+        return (int) ((s >>> RECEIVED_SHIFT) & RECEIVED_MASK);
+    }
+
+    private static int dataReceived(long s)
+    {
+        return (int) ((s >>> DATA_SHIFT) & DATA_MASK);
+    }
+
+    private static int failed(long s)
+    {
+        return (int) (s & FAILED_MASK);
+    }
+
+    private boolean isSatisfied(long s)
+    {
+        return received(s) >= required && dataReceived(s) > 0;
+    }
+
+    private boolean beginWrite()
+    {
+        while (true)
+        {
+            long s = state;
+            if (s < 0L)
+                return false;
+            if (STATE_UPDATER.compareAndSet(this, s, s + ACTIVE_ONE))
+                return true;
+        }
+    }
+
+    private boolean tryMarkFinished()
+    {
+        while (true)
+        {
+            long s = state;
+            if (s < 0L)
+                return false;
+            if (STATE_UPDATER.compareAndSet(this, s, s | FINISHED_BIT))
+            {
+                Thread w = waiter;
+                if (w != null)
+                    LockSupport.unpark(w);
+                return true;
+            }
+        }
+    }
+
+    private long awaitWritersDrained()
+    {
+        long s = state;
+        if (activeWriters(s) == 0)
+            return s;
+        for (int spins = 0; spins < 64; spins++)
+        {
+            Thread.onSpinWait();
+            s = state;
+            if (activeWriters(s) == 0)
+                return s;
+        }
+        Thread current = Thread.currentThread();
+        boolean interrupted = false;
+        try
+        {
+            while (true)
+            {
+                drainWaiter = current;
+                s = state;
+                if (activeWriters(s) == 0)
+                    return s;
+                LockSupport.park(this);
+                if (Thread.interrupted())
+                    interrupted = true;
+            }
+        }
+        finally
+        {
+            drainWaiter = null;
+            if (interrupted)
+                current.interrupt();
+        }
+    }
+
+    private void maybeSignal(long s)
+    {
+        Thread toWake = null;
+        if (s < 0L)
+        {
+            if (activeWriters(s) == 0)
+                toWake = drainWaiter;
+        }
+        else if (isSatisfied(s) || (dispatched - failed(s)) < required)
+        {
+            toWake = waiter;
+        }
+        if (toWake != null)
+            LockSupport.unpark(toWake);
     }
 
     private void awaitUntil(long targetDeadlineNanos, boolean allowPendingSpeculation)
     {
-        synchronized (this)
+        Thread current = Thread.currentThread();
+        int extraSlots = allowPendingSpeculation ? 1 : 0;
+        try
         {
             while (true)
             {
-                if (isSatisfiedLocked())
-                    return;
-                if ((dispatched + (allowPendingSpeculation ? 1 : 0) - failed) < required)
+                long s = state;
+                if (s < 0L || isSatisfied(s) || (dispatched + extraSlots - failed(s)) < required)
                     return;
                 long remaining = targetDeadlineNanos - Clock.Global.nanoTime();
                 if (remaining <= 0L)
                     return;
-                long ms = remaining / 1_000_000L;
-                int ns = (int) (remaining % 1_000_000L);
-                try
+
+                // Publish waiter before re-reading state for Dekker store-load ordering.
+                waiter = current;
+                s = state;
+                if (s < 0L || isSatisfied(s) || (dispatched + extraSlots - failed(s)) < required)
+                    return;
+
+                LockSupport.parkNanos(this, remaining);
+                if (Thread.interrupted())
                 {
-                    wait(ms, ns);
-                }
-                catch (InterruptedException e)
-                {
-                    Thread.currentThread().interrupt();
+                    current.interrupt();
                     return;
                 }
             }
+        }
+        finally
+        {
+            waiter = null;
         }
     }
 
     private void dispatchSlot(int slot, Replica replica, ReadCommand cmd, boolean allowInlineLocal)
     {
-        synchronized (this)
-        {
-            dispatched++;
-        }
+        dispatched = dispatched + 1;
 
         if (replica.isSelf())
         {
@@ -469,7 +579,7 @@ final class TrieReadRequest
         }
 
         List<MessageFlag> flags = cmd.isTrackingWarnings() ? READ_FLAGS_WITH_WARNINGS : READ_FLAGS_BASE;
-        TrieReadCommand request = new TrieReadCommand(cmd, responseUse, TrieReadMergeResolver.tableSchemaVersion(baseCommand.metadata()));
+        TrieReadCommand request = new TrieReadCommand(cmd, responseUse, schemaVersion);
         Message<TrieReadCommand> msg = Message.outWithFlags(verb, request, requestTime, flags);
         if (cmd instanceof PartitionRangeReadCommand)
             msg = ((PartitionRangeReadCommand) cmd).addReplicatedRanges(msg);
@@ -528,7 +638,7 @@ final class TrieReadRequest
         try
         {
             long startNanos = Clock.Global.nanoTime();
-            localRsp = executeLocally(cmd, responseUse, requestTime, deadlineNanos);
+            localRsp = executeLocally(cmd, responseUse, schemaVersion, requestTime, deadlineNanos);
             executionTimes.accumulate(Context.from(cmd), Type.READ_EXECUTION_TIME, Clock.Global.nanoTime() - startNanos);
             if (Clock.Global.nanoTime() >= deadlineNanos)
             {
@@ -578,60 +688,100 @@ final class TrieReadRequest
         }
     }
 
-    synchronized boolean recordSuccess(int slot,
-                                       InetAddressAndPort from,
-                                       TrieReadResponse rsp,
-                                       Map<ParamType, Object> params,
-                                       boolean retainPayload)
+    boolean recordSuccess(int slot,
+                          InetAddressAndPort from,
+                          TrieReadResponse rsp,
+                          Map<ParamType, Object> params,
+                          boolean retainPayload)
     {
-        if (finished)
+        if (!beginWrite())
             return false;
-        if (!params.isEmpty() && WarningContext.isSupported(params.keySet()))
+
+        long delta = -ACTIVE_ONE;
+        try
         {
-            RequestFailureReason reason = getWarningContextLocked().updateCounters(params, from);
-            if (reason != null)
+            if (!params.isEmpty() && WarningContext.isSupported(params.keySet()))
             {
-                failures.put(from, reason);
-                failed++;
-                notifyAll();
-                return false;
+                RequestFailureReason reason;
+                synchronized (errorLock)
+                {
+                    reason = getWarningContextLocked().updateCounters(params, from);
+                    if (reason != null)
+                        getFailuresLocked().put(from, reason);
+                }
+                if (reason != null)
+                {
+                    delta += FAILED_ONE;
+                    return false;
+                }
             }
+            executionTimes.onResponse(requestSensors);
+            if (!rsp.isDigestResponse())
+                ((TrieReadResponse.TrieDataResponse) rsp).withCommand(baseCommand);
+            if (retainPayload)
+                rsp.retain();
+            results[slot] = rsp;
+            delta += RECEIVED_ONE + (rsp.isDigestResponse() ? 0L : DATA_ONE);
+            return true;
         }
-        executionTimes.onResponse(requestSensors);
-        if (retainPayload)
-            rsp.retain();
-        results[slot] = rsp;
-        received++;
-        if (!rsp.isDigestResponse())
+        finally
         {
-            ((TrieReadResponse.TrieDataResponse) rsp).withCommand(baseCommand);
-            dataReceived++;
+            long next = STATE_UPDATER.addAndGet(this, delta);
+            maybeSignal(next);
         }
-        notifyAll();
-        return true;
     }
 
-    private synchronized void recordFailure(InetAddressAndPort from, RequestFailureReason reason, @Nullable Throwable err)
+    void recordFailure(InetAddressAndPort from, RequestFailureReason reason, @Nullable Throwable err)
     {
-        if (finished)
+        if (!beginWrite())
             return;
-        if (err != null && localError == null)
-            localError = err;
-        failures.put(from, reason);
-        failed++;
-        notifyAll();
+
+        long delta = -ACTIVE_ONE;
+        try
+        {
+            synchronized (errorLock)
+            {
+                if (err != null && localError == null)
+                    localError = err;
+                getFailuresLocked().put(from, reason);
+            }
+            delta += FAILED_ONE;
+        }
+        finally
+        {
+            long next = STATE_UPDATER.addAndGet(this, delta);
+            maybeSignal(next);
+        }
     }
 
-    private synchronized void recordWarningFailure(InetAddressAndPort from, Map<ParamType, Object> params)
+    private void recordWarningFailure(InetAddressAndPort from, Map<ParamType, Object> params)
     {
-        if (finished)
+        if (!beginWrite())
             return;
-        RequestFailureReason reason = null;
-        if (!params.isEmpty() && WarningContext.isSupported(params.keySet()))
-            reason = getWarningContextLocked().updateCounters(params, from);
-        failures.put(from, reason != null ? reason : RequestFailureReason.UNKNOWN);
-        failed++;
-        notifyAll();
+
+        long delta = -ACTIVE_ONE;
+        try
+        {
+            boolean hasWarnings = !params.isEmpty() && WarningContext.isSupported(params.keySet());
+            synchronized (errorLock)
+            {
+                RequestFailureReason reason = hasWarnings ? getWarningContextLocked().updateCounters(params, from) : null;
+                getFailuresLocked().put(from, reason != null ? reason : RequestFailureReason.UNKNOWN);
+            }
+            delta += FAILED_ONE;
+        }
+        finally
+        {
+            long next = STATE_UPDATER.addAndGet(this, delta);
+            maybeSignal(next);
+        }
+    }
+
+    private Map<InetAddressAndPort, RequestFailureReason> getFailuresLocked()
+    {
+        if (failures == null)
+            failures = new HashMap<>();
+        return failures;
     }
 
     private WarningContext getWarningContextLocked()
@@ -641,7 +791,11 @@ final class TrieReadRequest
         return warningContext;
     }
 
-    private static TrieReadResponse executeLocally(ReadCommand cmd, ResponseUse responseUse, Dispatcher.RequestTime requestTime, long deadlineNanos)
+    private static TrieReadResponse executeLocally(ReadCommand cmd,
+                                                   ResponseUse responseUse,
+                                                   UUID schemaVersion,
+                                                   Dispatcher.RequestTime requestTime,
+                                                   long deadlineNanos)
     {
         long timeoutNanos = Math.max(1L, deadlineNanos - requestTime.startedAtNanos());
         cmd.setMonitoringTime(requestTime.startedAtNanos(), false, timeoutNanos, DatabaseDescriptor.getSlowQueryTimeout(NANOSECONDS));
@@ -651,7 +805,7 @@ final class TrieReadRequest
         {
             try (ReadExecutionController controller = cmd.executionController(false))
             {
-                response = TrieLocalReadExecutor.execute(cmd, cfs, controller, responseUse, TrieReadMergeResolver.tableSchemaVersion(cmd.metadata()));
+                response = TrieLocalReadExecutor.execute(cmd, cfs, controller, responseUse, schemaVersion);
             }
             return response;
         }

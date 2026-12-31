@@ -68,6 +68,7 @@ import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.dht.Bounds;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.io.FSReadError;
 import org.apache.cassandra.io.sstable.AbstractRowIndexEntry;
 import org.apache.cassandra.io.sstable.CorruptSSTableException;
 import org.apache.cassandra.io.sstable.Descriptor;
@@ -89,6 +90,7 @@ import org.apache.cassandra.io.util.ChunkWindow;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.io.util.FileDataInput;
 import org.apache.cassandra.io.util.FileHandle;
+import org.apache.cassandra.io.util.PageAware;
 import org.apache.cassandra.io.util.Rebufferer;
 import org.apache.cassandra.io.util.RebuffererFactory;
 import org.apache.cassandra.schema.ColumnMetadata;
@@ -116,6 +118,9 @@ public class TrieTableReader extends SSTableReaderWithFilter
     @Nullable
     private final ByteBuffer partitionsTail;
     private final long partitionsCutoff;
+    /// The content of a finished `Partitions.db` that ends at the root, up to a page, or null if it is not cached.
+    @Nullable
+    private final ByteBuffer partitionsRootPage;
     /// Why the index cannot be read, if the sstable was opened without it; see [Builder#setUnreadableIndex].
     @Nullable
     private final Throwable unreadableIndexCause;
@@ -134,10 +139,14 @@ public class TrieTableReader extends SSTableReaderWithFilter
         super(builder, owner);
         this.footer = checkNotNull(builder.getFooter(), "TrieTableFooter must be set");
         this.partitionsFile = checkNotNull(builder.getPartitionsFile(), "Partitions.db must be set");
+        this.unreadableIndexCause = builder.unreadableIndexCause;
         this.partitionsTail = builder.partitionsTail;
         this.partitionsCutoff = builder.partitionsCutoff;
-        this.unreadableIndexCause = builder.unreadableIndexCause;
-        this.indexTrie = TrieTablePartitionIndex.openTrie(partitionsFactory(), footer.rootPosition);
+        if (builder.partitionsRootPage != null || partitionsTail != null || unreadableIndexCause != null || footer.rootPosition <= 0)
+            this.partitionsRootPage = builder.partitionsRootPage;
+        else
+            this.partitionsRootPage = maybeReadPartitionsRootPage(partitionsFile, footer.rootPosition);
+        this.indexTrie = TrieTablePartitionIndex.openTrie(partitionsFactory(true), footer.rootPosition);
         this.contentSerDe = contentSerDe(header, metadata(), descriptor, false);
         this.zeroCopyContentSerDe = contentSerDe(header, metadata(), descriptor, true);
         this.rowContentSerDe = contentSerDe.withReusedCell();
@@ -145,12 +154,32 @@ public class TrieTableReader extends SSTableReaderWithFilter
         this.approximateBloomFilterMemorySize = isBloomFilterLoaded() ? filter.offHeapSize() : computeExpectedBloomFilterMemorySize();
     }
 
-    private RebuffererFactory partitionsFactory()
+    /// Returns null if the page cannot be read. Lookups then read it from the file, and fail if they need it.
+    @Nullable
+    private static ByteBuffer maybeReadPartitionsRootPage(FileHandle partitionsFile, long rootPosition)
+    {
+        int length = (int) Math.min(rootPosition, PageAware.PAGE_SIZE);
+        try
+        {
+            return TrieTablePartitionIndex.readContentRange(partitionsFile, rootPosition - length, length);
+        }
+        catch (RuntimeException | FSReadError e)
+        {
+            logger.warn("Cannot read the root page of the partition index {}", partitionsFile.path(), e);
+            return null;
+        }
+    }
+
+    private RebuffererFactory partitionsFactory(boolean useCachedRootPage)
     {
         RebuffererFactory file = TrieTablePartitionIndex.contentOf(partitionsFile);
         if (unreadableIndexCause != null)
             return new TrieTablePartitionIndex.UnreadableRebuffererFactory(file, unreadableIndexCause);
-        return partitionsTail == null ? file : new TrieTablePartitionIndex.TailRebuffererFactory(file, partitionsTail, partitionsCutoff);
+        if (partitionsTail != null)
+            return new TrieTablePartitionIndex.TailRebuffererFactory(file, partitionsTail, partitionsCutoff);
+        if (useCachedRootPage && partitionsRootPage != null)
+            return new TrieTablePartitionIndex.RootPageRebuffererFactory(file, partitionsRootPage, footer.rootPosition);
+        return file;
     }
 
     @Override
@@ -472,14 +501,17 @@ public class TrieTableReader extends SSTableReaderWithFilter
     {
         private final ChunkWindow data;
         private final boolean isVerifying;
-        private final ChunkWindow index = new ChunkWindow(partitionsFactory());
-        private final OnDiskTrie<TrieTablePartitionIndex.Entry> indexTrie = TrieTablePartitionIndex.openTrie(index, footer.rootPosition);
+        private final ChunkWindow index;
+        private final OnDiskTrie<TrieTablePartitionIndex.Entry> indexTrie;
 
         private Scan(boolean isVerifying)
         {
             this.isVerifying = isVerifying;
             this.data = isVerifying ? ChunkWindow.checkingContent(dfile.rebuffererFactory().verifying())
                                     : new ChunkWindow(dfile.rebuffererFactory());
+            // A verifying scan must read what is on disk.
+            this.index = new ChunkWindow(partitionsFactory(!isVerifying));
+            this.indexTrie = TrieTablePartitionIndex.openTrie(index, footer.rootPosition);
         }
 
         public TrieTableReader reader()
@@ -811,6 +843,8 @@ public class TrieTableReader extends SSTableReaderWithFilter
             b.setPartitionsFile(sharedCopy ? sharedCopyOrNull(partitionsFile) : partitionsFile);
         if (builder.partitionsTail == null)
             b.setPartitionsTail(partitionsTail, partitionsCutoff);
+        if (builder.partitionsRootPage == null)
+            b.partitionsRootPage = partitionsRootPage;
         if (builder.unreadableIndexCause == null)
             b.setUnreadableIndex(unreadableIndexCause);
         return b;
@@ -1554,6 +1588,7 @@ public class TrieTableReader extends SSTableReaderWithFilter
         private FileHandle partitionsFile;
         private ByteBuffer partitionsTail;
         private long partitionsCutoff;
+        private ByteBuffer partitionsRootPage;
         private Throwable unreadableIndexCause;
 
         public Builder(Descriptor descriptor)

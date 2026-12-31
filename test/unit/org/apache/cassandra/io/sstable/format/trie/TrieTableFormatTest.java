@@ -93,6 +93,7 @@ import org.apache.cassandra.io.sstable.metadata.MetadataCollector;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileHandle;
+import org.apache.cassandra.io.util.PageAware;
 import org.apache.cassandra.io.util.SequentialWriter;
 import org.apache.cassandra.io.util.SequentialWriterOption;
 import org.apache.cassandra.net.MessagingService;
@@ -1418,5 +1419,153 @@ public class TrieTableFormatTest extends CQLTester
                 ChunkCache.instance.enable(prevCacheEnabled);
             DatabaseDescriptor.setSelectedSSTableFormat(prevFormat);
         }
+    }
+
+    @Test
+    public void testPartitionsRootPageCacheSmallMultiPageAndReopen() throws Throwable
+    {
+        SSTableFormat<?, ?> prevFormat = DatabaseDescriptor.getSelectedSSTableFormat();
+        DatabaseDescriptor.setSelectedSSTableFormat(TrieTableFormat.getInstance());
+        try
+        {
+            // Small Partitions.db (< 4 KB) where the entire partition index fits in the cached root page.
+            createTable("CREATE TABLE %s (pk int, ck int, v text, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+            disableCompaction();
+            for (int pk = 0; pk < 5; pk++)
+                execute("INSERT INTO %s (pk, ck, v) VALUES (?, 0, ?)", pk, "small_" + pk);
+            flush();
+
+            ColumnFamilyStore smallCfs = getCurrentColumnFamilyStore();
+            TrieTableReader smallReader = (TrieTableReader) smallCfs.getLiveSSTables().iterator().next();
+            assertTrue("Expected small Partitions.db rootPosition < 4096, got " + smallReader.footer().rootPosition,
+                       smallReader.footer().rootPosition > 0 && smallReader.footer().rootPosition < 4096);
+            verifyPointAndRangeAndReopen(smallCfs, smallReader, 5, "small_");
+
+            // Multi-page Partitions.db (> 4 KB) where the root page is cached and deeper nodes read from file.
+            createTable("CREATE TABLE %s (pk int, ck int, v text, PRIMARY KEY (pk, ck)) WITH memtable = 'trie'");
+            disableCompaction();
+            int multiCount = 1500;
+            for (int pk = 0; pk < multiCount; pk++)
+                execute("INSERT INTO %s (pk, ck, v) VALUES (?, 0, ?)", pk, "multi_" + pk);
+            flush();
+
+            ColumnFamilyStore multiCfs = getCurrentColumnFamilyStore();
+            TrieTableReader multiReader = (TrieTableReader) multiCfs.getLiveSSTables().iterator().next();
+            assertTrue("Expected multi-page Partitions.db rootPosition > 4096, got " + multiReader.footer().rootPosition,
+                       multiReader.footer().rootPosition > 4096);
+            verifyPointAndRangeAndReopen(multiCfs, multiReader, multiCount, "multi_");
+        }
+        finally
+        {
+            DatabaseDescriptor.setSelectedSSTableFormat(prevFormat);
+        }
+    }
+
+    @Test
+    public void testVerifyReadsRootPageFromDisk() throws Throwable
+    {
+        SSTableFormat<?, ?> prevFormat = DatabaseDescriptor.getSelectedSSTableFormat();
+        DatabaseDescriptor.setSelectedSSTableFormat(TrieTableFormat.getInstance());
+        try
+        {
+            // An index within a page, and one of several pages.
+            for (int partitions : new int[]{ 5, 1500 })
+            {
+                createTable("CREATE TABLE %s (pk int PRIMARY KEY, v int) WITH memtable = 'trie'");
+                disableCompaction();
+                for (int pk = 0; pk < partitions; pk++)
+                    execute("INSERT INTO %s (pk, v) VALUES (?, ?)", pk, pk);
+                flush();
+
+                TrieTableReader reader = (TrieTableReader) getCurrentColumnFamilyStore().getLiveSSTables().iterator().next();
+                long root = reader.footer().rootPosition;
+                assertEquals(partitions > 5, root > PageAware.PAGE_SIZE);
+                TrieTableStructureVerifier.verifyExternal(reader);
+
+                byte[] garbage = new byte[16];
+                Arrays.fill(garbage, (byte) 0xFF);
+                try (FileChannel ch = FileChannel.open(reader.descriptor.fileFor(TrieTableFormat.Components.PARTITION_INDEX).toPath(), StandardOpenOption.WRITE))
+                {
+                    ch.write(ByteBuffer.wrap(garbage), root - garbage.length);
+                }
+                assertThrows(IllegalStateException.class, () -> TrieTableStructureVerifier.verifyExternal(reader));
+            }
+        }
+        finally
+        {
+            DatabaseDescriptor.setSelectedSSTableFormat(prevFormat);
+        }
+    }
+
+    private void verifyPointAndRangeAndReopen(ColumnFamilyStore cfs, TrieTableReader reader, int count, String prefix) throws Throwable
+    {
+        int[] probeKeys = count <= 10 ? new int[]{ 0, 2, count - 1 } : new int[]{ 0, 1, count / 3, count / 2, count - 2, count - 1 };
+        for (int pk : probeKeys)
+            assertRows(execute("SELECT pk, ck, v FROM %s WHERE pk = ?", pk), row(pk, 0, prefix + pk));
+        assertEmpty(execute("SELECT pk, ck, v FROM %s WHERE pk = ?", count + 100));
+
+        // Verify cloned reader (moved start + restored start) and fresh disk reopen both read every partition.
+        DecoratedKey midKey = cfs.decorateKey(Int32Type.instance.decompose(count / 2));
+        SSTableReader moved = reader.cloneWithNewStart(midKey);
+        try
+        {
+            SSTableReader restored = moved.cloneWithRestoredStart(reader.getFirst());
+            try
+            {
+                assertRowCount(restored, count);
+            }
+            finally
+            {
+                restored.selfRef().release();
+            }
+        }
+        finally
+        {
+            if (moved != reader)
+                moved.selfRef().release();
+        }
+
+        SSTableReader reopened = SSTableReader.open(cfs, reader.descriptor, cfs.metadata);
+        try
+        {
+            assertRowCount(reopened, count);
+            for (int pk : probeKeys)
+            {
+                DecoratedKey dk = cfs.decorateKey(Int32Type.instance.decompose(pk));
+                try (UnfilteredRowIterator it = reopened.rowIterator(dk, Slices.ALL, ColumnFilter.all(cfs.metadata()), false, SSTableReadsListener.NOOP_LISTENER))
+                {
+                    assertTrue("Expected row for pk=" + pk, it.hasNext());
+                    it.next();
+                    assertFalse(it.hasNext());
+                }
+            }
+            DecoratedKey absent = cfs.decorateKey(Int32Type.instance.decompose(count + 100));
+            try (UnfilteredRowIterator it = reopened.rowIterator(absent, Slices.ALL, ColumnFilter.all(cfs.metadata()), false, SSTableReadsListener.NOOP_LISTENER))
+            {
+                assertFalse(it.hasNext());
+            }
+        }
+        finally
+        {
+            reopened.selfRef().release();
+        }
+    }
+
+    private static void assertRowCount(SSTableReader reader, int expectedPartitions)
+    {
+        int seen = 0;
+        try (ISSTableScanner scanner = reader.getScanner())
+        {
+            while (scanner.hasNext())
+            {
+                try (UnfilteredRowIterator it = scanner.next())
+                {
+                    while (it.hasNext())
+                        it.next();
+                    seen++;
+                }
+            }
+        }
+        assertEquals(expectedPartitions, seen);
     }
 }
