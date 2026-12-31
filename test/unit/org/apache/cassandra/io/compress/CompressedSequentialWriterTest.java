@@ -40,6 +40,7 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ClusteringComparator;
 import org.apache.cassandra.db.marshal.BytesType;
 import org.apache.cassandra.db.marshal.UTF8Type;
+import org.apache.cassandra.io.FSWriteError;
 import org.apache.cassandra.io.sstable.metadata.MetadataCollector;
 import org.apache.cassandra.io.util.DataPosition;
 import org.apache.cassandra.io.util.File;
@@ -56,6 +57,7 @@ import org.apache.cassandra.utils.ChecksumType;
 import static org.apache.cassandra.schema.CompressionParams.DEFAULT_CHUNK_LENGTH;
 import static org.apache.commons.io.FileUtils.readFileToByteArray;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 
@@ -544,6 +546,28 @@ public class CompressedSequentialWriterTest extends SequentialWriterTest
         catch (IOException e)
         {
             Assert.fail();
+        }
+    }
+
+    @Test
+    public void testUnreadableDataFileOnDigestRecomputation() throws IOException
+    {
+        File dataFile = new File(Files.createTempDir().toPath(), "data.db");
+        File offsetsFile = FileUtils.createDeletableTempFile("compressedsequentialwriter.offset", "test");
+        File digestFile = FileUtils.createDeletableTempFile("digest.db", "test");
+        try (SequentialWriter writer = new CompressedSequentialWriter(dataFile, offsetsFile,
+                                                                      digestFile, ChecksumType.CRC32, SequentialWriterOption.DEFAULT,
+                                                                      CompressionParams.lz4(48),
+                                                                      new MetadataCollector(new ClusteringComparator(UTF8Type.instance))))
+        {
+            writer.write(new byte[64]);
+            DataPosition mark = writer.mark();
+            writer.write(new byte[64]);
+            // the digest is then calculated again from the data file
+            writer.resetAndTruncate(mark);
+            dataFile.delete();
+            assertThatThrownBy(writer::prepareToCommit).isInstanceOfSatisfying(FSWriteError.class,
+                                                                                e -> assertEquals(dataFile, e.file));
         }
     }
 
