@@ -78,11 +78,6 @@ final class SSTableSegment implements SharedRows.Source<SSTableSegment>
     /** How much a row costs more to compare when it is searched for and not the next one. */
     private static final int SEARCH_COST = 16;
     static final int ROWS_BETWEEN_CHECKS = 1 << 12;
-    /** Maximum rows a query compares across segments itself. */
-    @VisibleForTesting
-    static volatile long maxRowsInAQuery = 4_000_000;
-    /** Of a row that is compared, in {@link SearchSteps}. */
-    static final int STEPS_OF_A_ROW = 16;
     static final SparseFixedBitSet NO_ROWS = new SparseFixedBitSet(1);
     private static final int MAX_KNOWN_PARTITIONS = 1024;
     @VisibleForTesting
@@ -593,8 +588,12 @@ final class SSTableSegment implements SharedRows.Source<SSTableSegment>
     {
         try (RowKeysReader.Partitions partitions = other.keys.partitions(); RowKeysReader read = keys.copyForMerge(); RowKeysReader.Cursor rows = read.cursor())
         {
-            while (partitions.advanceToDeletion() && partitions.token() <= lastToken)
+            for (int count = 0; partitions.advance() && partitions.token() <= lastToken; count++)
             {
+                if ((count & ROWS_BETWEEN_CHECKS - 1) == 0)
+                    checkStopped.run();
+                if (partitions.deletion() == RowKeysReader.NO_DELETION)
+                    continue;
                 int end = rows.firstRowAfter(partitions.token(), partitions.key(), null);
                 for (int row = rows.firstRowFrom(partitions.token(), partitions.key(), null); row < end; row++)
                 {

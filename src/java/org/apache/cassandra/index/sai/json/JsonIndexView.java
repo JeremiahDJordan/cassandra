@@ -110,8 +110,6 @@ final class JsonIndexView implements Closeable
     @Nullable
     private Prefetches prefetches;
     private final Map<DecoratedKey, Long> deletedPartitions;
-    /** The cost of the comparisons that this query has made. */
-    private long compared;
     @Nullable
     private ComparedRows dividedRows;
     @Nullable
@@ -908,7 +906,7 @@ final class JsonIndexView implements Closeable
                 boolean isRefused = newer < 0 && !(hasPartition && key.clusteringBytes().hasRemaining());
                 work.spend(isRefused ? SearchSteps.ROW_TESTED : SearchSteps.LOOKUP);
                 boolean isReplaced = newer >= 0 && KeyedRows.hides(other.keys.timestamp(newer), other.keys.hash(newer), timestamp) || hasPartition && other.deletesPartition(key.partitionKey, timestamp);
-                countLookup(other, isReplaced ? SSTableSegment.COMPARED_PER_REPLACED_ROW : isRefused ? SSTableSegment.COMPARED_PER_REFUSED_KEY : SSTableSegment.COMPARED_PER_FOUND_KEY, work);
+                countLookup(other, isReplaced ? SSTableSegment.COMPARED_PER_REPLACED_ROW : isRefused ? SSTableSegment.COMPARED_PER_REFUSED_KEY : SSTableSegment.COMPARED_PER_FOUND_KEY);
                 if (isReplaced)
                     return true;
             }
@@ -948,28 +946,17 @@ final class JsonIndexView implements Closeable
         }
 
         /**
-         * Lets all rows be found that the other one replaces, for this query and the later ones, when the look-ups have cost as much. That there are none is worth to know, too.
+         * Lets all rows be found that the other one replaces when the look-ups have cost as much. That there are none is worth to know, too. It is done in the
+         * background, as it can take longer than a query has. Until then queries go on with look-ups.
          */
-        private void countLookup(Segment other, int rows, SearchLimit work) throws IOException
+        private void countLookup(Segment other, int rows) throws IOException
         {
+            // later searches don't have both
+            if (segment.isRemoved || other.segment.isRemoved)
+                return;
             SSTableSegment.Pair pair = segment.pairWith(other.segment);
-            // while another thread compares them, this query goes on without that
-            if (!segment.startComparison(other.segment, pair, rows))
-                return;
-            if (compared + pair.cost() > SSTableSegment.maxRowsInAQuery)
-            {
+            if (segment.startComparison(other.segment, pair, rows))
                 group.compareInBackground(segment, other.segment, pair);
-                return;
-            }
-            compared += pair.cost();
-            try
-            {
-                segment.compareWith(other.segment, pair, () -> work.spend(SSTableSegment.ROWS_BETWEEN_CHECKS * SSTableSegment.STEPS_OF_A_ROW));
-            }
-            finally
-            {
-                pair.endComparison();
-            }
         }
 
         boolean isInRanges()
