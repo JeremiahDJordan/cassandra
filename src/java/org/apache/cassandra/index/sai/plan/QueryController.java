@@ -1503,7 +1503,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         {
             // FIXME convert nodes visited to search cost
             int memtableCandidates = (int) Math.min(Integer.MAX_VALUE, candidates);
-            cost += ((VectorMemtableIndex) index).estimateAnnNodesVisited(memoryRerankK, memtableCandidates);
+            cost += ((VectorMemtableIndex) index).estimateAnnNodesVisited(limit, memoryRerankK, memtableCandidates);
         }
 
         long totalRows = 0;
