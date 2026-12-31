@@ -2633,4 +2633,13 @@ public class SelectGroupByTest extends CQLTester
     {
         return TimeSerializer.timeStringToLong(timeAsString);
     }
+
+    @Test
+    public void testGroupByWithExpressionThatIsNotAColumn() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, time timestamp, m map<text, int>, v text, PRIMARY KEY (pk, time))");
+        for (String expression : new String[]{ "cast(time AS date)", "m['k']", "v.a.b", "(pk, time)", "(int) 1" })
+            assertInvalidMessage("Group by is currently only supported on the columns of the PRIMARY KEY, got",
+                                 "SELECT count(*) FROM %s GROUP BY " + expression);
+    }
 }
