@@ -28,7 +28,15 @@ public final class LoadedPages extends WrappingRebufferer
 
     public LoadedPages(FileHandle file)
     {
-        super(file.instantiateRebufferer(null, ReadPattern.RANDOM));
+        this(file, file.instantiateRebufferer(null, ReadPattern.RANDOM));
+    }
+
+    /**
+     * @param rebufferer of the file, which is closed with this one
+     */
+    public LoadedPages(FileHandle file, Rebufferer rebufferer)
+    {
+        super(rebufferer);
         this.file = file;
     }
 

@@ -48,7 +48,7 @@ import org.apache.cassandra.utils.concurrent.OpOrder;
  */
 final class ParsedDocuments implements Closeable
 {
-    /** So many parts are merged into one, as all that are left are open together at the end, each with 4 files and 0.6 MB of buffers. */
+    /** So many parts are merged into one, as all that are left are open together at the end, each with 4 files and up to 1 MB of buffers. */
     static final int MERGED_PARTS = 256;
 
     private static final class Part

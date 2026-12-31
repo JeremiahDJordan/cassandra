@@ -38,6 +38,7 @@ import org.apache.cassandra.index.json.text.SearchLimit;
 import org.apache.cassandra.index.json.text.TextSegment;
 import org.apache.cassandra.index.sai.disk.PostingList;
 import org.apache.cassandra.index.sai.disk.v1.trie.TrieTermsDictionaryReader;
+import org.apache.cassandra.index.sai.disk.v10.V10RebuffererPageSource;
 import org.apache.cassandra.index.sai.utils.AbortedOperationException;
 import org.apache.cassandra.index.sai.utils.SAICodecUtils;
 import org.apache.cassandra.io.compress.ICompressor;
@@ -62,7 +63,6 @@ import static org.apache.cassandra.utils.Clock.Global.nanoTime;
  */
 public final class SegmentReader implements Closeable
 {
-    static final int MERGE_BUFFER_BYTES = 1 << 18;
     /** Each search reads all of these documents, so there can't be many. */
     public static final int MAX_NOT_WHOLE = 1000;
 
@@ -974,15 +974,20 @@ public final class SegmentReader implements Closeable
     RowList rowList()
     {
         if (origin == null || rows.rebuffererFactory().chunkSize() >= 0)
-            return new RowList(this, rows.createReader(), false);
+            return new RowList(this, reader(rows), false);
         if (rowsOfSearch == null)
             rowsOfSearch = rows.createReader();
         return new RowList(this, rowsOfSearch, true);
     }
 
+    private RandomAccessReader reader(FileHandle file)
+    {
+        return isForMerge ? file.createScanReader(V10RebuffererPageSource.SCAN_BUFFER_BYTES) : file.createReader();
+    }
+
     public SegmentCursor cursor()
     {
-        return new SegmentCursor(this, keys.createReader());
+        return new SegmentCursor(this, reader(keys));
     }
 
     /**
@@ -990,7 +995,7 @@ public final class SegmentReader implements Closeable
      */
     public SegmentCursor source() throws IOException
     {
-        SegmentCursor cursor = new SegmentCursor(this, keys.createReaderForScan());
+        SegmentCursor cursor = new SegmentCursor(this, keys.createScanReader(V10RebuffererPageSource.SCAN_BUFFER_BYTES));
         try
         {
             cursor.start();
@@ -1066,7 +1071,7 @@ public final class SegmentReader implements Closeable
             this.prefix = prefix;
             this.rows = entry.rows;
             this.values = entry.values;
-            this.input = ranks.createReader();
+            this.input = reader(ranks);
             this.bits = PackedNumbers.bits(values);
             this.bitsOfPlace = PackedNumbers.bits(entry.lastBlock);
         }

@@ -41,6 +41,7 @@ import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.io.IndexFileUtils;
 import org.apache.cassandra.index.sai.disk.io.IndexOutput;
 import org.apache.cassandra.index.sai.disk.io.IndexOutputWriter;
+import org.apache.cassandra.index.sai.disk.v10.V10RebuffererPageSource;
 import org.apache.cassandra.io.FSReadError;
 import org.apache.cassandra.io.sstable.CorruptSSTableException;
 import org.apache.cassandra.io.sstable.Descriptor;
@@ -359,7 +360,7 @@ public final class SegmentFiles
     FileHandle openForMerge(Component component, SegmentHead head, SegmentChecksums checksums)
     {
         long length = length(component, head);
-        FileHandle.Builder builder = builder(component).bufferSize(SegmentReader.MERGE_BUFFER_BYTES);
+        FileHandle.Builder builder = builder(component).bufferSize(V10RebuffererPageSource.SCAN_BUFFER_BYTES);
         return open(component, length, builder.comparePages(checksums.of(component)));
     }
 
@@ -424,7 +425,7 @@ public final class SegmentFiles
      */
     static FileHandle copyForMerge(FileHandle file, PageCheck check)
     {
-        return new FileHandle.Builder(file.file()).order(ByteOrder.LITTLE_ENDIAN).bufferSize(SegmentReader.MERGE_BUFFER_BYTES).withLengthOverride(file.dataLength())
+        return new FileHandle.Builder(file.file()).order(ByteOrder.LITTLE_ENDIAN).bufferSize(V10RebuffererPageSource.SCAN_BUFFER_BYTES).withLengthOverride(file.dataLength())
                                                   .comparePages(check).complete(f -> file.channel.sharedCopy());
     }
 
