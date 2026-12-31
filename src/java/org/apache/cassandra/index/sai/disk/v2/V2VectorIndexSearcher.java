@@ -462,10 +462,7 @@ public class V2VectorIndexSearcher extends IndexSearcher
 
     private CostEstimate estimateCost(int limit, int rerankK, int candidates)
     {
-        // a search without reranking looks for limit results in the graph
-        if (rerankK <= 0)
-            rerankK = limit;
-
+        rerankK = VectorMemtableIndex.searchedRerankK(limit, rerankK);
         int rawExpectedNodes = getRawExpectedNodes(rerankK, candidates);
         // update the raw expected value with a linear interpolation based on observed data
         var observed = expectedActualNodesVisited.getSnapshot();
