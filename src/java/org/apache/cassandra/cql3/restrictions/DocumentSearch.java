@@ -403,23 +403,10 @@ public final class DocumentSearch extends CustomIndexExpression
                 return;
             Operator operator = relation.operator();
             boolean isOfWords = operator == Operator.ANALYZER_MATCHES || operator.isTokenPattern();
-            // these are refused with an error of their own
-            if (isOfWords && relation.paths.get(0).isInElement())
-                return;
             if (!isOfWords && operator != Operator.LIKE && operator != Operator.REGEX)
                 return;
             for (DocumentPath path : relation.paths)
-                (isOfWords ? paths : patternPaths).add(isOfWords ? SearchWriter.path(path.names()) : EscapedPaths.withoutPositions(SearchWriter.path(namesFromDocument(path))));
-        }
-
-        /**
-         * @return the names on the way to the value, without the arrays in between
-         */
-        private static List<String> namesFromDocument(DocumentPath path)
-        {
-            List<String> names = path.isInElement() ? new ArrayList<>(namesFromDocument(path.array())) : new ArrayList<>();
-            names.addAll(path.names());
-            return names;
+                (isOfWords ? paths : patternPaths).add(isOfWords && !path.isInElement() ? SearchWriter.path(path.names()) : EscapedPaths.withoutPositions(pathFromDocument(path)));
         }
 
         /**
@@ -512,6 +499,17 @@ public final class DocumentSearch extends CustomIndexExpression
             paths.addAll(((PathRelation) element.relations().get(0)).paths);
     }
 
+    /**
+     * @return the path from the document on, without the arrays in between
+     */
+    private static String pathFromDocument(DocumentPath path)
+    {
+        List<String> names = new ArrayList<>(path.names());
+        for (DocumentPath inner = path; inner.isInElement(); inner = inner.array())
+            names.addAll(0, inner.array().names());
+        return SearchWriter.path(names);
+    }
+
     private static List<String> paths(List<DocumentPath> written)
     {
         List<String> paths = new ArrayList<>(written.size());
@@ -530,12 +528,12 @@ public final class DocumentSearch extends CustomIndexExpression
 
     private static Condition prepare(PathRelation relation, DocumentValue.Context context)
     {
-        List<String> paths = paths(relation.paths);
+        Operator operator = relation.operator();
+        // words have paths that begin at the document
+        boolean isOfWordsInElement = relation.paths.get(0).isInElement() && (operator == Operator.ANALYZER_MATCHES || operator.isTokenPattern());
+        List<String> paths = isOfWordsInElement ? List.of(EscapedPaths.withoutPositions(pathFromDocument(relation.paths.get(0)))) : paths(relation.paths);
         String path = paths.get(0);
         String name = relation.paths.get(0).fullName();
-        Operator operator = relation.operator();
-        checkFalse(relation.paths.get(0).isInElement() && (operator == Operator.ANALYZER_MATCHES || operator.isTokenPattern()),
-                   "Words can't be searched in one element of an array, as in %s. Without [*] and outside of CONTAINS they are found in all elements", name);
         switch (relation.form)
         {
             case MISSING:

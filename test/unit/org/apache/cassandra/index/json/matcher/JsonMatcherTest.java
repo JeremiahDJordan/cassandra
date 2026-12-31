@@ -270,6 +270,28 @@ public class JsonMatcherTest
     }
 
     /**
+     * The mark after a step stands for an object, or for each object of an array.
+     */
+    @Test
+    public void testEachObject() throws Exception
+    {
+        String[] with = { "{\"a\":{\"x\":1}}", "{\"a\":[7,{\"x\":2},{\"x\":1}]}", "{\"a\":[{\"x\":[3,1]}]}" };
+        String[] without = { "{\"a\":{\"x\":2}}", "{\"a\":[{\"x\":2}]}", "{\"a\":[[{\"x\":1}]]}", "{\"a\":1}", "{\"a\":[]}", "{}" };
+        accepts("{\"a.&+.x\":1}", with);
+        rejects("{\"a.&+.x\":1}", without);
+        accepts("{\"a.&+.x\":{\"$ne\":1}}", without);
+        rejects("{\"a.&+.x\":{\"$ne\":1}}", with);
+        accepts("{\"a.&+.b.&+.x\":{\"$gt\":3}}", "{\"a\":[{\"b\":{\"x\":1}},{\"b\":[{\"x\":3},{\"x\":4}]}]}", "{\"a\":{\"b\":{\"x\":4}}}");
+        accepts("{\"a.&+.x\":{\"$exists\":false}}", "{\"a\":[{},{\"y\":1}]}", "{\"a\":{}}", "{}");
+
+        String same = "{\"a.&+\":{\"$elemMatch\":{\"x\":1,\"y\":{\"$ne\":2}}}}";
+        accepts(same, "{\"a\":{\"x\":1}}", "{\"a\":[{\"x\":1,\"y\":2},{\"x\":1,\"y\":3}]}");
+        rejects(same, "{\"a\":{\"x\":1,\"y\":2}}", "{\"a\":[{\"x\":1,\"y\":2},{\"y\":3}]}", "{\"a\":7}", "{}");
+        accepts("{\"a.&+\":{\"$elemMatch\":{\"x\":{\"$exists\":false}}}}", "{\"a\":{}}", "{\"a\":[{\"x\":1},{}]}");
+        rejects("{\"a.&+\":{\"$elemMatch\":{\"x\":{\"$exists\":false}}}}", "{\"a\":{\"x\":1}}", "{\"a\":[7]}", "{\"a\":7}", "{}");
+    }
+
+    /**
      * The empty path is the element itself, and isn't looked into if it is an array.
      */
     @Test

@@ -883,6 +883,15 @@ public final class ColumnValues
     }
 
     /**
+     * @return whether a value at the path is an array, which goes for all values of a type
+     */
+    public static boolean isArray(AbstractType<?> columnType, List<String> segments)
+    {
+        AbstractType<?> type = typeAt(columnType, segments);
+        return type instanceof ListType || type instanceof SetType || type instanceof TupleType && !(type instanceof UserType);
+    }
+
+    /**
      * @return {@code null} if the column can't have a value there
      */
     @Nullable
@@ -890,17 +899,45 @@ public final class ColumnValues
     {
         AbstractType<?> type = columnType.unwrap();
         for (int i = 1; i < segments.size() && type != null; i++)
-            type = memberType(type, segments.get(i));
+        {
+            boolean isInAnyField = type instanceof TupleType && !(type instanceof UserType) && i + 1 < segments.size() && (segments.get(i).equals(EscapedPaths.ANY) || segments.get(i).equals(EscapedPaths.EACH));
+            type = isInAnyField ? memberOfAnyField((TupleType) type, segments.get(++i)) : memberType(type, segments.get(i));
+        }
         return type;
+    }
+
+    /**
+     * @return the type of the members with this name in the fields of a tuple, or a tuple of their types if these differ. {@code null} if there is none, or if one of several types
+     * is that of a container
+     */
+    @Nullable
+    private static AbstractType<?> memberOfAnyField(TupleType tuple, String name)
+    {
+        List<AbstractType<?>> types = new ArrayList<>();
+        boolean hasContainer = false;
+        for (int i = 0; i < tuple.size(); i++)
+        {
+            AbstractType<?> field = tuple.type(i).unwrap();
+            AbstractType<?> member = field instanceof UserType || field instanceof MapType ? memberType(field, name) : null;
+            if (member == null || types.contains(member))
+                continue;
+            types.add(member);
+            hasContainer |= member.isCollection() || member instanceof TupleType;
+        }
+        if (types.size() == 1)
+            return types.get(0);
+        return types.isEmpty() || hasContainer ? null : new TupleType(types);
     }
 
     @Nullable
     private static AbstractType<?> memberType(AbstractType<?> type, String name)
     {
+        if (name.equals(EscapedPaths.EACH) && !(type instanceof ListType) && !(type instanceof SetType))
+            return type;
         AbstractType<?> member = null;
         int position = EscapedPaths.arrayPosition(name);
         String memberName = EscapedPaths.memberName(name);
-        boolean isElement = position >= 0 || name.equals(EscapedPaths.ANY);
+        boolean isElement = position >= 0 || name.equals(EscapedPaths.ANY) || name.equals(EscapedPaths.EACH);
         if (type instanceof MapType)
             member = memberName == null ? null : ((MapType<?, ?>) type).getValuesType();
         else if (type instanceof ListType)

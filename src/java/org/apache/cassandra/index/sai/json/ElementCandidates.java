@@ -65,6 +65,13 @@ final class ElementCandidates
     {
         List<String> element = new ArrayList<>(outer);
         element.addAll(match.segments());
+        if (match.takesObject())
+        {
+            // the elements of an array are in a condition of their own
+            element.remove(element.size() - 1);
+            SegmentCondition ofObject = find(match.filter(), element);
+            return ofObject == null ? anyElement(match, element) : ofObject.notExact();
+        }
         element.add(EscapedPaths.ANY);
         SegmentCondition candidates = find(match.filter(), element);
         return candidates == null ? anyElement(match, element) : candidates;
@@ -106,6 +113,12 @@ final class ElementCandidates
             case ELEMENTS:
                 Filter.ElementMatch inner = (Filter.ElementMatch) filter;
                 return inner.isNegated() ? null : of(inner, element);
+            case TEXT:
+                Filter.TextMatch text = (Filter.TextMatch) filter;
+                return text.isNegated() ? null : SegmentCondition.text(text.query(), work).notExact();
+            case PHRASE:
+                Filter.PhraseMatch phrase = (Filter.PhraseMatch) filter;
+                return phrase.isNegated() ? null : SegmentCondition.text(phrase.phrase().exact() != null ? phrase.phrase().exact() : phrase.phrase().words(), work).notExact();
             default:
                 return null;
         }

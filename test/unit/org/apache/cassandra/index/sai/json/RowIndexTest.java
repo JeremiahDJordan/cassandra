@@ -4073,6 +4073,55 @@ public class RowIndexTest extends JsonIndexTester
     }
 
     /**
+     * In an OpenSearch query a name is looked up in the fields of a tuple, as in the elements of a list.
+     */
+    @Test
+    public void testNamesThroughTuples() throws Throwable
+    {
+        String part = createType("CREATE TYPE %s (name text, n int)");
+        String item = createType("CREATE TYPE %s (stock int, day date, parts frozen<list<frozen<" + part + ">>>)");
+        createTable("CREATE TABLE %s (id text PRIMARY KEY, t tuple<int, frozen<" + item + ">>, other int)");
+        String name = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + '\'');
+        execute("INSERT INTO %s (id, t) VALUES ('a', (7, {stock: 5, day: '2025-01-01', parts: [{name: 'x', n: 1}, {name: 'y', n: 2}]}))");
+        execute("INSERT INTO %s (id, t) VALUES ('b', (5, {stock: 7, day: '2025-01-02', parts: [{name: 'x', n: 2}]}))");
+        execute("INSERT INTO %s (id, other) VALUES ('c', 5)");
+        beforeAndAfterFlush(() -> {
+            for (String clause : List.of("{\"term\": {\"t.stock\": 5}}", "{\"term\": {\"t.1.stock\": 5}}", "{\"term\": {\"t.day\": \"2025-01-01\"}}", "{\"term\": {\"t.1.day\": \"2025-01-01\"}}",
+                                         "{\"term\": {\"t.parts.name\": \"y\"}}", "{\"range\": {\"t.day\": {\"lt\": \"2025-01-02\"}}}",
+                                         "{\"nested\": {\"path\": \"t\", \"query\": {\"bool\": {\"filter\": [{\"term\": {\"t.stock\": 5}}, {\"term\": {\"t.parts.n\": 2}}]}}}}",
+                                         "{\"nested\": {\"path\": \"t.parts\", \"query\": {\"bool\": {\"filter\": [{\"term\": {\"t.parts.name\": \"x\"}}, {\"term\": {\"t.parts.n\": 1}}]}}}}"))
+            {
+                for (boolean isNegated : new boolean[]{ false, true })
+                {
+                    String body = "{\"query\": {\"bool\": {\"" + (isNegated ? "must_not" : "filter") + "\": " + clause + "}}}";
+                    Object[][] rows = isNegated ? new Object[][]{ row("b"), row("c") } : new Object[][]{ row("a") };
+                    assertRowsIgnoringOrder(execute("SELECT id FROM %s WHERE expr(" + name + ", ?)", body), rows);
+                    assertRows(execute("SELECT count(*) FROM %s WHERE expr(" + name + ", ?)", body), row((long) rows.length));
+                }
+            }
+        });
+    }
+
+    /**
+     * The fields of a tuple can have members with the same name and different types.
+     */
+    @Test
+    public void testNamesOfSeveralTypesInTuples() throws Throwable
+    {
+        String first = createType("CREATE TYPE %s (z int, v timestamp)");
+        String second = createType("CREATE TYPE %s (z text, v text)");
+        createTable("CREATE TABLE %s (id text PRIMARY KEY, t tuple<frozen<" + first + ">, frozen<" + second + ">>)");
+        String name = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + '\'');
+        execute("INSERT INTO %s (id, t) VALUES ('a', ({z: 5, v: 1700000000000}, {z: 'bar', v: 'foo'}))");
+        execute("INSERT INTO %s (id, t) VALUES ('b', ({z: 7, v: 1700000000001}, {z: 'other', v: 'five'}))");
+        beforeAndAfterFlush(() -> {
+            for (String clause : List.of("{\"term\": {\"t.z\": 5}}", "{\"term\": {\"t.z\": \"bar\"}}", "{\"wildcard\": {\"t.z\": \"ba*\"}}", "{\"term\": {\"t.v\": \"foo\"}}",
+                                         "{\"term\": {\"t.v\": 1700000000000}}", "{\"nested\": {\"path\": \"t\", \"query\": {\"term\": {\"t.z\": \"bar\"}}}}"))
+                assertRows(execute("SELECT id FROM %s WHERE expr(" + name + ", ?)", "{\"query\": {\"bool\": {\"filter\": " + clause + "}}}"), row("a"));
+        });
+    }
+
+    /**
      * Collections of user types, tuples and maps work with text paths, wildcards, phrases, ranking, counts and multi-cell updates.
      */
     @Test

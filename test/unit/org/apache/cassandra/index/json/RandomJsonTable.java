@@ -338,6 +338,21 @@ public final class RandomJsonTable
         }
     }
 
+    private String eachOperand()
+    {
+        switch (random.nextInt(5))
+        {
+            case 0:
+                return pattern();
+            case 1:
+                return "{\"" + anyOf("$exists", "$null", "$hasValue") + "\": " + random.nextBoolean() + '}';
+            case 2:
+                return comparison(() -> quote(word()));
+            default:
+                return comparison(this::number);
+        }
+    }
+
     /**
      * For one of the {@link #lines}, or another object.
      */
@@ -364,7 +379,7 @@ public final class RandomJsonTable
                     case 2:
                         return "{\"" + anyOf("a", "a.&0", "a.&1") + "\": " + comparison(() -> quote(word())) + '}';
                     default:
-                        return "{\"b\": " + comparison(this::number) + '}';
+                        return "{\"" + anyOf("b", "b", "b", "a.&+.b") + "\": " + comparison(this::number) + '}';
                 }
         }
     }
@@ -564,7 +579,7 @@ public final class RandomJsonTable
 
     private String condition()
     {
-        switch (random.nextInt(21))
+        switch (random.nextInt(24))
         {
             case 14:
                 return quote(anyOf("place", "place", "place.0", "place.1", "place.&1")) + ": {\"$geoWithin\": " + geoWithin() + '}';
@@ -574,6 +589,13 @@ public final class RandomJsonTable
             case 18:
             case 19:
                 return "\"lines\": {\"$elemMatch\": " + elementFilter(2) + '}';
+            // through an object or an array of objects
+            case 21:
+                return quote(anyOf("lines", "address", "items", "price") + ".&+." + anyOf("a", "b", "a.&+.b", "b.&+.a")) + ": " + eachOperand();
+            case 22:
+                return quote(anyOf("lines.&+", "lines.&+", "address.&+", "items.&+", "address.&+.a.&+", "items.&+.a.&+")) + ": {\"$elemMatch\": " + elementFilter(2) + '}';
+            case 23:
+                return quote(anyOf("name", "ref", "lines") + ".&+." + anyOf("first", "a", "b")) + ": " + eachOperand();
             case 20:
                 return quote(anyOf("tags", "price", "items", "items.0", "items.&1", "address.a")) + ": {\"$elemMatch\": " + (random.nextBoolean() ? elementItself() : elementFilter(1)) + '}';
             case 11:

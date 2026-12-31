@@ -17,6 +17,7 @@
 package org.apache.cassandra.index.json.matcher;
 
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
@@ -75,6 +76,19 @@ public final class JsonMatcher
         }
         if (sort != null && sort.search() != null)
             addPaths(sort.search());
+    }
+
+    private void addPath(List<String> segments)
+    {
+        List<String> names = new ArrayList<>(segments);
+        names.removeIf(segment -> segment.equals(EscapedPaths.EACH));
+        boolean hasPosition = false;
+        for (String name : names)
+            hasPosition |= EscapedPaths.arrayPosition(name) >= 0;
+        if (names.size() < segments.size() && !hasPosition)
+            paths.addThroughArrays(names);
+        else
+            paths.add(segments);
     }
 
     private void addPaths(TextQuery query)
@@ -232,7 +246,7 @@ public final class JsonMatcher
                 Filter.Condition condition = (Filter.Condition) filter;
                 if (!condition.path().equals("_id"))
                 {
-                    paths.add(condition.segments());
+                    addPath(condition.segments());
                     return new PathTest(condition);
                 }
                 if (condition.operator().isRange() || condition.operator().isNegatedRange())
@@ -242,8 +256,9 @@ public final class JsonMatcher
             case ELEMENTS:
             {
                 Filter.ElementMatch match = (Filter.ElementMatch) filter;
-                paths.add(match.segments());
-                return new ElementTest(match);
+                addPath(match.segments());
+                readsWords |= ElementCondition.readsWords(match.filter());
+                return new ElementTest(match, textPaths);
             }
             case TEXT:
             {
@@ -413,17 +428,17 @@ public final class JsonMatcher
     {
         private final ElementCondition condition;
 
-        private ElementTest(Filter.ElementMatch match)
+        private ElementTest(Filter.ElementMatch match, TextPaths textPaths)
         {
-            super(Cost.DOCUMENT);
-            this.condition = new ElementCondition(match);
+            super(ElementCondition.readsWords(match.filter()) ? Cost.TEXT : Cost.DOCUMENT);
+            this.condition = new ElementCondition(match, textPaths);
         }
 
         @Override
         boolean matches(Row row)
         {
-            ObjectValue document = row.document();
-            return document != null && condition.matches(document);
+            MatchedDocument document = row.matchedDocument();
+            return document != null && condition.matches(document.root(), document::countWords);
         }
     }
 

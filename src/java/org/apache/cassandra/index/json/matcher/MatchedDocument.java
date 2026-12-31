@@ -74,7 +74,15 @@ public final class MatchedDocument
     }
 
     /**
-     * @return the words that the texts were cut into to look for phrases, once for each of them
+     * @param words that parts of the document were cut into by themselves
+     */
+    void countWords(int words)
+    {
+        wordsOfPhrases += words;
+    }
+
+    /**
+     * @return the words that the texts were cut into to look for phrases, once for each of them, and to look for words in one element of an array
      */
     public int wordsOfPhrases()
     {

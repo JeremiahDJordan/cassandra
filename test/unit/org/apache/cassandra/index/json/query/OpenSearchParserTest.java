@@ -71,16 +71,41 @@ public class OpenSearchParserTest
         clause("'match_none':{}", "'$or':[]");
         clause("'bool':{'must_not':{'term':{'a':1}},'minimum_should_match':1}", "'$or':[]");
         check("{'query':{'bool':{'minimum_should_match':1}}}", "{}");
-        clause("'term':{'a&b.c':1}", "'a&&b.c':{'$eq':1}");
+        clause("'term':{'a&b.c':1}", "'a&&b.&+.c':{'$eq':1}");
         clause("'terms':{'title.keyword':['A','B']}", "'title':{'$in':['A','B']}");
-        clause("'term':{'name.keyword':{'value':false}}", "'name.keyword':{'$eq':false}");
+        clause("'term':{'name.keyword':{'value':false}}", "'name.&+.keyword':{'$eq':false}");
         clause("'range':{'n':{'gte':1,'lt':5}}", "'$or':[{'n':{'$gte':1,'$lt':5}},{'n':{'$elemMatch':{'$gte':1,'$lt':5}}}]");
         clause("'range':{'n':{'gt':null}}", "'n':{'$hasValue':true}");
-        clause("'exists':{'field':'a.b'}", "'a.b':{'$hasValue':true}");
+        clause("'exists':{'field':'a.b'}", "'a.&+.b':{'$hasValue':true}");
         clause("'ids':{'values':['a','b']}", "'_id':{'$in':['a','b']}");
         clause("'bool':{'must':{'term':{'a':1}},'filter':null,'must_not':[{'exists':{'field':'b'}}],'should':{'term':{'c':true}},'minimum_should_match':'1'}",
                "'$and':[{'a':{'$eq':1}},{'$not':{'b':{'$hasValue':true}}},{'c':{'$eq':true}}]");
         clause("'bool':{'should':[{'term':{'x':1}},{'term':{'x':2}}]}", "'$or':[{'x':{'$eq':1}},{'x':{'$eq':2}}]");
+    }
+
+    /**
+     * A name goes through objects and arrays of objects, and each clause is by itself, but for those in a nested query.
+     */
+    @Test
+    public void testArraysOfObjects()
+    {
+        clause("'term':{'items.color':'red'}", "'items.&+.color':{'$eq':'red'}");
+        clause("'term':{'items.0.color':'red'}", "'items.0.&+.color':{'$eq':'red'}");
+        clause("'range':{'items.size':{'gte':1,'lt':5}}", "'items.&+':{'$elemMatch':{'$or':[{'size':{'$gte':1,'$lt':5}},{'size':{'$elemMatch':{'$gte':1,'$lt':5}}}]}}");
+        clause("'range':{'items.size':{'gte':1}}", "'$or':[{'items.&+.size':{'$gte':1}},{'items.&+.size':{'$elemMatch':{'$gte':1}}}]");
+        clause("'bool':{'filter':{'nested':{'path':'items','query':{'term':{'items.color':'red'}}}}}", "'items.&+':{'$elemMatch':{'color':{'$eq':'red'}}}");
+        clause("'bool':{'filter':{'nested':{'path':'a.items','query':{'bool':{'must_not':{'term':{'a.items.b.c':1}}}}}}}", "'a.&+.items.&+':{'$elemMatch':{'$not':{'b.&+.c':{'$eq':1}}}}");
+        clause("'bool':{'filter':{'nested':{'path':'a','query':{'nested':{'path':'a.b','query':{'exists':{'field':'a.b.c'}}}}}}}", "'a.&+':{'$elemMatch':{'b.&+':{'$elemMatch':{'c':{'$hasValue':true}}}}}");
+        clause("'bool':{'filter':{'nested':{'path':'a','query':{'match_all':{}}}}}", "'a.&+':{'$elemMatch':{'$and':[]}}");
+        reject("{'query':{'bool':{'filter':{'nested':{'path':'a','query':{'ids':{'values':['x']}}}}}}}", "Move ids out of the nested query");
+        for (String[] refused : new String[][]{ { "'path':'a','query':{'term':{'b':1}}", "begin with its path, as in a.name" }, { "'path':'a','query':{'term':{'ab.c':1}}", "begin with its path" },
+                                                { "'path':'a','query':{'nested':{'path':'b','query':{'match_all':{}}}}", "begins with the path of that one" },
+                                                { "'path':'a','query':{'match_all':{}},'inner_hits':{}", "inner_hits" }, { "'path':'a'", "Expected a query" } })
+            reject("{'query':{'bool':{'filter':{'nested':{" + refused[0] + "}}}}}", refused[1]);
+        clause("'nested':{'path':'a','query':{'term':{'a.b':1}}}", "'a.&+':{'$elemMatch':{'b':{'$eq':1}}}");
+        reject("{'query':{'nested':{'path':'attrs','query':{'match':{'attrs.b':'red'}}}}}", "A nested query can't rank");
+        reject("{'query':{'nested':{'path':'a','score_mode':'sum','query':{'term':{'a.b':1}}}}}", "A nested query can't rank");
+        clause("'nested':{'path':'attrs','score_mode':'none','query':{'match':{'attrs.b':'red'}}}", "'attrs.&+':{'$elemMatch':{'attrs.b':{'$match':{'query':'red','matchCriteria':'any'}}}}");
     }
 
     @Test
