@@ -22,6 +22,7 @@ import javax.annotation.Nullable;
 
 import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.rows.Row;
+import org.apache.cassandra.service.reads.sorted.SortedPlace;
 
 /**
  * The entries that the index of one replica has for a sorted query, in the order of the query. An entry says where the

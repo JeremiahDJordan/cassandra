@@ -28,11 +28,11 @@ import org.apache.cassandra.db.ClusteringComparator;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.exceptions.IncompatibleMessagingVersionException;
-import org.apache.cassandra.index.json.RowKey;
-import org.apache.cassandra.index.json.SortedPlace;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.net.MessagingService;
+import org.apache.cassandra.service.reads.sorted.RowKey;
+import org.apache.cassandra.service.reads.sorted.SortedPlace;
 import org.apache.cassandra.utils.ByteBufferUtil;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -79,9 +79,9 @@ public class SearchBatchTest
         SortedPlace place = new SortedPlace(SortedPlace.scoreKey(1.5f), RowKey.of(place().key.partitionKey, clustering, comparator));
         try (DataOutputBuffer out = new DataOutputBuffer())
         {
-            SearchBatch.writePlace(place, out);
-            assertThat(SearchBatch.sizeOfPlace(place)).isEqualTo(out.getLength());
-            SortedPlace read = SearchBatch.readPlace(new DataInputBuffer(out.toByteArray()));
+            place.serialize(out);
+            assertThat(place.serializedSize()).isEqualTo(out.getLength());
+            SortedPlace read = SortedPlace.deserialize(new DataInputBuffer(out.toByteArray()));
             assertThat(read).isEqualTo(place).isNotEqualTo(place());
             assertThat(read.key.clustering(comparator)).isEqualTo(clustering);
         }

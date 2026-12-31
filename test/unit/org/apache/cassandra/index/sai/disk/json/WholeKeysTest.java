@@ -48,7 +48,6 @@ import org.apache.cassandra.db.marshal.ReversedType;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.distributed.shared.WithProperties;
-import org.apache.cassandra.index.json.RowKey;
 import org.apache.cassandra.index.sai.utils.AbortedOperationException;
 import org.apache.cassandra.inject.ActionBuilder;
 import org.apache.cassandra.inject.Expression;
@@ -59,6 +58,7 @@ import org.apache.cassandra.io.util.ChannelProxy;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.LoadedPages;
 import org.apache.cassandra.io.util.Prefetches;
+import org.apache.cassandra.service.reads.sorted.RowKey;
 import org.apache.cassandra.utils.ByteBufferUtil;
 
 import static org.assertj.core.api.Assertions.assertThat;

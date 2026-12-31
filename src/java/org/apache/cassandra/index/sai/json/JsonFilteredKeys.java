@@ -36,7 +36,6 @@ import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.index.json.FilteredKeys;
 import org.apache.cassandra.index.json.JsonExpression;
-import org.apache.cassandra.index.json.RowKey;
 import org.apache.cassandra.index.json.search.UnorderedRows;
 import org.apache.cassandra.index.json.text.RowIterator;
 import org.apache.cassandra.index.json.text.SearchLimit;
@@ -50,6 +49,7 @@ import org.apache.cassandra.index.sai.disk.json.SegmentReader;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.io.util.Prefetches;
+import org.apache.cassandra.service.reads.sorted.RowKey;
 import org.apache.cassandra.utils.concurrent.OpOrder;
 
 /**

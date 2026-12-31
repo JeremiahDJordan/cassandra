@@ -41,8 +41,6 @@ import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.index.json.JsonExpression;
 import org.apache.cassandra.index.json.RowDocument;
-import org.apache.cassandra.index.json.RowKey;
-import org.apache.cassandra.index.json.SortedPlace;
 import org.apache.cassandra.index.json.model.Encodings;
 import org.apache.cassandra.index.json.model.EscapedPaths;
 import org.apache.cassandra.index.json.query.SortOrder;
@@ -52,6 +50,8 @@ import org.apache.cassandra.index.sai.disk.json.SegmentCondition;
 import org.apache.cassandra.index.sai.disk.json.SegmentKeys;
 import org.apache.cassandra.index.sai.disk.json.SortedFields;
 import org.apache.cassandra.index.sai.disk.json.SortedSearch;
+import org.apache.cassandra.service.reads.sorted.RowKey;
+import org.apache.cassandra.service.reads.sorted.SortedPlace;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.utils.ByteBufferUtil;
 

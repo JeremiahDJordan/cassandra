@@ -29,12 +29,12 @@ import org.apache.cassandra.index.json.model.EscapedPaths;
 import org.apache.cassandra.index.json.model.JsonValue;
 import org.apache.cassandra.index.json.query.Filter;
 import org.apache.cassandra.index.json.query.Operator;
-import org.apache.cassandra.index.json.RowKey;
 import org.apache.cassandra.index.json.text.SearchLimit;
 import org.apache.cassandra.index.json.text.SearchSteps;
 import org.apache.cassandra.index.json.text.TextQuery;
 import org.apache.cassandra.index.sai.disk.json.SegmentCondition;
 import org.apache.cassandra.index.sai.disk.json.SegmentKeys;
+import org.apache.cassandra.service.reads.sorted.RowKey;
 
 /**
  * Turns a filter into conditions on the keys of a segment. All documents that match the filter match all conditions; others can too, so each

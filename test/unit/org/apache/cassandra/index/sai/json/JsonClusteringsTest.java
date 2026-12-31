@@ -69,8 +69,6 @@ import org.apache.cassandra.index.json.AbstractJsonIndex;
 import org.apache.cassandra.index.json.JsonExpression;
 import org.apache.cassandra.index.json.RandomTenantTable;
 import org.apache.cassandra.index.json.RandomTenantTable.Docs;
-import org.apache.cassandra.index.json.RowKey;
-import org.apache.cassandra.index.json.SortedPlace;
 import org.apache.cassandra.index.json.query.SearchParser;
 import org.apache.cassandra.index.json.search.NarrowSearches;
 import org.apache.cassandra.index.json.text.RankedText;
@@ -85,6 +83,8 @@ import org.apache.cassandra.inject.Injections;
 import org.apache.cassandra.inject.InvokePointBuilder;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.metrics.CassandraMetricsRegistry;
+import org.apache.cassandra.service.reads.sorted.RowKey;
+import org.apache.cassandra.service.reads.sorted.SortedPlace;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 

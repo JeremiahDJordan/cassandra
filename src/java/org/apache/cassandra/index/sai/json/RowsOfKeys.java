@@ -22,9 +22,9 @@ import java.util.List;
 import java.util.function.IntPredicate;
 
 import com.carrotsearch.hppc.IntArrayList;
-import org.apache.cassandra.index.json.RowKey;
 import org.apache.cassandra.index.json.text.SearchLimit;
 import org.apache.cassandra.index.sai.disk.json.KeyedRows;
+import org.apache.cassandra.service.reads.sorted.RowKey;
 
 /**
  * The rows of some keys in the segments of a view, in the order of the segments and of the keys in each. The Bloom filters rule out most pairs of them, which take no memory.

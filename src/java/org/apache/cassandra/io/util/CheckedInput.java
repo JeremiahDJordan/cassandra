@@ -14,12 +14,9 @@
  * limitations under the License.
  */
 
-package org.apache.cassandra.index.json;
+package org.apache.cassandra.io.util;
 
 import java.io.IOException;
-
-import org.apache.cassandra.io.util.DataInputBuffer;
-import org.apache.cassandra.io.util.DataInputPlus;
 
 /**
  * Reads the lengths and counts of paging states and messages, and checks them before memory is taken for what follows.

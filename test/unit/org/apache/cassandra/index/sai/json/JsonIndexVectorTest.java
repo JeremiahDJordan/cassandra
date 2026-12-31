@@ -60,7 +60,6 @@ import org.apache.cassandra.index.json.AbstractJsonIndex;
 import org.apache.cassandra.index.json.FilteredKeys;
 import org.apache.cassandra.index.json.JsonCQLTester;
 import org.apache.cassandra.index.json.JsonExpression;
-import org.apache.cassandra.index.json.RowKey;
 import org.apache.cassandra.index.json.text.SearchSteps;
 import org.apache.cassandra.index.sai.SAIUtil;
 import org.apache.cassandra.index.sai.SSTableIndex;
@@ -68,6 +67,7 @@ import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.disk.v2.V2VectorIndexSearcher;
 import org.apache.cassandra.index.sai.metrics.ColumnQueryMetrics;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.service.reads.sorted.RowKey;
 
 import static org.apache.cassandra.index.json.ReferenceExample.SCALARS;
 import static org.assertj.core.api.Assertions.assertThat;

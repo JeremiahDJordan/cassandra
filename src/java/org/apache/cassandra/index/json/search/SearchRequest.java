@@ -29,14 +29,14 @@ import org.apache.cassandra.db.ReadCommandVerbHandler;
 import org.apache.cassandra.db.ReplicaRead;
 import org.apache.cassandra.db.TypeSizes;
 import org.apache.cassandra.dht.AbstractBounds;
-import org.apache.cassandra.index.json.CheckedInput;
-import org.apache.cassandra.index.json.RowKey;
-import org.apache.cassandra.index.json.SortedPlace;
 import org.apache.cassandra.index.json.text.RankedText;
 import org.apache.cassandra.io.IVersionedSerializer;
+import org.apache.cassandra.io.util.CheckedInput;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.net.IVerbHandler;
+import org.apache.cassandra.service.reads.sorted.RowKey;
+import org.apache.cassandra.service.reads.sorted.SortedPlace;
 import org.apache.cassandra.utils.ByteArrayUtil;
 import org.apache.cassandra.utils.ByteBufferUtil;
 
@@ -168,7 +168,7 @@ public final class SearchRequest
             writeRanges(request.ranges, out, version);
             out.writeBoolean(request.after != null);
             if (request.after != null)
-                SearchBatch.writePlace(request.after, out);
+                request.after.serialize(out);
             out.writeBoolean(request.rankedText != null);
             if (request.rankedText != null)
                 RankedText.serializer.serialize(request.rankedText, out, version);
@@ -188,7 +188,7 @@ public final class SearchRequest
         {
             PartitionRangeReadCommand command = (PartitionRangeReadCommand) ReadCommand.serializer.deserialize(in, version);
             List<AbstractBounds<PartitionPosition>> ranges = readRanges(command, in, version);
-            SortedPlace after = in.readBoolean() ? SearchBatch.readPlace(in) : null;
+            SortedPlace after = in.readBoolean() ? SortedPlace.deserialize(in) : null;
             RankedText rankedText = in.readBoolean() ? RankedText.serializer.deserialize(in, version) : null;
             int fewRows = NarrowSearch.readFewRows(in);
             long foundWords = in.readUnsignedVInt() + UNKNOWN_WORDS;
@@ -221,7 +221,7 @@ public final class SearchRequest
                 size += TypeSizes.sizeofUnsignedVInt(bytes) + bytes;
             }
             if (request.after != null)
-                size += SearchBatch.sizeOfPlace(request.after);
+                size += request.after.serializedSize();
             if (request.rankedText != null)
                 size += RankedText.serializer.serializedSize(request.rankedText, version);
             return size;
