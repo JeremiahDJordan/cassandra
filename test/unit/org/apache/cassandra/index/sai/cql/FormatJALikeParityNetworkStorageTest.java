@@ -109,7 +109,7 @@ public class FormatJALikeParityNetworkStorageTest
                                                      .count();
             assertThat(selectiveTermsReads).isLessThan(fullTermsReads / 2);
 
-            // With use_term_statistics=true, planning uses in-memory histograms and does not read TermsData.
+            // With use_term_statistics=true, planning uses the histograms and does not read TermsData.
             if (ChunkCache.instance != null)
                 ChunkCache.instance.clear();
             ReadCommand statsCmd = parseReadCommand("SELECT pk FROM %s WHERE tag = 'rare_tag' AND title LIKE '%%commonword%%' LIMIT 20 " +
@@ -135,7 +135,7 @@ public class FormatJALikeParityNetworkStorageTest
         }
 
         @Test
-        public void testGaAndMixedPlanningPerformsNoExtraNetworkMetadataReads() throws Throwable
+        public void testGaAndMixedPlanningReadsOnlyTermsDistributions() throws Throwable
         {
             SAIUtil.setCurrentVersion(Version.GA);
             createTable("CREATE TABLE %s (pk int PRIMARY KEY, tag text, title text)");
@@ -170,7 +170,7 @@ public class FormatJALikeParityNetworkStorageTest
                 }
                 return null;
             });
-            assertThat(reads.reads()).isEmpty();
+            assertThat(reads.countBy(read -> read.kind)).containsOnlyKeys("SAI Meta.db");
             assertThat(reads.requests(StorageReads.Request.LENGTH)).isZero();
             assertThat(reads.requests(StorageReads.Request.EXISTS)).isZero();
         }

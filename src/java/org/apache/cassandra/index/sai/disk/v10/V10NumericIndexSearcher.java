@@ -48,6 +48,7 @@ import org.apache.cassandra.index.sai.disk.v1.PerIndexFiles;
 import org.apache.cassandra.index.sai.disk.v1.SegmentMetadata;
 import org.apache.cassandra.index.sai.disk.v10.dict.V10DictionaryReader;
 import org.apache.cassandra.index.sai.disk.v10.dict.V10SegmentMeta;
+import org.apache.cassandra.index.sai.disk.v6.TermsDistribution;
 import org.apache.cassandra.index.sai.geo.GeoCover;
 import org.apache.cassandra.index.sai.geo.GeoKeyRanges;
 import org.apache.cassandra.index.sai.geo.GeoPredicate;
@@ -277,6 +278,7 @@ public final class V10NumericIndexSearcher extends IndexSearcher implements V10C
         GeoKeyRanges inside = new GeoKeyRanges();
         GeoKeyRanges others = new GeoKeyRanges();
         double rows = 0;
+        TermsDistribution termsDistribution = null;
         try (V10DictionaryReader.BlockPositions positions = reader.new BlockPositions(context))
         {
             GeoKeyRanges ranges = isLineOrPolygon
@@ -299,9 +301,12 @@ public final class V10NumericIndexSearcher extends IndexSearcher implements V10C
                 }
                 else
                 {
-                    double entries = bytes > V10DictionaryReader.BlockPositions.SMALL_KEY_RANGE_BYTES || metadata.termsDistribution == null
+                    boolean usesBytes = bytes > V10DictionaryReader.BlockPositions.SMALL_KEY_RANGE_BYTES || !metadata.hasTermsDistribution();
+                    if (!usesBytes && termsDistribution == null)
+                        termsDistribution = metadata.readTermsDistribution(indexFiles);
+                    double entries = usesBytes
                                      ? bytes / bytesPerRow
-                                     : metadata.termsDistribution.estimateNumRowsInRange(term(ranges.first(range)), true, term(ranges.last(range)), true);
+                                     : termsDistribution.estimateNumRowsInRange(term(ranges.first(range)), true, term(ranges.last(range)), true);
                     rows += entries / (ranges.isInside(range) ? entriesPerRow : 1);
                 }
             }

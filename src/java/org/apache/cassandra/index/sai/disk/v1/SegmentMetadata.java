@@ -18,6 +18,7 @@
 package org.apache.cassandra.index.sai.disk.v1;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -26,6 +27,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.stream.Stream;
+import java.util.zip.CRC32;
+import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableMap;
@@ -42,6 +45,7 @@ import org.apache.cassandra.index.sai.disk.ModernResettableByteBuffersIndexOutpu
 import org.apache.cassandra.index.sai.disk.PostingList;
 import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
 import org.apache.cassandra.index.sai.disk.format.Version;
+import org.apache.cassandra.index.sai.disk.io.IndexFileUtils;
 import org.apache.cassandra.index.sai.disk.io.IndexInput;
 import org.apache.cassandra.index.sai.disk.io.IndexOutput;
 import org.apache.cassandra.index.sai.disk.v6.TermsDistribution;
@@ -49,6 +53,9 @@ import org.apache.cassandra.index.sai.plan.Expression;
 import org.apache.cassandra.index.sai.utils.AutomatonQueries;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
+import org.apache.cassandra.io.util.FileHandle;
+import org.apache.cassandra.io.util.PageAware;
+import org.apache.cassandra.io.util.Prefetches;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.lucene.index.CorruptIndexException;
@@ -107,8 +114,18 @@ public class SegmentMetadata implements Comparable<SegmentMetadata>
 
     /**
      * Statistical distribution of term values, useful for estimating selectivity of queries against this segment.
+     * Only set in the metadata of a new segment. That of a segment on disk stays in the metadata file, see
+     * {@link #readTermsDistribution}.
      */
-    public final TermsDistribution termsDistribution;
+    @Nullable
+    private final TermsDistribution termsDistribution;
+
+    // Where the terms distribution is in the metadata file. The length is 0 if there is none.
+    private final long termsDistributionPosition;
+    private final int termsDistributionLength;
+    private final int termsDistributionChecksum;
+    @Nullable
+    private final AbstractType<?> termsType;
 
     /**
      * Root, offset, length for each index structure in the segment.
@@ -147,16 +164,18 @@ public class SegmentMetadata implements Comparable<SegmentMetadata>
         this.minTerm = minTerm;
         this.maxTerm = maxTerm;
         this.termsDistribution = termsDistribution;
+        this.termsDistributionPosition = -1;
+        this.termsDistributionLength = 0;
+        this.termsDistributionChecksum = 0;
+        this.termsType = null;
         this.componentMetadatas = componentMetadatas;
     }
 
     private static final Logger logger = LoggerFactory.getLogger(SegmentMetadata.class);
 
     @SuppressWarnings("resource")
-    private SegmentMetadata(IndexInput input, IndexContext context, Version version, SSTableContext sstableContext, boolean loadFullResolutionBounds) throws IOException
+    private SegmentMetadata(IndexInput input, long inputPosition, IndexContext context, Version version, SSTableContext sstableContext, boolean loadFullResolutionBounds) throws IOException
     {
-        AbstractType<?> termsType = context.getValidator();
-
         this.version = version;
         this.segmentRowIdOffset = input.readLong();
         this.numRows = input.readLong();
@@ -202,18 +221,13 @@ public class SegmentMetadata implements Comparable<SegmentMetadata>
 
         this.minTerm = readBytes(input);
         this.maxTerm = readBytes(input);
-        TermsDistribution td = null;
-        if (version.onOrAfter(Version.EB))
-        {
-            int len = input.readInt();
-            long fp = input.getFilePointer();
-            if (len > 0)
-            {
-                td = TermsDistribution.read(input, termsType);
-                input.seek(fp + len);
-            }
-        }
-        this.termsDistribution = td;
+        this.termsDistribution = null;
+        this.termsDistributionLength = version.onOrAfter(Version.EB) ? input.readInt() : 0;
+        this.termsDistributionPosition = inputPosition + input.getFilePointer();
+        byte[] termsDistributionBytes = new byte[termsDistributionLength];
+        input.readBytes(termsDistributionBytes, 0, termsDistributionLength);
+        this.termsDistributionChecksum = checksum(termsDistributionBytes);
+        this.termsType = context.getValidator();
         this.componentMetadatas = new SegmentMetadata.ComponentMetadataMap(input);
 
         if (version.onOrAfter(Version.ED))
@@ -290,7 +304,7 @@ public class SegmentMetadata implements Comparable<SegmentMetadata>
 
         for (int i = 0; i < segmentCount; i++)
         {
-            segmentMetadata.add(new SegmentMetadata(input, context, source.getVersion(), sstableContext, loadFullResolutionBounds));
+            segmentMetadata.add(new SegmentMetadata(input, source.filePosition(NAME), context, source.getVersion(), sstableContext, loadFullResolutionBounds));
         }
 
         return segmentMetadata;
@@ -362,12 +376,62 @@ public class SegmentMetadata implements Comparable<SegmentMetadata>
                '}';
     }
 
-    public long estimateNumRowsMatching(Expression predicate)
+    /**
+     * Asks for the part of the metadata file that {@link #readTermsDistribution} reads.
+     *
+     * @return false if a part of it can't be asked for now
+     */
+    boolean askForTermsDistribution(PerIndexFiles files, Prefetches prefetches)
     {
-        if (termsDistribution == null)
+        long end = termsDistributionPosition + termsDistributionLength;
+        return !hasTermsDistribution() || prefetches.ask(files.metadata(), termsDistributionPosition, end) == end;
+    }
+
+    /**
+     * Returns whether the metadata file has a terms distribution for this segment. Vector indexes, for example, have none.
+     */
+    public boolean hasTermsDistribution()
+    {
+        return termsDistributionLength > 0;
+    }
+
+    /**
+     * Reads the terms distribution of this segment from the metadata file.
+     */
+    public TermsDistribution readTermsDistribution(PerIndexFiles files)
+    {
+        if (!hasTermsDistribution())
             throw new IllegalStateException("Terms distribution not available for " + this);
 
+        FileHandle file = files.metadata();
+        byte[] bytes = new byte[termsDistributionLength];
+        try (IndexInput input = IndexFileUtils.instance().openInput(file))
+        {
+            input.seek(termsDistributionPosition);
+            input.readBytes(bytes, 0, bytes.length);
+            if (checksum(bytes) != termsDistributionChecksum)
+            {
+                for (long page = PageAware.pageStart(termsDistributionPosition); page < termsDistributionPosition + bytes.length; page += PageAware.PAGE_SIZE)
+                    file.rebuffererFactory().invalidateIfCached(page);
+                throw new CorruptIndexException("The terms distribution has changed since the index was opened", file.path());
+            }
+            return TermsDistribution.read(bytes, input.order(), termsType);
+        }
+        catch (IOException e)
+        {
+            throw new UncheckedIOException(e);
+        }
+    }
 
+    private static int checksum(byte[] bytes)
+    {
+        CRC32 crc = new CRC32();
+        crc.update(bytes, 0, bytes.length);
+        return (int) crc.getValue();
+    }
+
+    public long estimateNumRowsMatching(Expression predicate, TermsDistribution termsDistribution)
+    {
         switch (predicate.getOp())
         {
             case MATCH:
@@ -375,7 +439,7 @@ public class SegmentMetadata implements Comparable<SegmentMetadata>
             case CONTAINS_KEY:
             case CONTAINS_VALUE:
             {
-                var value = asByteComparable(predicate.lower.value.encoded, predicate.validator);
+                var value = asByteComparable(predicate.lower.value.encoded, predicate.validator, termsDistribution);
                 return termsDistribution.estimateNumRowsMatchingExact(value);
             }
             case NOT_EQ:
@@ -387,14 +451,14 @@ public class SegmentMetadata implements Comparable<SegmentMetadata>
                     return numRows;
                 else
                 {
-                    var value = asByteComparable(predicate.lower.value.encoded, predicate.validator);
+                    var value = asByteComparable(predicate.lower.value.encoded, predicate.validator, termsDistribution);
                     return numRows - termsDistribution.estimateNumRowsMatchingExact(value);
                 }
             }
             case RANGE:
             {
-                var lower = predicate.lower != null ? asByteComparable(predicate.lower.value.encoded, predicate.validator) : null;
-                var upper = predicate.upper != null ? asByteComparable(predicate.upper.value.encoded, predicate.validator) : null;
+                var lower = predicate.lower != null ? asByteComparable(predicate.lower.value.encoded, predicate.validator, termsDistribution) : null;
+                var upper = predicate.upper != null ? asByteComparable(predicate.upper.value.encoded, predicate.validator, termsDistribution) : null;
                 boolean lowerInclusive = predicate.lower != null && predicate.lower.inclusive;
                 boolean upperInclusive = predicate.upper != null && predicate.upper.inclusive;
                 return termsDistribution.estimateNumRowsInRange(lower, lowerInclusive, upper, upperInclusive);
@@ -403,7 +467,7 @@ public class SegmentMetadata implements Comparable<SegmentMetadata>
             {
                 // Conservative estimate: interpolate over the term range [enc(prefix), nextOf(enc(prefix)))
                 // covered by the prefix.
-                return estimateNumRowsWithPrefix(ByteBufferUtil.getArray(predicate.lower.value.encoded), predicate.validator);
+                return estimateNumRowsWithPrefix(ByteBufferUtil.getArray(predicate.lower.value.encoded), predicate.validator, termsDistribution);
             }
             case AUTOMATON:
             {
@@ -414,7 +478,7 @@ public class SegmentMetadata implements Comparable<SegmentMetadata>
                 byte[] commonPrefix = predicate.getAutomatonCommonPrefix();
                 if (commonPrefix.length == 0)
                     return numRows;
-                return estimateNumRowsWithPrefix(commonPrefix, predicate.validator);
+                return estimateNumRowsWithPrefix(commonPrefix, predicate.validator, termsDistribution);
             }
             default:
                 throw new IllegalArgumentException("Unsupported expression: " + predicate);
@@ -425,15 +489,15 @@ public class SegmentMetadata implements Comparable<SegmentMetadata>
      * Estimates the number of rows whose term starts with the given raw term bytes with the terms histogram, over the
      * term range {@code [prefix, nextOf(prefix))}.
      */
-    private long estimateNumRowsWithPrefix(byte[] prefix, AbstractType<?> validator)
+    private long estimateNumRowsWithPrefix(byte[] prefix, AbstractType<?> validator, TermsDistribution termsDistribution)
     {
         byte[] upperBytes = AutomatonQueries.prefixUpperBound(prefix);
-        var lower = asByteComparable(ByteBuffer.wrap(prefix), validator);
-        var upper = upperBytes == null ? null : asByteComparable(ByteBuffer.wrap(upperBytes), validator);
+        var lower = asByteComparable(ByteBuffer.wrap(prefix), validator, termsDistribution);
+        var upper = upperBytes == null ? null : asByteComparable(ByteBuffer.wrap(upperBytes), validator, termsDistribution);
         return termsDistribution.estimateNumRowsInRange(lower, true, upper, false);
     }
 
-    private ByteComparable asByteComparable(ByteBuffer value, AbstractType<?> type)
+    private ByteComparable asByteComparable(ByteBuffer value, AbstractType<?> type, TermsDistribution termsDistribution)
     {
         if (TypeUtil.isLiteral(type))
             return version.onDiskFormat().encodeForTrie(value, type);

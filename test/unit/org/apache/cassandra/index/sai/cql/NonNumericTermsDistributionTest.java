@@ -447,7 +447,7 @@ public class NonNumericTermsDistributionTest extends SAITester
         var view = index.getIndexContext().getView();
         var onDiskCount = 0L;
         for (var sstableIndex : view.getIndexes())
-            onDiskCount += sstableIndex.estimateMatchingRowsCount(expression);
+            onDiskCount += sstableIndex.estimateMatchingRowsCount(expression, () -> {});
         return onDiskCount;
     }
 

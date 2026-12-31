@@ -38,10 +38,18 @@ public class MetadataSource
     private final Version version;
     private final Map<String, Supplier<ByteArrayIndexInput>> components;
 
-    private MetadataSource(Version version, Map<String, Supplier<ByteArrayIndexInput>> components)
+    private final Map<String, Long> filePositions;
+    private final long fileLength;
+
+    private MetadataSource(Version version,
+                           Map<String, Supplier<ByteArrayIndexInput>> components,
+                           Map<String, Long> filePositions,
+                           long fileLength)
     {
         this.version = version;
         this.components = components;
+        this.filePositions = filePositions;
+        this.fileLength = fileLength;
     }
 
     public static MetadataSource loadMetadata(IndexComponents.ForRead components) throws IOException
@@ -56,6 +64,7 @@ public class MetadataSource
     private static MetadataSource load(ChecksumIndexInput input, Version expectedVersion, ByteOrder order) throws IOException
     {
         Map<String, Supplier<ByteArrayIndexInput>> components = new HashMap<>();
+        Map<String, Long> filePositions = new HashMap<>();
         Version version = expectedVersion.isApache() ? SAICodecUtils.checkHeader(input, expectedVersion)
                                                      : SAICodecUtils.checkHeader(input);
         if (version != expectedVersion)
@@ -74,6 +83,7 @@ public class MetadataSource
             final String name = input.readString();
             final int length = input.readInt();
             final byte[] bytes = new byte[length];
+            filePositions.put(name, input.getFilePointer());
             input.readBytes(bytes, 0, length);
 
             components.put(name, () -> new ByteArrayIndexInput(name, bytes, order));
@@ -81,7 +91,7 @@ public class MetadataSource
 
         SAICodecUtils.checkFooter(input);
 
-        return new MetadataSource(version, components);
+        return new MetadataSource(version, components, filePositions, input.length());
     }
 
     public IndexInput get(IndexComponent component)
@@ -105,6 +115,19 @@ public class MetadataSource
         }
 
         return supplier.get();
+    }
+
+    /**
+     * Returns the position in the metadata file at which the given component starts.
+     */
+    long filePosition(String name)
+    {
+        return filePositions.get(name);
+    }
+
+    long fileLength()
+    {
+        return fileLength;
     }
 
     public Version getVersion()

@@ -44,6 +44,7 @@ import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithSortKey;
 import org.apache.cassandra.index.sai.utils.RangeUtil;
 import org.apache.cassandra.io.util.FileUtils;
+import org.apache.cassandra.io.util.Prefetches;
 import org.apache.cassandra.utils.CloseableIterator;
 
 /**
@@ -243,10 +244,20 @@ public class Segment implements Closeable
         return proportionalLimit;
     }
 
+    /**
+     * Asks for the terms distribution that {@link #estimateMatchingRowsCount} reads.
+     *
+     * @return false if a part of it can't be asked for now
+     */
+    public boolean askForTermsDistribution(Prefetches prefetches)
+    {
+        return metadata.askForTermsDistribution(indexFiles, prefetches);
+    }
+
     public long estimateMatchingRowsCount(Expression predicate)
     {
         if (predicate.getOp() == Expression.Op.GEO)
             return ((V10NumericIndexSearcher) getIndexSearcher()).estimatePlaces(predicate.getGeoPredicate());
-        return metadata.estimateNumRowsMatching(predicate);
+        return metadata.estimateNumRowsMatching(predicate, metadata.readTermsDistribution(indexFiles));
     }
 }
