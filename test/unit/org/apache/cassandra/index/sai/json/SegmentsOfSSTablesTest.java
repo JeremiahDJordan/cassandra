@@ -19,6 +19,7 @@ package org.apache.cassandra.index.sai.json;
 import java.io.IOException;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -1381,11 +1382,67 @@ public class SegmentsOfSSTablesTest extends SegmentsOfSSTablesTester
         assertThat(ids("{\"sort\": {\"price\": 1}}")).containsExactly("a", "z");
     }
 
-    private static final AtomicInteger openMetaCalls = new AtomicInteger();
+    private static final AtomicInteger openings = new AtomicInteger();
 
-    public static boolean isSecondBatchOpenMeta()
+    public static boolean isLastOpening()
     {
-        return Thread.currentThread().getName().equals("open-batch") && openMetaCalls.incrementAndGet() == 2;
+        if (openings.incrementAndGet() < 8)
+            return false;
+        // the others are open then
+        sleepUninterruptibly(300, TimeUnit.MILLISECONDS);
+        return true;
+    }
+
+    /**
+     * Several threads open the segments at a start. An error of one of them leaves none open.
+     */
+    @Test
+    public void testErrorWhileManySegmentsAreOpened() throws Throwable
+    {
+        createTableWithSegments(8);
+        ColumnFamilyStore table = getCurrentColumnFamilyStore();
+        Index stopped = stopIndex();
+        new JsonIndex(table, stopped.getIndexMetadata()).register(table.indexManager);
+        openings.set(0);
+        Injections.inject(Injections.newCustom("one_error")
+                                    .add(InvokePointBuilder.newInvokePoint().onClass(SegmentFiles.class).onMethod("openMeta"))
+                                    .add(ActionBuilder.newActionBuilder().conditions().when("org.apache.cassandra.index.sai.json.SegmentsOfSSTablesTest.isLastOpening()").actions().doThrow((Object) "new java.lang.AssertionError()"))
+                                    .build());
+        try
+        {
+            assertThatThrownBy(() -> group().segments.openAllIfPossible(table.getLiveSSTables())).isInstanceOf(AssertionError.class);
+            assertThat(openIndexFiles(table.name)).isEmpty();
+        }
+        finally
+        {
+            Injections.deleteAll();
+        }
+    }
+
+    private static List<String> openIndexFiles(String table) throws IOException
+    {
+        List<String> open = new ArrayList<>();
+        for (File descriptor : new File("/proc/self/fd").tryList())
+        {
+            try
+            {
+                String file = Files.readSymbolicLink(descriptor.toPath()).toString();
+                if (file.contains(table) && file.endsWith("JsonMeta.db"))
+                    open.add(file);
+            }
+            catch (NoSuchFileException e)
+            {
+                // closed meanwhile
+            }
+        }
+        return open;
+    }
+
+    private static final AtomicInteger readsOfBatch = new AtomicInteger();
+
+    public static boolean isSecondReadOfBatch()
+    {
+        return Thread.currentThread().getName().equals("open-batch") && readsOfBatch.incrementAndGet() == 2;
     }
 
     /**
@@ -1406,10 +1463,10 @@ public class SegmentsOfSSTablesTest extends SegmentsOfSSTablesTester
         SSTableSegments segments = group().segments;
         ComponentsBuildId damaged = segments.build(first).buildId();
 
-        openMetaCalls.set(0);
-        Injections.Hold hold = Injections.newHold("hold_second_open_meta")
-                                         .add(InvokePointBuilder.newInvokePoint().onClass(SegmentFiles.class).onMethod("openMeta"))
-                                         .withLastActionBuilder(action -> action.conditions().when("org.apache.cassandra.index.sai.json.SegmentsOfSSTablesTest.isSecondBatchOpenMeta()"))
+        readsOfBatch.set(0);
+        Injections.Hold hold = Injections.newHold("hold_second_read")
+                                         .add(InvokePointBuilder.newInvokePoint().onClass(SSTableSegments.class).onMethod("read"))
+                                         .withLastActionBuilder(action -> action.conditions().when("org.apache.cassandra.index.sai.json.SegmentsOfSSTablesTest.isSecondReadOfBatch()"))
                                          .build();
         Injections.inject(hold);
         AtomicReference<List<SSTableReader>> missing = new AtomicReference<>();
