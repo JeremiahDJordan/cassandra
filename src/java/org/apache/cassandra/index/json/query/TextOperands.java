@@ -175,7 +175,7 @@ final class TextOperands
     {
         Map<String, Float> weights = new LinkedHashMap<>();
         addPath(weights, path, 1, position);
-        return new SortOrder(query(((TextValue) text).text(), weights, false, null, 0, 0, false, false, null, false, 0, false, position));
+        return new SortOrder(query(((TextValue) text).text(), weights, false, null, 0, 0, false, false, null, false, 0, false, position), weights.keySet());
     }
 
     SortOrder search(JsonValue operand, ValuePath position) throws InvalidExpressionException
@@ -210,14 +210,14 @@ final class TextOperands
         if (isWritten)
         {
             text(members.get(WORD), position.member(WORD));
-            return new SortOrder(wordsAsWritten(members, WORD_SEARCH_KEYS, weights, position));
+            return new SortOrder(wordsAsWritten(members, WORD_SEARCH_KEYS, weights, position), weights.keySet());
         }
         TextQuery search = query(members, weights, true, position);
         // the defaults are lowered, down to one word for each
         if (members.get(MAX_EXPANSIONS) != null && search.maxLists() > TextQuery.MAX_LISTS)
             throw InvalidExpressionException.at(position, "The words that are searched for, times the paths, are more than " + TextQuery.MAX_LISTS +
                                                           ". Use fewer words or paths, or a smaller " + MAX_EXPANSIONS);
-        return new SortOrder(search);
+        return new SortOrder(search, weights.keySet());
     }
 
     private static ObjectValue members(JsonValue operand, Set<String> keys, String error, ValuePath position) throws InvalidExpressionException

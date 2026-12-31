@@ -72,6 +72,15 @@ public final class QueryExpression
         return new QueryExpression(filter, rawFilter, sort, idPath, idConditions, idConditionPaths, maxNumberLength);
     }
 
+    /**
+     * @return the paths, the operators and the order, without the values, which are user data
+     */
+    @Override
+    public String toString()
+    {
+        return sort == null ? filter.toString() : filter + " ORDER BY " + sort;
+    }
+
     public Filter filter()
     {
         return filter;

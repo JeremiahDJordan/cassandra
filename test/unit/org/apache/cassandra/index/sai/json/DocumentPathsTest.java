@@ -29,6 +29,7 @@ import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.cql3.statements.SelectStatement;
+import org.apache.cassandra.db.marshal.Redaction;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.json.JsonCQLTester;
 import org.apache.cassandra.service.ClientState;
@@ -285,6 +286,18 @@ public class DocumentPathsTest extends JsonCQLTester
                 ids.add(row.getString("id"));
             assertThat(ids).as(where).containsExactly("walk", "odd");
         }
+    }
+
+    @Test
+    public void testLogText()
+    {
+        assertThat(logged("doc.price < 20 AND doc.title : 'river' ORDER BY doc.title, id DESC LIMIT 5")).contains("WHERE expr(" + index + ", AND['price' LT, 'title' TEXT] ORDER BY 'title' NULLS LAST, id DESC) LIMIT 5");
+        assertThat(logged("doc.price != 20 ORDER BY doc.title BM25 OF 'river' LIMIT 5")).contains("'price' ").contains("ORDER BY score of 'title') LIMIT 5").doesNotContain("20").doesNotContain("river");
+    }
+
+    private String logged(String clauses)
+    {
+        return parseReadCommand("SELECT id FROM %s WHERE " + clauses).toCQLString(Redaction.REDACT);
     }
 
     /**

@@ -18,6 +18,7 @@ package org.apache.cassandra.index.json.query;
 
 import java.util.Arrays;
 import java.util.List;
+import java.util.Set;
 import javax.annotation.Nullable;
 
 import org.apache.cassandra.index.json.model.Encodings;
@@ -70,6 +71,8 @@ public final class SortOrder
     private final List<Field> fields;
     @Nullable
     private final TextQuery search;
+    /** Of the search, empty for another order. */
+    private final Set<String> searchPaths;
     @Nullable
     private final float[] vector;
     private final int candidates;
@@ -84,15 +87,15 @@ public final class SortOrder
 
     SortOrder(List<Field> fields)
     {
-        this(List.copyOf(fields), null, null, 0);
+        this(List.copyOf(fields), null, Set.of(), null, 0);
     }
 
     /**
      * The order by the score of a search.
      */
-    SortOrder(TextQuery search)
+    SortOrder(TextQuery search, Set<String> paths)
     {
-        this(List.of(), search, null, 0);
+        this(List.of(), search, paths, null, 0);
     }
 
     /**
@@ -102,11 +105,12 @@ public final class SortOrder
      */
     SortOrder(float[] vector, int candidates)
     {
-        this(List.of(), null, vector, candidates);
+        this(List.of(), null, Set.of(), vector, candidates);
     }
 
-    private SortOrder(List<Field> fields, @Nullable TextQuery search, @Nullable float[] vector, int candidates)
+    private SortOrder(List<Field> fields, @Nullable TextQuery search, Set<String> searchPaths, @Nullable float[] vector, int candidates)
     {
+        this.searchPaths = searchPaths;
         this.fields = fields;
         this.search = search;
         this.vector = vector;
@@ -170,6 +174,28 @@ public final class SortOrder
     public boolean isCompound()
     {
         return fields.size() > 1 || !fields.isEmpty() && (fields.get(0).keyColumn != null || fields.get(0).missing != null);
+    }
+
+    /**
+     * @return the paths and the directions, without the words or the vector, which are user data
+     */
+    @Override
+    public String toString()
+    {
+        if (search != null)
+            return "score of " + EscapedPaths.quote(String.join(",", searchPaths));
+        if (vector != null)
+            return "similarity to a vector";
+        StringBuilder order = new StringBuilder();
+        for (Field field : fields)
+        {
+            order.append(order.length() == 0 ? "" : ", ").append(field.keyColumn == null ? EscapedPaths.quote(field.path) : field.keyColumn);
+            if (field.isDescending)
+                order.append(" DESC");
+            if (field.missing != null)
+                order.append(" NULLS ").append(field.missing);
+        }
+        return order.toString();
     }
 
     public SortOrder afterFirst()

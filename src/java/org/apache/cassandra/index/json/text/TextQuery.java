@@ -677,6 +677,17 @@ public final class TextQuery
         return words;
     }
 
+    /**
+     * @return the number of words, without the other forms of each
+     */
+    public int wordCount()
+    {
+        int count = 0;
+        for (Word word : words)
+            count += word.isAlternative() ? 0 : 1;
+        return count;
+    }
+
     public boolean isAll()
     {
         return isAll;

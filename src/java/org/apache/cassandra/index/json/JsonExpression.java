@@ -36,6 +36,7 @@ import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.filter.ANNOptions;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.marshal.AbstractType;
+import org.apache.cassandra.db.marshal.Redaction;
 import org.apache.cassandra.db.marshal.VectorType;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.dht.AbstractBounds;
@@ -336,6 +337,19 @@ public final class JsonExpression extends RowFilter.CustomExpression
     private boolean isIn(ColumnMetadata other, List<String> path)
     {
         return column == null ? path.get(0).equals(other.name.toString()) : other.name.equals(column.name);
+    }
+
+    @Override
+    protected int numFilteredValues()
+    {
+        SortOrder sort = query().sort();
+        return query().filter().valueCount() + (sort == null || sort.search() == null ? 0 : sort.search().wordCount());
+    }
+
+    @Override
+    public String toCQLString(Redaction redaction)
+    {
+        return String.format("expr(%s, %s)", ColumnIdentifier.maybeQuote(getTargetIndex().name), query());
     }
 
     @Override

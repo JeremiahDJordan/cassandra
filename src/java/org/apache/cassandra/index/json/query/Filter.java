@@ -69,6 +69,14 @@ public abstract class Filter
     }
 
     /**
+     * @return the number of conditions that compare with a value or a list, where each word of a text is one
+     */
+    public int valueCount()
+    {
+        return 0;
+    }
+
+    /**
      * @return the paths and the operators, without the literals, which are user data
      */
     @Override
@@ -104,6 +112,15 @@ public abstract class Filter
         public List<Filter> members()
         {
             return members;
+        }
+
+        @Override
+        public int valueCount()
+        {
+            int count = 0;
+            for (Filter member : members)
+                count += member.valueCount();
+            return count;
         }
 
         @Override
@@ -153,6 +170,12 @@ public abstract class Filter
         }
 
         @Override
+        public int valueCount()
+        {
+            return query.wordCount();
+        }
+
+        @Override
         public String toString()
         {
             return EscapedPaths.quote(paths) + (isNegated ? " NOT_" : " ") + kind();
@@ -193,6 +216,12 @@ public abstract class Filter
         public boolean isNegated()
         {
             return isNegated;
+        }
+
+        @Override
+        public int valueCount()
+        {
+            return phrase.words().wordCount();
         }
 
         @Override
@@ -325,6 +354,12 @@ public abstract class Filter
             if (area == null)
                 throw new IllegalStateException("No area for " + operator);
             return area;
+        }
+
+        @Override
+        public int valueCount()
+        {
+            return literals.isEmpty() ? 0 : 1;
         }
 
         @Override

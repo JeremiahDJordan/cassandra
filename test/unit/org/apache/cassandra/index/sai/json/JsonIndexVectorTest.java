@@ -965,9 +965,9 @@ public class JsonIndexVectorTest extends JsonCQLTester
         assertThat(execute(options + "{'use_pruning': true}", filter, cqlVector(query))).hasSize(40);
 
         ReadCommand command = command(select, filter, query);
-        assertThat(command.toCQLString(Redaction.NONE)).contains(" WHERE expr(" + index + ", " + UTF8Type.instance + ") ORDER BY embedding ANN OF [")
+        assertThat(command.toCQLString(Redaction.NONE)).contains(" WHERE expr(" + index + ", 'tenant' EQ) ORDER BY embedding ANN OF [")
                                                        .contains("... LIMIT 5 ALLOW FILTERING", "ann_options = {'rerank_k': 7}");
-        assertThat(command.toCQLString(Redaction.REDACT)).contains(" WHERE expr(" + index + ", " + UTF8Type.instance + ") ORDER BY embedding ANN OF ? LIMIT 5 ")
+        assertThat(command.toCQLString(Redaction.REDACT)).contains(" WHERE expr(" + index + ", 'tenant' EQ) ORDER BY embedding ANN OF ? LIMIT 5 ")
                                                          .contains("ann_options = {'rerank_k': 7}");
 
         createIndex("CREATE CUSTOM INDEX ON %s (note) USING 'StorageAttachedIndex'");

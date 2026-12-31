@@ -29,12 +29,14 @@ import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.cql3.statements.SelectStatement;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.ReadQuery;
+import org.apache.cassandra.index.sai.json.JsonIndex;
 import org.apache.cassandra.service.QueryState;
 import org.apache.cassandra.service.pager.PagingState;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.transport.ProtocolVersion;
 import org.apache.cassandra.transport.messages.ResultMessage;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static java.lang.String.format;
 import static org.junit.Assert.assertNotNull;
@@ -55,6 +57,28 @@ public class GuardrailQueryFiltersTest extends ThresholdTester
               Guardrails::setQueryFiltersThreshold,
               Guardrails::getQueryFiltersWarnThreshold,
               Guardrails::getQueryFiltersFailThreshold);
+    }
+
+    @Test
+    public void testDocuments() throws Throwable
+    {
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
+        try
+        {
+            createTable("CREATE TABLE %s (k int PRIMARY KEY, doc text)");
+            String index = createIndex("CREATE CUSTOM INDEX ON %s(doc) USING '" + JsonIndex.class.getName() + "' WITH OPTIONS = {'text_paths': 'title'}");
+            assertValid("SELECT * FROM %s WHERE doc.a = 1 AND doc.title : 'red'");
+            assertWarns("SELECT * FROM %s WHERE doc.a = 1 AND doc.title : 'red shoes'", 3);
+            assertWarns("SELECT * FROM %s WHERE doc.a > 1 AND (doc.b IN (1, 2) OR doc.c != 3) AND doc.d IS NOT NULL", 3);
+            assertFails("SELECT * FROM %s WHERE doc.a = 1 AND doc.b = 2 AND NOT (doc.c = 3) AND doc.title : 'red shoes'", 5);
+            assertFails("SELECT * FROM %s WHERE doc.a = 1 AND expr(" + index + ", '{\"filter\": {\"b\": 1, \"c\": 1, \"d\": 1, \"e\": 1}}')", 5);
+            assertWarns("SELECT * FROM %s WHERE doc.a = 1 ORDER BY doc.title BM25 OF 'red shoes' LIMIT 1", 3);
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(mode);
+        }
     }
 
     @Test
