@@ -200,12 +200,13 @@ public class NativeIndexDDLTest extends SAITester
     }
 
     @Test
-    public void shouldFailCreationOnPartitionKey()
+    public void shouldIndexExistingPartitionKeys() throws Throwable
     {
         createTable("CREATE TABLE %s (id text PRIMARY KEY, val text)");
-        assertThatThrownBy(() -> executeNet("CREATE CUSTOM INDEX ON %s(id) USING 'StorageAttachedIndex'"))
-                .isInstanceOf(InvalidQueryException.class)
-                .hasMessageContaining("Cannot create secondary index on the only partition key column id");
+        execute("INSERT INTO %s (id, val) VALUES ('abc', 'value')");
+        flush();
+        createIndex("CREATE CUSTOM INDEX ON %s(id) USING 'StorageAttachedIndex'");
+        assertRowsNet(executeNet("SELECT val FROM %s WHERE id > 'a'"), row("value"));
     }
 
     @Test
@@ -1258,9 +1259,10 @@ public class NativeIndexDDLTest extends SAITester
         if (component == IndexComponentType.PRIMARY_KEY_TRIE || component == IndexComponentType.PRIMARY_KEY_BLOCKS || component == IndexComponentType.PRIMARY_KEY_BLOCK_OFFSETS)
             return;
 
-        // Skip per SSTables components for v9 primary key maps
+        // Skip per SSTables components for v9 and v10 primary key maps
         if (component == IndexComponentType.ROW_TO_TOKEN || component == IndexComponentType.ROW_TO_PARTITION ||
-            component == IndexComponentType.PARTITION_TO_SIZE || component == IndexComponentType.PARTITION_KEY_BLOCKS ||
+            component == IndexComponentType.PARTITION_TO_SIZE || component == IndexComponentType.PARTITION_TO_TOKEN ||
+            component == IndexComponentType.PARTITION_TO_START_ROW || component == IndexComponentType.PARTITION_KEY_BLOCKS ||
             component == IndexComponentType.PARTITION_KEY_BLOCK_OFFSETS || component == IndexComponentType.CLUSTERING_KEY_BLOCKS ||
             component == IndexComponentType.CLUSTERING_KEY_BLOCK_OFFSETS)
             return;

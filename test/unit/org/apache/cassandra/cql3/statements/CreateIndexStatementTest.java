@@ -93,16 +93,20 @@ public class CreateIndexStatementTest extends CQLTester
         try
         {
             String indexClass = "org.apache.cassandra.index.sasi.SASIIndex";
-            // should not throw
-            ResultSet rows = executeNet(String.format("CREATE CUSTOM INDEX index_name ON ks.tbl (v) USING '%s'", indexClass));
+            // the last one is an option of JSON indexes, which is completed for these
+            for (String options : new String[]{ "", " WITH OPTIONS = {'text_paths': 'title'}" })
+            {
+                // should not throw
+                ResultSet rows = executeNet(String.format("CREATE CUSTOM INDEX index_name ON ks.tbl (v) USING '%s'%s", indexClass, options));
 
-            assertTrue(rows.wasApplied());
+                assertTrue(rows.wasApplied());
 
-            String warning = rows.getAllExecutionInfo().get(0).getWarnings().get(0);
-            assertTrue(String.format("Custom index '%s' creation shoud cause warning", indexClass),
-                       warning.contains(String.format("Index index_name was not created. Unknown custom index (%s)", indexClass)));
+                String warning = rows.getAllExecutionInfo().get(0).getWarnings().get(0);
+                assertTrue(String.format("Custom index '%s' creation shoud cause warning", indexClass),
+                           warning.contains(String.format("Index index_name was not created. Unknown custom index (%s)", indexClass)));
 
-            assertNoIndex("index_name", indexClass);
+                assertNoIndex("index_name", indexClass);
+            }
         }
         finally
         {

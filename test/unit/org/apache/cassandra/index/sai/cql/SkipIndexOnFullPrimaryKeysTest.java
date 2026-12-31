@@ -18,7 +18,11 @@ package org.apache.cassandra.index.sai.cql;
 
 import org.junit.Test;
 
+import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.index.SkipIndexOnFullPrimaryKeysTester;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNotNull;
 
 /**
  * {@link SkipIndexOnFullPrimaryKeysTester} for SAI indexes.
@@ -98,21 +102,21 @@ public class SkipIndexOnFullPrimaryKeysTest extends SkipIndexOnFullPrimaryKeysTe
         assertHasQueryPlan("SELECT k FROM %s WHERE k = 0 ORDER BY v ANN OF [0, 1] LIMIT 2 WITH included_indexes = {v_idx}", row(0));
         assertHasQueryPlan("SELECT k FROM %s WHERE k = 0 ORDER BY v ANN OF [0, 9] LIMIT 2 WITH included_indexes = {v_idx}", row(0));
 
-        // multi-partition queries, which are not supported, but leaving it here in case that changes (CNDB-14044)
-        assertUnsupportedINOnPK("SELECT k FROM %s WHERE k IN (0, 1) AND n = 0");
-        assertUnsupportedINOnPK("SELECT k FROM %s WHERE k IN (0, 1) AND n = 1");
-        assertUnsupportedINOnPK("SELECT k FROM %s WHERE k IN (0, 1) AND n = 2");
-        assertUnsupportedINOnPK("SELECT k FROM %s WHERE k IN (0, 1) AND t : 'foo'");
-        assertUnsupportedINOnPK("SELECT k FROM %s WHERE k IN (0, 1) AND t : 'bar'");
-        assertUnsupportedINOnPK("SELECT k FROM %s WHERE k IN (0, 1) AND t : 'bob'");
-        assertUnsupportedINOnPK("SELECT k FROM %s WHERE k IN (0, 1) AND t = 'foo'");
-        assertUnsupportedINOnPK("SELECT k FROM %s WHERE k IN (0, 1) AND t = 'bar'");
-        assertUnsupportedINOnPK("SELECT k FROM %s WHERE k IN (0, 1) AND t = 'bob'");
+        // multi-partition queries
+        assertGroupHasNoQueryPlan("SELECT k FROM %s WHERE k IN (0, 1) AND n = 0", row(0));
+        assertGroupHasNoQueryPlan("SELECT k FROM %s WHERE k IN (0, 1) AND n = 1", row(1));
+        assertGroupHasNoQueryPlan("SELECT k FROM %s WHERE k IN (0, 1) AND n = 2");
+        assertGroupHasNoQueryPlan("SELECT k FROM %s WHERE k IN (0, 1) AND t : 'foo'", row(0), row(1));
+        assertGroupHasNoQueryPlan("SELECT k FROM %s WHERE k IN (0, 1) AND t : 'bar'", row(1));
+        assertGroupHasNoQueryPlan("SELECT k FROM %s WHERE k IN (0, 1) AND t : 'bob'");
+        assertGroupHasNoQueryPlan("SELECT k FROM %s WHERE k IN (0, 1) AND t = 'foo'", row(0), row(1));
+        assertGroupHasNoQueryPlan("SELECT k FROM %s WHERE k IN (0, 1) AND t = 'bar'", row(1));
+        assertGroupHasNoQueryPlan("SELECT k FROM %s WHERE k IN (0, 1) AND t = 'bob'");
         assertUnsupportedINOnPK("SELECT k FROM %s WHERE k IN (0, 1) ORDER BY t BM25 OF 'foo' LIMIT 2");
         assertUnsupportedINOnPK("SELECT k FROM %s WHERE k IN (0, 1) ORDER BY t BM25 OF 'bar' LIMIT 2");
         assertUnsupportedINOnPK("SELECT k FROM %s WHERE k IN (0, 1) ORDER BY t BM25 OF 'bob' LIMIT 2");
-        assertUnsupportedINOnPK("SELECT k FROM %s WHERE k IN (0, 1) ORDER BY v ANN OF [0, 1] LIMIT 2");
-        assertUnsupportedINOnPK("SELECT k FROM %s WHERE k IN (0, 1) ORDER BY v ANN OF [0, 9] LIMIT 2");
+        assertRows(execute("SELECT k FROM %s WHERE k IN (0, 1) ORDER BY v ANN OF [0, 1] LIMIT 2"), row(0), row(1));
+        assertRows(execute("SELECT k FROM %s WHERE k IN (0, 1) ORDER BY v ANN OF [0, 9] LIMIT 2"), row(1), row(0));
     }
 
     @Test
@@ -179,21 +183,21 @@ public class SkipIndexOnFullPrimaryKeysTest extends SkipIndexOnFullPrimaryKeysTe
         assertHasQueryPlan("SELECT k, c FROM %s WHERE k = 0 ORDER BY v ANN OF [0, 1] LIMIT 2", row(0, 0), row(0, 1));
         assertHasQueryPlan("SELECT k, c FROM %s WHERE k = 0 ORDER BY v ANN OF [0, 9] LIMIT 2", row(0, 3), row(0, 2));
 
-        // multi-partition queries, which are not supported, but leaving it here in case that changes (CNDB-14044)
-        assertUnsupportedINOnPK("SELECT k, c FROM %s WHERE k IN (0, 1) AND n = 0");
-        assertUnsupportedINOnPK("SELECT k, c FROM %s WHERE k IN (0, 1) AND n = 1");
-        assertUnsupportedINOnPK("SELECT k, c FROM %s WHERE k IN (0, 1) AND n = 2");
-        assertUnsupportedINOnPK("SELECT k, c FROM %s WHERE k IN (0, 1) AND t : 'foo'");
-        assertUnsupportedINOnPK("SELECT k, c FROM %s WHERE k IN (0, 1) AND t : 'bar'");
-        assertUnsupportedINOnPK("SELECT k, c FROM %s WHERE k IN (0, 1) AND t : 'bob'");
-        assertUnsupportedINOnPK("SELECT k, c FROM %s WHERE k IN (0, 1) AND t = 'foo'");
-        assertUnsupportedINOnPK("SELECT k, c FROM %s WHERE k IN (0, 1) AND t = 'bar'");
-        assertUnsupportedINOnPK("SELECT k, c FROM %s WHERE k IN (0, 1) AND t = 'bob'");
+        // multi-partition queries
+        assertGroupHasQueryPlan("SELECT k, c FROM %s WHERE k IN (0, 1) AND n = 0", row(0, 0), row(0, 2), row(1, 0), row(1, 2));
+        assertGroupHasQueryPlan("SELECT k, c FROM %s WHERE k IN (0, 1) AND n = 1", row(0, 1), row(0, 3), row(1, 1), row(1, 3));
+        assertGroupHasQueryPlan("SELECT k, c FROM %s WHERE k IN (0, 1) AND n = 2");
+        assertGroupHasQueryPlan("SELECT k, c FROM %s WHERE k IN (0, 1) AND t : 'foo'", row(0, 0), row(0, 1), row(0, 3), row(1, 0), row(1, 1), row(1, 3));
+        assertGroupHasQueryPlan("SELECT k, c FROM %s WHERE k IN (0, 1) AND t : 'bar'", row(0, 1), row(0, 2), row(0, 3), row(1, 1), row(1, 2), row(1, 3));
+        assertGroupHasQueryPlan("SELECT k, c FROM %s WHERE k IN (0, 1) AND t : 'bob'");
+        assertGroupHasQueryPlan("SELECT k, c FROM %s WHERE k IN (0, 1) AND t = 'foo'", row(0, 0), row(0, 1), row(0, 3), row(1, 0), row(1, 1), row(1, 3));
+        assertGroupHasQueryPlan("SELECT k, c FROM %s WHERE k IN (0, 1) AND t = 'bar'", row(0, 1), row(0, 2), row(0, 3), row(1, 1), row(1, 2), row(1, 3));
+        assertGroupHasQueryPlan("SELECT k, c FROM %s WHERE k IN (0, 1) AND t = 'bob'");
         assertUnsupportedINOnPK("SELECT k, c FROM %s WHERE k IN (0, 1) ORDER BY t BM25 OF 'foo' LIMIT 2");
         assertUnsupportedINOnPK("SELECT k, c FROM %s WHERE k IN (0, 1) ORDER BY t BM25 OF 'bar' LIMIT 2");
         assertUnsupportedINOnPK("SELECT k, c FROM %s WHERE k IN (0, 1) ORDER BY t BM25 OF 'bob' LIMIT 2");
-        assertUnsupportedINOnPK("SELECT k, c FROM %s WHERE k IN (0, 1) ORDER BY v ANN OF [0, 1] LIMIT 2");
-        assertUnsupportedINOnPK("SELECT k, c FROM %s WHERE k IN (0, 1) ORDER BY v ANN OF [0, 9] LIMIT 2");
+        assertRows(execute("SELECT k, c FROM %s WHERE k IN (0, 1) ORDER BY v ANN OF [0, 1] LIMIT 2"), row(0, 0), row(0, 1));
+        assertRows(execute("SELECT k, c FROM %s WHERE k IN (0, 1) ORDER BY v ANN OF [0, 9] LIMIT 2"), row(1, 3), row(1, 2));
 
         // single-row single-partition queries
         assertHasNoQueryPlan("SELECT k, c FROM %s WHERE k = 0 AND c = 0 AND n = 0", row(0, 0));
@@ -569,5 +573,19 @@ public class SkipIndexOnFullPrimaryKeysTest extends SkipIndexOnFullPrimaryKeysTe
         assertHasNoQueryPlan("SELECT k FROM %s WHERE k = 1 AND m[2] != 20");
         assertHasNoQueryPlan("SELECT k FROM %s WHERE k = 1 AND m[3] != 30");
         assertHasNoQueryPlan("SELECT k FROM %s WHERE k = 1 AND m[4] != 40", row(1));
+    }
+
+    private void assertGroupHasQueryPlan(String query, Object[]... expectedRows)
+    {
+        for (SinglePartitionReadCommand command : parseReadCommandGroup(query).queries)
+            assertNotNull(command.indexQueryPlan());
+        assertRows(execute(query), expectedRows);
+    }
+
+    private void assertGroupHasNoQueryPlan(String query, Object[]... expectedRows)
+    {
+        for (SinglePartitionReadCommand command : parseReadCommandGroup(query).queries)
+            assertEquals(skip, command.indexQueryPlan() == null);
+        assertRows(execute(query), expectedRows);
     }
 }

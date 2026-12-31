@@ -34,7 +34,6 @@ import org.apache.cassandra.index.sai.SAIUtil;
 import org.apache.cassandra.index.sai.SSTableIndex;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.memory.MemtableIndex;
-import org.apache.cassandra.index.sai.memory.TrieMemtableIndex;
 import org.apache.cassandra.index.sai.plan.QueryController;
 import org.assertj.core.api.Assertions;
 
@@ -346,9 +345,8 @@ public class FeaturesVersionSupportTest extends VectorTester
         for (var memtable : getCurrentColumnFamilyStore().getAllMemtables())
         {
             MemtableIndex memIndex = getIndexContext(indexName).getLiveMemtables().get(memtable);
-            assert memIndex instanceof TrieMemtableIndex;
-            rowCount += ((TrieMemtableIndex) memIndex).getRowCount();
-            termCount += ((TrieMemtableIndex) memIndex).getApproximateTermCount();
+            rowCount += memIndex.getRowCount();
+            termCount += memIndex.getApproximateTermCount();
         }
         assertEquals(expectedNumRows, rowCount);
         if (expectedTotalTermsCount >= 0)

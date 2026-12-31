@@ -616,6 +616,27 @@ public class InsertUpdateIfConditionTest extends CQLTester
                    row(true));
     }
 
+    /**
+     * The deletions of a conditional batch come before its rows.
+     */
+    @Test
+    public void testDeletionsOfTheRowsOfABatch()
+    {
+        createTable("CREATE TABLE %s (a int, b int, d text, PRIMARY KEY (a, b)) WITH memtable = 'trie'");
+        for (String deleted : new String[]{ "a = 1", "a = 1 AND b >= 1" })
+        {
+            execute("INSERT INTO %s (a, b, d) VALUES (1, 1, 'old')");
+            execute("INSERT INTO %s (a, b, d) VALUES (1, 2, 'old')");
+            assertRows(execute("BEGIN BATCH\n"
+                               + "DELETE FROM %1$s WHERE " + deleted + ";\n"
+                               + "INSERT INTO %1$s (a, b, d) VALUES (1, 3, 'new') IF NOT EXISTS;\n"
+                               + "APPLY BATCH"),
+                       row(true));
+            assertRows(execute("SELECT * FROM %s"), row(1, 3, "new"));
+            execute("DELETE FROM %s WHERE a = 1");
+        }
+    }
+
     @Test
     public void testConditionalUpdatesWithNullValuesWithBatch()
     {

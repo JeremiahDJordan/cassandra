@@ -40,7 +40,10 @@ public class RequestFailureReasonTest
     { 501, "UNKNOWN_TABLE" },
     { 502, "REMOTE_STORAGE_FAILURE" },
     { 503, "INDEX_BUILD_IN_PROGRESS" },
-    { 504, "FEATURE_NEEDS_INDEX_REBUILD" }
+    { 504, "FEATURE_NEEDS_INDEX_REBUILD" },
+    { 505, "INDEX_SEARCH_TOO_EXPENSIVE" },
+    { 506, "INDEX_TOO_MANY_SEARCHES" },
+    { 507, "INDEX_COMPARING_SSTABLES" }
     };
     @Test
     public void testEnumCodesAndNames()

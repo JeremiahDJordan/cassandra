@@ -21,6 +21,10 @@ package org.apache.cassandra.db.guardrails;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.db.marshal.PolygonType;
+import org.apache.cassandra.db.marshal.UTF8Type;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.junit.Ignore;
 import org.junit.Test;
 
@@ -30,6 +34,7 @@ import org.apache.cassandra.transport.messages.ResultMessage;
 import static java.nio.ByteBuffer.allocate;
 import static org.apache.cassandra.config.DataStorageSpec.DataStorageUnit.BYTES;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertTrue;
 
 /**
  * Tests the guardrails around the size of SAI string terms
@@ -220,5 +225,43 @@ public class GuardrailSaiStringTermSizeTest extends ValueThresholdTester
         // verify that the oversized term isn't written on initial index build
         assertEquals(((ResultMessage.Rows) execute("SELECT * FROM %s WHERE v = ?", oversizedTerm)).result.size(), 0);
         assertEquals(((ResultMessage.Rows) execute("SELECT * FROM %s WHERE v = ?", smallTerm)).result.size(), 1);
+    }
+
+    @Test
+    public void testWhitespaceTokenizerMaxTokenLen() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v text)");
+        createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex' " +
+                    "WITH OPTIONS = {'index_analyzer': '{\"tokenizer\": {\"name\": \"whitespace\", \"args\": {\"maxTokenLen\": \"5000\"}}}'}");
+
+        assertValid("INSERT INTO %s (k, v) VALUES (0, ?)", UTF8Type.instance.decompose("a".repeat(WARN_THRESHOLD)));
+        assertWarns("v", "INSERT INTO %s (k, v) VALUES (1, ?)", UTF8Type.instance.decompose("a".repeat(WARN_THRESHOLD + 1)));
+        assertFails("v", "INSERT INTO %s (k, v) VALUES (2, ?)", UTF8Type.instance.decompose("a".repeat(FAIL_THRESHOLD + 1)));
+    }
+
+    /**
+     * The terms of a polygon are small, however large it is.
+     */
+    @Test
+    public void testPolygon() throws Throwable
+    {
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
+        try
+        {
+            createTable("CREATE TABLE %s (k int PRIMARY KEY, v 'PolygonType')");
+            createIndex("CREATE CUSTOM INDEX ON %s (v) USING 'StorageAttachedIndex'");
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(mode);
+        }
+
+        StringBuilder corners = new StringBuilder();
+        for (int i = 0; i < 1000; i++)
+            corners.append(Math.cos(i * Math.PI / 500)).append(' ').append(Math.sin(i * Math.PI / 500)).append(", ");
+        ByteBuffer polygon = PolygonType.instance.fromString("POLYGON((" + corners + "1 0))");
+        assertTrue(polygon.remaining() > FAIL_THRESHOLD);
+        assertValid("INSERT INTO %s (k, v) VALUES (0, ?)", polygon);
     }
 }

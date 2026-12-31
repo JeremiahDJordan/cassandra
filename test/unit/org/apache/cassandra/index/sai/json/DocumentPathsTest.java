@@ -1,0 +1,640 @@
+/*
+ * Copyright IBM Corp.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.cassandra.index.sai.json;
+
+import java.math.BigDecimal;
+import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.function.UnaryOperator;
+
+import org.junit.Before;
+import org.junit.Test;
+
+import org.apache.cassandra.audit.AuditLogEntry;
+import org.apache.cassandra.audit.AuditLogManager;
+import org.apache.cassandra.audit.InMemoryAuditLogger;
+import org.apache.cassandra.cql3.QueryEvents;
+import org.apache.cassandra.cql3.QueryOptions;
+import org.apache.cassandra.cql3.QueryProcessor;
+import org.apache.cassandra.cql3.UntypedResultSet;
+import org.apache.cassandra.cql3.statements.SelectStatement;
+import org.apache.cassandra.db.ReadCommand;
+import org.apache.cassandra.db.marshal.PointType;
+import org.apache.cassandra.db.marshal.PolygonType;
+import org.apache.cassandra.db.marshal.Redaction;
+import org.apache.cassandra.db.marshal.RedactionUtil;
+import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.index.json.JsonCQLTester;
+import org.apache.cassandra.index.sai.geo.GeoUtils;
+import org.apache.cassandra.service.ClientState;
+import org.apache.cassandra.service.QueryState;
+import org.apache.cassandra.service.StorageService;
+import org.apache.cassandra.utils.ByteBufferUtil;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+/**
+ * Conditions and orders on paths of a document in CQL. Each is tested by the rows that it finds.
+ */
+public class DocumentPathsTest extends JsonCQLTester
+{
+    private String index;
+    private List<String> allIds;
+
+    @Before
+    public void createBooks() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id text PRIMARY KEY, doc text, note text, votes int, m map<text, int>)");
+        index = createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + JsonIndex.class.getName() + "' WITH OPTIONS = {'text_paths': 'title, summary'}");
+        insert("walk", "{\"title\": \"River Walks\", \"price\": 18.5, \"tags\": [\"walk\", \"river\"], \"inStock\": true, \"edition\": {\"year\": 2025, \"pages\": 96}, \"sizes\": [38, 44]}");
+        insert("night", "{\"title\": \"Night trains\", \"summary\": \"A river of light\", \"price\": 25, \"tags\": \"night\", \"inStock\": false, \"sale\": null, \"sizes\": [36, 40]}");
+        insert("maps", "{\"title\": \"Maps\", \"price\": \"free\", \"tags\": [], \"a.b\": 7, \"a b\": 1, \"sale\": 15}");
+        insert("odd", "{\"price\": 2, \"tags\": [null, \"walk\"], \"Price\": 1, \"at\": {\"$date\": 1700000000000}, \"key\": {\"$uuid\": \"5b6962dd-3f90-4c93-8f61-eabfa4a803e2\"}}");
+        insert("empty", "{}");
+        allIds = List.of("walk", "night", "maps", "odd", "empty");
+    }
+
+    private void insert(String id, String doc)
+    {
+        execute("INSERT INTO %s (id, doc) VALUES (?, ?)", id, doc);
+    }
+
+    private List<String> ids(String clauses, Object... values)
+    {
+        List<String> ids = new ArrayList<>();
+        for (UntypedResultSet.Row row : execute("SELECT id FROM %s WHERE " + clauses.replace("%", "%%"), values))
+            ids.add(row.getString("id"));
+        return ids;
+    }
+
+    private void assertFinds(String condition, String... expected)
+    {
+        assertThat(ids(condition)).as(condition).containsExactlyInAnyOrder(expected);
+        // all others, whether or not they have a value
+        List<String> others = new ArrayList<>(allIds);
+        others.removeAll(List.of(expected));
+        assertThat(ids("NOT (" + condition + ')')).as("NOT (" + condition + ')').containsExactlyInAnyOrderElementsOf(others);
+        assertThat(execute("SELECT count(*) FROM %s WHERE " + condition.replace("%", "%%")).one().getLong("count")).as(condition).isEqualTo(expected.length);
+    }
+
+    private void assertInvalid(String clauses, String message)
+    {
+        assertThatThrownBy(() -> ids(clauses)).as(clauses).hasMessageContaining(message);
+    }
+
+    @Test
+    public void testConditions() throws Throwable
+    {
+        beforeAndAfterFlush(() -> {
+            assertFinds("doc.price = 25", "night");
+            assertFinds("doc.price = 025", "night");
+            assertFinds("doc.price = 25.", "night");
+            assertFinds("doc.price < 20", "walk", "odd");
+            assertFinds("doc.price BETWEEN 18.5 AND 25", "walk", "night");
+            assertFinds("doc.price != 25", "walk", "maps", "odd");
+            assertFinds("doc.price IN (25, 'free')", "night", "maps");
+            assertFinds("doc.price NOT IN (25, 'free')", "walk", "odd");
+            assertFinds("doc.Price = 1", "odd");
+            assertFinds("doc.\"price\" = 2", "odd");
+            assertFinds("doc.inStock = true", "walk");
+            assertFinds("doc.tags = 'walk'", "walk", "odd");
+            assertFinds("doc.tags = ['walk', 'river']", "walk");
+            assertFinds("doc.tags = []", "maps");
+            assertFinds("doc.tags CONTAINS 'walk'", "walk", "odd");
+            assertFinds("doc.tags CONTAINS 'night'");
+            assertFinds("doc.tags CONTAINS null", "odd");
+            assertFinds("doc.tags NOT CONTAINS 'walk'", "night", "maps", "empty");
+            assertFinds("doc.sizes CONTAINS > 40", "walk");
+            assertFinds("doc.tags[0] = 'walk'", "walk");
+            assertFinds("doc.tags['0'] = 'walk'", "walk");
+            assertFinds("doc.edition.year = 2025", "walk");
+            assertFinds("doc.edition = {'year': 2025, 'pages': 96}", "walk");
+            assertFinds("doc.edition = {'pages': 96, 'year': 2025}");
+            assertFinds("doc.edition = {}");
+            assertFinds("doc.\"a.b\" = 7", "maps");
+            assertFinds("doc['a b'] = 1", "maps");
+            assertFinds("doc.sale = null", "night");
+            assertFinds("doc.sale != null", "maps");
+            assertFinds("doc.sale IS NULL", "walk", "night", "odd", "empty");
+            assertFinds("doc.sale IS NOT NULL", "maps");
+            assertFinds("doc.sale IS MISSING", "walk", "odd", "empty");
+            assertFinds("doc.sale IS NOT MISSING", "night", "maps");
+            assertFinds("collection_count(doc.tags) = 2", "walk", "odd");
+            assertFinds("collection_count(doc.tags) != 2", "maps");
+            assertFinds("collection_count(doc.tags) < 2", "maps");
+            assertFinds("collection_count(doc.tags) >= -1", "walk", "maps", "odd");
+            assertFinds("doc.key = 5b6962dd-3f90-4c93-8f61-eabfa4a803e2", "odd");
+            assertFinds("doc.at = (timestamp) 1700000000000", "odd");
+        });
+    }
+
+    @Test
+    public void testTexts() throws Throwable
+    {
+        beforeAndAfterFlush(() -> {
+            assertFinds("doc.title LIKE 'River%'", "walk");
+            assertFinds("doc.title LIKE '%'", "walk", "night", "maps");
+            assertFinds("doc.title NOT LIKE '%s'", "odd", "empty");
+            assertFinds("doc.title REGEX '[RM].*'", "walk", "maps");
+            assertFinds("doc.title FUZZY 'Mops'", "maps");
+            assertFinds("doc.title FUZZY 'Moops'~1");
+            assertFinds("doc.title : 'river'", "walk");
+            assertFinds("(doc.title, doc.summary) : 'river'", "walk", "night");
+            assertFinds("doc.title : '\"night trains\"'", "night");
+            assertFinds("doc.title : '\"trains night\"'");
+            assertFinds("doc.title : '\"trains night\"~2'", "night");
+            assertFinds("doc.title : '\"trains night\"~02'", "night");
+            assertFinds("doc.title TOKEN_LIKE 'WALK%'", "walk");
+            assertFinds("doc.title TOKEN_REGEX 'tr.*'", "night");
+            assertFinds("doc.title TOKEN_FUZZY 'rivre'~1", "walk");
+        });
+    }
+
+    @Test
+    public void testGroups() throws Throwable
+    {
+        beforeAndAfterFlush(() -> {
+            assertFinds("(doc.price = 25 OR doc.tags = 'walk')", "walk", "night", "odd");
+            assertFinds("doc.price > 1 AND doc.tags = 'walk' AND NOT (doc.inStock = true)", "odd");
+            assertFinds("(doc.inStock IS NULL AND (doc.price = 2 OR NOT (doc.price > 0 OR doc.sale = 15)))", "odd", "empty");
+            assertThat(ids("id IN ('walk', 'maps') AND doc.price IS NOT NULL")).containsExactlyInAnyOrder("walk", "maps");
+            assertThat(ids("expr(" + index + ", '{\"filter\": {\"price\": {\"$gt\": 1}}}') AND doc.tags = 'walk' AND doc.sale IS MISSING")).containsExactlyInAnyOrder("walk", "odd");
+        });
+        String different = "doc.price != 40";
+        assertThat(ids(String.join(" AND ", Collections.nCopies(64, different)))).containsExactlyInAnyOrder("walk", "night", "maps", "odd");
+        assertInvalid(String.join(" AND ", Collections.nCopies(65, different)), "More than 64 conditions");
+        for (String filtering : List.of("", " ALLOW FILTERING"))
+            assertInvalid("doc.price = 1 AND votes = 2" + filtering, "can only restrict the full partition key");
+        assertInvalid("doc.price = 1 OR votes = 2", "votes = 2 can't be in an OR or a NOT with a condition on a document path");
+        assertInvalid("id = 'walk' AND doc.price = 1 OR doc.price = 2", "id = 1 AND (doc.a = 1 OR doc.b = 2)");
+        assertInvalid("doc.price = 1 OR expr(" + index + ", '{}')", "expr() can only be combined with other conditions by AND");
+        assertInvalid("NOT (doc.price = 1 AND expr(" + index + ", '{}'))", "expr() can only be combined with other conditions by AND");
+    }
+
+    @Test
+    public void testOrders() throws Throwable
+    {
+        beforeAndAfterFlush(() -> {
+            assertThat(ids("doc.price > 0 ORDER BY doc.price LIMIT 5")).containsExactly("odd", "walk", "night");
+            assertThat(ids("doc.price > 0 ORDER BY doc.price DESC LIMIT 5")).containsExactly("night", "walk", "odd");
+            assertThat(ids("doc.price > 0 ORDER BY doc.title LIMIT 5")).containsExactly("night", "walk", "odd");
+            assertThat(ids("doc.price > 0 ORDER BY doc.title DESC NULLS FIRST LIMIT 5")).containsExactly("odd", "walk", "night");
+            assertThat(ids("doc.price > 0 ORDER BY doc.inStock DESC, id LIMIT 5")).containsExactly("walk", "night", "odd");
+            assertThat(ids("expr(" + index + ", '{\"filter\": {\"tags\": \"walk\"}}') ORDER BY doc.price DESC LIMIT 5")).containsExactly("walk", "odd");
+        });
+        assertThat(ids("expr(" + index + ", '{\"sort\": {}}') AND doc.price > 0 ORDER BY doc.price LIMIT 5")).containsExactly("odd", "walk", "night");
+        for (String filter : List.of("doc.price > 0", "expr(" + index + ", '{\"filter\": {\"price\": {\"$gt\": 0}}}')"))
+            assertThat(ids(filter + " AND id IN ('walk', 'odd', 'night', 'maps') ORDER BY id DESC LIMIT 5")).as(filter).containsExactly("walk", "odd", "night");
+        assertInvalid("expr(" + index + ", '{\"sort\": {\"title\": 1}}') ORDER BY id LIMIT 5", "The query has two orders");
+        assertInvalid("doc.price > 0 ORDER BY votes LIMIT 5", "ORDER BY votes can't be combined");
+        assertInvalid("expr(" + index + ", '{\"sort\": {\"title\": 1}}') ORDER BY doc.price LIMIT 5", "The query has two orders");
+        assertInvalid("doc.price > 0 ORDER BY doc.price, doc.price DESC LIMIT 5", "twice");
+    }
+
+    @Test
+    public void testRanks() throws Throwable
+    {
+        insert("two", "{\"title\": \"river river\", \"summary\": \"walk\"}");
+        insert("code", "{\"title\": \"ab2024\", \"summary\": \"code\"}");
+        beforeAndAfterFlush(() -> {
+            assertRanked("ORDER BY doc.title BM25 OF 'river' LIMIT 5", "", "two", "walk");
+            assertRanked("ORDER BY (doc.title, doc.summary) BM25 OF 'river' LIMIT 5", "", "two", "walk", "night");
+            assertRanked("ORDER BY (doc.title, doc.summary^100) BM25 OF 'river' LIMIT 5", "", "night", "two", "walk");
+            // all words are needed, each at one of the paths
+            assertRanked("ORDER BY (doc.title, doc.summary) BM25 OF 'river walk' LIMIT 5", "", "two");
+            assertRanked("ORDER BY (doc.title, doc.summary) BM25 OF 'river walk' LIMIT 5", " WITH bm25_options = {'type': 'best_fields'}");
+            assertRanked("ORDER BY (doc.title, doc.summary) BM25 OF 'river walk' LIMIT 5", " WITH bm25_options = {'type': 'most_fields'}");
+            assertRanked("ORDER BY doc.title BM25 OF 'river trains' LIMIT 5", " WITH bm25_options = {'minimum_should_match': '50%'}", "night", "two", "walk");
+            assertRanked("ORDER BY doc.title BM25 OF 'rivre' LIMIT 5", " WITH bm25_options = {'fuzziness': 'AUTO'}", "two", "walk");
+            assertRanked("ORDER BY doc.title BM25 OF 'ab2025' LIMIT 5", " WITH bm25_options = {'fuzziness': 'AUTO'}", "code");
+            assertRanked("ORDER BY doc.title BM25 OF 'night t' LIMIT 5", " WITH bm25_options = {'prefix': 'true'}", "night");
+            assertRanked("ORDER BY doc.title BM25 OF 'night x' LIMIT 5", " WITH bm25_options = {'prefix': 'true'}");
+            assertRanked("ORDER BY (doc.title^3, doc.summary^2) BM25 OF 'river w' LIMIT 5", " WITH bm25_options = {'prefix': 'true'}", "two", "walk");
+            assertRanked("ORDER BY doc.title BM25 OF 'night tra' LIMIT 5", " WITH bm25_options = {'prefix': 'true'}", "night");
+            assertRanked("WHERE doc.price > 0 ORDER BY doc.title BM25 OF 'river' LIMIT 5", "", "walk");
+            assertThat(execute("SELECT id, score() AS s FROM %s ORDER BY doc.title BM25 OF 'river' LIMIT 1").one().getFloat("s")).isPositive();
+        });
+        for (String order : List.of("ORDER BY doc.title BM25 OF 'river' DESC LIMIT 5", "ORDER BY doc.title BM25 OF 'river', doc.price LIMIT 5", "ORDER BY (doc.title, doc.title) BM25 OF 'river' LIMIT 5"))
+            assertThatThrownBy(() -> execute("SELECT id FROM %s " + order)).as(order).hasMessageContaining("BM25 OF");
+        assertThatThrownBy(() -> execute("SELECT id FROM %s ORDER BY doc.body BM25 OF 'river' LIMIT 5")).hasMessageContaining("the path is not in the text_paths");
+        assertThat(execute("SELECT id FROM %s ORDER BY (doc.title^?, doc.summary) BM25 OF ? LIMIT 1", 2f, "river").one().getString("id")).isEqualTo("two");
+    }
+
+    /**
+     * A word that only one of the analyzers leaves out is looked for at the other path.
+     */
+    @Test
+    public void testRanksWithDifferentAnalyzers() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id text PRIMARY KEY, doc text)");
+        createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + JsonIndex.class.getName() + "' WITH OPTIONS = {'text_paths': 'title, body', 'index_analyzer.title': 'english', 'index_analyzer.body': 'standard'}");
+        insert("body", "{\"body\": \"the river\"}");
+        insert("title", "{\"title\": \"river\"}");
+        insert("both", "{\"title\": \"river\", \"body\": \"the river\"}");
+        insert("the", "{\"body\": \"the\"}");
+        insert("bodyRiver", "{\"body\": \"river\"}");
+        insert("other", "{\"title\": \"the\"}");
+        beforeAndAfterFlush(() -> {
+            for (String type : List.of("best_fields_per_word", "cross_fields", "best_fields", "most_fields"))
+            {
+                String clauses = "SELECT %s FROM %%s ORDER BY (doc.title, doc.body) BM25 OF 'the river' LIMIT 10 WITH bm25_options = {'operator': 'OR', 'type': '" + type + "'}";
+                assertRowsIgnoringOrder(execute(String.format(clauses, "id")), row("body"), row("title"), row("both"), row("the"), row("bodyRiver"));
+                assertRows(execute(String.format(clauses, "count(*)")), row(5L));
+            }
+            for (String type : List.of("best_fields", "most_fields"))
+            {
+                String clauses = "SELECT %s FROM %%s ORDER BY (doc.title, doc.body) BM25 OF 'the river' LIMIT 10 WITH bm25_options = {'type': '" + type + "'}";
+                assertRowsIgnoringOrder(execute(String.format(clauses, "id")), row("body"), row("title"), row("both"));
+                assertRows(execute(String.format(clauses, "count(*)")), row(3L));
+            }
+            // most_fields adds both qualifying paths, so "both" ranks ahead of "body" and "title"
+            assertThat(execute("SELECT id FROM %s ORDER BY (doc.title, doc.body) BM25 OF 'the river' LIMIT 1 WITH bm25_options = {'type': 'most_fields'}").one().getString("id")).isEqualTo("both");
+            // best_fields with tie_breaker adds a share of the other qualifying path, between 0.0 and most_fields
+            float bestOnly = execute("SELECT score() AS s FROM %s ORDER BY (doc.title, doc.body) BM25 OF 'the river' LIMIT 1 WITH bm25_options = {'type': 'best_fields'}").one().getFloat("s");
+            float bestTied = execute("SELECT score() AS s FROM %s ORDER BY (doc.title, doc.body) BM25 OF 'the river' LIMIT 1 WITH bm25_options = {'type': 'best_fields', 'tie_breaker': '0.3'}").one().getFloat("s");
+            float mostAll = execute("SELECT score() AS s FROM %s ORDER BY (doc.title, doc.body) BM25 OF 'the river' LIMIT 1 WITH bm25_options = {'type': 'most_fields'}").one().getFloat("s");
+            assertThat(execute("SELECT id FROM %s ORDER BY (doc.title, doc.body) BM25 OF 'the river' LIMIT 1 WITH bm25_options = {'type': 'best_fields', 'tie_breaker': '0.3'}").one().getString("id")).isEqualTo("both");
+            assertThat(bestTied).isGreaterThan(bestOnly).isLessThan(mostAll);
+            // title (english) has only one word for "the river", so minimum_should_match 2 disqualifies title and scores only body
+            for (String type : List.of("best_fields", "most_fields"))
+            {
+                String clauses = "SELECT %s FROM %%s ORDER BY (doc.title, doc.body) BM25 OF 'the river' LIMIT 10 WITH bm25_options = {'type': '" + type + "', 'minimum_should_match': '2'}";
+                assertRowsIgnoringOrder(execute(String.format(clauses, "id")), row("body"), row("both"));
+                assertRows(execute(String.format(clauses, "count(*)")), row(2L));
+                List<Float> scores = new ArrayList<>();
+                execute(String.format(clauses, "score() AS s")).forEach(r -> scores.add(r.getFloat("s")));
+                assertThat(scores).hasSize(2);
+                assertThat(scores.get(0)).isEqualTo(scores.get(1));
+            }
+            assertRows(execute("SELECT id FROM %s ORDER BY doc.title BM25 OF 'the river' LIMIT 10 WITH bm25_options = {'minimum_should_match': '2'}"));
+            assertRows(execute("SELECT count(*) FROM %s ORDER BY doc.title BM25 OF 'the river' LIMIT 10 WITH bm25_options = {'minimum_should_match': '2'}"), row(0L));
+        });
+    }
+
+    /**
+     * A count finds the same rows, without their order.
+     */
+    private void assertRanked(String clauses, String options, String... expected)
+    {
+        List<String> ids = new ArrayList<>();
+        for (UntypedResultSet.Row row : execute("SELECT id FROM %s " + clauses + options.replace("%", "%%")))
+            ids.add(row.getString("id"));
+        assertThat(ids).as(clauses + options).containsExactly(expected);
+        assertThat(execute("SELECT count(*) FROM %s " + clauses + options.replace("%", "%%")).one().getLong("count")).as(clauses + options).isEqualTo(expected.length);
+    }
+
+    @Test
+    public void testMarkers()
+    {
+        assertThat(ids("doc.price < (double) ?", 20.0)).containsExactlyInAnyOrder("walk", "odd");
+        assertThat(ids("doc.price = (float) ? AND doc.tags = (text) ?", 18.5f, "river")).containsExactly("walk");
+        assertThat(ids("doc.tags IN (list<text>) ?", List.of("river", "night"))).containsExactlyInAnyOrder("walk", "night");
+        assertThat(ids("doc.edition = (map<text, int>) ?", java.util.Map.of("x", 1))).isEmpty();
+        assertThat(ids("collection_count(doc.tags) = ?", 0)).containsExactly("maps");
+        assertThat(ids("doc.title : ?", "maps")).containsExactly("maps");
+        assertInvalid("doc.price = ?", "as in (text) ? or (double) ?");
+        assertInvalid("doc.tags IN ?", "as in doc.tags IN (list<text>) ?");
+        assertThatThrownBy(() -> ids("doc.price = (int) ?", (Object) null)).hasMessageContaining("Invalid null value for doc.price");
+        assertThatThrownBy(() -> ids("doc.price = (decimal) ?", new BigDecimal("1e2147483647"))).hasMessageContaining("more digits than");
+        assertThatThrownBy(() -> ids("doc.at = (map<text, bigint>) ?", java.util.Map.of("$date", 1L))).hasMessageContaining("begins with $");
+        assertInvalid("doc.at < {'$date': 1700000000000}", "begins with $");
+        assertThatThrownBy(() -> ids("doc.price = (double) ?", Double.NaN)).hasMessageContaining("A document has no value like NaN");
+    }
+
+    /**
+     * A caller in the server adds a search to a statement that has none, or other conditions.
+     */
+    @Test
+    public void testSearchOfACaller()
+    {
+        String expression = "{\"filter\": {\"tags\": \"walk\"}, \"sort\": {\"price\": -1}}";
+        for (String where : List.of("", "WHERE doc.price > 1", "WHERE id IN ('walk', 'odd', 'maps')"))
+        {
+            String statement = formatQuery("SELECT id FROM %s " + where + " LIMIT 5");
+            SelectStatement.RawStatement raw = (SelectStatement.RawStatement) QueryProcessor.parseStatement(statement);
+            SelectStatement select = raw.withSearch(index, ByteBufferUtil.bytes(expression)).prepare(ClientState.forInternalCalls(), UnaryOperator.identity());
+            List<String> ids = new ArrayList<>();
+            for (UntypedResultSet.Row row : UntypedResultSet.create(select.executeLocally(QueryState.forInternalCalls(), QueryOptions.DEFAULT).result))
+                ids.add(row.getString("id"));
+            assertThat(ids).as(where).containsExactly("walk", "odd");
+        }
+    }
+
+    /**
+     * The logs show the paths and operators of the search of a caller with the text of the statement, but no values.
+     */
+    @Test
+    public void testSearchOfACallerInLogs()
+    {
+        String statement = formatQuery("SELECT id FROM %s LIMIT 5");
+        SelectStatement.RawStatement raw = (SelectStatement.RawStatement) QueryProcessor.parseStatement(statement);
+        String expression = "{\"filter\": {\"a*/b\": {\"$eq\": {\"secret\": \"hidden\"}}}, \"sort\": {\"price\": -1}}";
+        SelectStatement select = raw.withSearch(index, ByteBufferUtil.bytes(expression)).prepare(ClientState.forInternalCalls(), UnaryOperator.identity());
+
+        StorageService.instance.enableAuditLog("InMemoryAuditLogger", null, null, null, null, null, null, null);
+        try
+        {
+            QueryEvents.instance.notifyExecuteSuccess(select, QueryOptions.DEFAULT, QueryState.forInternalCalls(), 1, null);
+            assertThat(((InMemoryAuditLogger) AuditLogManager.instance.getLogger()).inMemQueue).extracting(AuditLogEntry::getOperation)
+            .containsExactly(statement + " /* expr(" + index + ", 'a* /b' EQ ORDER BY 'price' DESC) */");
+        }
+        finally
+        {
+            StorageService.instance.disableAuditLog();
+        }
+
+        // the text can still be parsed, and the one of the original has not changed
+        assertThat(QueryProcessor.parseStatement(select.getRawCQLStatement())).isInstanceOf(SelectStatement.RawStatement.class);
+        assertThat(raw.getRawCQLStatement()).isEqualTo(statement);
+        assertThat(RedactionUtil.redactUnparsedCQL(select.getRawCQLStatement())).isEqualTo("SELECT ...");
+        // of slow queries
+        assertThat(((ReadCommand) select.getQuery(QueryOptions.DEFAULT, 0)).toCQLString(Redaction.REDACT)).contains("expr(" + index + ", 'a*/b' EQ ORDER BY 'price' DESC)");
+
+        // the caller can have a text of its own
+        SelectStatement.RawStatement renamed = raw.withSearch(index, ByteBufferUtil.bytes(expression));
+        renamed.setRawCQLStatement("SELECT something else");
+        assertThat(renamed.prepare(ClientState.forInternalCalls(), UnaryOperator.identity()).getRawCQLStatement()).isEqualTo("SELECT something else");
+    }
+
+    @Test
+    public void testLogText()
+    {
+        assertThat(logged("doc.price < 20 AND doc.title : 'river' ORDER BY doc.title, id DESC LIMIT 5")).contains("WHERE expr(" + index + ", AND['price' LT, 'title' TEXT] ORDER BY 'title' NULLS LAST, id DESC) LIMIT 5");
+        assertThat(logged("doc.price != 20 ORDER BY doc.title BM25 OF 'river' LIMIT 5")).contains("'price' ").contains("ORDER BY score of 'title') LIMIT 5").doesNotContain("20").doesNotContain("river");
+    }
+
+    private String logged(String clauses)
+    {
+        return parseReadCommand("SELECT id FROM %s WHERE " + clauses).toCQLString(Redaction.REDACT);
+    }
+
+    /**
+     * Without words all indexes on the column find the same.
+     */
+    @Test
+    public void testSeveralIndexes()
+    {
+        String options = "CREATE CUSTOM INDEX ON %s (doc) USING '" + JsonIndex.class.getName() + "' WITH OPTIONS = ";
+        String english = createIndex(options + "{'text_paths': 'title', 'index_analyzer': 'english', 'pattern_paths': 'brand'}");
+        String withoutWords = createIndex(options + "{'pattern_paths': 'title'}");
+        assertThat(ids("doc.price = 25")).containsExactly("night");
+        assertThat(ids("doc.price = 25 AND doc.title LIKE '%rains%'")).containsExactly("night");
+        assertThat(ids("(doc.title, doc.summary) : 'river'")).containsExactlyInAnyOrder("walk", "night");
+        assertInvalid("doc.title : 'walk'", "can all search these words. Name one of them in included_indexes");
+        assertThat(ids("doc.title : 'walk' WITH included_indexes = {" + english + '}')).containsExactly("walk");
+        assertThat(ids("doc.title : 'walk' WITH excluded_indexes = {" + english + '}')).isEmpty();
+        assertThat(ids("doc.price = 25 WITH included_indexes = {" + withoutWords + '}')).containsExactly("night");
+        assertThat(ids("expr(" + english + ", '{}') AND doc.title : 'walk'")).containsExactly("walk");
+        assertInvalid("expr(" + withoutWords + ", '{}') AND doc.title : 'walk'", "title");
+        // an index with a pattern_path at one path isn't preferred for the words at another
+        assertInvalid("doc.title : 'river' AND doc.brand LIKE '%a%' WITH excluded_indexes = {" + withoutWords + '}', "can all search these words. Name one of them in included_indexes");
+        assertInvalid("expr(" + index + ", '{}') AND doc.price = 25 WITH excluded_indexes = {" + index + '}', "is in excluded_indexes");
+        assertInvalid("expr(" + index + ", '{}') WITH excluded_indexes = {" + index + '}', "is in excluded_indexes");
+        assertInvalid("doc.price = 25 WITH excluded_indexes = {" + index + ", " + english + ", " + withoutWords + '}', "need a JSON index on this column");
+    }
+
+    @Test
+    public void testRefused() throws Throwable
+    {
+        // of what is written, and not of its form for the index
+        for (String condition : List.of("doc.title TOKEN_LIKE ''", "doc.title REGEX '(?i)river'"))
+            assertThatThrownBy(() -> ids(condition)).as(condition).isInstanceOf(InvalidRequestException.class).hasMessageContaining(index).hasMessageNotContaining("$");
+        assertThatThrownBy(() -> execute("SELECT doc.title FROM %s")).hasMessageContaining("can only be used in WHERE and ORDER BY");
+        assertThatThrownBy(() -> execute("SELECT id FROM %s ORDER BY doc.title BM25 OF 'river'")).hasMessageContaining("needs a LIMIT of at most 1000 rows");
+        assertInvalid("doc.\"_id\" = 'walk'", "Use a condition on the key column");
+        assertInvalid("doc.\"$x\" = 1", "begins with $");
+        assertInvalid("doc.tags[00] = 1", "Invalid place [00]");
+        assertInvalid("doc.tags[-1] = 1", "Invalid place [-1]");
+        assertInvalid("doc.price = 18014398509481985.1", "has more digits");
+        assertInvalid("doc.price < ['a']", "only a value that has an order");
+        assertInvalid("doc.price = 0xCAFE", "A document has no value like 0xCAFE");
+        assertInvalid("doc.price = (date) '2025-01-01'", "A document has no values of the type date");
+        assertInvalid("doc.price = {1, 2}", "A document has no sets like {1, 2}");
+        assertInvalid("doc.price = {1: 2}", "must be a name between quotes");
+        assertInvalid("doc.body : 'x'", "the path is not in the text_paths");
+        assertInvalid("votes.x = 1", "votes.x is not supported in this place, as votes is a regular column of the type int");
+        for (String statement : List.of("UPDATE %s SET votes = 1 WHERE doc.price = 1", "DELETE FROM %s WHERE doc.price = 1"))
+            assertThatThrownBy(() -> execute(statement)).as(statement).hasMessageContaining("ocument path");
+        for (String statement : List.of("DELETE FROM %s WHERE id = 'a' AND NOT (doc.price = 1)", "SELECT id FROM %s WHERE NOT (m['k'] = 1)"))
+            assertThatThrownBy(() -> execute(statement)).as(statement).hasMessageContaining("NOT is not supported in").hasMessageContaining("of a SELECT on paths of a text column");
+        assertInvalid("doc.title LIKE '%' ESCAPE 'xx'", "The escape must be one character");
+        assertInvalid("doc.title LIKE '' ESCAPE 'xx'", "The escape must be one character");
+        for (String condition : List.of("TOKEN_LIKE 'x%'", "TOKEN_REGEX 'x.*'", "TOKEN_FUZZY 'x'~1"))
+            assertInvalid("expr(" + index + ", '{}') AND doc['title,summary'] " + condition, "at a path with a comma");
+        assertInvalid("(doc.title, note.title) : 'river'", "documents of one column");
+        for (String statement : List.of("SELECT FACET(doc.author.name) FROM %s", "SELECT id FROM %s LIMIT 5 FACET BY doc.author.name"))
+            assertThatThrownBy(() -> execute(statement)).as(statement).hasMessageContaining("only be used in WHERE and ORDER BY");
+        assertThatThrownBy(() -> execute("SELECT FACET(votes) FROM %s ORDER BY doc.price")).hasMessageContaining("ORDER BY is not supported with SELECT FACET");
+        for (String condition : List.of("votes > 0 AND NOT (doc.price = 1)", "NOT (doc.price = 1)", "doc.title NOT LIKE 'a%%'", "doc.price = 1"))
+            assertThatThrownBy(() -> execute("SELECT FACET(QUERIES(" + condition + ")) FROM %s")).as(condition).isInstanceOf(InvalidRequestException.class);
+        // an entry of a map is written the same way
+        execute("INSERT INTO %s (id, m) VALUES ('map', {'k': 1})");
+        assertThat(ids("m['k'] = 1 ALLOW FILTERING")).containsExactly("map");
+        assertThat(ids("m[?] = ? ALLOW FILTERING", "k", 1)).containsExactly("map");
+    }
+
+    /**
+     * Elements and fields of other columns are written as paths of a document, but their errors are about the type of the column.
+     */
+    @Test
+    public void testElementsAndFieldsOfOtherColumns() throws Throwable
+    {
+        String udt = createType("CREATE TYPE %s (f text)");
+        createTable("CREATE TABLE %s (id text, c text, m map<text, text>, l list<text>, s set<text>, t tuple<int, text>, u " + udt + ", v vector<float, 2>, n int, PRIMARY KEY (id, c))");
+        execute("INSERT INTO %s (id, c, m) VALUES ('a', 'x', {'k': 'b'})");
+        for (String place : List.of("m['k']", "l[0]", "s['a']", "t[0]", "u.f", "v[0]", "n[0]", "c.f", "c['a']"))
+        {
+            for (String condition : List.of(" = 'a'", " : 'a'", " > 'a'", " IN ('a')", " IS NULL", " LIKE 'a%%'", " FUZZY 'a'~1", " IS MISSING"))
+            {
+                assertDoesNotNameDocuments("SELECT id FROM %s WHERE " + place + condition);
+                assertDoesNotNameDocuments("DELETE FROM %s WHERE id = 'a' AND c = 'x' AND " + place + condition);
+            }
+            for (String order : List.of(place, place + " BM25 OF 'a'", "(" + place + ", " + place + ") BM25 OF 'a'", "GEO_DISTANCE(" + place + ", (1, 2))"))
+                assertDoesNotNameDocuments("SELECT id FROM %s ORDER BY " + order + " LIMIT 2");
+            assertDoesNotNameDocuments("SELECT FACET(QUERIES(" + place + " LIKE 'a')) FROM %s");
+        }
+        assertInvalid("l[0] = 'a'", "Indexes on list entries");
+        for (String place : List.of("s['a']", "t[0]", "n[0]", "c['a']"))
+            assertInvalid(place + " = 'a'", "cannot be used as a map");
+        assertInvalid("m['k'] LIKE 'a%%'", "relations are supported on map entries");
+        assertInvalid("u.f = 'a'", "u.f is not supported in this place, as u is a regular column of the type");
+        assertInvalid("c.f = 'a'", "c is a clustering column of the type text");
+        for (String place : List.of("m['k'].f", "u.f.g", "c.f"))
+            assertDoesNotNameDocuments("SELECT " + place + " FROM %s");
+        // the same as two comparisons
+        assertThat(ids("m['k'] BETWEEN 'a' AND 'c' ALLOW FILTERING")).containsExactly("a");
+        assertThat(ids("m['k'] BETWEEN 'c' AND 'd' ALLOW FILTERING")).isEmpty();
+    }
+
+    private void assertDoesNotNameDocuments(String statement)
+    {
+        assertThatThrownBy(() -> execute(statement)).as(statement).isInstanceOf(InvalidRequestException.class).satisfies(e -> assertThat(e.getMessage()).doesNotContainIgnoringCase("document").doesNotContain("JSON"));
+    }
+
+    @Test
+    public void testGeo() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id text PRIMARY KEY, doc text, votes int)");
+        createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + JsonIndex.class.getName() + '\'');
+        insert("ams", "{\"title\": \"Amsterdam\", \"price\": 10, \"place\": {\"lat\": 52.3731, \"lon\": 4.8932}}");
+        insert("utrecht", "{\"title\": \"Utrecht\", \"price\": 20, \"place\": {\"type\": \"Point\", \"coordinates\": [5.1214, 52.0907]}}");
+        insert("paris", "{\"title\": \"Paris\", \"price\": 30, \"place\": {\"type\": \"Point\", \"coordinates\": [2.2945, 48.8584, 35]}}");
+        insert("tour", "{\"title\": \"Tour\", \"price\": 40, \"place\": [{\"lat\": 52.3731, \"lon\": 4.8932}, {\"type\": \"Point\", \"coordinates\": [178.4419, -18.1416]}]}");
+        insert("apia", "{\"title\": \"Apia\", \"price\": 50, \"place\": {\"lat\": -13.8333, \"lon\": -171.7667}}");
+        insert("wrong", "{\"title\": \"Wrong\", \"price\": 60, \"place\": {\"lat\": 95, \"lon\": 4.8932}}");
+        insert("text", "{\"title\": \"Text\", \"price\": 70, \"place\": \"here\"}");
+        insert("null", "{\"title\": \"Null\", \"price\": 80, \"place\": null}");
+        insert("missing", "{\"title\": \"Missing\", \"price\": 90}");
+        allIds = List.of("ams", "utrecht", "paris", "tour", "apia", "wrong", "text", "null", "missing");
+
+        String amsterdam = "'POINT(4.8932 52.3731)'";
+        double toUtrecht = GeoUtils.distance(4.8932, 52.3731, 5.1214, 52.0907);
+
+        beforeAndAfterFlush(() -> {
+            assertFinds("GEO_DISTANCE(doc.place, " + amsterdam + ") < 50000", "ams", "utrecht", "tour");
+            assertFinds("GEO_DISTANCE(doc.place, " + amsterdam + ") <= " + toUtrecht, "ams", "utrecht", "tour");
+            assertFinds("GEO_DISTANCE(doc.place, " + amsterdam + ") < " + toUtrecht, "ams", "tour");
+            assertFinds("GEO_DISTANCE(doc.place, " + amsterdam + ") <= 0", "ams", "tour");
+            assertFinds("GEO_DISTANCE(doc.place, " + amsterdam + ") < 0");
+            assertFinds("GEO_DISTANCE(doc.place, 'POINT(180 -16)') < 1000000", "tour", "apia");
+            assertFinds("GEO_DISTANCE(doc.place[1], 'POINT(178.4419 -18.1416)') <= 0", "tour");
+
+            assertFinds("GEO_WITHIN(doc.place, 'POLYGON((4 51, 6 51, 6 53, 4 53, 4 51))')", "ams", "utrecht", "tour");
+            assertFinds("GEO_WITHIN(doc.place, 'POLYGON((4 51, 6 51, 6 53, 4 53, 4 51), (4.5 52.2, 4.5 52.5, 5 52.5, 5 52.2, 4.5 52.2))')", "utrecht");
+
+            assertFinds("GEO_WITHIN_BOX(doc.place, 'POINT(2 48)', 'POINT(5 53)')", "ams", "paris", "tour");
+            assertFinds("GEO_WITHIN_BOX(doc.place, 'POINT(170 -20)', 'POINT(-170 0)')", "tour", "apia");
+
+            // combinations with AND, OR, NOT and other path conditions
+            assertFinds("GEO_DISTANCE(doc.place, " + amsterdam + ") < 50000 AND doc.price <= 20", "ams", "utrecht");
+            assertFinds("(GEO_DISTANCE(doc.place, " + amsterdam + ") <= 0 OR doc.title = 'Apia')", "ams", "tour", "apia");
+            assertFinds("NOT (GEO_DISTANCE(doc.place, " + amsterdam + ") < 50000 OR doc.price > 50)", "paris", "apia");
+            assertFinds("NOT (doc.price > 50 OR GEO_WITHIN_BOX(doc.place, 'POINT(4 51)', 'POINT(6 53)'))", "paris", "apia");
+            assertFinds("GEO_WITHIN_BOX(doc.place, 'POINT(4 51)', 'POINT(6 53)') AND GEO_DISTANCE(doc.place, 'POINT(178.4419 -18.1416)') < 1000", "tour");
+        });
+
+        // markers need no cast
+        ByteBuffer point = PointType.instance.fromString("POINT(4.8932 52.3731)");
+        ByteBuffer sw = PointType.instance.fromString("POINT(2 48)");
+        ByteBuffer ne = PointType.instance.fromString("POINT(5 53)");
+        ByteBuffer polygon = PolygonType.instance.fromString("POLYGON((4 51, 6 51, 6 53, 4 53, 4 51))");
+        assertThat(ids("GEO_DISTANCE(doc.place, ?) < ?", point, toUtrecht)).containsExactlyInAnyOrder("ams", "tour");
+        assertThat(ids("GEO_DISTANCE(doc.place, ?) <= ?", point, toUtrecht)).containsExactlyInAnyOrder("ams", "utrecht", "tour");
+        assertThat(ids("GEO_DISTANCE(doc.place, geo_point(?, ?)) <= ?", 4.8932, 52.3731, 0.0)).containsExactlyInAnyOrder("ams", "tour");
+        assertThat(ids("GEO_WITHIN(doc.place, ?)", polygon)).containsExactlyInAnyOrder("ams", "utrecht", "tour");
+        assertThat(ids("GEO_WITHIN_BOX(doc.place, ?, ?)", sw, ne)).containsExactlyInAnyOrder("ams", "paris", "tour");
+
+        // null, unset, empty and impossible arguments name the path and not $geoWithin
+        assertGeoError("GEO_DISTANCE(doc.place, null) < 10", "doc.place", "Invalid null value");
+        assertGeoError("GEO_DISTANCE(doc.place, ?) < 10", "doc.place", "Invalid null value", (Object) null);
+        assertGeoError("GEO_DISTANCE(doc.place, ?) < ?", "doc.place", "Invalid unset value", point, unset());
+        assertGeoError("GEO_DISTANCE(doc.place, ?) < ?", "doc.place", "Invalid empty value", point, ByteBuffer.allocate(0));
+        assertGeoError("GEO_WITHIN(doc.place, ?)", "doc.place", "Invalid null value", (Object) null);
+        assertGeoError("GEO_WITHIN_BOX(doc.place, ?, ?)", "doc.place", "Invalid unset value", sw, unset());
+        assertGeoError("GEO_DISTANCE(doc.place, 'POINT(0 95)') < 10", "doc.place", "latitude 95.0");
+        assertGeoError("GEO_DISTANCE(doc.place, 'POINT(0 0)') < -1", "doc.place", "got -1.0");
+        assertGeoError("GEO_DISTANCE(doc.place, 'POINT(0 0)') < NaN", "doc.place", "got NaN");
+        assertGeoError("GEO_DISTANCE(doc.place, 'POINT(0 0)') < Infinity", "doc.place", "got Infinity");
+        assertGeoError("GEO_WITHIN_BOX(doc.place, 'POINT(0 2)', 'POINT(1 1)')", "doc.place", "southwest");
+        assertGeoError("GEO_WITHIN_BOX(doc.place, 'POINT(0 0)', 'POINT(181 0)')", "doc.place", "longitude 181.0");
+        assertGeoError("GEO_WITHIN(doc.place, 'POLYGON((170 0, -170 0, -170 10, 170 10, 170 0))')", "doc.place", "spans more than 180 degrees");
+        assertGeoError("GEO_WITHIN(doc.place, 'POLYGON((0 0, 1 0, 1 95, 0 0))')", "doc.place", "between -90 and 90");
+        assertGeoError("GEO_WITHIN(doc.place, 'POLYGON EMPTY')", "doc.place", "must not be empty");
+        assertGeoError("GEO_WITHIN(doc.place, 'POLYGON M ((0 0 1, 1 0 1, 1 1 1, 0 0 1))')", "doc.place", "without measures");
+
+        // disallowed operators and unsupported functions are invalid requests, not syntax errors
+        for (String op : List.of(">", ">=", "=", "!=", ":"))
+            assertThatThrownBy(() -> ids("GEO_DISTANCE(doc.place, " + amsterdam + ") " + op + " 10"))
+            .as(op).isInstanceOf(InvalidRequestException.class).hasMessageContaining("cannot be used with the GEO_DISTANCE function");
+        assertThatThrownBy(() -> ids("NOT (GEO_DISTANCE(doc.place, " + amsterdam + ") > 10)"))
+        .isInstanceOf(InvalidRequestException.class).hasMessageContaining("cannot be used with the GEO_DISTANCE function");
+        assertThatThrownBy(() -> ids("GEO_INTERSECTS(doc.place, 'POLYGON((0 0, 1 0, 1 1, 0 0))')"))
+        .isInstanceOf(InvalidRequestException.class).hasMessage("GEO_INTERSECTS is not supported on document paths");
+        assertThatThrownBy(() -> ids("GEO_CONTAINS(doc.place, 'POINT(0 0)')"))
+        .isInstanceOf(InvalidRequestException.class).hasMessage("GEO_CONTAINS is not supported on document paths");
+        assertThatThrownBy(() -> execute("SELECT id FROM %s ORDER BY GEO_DISTANCE(doc.place, 'POINT(0 0)') LIMIT 5"))
+        .isInstanceOf(InvalidRequestException.class).hasMessage("ORDER BY GEO_DISTANCE is not supported on document paths");
+        assertThatThrownBy(() -> execute("SELECT id FROM %s WHERE doc.price > 0 ORDER BY GEO_DISTANCE(doc.place, 'POINT(0 0)') LIMIT 5"))
+        .isInstanceOf(InvalidRequestException.class).hasMessage("ORDER BY GEO_DISTANCE is not supported on document paths");
+        assertInvalid("GEO_DISTANCE(doc.place, " + amsterdam + ") < 10 OR votes = 1", "votes = 1 can't be in an OR or a NOT with a condition on a document path");
+        assertThatThrownBy(() -> execute("DELETE FROM %s WHERE GEO_DISTANCE(doc.place, 'POINT(0 0)') < 10"))
+        .isInstanceOf(InvalidRequestException.class).hasMessageContaining("Document paths");
+    }
+
+    private void assertGeoError(String clauses, String path, String detail, Object... values)
+    {
+        assertThatThrownBy(() -> ids(clauses, values))
+        .as(clauses)
+        .isInstanceOf(InvalidRequestException.class)
+        .hasMessageContaining(path)
+        .hasMessageContaining(detail)
+        .hasMessageNotContaining("$geoWithin");
+    }
+
+    @Test
+    public void testGeoMatchesPointColumn() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id text PRIMARY KEY, doc text, loc 'PointType')");
+        createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + JsonIndex.class.getName() + '\'');
+        createIndex("CREATE CUSTOM INDEX ON %s (loc) USING 'StorageAttachedIndex'");
+
+        String insert = "INSERT INTO %s (id, doc, loc) VALUES (?, ?, ?)";
+        execute(insert, "ams", "{\"place\": {\"lat\": 52.3731, \"lon\": 4.8932}}", PointType.instance.fromString("POINT(4.8932 52.3731)"));
+        execute(insert, "utrecht", "{\"place\": {\"type\": \"Point\", \"coordinates\": [5.1214, 52.0907]}}", PointType.instance.fromString("POINT(5.1214 52.0907)"));
+        execute(insert, "paris", "{\"place\": {\"lat\": 48.8584, \"lon\": 2.2945}}", PointType.instance.fromString("POINT(2.2945 48.8584)"));
+        execute(insert, "suva", "{\"place\": {\"type\": \"Point\", \"coordinates\": [178.4419, -18.1416]}}", PointType.instance.fromString("POINT(178.4419 -18.1416)"));
+        execute(insert, "apia", "{\"place\": {\"lat\": -13.8333, \"lon\": -171.7667}}", PointType.instance.fromString("POINT(-171.7667 -13.8333)"));
+        execute(insert, "dateline", "{\"place\": {\"lat\": 5, \"lon\": 180}}", PointType.instance.fromString("POINT(180 5)"));
+        execute(insert, "pole", "{\"place\": {\"type\": \"Point\", \"coordinates\": [77, 90]}}", PointType.instance.fromString("POINT(77 90)"));
+        execute("INSERT INTO %s (id, doc) VALUES ('none', '{}')");
+
+        double toUtrecht = GeoUtils.distance(4.8932, 52.3731, 5.1214, 52.0907);
+        List<String> templates = List.of(
+        "GEO_DISTANCE(%s, 'POINT(4.8932 52.3731)') < 50000",
+        "GEO_DISTANCE(%s, 'POINT(4.8932 52.3731)') <= " + toUtrecht,
+        "GEO_DISTANCE(%s, 'POINT(4.8932 52.3731)') < " + toUtrecht,
+        "GEO_DISTANCE(%s, 'POINT(4.8932 52.3731)') <= 0",
+        "GEO_DISTANCE(%s, 'POINT(4.8932 52.3731)') < 0",
+        "GEO_DISTANCE(%s, 'POINT(-180 5)') < 1000",
+        "GEO_DISTANCE(%s, 'POINT(0 89.9)') < 20000",
+        "GEO_WITHIN_BOX(%s, 'POINT(2 48)', 'POINT(5 53)')",
+        "GEO_WITHIN_BOX(%s, 'POINT(170 -20)', 'POINT(-170 10)')",
+        "GEO_WITHIN_BOX(%s, 'POINT(-180 -90)', 'POINT(-170 10)')",
+        "GEO_WITHIN_BOX(%s, 'POINT(-180 -90)', 'POINT(180 90)')",
+        "GEO_WITHIN(%s, 'POLYGON((4 51, 6 51, 6 53, 4 53, 4 51))')",
+        "GEO_WITHIN(%s, 'POLYGON((4 51, 6 51, 6 53, 4 53, 4 51), (4.5 52.2, 4.5 52.5, 5 52.5, 5 52.2, 4.5 52.2))')",
+        "GEO_WITHIN(%s, 'POLYGON((-180 -90, 180 -90, 180 90, -180 90, -180 -90))')"
+        );
+
+        beforeAndAfterFlush(() -> {
+            for (String template : templates)
+            {
+                String onPath = String.format(template, "doc.place");
+                String onColumn = String.format(template, "loc");
+                assertThat(ids(onPath)).as(onPath).containsExactlyInAnyOrderElementsOf(ids(onColumn));
+                assertThat(ids("NOT (" + onPath + ')')).as("NOT (" + onPath + ')').containsExactlyInAnyOrderElementsOf(ids("NOT (" + onColumn + ')'));
+            }
+            String acrossDateLine = "GEO_WITHIN(%1$s, 'POLYGON((170 -20, 180 -20, 180 0, 170 0, 170 -20))') OR " +
+                                    "GEO_WITHIN(%1$s, 'POLYGON((-180 -20, -170 -20, -170 0, -180 0, -180 -20))')";
+            assertThat(ids(String.format(acrossDateLine, "doc.place")))
+            .containsExactlyInAnyOrderElementsOf(ids(String.format(acrossDateLine, "loc")));
+        });
+    }
+}

@@ -182,7 +182,11 @@ public class KeyLookupTest extends SaiRandomizedTest
         try (FileHandle keysData = keys.createFileHandle();
              FileHandle blockOffsets = offsets.createFileHandle())
         {
-            assertThatThrownBy(() -> new KeyLookup(keysData, blockOffsets, keyLookupMeta, blockPointersMeta))
+            assertThatThrownBy(() -> new KeyLookup(keysData,
+                                                   blockOffsets,
+                                                   keyLookupMeta,
+                                                   blockPointersMeta,
+                                                   components.byteComparableVersionFor(IndexComponentType.PARTITION_KEY_BLOCKS)))
             .hasStackTraceContaining(CorruptIndexException.class.getName());
 
             // the keys file handle is shared with the other cursors
@@ -924,7 +928,11 @@ public class KeyLookupTest extends SaiRandomizedTest
         try (FileHandle keysData = components.get(IndexComponentType.PARTITION_KEY_BLOCKS).createFileHandle();
              FileHandle blockOffsets = components.get(IndexComponentType.PARTITION_KEY_BLOCK_OFFSETS).createFileHandle())
         {
-            KeyLookup reader = new KeyLookup(keysData, blockOffsets, keyLookupMeta, blockPointersMeta);
+            KeyLookup reader = new KeyLookup(keysData,
+                                             blockOffsets,
+                                             keyLookupMeta,
+                                             blockPointersMeta,
+                                             components.byteComparableVersionFor(IndexComponentType.PARTITION_KEY_BLOCKS));
             testCode.accept(reader);
         }
     }

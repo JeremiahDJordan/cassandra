@@ -18,6 +18,7 @@ package org.apache.cassandra.index.sai.cql;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -33,16 +34,32 @@ import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.cql3.restrictions.SingleColumnRestriction;
 import org.apache.cassandra.cql3.restrictions.StatementRestrictions;
 import org.apache.cassandra.cql3.statements.SelectStatement;
+import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.PartitionPosition;
+import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.db.marshal.UTF8Type;
+import org.apache.cassandra.db.memtable.AbstractShardedMemtable;
+import org.apache.cassandra.db.memtable.ShardBoundaries;
+import org.apache.cassandra.dht.AbstractBounds;
+import org.apache.cassandra.dht.Bounds;
+import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.sai.IndexContext;
+import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.index.sai.SAIUtil;
+import org.apache.cassandra.index.sai.SSTableIndex;
 import org.apache.cassandra.index.sai.disk.format.Version;
+import org.apache.cassandra.index.sai.disk.v1.Segment;
 import org.apache.cassandra.index.sai.disk.v1.SegmentBuilder;
+import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
+import org.apache.cassandra.index.sai.memory.MemtableIndex;
+import org.apache.cassandra.index.sai.plan.Expression;
 import org.apache.cassandra.index.sai.plan.Plan;
 import org.assertj.core.api.Assertions;
 
@@ -106,6 +123,23 @@ public class BM25Test extends SAITester
         execute("DELETE FROM %s WHERE k=2");
         String select = "SELECT k FROM %s ORDER BY v BM25 OF 'apple' LIMIT 3";
         beforeAndAfterFlush(() -> assertRows(execute(select), row(1)));
+    }
+
+    @Test
+    public void testClusteringRestrictionWithoutIndex() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int, c int, v text, PRIMARY KEY (k, c))");
+        createAnalyzedIndex();
+        // the lower the clustering, the better the score
+        execute("INSERT INTO %s (k, c, v) VALUES (0, 0, 'apple apple apple')");
+        execute("INSERT INTO %s (k, c, v) VALUES (0, 1, 'apple apple pear')");
+        execute("INSERT INTO %s (k, c, v) VALUES (0, 2, 'apple pear pear')");
+        execute("INSERT INTO %s (k, c, v) VALUES (0, 3, 'apple pear pear pear')");
+
+        beforeAndAfterFlush(() -> {
+            assertRows(execute("SELECT c FROM %s WHERE k = 0 AND c >= 1 ORDER BY v BM25 OF 'apple' LIMIT 2"), row(1), row(2));
+            assertRows(execute("SELECT c FROM %s WHERE k = 0 AND c IN (3, 2) ORDER BY v BM25 OF 'apple' LIMIT 1"), row(2));
+        });
     }
 
     @Test
@@ -239,6 +273,23 @@ public class BM25Test extends SAITester
     }
 
     @Test
+    public void testRowDeletedAndWrittenAgain() throws Throwable
+    {
+        // the row deletion must not shadow the score the replica adds to the row
+        createTable("CREATE TABLE %s (k int, c int, v text, n int, PRIMARY KEY (k, c))");
+        createIndex("CREATE CUSTOM INDEX ON %s(n) USING 'org.apache.cassandra.index.sai.StorageAttachedIndex'");
+        createAnalyzedIndex();
+        execute("INSERT INTO %s (k, c, v, n) VALUES (1, 1, 'apple', 0)");
+        execute("DELETE FROM %s WHERE k = 2 AND c = 1");
+        execute("INSERT INTO %s (k, c, v, n) VALUES (2, 1, 'apple juice', 0)");
+
+        beforeAndAfterFlush(() -> {
+            assertRows(execute("SELECT k, c FROM %s ORDER BY v BM25 OF 'apple' LIMIT 3"), row(1, 1), row(2, 1));
+            assertRows(execute("SELECT k, c FROM %s WHERE n = 0 ORDER BY v BM25 OF 'apple' LIMIT 3"), row(1, 1), row(2, 1));
+        });
+    }
+
+    @Test
     public void testTwoIndexesAmbiguousPredicate() throws Throwable
     {
         createTable("CREATE TABLE %s (k int PRIMARY KEY, v text)");
@@ -348,6 +399,25 @@ public class BM25Test extends SAITester
         {
             var result = execute("SELECT k FROM %s WHERE v : 'apple' ORDER BY v BM25 OF 'apple' LIMIT 3");
             assertRows(result, row(1));
+        });
+    }
+
+    @Test
+    public void testInAllowed() throws Throwable
+    {
+        // IN should be allowed with BM25 on the same column, as the disjunction of its equalities is
+        createSimpleTable();
+
+        execute("INSERT INTO %s (k, v) VALUES (1, 'apple')");
+        execute("INSERT INTO %s (k, v) VALUES (2, 'apple apple')");
+        execute("INSERT INTO %s (k, v) VALUES (3, 'banana')");
+        execute("INSERT INTO %s (k, v) VALUES (4, 'cherry')");
+
+        beforeAndAfterFlush(() ->
+        {
+            Object[][] expected = getRows(execute("SELECT k FROM %s WHERE (v = 'apple' OR v = 'banana') ORDER BY v BM25 OF 'apple' LIMIT 3"));
+            assertRows(execute("SELECT k FROM %s WHERE v IN ('apple', 'banana') ORDER BY v BM25 OF 'apple' LIMIT 3"), expected);
+            assertRows(execute("SELECT k FROM %s WHERE v IN ? ORDER BY v BM25 OF 'apple' LIMIT 3", list("apple", "banana")), expected);
         });
     }
 
@@ -826,12 +896,18 @@ public class BM25Test extends SAITester
         createAnalyzedIndex("bodyset", true);
         createAnalyzedIndex("map_body", true);
 
-        // Improve message issue CNDB-13514
-        assertInvalidMessage("BM25 ordering on column bodyset requires an analyzed index",
+        assertInvalidMessage(String.format(StatementRestrictions.BM25_ORDERING_ON_COLLECTION_MESSAGE, "bodyset"),
                              "SELECT * FROM %s ORDER BY bodyset BM25 OF ? LIMIT 10");
+        assertInvalidMessage(String.format(StatementRestrictions.BM25_ORDERING_ON_COLLECTION_MESSAGE, "bodyset"),
+                             "SELECT * FROM %s ORDER BY bodyset BM25 OF 'climate' LIMIT 10");
+
+        assertInvalidMessage("Descending BM25 ordering is not supported",
+                             "SELECT * FROM %s ORDER BY body BM25 OF 'climate' DESC LIMIT 10");
+        assertInvalidMessage("Descending BM25 ordering is not supported",
+                             "SELECT * FROM %s ORDER BY body BM25 OF ? DESC LIMIT 10");
 
         // Discussion of message incosistency CNDB-13526
-        assertInvalidMessage("Ordering on non-clustering column requires each restricted column to be indexed except for fully-specified partition keys",
+        assertInvalidMessage(StatementRestrictions.NON_CLUSTER_ORDERING_REQUIRES_ALL_RESTRICTED_NON_PARTITION_KEY_COLUMNS_INDEXED_MESSAGE,
                              "SELECT * FROM %s WHERE map_body CONTAINS KEY 'Climate' ORDER BY body BM25 OF ? LIMIT 10");
     }
 
@@ -1082,8 +1158,8 @@ public class BM25Test extends SAITester
     public void testOrderByPartitionKey()
     {
         createTable("CREATE TABLE %s (k text PRIMARY KEY)");
-        assertInvalidMessage("Cannot create secondary index on the only partition key column k",
-                             "CREATE CUSTOM INDEX ON %s(k) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(k) USING 'StorageAttachedIndex' WITH OPTIONS = { 'index_analyzer': 'standard' }");
+        assertRejectsBM25OnNonRegularColumn("SELECT * FROM %s ORDER BY k BM25 OF 'orange' LIMIT 10", "partition key", "k");
     }
 
     @Test
@@ -1183,8 +1259,10 @@ public class BM25Test extends SAITester
         execute(insert, row4);
 
         assertRows(execute("SELECT * FROM %s WHERE l CONTAINS 'orange' LIMIT 10"), row1, row2, row3);
-        assertInvalidMessage("Invalid STRING constant (orange) for \"l\" of type list<text>",
+        assertInvalidMessage(String.format(StatementRestrictions.BM25_ORDERING_ON_COLLECTION_MESSAGE, "l"),
                              "SELECT * FROM %s ORDER BY l BM25 OF 'orange' LIMIT 10");
+        assertInvalidMessage(String.format(StatementRestrictions.BM25_ORDERING_ON_COLLECTION_MESSAGE, "l"),
+                             "SELECT * FROM %s ORDER BY l BM25 OF ? LIMIT 10");
     }
 
     @Test
@@ -1193,6 +1271,10 @@ public class BM25Test extends SAITester
         createTable("CREATE TABLE %s (k int PRIMARY KEY, l frozen<list<text>>)");
         assertInvalidMessage("Cannot use an analyzer on full(l) because it's a frozen collection.",
                              "CREATE CUSTOM INDEX ON %s(FULL(l)) USING 'StorageAttachedIndex' WITH OPTIONS = { 'index_analyzer': 'standard' }");
+        assertInvalidMessage(String.format(StatementRestrictions.BM25_ORDERING_ON_COLLECTION_MESSAGE, "l"),
+                             "SELECT * FROM %s ORDER BY l BM25 OF 'orange' LIMIT 10");
+        assertInvalidMessage(String.format(StatementRestrictions.BM25_ORDERING_ON_COLLECTION_MESSAGE, "l"),
+                             "SELECT * FROM %s ORDER BY l BM25 OF ? LIMIT 10");
     }
 
     @Test
@@ -1212,8 +1294,10 @@ public class BM25Test extends SAITester
         execute(insert, row4);
 
         assertRows(execute("SELECT * FROM %s WHERE s CONTAINS 'orange' LIMIT 10"), row1, row2, row3);
-        assertInvalidMessage("Invalid STRING constant (orange) for \"s\" of type set<text>",
+        assertInvalidMessage(String.format(StatementRestrictions.BM25_ORDERING_ON_COLLECTION_MESSAGE, "s"),
                              "SELECT * FROM %s ORDER BY s BM25 OF 'orange' LIMIT 10");
+        assertInvalidMessage(String.format(StatementRestrictions.BM25_ORDERING_ON_COLLECTION_MESSAGE, "s"),
+                             "SELECT * FROM %s ORDER BY s BM25 OF ? LIMIT 10");
     }
 
     @Test
@@ -1222,6 +1306,10 @@ public class BM25Test extends SAITester
         createTable("CREATE TABLE %s (k int PRIMARY KEY, s frozen<set<text>>)");
         assertInvalidMessage("Cannot use an analyzer on full(s) because it's a frozen collection.",
                              "CREATE CUSTOM INDEX ON %s(FULL(s)) USING 'StorageAttachedIndex' WITH OPTIONS = { 'index_analyzer': 'standard' }");
+        assertInvalidMessage(String.format(StatementRestrictions.BM25_ORDERING_ON_COLLECTION_MESSAGE, "s"),
+                             "SELECT * FROM %s ORDER BY s BM25 OF 'orange' LIMIT 10");
+        assertInvalidMessage(String.format(StatementRestrictions.BM25_ORDERING_ON_COLLECTION_MESSAGE, "s"),
+                             "SELECT * FROM %s ORDER BY s BM25 OF ? LIMIT 10");
     }
 
     @Test
@@ -1243,8 +1331,10 @@ public class BM25Test extends SAITester
 
         assertRows(execute("SELECT * FROM %s WHERE m CONTAINS KEY 'orange' LIMIT 10"), row1, row2, row3);
         assertRows(execute("SELECT * FROM %s WHERE m CONTAINS 'orange' LIMIT 10"), row2, row4, row3);
-        assertInvalidMessage("Invalid STRING constant (orange) for \"m\" of type map<text, text>",
+        assertInvalidMessage(String.format(StatementRestrictions.BM25_ORDERING_ON_COLLECTION_MESSAGE, "m"),
                              "SELECT * FROM %s ORDER BY m BM25 OF 'orange' LIMIT 10");
+        assertInvalidMessage(String.format(StatementRestrictions.BM25_ORDERING_ON_COLLECTION_MESSAGE, "m"),
+                             "SELECT * FROM %s ORDER BY m BM25 OF ? LIMIT 10");
     }
 
     @Test
@@ -1253,6 +1343,10 @@ public class BM25Test extends SAITester
         createTable("CREATE TABLE %s (k int PRIMARY KEY, m frozen<map<text, text>>)");
         assertInvalidMessage("Cannot use an analyzer on full(m) because it's a frozen collection.",
                              "CREATE CUSTOM INDEX ON %s(FULL(m)) USING 'StorageAttachedIndex' WITH OPTIONS = { 'index_analyzer': 'standard' }");
+        assertInvalidMessage(String.format(StatementRestrictions.BM25_ORDERING_ON_COLLECTION_MESSAGE, "m"),
+                             "SELECT * FROM %s ORDER BY m BM25 OF 'orange' LIMIT 10");
+        assertInvalidMessage(String.format(StatementRestrictions.BM25_ORDERING_ON_COLLECTION_MESSAGE, "m"),
+                             "SELECT * FROM %s ORDER BY m BM25 OF ? LIMIT 10");
     }
 
     @Test
@@ -1448,15 +1542,228 @@ public class BM25Test extends SAITester
         assertThatPlanFor("SELECT k FROM %s WHERE a < 500 AND b < 500 ORDER BY s BM25 OF '0' LIMIT 10", 10)
                 .uses(Plan.Bm25IndexScan.class);
 
-        // Intersection is better than BM25 but the individual intersected filters are not better;
-        // we use filter-then-sort including BM25 as a filter
-        assertThatPlanFor("SELECT k FROM %s WHERE a < 200 AND b < 200 ORDER BY s BM25 OF '0' LIMIT 10", 10)
-                .uses(Plan.NumericIndexScan.class, Plan.LiteralIndexScan.class);
+        // Intersection is better than BM25, while the individual intersected filters are not.
+        // Format JA scores less selective BM25 terms per segment against the candidate bitset,
+        // while older formats keep the BM25 term in the intersection.
+        if (testVersion.onOrAfter(Version.JA))
+            assertThatPlanFor("SELECT k FROM %s WHERE a < 200 AND b < 200 ORDER BY s BM25 OF '0' LIMIT 10", 10)
+                    .uses(Plan.NumericIndexScan.class);
+        else
+            assertThatPlanFor("SELECT k FROM %s WHERE a < 200 AND b < 200 ORDER BY s BM25 OF '0' LIMIT 10", 10)
+                    .uses(Plan.NumericIndexScan.class, Plan.LiteralIndexScan.class);
 
         // Intersection and its components are better than BM25;
         // we use filter-then-sort without including BM25 as a filter
         assertThatPlanFor("SELECT k FROM %s WHERE a < 1 AND b < 1 ORDER BY s BM25 OF '0' LIMIT 10", 1)
                 .uses(Plan.NumericIndexScan.class);
+    }
+
+    @Test
+    public void testMemtableDocumentFrequenciesWithUnevenShards()
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, s text)");
+        String index = createIndex("CREATE CUSTOM INDEX ON %s(s) USING 'StorageAttachedIndex' WITH OPTIONS = { 'index_analyzer': 'standard' }");
+
+        // apple is in 100 of the 400 rows of the first shard and in the 1500 rows of the third, banana in 50 rows of
+        // the first shard and in the 100 rows of the second
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        ShardBoundaries boundaries = cfs.localRangeSplits(AbstractShardedMemtable.getDefaultShardCount());
+        int[] shardRows = { 400, 100, 1500 };
+        int[] written = new int[shardRows.length];
+        int moreBananas = -1;
+        for (int k = 0; !Arrays.equals(written, shardRows); k++)
+        {
+            int shard = boundaries.getShardForKey(cfs.decorateKey(Int32Type.instance.decompose(k)));
+            if (shard >= shardRows.length || written[shard] == shardRows[shard])
+                continue;
+            int row = written[shard]++;
+            String s;
+            if (shard == 0 && row == 0)
+                s = "apple apple banana";
+            else if (shard == 0 && row == 1)
+            {
+                moreBananas = k;
+                s = "apple banana banana";
+            }
+            else if (shard == 0)
+                s = row < 100 ? "apple filler filler" : row < 148 ? "banana filler filler" : "filler filler filler";
+            else
+                s = shard == 1 ? "banana filler filler" : "apple filler filler";
+            execute("INSERT INTO %s (k, s) VALUES (?, ?)", k, s);
+        }
+
+        IndexContext context = getIndexContext(index);
+        MemtableIndex memtableIndex = context.getLiveMemtables().get(cfs.getCurrentMemtable());
+        assertEquals(1600, memtableIndex.estimateMatchingRowsCount(new Expression(context).add(Operator.ANALYZER_MATCHES, UTF8Type.instance.decompose("apple"))));
+        assertEquals(150, memtableIndex.estimateMatchingRowsCount(new Expression(context).add(Operator.ANALYZER_MATCHES, UTF8Type.instance.decompose("banana"))));
+
+        // banana is the rarer term
+        assertRows(execute("SELECT k FROM %s ORDER BY s BM25 OF 'apple banana' LIMIT 1"), row(moreBananas));
+        flush();
+        assertRows(execute("SELECT k FROM %s ORDER BY s BM25 OF 'apple banana' LIMIT 1"), row(moreBananas));
+    }
+
+    @Test
+    public void testDocumentFrequencyCountsAcrossPostingTypesAndSegments() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v text)");
+        String index = createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex' WITH OPTIONS = { 'index_analyzer': 'standard' }");
+
+        // Cover singleton (1), inline (10), external (> 255), and missing (0) posting lists.
+        execute("INSERT INTO %s (k, v) VALUES (?, ?)", 0, "unique inline external external");
+        for (int k = 1; k < 10; k++)
+            execute("INSERT INTO %s (k, v) VALUES (?, ?)", k, "inline external");
+        for (int k = 10; k < 300; k++)
+            execute("INSERT INTO %s (k, v) VALUES (?, ?)", k, "external filler");
+        for (int k = 300; k < 320; k++)
+            execute("INSERT INTO %s (k, v) VALUES (?, ?)", k, "filler other");
+        flush();
+
+        IndexContext context = getIndexContext(index);
+        AbstractBounds<PartitionPosition> fullRange = AbstractBounds.unbounded(getCurrentColumnFamilyStore().getPartitioner());
+        assertDocumentFrequencies(context, fullRange, 1, 10, 300);
+
+        String disjunctiveQuery = "SELECT k, score() FROM %s ORDER BY v BM25 OF 'unique inline external absent' LIMIT 10 WITH bm25_options = {'operator': 'OR'}";
+        String conjunctiveQuery = "SELECT k, score() FROM %s ORDER BY v BM25 OF 'unique inline external' LIMIT 10";
+        Object[][] singleSegmentDisjunctive = getRows(execute(disjunctiveQuery));
+        assertEquals(10, singleSegmentDisjunctive.length);
+        assertEquals(0, singleSegmentDisjunctive[0][0]);
+        Object[][] singleSegmentConjunctive = getRows(execute(conjunctiveQuery));
+        assertEquals(1, singleSegmentConjunctive.length);
+        assertEquals(0, singleSegmentConjunctive[0][0]);
+        assertRows(execute("SELECT k FROM %s ORDER BY v BM25 OF 'unique absent' LIMIT 10"));
+
+        long original = SegmentBuilder.updateLastValidSegmentRowId(80);
+        try
+        {
+            compact();
+        }
+        finally
+        {
+            SegmentBuilder.updateLastValidSegmentRowId(original);
+        }
+
+        SSTableIndex multiSegmentIndex = context.getView().getIndexes().iterator().next();
+        assertThat(multiSegmentIndex.getSegments().size()).isGreaterThan(1);
+        assertDocumentFrequencies(context, fullRange, 1, 10, 300);
+
+        // Restricted range covering only the first segment must count only that segment.
+        Segment firstSegment = multiSegmentIndex.getSegments().get(0);
+        AbstractBounds<PartitionPosition> firstSegmentRange = new Bounds<>(firstSegment.metadata.minKey.token().minKeyBound(),
+                                                                           firstSegment.metadata.maxKey.token().maxKeyBound());
+        Expression externalExpr = new Expression(context).add(Operator.ANALYZER_MATCHES, UTF8Type.instance.decompose("external"));
+        QueryContext rangeCtx = new QueryContext();
+        long firstSegmentCount = multiSegmentIndex.getMatchingRowsCount(externalExpr, firstSegmentRange, rangeCtx);
+        try (KeyRangeIterator it = multiSegmentIndex.search(externalExpr, firstSegmentRange, new QueryContext(), false))
+        {
+            assertEquals(it.getMaxKeys(), firstSegmentCount);
+        }
+        assertEquals(1, rangeCtx.snapshot().sstablesHit);
+        assertEquals(1, rangeCtx.snapshot().segmentsHit);
+
+        if (testVersion.onOrAfter(Version.ED))
+        {
+            assertRows(execute(disjunctiveQuery), singleSegmentDisjunctive);
+            assertRows(execute(conjunctiveQuery), singleSegmentConjunctive);
+        }
+        else
+        {
+            assertEquals(0, getRows(execute(disjunctiveQuery))[0][0]);
+            assertEquals(0, getRows(execute(conjunctiveQuery))[0][0]);
+        }
+        assertRows(execute("SELECT k FROM %s ORDER BY v BM25 OF 'unique absent' LIMIT 10"));
+    }
+
+    private void assertDocumentFrequencies(IndexContext context, AbstractBounds<PartitionPosition> keyRange,
+                                           long expectedUnique, long expectedInline, long expectedExternal) throws Throwable
+    {
+        String[] terms = { "unique", "inline", "external", "absent" };
+        long[] expected = { expectedUnique, expectedInline, expectedExternal, 0L };
+        for (int i = 0; i < terms.length; i++)
+        {
+            Expression expr = new Expression(context).add(Operator.ANALYZER_MATCHES, UTF8Type.instance.decompose(terms[i]));
+            long actual = 0L;
+            long fromSearch = 0L;
+            for (SSTableIndex index : context.getView().getIndexes())
+            {
+                QueryContext countCtx = new QueryContext();
+                actual += index.getMatchingRowsCount(expr, keyRange, countCtx);
+                assertEquals(1, countCtx.snapshot().sstablesHit);
+                assertEquals(index.getSegments().size(), countCtx.snapshot().segmentsHit);
+                if (testVersion == Version.JA)
+                    assertEquals("JA count lookup should not decode postings for term " + terms[i], 0L, countCtx.snapshot().triePostingsDecodes);
+                try (KeyRangeIterator it = index.search(expr, keyRange, new QueryContext(), false))
+                {
+                    fromSearch += it.getMaxKeys();
+                }
+            }
+            assertEquals("Unexpected count for term " + terms[i], expected[i], actual);
+            assertEquals("Count mismatch vs search for term " + terms[i], fromSearch, actual);
+        }
+    }
+
+    @Test
+    public void testDeterministicScoreTieBreaking() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, category int, body text, PRIMARY KEY (pk, ck))");
+        createAnalyzedIndex("body", true);
+        createIndex("CREATE CUSTOM INDEX ON %s(category) USING 'StorageAttachedIndex'");
+        disableCompaction();
+
+        IPartitioner partitioner = getCurrentColumnFamilyStore().getPartitioner();
+        List<Integer> orderedPks = new ArrayList<>();
+        for (int pk = 0; pk < 12; pk++)
+            orderedPks.add(pk);
+        orderedPks.sort(Comparator.comparing((Integer pk) -> partitioner.decorateKey(Int32Type.instance.decompose(pk))));
+
+        // Spread identical-score rows across three flushed SSTables and the live memtable so that ties
+        // span both partitions and clusterings across every source.
+        for (int bucket = 0; bucket < 4; bucket++)
+        {
+            for (int i = 0; i < orderedPks.size(); i++)
+            {
+                int pk = orderedPks.get(i);
+                int category = i % 2;
+                for (int ck = 0; ck < 3; ck++)
+                {
+                    if ((i + ck) % 4 == bucket)
+                        execute("INSERT INTO %s (pk, ck, category, body) VALUES (?, ?, ?, ?)", pk, ck, category, "alpha beta");
+                }
+            }
+            if (bucket < 3)
+                flush();
+        }
+
+        List<Object[]> allExpected = new ArrayList<>();
+        List<Object[]> categoryZeroExpected = new ArrayList<>();
+        List<Object[]> perPartitionExpected = new ArrayList<>();
+        for (int i = 0; i < orderedPks.size(); i++)
+        {
+            int pk = orderedPks.get(i);
+            perPartitionExpected.add(row(pk, 0));
+            for (int ck = 0; ck < 3; ck++)
+            {
+                allExpected.add(row(pk, ck));
+                if (i % 2 == 0)
+                    categoryZeroExpected.add(row(pk, ck));
+            }
+        }
+
+        runThenFlushThenCompact(() -> {
+            assertRows(execute("SELECT pk, ck FROM %s ORDER BY body BM25 OF 'alpha' LIMIT 5"),
+                       allExpected.subList(0, 5).toArray(new Object[0][]));
+            assertRows(execute("SELECT pk, ck FROM %s ORDER BY body BM25 OF 'alpha' LIMIT 10"),
+                       allExpected.subList(0, 10).toArray(new Object[0][]));
+            assertRows(execute("SELECT pk, ck FROM %s ORDER BY body BM25 OF 'alpha beta' LIMIT 7"),
+                       allExpected.subList(0, 7).toArray(new Object[0][]));
+            for (String plan : new String[]{ "", FILTER_THEN_SORT, SORT_THEN_FILTER })
+            {
+                assertRows(execute("SELECT pk, ck FROM %s WHERE category = 0 ORDER BY body BM25 OF 'alpha' LIMIT 5" + plan),
+                           categoryZeroExpected.subList(0, 5).toArray(new Object[0][]));
+            }
+            assertRows(execute("SELECT pk, ck FROM %s ORDER BY body BM25 OF 'alpha' PER PARTITION LIMIT 1 LIMIT 5"),
+                       perPartitionExpected.subList(0, 5).toArray(new Object[0][]));
+        });
     }
 
     private void assertCannotBeRestrictedByClustering(String query, String column)

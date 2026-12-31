@@ -111,7 +111,7 @@ public class VectorInvalidQueryTest extends SAITester
         createIndex("CREATE CUSTOM INDEX ON %s(val1) USING 'StorageAttachedIndex'");
         createIndex("CREATE CUSTOM INDEX ON %s(val2) USING 'StorageAttachedIndex'");
 
-        assertInvalidMessage("Cannot specify more than one ordering column when using SAI indexes",
+        assertInvalidMessage(StatementRestrictions.SCORED_ORDERING_WITH_OTHER_COLUMNS_MESSAGE,
                              "SELECT * FROM %s ORDER BY val1 ann of [2.5, 3.5, 4.5], val2 ann of [2.1, 3.2, 4.0] LIMIT 2");
     }
 
@@ -131,7 +131,7 @@ public class VectorInvalidQueryTest extends SAITester
         createTable("CREATE TABLE %s (pk int, ck int, val vector<float, 3>, PRIMARY KEY(pk, ck))");
         createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex'");
 
-        assertInvalidMessage("Cannot combine clustering column ordering with non-clustering column ordering",
+        assertInvalidMessage(StatementRestrictions.SCORED_ORDERING_WITH_OTHER_COLUMNS_MESSAGE,
                              "SELECT * FROM %s ORDER BY val ann of [2.5, 3.5, 4.5], ck ASC LIMIT 2");
     }
 

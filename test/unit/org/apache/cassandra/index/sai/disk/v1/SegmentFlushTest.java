@@ -20,7 +20,6 @@ package org.apache.cassandra.index.sai.disk.v1;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
-import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
@@ -41,9 +40,12 @@ import org.apache.cassandra.cql3.statements.schema.IndexTarget;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ClusteringComparator;
 import org.apache.cassandra.db.DecoratedKey;
+import org.apache.cassandra.db.marshal.PointType;
+import org.apache.cassandra.db.marshal.SetType;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.rows.BTreeRow;
 import org.apache.cassandra.db.rows.BufferCell;
+import org.apache.cassandra.db.rows.CellPath;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.SAITester;
@@ -54,6 +56,9 @@ import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
 import org.apache.cassandra.index.sai.disk.format.IndexComponents;
 import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
 import org.apache.cassandra.index.sai.disk.format.Version;
+import org.apache.cassandra.index.sai.disk.v10.V10OnDiskFormat;
+import org.apache.cassandra.index.sai.disk.v10.dict.V10DictionaryReader;
+import org.apache.cassandra.index.sai.utils.NamedMemoryLimiter;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.index.sai.utils.SAICodecUtils;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
@@ -65,6 +70,7 @@ import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.MockSchema;
 import org.apache.cassandra.schema.TableId;
+import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 
 import static org.apache.cassandra.Util.dk;
@@ -72,6 +78,7 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
+import static org.junit.Assume.assumeTrue;
 
 //TODO This test needs rethinking because we always now end up with a single segment after a flush
 // and we are not restricted to Integer.MAX_VALUE in the segments
@@ -133,13 +140,112 @@ public class SegmentFlushTest
     {
         // not exceeds max rowId per segment
         testFlushBetweenRowIds(0, SegmentBuilder.LAST_VALID_SEGMENT_ROW_ID, 1);
-        testFlushBetweenRowIds(Long.MAX_VALUE - SegmentBuilder.LAST_VALID_SEGMENT_ROW_ID, Long.MAX_VALUE - 1, 1);
+        // the versions with document lengths write one for each row id of the segment: once with the real maximum is enough
+        int maxSegmentRowId = 1000;
+        SegmentBuilder.updateLastValidSegmentRowId(maxSegmentRowId);
+        testFlushBetweenRowIds(Long.MAX_VALUE - maxSegmentRowId - 1, Long.MAX_VALUE - 1, 1);
+    }
+
+    /**
+     * The memory limit is exceeded after each element of a collection, so its row is in several segments.
+     */
+    @Test
+    public void testFlushBetweenElementsOfRow() throws Exception
+    {
+        File tmpDir = new File(Files.createTempDirectory("SegmentFlushTest"));
+        try
+        {
+            testFlushBetweenElementsOfRow(tmpDir);
+        }
+        finally
+        {
+            tmpDir.deleteRecursive();
+        }
+    }
+
+    private void testFlushBetweenElementsOfRow(File tmpDir) throws Exception
+    {
+        IndexDescriptor indexDescriptor = IndexDescriptor.empty(new Descriptor(tmpDir, "ks", "cf", new SequenceBasedSSTableId(1)));
+        ColumnMetadata column = ColumnMetadata.regularColumn("sai", "internal", "column", SetType.getInstance(UTF8Type.instance, true));
+        IndexContext indexContext = new IndexContext("ks",
+                                                     "cf",
+                                                     TableId.generate(),
+                                                     UTF8Type.instance,
+                                                     new ClusteringComparator(),
+                                                     column,
+                                                     IndexTarget.Type.VALUES,
+                                                     IndexMetadata.fromSchemaMetadata("index_name", IndexMetadata.Kind.CUSTOM, null),
+                                                     MockSchema.newCFS("ks"));
+        IndexComponents.ForWrite components = indexDescriptor.newPerIndexComponentsForWrite(indexContext);
+        SSTableIndexWriter writer = new SSTableIndexWriter(components, new NamedMemoryLimiter(0, "SegmentFlushTest"), () -> false, () -> false, 1);
+
+        Row.Builder builder = BTreeRow.sortedBuilder();
+        builder.newRow(Clustering.EMPTY);
+        for (String element : Arrays.asList("a", "b", "c"))
+            builder.addCell(BufferCell.live(column, 0, ByteBufferUtil.EMPTY_BYTE_BUFFER, CellPath.create(UTF8Type.instance.decompose(element))));
+        writer.addRow(SAITester.TEST_FACTORY.create(dk("1"), Clustering.EMPTY), builder.build(), 0);
+        writer.complete(Stopwatch.createStarted());
+
+        List<SegmentMetadata> segmentMetadatas = SegmentMetadata.loadForTesting(MetadataSource.loadMetadata(components), indexContext);
+        assertEquals(3, segmentMetadatas.size());
+        for (SegmentMetadata segmentMetadata : segmentMetadatas)
+            assertEquals(1, segmentMetadata.numRows);
+    }
+
+    @Test
+    public void testSegmentStartsAtFirstPlaceOnTheEarth() throws Exception
+    {
+        assumeTrue(version.onOrAfter(Version.JA));
+        File tmpDir = new File(Files.createTempDirectory("SegmentFlushTest"));
+        try
+        {
+            IndexDescriptor indexDescriptor = IndexDescriptor.empty(new Descriptor(tmpDir, "ks", "cf", new SequenceBasedSSTableId(1)));
+            ColumnMetadata column = ColumnMetadata.regularColumn("sai", "internal", "column", PointType.instance);
+            IndexContext indexContext = new IndexContext("ks",
+                                                         "cf",
+                                                         TableId.generate(),
+                                                         UTF8Type.instance,
+                                                         new ClusteringComparator(),
+                                                         column,
+                                                         IndexTarget.Type.SIMPLE,
+                                                         IndexMetadata.fromSchemaMetadata("index_name", IndexMetadata.Kind.CUSTOM, null),
+                                                         MockSchema.newCFS("ks"));
+            IndexComponents.ForWrite components = indexDescriptor.newPerIndexComponentsForWrite(indexContext);
+            SSTableIndexWriter writer = new SSTableIndexWriter(components, V1OnDiskFormat.SEGMENT_BUILD_MEMORY_LIMITER, () -> false, () -> false, 2);
+
+            List<DecoratedKey> keys = Arrays.asList(dk("1"), dk("2"));
+            Collections.sort(keys);
+            writer.addRow(SAITester.TEST_FACTORY.create(keys.get(0), Clustering.EMPTY), createRow(column, PointType.instance.fromString("POINT(0 95)")), 0);
+            writer.addRow(SAITester.TEST_FACTORY.create(keys.get(1), Clustering.EMPTY), createRow(column, PointType.instance.fromString("POINT(1 2)")), Integer.MAX_VALUE);
+            writer.complete(Stopwatch.createStarted());
+
+            List<SegmentMetadata> segments = SegmentMetadata.loadForTesting(MetadataSource.loadMetadata(components), indexContext);
+            assertEquals(1, segments.size());
+            assertEquals(Integer.MAX_VALUE, segments.get(0).segmentRowIdOffset);
+            assertEquals(1, segments.get(0).numRows);
+        }
+        finally
+        {
+            tmpDir.deleteRecursive();
+        }
     }
 
     private void testFlushBetweenRowIds(long sstableRowId1, long sstableRowId2, int segments) throws Exception
     {
-        Path tmpDir = Files.createTempDirectory("SegmentFlushTest");
-        IndexDescriptor indexDescriptor = IndexDescriptor.empty(new Descriptor(new File(tmpDir.toFile()), "ks", "cf", new SequenceBasedSSTableId(1)));
+        File tmpDir = new File(Files.createTempDirectory("SegmentFlushTest"));
+        try
+        {
+            testFlushBetweenRowIds(tmpDir, sstableRowId1, sstableRowId2, segments);
+        }
+        finally
+        {
+            tmpDir.deleteRecursive();
+        }
+    }
+
+    private void testFlushBetweenRowIds(File tmpDir, long sstableRowId1, long sstableRowId2, int segments) throws Exception
+    {
+        IndexDescriptor indexDescriptor = IndexDescriptor.empty(new Descriptor(tmpDir, "ks", "cf", new SequenceBasedSSTableId(1)));
 
         ColumnMetadata column = ColumnMetadata.regularColumn("sai", "internal", "column", UTF8Type.instance);
         IndexMetadata config = IndexMetadata.fromSchemaMetadata("index_name", IndexMetadata.Kind.CUSTOM, null);
@@ -219,6 +325,19 @@ public class SegmentFlushTest
 
     private void verifyStringIndex(IndexComponents.ForRead components, SegmentMetadata segmentMetadata) throws IOException
     {
+        if (version.onOrAfter(Version.JA))
+        {
+            try (PerIndexFiles indexFiles = new PerIndexFiles(components);
+                 V10DictionaryReader reader = V10OnDiskFormat.openDictionaryReader(components.context(), indexFiles, segmentMetadata))
+            {
+                verifyTermPostings(reader, minTerm, minSegmentRowId);
+                if (numRowsPerSegment > 1)
+                    verifyTermPostings(reader, maxTerm, maxSegmentRowId);
+                assertEquals(numRowsPerSegment, reader.meta().termCount);
+            }
+            return;
+        }
+
         FileHandle termsData = components.get(IndexComponentType.TERMS_DATA).createFileHandle();
         FileHandle postingLists = components.get(IndexComponentType.POSTING_LISTS).createFileHandle();
 
@@ -236,26 +355,39 @@ public class SegmentFlushTest
             assertEquals(minTerm, iterator.getMinTerm());
             assertEquals(maxTerm, iterator.getMaxTerm());
 
-            verifyTermPostings(iterator, minTerm, minSegmentRowId, minSegmentRowId);
+            verifyTermPostings(iterator, minTerm, minSegmentRowId);
 
             if (numRowsPerSegment > 1)
             {
-                verifyTermPostings(iterator, maxTerm, maxSegmentRowId, maxSegmentRowId);
+                verifyTermPostings(iterator, maxTerm, maxSegmentRowId);
             }
 
             assertFalse(iterator.hasNext());
         }
     }
 
-    private void verifyTermPostings(TermsIterator iterator, ByteBuffer expectedTerm, int minSegmentRowId, int maxSegmentRowId) throws IOException
+    private static void verifyTermPostings(V10DictionaryReader reader, ByteBuffer expectedTerm, int expectedRowId) throws IOException
+    {
+        byte[] term = ByteBufferUtil.getArray(expectedTerm);
+        try (PostingList postings = reader.exactMatch(term, 0, term.length, false, null))
+        {
+            assertEquals(1, postings.size());
+            assertEquals(expectedRowId, postings.nextPosting());
+            assertEquals(PostingList.END_OF_STREAM, postings.nextPosting());
+        }
+    }
+
+    private void verifyTermPostings(TermsIterator iterator, ByteBuffer expectedTerm, int expectedRowId) throws IOException
     {
         ByteComparable term = iterator.next();
-        PostingList postings = iterator.postings();
-
-        assertEquals(0, ByteComparable.compare(term,
-                                               ByteComparable.preencoded(TypeUtil.BYTE_COMPARABLE_VERSION, expectedTerm),
-                                               TypeUtil.BYTE_COMPARABLE_VERSION));
-        assertEquals(minSegmentRowId == maxSegmentRowId ? 1 : 2, postings.size());
+        ByteComparable.Version termsVersion = TypeUtil.byteComparableVersionForTermsData(version);
+        assertEquals(0, ByteComparable.compare(term, ByteComparable.preencoded(termsVersion, expectedTerm), termsVersion));
+        try (PostingList postings = iterator.postings())
+        {
+            assertEquals(1, postings.size());
+            assertEquals(expectedRowId, postings.nextPosting());
+            assertEquals(PostingList.END_OF_STREAM, postings.nextPosting());
+        }
     }
 
     private void verifySegmentMetadata(SegmentMetadata segmentMetadata)

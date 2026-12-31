@@ -127,10 +127,10 @@ public class HintsDescriptorTest
     {
         String errorMsg = "Please update the current Hints messaging version to match the current messaging version";
         int messageVersion = HintsDescriptor.messagingVersion(HintsDescriptor.CURRENT_VERSION);
-        assertEquals(errorMsg, messageVersion, MessagingService.current_version);
+        assertEquals(errorMsg, messageVersion, MessagingService.serializationVersion(MessagingService.current_version));
 
         HintsDescriptor descriptor = new HintsDescriptor(UUID.randomUUID(), HintsDescriptor.CURRENT_VERSION, System.currentTimeMillis(), ImmutableMap.of());
-        assertEquals(errorMsg, descriptor.messagingVersion(), MessagingService.current_version);
+        assertEquals(errorMsg, descriptor.messagingVersion(), MessagingService.serializationVersion(MessagingService.current_version));
     }
 
     @Test
@@ -236,7 +236,7 @@ public class HintsDescriptorTest
                 case NONE:
                     // These modes should use current_version
                     assertEquals("Mode " + mode + " should use current_version for hints storage",
-                                 MessagingService.current_version, expectedVersion);
+                                 MessagingService.serializationVersion(MessagingService.current_version), expectedVersion);
                     break;
                 default:
                     throw new AssertionError("Undefined hints storage version behaviour for mode " + mode);
@@ -265,7 +265,8 @@ public class HintsDescriptorTest
             MessagingService.VERSION_DS_10,
             MessagingService.VERSION_DS_11,
             MessagingService.VERSION_DS_12,
-            MessagingService.VERSION_DS_20
+            MessagingService.VERSION_DS_20,
+            MessagingService.VERSION_DS_24
         };
 
         for (int msgVersion : messagingVersions)

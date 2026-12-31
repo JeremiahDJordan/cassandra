@@ -656,7 +656,7 @@ public class SelectOrderByTest extends CQLTester
         assertInvalidMessage("Ordering on non-clustering column d requires the column to be indexed",
                              "SELECT * FROM %s WHERE a=? ORDER BY d DESC", 0);
 
-        assertInvalidMessage("Cannot combine clustering column ordering with non-clustering column ordering",
+        assertInvalidMessage("Ordering by several columns requires the first one, b, to be a regular column with a non-analyzed SAI index",
                              "SELECT * FROM %s WHERE a=? ORDER BY b ASC, c ASC, d ASC", 0);
 
         String errorMsg = "Ordering by clustered columns must follow the declared order in the PRIMARY KEY";

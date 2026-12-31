@@ -26,7 +26,6 @@ import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.disk.format.Version;
-import org.apache.cassandra.index.sai.disk.v1.V1OnDiskFormat;
 
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
@@ -76,8 +75,9 @@ public class IndexGroupMetricsTest extends AbstractMetricsTest
         String v2IndexName = createIndex(String.format(CREATE_INDEX_TEMPLATE, "v2"));
         IndexContext v2IndexContext = createIndexContext(v2IndexName, UTF8Type.instance);
 
-        // same number of sstables, but more string index files.
-        int stringIndexOpenFileCount = sstables * V1OnDiskFormat.instance.openFilesPerIndex(v2IndexContext);
+        // same number of sstables, but more string index files (JA adds PAGE_CHECKSUMS: 3 vs 2).
+        int expectedPerStringIndex = Version.current(KEYSPACE).onOrAfter(Version.JA) ? 3 : 2;
+        int stringIndexOpenFileCount = sstables * expectedPerStringIndex;
         assertEquals(indexopenFileCountWithOnlyNumeric, getOpenIndexFiles() - stringIndexOpenFileCount);
 
         // Index Group disk usage doesn't change with more indexes

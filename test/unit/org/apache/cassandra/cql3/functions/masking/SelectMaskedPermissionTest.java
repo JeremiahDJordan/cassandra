@@ -25,6 +25,8 @@ import org.junit.Test;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
+import org.apache.cassandra.index.sai.SAIUtil;
+import org.apache.cassandra.index.sai.disk.format.Version;
 import org.awaitility.core.ThrowingRunnable;
 
 import static java.lang.String.format;
@@ -109,6 +111,9 @@ public class SelectMaskedPermissionTest extends CQLTester
             assertAuthorizedQuery("SELECT * FROM %s WHERE s = 7 ALLOW FILTERING", maskedRow);
             assertUnauthorizedQuery("SELECT * FROM %s WHERE k = 7", "[k]");
             assertUnauthorizedQuery("SELECT * FROM %s WHERE k >= 7 ALLOW FILTERING", "[k]");
+            assertUnauthorizedQuery("SELECT * FROM %s WHERE k = 7 OR k = 8 ALLOW FILTERING", "[k]");
+            assertUnauthorizedQuery("SELECT * FROM %s WHERE k = 8 OR v = 7 ALLOW FILTERING", "[k]");
+            assertUnauthorizedQuery("SELECT * FROM %s WHERE v = 8 OR (k = 7 AND v = 7) ALLOW FILTERING", "[k]");
             assertUnauthorizedQuery("SELECT * FROM %s WHERE k = 7 AND c = 7", "[k]");
             assertUnauthorizedQuery("SELECT * FROM %s WHERE k = 7 AND v = 7 ALLOW FILTERING", "[k]");
             assertUnauthorizedQuery("SELECT * FROM %s WHERE token(k) = token(7)", "[k]");
@@ -125,6 +130,9 @@ public class SelectMaskedPermissionTest extends CQLTester
             assertAuthorizedQuery("SELECT * FROM %s WHERE s = 7 ALLOW FILTERING", maskedRow);
             assertAuthorizedQuery("SELECT * FROM %s WHERE k = 7", maskedRow);
             assertAuthorizedQuery("SELECT * FROM %s WHERE k >= 7 ALLOW FILTERING", maskedRow);
+            assertAuthorizedQuery("SELECT * FROM %s WHERE k = 7 OR k = 8 ALLOW FILTERING", maskedRow);
+            assertAuthorizedQuery("SELECT * FROM %s WHERE k = 8 OR v = 7 ALLOW FILTERING", maskedRow);
+            assertAuthorizedQuery("SELECT * FROM %s WHERE v = 8 OR (k = 7 AND v = 7) ALLOW FILTERING", maskedRow);
             assertAuthorizedQuery("SELECT * FROM %s WHERE k = 7 AND c = 7", maskedRow);
             assertAuthorizedQuery("SELECT * FROM %s WHERE k = 7 AND v = 7 ALLOW FILTERING", maskedRow);
             assertAuthorizedQuery("SELECT * FROM %s WHERE token(k) = token(7)", maskedRow);
@@ -141,6 +149,9 @@ public class SelectMaskedPermissionTest extends CQLTester
             assertAuthorizedQuery("SELECT * FROM %s WHERE s = 7 ALLOW FILTERING", CLEAR_ROW);
             assertAuthorizedQuery("SELECT * FROM %s WHERE k = 7", CLEAR_ROW);
             assertAuthorizedQuery("SELECT * FROM %s WHERE k >= 7 ALLOW FILTERING", CLEAR_ROW);
+            assertAuthorizedQuery("SELECT * FROM %s WHERE k = 7 OR k = 8 ALLOW FILTERING", CLEAR_ROW);
+            assertAuthorizedQuery("SELECT * FROM %s WHERE k = 8 OR v = 7 ALLOW FILTERING", CLEAR_ROW);
+            assertAuthorizedQuery("SELECT * FROM %s WHERE v = 8 OR (k = 7 AND v = 7) ALLOW FILTERING", CLEAR_ROW);
             assertAuthorizedQuery("SELECT * FROM %s WHERE k = 7 AND c = 7", CLEAR_ROW);
             assertAuthorizedQuery("SELECT * FROM %s WHERE k = 7 AND v = 7 ALLOW FILTERING", CLEAR_ROW);
             assertAuthorizedQuery("SELECT * FROM %s WHERE token(k) = token(7)", CLEAR_ROW);
@@ -344,6 +355,141 @@ public class SelectMaskedPermissionTest extends CQLTester
             assertAuthorizedQuery("SELECT * FROM %s WHERE s = 7 ALLOW FILTERING", CLEAR_ROW);
             assertAuthorizedQuery("SELECT * FROM %s WHERE v = 7 ALLOW FILTERING", CLEAR_ROW);
         });
+    }
+
+    /**
+     * The order of the rows tells the order of the clear values of every ordering column, not only of the first one.
+     */
+    @Test
+    public void testMultiColumnOrdering() throws Throwable
+    {
+        createIndex("CREATE INDEX ON %s (v) USING 'sai'");
+        executeNet("INSERT INTO %s(k, c, s, v) VALUES (7, 8, 7, 7)");
+        String select = "SELECT k, c, s FROM %s ORDER BY v, ";
+        for (String column : new String[]{ "k", "c", "s", "b" })
+        {
+            if (column.equals("b"))
+            {
+                alterTable("ALTER TABLE %s ADD b int");
+                executeNet("INSERT INTO %s(k, c, b) VALUES (7, 7, 1)");
+            }
+            alterTable("ALTER TABLE %s ALTER " + column + " MASKED WITH DEFAULT");
+            String query = select + (column.equals("c") ? "c DESC" : column + ", c DESC") + " LIMIT 5";
+            boolean tied = !column.equals("b"); // only one of the rows has a value for b
+            int first = tied ? 8 : 7;
+            int second = tied ? 7 : 8;
+            Object[][] clear = { row(7, first, 7), row(7, second, 7) };
+            Object[][] masked = { maskedRow(column, first), maskedRow(column, second) };
+
+            // the masked column isn't selected
+            String unselected = query.replace("k, c, s FROM", "v FROM");
+
+            assertWithUser(() -> {
+                assertUnauthorizedQuery(query, '[' + column + ']');
+                assertUnauthorizedQuery(unselected, '[' + column + ']');
+                assertAuthorizedQuery("SELECT v FROM %s ORDER BY v LIMIT 5", row(7), row(7));
+            });
+
+            executeNet(format("GRANT SELECT_MASKED ON ALL KEYSPACES TO %s", USER));
+            assertWithUser(() -> {
+                assertAuthorizedQuery(query, masked);
+                assertAuthorizedQuery(unselected, row(7), row(7));
+            });
+
+            executeNet(format("REVOKE SELECT_MASKED ON ALL KEYSPACES FROM %s", USER));
+            executeNet(format("GRANT UNMASK ON ALL KEYSPACES TO %s", USER));
+            assertWithUser(() -> assertAuthorizedQuery(query, clear));
+
+            executeNet(format("REVOKE UNMASK ON ALL KEYSPACES FROM %s", USER));
+            alterTable("ALTER TABLE %s ALTER " + column + " DROP MASKED");
+        }
+    }
+
+    private static Object[] maskedRow(String column, int c)
+    {
+        return row(column.equals("k") ? 0 : 7, column.equals("c") ? 0 : c, column.equals("s") ? 0 : 7);
+    }
+
+    /**
+     * The buckets of a facet have the clear values, so SELECT_MASKED isn't enough.
+     */
+    @Test
+    public void testFacets() throws Throwable
+    {
+        alterTable("ALTER TABLE %s ALTER v MASKED WITH DEFAULT");
+        executeNet(format("GRANT SELECT_MASKED ON ALL KEYSPACES TO %s", USER));
+        assertWithUser(() -> {
+            assertAuthorizedQuery("SELECT FACET(c) FROM %s", row("c", "7", 1L));
+            for (String facet : new String[]{ "v", "v RANGES (> 1)", "QUERIES (v = 7)" })
+                assertInvalidMessageNet(format("User %s has no UNMASK permission on table %s.%s, cannot count masked column v in a facet",
+                                               USER, KEYSPACE, currentTable()), "SELECT FACET(" + facet + ") FROM %s");
+            // the selected columns aren't masked
+            assertInvalidMessageNet(format("User %s has no UNMASK permission on table %s.%s, cannot count masked column v in a facet",
+                                           USER, KEYSPACE, currentTable()), "SELECT k, c FROM %s FACET BY v");
+        });
+
+        executeNet(format("GRANT UNMASK ON ALL KEYSPACES TO %s", USER));
+        assertWithUser(() -> assertAuthorizedQuery("SELECT FACET(v) FROM %s", row("v", "7", 1L)));
+    }
+
+    /**
+     * The scores of a value for a few queries give the value, so selecting them needs UNMASK.
+     */
+    @Test
+    public void testScoreOfMaskedColumn() throws Throwable
+    {
+        testScoreOfMaskedColumn("vector<float, 2>", "{'similarity_function': 'euclidean'}", "[1, 1]", "ANN OF [1, 0]");
+        testScoreOfMaskedColumn("text", "{'index_analyzer': 'standard'}", "'red'", "BM25 OF 'red'");
+    }
+
+    @Test
+    public void testScoreOfMaskedSecondaryColumnInMultiColumnBM25() throws Throwable
+    {
+        SAIUtil.setCurrentVersion(Version.ED);
+        try
+        {
+            createTable("CREATE TABLE %s (k int, c int, s int static, v text, body text, PRIMARY KEY (k, c)) WITH allow_multi_column_bm25 = true");
+            createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+            createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+            executeNet("INSERT INTO %s(k, c, v, body) VALUES (7, 7, 'plain', 'red')");
+            alterTable("ALTER TABLE %s ALTER body MASKED WITH DEFAULT");
+            String select = " FROM %s ORDER BY (v ^ 2.0, body) BM25 OF 'red' LIMIT 1";
+
+            executeNet(format("GRANT SELECT_MASKED ON ALL KEYSPACES TO %s", USER));
+            assertWithUser(() -> {
+                assertAuthorizedQuery("SELECT k" + select, row(7));
+                assertInvalidMessageNet(format("User %s has no UNMASK permission on table %s.%s, cannot select the score of masked column body",
+                                               USER, KEYSPACE, currentTable()), "SELECT k, score()" + select);
+            });
+
+            executeNet(format("GRANT UNMASK ON ALL KEYSPACES TO %s", USER));
+            assertWithUser(() -> assertRowCountNet(executeNet("SELECT k, score()" + select), 1));
+            executeNet(format("REVOKE UNMASK, SELECT_MASKED ON ALL KEYSPACES FROM %s", USER));
+        }
+        finally
+        {
+            SAIUtil.resetCurrentVersion();
+        }
+    }
+
+    private void testScoreOfMaskedColumn(String type, String indexOptions, String value, String order) throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int, c int, s int static, v " + type + ", PRIMARY KEY (k, c))");
+        createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex' WITH OPTIONS = " + indexOptions);
+        executeNet("INSERT INTO %s(k, c, v) VALUES (7, 7, " + value + ')');
+        alterTable("ALTER TABLE %s ALTER v MASKED WITH DEFAULT");
+        String select = " FROM %s ORDER BY v " + order + " LIMIT 1";
+
+        executeNet(format("GRANT SELECT_MASKED ON ALL KEYSPACES TO %s", USER));
+        assertWithUser(() -> {
+            assertAuthorizedQuery("SELECT k" + select, row(7));
+            assertInvalidMessageNet(format("User %s has no UNMASK permission on table %s.%s, cannot select the score of masked column v",
+                                           USER, KEYSPACE, currentTable()), "SELECT k, score()" + select);
+        });
+
+        executeNet(format("GRANT UNMASK ON ALL KEYSPACES TO %s", USER));
+        assertWithUser(() -> assertRowCountNet(executeNet("SELECT k, score()" + select), 1));
+        executeNet(format("REVOKE UNMASK, SELECT_MASKED ON ALL KEYSPACES FROM %s", USER));
     }
 
     private void assertAuthorizedQuery(String query, Object[]... rows) throws Throwable

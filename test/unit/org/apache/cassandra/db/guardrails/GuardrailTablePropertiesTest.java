@@ -31,9 +31,14 @@ import org.junit.Before;
 import org.junit.Test;
 
 import org.apache.cassandra.cql3.statements.schema.TableAttributes;
+import org.apache.cassandra.schema.Schema;
+import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.utils.ByteBufferUtil;
 
 import static java.lang.String.format;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
 
 /**
  * Tests the guardrail for table properties, {@link Guardrails#tableProperties}.
@@ -159,6 +164,81 @@ public class GuardrailTablePropertiesTest extends GuardrailTester
         assertValid("ALTER TABLE %s ADD v1 int");
         assertValid("ALTER TABLE %s DROP v1");
         assertValid("ALTER TABLE %s RENAME pk to pk1");
+    }
+
+    @Test
+    public void testAllowMultiColumnBm25Guardrails() throws Throwable
+    {
+        // Disallow allow_multi_column_bm25 while keeping extensions allowed.
+        guardrails().setTablePropertiesDisallowed("allow_multi_column_bm25");
+        guardrails().setTablePropertiesIgnored();
+        guardrails().setTablePropertiesWarned();
+
+        assertFails(() -> createTableWithProperties("WITH allow_multi_column_bm25 = true"), "[allow_multi_column_bm25]");
+        assertFails(() -> createTableWithProperties("WITH extensions = {'allow_multi_column_bm25': 0x01}"), "[allow_multi_column_bm25]");
+
+        String table = createTableWithProperties("");
+        assertFails(() -> execute(userClientState, format("ALTER TABLE %s.%s WITH allow_multi_column_bm25 = true", keyspace(), table)),
+                    "[allow_multi_column_bm25]");
+        assertFails(() -> execute(userClientState, format("ALTER TABLE %s.%s WITH extensions = {'allow_multi_column_bm25': 0x01}", keyspace(), table)),
+                    "[allow_multi_column_bm25]");
+
+        // Ignore allow_multi_column_bm25 while keeping extensions allowed.
+        guardrails().setTablePropertiesDisallowed();
+        guardrails().setTablePropertiesIgnored("allow_multi_column_bm25");
+
+        AtomicReference<String> ignoredTopLevel = new AtomicReference<>();
+        assertWarns(() -> ignoredTopLevel.set(createTableWithProperties("WITH allow_multi_column_bm25 = true")),
+                    "[allow_multi_column_bm25]");
+        assertFalse(Schema.instance.getTableMetadata(keyspace(), ignoredTopLevel.get()).params.allowMultiColumnBm25());
+
+        AtomicReference<String> ignoredExt = new AtomicReference<>();
+        assertWarns(() -> ignoredExt.set(createTableWithProperties("WITH extensions = {'allow_multi_column_bm25': 0x01, 'custom': 0xab}")),
+                    "[allow_multi_column_bm25]");
+        TableMetadata ignoredExtMeta = Schema.instance.getTableMetadata(keyspace(), ignoredExt.get());
+        assertFalse(ignoredExtMeta.params.allowMultiColumnBm25());
+        assertEquals(ByteBufferUtil.hexToBytes("ab"), ignoredExtMeta.params.extensions.get("custom"));
+
+        assertWarns(() -> execute(userClientState, format("ALTER TABLE %s.%s WITH allow_multi_column_bm25 = true", keyspace(), table)),
+                    "[allow_multi_column_bm25]");
+        assertFalse(Schema.instance.getTableMetadata(keyspace(), table).params.allowMultiColumnBm25());
+
+        assertWarns(() -> execute(userClientState, format("ALTER TABLE %s.%s WITH extensions = {'allow_multi_column_bm25': 0x01, 'other': 0xcd}", keyspace(), table)),
+                    "[allow_multi_column_bm25]");
+        TableMetadata alteredIgnoredMeta = Schema.instance.getTableMetadata(keyspace(), table);
+        assertFalse(alteredIgnoredMeta.params.allowMultiColumnBm25());
+        assertEquals(ByteBufferUtil.hexToBytes("cd"), alteredIgnoredMeta.params.extensions.get("other"));
+
+        // Warn on allow_multi_column_bm25 while keeping extensions allowed.
+        guardrails().setTablePropertiesIgnored();
+        guardrails().setTablePropertiesWarned("allow_multi_column_bm25");
+
+        AtomicReference<String> warnedTopLevel = new AtomicReference<>();
+        assertWarns(() -> warnedTopLevel.set(createTableWithProperties("WITH allow_multi_column_bm25 = true")),
+                    "[allow_multi_column_bm25]");
+        assertTrue(Schema.instance.getTableMetadata(keyspace(), warnedTopLevel.get()).params.allowMultiColumnBm25());
+
+        AtomicReference<String> warnedExt = new AtomicReference<>();
+        assertWarns(() -> warnedExt.set(createTableWithProperties("WITH extensions = {'allow_multi_column_bm25': 0x01}")),
+                    "[allow_multi_column_bm25]");
+        assertTrue(Schema.instance.getTableMetadata(keyspace(), warnedExt.get()).params.allowMultiColumnBm25());
+
+        assertWarns(() -> execute(userClientState, format("ALTER TABLE %s.%s WITH allow_multi_column_bm25 = true", keyspace(), table)),
+                    "[allow_multi_column_bm25]");
+        assertTrue(Schema.instance.getTableMetadata(keyspace(), table).params.allowMultiColumnBm25());
+
+        assertWarns(() -> execute(userClientState, format("ALTER TABLE %s.%s WITH extensions = {'allow_multi_column_bm25': 0x00}", keyspace(), table)),
+                    "[allow_multi_column_bm25]");
+        assertFalse(Schema.instance.getTableMetadata(keyspace(), table).params.allowMultiColumnBm25());
+
+        // When allow_multi_column_bm25 is ignored on an already-enabled table, altering via extensions preserves it.
+        guardrails().setTablePropertiesWarned();
+        guardrails().setTablePropertiesIgnored("allow_multi_column_bm25");
+        assertWarns(() -> execute(userClientState, format("ALTER TABLE %s.%s WITH extensions = {'allow_multi_column_bm25': 0x00, 'kept': 0xef}", keyspace(), warnedTopLevel.get())),
+                    "[allow_multi_column_bm25]");
+        TableMetadata preservedMeta = Schema.instance.getTableMetadata(keyspace(), warnedTopLevel.get());
+        assertTrue(preservedMeta.params.allowMultiColumnBm25());
+        assertEquals(ByteBufferUtil.hexToBytes("ef"), preservedMeta.params.extensions.get("kept"));
     }
 
     @Test

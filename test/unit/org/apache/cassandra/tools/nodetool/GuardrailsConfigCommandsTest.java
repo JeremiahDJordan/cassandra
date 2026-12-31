@@ -32,6 +32,7 @@ import org.junit.Test;
 
 import org.apache.cassandra.config.Config;
 import org.apache.cassandra.cql3.CQLTester;
+import org.apache.cassandra.db.guardrails.Guardrails;
 import org.apache.cassandra.db.guardrails.GuardrailsMBean;
 import org.apache.cassandra.tools.ToolRunner.ToolResult;
 import org.apache.cassandra.tools.nodetool.GuardrailsConfigCommand.GetGuardrailsConfig;
@@ -49,6 +50,8 @@ public class GuardrailsConfigCommandsTest extends CQLTester
     {
         requireNetwork();
         startJMXServer();
+        // the default depends on the heap
+        Guardrails.instance.setFacetBucketsSizeThreshold("1MiB", "2MiB");
     }
 
     @Test
@@ -221,6 +224,7 @@ public class GuardrailsConfigCommandsTest extends CQLTester
     "column_value_size_threshold               [null, null]  \n" +
     "columns_per_table_threshold               [-1, -1]      \n" +
     "data_disk_usage_percentage_threshold      [-1, -1]      \n" +
+    "facet_buckets_size_threshold              [2MiB, 1MiB]  \n" +
     "fields_per_udt_threshold                  [-1, -1]      \n" +
     "in_select_cartesian_product_threshold     [-1, -1]      \n" +
     "items_per_collection_threshold            [-1, -1]      \n" +
@@ -258,6 +262,8 @@ public class GuardrailsConfigCommandsTest extends CQLTester
     "columns_per_table_warn_threshold             -1   \n" +
     "data_disk_usage_percentage_fail_threshold    -1   \n" +
     "data_disk_usage_percentage_warn_threshold    -1   \n" +
+    "facet_buckets_size_fail_threshold            2MiB \n" +
+    "facet_buckets_size_warn_threshold            1MiB \n" +
     "fields_per_udt_fail_threshold                -1   \n" +
     "fields_per_udt_warn_threshold                -1   \n" +
     "in_select_cartesian_product_fail_threshold   -1   \n" +

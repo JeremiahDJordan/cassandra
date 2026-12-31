@@ -803,6 +803,20 @@ public class SchemaCQLHelperTest extends CQLTester
             // Should use string format for memtable (5.0 format)
             Assertions.assertThat(cql2).contains("memtable = '");
             Assertions.assertThat(cql2).doesNotContain("memtable = {'class'");
+
+            // Pre-5.0 schema output keeps allow_multi_column_bm25 in extensions instead of as a top-level option.
+            String bm25Table = createTable(keyspace, "CREATE TABLE %s (id int PRIMARY KEY, value text) WITH allow_multi_column_bm25 = true");
+            ColumnFamilyStore bm25Cfs = Keyspace.open(keyspace).getColumnFamilyStore(bm25Table);
+
+            TableParams.storageCompatibilityModeOverride = StorageCompatibilityMode.HCD_1;
+            String pre50Bm25Cql = SchemaCQLHelper.getTableMetadataAsCQL(bm25Cfs.metadata(), bm25Cfs.keyspace.getMetadata());
+            Assertions.assertThat(pre50Bm25Cql).doesNotContain("AND allow_multi_column_bm25 = true");
+            Assertions.assertThat(pre50Bm25Cql).contains("AND extensions = {'allow_multi_column_bm25': 0x01}");
+
+            TableParams.storageCompatibilityModeOverride = StorageCompatibilityMode.NONE;
+            String modernBm25Cql = SchemaCQLHelper.getTableMetadataAsCQL(bm25Cfs.metadata(), bm25Cfs.keyspace.getMetadata());
+            Assertions.assertThat(modernBm25Cql).contains("AND allow_multi_column_bm25 = true");
+            Assertions.assertThat(modernBm25Cql).contains("AND extensions = {}");
         }
         finally
         {

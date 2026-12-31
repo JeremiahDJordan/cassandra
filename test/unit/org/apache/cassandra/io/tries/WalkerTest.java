@@ -42,6 +42,7 @@ import org.apache.cassandra.io.util.TailOverridingRebufferer;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.bytecomparable.ByteSource;
 
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -128,6 +129,28 @@ public class WalkerTest extends AbstractTrieTestBase
         assertEquals(2, it.payloadFlags());
         it.goMin(it.greaterBranch);
         assertEquals(4, it.payloadFlags());
+    }
+
+    /**
+     * The root of this trie is a dense node whose last child is a payload-only node of a single byte, written right
+     * before it. Searching a dense node must not mistake the transition to such a child (a delta of -1) for a missing
+     * one.
+     */
+    @Test
+    public void testFollowDenseChildRightBeforeNode() throws IOException
+    {
+        DataOutputBuffer buf = new DataOutputBufferPaged();
+        IncrementalTrieWriter<Integer> builder = newTrieWriter(serializer, buf);
+        String[] keys = { "a0", "a2", "a5", "a5x", "a7", "a9", "b1", "b3", "b30", "b35", "c" };
+        for (String key : keys)
+            builder.add(source(key), 1);
+        long rootPos = builder.complete();
+
+        Walker<?> it = new Walker<>(new ByteBufRebufferer(buf.asNewBuffer()), rootPos, version);
+        for (String key : keys)
+            assertEquals(key, ByteSource.END_OF_STREAM, it.follow(source(key)));
+        assertEquals('d', it.follow(source("d")));
+        assertEquals('3', it.follow(source("a3")));
     }
 
     @Test
@@ -640,6 +663,19 @@ public class WalkerTest extends AbstractTrieTestBase
                 bh2.release();
                 bh1.release();
             }
+        }
+    }
+
+    @Test
+    public void testIteratorWithNodeThatIsItsOwnChild()
+    {
+        // the first four bits are the type, the others say how far before the node its child is
+        ByteBuffer buffer = ByteBuffer.wrap(new byte[]{ (byte) (TrieNode.Types.SINGLE_NOPAYLOAD_4.ordinal << 4), '1' });
+        try (ValueIterator<?> it = new ValueIterator<>(new ByteBufRebufferer(buffer), 0, true, version);
+             ReverseValueIterator<?> rit = new ReverseValueIterator<>(new ByteBufRebufferer(buffer), 0, true, version))
+        {
+            assertThatThrownBy(it::nextPayloadedNode).isInstanceOf(IllegalStateException.class);
+            assertThatThrownBy(rit::nextPayloadedNode).isInstanceOf(IllegalStateException.class);
         }
     }
 

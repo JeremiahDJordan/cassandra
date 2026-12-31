@@ -29,8 +29,10 @@ import org.apache.cassandra.config.DataStorageSpec;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.config.GuardrailsOptions;
 import org.apache.cassandra.db.ConsistencyLevel;
+import org.apache.cassandra.schema.TableParams;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 
@@ -243,6 +245,8 @@ public class GuardrailsConfigDefaultsTest
         // Table properties
         assertEquals("table_properties_disallowed", Collections.emptySet(), guardrails.getTablePropertiesDisallowed());
         assertNotNull("table_properties_ignored", guardrails.getTablePropertiesIgnored());
+        assertFalse("table_properties_ignored should not ignore allow_multi_column_bm25",
+                    guardrails.getTablePropertiesIgnored().contains(TableParams.Option.ALLOW_MULTI_COLUMN_BM25.toString()));
 
         // Node status guardrails
         assertEquals("data_disk_usage_percentage_warn_threshold", 70, guardrails.getDataDiskUsagePercentageWarnThreshold());

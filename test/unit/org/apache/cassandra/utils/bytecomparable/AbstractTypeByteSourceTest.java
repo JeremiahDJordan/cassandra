@@ -507,6 +507,27 @@ public class AbstractTypeByteSourceTest
     }
 
     @Test
+    public void testSignExtendedIntegers()
+    {
+        long boundary = 1L << 48;
+        long[] values = { -boundary - 1, -boundary, -129, -2, -1, 0, 1, 128, boundary - 1, boundary };
+        IntegerType type = IntegerType.instance;
+        ByteComparable previous = null;
+        for (long value : values)
+        {
+            ByteBuffer minimal = type.decompose(BigInteger.valueOf(value));
+            ByteBuffer padded = ByteBuffer.allocate(9).put((byte) (value < 0 ? -1 : 0)).putLong(value).flip();
+            ByteComparable encoded = v -> type.asComparableBytes(padded, v);
+            Assert.assertArrayEquals(ByteSourceInverse.readBytes(type.asComparableBytes(minimal, version)),
+                                     encoded.asByteComparableArray(version));
+            Assert.assertEquals(minimal, type.fromComparableBytes(encoded.asPeekableBytes(version), version));
+            if (previous != null)
+                Assert.assertTrue(ByteComparable.compare(previous, encoded, version) < 0);
+            previous = encoded;
+        }
+    }
+
+    @Test
     public void testIntegerType()
     {
         Stream<BigInteger> varints = IntStream.range(-1000000, 1000000).mapToObj(BigInteger::valueOf);

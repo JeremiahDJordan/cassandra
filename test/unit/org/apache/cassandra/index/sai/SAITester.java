@@ -50,6 +50,8 @@ import com.google.common.base.Predicates;
 import com.google.common.collect.Sets;
 
 import org.apache.cassandra.db.marshal.Redaction;
+import org.apache.cassandra.index.sai.utils.TypeUtil;
+import org.apache.cassandra.inject.InvokePointBuilder;
 import org.assertj.core.api.Assertions;
 import org.junit.After;
 import org.junit.Assert;
@@ -1343,4 +1345,89 @@ public class SAITester extends CQLTester
             }
         }
     }
+
+    /** Query options that pick the plan of a query with both a predicate and an index ordering */
+    protected static final String FILTER_THEN_SORT = " WITH optimizer_options = {'hybrid_sort_order': 'filter_then_sort'}";
+    protected static final String SORT_THEN_FILTER = " WITH optimizer_options = {'hybrid_sort_order': 'sort_then_filter'}";
+
+    /**
+     * Flips the bits of the byte in the middle of the file: its header and footer stay valid, its checksum doesn't.
+     */
+    protected static void flipMiddleByte(File file) throws IOException
+    {
+        try (RandomAccessFile raf = new RandomAccessFile(file.toJavaIOFile(), "rw"))
+        {
+            long position = file.length() / 2;
+            raf.seek(position);
+            int b = raf.read();
+            raf.seek(position);
+            raf.write(~b);
+        }
+    }
+
+    /**
+     * Returns the values of the int column (pk by default) of the rows of the query, sorted.
+     */
+    protected List<Integer> keys(String column, String query)
+    {
+        List<Integer> keys = new ArrayList<>();
+        for (UntypedResultSet.Row row : execute(query))
+            keys.add(row.getInt(column));
+        keys.sort(Integer::compareTo);
+        return keys;
+    }
+
+    protected List<Integer> keys(String query)
+    {
+        return keys("pk", query);
+    }
+
+    protected void assertKeys(String query, Integer... expected)
+    {
+        assertEquals(query, List.of(expected), keys(query));
+    }
+
+    /**
+     * {@link #assertRows(UntypedResultSet, Object[]...)} with the message in front of the failure's.
+     */
+    public static void assertRows(String message, UntypedResultSet result, Object[]... rows)
+    {
+        try
+        {
+            assertRows(result, rows);
+        }
+        catch (AssertionError e)
+        {
+            throw new AssertionError(message + ": " + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * {@link #assertRowsIgnoringOrder(UntypedResultSet, Object[]...)} with the message in front of the failure's.
+     */
+    public static void assertRowsIgnoringOrder(String message, UntypedResultSet result, Object[]... rows)
+    {
+        try
+        {
+            assertRowsIgnoringOrder(result, rows);
+        }
+        catch (AssertionError e)
+        {
+            throw new AssertionError(message + ": " + e.getMessage(), e);
+        }
+    }
+
+    /** Makes {@code TypeUtil.canonicalize} return its argument, to write the terms of an earlier version. */
+    protected static Injection injectTermsAsWritten(String name) throws Throwable
+    {
+        Injection injection = Injections.newCustom(name)
+                                        .add(InvokePointBuilder.newInvokePoint().onClass(TypeUtil.class)
+                                                               .onMethod("canonicalize").atEntry())
+                                        .add(ActionBuilder.newActionBuilder().actions().doReturn("$1"))
+                                        .build();
+        Injections.inject(injection);
+        injection.enable();
+        return injection;
+    }
+
 }

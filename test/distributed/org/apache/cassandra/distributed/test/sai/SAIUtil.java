@@ -24,20 +24,29 @@ import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BiConsumer;
 import java.util.stream.Collectors;
 
+import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.Feature;
 import org.apache.cassandra.distributed.api.IInstance;
 import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.distributed.api.SimpleQueryResult;
+import org.apache.cassandra.gms.FailureDetector;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.IndexStatusManager;
 import org.apache.cassandra.index.SecondaryIndexManager;
 import org.apache.cassandra.index.sai.virtual.ColumnIndexesSystemView;
+import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.net.MessagingService;
 import org.assertj.core.util.Streams;
+import net.bytebuddy.ByteBuddy;
+import net.bytebuddy.dynamic.loading.ClassLoadingStrategy;
+import net.bytebuddy.implementation.FixedValue;
 
+import static net.bytebuddy.matcher.ElementMatchers.named;
 import static org.awaitility.Awaitility.await;
 
 public class SAIUtil
@@ -104,27 +113,6 @@ public class SAIUtil
         assertGossipEnabled(cluster);
         await().atMost(INDEX_BUILD_TIMEOUT_SECONDS, TimeUnit.SECONDS)
                .untilAsserted(() -> assertIndexQueryable(cluster, keyspace, index, coordinatorNode));
-    }
-
-    /**
-     * Waits until all indexes in the given keyspace become queryable on ALL cluster nodes.
-     * This is useful when tests query from multiple coordinators, ensuring that each node
-     * has received gossip updates about index status before queries are executed.
-     *
-     * @param cluster the cluster
-     * @param keyspace the keyspace name
-     */
-    public static void waitForIndexQueryableOnAllNodes(Cluster cluster, String keyspace)
-    {
-        assertGossipEnabled(cluster);
-        final List<String> indexes = getIndexes(cluster, keyspace);
-
-        for (int nodeNum = 1; nodeNum <= cluster.size(); nodeNum++)
-        {
-            final int node = nodeNum;
-            await().atMost(INDEX_BUILD_TIMEOUT_SECONDS, TimeUnit.SECONDS)
-                   .untilAsserted(() -> assertIndexesQueryable(cluster, keyspace, indexes, node));
-        }
     }
 
     private static void assertGossipEnabled(Cluster cluster)
@@ -222,5 +210,103 @@ public class SAIUtil
             assert status == Index.Status.BUILD_FAILED
                 : "Index " + index + " not failed on node " + nodeAddress + " (status = " + status + ')';
         });
+    }
+
+    /**
+     * Waits until all indexes in the given keyspace become queryable on ALL cluster nodes.
+     * This is useful when tests query from multiple coordinators, ensuring that each node
+     * has received gossip updates about index status before queries are executed.
+     *
+     * @param cluster the cluster
+     * @param keyspace the keyspace name
+     */
+    public static void waitForIndexQueryableOnAllNodes(Cluster cluster, String keyspace)
+    {
+        assertGossipEnabled(cluster);
+        final List<String> indexes = getIndexes(cluster, keyspace);
+
+        for (int nodeNum = 1; nodeNum <= cluster.size(); nodeNum++)
+        {
+            final int node = nodeNum;
+            await().atMost(INDEX_BUILD_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+                   .untilAsserted(() -> assertIndexesQueryable(cluster, keyspace, indexes, node));
+        }
+    }
+
+    /**
+     * Waits until all the SSTables of the table are repaired on all the nodes: incremental repair finalizes its
+     * sessions asynchronously, so they can still be pending after {@code nodetool repair} returns.
+     */
+    public static void waitForRepairedSSTables(Cluster cluster, String keyspace, String table)
+    {
+        await().atMost(INDEX_BUILD_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+               .until(() -> cluster.stream().allMatch(node -> node.callOnInstance(() -> {
+                   Set<SSTableReader> sstables = Keyspace.open(keyspace).getColumnFamilyStore(table).getLiveSSTables();
+                   return !sstables.isEmpty() && sstables.stream().allMatch(SSTableReader::isRepaired);
+               })));
+    }
+
+    /**
+     * Restarts the given node, and waits until it and the other nodes see each other alive with their versions.
+     */
+    public static void restartAndAwaitVersions(Cluster cluster, int node) throws Exception
+    {
+        cluster.get(node).shutdown().get();
+        cluster.get(node).startup();
+        for (IInvokableInstance other : cluster)
+        {
+            if (other.config().num() != node)
+            {
+                awaitKnown(other, cluster.get(node));
+                awaitKnown(cluster.get(node), other);
+            }
+        }
+    }
+
+    /**
+     * Waits until the given index, which can be of any class, becomes queryable on ALL cluster nodes.
+     *
+     * @param cluster the cluster
+     * @param keyspace the keyspace name
+     * @param index the index name
+     */
+    public static void waitForIndexQueryableOnAllNodes(Cluster cluster, String keyspace, String index)
+    {
+        for (int node = 1; node <= cluster.size(); node++)
+            waitForIndexQueryable(cluster, keyspace, index, node);
+    }
+
+    /**
+     * Returns an instance initializer that makes the given nodes speak the given messaging version.
+     */
+    public static BiConsumer<ClassLoader, Integer> pinMessagingVersion(int version, int... nodes)
+    {
+        return (classLoader, node) -> {
+            for (int pinned : nodes)
+            {
+                if (pinned == node)
+                {
+                    new ByteBuddy().rebase(MessagingService.class)
+                                   .method(named("currentVersion"))
+                                   .intercept(FixedValue.value(version))
+                                   .make()
+                                   .load(classLoader, ClassLoadingStrategy.Default.INJECTION);
+                    return;
+                }
+            }
+        };
+    }
+
+    /** Waits until the given observer sees the given node alive, with its messaging version capped to the observer's. */
+    private static void awaitKnown(IInvokableInstance observer, IInvokableInstance node)
+    {
+        InetSocketAddress address = node.broadcastAddress();
+        int version = node.callOnInstance(() -> MessagingService.current_version);
+        await().atMost(1, TimeUnit.MINUTES).until(() -> observer.callOnInstance(() -> {
+            InetAddressAndPort endpoint = InetAddressAndPort.getByAddress(address);
+            Integer known = MessagingService.instance().versions.getRawIfKnown(endpoint);
+            int current = MessagingService.current_version;
+            return known != null && Math.min(known, current) == Math.min(version, current) && FailureDetector.instance.isAlive(endpoint);
+        }));
     }
 }

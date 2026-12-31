@@ -26,12 +26,15 @@ import org.junit.Test;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.io.sstable.format.big.BigFormat;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
+import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertTrue;
 
 public class VersionTest
@@ -105,31 +108,6 @@ public class VersionTest
         assertFalse(Version.BA.onOrAfter(Version.CA));
     }
 
-    @Test
-    public void testDefaultVersionFollowsStorageCompatibilityMode()
-    {
-        Assume.assumeFalse(CassandraRelevantProperties.SAI_CURRENT_VERSION.isPresent());
-
-        StorageCompatibilityMode originalMode = DatabaseDescriptor.getStorageCompatibilityMode();
-        try
-        {
-            // a node that can still roll back to HCD 1.2 writes a version that HCD 1.2 reads
-            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.CASSANDRA_4);
-            assertEquals(Version.EC, Version.Selector.DEFAULT.select("ks"));
-            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.HCD_1);
-            assertEquals(Version.EC, Version.Selector.DEFAULT.select("ks"));
-
-            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.UPGRADING);
-            assertEquals(Version.GA, Version.Selector.DEFAULT.select("ks"));
-            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
-            assertEquals(Version.GA, Version.Selector.DEFAULT.select("ks"));
-        }
-        finally
-        {
-            DatabaseDescriptor.setStorageCompatibilityMode(originalMode);
-        }
-    }
-
     // Specific test for AA because it doesn't use the same file formatter than other versions.
     @Test
     public void testAAFileFormatting()
@@ -180,5 +158,63 @@ public class VersionTest
         assertEquals(indexName, parsed.indexName);
 
         assertThat(componentStr).endsWith(version.fileNameFormatter().format(componentType, indexName, generation));
+    }
+
+    @Test
+    public void testDefaultVersionFollowsStorageCompatibilityMode()
+    {
+        Assume.assumeFalse(CassandraRelevantProperties.SAI_CURRENT_VERSION.isPresent());
+
+        StorageCompatibilityMode originalMode = DatabaseDescriptor.getStorageCompatibilityMode();
+        try
+        {
+            // a node that can still roll back to HCD 1.2 writes a version that HCD 1.2 reads
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.CASSANDRA_4);
+            assertEquals(Version.EC, Version.Selector.DEFAULT.select("ks"));
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.HCD_1);
+            assertEquals(Version.EC, Version.Selector.DEFAULT.select("ks"));
+
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.UPGRADING);
+            assertEquals(Version.GA, Version.Selector.DEFAULT.select("ks"));
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
+            assertEquals(Version.GA, Version.Selector.DEFAULT.select("ks"));
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_8);
+            assertEquals(Version.AA, Version.Selector.DEFAULT.select("ks"));
+            DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.DSE_6_9);
+            assertEquals(Version.CA, Version.Selector.DEFAULT.select("ks"));
+
+            // Default and fallback stay on GA while JA is opt-in
+            assertEquals(Version.GA, Version.LATEST);
+            for (StorageCompatibilityMode mode : StorageCompatibilityMode.values())
+            {
+                DatabaseDescriptor.setStorageCompatibilityMode(mode);
+                assertNotEquals(Version.JA, Version.Selector.DEFAULT.select("ks"));
+            }
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(originalMode);
+        }
+    }
+
+    @Test
+    public void testJAOptInAndComponentSupport()
+    {
+        assertEquals(Version.JA, Version.parse("ja"));
+        assertTrue(Version.JA.onOrAfter(Version.GA));
+        assertTrue(Version.JA.after(Version.GA));
+        assertTrue(Version.JA.onOrAfter(Version.VECTOR_EARLIEST));
+        assertTrue(Version.JA.onOrAfter(Version.BM25_EARLIEST));
+        assertFileFormatting("nb-1-big-SAI+ja+idx+TermsData.db", Version.JA, 0, IndexComponentType.TERMS_DATA, "idx");
+        assertFileFormatting("nb-1-big-SAI+ja+idx+PostingLists.db", Version.JA, 0, IndexComponentType.POSTING_LISTS, "idx");
+
+        org.apache.cassandra.io.sstable.format.Version bigVersion = BigFormat.getInstance().getLatestVersion();
+        assertEquals(ByteComparable.Version.OSS50, Version.JA.byteComparableVersionFor(IndexComponentType.TERMS_DATA, bigVersion));
+        assertEquals(ByteComparable.Version.OSS50, Version.JA.byteComparableVersionFor(IndexComponentType.CLUSTERING_KEY_BLOCKS, bigVersion));
+        assertEquals(ByteComparable.Version.OSS50, Version.JA.byteComparableVersionFor(IndexComponentType.PARTITION_KEY_BLOCKS, bigVersion));
+        assertEquals(ByteComparable.Version.OSS41, Version.GA.byteComparableVersionFor(IndexComponentType.TERMS_DATA, bigVersion));
+        assertEquals(ByteComparable.Version.OSS41, Version.GA.byteComparableVersionFor(IndexComponentType.CLUSTERING_KEY_BLOCKS, bigVersion));
+        assertEquals(bigVersion.getByteComparableVersion(), Version.AA.byteComparableVersionFor(IndexComponentType.TERMS_DATA, bigVersion));
+        assertEquals(ByteComparable.Version.OSS41, Version.AA.byteComparableVersionFor(IndexComponentType.CLUSTERING_KEY_BLOCKS, bigVersion));
     }
 }

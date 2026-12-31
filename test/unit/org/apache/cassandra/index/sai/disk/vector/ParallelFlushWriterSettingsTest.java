@@ -67,7 +67,7 @@ public class ParallelFlushWriterSettingsTest
             defaultThreads = CassandraOnHeapGraph.parallelFlushThreads();
             assertFalse(CassandraOnHeapGraph.parallelFlushDirectBuffers());
             assertFalse(CompactionGraph.parallelEncodingWritingEnabled());
-            assertEquals(0, CompactionGraph.parallelEncodingWritingNumThreads());
+            assertEquals(defaultThreads, CompactionGraph.parallelEncodingWritingNumThreads());
             assertFalse(CompactionGraph.parallelEncodingWritingDirectBuffers());
         }
         // the flush thread total defaults to half the available processors

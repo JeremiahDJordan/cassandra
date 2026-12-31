@@ -15,6 +15,7 @@
  */
 package org.apache.cassandra.sensors;
 
+
 import org.junit.Before;
 import org.junit.Test;
 

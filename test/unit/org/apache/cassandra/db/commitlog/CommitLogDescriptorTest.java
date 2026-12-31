@@ -93,7 +93,7 @@ public class CommitLogDescriptorTest
         // CURRENT_VERSION is computed from MessagingService.current_version (doesn't respect SCM)
         // but when we read from a filename, it should return the messaging version that corresponds to the version in the filename
         String newCLName = "CommitLog-" + CommitLogDescriptor.CURRENT_VERSION + "-1340512736956320000.log";
-        Assert.assertEquals(MessagingService.current_version, CommitLogDescriptor.fromFileName(newCLName).getMessagingVersion());
+        Assert.assertEquals(MessagingService.serializationVersion(MessagingService.current_version), CommitLogDescriptor.fromFileName(newCLName).getMessagingVersion());
     }
 
     @Test
@@ -365,7 +365,7 @@ public class CommitLogDescriptorTest
             int commitLogVersion = CommitLogDescriptor.currentVersion(messagingVersion.value);
 
             // special case for MessagingService.VERSION_3014
-            int expectedMessagingVersion = messagingVersion.value;
+            int expectedMessagingVersion = MessagingService.serializationVersion(messagingVersion.value);
             if (MessagingService.Version.VERSION_3014 == messagingVersion)
                 expectedMessagingVersion = MessagingService.VERSION_30;
 
