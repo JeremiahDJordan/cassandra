@@ -593,6 +593,7 @@ public interface Memtable extends Comparable<Memtable>, UnfilteredSource, CellSo
      *   used to create sstables, which will be streamed and then deleted.
      * This will not be called to perform truncation or drop (in that case the memtable is unconditionally dropped),
      * but a flush may nevertheless be requested in that case to prepare a snapshot.
+     * This can be called with the lock of the table's tracker held, and must not block.
      */
     boolean shouldSwitch(ColumnFamilyStore.FlushReason reason);
 
