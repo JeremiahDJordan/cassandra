@@ -104,9 +104,10 @@ final class JsonIndexSearcher implements Index.Searcher
     public UnfilteredPartitionIterator search(ReadExecutionController executionController)
     {
         long started = nanoTime();
+        PageLimit limit = PageLimit.ofSteps(command);
         if (filter.kind() == Filter.Kind.NOTHING)
         {
-            onSearchEnd(started, 0, 0, 0);
+            onSearchEnd(started, 0, 0, 0, limit);
             return EmptyIterators.unfilteredPartition(command.metadata());
         }
 
@@ -120,38 +121,38 @@ final class JsonIndexSearcher implements Index.Searcher
             ranges = NamedPartitions.ofFilter(expression, cfs.getPartitioner(), ranges);
             if (ranges.isEmpty())
             {
-                onSearchEnd(started, 0, 0, 0);
+                onSearchEnd(started, 0, 0, 0, limit);
                 return EmptyIterators.unfilteredPartition(command.metadata());
             }
             // most of the work can be done before the first row is found
-            SearchLimit work = PageLimit.ofSteps(command).withCheck(executionController::checkForCancellation);
+            SearchLimit work = limit.withCheck(executionController::checkForCancellation);
             view = group.view(ranges, true, work);
-            Rows rows = new Rows(view, ranges, work, executionController, started);
+            Rows rows = new Rows(view, ranges, limit, work, executionController, started);
             return Transformation.apply(rows, new MatchCounter(rows));
         }
         catch (IOException e)
         {
-            endFailed(started, view);
+            endFailed(started, view, limit);
             throw new UncheckedIOException(e);
         }
         catch (Throwable t)
         {
-            endFailed(started, view);
+            endFailed(started, view, limit);
             throw t;
         }
     }
 
-    private void endFailed(long started, @Nullable JsonIndexView view)
+    private void endFailed(long started, @Nullable JsonIndexView view, PageLimit limit)
     {
         int sstables = view == null ? 0 : view.segments().size();
         FileUtils.closeQuietly(view);
-        onSearchEnd(started, sstables, 0, 0);
+        onSearchEnd(started, sstables, 0, 0, limit);
     }
 
-    private void onSearchEnd(long started, int sstables, int rowsRead, int rowsFound)
+    private void onSearchEnd(long started, int sstables, int rowsRead, int rowsFound, PageLimit limit)
     {
         boolean isTimedOut = command.creationTimeNanos() >= 0 && approxTime.isAfter(command.creationTimeNanos() + command.timeoutNanos());
-        group.index.onSearchEnd(new SearchCounts(nanoTime() - started, sstables, rowsRead, rowsFound, isTimedOut));
+        group.index.onSearchEnd(new SearchCounts(nanoTime() - started, sstables, rowsRead, rowsFound, limit.stepsOfSearch(), isTimedOut));
     }
 
     /**
@@ -190,6 +191,8 @@ final class JsonIndexSearcher implements Index.Searcher
         private final FilterConditions filterConditions;
         private final ConditionChoice conditions;
         private final List<AbstractBounds<PartitionPosition>> ranges;
+        private final PageLimit limit;
+        /** The same with a check whether the read was cancelled. */
         private final SearchLimit work;
         private Hits hits;
         private final ReadExecutionController executionController;
@@ -201,14 +204,15 @@ final class JsonIndexSearcher implements Index.Searcher
         private RowKey last;
         private boolean isClosed;
 
-        private Rows(JsonIndexView view, List<AbstractBounds<PartitionPosition>> ranges, SearchLimit work, ReadExecutionController executionController,
-                     long started) throws IOException
+        private Rows(JsonIndexView view, List<AbstractBounds<PartitionPosition>> ranges, PageLimit limit, SearchLimit work,
+                     ReadExecutionController executionController, long started) throws IOException
         {
             super(cfs, command, executionController);
             this.view = view;
             filterConditions = group.index.conditions(filter, view, null, ConditionChoice.Read.IN_NO_ORDER, work);
             conditions = new ConditionChoice(view, filterConditions.conditions, command.limits().count(), ConditionChoice.Read.IN_NO_ORDER, work);
             this.ranges = ranges;
+            this.limit = limit;
             this.work = work;
             this.hits = hitsAfter(beforeFirst());
             this.executionController = executionController;
@@ -278,7 +282,7 @@ final class JsonIndexSearcher implements Index.Searcher
             super.close();
             int sstables = view.segments().size();
             FileUtils.closeQuietly(hits, view);
-            onSearchEnd(started, sstables, rowsRead(), found);
+            onSearchEnd(started, sstables, rowsRead(), found, limit);
         }
     }
 

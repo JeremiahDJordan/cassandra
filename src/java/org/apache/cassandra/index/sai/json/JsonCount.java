@@ -187,9 +187,9 @@ final class JsonCount extends StorageAttachedIndexQueryPlan.IndexCount
         long start = nanoTime();
         int sstables = 0;
         boolean failed = false;
+        PageLimit limit = supplied == null ? PageLimit.ofSteps(command) : supplied;
         try (ReadExecutionController created = local == null ? command.executionController() : null)
         {
-            PageLimit limit = supplied == null ? PageLimit.ofSteps(command) : supplied;
             SearchLimit work = limit.withCheck(context::checkpoint);
             List<SegmentCondition> cut = new ArrayList<>();
             Filter filter = expression.query().filter();
@@ -277,7 +277,9 @@ final class JsonCount extends StorageAttachedIndexQueryPlan.IndexCount
         finally
         {
             if (failed || result.isPresent() || command.isAborted())
-                group.index.onSearchEnd(new SearchCounts(nanoTime() - start, sstables, read, result.orElse(0), command.isAborted()));
+                group.index.onSearchEnd(new SearchCounts(nanoTime() - start, sstables, read, result.orElse(0), limit.stepsOfSearch(), command.isAborted()));
+            else
+                group.onCountGivenUp(limit.stepsOfSearch());
         }
     }
 
