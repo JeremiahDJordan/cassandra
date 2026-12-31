@@ -132,6 +132,7 @@ public class RowIndexTest extends JsonIndexTester
     public void releaseHolds()
     {
         DividedRows.minMatches = 4096;
+        DividedRows.lookUps = DividedRows.LookUpsOfOrder.BY_PRICE;
         Injections.Hold.releaseAll();
         Injections.deleteAll();
     }
@@ -2000,7 +2001,7 @@ public class RowIndexTest extends JsonIndexTester
         flush();
         for (int id = 0; id < 300; id += 2)
             execute("UPDATE %s SET b = ? WHERE id = ?", random.nextInt(50), id);
-        DividedRows.minMatches = 2;
+        DividedRows.lookUps = DividedRows.LookUpsOfOrder.NEVER;
         List<String> expressions = new ArrayList<>();
         for (String filter : new String[]{ "", "\"filter\": {\"c\": 1}, " })
             for (String order : new String[]{ "1", "-1" })
@@ -2019,18 +2020,17 @@ public class RowIndexTest extends JsonIndexTester
         index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
         for (int id = 0; id < 20_000; id++)
         {
-            execute("INSERT INTO %s (id, s, a, b) VALUES (?, ?, ?, ?)", id, id, id < 400 ? 1 : 0, id >= 397 ? 1 : 0);
+            execute("INSERT INTO %s (id, s, a, b) VALUES (?, ?, ?, ?)", id, id, id < 50 ? 1 : 0, id >= 47 ? 1 : 0);
             if (id % 5000 == 4999)
                 flush();
         }
         for (int id = 0; id < 1000; id++)
             execute("UPDATE %s SET d = 1 WHERE id = ?", id);
         assertThat(count("{\"d\": 1}")).isEqualTo(1000);
-        DividedRows.minMatches = 450;
         beforeAndAfterFlush(() -> {
             long read = rowsRead();
-            assertRows(searchFew("{\"filter\": {\"a\": 1, \"b\": 1}, \"sort\": {\"s\": 1}}"), row(397), row(398), row(399));
-            assertThat(rowsRead() - read).isLessThan(50);
+            assertRows(searchFew("{\"filter\": {\"a\": 1, \"b\": 1}, \"sort\": {\"s\": 1}}"), row(47), row(48), row(49));
+            assertThat(rowsRead() - read).isLessThan(20);
         });
     }
 
@@ -2049,7 +2049,7 @@ public class RowIndexTest extends JsonIndexTester
         for (int id = 0; id < 6000; id++)
             execute("UPDATE %s SET created = ? WHERE id = ?", -id, id);
         assertThat(count("{\"c\": 1}")).isEqualTo(200);
-        DividedRows.minMatches = 50;
+        DividedRows.lookUps = DividedRows.LookUpsOfOrder.NEVER;
         beforeAndAfterFlush(() -> {
             long read = rowsRead();
             assertRows(searchFew("{\"filter\": {\"c\": 1}, \"sort\": {\"votes\": 1, \"created\": 1}}"), row(5800), row(5801), row(5802));
@@ -2075,7 +2075,7 @@ public class RowIndexTest extends JsonIndexTester
         for (int id = 0; id < 6000; id++)
             execute("UPDATE %s SET created = ? WHERE id = ?", -id, id);
         assertThat(count("{\"a\": 1, \"b\": 1}")).isEqualTo(3);
-        DividedRows.minMatches = 50;
+        DividedRows.lookUps = DividedRows.LookUpsOfOrder.NEVER;
         beforeAndAfterFlush(() -> {
             for (String sort : new String[]{ "{\"votes\": 1}", "{\"votes\": 1, \"created\": 1}" })
             {
@@ -2132,7 +2132,7 @@ public class RowIndexTest extends JsonIndexTester
         flush();
         for (int id = 0; id < 900; id++)
             execute("UPDATE %s SET b = ? WHERE id = ?", -id, id);
-        DividedRows.minMatches = 1;
+        DividedRows.lookUps = DividedRows.LookUpsOfOrder.NEVER;
         beforeAndAfterFlush(() -> {
             for (int matches = 1; matches <= 10; matches++)
             {
@@ -2162,7 +2162,7 @@ public class RowIndexTest extends JsonIndexTester
         for (int id = 0; id < 3000; id++)
             execute("UPDATE %s SET votes = ? WHERE id = ?", 3000 - id, id);
         // so many match that they aren't looked up at first
-        DividedRows.minMatches = 2;
+        DividedRows.lookUps = DividedRows.LookUpsOfOrder.NEVER;
         assertThat(count("{\"same\": 1}")).isEqualTo(3000);
         beforeAndAfterFlush(() -> {
             try (WithProperties ignored = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_MAX_MEMORY_OF_FILTERS, "24MiB"))
@@ -2232,7 +2232,7 @@ public class RowIndexTest extends JsonIndexTester
             execute("UPDATE %s SET c = 1 WHERE id = ?", id);
         execute("UPDATE %s SET kind = 2 WHERE id = 5");
         execute("UPDATE %s SET kind = 0 WHERE id = 2999");
-        DividedRows.minMatches = 100;
+        DividedRows.lookUps = DividedRows.LookUpsOfOrder.NEVER;
         beforeAndAfterFlush(() -> {
             long read = rowsRead();
             String select = "SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 3";
@@ -2600,7 +2600,7 @@ public class RowIndexTest extends JsonIndexTester
         }
         for (int id = 0; id < 4000; id++)
             execute("UPDATE %s SET a = ?, u = 'red' WHERE id = ?", -id, id);
-        DividedRows.minMatches = 600;
+        DividedRows.lookUps = DividedRows.LookUpsOfOrder.NEVER;
         beforeAndAfterFlush(() -> {
             for (String sort : new String[]{ "{\"a\": 1, \"b\": 1}", "{\"$search\": {\"query\": \"red\", \"path\": [\"t\", \"u\"]}}" })
             {
@@ -2636,12 +2636,42 @@ public class RowIndexTest extends JsonIndexTester
         for (int id = 0; id < 4000; id++)
             execute("UPDATE %s SET b = 1 WHERE id = ?", id);
         flush();
-        DividedRows.minMatches = 600;
         search("{\"sort\": {\"a\": -1}}");
         try (WithProperties ignored = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT, 6_500_000))
         {
             for (String filter : new String[]{ "{\"c\": 1}", "{\"a\": {\"$gte\": 0}}" })
                 assertThat(execute("SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 1000", "{\"filter\": " + filter + ", \"sort\": {\"a\": -1}}").size()).as(filter).isEqualTo(1000);
+        }
+    }
+
+    /**
+     * Half of the rows match, so a walk finds them after a few. To look up all that match takes more steps than this search has, in how many SSTables and memtables they ever are.
+     */
+    @Test
+    public void testFrequentFilterOfRowsInManySources() throws Throwable
+    {
+        String[] columns = { "a", "b", "d", "e", "f", "g" };
+        for (int sstables : new int[]{ 1, 2, 5 })
+        {
+            createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int, c int, d int, e int, f int, g int)");
+            disableCompaction();
+            index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+            for (int part = 0; part <= sstables; part++)
+            {
+                for (int id = 0; id < 6000; id++)
+                    execute("UPDATE %s SET " + columns[part] + " = ?, c = ? WHERE id = ?", id, id % 2, id);
+                // the last part stays in the memtable
+                if (part < sstables)
+                    flush();
+            }
+            beforeAndAfterFlush(() -> {
+                // compares the rows of the memtable, which counts as well
+                search("{\"sort\": {\"a\": -1}}");
+                try (WithProperties ignored = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT, 500_000))
+                {
+                    assertRows(searchFew("{\"filter\": {\"c\": 1}, \"sort\": {\"a\": -1}}"), row(5999), row(5997), row(5995));
+                }
+            });
         }
     }
 
@@ -2666,7 +2696,7 @@ public class RowIndexTest extends JsonIndexTester
                 compact();
             for (int id = 0; id < 4000; id++)
                 execute("UPDATE %s SET b = 1 WHERE id = ?", id);
-            DividedRows.minMatches = 600;
+            DividedRows.lookUps = DividedRows.LookUpsOfOrder.NEVER;
             beforeAndAfterFlush(() -> {
                 // compares the rows of the memtable, which counts as well
                 search("{\"sort\": {\"a\": -1}}");
@@ -2680,10 +2710,12 @@ public class RowIndexTest extends JsonIndexTester
                                row(3998), row(3997), row(3996));
                 }
                 // these are looked up
+                DividedRows.lookUps = DividedRows.LookUpsOfOrder.BY_PRICE;
                 long read = rowsRead();
                 assertRows(execute("SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 3", "{\"filter\": {\"d\": 0}, \"sort\": {\"a\": -1}}"), row(3992), row(3984), row(3976));
                 assertThat(rowsRead() - read).isLessThan(8);
                 // all that match come after the others, so they are looked up after some reads
+                DividedRows.lookUps = DividedRows.LookUpsOfOrder.NEVER;
                 read = rowsRead();
                 assertRows(execute("SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 3", "{\"filter\": {\"e\": 0}, \"sort\": {\"a\": -1}}"), row(999), row(998), row(997));
                 assertThat(rowsRead() - read).isLessThan(500);
@@ -2756,7 +2788,7 @@ public class RowIndexTest extends JsonIndexTester
     {
         long seed = System.nanoTime();
         Random random = new Random(seed);
-        DividedRows.minMatches = 600;
+        DividedRows.lookUps = DividedRows.LookUpsOfOrder.NEVER;
         for (int round = 0; round < 5; round++)
         {
             createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int)");
@@ -2812,7 +2844,7 @@ public class RowIndexTest extends JsonIndexTester
                 execute("UPDATE %s SET b = 1 WHERE id = ?", byToken.get(i));
         }
         flush();
-        DividedRows.minMatches = 200;
+        DividedRows.lookUps = DividedRows.LookUpsOfOrder.NEVER;
         long read = rowsRead();
         assertThat(execute("SELECT id FROM %s WHERE expr(" + index + ", '{\"filter\": {\"a\": 1}, \"sort\": {\"n\": -1}}') AND token(id) <= token(?) LIMIT 50", byToken.get(2499)).size()).isEqualTo(50);
         // these and the others up to the last of them, a quarter of the rows
@@ -2839,7 +2871,6 @@ public class RowIndexTest extends JsonIndexTester
         for (int id = 0; id < 5000; id++)
             execute("UPDATE %s SET b = 1 WHERE id = ?", id);
         flush();
-        DividedRows.minMatches = 200;
         for (String filter : new String[]{ "{\"a\": 2}", "{\"$or\": [{\"a\": 2, \"b\": {\"$ne\": 0}}, {\"n\": 1}]}" })
         {
             long read = rowsRead();
@@ -3280,13 +3311,12 @@ public class RowIndexTest extends JsonIndexTester
         execute("UPDATE %s SET title = 'blue' WHERE id = 17");
         execute("UPDATE %s SET nums = nums + [5] WHERE id = 18");
         execute("UPDATE %s SET nums = [-7] WHERE id = 20");
-        int before = DividedRows.minMatches;
         try
         {
             beforeAndAfterFlush(() -> {
-                for (int minMatches : new int[]{ 4096, 100 })
+                for (DividedRows.LookUpsOfOrder lookUps : new DividedRows.LookUpsOfOrder[]{ DividedRows.LookUpsOfOrder.ALWAYS, DividedRows.LookUpsOfOrder.NEVER })
                 {
-                    DividedRows.minMatches = minMatches;
+                    DividedRows.lookUps = lookUps;
                     assertReads(60, "{\"sort\": {\"$search\": {\"query\": \"red fox\", \"path\": [\"title\", \"body\"]}}}", (Integer[]) null);
                     assertReads(60, "{\"filter\": {\"b\": {\"$gte\": 0}}, \"sort\": {\"nums.0\": 1}}", 20, 0, 1, 2);
                     assertReads(60, "{\"sort\": {\"nums.0\": -1}}", rows - 1, rows - 2);
@@ -3295,7 +3325,7 @@ public class RowIndexTest extends JsonIndexTester
         }
         finally
         {
-            DividedRows.minMatches = before;
+            DividedRows.lookUps = DividedRows.LookUpsOfOrder.BY_PRICE;
         }
     }
 
