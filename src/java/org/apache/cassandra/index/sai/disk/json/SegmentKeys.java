@@ -20,14 +20,15 @@ import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 
 import org.apache.cassandra.index.json.model.Encodings;
+import org.apache.cassandra.index.json.model.EscapedPaths;
 import org.apache.cassandra.index.json.model.JsonValue;
-import org.apache.cassandra.index.json.model.JsonValue.ContainerValue;
-import org.apache.cassandra.index.json.model.TypedValueEncoder;
+import org.apache.cassandra.index.json.model.Utf8;
 import org.apache.cassandra.index.json.pattern.Grams;
 
 /**
  * The keys of a segment: a byte that puts the document itself before its paths, the path, a byte that no path has, the kind of
- * the entry, and the typed value. In the order of their bytes all entries of a path are together, and its values are in the
+ * the entry, and the typed value. A path can go through arrays by {@code [*]}, which stands for all elements, or {@code [0]}. Of a path with {@code [*]} a row can have
+ * several values, so they have the kind {@link #ELEMENT}, and the row has one {@link #VALUE} without a typed value to tell that it has the path. In the order of their bytes all entries of a path are together, and its values are in the
  * order in which they are sorted: null, numbers, strings, objects, arrays, UUIDs, object ids, booleans, dates.
  */
 public final class SegmentKeys
@@ -36,7 +37,7 @@ public final class SegmentKeys
     static final byte GRAM = 0;
     /** The value at the path. A row has at most one. */
     public static final byte VALUE = 1;
-    /** An element of the array at the path. */
+    /** An element of the array at the path, or a value at a path with {@code [*]}. */
     public static final byte ELEMENT = 2;
     /** The length of the array at the path. */
     public static final byte LENGTH = 3;
@@ -55,6 +56,11 @@ public final class SegmentKeys
 
     /** Never occurs in UTF-8. */
     static final byte END_OF_PATH = (byte) 0xFF;
+    /** After the path of an array, for all of its elements, and before {@link #FIRST} only for the first one. Never occurs in UTF-8 either. */
+    static final byte IN_ARRAY = (byte) 0xFE;
+    static final byte FIRST = '0';
+    private static final String ANY_STEP = ".&*";
+    private static final String FIRST_STEP = ".&0";
     static final byte DOCUMENT = 0;
     static final byte MEMBER = 1;
     /** Of a string in a key. Longer strings with the same start have the same key, so the document has to be looked at. */
@@ -66,9 +72,6 @@ public final class SegmentKeys
     static final byte OBJECT = Encodings.SORT_OBJECT;
     static final byte ARRAY = Encodings.SORT_ARRAY;
 
-    /** Of the hash of an object or an array in another array. The document has to be looked at after a match anyway. */
-    private static final int ELEMENT_HASH_BYTES = 8;
-
     private SegmentKeys()
     {
     }
@@ -78,13 +81,97 @@ public final class SegmentKeys
      */
     public static byte[] prefix(String path, byte kind)
     {
-        byte[] utf8 = path.getBytes(StandardCharsets.UTF_8);
-        byte[] prefix = new byte[utf8.length + 3];
-        prefix[0] = utf8.length == 0 ? DOCUMENT : MEMBER;
-        System.arraycopy(utf8, 0, prefix, 1, utf8.length);
-        prefix[utf8.length + 1] = END_OF_PATH;
-        prefix[utf8.length + 2] = kind;
-        return prefix;
+        byte[] prefix = new byte[3 * path.length() + 3];
+        int end = writePath(path, prefix);
+        prefix[end] = END_OF_PATH;
+        prefix[end + 1] = kind;
+        return Arrays.copyOf(prefix, end + 2);
+    }
+
+    /**
+     * @param path that names no other position in an array than the first and any
+     * @param key with three bytes for each character, and one
+     * @return the end of the path in the key
+     */
+    static int writePath(String path, byte[] key)
+    {
+        key[0] = path.isEmpty() ? DOCUMENT : MEMBER;
+        int end = 1;
+        int from = 0;
+        for (int mark = path.indexOf(".&"); mark >= 0; mark = path.indexOf(".&", mark + 2))
+        {
+            boolean isAny = isStep(path, mark, ANY_STEP);
+            boolean isFirst = !isAny && isStep(path, mark, FIRST_STEP);
+            boolean isName = path.startsWith(".&=", mark);
+            if (!isAny && !isFirst && !isName)
+                continue;
+            end = Utf8.write(path, from, isName ? mark + 1 : mark, key, end, key.length);
+            if (!isName)
+                key[end++] = IN_ARRAY;
+            if (isFirst)
+                key[end++] = FIRST;
+            from = mark + 3;
+        }
+        return Utf8.write(path, from, path.length(), key, end, key.length);
+    }
+
+    private static boolean isStep(String path, int from, String step)
+    {
+        int end = from + step.length();
+        return path.startsWith(step, from) && (end == path.length() || path.charAt(end) == '.');
+    }
+
+    /**
+     * @return whether a row can have several values at the path
+     */
+    public static boolean isOfAny(String path)
+    {
+        for (int step = path.indexOf(ANY_STEP); step >= 0; step = path.indexOf(ANY_STEP, step + 1))
+        {
+            if (isStep(path, step, ANY_STEP))
+                return true;
+        }
+        return false;
+    }
+
+    /**
+     * @param prefix as {@link #prefix} gives it
+     */
+    static boolean isOfAny(byte[] prefix)
+    {
+        for (int i = 0; i < prefix.length; i++)
+        {
+            if (prefix[i] == IN_ARRAY && prefix[i + 1] != FIRST)
+                return true;
+        }
+        return false;
+    }
+
+    /**
+     * @return the {@link #prefix} of the keys for the values at a path
+     */
+    static byte[] ofValues(String path)
+    {
+        if (!isOfAny(path))
+            return prefix(path, VALUE);
+        String array = path.endsWith(ANY_STEP) ? path.substring(0, path.length() - ANY_STEP.length()) : null;
+        return prefix(array != null && !isOfAny(array) ? array : path, ELEMENT);
+    }
+
+    /**
+     * @return the {@link #prefix} of the keys for the elements of the arrays at a path
+     */
+    static byte[] ofElements(String path)
+    {
+        return ofValues(path + ANY_STEP);
+    }
+
+    /**
+     * @return the {@link #prefix} of the keys for patterns, which don't tell in which element of an array a string is
+     */
+    static byte[] ofGrams(String path)
+    {
+        return prefix(EscapedPaths.withoutPositions(path), GRAM);
     }
 
     /**
@@ -92,7 +179,19 @@ public final class SegmentKeys
      */
     static String path(byte[] prefix)
     {
-        return new String(prefix, 1, prefix.length - 3, StandardCharsets.UTF_8);
+        StringBuilder path = new StringBuilder();
+        int from = 1;
+        int end = prefix.length - 2;
+        for (int i = from; i < end; i++)
+        {
+            if (prefix[i] != IN_ARRAY)
+                continue;
+            boolean isFirst = prefix[i + 1] == FIRST;
+            path.append(new String(prefix, from, i - from, StandardCharsets.UTF_8)).append(isFirst ? FIRST_STEP : ANY_STEP);
+            i += isFirst ? 1 : 0;
+            from = i + 1;
+        }
+        return path.append(new String(prefix, from, end - from, StandardCharsets.UTF_8)).toString();
     }
 
     public static byte[] key(String path, byte kind, byte[] typedValue)
@@ -121,14 +220,6 @@ public final class SegmentKeys
     }
 
     /**
-     * The typed value of an element of an array, which has the start of a hash of the content if it is an object or an array.
-     */
-    static byte[] elementValue(JsonValue value)
-    {
-        return value.isContainer() ? TypedValueEncoder.containerHash((ContainerValue) value, ELEMENT_HASH_BYTES) : typedValue(value);
-    }
-
-    /**
      * @param sortKey the {@link Encodings#sortKey} of a value with any number of bytes of a string
      */
     public static byte[] cut(byte[] sortKey)
@@ -137,17 +228,21 @@ public final class SegmentKeys
     }
 
     /**
-     * @return whether longer strings, or other containers in an array, can have the same typed value
+     * @return whether longer strings can have the same typed value
      */
     public static boolean isCut(byte[] typedValue)
     {
-        return typedValue.length == 1 + MAX_STRING_BYTES && typedValue[0] == STRING
-               || typedValue.length == 1 + ELEMENT_HASH_BYTES && TypedValueEncoder.isContainerHash(typedValue);
+        return typedValue.length == 1 + MAX_STRING_BYTES && typedValue[0] == STRING;
     }
 
     static byte[] length(int length)
     {
         return new byte[]{ (byte) (length >>> 24), (byte) (length >>> 16), (byte) (length >>> 8), (byte) length };
+    }
+
+    static byte kind(byte[] key)
+    {
+        return key[endOfPath(key, key.length) + 1];
     }
 
     /**

@@ -53,7 +53,6 @@ import org.apache.cassandra.utils.Hex;
 import org.apache.lucene.util.NumericUtils;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public class TypedValueEncoderTest
 {
@@ -71,12 +70,6 @@ public class TypedValueEncoderTest
         assertContainerHash("[null,true,{\"$date\":5},0.1,\"\u20ac\"]", "60" + "8f69b07698db278990746394717c929a");
         assertContainerHash("{\"a.b\":-1}", "61" + "15bb701853107e3c0a55978498c117b9");
         assertContainerHash("[{\"$binary\":\"QQ==\"}]", "60" + "187441891e2c8129b694534db1024d74");
-
-        // 8-byte hash matches the prefix of the 16-byte hash
-        ContainerValue container = container("[1,[\"x\"],{}]");
-        assertHex(TypedValueEncoder.containerHash(container, 8), "60" + "f410c41a08677480");
-        assertThatThrownBy(() -> TypedValueEncoder.containerHash(container, 4))
-        .isInstanceOf(IllegalArgumentException.class);
     }
 
     @Test
@@ -247,7 +240,6 @@ public class TypedValueEncoderTest
             ContainerValue value = container(json);
             byte[] bytes = TypedValueEncoder.containerHash(value);
             assertThat(bytes).as(description).isEqualTo(reference(value, false));
-            assertThat(TypedValueEncoder.containerHash(value, 8)).as(description).isEqualTo(Arrays.copyOf(bytes, 9));
 
             // two values are equal when this text is the same
             String text = normalized(value);

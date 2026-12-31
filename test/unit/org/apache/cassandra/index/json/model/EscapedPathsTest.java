@@ -47,6 +47,36 @@ public class EscapedPathsTest
     }
 
     @Test
+    public void testPositionsAndNamesOfDigits()
+    {
+        assertSegments("a.&2.b.&*.&=2", "a", EscapedPaths.position(2), "b", EscapedPaths.ANY, EscapedPaths.member("2"));
+        assertThat(EscapedPaths.member("two")).isEqualTo("two");
+        assertThat(EscapedPaths.member("02")).isEqualTo("02");
+
+        assertStep(EscapedPaths.position(2), null, 2, false);
+        assertStep(EscapedPaths.ANY, null, -1, false);
+        assertStep(EscapedPaths.member("2"), "2", -1, false);
+        assertStep("2", "2", 2, true);
+        assertStep("a", "a", -1, false);
+
+        // these are names with an ampersand, which a path has with two
+        assertSegments("a.&&2.&&*.&&=2", "a", "&2", "&*", "&=2");
+        for (String path : List.of("a.&02", "a.&=x", "a.&**", "a.&-1", "a.&2x", "a.x&2", "a.&9999999999"))
+            assertThatIllegalArgumentException().as(path).isThrownBy(() -> EscapedPaths.split(path));
+
+        assertThat(EscapedPaths.withoutPositions("a.&2.b.&*.&=2.3")).isEqualTo("a.b.2.3");
+        assertThat(EscapedPaths.withAnyPositions("a.&2.b.&*.&=2.3")).isEqualTo("a.&*.b.&*.&=2.3");
+        assertThat(EscapedPaths.quote("a.&2.b.&*.&=2")).isEqualTo("'a[2].b[*]['2']'");
+    }
+
+    private static void assertStep(String segment, String memberName, int position, boolean isEither)
+    {
+        assertThat(EscapedPaths.memberName(segment)).as(segment).isEqualTo(memberName);
+        assertThat(EscapedPaths.arrayPosition(segment)).as(segment).isEqualTo(position);
+        assertThat(EscapedPaths.isEither(segment)).as(segment).isEqualTo(isEither);
+    }
+
+    @Test
     public void testEmptySegments()
     {
         assertSegments("a.", "a", "");

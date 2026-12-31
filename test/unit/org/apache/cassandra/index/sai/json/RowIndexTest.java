@@ -1073,6 +1073,9 @@ public class RowIndexTest extends JsonIndexTester
                 String isMissing = "{\"filter\": {\"" + second + "\": " + (column.equals("t") ? "null" : "{\"$exists\": false}") + "}";
                 assertRows(search(isMissing + "}"), row(1));
                 assertRows(executeLocalSearch("SELECT count(*) FROM %s WHERE expr(" + index + ", ?)", isMissing + "}"), row(1L));
+                // an order is only possible by the first element of an array
+                if (second.endsWith(".1"))
+                    continue;
                 assertRows(search(isMissing + ", \"sort\": {\"" + second + "\": 1}}"), row(1));
                 assertRows(search("{\"sort\": {\"" + second + "\": 1}}"), row(1), row(2));
                 assertRows(search("{\"sort\": {\"" + second + "\": -1}}"), row(2), row(1));
@@ -1111,13 +1114,13 @@ public class RowIndexTest extends JsonIndexTester
         disableCompaction();
         index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
         for (int id = 1; id <= 5; id++)
-            execute("INSERT INTO %s (id, p, m) VALUES (" + id + ", (" + id + ", null), {'k': (" + id + ", null)})");
+            execute("INSERT INTO %s (id, p, m) VALUES (" + id + ", (null, " + id + "), {'k': (null, " + id + ")})");
         execute("INSERT INTO %s (id, p, m) VALUES (10, (10, 10), {'k': (10, 10)})");
         flush();
         for (int id = 1; id <= 5; id++)
             execute("UPDATE %s SET a = 1 WHERE id = ?", id);
         beforeAndAfterFlushAndCompaction(() -> {
-            for (String path : new String[]{ "p.1", "m.k.1" })
+            for (String path : new String[]{ "p.0", "m.k.0" })
             {
                 assertRowsIgnoringOrder(search("{\"sort\": {\"" + path + "\": {\"order\": \"asc\", \"missing\": \"_last\"}}}"), row(1), row(2), row(3), row(4), row(5), row(10));
                 assertRowsIgnoringOrder(search("{\"sort\": {\"" + path + "\": {\"order\": \"asc\", \"missing\": \"_first\"}}}"), row(1), row(2), row(3), row(4), row(5), row(10));

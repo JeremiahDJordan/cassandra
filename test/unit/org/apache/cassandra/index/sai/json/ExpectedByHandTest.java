@@ -102,7 +102,7 @@ public class ExpectedByHandTest extends JsonSAITester
     }
 
     /**
-     * A segment of a path that is a number is a position when it meets an array, as in a filter.
+     * A segment 0 of a path is the first element of an array, and not a member of that name as it can be in a filter.
      */
     @Test
     public void testSortThroughArrays() throws Exception
@@ -116,11 +116,72 @@ public class ExpectedByHandTest extends JsonSAITester
                   "!{\"a\": [9], \"x\": [{\"y\": [3, 3]}]}",
                   "{\"a\": [10, 1], \"x\": [{\"y\": {\"1\": 2, \"01\": 7}}]}",
                   "!{\"a\": {\"0\": 11}, \"x\": [{\"y\": [4, 1]}, 6]}");
-            assertSorted(message, "a.0", "a", "b", "c", "d", "e");
-            assertSorted(message, "x.0.y.1", "e", "d", "c", "b", "a");
+            assertFirst(message);
             compact();
-            assertSorted(message + " compacted", "a.0", "a", "b", "c", "d", "e");
-            assertSorted(message + " compacted", "x.0.y.1", "e", "d", "c", "b", "a");
+            assertFirst(message + " compacted");
+        }
+    }
+
+    private void assertFirst(String message)
+    {
+        assertThat(ids("{\"sort\": {\"a.0\": -1}}", 100)).as(message).startsWith("d", "c", "a").hasSize(5);
+        assertThat(ids("{\"sort\": {\"x.0.y.0\": -1}}", 100)).as(message).startsWith("e", "c", "a").hasSize(5);
+        for (String path : new String[]{ "x.0.y.1", "a.1" })
+            assertThatThrownBy(() -> ids("{\"sort\": {\"" + path + "\": 1}}", 100)).as(message).hasMessageContaining("only possible for the first one, at position 0");
+    }
+
+    @Test
+    public void testContainersInArraysOfArrays() throws Exception
+    {
+        for (Place place : Place.values())
+        {
+            write(place,
+                  "{\"n\": 1, \"v\": [[{\"x\": 1}]]}",
+                  "!{\"n\": 2, \"v\": [[[1, {\"x\": 2}]]]}",
+                  "{\"n\": 3, \"v\": {\"w\": [[{\"x\": 1}], 3]}}",
+                  "{\"n\": 4, \"v\": [2, [{\"x\": 1}, {\"x\": [2, {\"y\": 3}]}]]}",
+                  "{\"n\": 5, \"v\": [[[1, {\"x\": 2}]]]}");
+            for (String message : List.of(place.toString(), place + " compacted"))
+            {
+                assertFound(message, "{\"v.&0\": {\"$elemMatch\": {\"$eq\": {\"x\": 1}}}}", "a");
+                assertFound(message, "{\"v.0\": {\"$all\": [{\"x\": 1}]}}", "a");
+                assertFound(message, "{\"v.&0\": [{\"x\": 1}]}", "a");
+                assertFound(message, "{\"v\": [[{\"x\": 1}]]}", "a");
+                assertFound(message, "{\"v.&0.&0\": [1, {\"x\": 2}]}", "b", "e");
+                assertFound(message, "{\"v.&0\": {\"$elemMatch\": {\"$eq\": [1, {\"x\": 2}]}}}", "b", "e");
+                assertFound(message, "{\"v.w.&0\": {\"$elemMatch\": {\"$eq\": {\"x\": 1}}}}", "c");
+                assertFound(message, "{\"v.&1\": {\"$elemMatch\": {\"$eq\": {\"x\": [2, {\"y\": 3}]}}}}", "d");
+                assertFound(message, "{\"v.&1.&1.x\": {\"$elemMatch\": {\"$eq\": {\"y\": 3}}}}", "d");
+                compact();
+            }
+        }
+    }
+
+    /**
+     * An empty value in one element says nothing of the others.
+     */
+    @Test
+    public void testValuesBesideEmptyOnes() throws Exception
+    {
+        for (Place place : Place.values())
+        {
+            write(place,
+                  "{\"n\": 1, \"v\": [null, 5]}",
+                  "!{\"n\": 2, \"v\": [5, null]}",
+                  "{\"n\": 3, \"v\": [{\"x\": []}, {\"x\": [1]}]}",
+                  "{\"n\": 4, \"v\": [{\"x\": 1}, {\"x\": {}}]}",
+                  "{\"n\": 5, \"v\": [{\"x\": null}, {\"x\": null}, {\"x\": 2}]}");
+            for (String message : List.of(place.toString(), place + " compacted"))
+            {
+                assertFound(message, "{\"v.&1\": {\"$hasValue\": true}}", "a", "c");
+                assertFound(message, "{\"v.&1\": {\"$hasValue\": false}}", "b", "d", "e");
+                assertFound(message, "{\"v.&1\": {\"$exists\": true, \"$null\": false}}", "a", "c", "d", "e");
+                assertFound(message, "{\"v.1.x\": {\"$hasValue\": true}}", "c");
+                assertFound(message, "{\"v.&2.x\": {\"$hasValue\": true}}", "e");
+                assertFound(message, "{\"v.0.x\": {\"$hasValue\": true}}", "d");
+                assertFound(message, "{\"v.&1.x\": {\"$exists\": true, \"$null\": false}}", "c", "d");
+                compact();
+            }
         }
     }
 

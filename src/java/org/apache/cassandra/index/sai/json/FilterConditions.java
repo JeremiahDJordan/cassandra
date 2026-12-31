@@ -24,12 +24,14 @@ import java.util.Set;
 import java.util.function.Function;
 import javax.annotation.Nullable;
 
+import org.apache.cassandra.index.json.model.EscapedPaths;
 import org.apache.cassandra.index.json.model.JsonValue;
 import org.apache.cassandra.index.json.query.Filter;
 import org.apache.cassandra.index.json.query.Operator;
 import org.apache.cassandra.index.json.text.SearchLimit;
 import org.apache.cassandra.index.json.text.TextQuery;
 import org.apache.cassandra.index.sai.disk.json.SegmentCondition;
+import org.apache.cassandra.index.sai.disk.json.SegmentKeys;
 
 /**
  * Turns a filter into conditions on the keys of a segment. All documents that match the filter match all conditions; others can too, so each
@@ -243,9 +245,54 @@ final class FilterConditions
 
     private void add(Filter.Condition condition, Set<String> patternPaths, @Nullable JsonIndex merged, SearchLimit work, List<SegmentCondition> conditions)
     {
-        String path = condition.path();
+        List<KeyPath> paths = KeyPath.of(condition.path(), condition.segments());
+        if (paths.size() == 1 && paths.get(0).isExact)
+        {
+            add(condition, condition.operator(), paths.get(0).path, patternPaths, merged, work, cut, conditions);
+            return;
+        }
+        Operator operator = condition.operator();
+        Operator positive = operator.isNegation() ? operator.negation() : operator;
+        boolean isExact = true;
+        for (KeyPath path : paths)
+            isExact &= path.isExact;
+        // of a path with more steps of digits than are looked up only the documents tell
+        if (paths.isEmpty() || operator == Operator.NOT_ALL || operator.isNegation() && !isExact)
+        {
+            isComplete = false;
+            return;
+        }
+        if (operator.isNegation())
+            addNegation(doubtful -> anyOf(condition, positive, paths, patternPaths, merged, work, doubtful), conditions);
+        else
+            conditions.add(anyOf(condition, positive, paths, patternPaths, merged, work, cut));
+    }
+
+    /**
+     * The condition at one of the paths. Of one that isn't exact the rows may not match.
+     */
+    private SegmentCondition anyOf(Filter.Condition condition, Operator operator, List<KeyPath> paths, Set<String> patternPaths, @Nullable JsonIndex merged, SearchLimit work,
+                                   @Nullable List<SegmentCondition> cut)
+    {
+        List<SegmentCondition> any = new ArrayList<>(paths.size());
+        for (KeyPath path : paths)
+        {
+            List<SegmentCondition> all = new ArrayList<>();
+            boolean wasComplete = isComplete;
+            add(condition, operator, path.path, patternPaths, merged, work, path.isExact ? cut : null, all);
+            if (!path.isExact)
+                isComplete = wasComplete;
+            SegmentCondition ofPath = all.isEmpty() ? SegmentCondition.isDocument().notExact() : SegmentCondition.intersection(all, work);
+            any.add(path.isExact ? ofPath : ofPath.notExact());
+        }
+        return any.size() == 1 ? any.get(0) : SegmentCondition.union(any);
+    }
+
+    private void add(Filter.Condition condition, Operator operator, String path, Set<String> patternPaths, @Nullable JsonIndex merged, SearchLimit work,
+                     @Nullable List<SegmentCondition> cut, List<SegmentCondition> conditions)
+    {
         List<JsonValue> literals = condition.literals();
-        switch (condition.operator())
+        switch (operator)
         {
             case EQ:
             case IN:
@@ -262,11 +309,11 @@ final class FilterConditions
             case NOT_GTE:
             case NOT_LT:
             case NOT_LTE:
-                addNegation(doubtful -> range(path, condition.operator().negation(), literals.get(0), work, doubtful), conditions);
+                addNegation(doubtful -> range(path, operator.negation(), literals.get(0), work, doubtful), conditions);
                 break;
             case ALL:
                 for (JsonValue literal : literals)
-                    conditions.add(cut == null || literal.isContainer() ? SegmentCondition.contains(path, literal)
+                    conditions.add(cut == null || literal.isContainer() ? SegmentCondition.contains(path, literal, work)
                                                                         : SegmentCondition.anyOf(path, List.of(literal), work, cut));
                 break;
             case EXISTS:
@@ -283,31 +330,34 @@ final class FilterConditions
                 break;
             case HAS_VALUE:
                 conditions.add(SegmentCondition.exists(path));
+                // which element has the empty value isn't known
+                if (SegmentKeys.isOfAny(path))
+                    break;
                 conditions.add(SegmentCondition.not(SegmentCondition.isEmpty(path)));
-                leaveContainers(path);
+                leaveContainers(path, cut);
                 break;
             case NOT_HAS_VALUE:
                 List<SegmentCondition> without = new ArrayList<>(List.of(SegmentCondition.not(SegmentCondition.exists(path)), SegmentCondition.isEmpty(path)));
-                if (leaveContainers(path))
+                if (leaveContainers(path, cut))
                     without.add(SegmentCondition.isAnyContainer(path));
                 conditions.add(SegmentCondition.union(without));
                 break;
             case SIZE:
-                conditions.add(hasLength(condition, work));
+                conditions.add(hasLength(condition, path, work));
                 break;
             case NOT_SIZE:
-                conditions.add(SegmentCondition.not(hasLength(condition, work)));
+                conditions.add(SegmentCondition.not(hasLength(condition, path, work)));
                 break;
             case ELEM_MATCH:
-                conditions.add(element(condition, work, cut));
+                conditions.add(element(condition, path, work, cut));
                 break;
             case NOT_ELEM_MATCH:
-                addNegation(doubtful -> element(condition, work, doubtful), conditions);
+                addNegation(doubtful -> element(condition, path, work, doubtful), conditions);
                 break;
             case LIKE:
             case FUZZY:
             case REGEXP:
-                conditions.add(SegmentCondition.matching(path, condition.pattern(), patternPaths.contains(path), work));
+                conditions.add(SegmentCondition.matching(path, condition.pattern(), patternPaths.contains(EscapedPaths.withoutPositions(path)), work));
                 break;
             case GEO_WITHIN:
                 conditions.add(SegmentCondition.withinArea(path, condition.area(), work));
@@ -320,7 +370,7 @@ final class FilterConditions
                 isComplete = false;
                 break;
             default:
-                addRange(range(path, condition.operator(), literals.get(0), work, cut), conditions);
+                addRange(range(path, operator, literals.get(0), work, cut), conditions);
         }
     }
 
@@ -369,7 +419,7 @@ final class FilterConditions
      *
      * @return whether the conditions have to find them
      */
-    private boolean leaveContainers(String path)
+    private boolean leaveContainers(String path, @Nullable List<SegmentCondition> cut)
     {
         if (cut == null)
             isComplete = false;
@@ -378,10 +428,10 @@ final class FilterConditions
         return cut == null;
     }
 
-    private static SegmentCondition hasLength(Filter.Condition condition, SearchLimit work)
+    private static SegmentCondition hasLength(Filter.Condition condition, String path, SearchLimit work)
     {
         if (condition.ranges().isEmpty())
-            return SegmentCondition.hasLength(condition.path(), length(condition.size(0)));
+            return SegmentCondition.hasLength(path, length(condition.size(0)));
         int from = 0;
         int to = Integer.MAX_VALUE;
         for (int i = 0; i < condition.ranges().size(); i++)
@@ -393,7 +443,7 @@ final class FilterConditions
             else
                 to = operator == Operator.LT ? bound : length(bound + 1L);
         }
-        return SegmentCondition.hasLength(condition.path(), from, Math.max(from, to), work);
+        return SegmentCondition.hasLength(path, from, Math.max(from, to), work);
     }
 
     /**
@@ -404,10 +454,10 @@ final class FilterConditions
         return (int) Math.min(size, Integer.MAX_VALUE);
     }
 
-    private static SegmentCondition element(Filter.Condition condition, SearchLimit work, @Nullable List<SegmentCondition> cut)
+    private static SegmentCondition element(Filter.Condition condition, String path, SearchLimit work, @Nullable List<SegmentCondition> cut)
     {
         if (condition.ranges().isEmpty())
-            return SegmentCondition.hasElement(condition.path(), condition.literals(), work, cut);
+            return SegmentCondition.hasElement(path, condition.literals(), work, cut);
         JsonValue from = null;
         JsonValue to = null;
         boolean includesFrom = false;
@@ -426,7 +476,7 @@ final class FilterConditions
                 includesTo = operator == Operator.LTE;
             }
         }
-        return SegmentCondition.elementInRange(condition.path(), from, includesFrom, to, includesTo, work, cut);
+        return SegmentCondition.elementInRange(path, from, includesFrom, to, includesTo, work, cut);
     }
 
     private static SegmentCondition range(String path, Operator operator, JsonValue bound, SearchLimit work, @Nullable List<SegmentCondition> cut)

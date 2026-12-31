@@ -504,13 +504,14 @@ public final class MemorySearch
             {
                 if (condition.grams.isEmpty() || rows.isEmpty())
                     continue;
-                ValuesByRow values = segment.valuesByRow(condition.prefix);
+                // a row can have several strings at a path through arrays
+                ValuesByRow values = SegmentKeys.isOfAny(condition.prefix) ? null : segment.valuesByRow(condition.prefix);
                 if (values != null)
                 {
                     rows.retain(new StringTest(condition, values, steps));
                     continue;
                 }
-                // another thread is making them
+                // or another thread is making them
                 RowSet.Builder ofStrings = builder(condition.work);
                 addMatching(condition, condition.prefix, ofStrings);
                 addMatching(condition, SegmentMatches.withKind(condition.prefix, SegmentKeys.ELEMENT), ofStrings);

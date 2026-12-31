@@ -117,11 +117,11 @@ public class JsonExpressionTest extends JsonCQLTester
         JsonTableModel model = new JsonTableModel();
         for (int i = 0; i < 200; i++)
             model.apply(random.write());
-        model.apply(JsonTableModel.Write.insert("a", "{\"a.b\":[0,{\"price\":2}],\"maker\":{\"name\":\"running\"},\"title\":[\"red\",\"running shoes\"]}", null, 1));
+        model.apply(JsonTableModel.Write.insert("a", "{\"a.b\":[{\"price\":2},{\"price\":2}],\"maker\":{\"name\":\"running\"},\"title\":[\"red\",\"running shoes\"]}", null, 1));
 
         List<String> queries = new ArrayList<>();
-        queries.add("{\"sort\":{\"a&.b.1.price\":1}}");
-        queries.add("{\"filter\":{\"_id\":\"a\",\"a&.b\":{\"$size\":2}},\"sort\":{\"a&.b.1.price\":1}}");
+        queries.add("{\"sort\":{\"a&.b.0.price\":1}}");
+        queries.add("{\"filter\":{\"_id\":\"a\",\"a&.b\":{\"$size\":2}},\"sort\":{\"a&.b.0.price\":1}}");
         queries.add("{\"filter\":{\"a&.b.1.price\":2},\"sort\":{\"a&.b\":1}}");
         queries.add("{\"filter\":{\"maker.name\":{\"$match\":\"running\"}},\"sort\":{\"maker\":1}}");
         queries.add("{\"sort\":{\"$search\":{\"query\":\"runn\",\"prefix\":true,\"path\":[\"title\",\"maker.name\"]}}}");

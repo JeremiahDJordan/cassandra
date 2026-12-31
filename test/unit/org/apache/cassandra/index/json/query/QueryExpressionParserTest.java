@@ -77,6 +77,35 @@ public class QueryExpressionParserTest
     }
 
     @Test
+    public void testAnyPosition()
+    {
+        String error = "Any position of an array can't be in a path, at path '";
+        assertInvalidFilter("{\"a.&*\": 1}", error + "filter.a&.&&*'");
+        assertInvalidFilter("{\"a.&*.b\": {\"$exists\": true}}", error + "filter.a&.&&*&.b'");
+        assertInvalid("{\"sort\": {\"a.&*.b\": 1}}", error + "sort.a&.&&*&.b'");
+    }
+
+    @Test
+    public void testSortByDigits() throws Exception
+    {
+        String error = "A sort by an element of an array is only possible for the first one, at position 0";
+        assertInvalid("{\"sort\": {\"scores.2024\": 1}}", error + ". The member of an object with the name 2024 is written &=2024, at path 'sort.scores&.2024'");
+        assertInvalid("{\"sort\": {\"scores.&2\": 1}}", error + ", at path 'sort.scores&.&&2'");
+        assertSort("{\"sort\": {\"scores.&=2024\": 1}}", "scores.&=2024", false);
+    }
+
+    /**
+     * A document is an object, so its first step has no position.
+     */
+    @Test
+    public void testMarkedFirstStep() throws Exception
+    {
+        assertFilter("{\"&=2\": 5}", "{\"2\":{\"$eq\":5}}");
+        assertSort("{\"sort\": {\"&=2.a\": 1}}", "2.a", false);
+        assertInvalidFilter("{\"&2\": 5}", "A document has no positions, at path 'filter.&&2'");
+    }
+
+    @Test
     public void testSort() throws Exception
     {
         assertThat(parse("{\"filter\": {}}").sort()).isNull();
@@ -689,7 +718,7 @@ public class QueryExpressionParserTest
         assertInvalidFilter("{\"$and\": [{\"$or\": []}, {\"a\": {\"$size\": -1}}]}",
                             "Not an integer of 0 or more, at path 'filter.$and.1.a.$size'");
         assertInvalidFilter("{\"a&\": {\"$nin\": []}}",
-                            "An ampersand must be followed by a dot or an ampersand, at path 'filter.a&&'");
+                            "An ampersand must be followed by a dot, an ampersand, a position in an array or = and the digits of a name, at path 'filter.a&&'");
     }
 
     @Test
@@ -707,7 +736,7 @@ public class QueryExpressionParserTest
 
         assertInvalidFilter("{\"\": 1}", "Empty path, at path 'filter.'");
         assertInvalidFilter("{\"a&b\": 1}",
-                            "An ampersand must be followed by a dot or an ampersand, at path 'filter.a&&b'");
+                            "An ampersand must be followed by a dot, an ampersand, a position in an array or = and the digits of a name, at path 'filter.a&&b'");
         for (String path : List.of("a.$b", "a.$vector", ".$", "$x.y"))
             assertInvalidFilter("{\"" + path + "\": 1}",
                                 "Unknown operator, or path segment that starts with $, at path 'filter." +
