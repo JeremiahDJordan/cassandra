@@ -855,29 +855,29 @@ public class QueryExpressionParserTest
     {
         FilterLimits limits = FilterLimits.DEFAULT;
         assertThat(limits.maxInValues).isEqualTo(1_000);
-        assertThat(limits.maxProperties).isEqualTo(64);
-        assertThat(limits.maxObjects).isEqualTo(256);
-        assertThat(limits.maxDepth).isEqualTo(16);
+        assertThat(limits.maxProperties).isEqualTo(256);
+        assertThat(limits.maxObjects).isEqualTo(512);
+        assertThat(limits.maxDepth).isEqualTo(40);
 
         String values = Strings.repeat("1,", 999) + '1';
         assertThat(((Filter.Condition) filter("{\"a\":{\"$in\":[" + values + "]}}")).literals()).hasSize(1_000);
         assertInvalidFilter("{\"a\":{\"$in\":[1," + values + "]}}",
                             "List of 1001 values, more than 1000, at path 'filter.a.$in'");
 
-        String operators = Strings.repeat("{\"a\":1},", 63) + "{\"a\":1}";
-        assertThat(((Filter.Group) filter("{\"$or\":[" + operators + "]}")).members()).hasSize(64);
+        String operators = Strings.repeat("{\"a\":1,\"b\":2},", 127) + "{\"a\":1,\"b\":2}";
+        assertThat(((Filter.Group) filter("{\"$or\":[" + operators + "]}")).members()).hasSize(128);
         assertInvalidFilter("{\"$or\":[" + operators + ",{\"b\":1}]}",
-                            "More than 64 operators, at path 'filter.$or.64.b'");
+                            "More than 256 operators, at path 'filter.$or.128.b'");
 
-        String objects = Strings.repeat("{},", 254) + "{}";
+        String objects = Strings.repeat("{},", 510) + "{}";
         assertThat(filter("{\"$and\":[" + objects + "]}").kind()).isEqualTo(Filter.Kind.EVERY_DOCUMENT);
         assertInvalidFilter("{\"$and\":[" + objects + ",{}]}",
-                            "More than 256 filter objects, at path 'filter.$and.255'");
+                            "More than 512 filter objects, at path 'filter.$and.511'");
 
-        assertThat(FilterPrinter.print(filter(nested("{\"$not\":", 16, "{\"a\":1}", "}"))))
+        assertThat(FilterPrinter.print(filter(nested("{\"$not\":", 40, "{\"a\":1}", "}"))))
         .isEqualTo("{\"a\":{\"$eq\":1}}");
-        assertInvalidFilter(nested("{\"$not\":", 17, "{\"a\":1}", "}"),
-                            "More than 16 nested $and, $or, $nor and $not, at path 'filter" + Strings.repeat(".$not", 17) + '\'');
+        assertInvalidFilter(nested("{\"$not\":", 41, "{\"a\":1}", "}"),
+                            "More than 40 nested $and, $or, $nor and $not, at path 'filter" + Strings.repeat(".$not", 38) + ".$no...'");
     }
 
     @Test
@@ -888,9 +888,9 @@ public class QueryExpressionParserTest
         Thread thread = new Thread(null, () -> {
             try
             {
-                assertThat(FilterPrinter.print(filter(nested("{\"$not\":", 16, "{\"a\":1}", "}"))))
+                assertThat(FilterPrinter.print(filter(nested("{\"$not\":", 40, "{\"a\":1}", "}"))))
                 .isEqualTo("{\"a\":{\"$eq\":1}}");
-                parsed.set(filter(nested("{\"b\":1,\"$or\":[{\"c\":1},", 16, "{\"a\":1,\"d\":1}", "]}")));
+                parsed.set(filter(nested("{\"b\":1,\"$or\":[{\"c\":1},", 40, "{\"a\":1,\"d\":1}", "]}")));
 
                 String arrays = nested("[", 996, "", "]");
                 assertThat(filter("{\"a\":" + arrays + '}').kind()).isEqualTo(Filter.Kind.CONDITION);
@@ -916,7 +916,7 @@ public class QueryExpressionParserTest
             assertThat(members).hasSize(2);
             filter = members.get(1);
         }
-        assertThat(levels).isEqualTo(33);
+        assertThat(levels).isEqualTo(81);
     }
 
     @Test

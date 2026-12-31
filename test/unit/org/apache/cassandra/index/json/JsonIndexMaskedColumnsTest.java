@@ -414,6 +414,26 @@ public class JsonIndexMaskedColumnsTest extends JsonCQLTester
     }
 
     @Test
+    public void testPathsOfMaskedDocument() throws Throwable
+    {
+        String[] clauses = { "WHERE doc.n = 1", "WHERE NOT (doc.n = 2 OR doc.title : 'blue')", "ORDER BY doc.n LIMIT 5", "ORDER BY doc.title BM25 OF 'red' LIMIT 5" };
+        alterTable("ALTER TABLE %s ALTER doc MASKED WITH DEFAULT");
+        useUser(USER, PASSWORD);
+        for (String clause : clauses)
+        {
+            assertInvalidMessageNet("cannot query masked columns [doc]", "SELECT id FROM %s " + clause);
+            assertInvalidMessageNet("cannot query masked columns [doc]", "SELECT count(*) FROM %s " + clause);
+        }
+        useSuperUser();
+        executeNet(format("GRANT SELECT_MASKED ON ALL KEYSPACES TO %s", USER));
+        useUser(USER, PASSWORD);
+        for (String clause : clauses)
+            assertRowsNet(executeNet("SELECT id, doc FROM %s " + clause), row("k", MASK));
+        assertInvalidMessageNet("cannot select the score of masked column doc", "SELECT score() FROM %s ORDER BY doc.title BM25 OF 'red' LIMIT 5");
+        useSuperUser();
+    }
+
+    @Test
     public void testNoMaskedColumn() throws Throwable
     {
         assertAllowed("k", DOC, WITHOUT_ID);

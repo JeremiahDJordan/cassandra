@@ -67,6 +67,14 @@ public final class WhereClause
     }
 
     /**
+     * @return a new WhereClause of all these elements
+     */
+    public static WhereClause ofAll(List<ExpressionElement> elements)
+    {
+        return new WhereClause(new AndElement(elements));
+    }
+
+    /**
      * Renames identifiers in all relations
      *
      * @param from the old identifier
@@ -180,6 +188,14 @@ public final class WhereClause
         public void add(Relation relation)
         {
             parseState.push(new RelationElement(relation));
+        }
+
+        /**
+         * @param negated the clause between the parentheses of a NOT
+         */
+        public void addNegation(Builder negated)
+        {
+            parseState.push(new NotElement(negated.build().root()));
         }
 
         public void add(CustomIndexExpression customIndexExpression)
@@ -493,6 +509,54 @@ public final class WhereClause
         }
     }
 
+    /**
+     * The negation of conditions on document paths. Other conditions have an operator for their negation, if there is one.
+     */
+    public static final class NotElement extends ExpressionElement
+    {
+        private final ExpressionElement child;
+
+        NotElement(ExpressionElement child)
+        {
+            this.child = child;
+        }
+
+        public ExpressionElement child()
+        {
+            return child;
+        }
+
+        @Override
+        public boolean exists(Predicate<ExpressionElement> f)
+        {
+            return f.test(this) || child.exists(f);
+        }
+
+        @Override
+        public ExpressionElement rename(ColumnIdentifier from, ColumnIdentifier to)
+        {
+            return new NotElement(child.rename(from, to));
+        }
+
+        @Override
+        public ExpressionElement flatten()
+        {
+            return new NotElement(child.flatten());
+        }
+
+        @Override
+        protected ExpressionElement mutate(Function<Relation, Relation> relationMutator)
+        {
+            return new NotElement(child.mutate(relationMutator));
+        }
+
+        @Override
+        public String toString()
+        {
+            return "NOT (" + child + ')';
+        }
+    }
+
     public static abstract class ContainerElement extends ExpressionElement
     {
         protected final List<ExpressionElement> children;
@@ -521,6 +585,11 @@ public final class WhereClause
         protected abstract Operator operator();
 
         protected abstract String emptyValue();
+
+        public List<ExpressionElement> children()
+        {
+            return children;
+        }
 
         @Override
         public List<ContainerElement> operations()
@@ -552,7 +621,14 @@ public final class WhereClause
         @Override
         public boolean exists(Predicate<ExpressionElement> f)
         {
-            return f.test(this) || children.stream().anyMatch(f);
+            if (f.test(this))
+                return true;
+            for (ExpressionElement child : children)
+            {
+                if (child.exists(f))
+                    return true;
+            }
+            return false;
         }
 
         @Override

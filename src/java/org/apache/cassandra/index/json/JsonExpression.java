@@ -55,6 +55,7 @@ import org.apache.cassandra.index.json.query.IdType;
 import org.apache.cassandra.index.json.query.InvalidExpressionException;
 import org.apache.cassandra.index.json.query.QueryExpression;
 import org.apache.cassandra.index.json.query.QueryExpressionParser;
+import org.apache.cassandra.index.json.query.SearchWriter;
 import org.apache.cassandra.index.json.query.SortOrder;
 import org.apache.cassandra.index.json.text.RankedText;
 import org.apache.cassandra.index.json.text.SearchLimit;
@@ -76,7 +77,7 @@ import org.apache.cassandra.utils.ByteArrayUtil;
  */
 public final class JsonExpression extends RowFilter.CustomExpression
 {
-    static final String TWO_ORDERS = "The query has two orders: \"sort\" in the expression, and ORDER BY";
+    public static final String TWO_ORDERS = "The query has two orders: \"sort\" in the expression, and ORDER BY";
 
     private static final class Parsed
     {
@@ -346,7 +347,7 @@ public final class JsonExpression extends RowFilter.CustomExpression
     @Override
     public boolean isOrderedByValues()
     {
-        return isOrdered() && query().sort().isByPath();
+        return isOrdered() && query().sort().vector() == null;
     }
 
     /**
@@ -377,7 +378,7 @@ public final class JsonExpression extends RowFilter.CustomExpression
     {
         if (!isOrdered())
             return this;
-        ByteBuffer filter = DocumentParser.filterOfExpression(getValue());
+        ByteBuffer filter = query().sort().search() == null ? DocumentParser.filterOfExpression(getValue()) : SearchWriter.withoutRank(getValue(), query().maxNumberLength());
         return new JsonExpression(table, getTargetIndex(), filter, column, documents, idType, textPaths);
     }
 

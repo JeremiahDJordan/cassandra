@@ -75,6 +75,7 @@ import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.IndexRegistry;
 import org.apache.cassandra.index.NoopIndex;
+import org.apache.cassandra.index.json.AbstractJsonIndex;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.StorageAttachedIndexGroup;
 import org.apache.cassandra.schema.ColumnMetadata;
@@ -454,6 +455,8 @@ public class StatementRestrictions
         {
             assert element instanceof WhereClause.AndElement || nestingLevel > 0:
                     "Root of the WHERE clause expression tree must be a conjunction";
+            // a SELECT has none left, see DocumentSearch
+            checkFalse(element.exists(WhereClause.NotElement.class::isInstance), "NOT is not supported in %s. It can only be around conditions of a SELECT on paths of a text column", element);
 
             PartitionKeySingleRestrictionSet.Builder partitionKeyRestrictionSet = PartitionKeySingleRestrictionSet.builder(table.partitionKeyAsClusteringComparator());
             ClusteringColumnRestrictions.Builder clusteringColumnsRestrictionSet = ClusteringColumnRestrictions.builder(table, allowFiltering, indexRegistry, indexHints);
@@ -645,7 +648,7 @@ public class StatementRestrictions
 
             if (allowUseOfSecondaryIndices)
             {
-                if (element.containsCustomExpressions())
+                if (!element.expressions().isEmpty())
                 {
                     CustomIndexExpression customExpression = prepareCustomIndexExpression(element.expressions(),
                                                                                           boundNames,
@@ -654,7 +657,7 @@ public class StatementRestrictions
                 }
 
                 hasQueryableClusteringColumnIndex = clusteringColumnsRestrictions.hasSupportingIndex(indexRegistry, indexHints);
-                hasQueryableIndex = element.containsCustomExpressions()
+                hasQueryableIndex = !element.expressions().isEmpty()
                                     || hasQueryableClusteringColumnIndex
                                     // = and IN on every component are read directly, without an index on them
                                     || (partitionKeyRestrictions.needFiltering(table) && partitionKeyRestrictions.hasSupportingIndex(indexRegistry, indexHints))
@@ -858,7 +861,7 @@ public class StatementRestrictions
             // (see SelectStatement#checkPartitionKeyINIndex).
             if (usesSecondaryIndexing && !isKeyRange && partitionKeyRestrictions.hasIN())
             {
-                checkFalse((!isOrderedByAnn && (hasNonClusteredOrdering || element.containsCustomExpressions()))
+                checkFalse((!isOrderedByAnn && (hasNonClusteredOrdering || !element.expressions().isEmpty()))
                            || isServedOnlyByOtherIndexes(clusteringColumnsRestrictions.needFiltering()
                                                          ? allColumnRestrictions(clusteringColumnsRestrictions, nonPrimaryKeyRestrictions)
                                                          : nonPrimaryKeyRestrictions.restrictions(),
@@ -1064,9 +1067,9 @@ public class StatementRestrictions
                 throw new InvalidRequestException(IndexRestrictions.MULTIPLE_EXPRESSIONS);
 
             Index index = customIndex(expressions.get(0), indexRegistry);
+            checkFalse(index instanceof AbstractJsonIndex && indexHints.excludes(index), "The index %s of expr() is in excluded_indexes", index.getIndexMetadata().name);
             boolean isFilterOfOrdering = !orderings.isEmpty() && index.isFilterOfOrdering(orderings.get(0).expression);
-            // the parsed statement can be prepared again
-            CustomIndexExpression expression = new CustomIndexExpression(expressions.get(0).targetIndex, expressions.get(0).valueRaw, isFilterOfOrdering);
+            CustomIndexExpression expression = expressions.get(0).copy(isFilterOfOrdering);
 
             AbstractType<?> expressionType = index.customExpressionValueType();
             if (expressionType == null)
@@ -1552,6 +1555,17 @@ public class StatementRestrictions
         return getRowFilter(indexRegistry, options, clientState, selectOptions, true);
     }
 
+    @Nullable
+    private DocumentSearch documentSearch()
+    {
+        for (ExternalRestriction expression : filterRestrictions.getExternalExpressions())
+        {
+            if (expression instanceof DocumentSearch)
+                return (DocumentSearch) expression;
+        }
+        return null;
+    }
+
     /**
      * @param guardFilters whether to check the {@code query_filters} guardrail, or leave that to the caller
      */
@@ -1561,7 +1575,9 @@ public class StatementRestrictions
                                   SelectOptions selectOptions,
                                   boolean guardFilters)
     {
-        if (selectOptions.hasProperty(SelectOptions.BM25_OPTIONS) && !hasBm25Ordering())
+        DocumentSearch documents = documentSearch();
+        boolean areWordsInDocuments = documents != null && documents.isRanked();
+        if (selectOptions.hasProperty(SelectOptions.BM25_OPTIONS) && !areWordsInDocuments && !hasBm25Ordering())
             throw new InvalidRequestException("bm25_options requires ORDER BY ... BM25 OF ...");
 
         boolean hasAnnOptions = selectOptions.hasANNOptions();
@@ -1584,12 +1600,13 @@ public class StatementRestrictions
 
         ANNOptions annOptions = selectOptions.parseANNOptions();
         BM25Options bm25Options = selectOptions.parseBM25Options();
-        bm25Options.validateForColumns(hasMultiColumnBm25Ordering());
+        BM25Options optionsOfColumns = areWordsInDocuments ? BM25Options.NONE : bm25Options;
+        optionsOfColumns.validateForColumns(hasMultiColumnBm25Ordering());
         OptimizerOptions optimizerOptions = selectOptions.parseOptimizerOptions();
 
-        RowFilter.Builder filterBuilder = new RowFilter.Builder(needsReconciliation, indexRegistry, indexHints, optimizerOptions);
+        RowFilter.Builder filterBuilder = new RowFilter.Builder(needsReconciliation, indexRegistry, indexHints, optimizerOptions).withBM25OptionsOfDocuments(bm25Options);
         return filterBuilder.buildFromRestrictions(this, table, options, clientState, annOptions, guardFilters)
-                            .withBM25Options(bm25Options)
+                            .withBM25Options(optionsOfColumns)
                             .withReplicaFilteringStrictness(table.keyspace, options.getConsistency());
     }
 

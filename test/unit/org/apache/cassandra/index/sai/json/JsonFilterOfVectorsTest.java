@@ -699,7 +699,7 @@ public class JsonFilterOfVectorsTest extends JsonCQLTester
         for (String partitions : new String[]{ "id = 'a'", "id IN ('a', 'b')" })
         {
             for (String order : new String[]{ "ASC", "DESC" })
-                assertInvalidMessage(SelectStatement.ORDER_BY_WITH_INDEX_MESSAGE, "SELECT id FROM %s WHERE " + partitions + " AND expr(" + index + ", ?) ORDER BY ck " + order + " LIMIT 5", nearest);
+                assertInvalidMessage("The query has two orders", "SELECT id FROM %s WHERE " + partitions + " AND expr(" + index + ", ?) ORDER BY ck " + order + " LIMIT 5", nearest);
         }
     }
 

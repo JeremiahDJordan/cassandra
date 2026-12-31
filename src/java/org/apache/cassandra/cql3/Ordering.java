@@ -412,6 +412,16 @@ public class Ordering
             return expression.selectingRelation();
         }
 
+        public Expression expression()
+        {
+            return expression;
+        }
+
+        public boolean isDescending()
+        {
+            return direction == Direction.DESC;
+        }
+
         public boolean isMultiColumnBm25()
         {
             return expression instanceof MultiColumnBm25;
@@ -442,10 +452,70 @@ public class Ordering
                 this.nulls = nulls;
             }
 
+            public ColumnIdentifier column()
+            {
+                return column;
+            }
+
+            /**
+             * @return whether it has nothing beside the column and its direction
+             */
+            public boolean isPlain()
+            {
+                return !normalized && nulls == NullPlacement.DEFAULT;
+            }
+
             @Override
             public Ordering.Expression bind(TableMetadata table, VariableSpecifications boundNames, Ordering.Direction direction)
             {
                 return new Ordering.SingleColumn(table.getExistingColumn(column), direction, normalized, nulls);
+            }
+        }
+
+        /**
+         * The value at a place in the document of a column.
+         */
+        public static class DocumentField implements Expression
+        {
+            public final DocumentPath path;
+            public final NullPlacement nulls;
+
+            DocumentField(DocumentPath path, NullPlacement nulls)
+            {
+                this.path = path;
+                this.nulls = nulls;
+            }
+
+            @Override
+            public Ordering.Expression bind(TableMetadata table, VariableSpecifications boundNames, Ordering.Direction direction)
+            {
+                path.checkIsInDocument(table);
+                throw invalidRequest(PathRelation.PATHS_NOT_SUPPORTED, path);
+            }
+        }
+
+        /**
+         * The score of the words at places in the document of a column.
+         */
+        public static class DocumentWords implements Expression
+        {
+            public final List<DocumentPath> paths;
+            /** With a {@code null} for each path without one. */
+            public final List<Term.Raw> weights;
+            public final Term.Raw query;
+
+            DocumentWords(List<DocumentPath> paths, List<Term.Raw> weights, Term.Raw query)
+            {
+                this.paths = paths;
+                this.weights = weights;
+                this.query = query;
+            }
+
+            @Override
+            public Ordering.Expression bind(TableMetadata table, VariableSpecifications boundNames, Ordering.Direction direction)
+            {
+                paths.get(0).checkIsInDocument(table);
+                throw invalidRequest(PathRelation.PATHS_NOT_SUPPORTED, paths.get(0));
             }
         }
 

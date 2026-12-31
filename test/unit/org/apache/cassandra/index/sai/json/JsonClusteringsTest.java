@@ -844,11 +844,29 @@ public class JsonClusteringsTest extends JsonClusteringsTester
         assertRefused(select + " AND doc > 'a'" + filtering, "a restriction of the clustering columns");
         assertRefused(select + " AND note = 'x' ALLOW FILTERING", select.contains(" IN ") ? "with IN clause for the PRIMARY KEY" : "another restriction beside the expression");
         assertRefused(select + " OR doc = 'd' ALLOW FILTERING", "");
-        assertRefused(select + " ORDER BY doc", "ORDER BY");
-        assertRefused(select + " ORDER BY doc DESC", "ORDER BY");
         assertRefused(select + " PER PARTITION LIMIT 1", "PER PARTITION LIMIT");
         assertRefused(select.replace("note", "tenant, bucket, doc, COUNT(*)") + " GROUP BY tenant, bucket, doc", "GROUP BY");
         assertRefused(select.replace("note", "DISTINCT tenant, bucket"), "DISTINCT");
+    }
+
+    @Test
+    public void testOrderByClusterings()
+    {
+        createTenants();
+        for (int bucket = 0; bucket < 2; bucket++)
+        {
+            for (String doc : new String[]{ "a", "b", "c" })
+                execute("INSERT INTO %s (tenant, bucket, doc, chunk, body, note) VALUES ('t', ?, ?, 1, ?, ?)", bucket, doc, doc.equals("b") ? "{\"price\": 2}" : "{\"price\": 1}", doc + bucket);
+        }
+        String one = select("tenant = 't' AND bucket = 0", PRICE_1);
+        String both = select("tenant = 't' AND bucket IN (0, 1)", PRICE_1);
+        for (int pageSize : new int[]{ 1, 100 })
+        {
+            assertThat(notes(executeNetWithPaging(one + " ORDER BY doc LIMIT 5", pageSize))).containsExactly("a0", "c0");
+            assertThat(notes(executeNetWithPaging(one + " ORDER BY doc DESC LIMIT 5", pageSize))).containsExactly("c0", "a0");
+            assertThat(notes(executeNetWithPaging(both + " ORDER BY doc DESC, bucket LIMIT 5", pageSize))).containsExactly("c0", "c1", "a0", "a1");
+        }
+        assertRefused(select("tenant = 't' AND bucket = 0", BY_PRICE) + " ORDER BY doc", "two orders");
     }
 
     @Test

@@ -17,11 +17,14 @@
 package org.apache.cassandra.index.json.query;
 
 /**
- * The limits on the filter of one expression, as it is written.
+ * The limits on one expression. A condition of a client can need several operators and groups in it.
  */
 public final class FilterLimits
 {
-    public static final FilterLimits DEFAULT = new FilterLimits(1_000, 64, 256, 16);
+    /** Of the conditions as a client writes them. */
+    public static final int MAX_CLAUSES = 64;
+    public static final int MAX_DEPTH = 16;
+    public static final FilterLimits DEFAULT = new FilterLimits(1_000, 256, 512, 40);
 
     public final int maxInValues;
     public final int maxProperties;

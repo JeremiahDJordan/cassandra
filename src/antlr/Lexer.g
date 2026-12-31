@@ -75,6 +75,7 @@ K_LIMIT:       L I M I T;
 K_OFFSET:      O F F S E T;
 K_PER:         P E R;
 K_PARTITION:   P A R T I T I O N;
+K_MISSING: M I S S I N G;
 K_USING:       U S I N G;
 K_USE:         U S E;
 K_DISTINCT:    D I S T I N C T;

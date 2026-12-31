@@ -51,6 +51,15 @@ public class CustomIndexExpression implements ExternalRestriction
         this.valueRaw = value;
     }
 
+    /**
+     * @param isFilterOfOrdering whether it is a filter in the plan of another index
+     * @return a copy to prepare, as the parsed statement can be prepared again
+     */
+    CustomIndexExpression copy(boolean isFilterOfOrdering)
+    {
+        return new CustomIndexExpression(targetIndex, valueRaw, isFilterOfOrdering);
+    }
+
     public void prepareValue(TableMetadata table, AbstractType<?> expressionType, VariableSpecifications boundNames)
     {
         ColumnSpecification spec = new ColumnSpecification(table.keyspace, table.keyspace, valueColId, expressionType);

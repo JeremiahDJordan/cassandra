@@ -510,7 +510,10 @@ expression [WhereClause.Builder clause]
     ;
 
 primaryExpression [WhereClause.Builder clause]
-    : '(' {clause.startEnclosure(); } expression[$clause] ')' { clause.endEnclosure(); }
+    @init { WhereClause.Builder negated = new WhereClause.Builder(); }
+    : (K_NOT '(' startOfDocumentCondition)=> K_NOT '(' expression[negated] ')' { clause.addNegation(negated); }
+    | (startOfTuple)=> tupleRelation[$clause]
+    | '(' {clause.startEnclosure(); } expression[$clause] ')' { clause.endEnclosure(); }
     | relation[$clause]
     | customIndexExpression[$clause]
     ;
@@ -531,9 +534,15 @@ orderByClause[List<Ordering.Raw> orderings]
         Ordering.Raw.Expression expr = null;
         Ordering.NullPlacement nulls = Ordering.NullPlacement.DEFAULT;
         boolean normalized = false;
+        List<DocumentPath> paths = new ArrayList<>();
+        List<Term.Raw> weights = new ArrayList<>();
     }
     : ( K_NORMALIZED '(' c=cident ')' { normalized = true; }
       | K_GEO_DISTANCE '(' g=cident ',' p=term ')' { expr = new Ordering.Raw.GeoDistance(g, p); }
+      | (cident ('.' | '['))=> d=documentPath
+        ( K_BM25 K_OF t=term { expr = new Ordering.Raw.DocumentWords(List.of(d), Collections.singletonList(null), t); } )?
+      | ('(' cident ('.' | '['))=> '(' weightedPath[paths, weights] (',' weightedPath[paths, weights])* ')' K_BM25 K_OF t=term
+        { expr = new Ordering.Raw.DocumentWords(paths, weights, t); }
       | '(' cols=bm25WeightedColumns ')' K_BM25 K_OF t=term { expr = new Ordering.Raw.MultiColumnBm25(cols, t); }
       | c=cident
         ( K_ANN K_OF t=term { expr = new Ordering.Raw.Ann(c, t); }
@@ -544,12 +553,19 @@ orderByClause[List<Ordering.Raw> orderings]
         (K_NULLS (K_FIRST { nulls = Ordering.NullPlacement.FIRST; }
                  | K_LAST  { nulls = Ordering.NullPlacement.LAST; }))?
     {
-        if (expr == null)
+        if (expr == null && d != null)
+            expr = new Ordering.Raw.DocumentField(d, nulls);
+        else if (expr == null)
             expr = new Ordering.Raw.SingleColumn(c, normalized, nulls);
         else if (nulls != Ordering.NullPlacement.DEFAULT)
             addRecognitionError("NULLS FIRST and NULLS LAST require a scalar ordering");
         orderings.add(new Ordering.Raw(expr, direction));
     }
+    ;
+
+weightedPath[List<DocumentPath> paths, List<Term.Raw> weights]
+    @init { Term.Raw weight = null; }
+    : path=documentPath ( '^' w=term { weight = w; } )? { $paths.add(path); $weights.add(weight); }
     ;
 
 bm25WeightedColumns returns [List<Ordering.Raw.WeightedColumn> cols]
@@ -1920,6 +1936,17 @@ normalizedRelationType returns [Operator op]
     ;
 
 relation[WhereClause.Builder clauses]
+    : (cident ('.' | '['))=> path=documentPath documentCondition[$clauses, path]
+    | (IDENT '(')=> f=IDENT '(' path=documentPath ')' type=relationType t=term
+        {
+            if (!$f.text.equalsIgnoreCase("collection_count"))
+                addRecognitionError("Only collection_count can be used on a document path in a condition");
+            $clauses.add(PathRelation.length(path, type, t));
+        }
+    | columnRelation[$clauses]
+    ;
+
+columnRelation[WhereClause.Builder clauses]
     @init { boolean isKey = false; }
     : name=cident type=relationType t=term { $clauses.add(new SingleColumnRelation(name, type, t)); }
     | K_NORMALIZED '(' name=cident ')' nt=normalizedRelationType t=term { $clauses.add(new SingleColumnRelation(name, nt, t)); }
@@ -1960,7 +1987,12 @@ relation[WhereClause.Builder clauses]
         | (K_LIKE ~('(' | '.'))=> K_LIKE t=term (K_ESCAPE e=likeEscape)? { $clauses.add(SingleColumnRelation.createContainsLikeRelation(name, isKey, t, e)); }
         | t=term { $clauses.add(new SingleColumnRelation(name, isKey ? Operator.CONTAINS_KEY : Operator.CONTAINS, t)); }
         )
-    | name=cident '[' key=term ']' type=relationType t=term { $clauses.add(new SingleColumnRelation(name, key, type, t)); }
+    ;
+
+tupleRelation[WhereClause.Builder clauses]
+    @init { List<DocumentPath> paths = new ArrayList<>(); }
+    : ('(' documentPath (',' documentPath)* ')' ':')=> '(' path=documentPath { paths.add(path); } (',' other=documentPath { paths.add(other); })* ')' ':' t=term
+        { $clauses.add(PathRelation.words(paths, t)); }
     | ids=tupleOfIdentifiers
       ( K_IN
           ( '(' ')'
@@ -1991,6 +2023,82 @@ relation[WhereClause.Builder clauses]
       | type=relationType tupleMarker=markerForTuple /* (a, b, c) >= ? */
           { $clauses.add(MultiColumnRelation.createNonInRelation(ids, type, tupleMarker)); }
       )
+    ;
+
+/** Columns or document paths in parentheses, and not a condition. */
+startOfTuple
+    : '(' cident (',' cident)* ')'
+    | '(' documentPath (',' documentPath)* ')' ':'
+    ;
+
+/**
+ * What a NOT ( .. ) on documents begins with. On columns it takes one relation, which has a negation of its own.
+ */
+startOfDocumentCondition
+    : '(' startOfDocumentCondition
+    | K_NOT '(' startOfDocumentCondition
+    | cident ('.' | '[')
+    | IDENT '(' cident ('.' | '[')
+    ;
+
+documentCondition[WhereClause.Builder clauses, DocumentPath path]
+    : type=relationType t=term { $clauses.add(new PathRelation(path, type, t)); }
+    | K_BETWEEN lo=term K_AND hi=term
+        {
+            $clauses.startEnclosure();
+            $clauses.add(new PathRelation(path, Operator.GTE, lo));
+            $clauses.setCurrentOperator("AND");
+            $clauses.add(new PathRelation(path, Operator.LTE, hi));
+            $clauses.endEnclosure();
+        }
+    | K_IS K_NULL { $clauses.add(new PathRelation(path, Operator.IS_NULL, Constants.NULL_LITERAL)); }
+    | K_IS K_NOT K_NULL { $clauses.add(new PathRelation(path, Operator.IS_NOT, Constants.NULL_LITERAL)); }
+    | K_IS K_MISSING { $clauses.add(PathRelation.missing(path, true)); }
+    | K_IS K_NOT K_MISSING { $clauses.add(PathRelation.missing(path, false)); }
+    | K_IN list=documentValues[path, Operator.IN] { $clauses.add(list); }
+    | K_NOT K_IN list=documentValues[path, Operator.NOT_IN] { $clauses.add(list); }
+    | K_CONTAINS
+        ( it=inequalityType t=term { $clauses.add(new PathRelation(path, Operator.containsElement(false, it), t)); }
+        | t=term { $clauses.add(new PathRelation(path, Operator.CONTAINS, t)); }
+        )
+    | K_NOT K_CONTAINS t=term { $clauses.add(new PathRelation(path, Operator.NOT_CONTAINS, t)); }
+    | K_LIKE t=term (K_ESCAPE e=likeEscape)? { $clauses.add(PathRelation.pattern(path, Operator.LIKE, t, e)); }
+    | K_NOT K_LIKE t=term (K_ESCAPE e=likeEscape)?
+        {
+            WhereClause.Builder negated = new WhereClause.Builder();
+            negated.add(PathRelation.pattern(path, Operator.LIKE, t, e));
+            $clauses.addNegation(negated);
+        }
+    | K_TOKEN_LIKE t=term (K_ESCAPE e=likeEscape)? { $clauses.add(PathRelation.pattern(path, Operator.TOKEN_LIKE, t, e)); }
+    | (K_REGEX | K_RLIKE) t=term { $clauses.add(PathRelation.pattern(path, Operator.REGEX, t, null)); }
+    | (K_TOKEN_REGEX | K_TOKEN_RLIKE) t=term { $clauses.add(PathRelation.pattern(path, Operator.TOKEN_REGEX, t, null)); }
+    | K_FUZZY t=term (TILDE edits=intValue)? { $clauses.add(PathRelation.pattern(path, Operator.FUZZY, t, edits)); }
+    | K_TOKEN_FUZZY t=term (TILDE edits=intValue)? { $clauses.add(PathRelation.pattern(path, Operator.TOKEN_FUZZY, t, edits)); }
+    ;
+
+documentValues[DocumentPath path, Operator operator] returns [PathRelation relation]
+    : ('(' comparatorType ')' (QMARK | ':'))=> '(' c=comparatorType ')' m=documentMarker { $relation = new PathRelation(path, operator, new TypeCast(c, m)); }
+    | values=singleColumnInValues { $relation = PathRelation.in(path, operator, values); }
+    | m=documentMarker { $relation = new PathRelation(path, operator, m); }
+    ;
+
+documentMarker returns [Term.Raw marker]
+    : ':' id=noncol_ident   { $marker = newBindVariables(id); }
+    | QMARK                 { $marker = newBindVariables(null); }
+    ;
+
+documentPath returns [DocumentPath path]
+    @init { List<DocumentPath.Step> steps = new ArrayList<>(); }
+    : c=cident (s=documentStep { steps.add(s); })+ { $path = new DocumentPath(c, steps); }
+    ;
+
+documentStep returns [DocumentPath.Step step]
+    : '.' m=documentMember { $step = m; }
+    | '[' ( t=term { $step = DocumentPath.Step.inBrackets(t); } | '\*' { $step = DocumentPath.Step.inBrackets(null); } ) ']'
+    ;
+
+documentMember returns [DocumentPath.Step step]
+    : t=( IDENT | QUOTED_NAME | BOOLEAN | K_SELECT | K_FROM | K_AS | K_WHERE | K_AND | K_KEY | K_KEYS | K_ENTRIES | K_FULL | K_INSERT | K_UPDATE | K_WITH | K_LIMIT | K_OFFSET | K_PER | K_PARTITION | K_USING | K_USE | K_DISTINCT | K_COUNT | K_SET | K_BEGIN | K_UNLOGGED | K_BATCH | K_APPLY | K_TRUNCATE | K_DELETE | K_IN | K_CREATE | K_SCHEMA | K_KEYSPACE | K_KEYSPACES | K_COLUMNFAMILY | K_TABLES | K_MATERIALIZED | K_VIEW | K_INDEX | K_CUSTOM | K_ON | K_TO | K_DROP | K_PRIMARY | K_INTO | K_VALUES | K_TIMESTAMP | K_TTL | K_CAST | K_ALTER | K_RENAME | K_ADD | K_TYPE | K_TYPES | K_COMPACT | K_STORAGE | K_ORDER | K_BY | K_ASC | K_DESC | K_ALLOW | K_FILTERING | K_IF | K_IS | K_CONTAINS | K_GROUP | K_CLUSTER | K_INTERNALS | K_ONLY | K_GRANT | K_ALL | K_PERMISSION | K_PERMISSIONS | K_OF | K_REVOKE | K_MODIFY | K_AUTHORIZE | K_DESCRIBE | K_EXECUTE | K_NORECURSIVE | K_MBEAN | K_MBEANS | K_USER | K_USERS | K_ROLE | K_ROLES | K_SUPERUSER | K_NOSUPERUSER | K_PASSWORD | K_HASHED | K_LOGIN | K_NOLOGIN | K_OPTIONS | K_ACCESS | K_DATACENTERS | K_CIDRS | K_IDENTITY | K_CLUSTERING | K_ASCII | K_BIGINT | K_BLOB | K_BOOLEAN | K_COUNTER | K_DECIMAL | K_DOUBLE | K_DURATION | K_FLOAT | K_INET | K_INT | K_SMALLINT | K_TINYINT | K_TEXT | K_UUID | K_VARCHAR | K_VARINT | K_TIMEUUID | K_TOKEN | K_WRITETIME | K_MAXWRITETIME | K_DATE | K_TIME | K_GEO_DISTANCE | K_GEO_WITHIN | K_GEO_WITHIN_BOX | K_GEO_INTERSECTS | K_GEO_CONTAINS | K_NULLS | K_FIRST | K_LAST | K_NULL | K_NOT | K_EXISTS | K_MAP | K_LIST | K_POSITIVE_NAN | K_NEGATIVE_NAN | K_POSITIVE_INFINITY | K_NEGATIVE_INFINITY | K_TUPLE | K_TRIGGER | K_STATIC | K_FROZEN | K_FUNCTION | K_FUNCTIONS | K_AGGREGATE | K_AGGREGATES | K_SFUNC | K_STYPE | K_FINALFUNC | K_INITCOND | K_RETURNS | K_CALLED | K_INPUT | K_LANGUAGE | K_OR | K_REPLACE | K_DETERMINISTIC | K_MONOTONIC | K_JSON | K_DEFAULT | K_UNSET | K_LIKE | K_TOKEN_LIKE | K_TOKEN_REGEX | K_TOKEN_RLIKE | K_TOKEN_FUZZY | K_NORMALIZED | K_BETWEEN | K_REGEX | K_RLIKE | K_FUZZY | K_ESCAPE | K_MASKED | K_UNMASK | K_SELECT_MASKED | K_VECTOR | K_EDGE | K_VERTEX | K_LABEL | K_DROPPED | K_COLUMN | K_RECORD | K_ANN | K_BM25 | K_FACET | K_RANGES | K_QUERIES | K_TOP | K_MISSING ) { $step = DocumentPath.Step.named($t.text, $t.type == QUOTED_NAME); }
     ;
 
 geoRelation returns [GeoRelation relation]
@@ -2267,7 +2375,8 @@ basic_unreserved_keyword returns [String str]
 // Unreserved keywords that are also names of users and identities. They are in lowercase, as the names of functions keep
 // the case of the other keywords.
 name_keyword returns [String str]
-    : k=( K_FACET
+    : k=( K_MISSING
+        | K_FACET
         | K_RANGES
         | K_QUERIES
         | K_TOP

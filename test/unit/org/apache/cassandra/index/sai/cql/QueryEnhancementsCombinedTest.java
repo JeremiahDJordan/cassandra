@@ -40,7 +40,7 @@ import org.apache.cassandra.cql3.statements.SelectStatement;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.distributed.shared.WithProperties;
-import org.apache.cassandra.exceptions.SyntaxException;
+import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.index.sai.SAIUtil;
 import org.apache.cassandra.index.sai.StorageAttachedIndexGroup;
@@ -495,8 +495,8 @@ public class QueryEnhancementsCombinedTest extends SAITester
                        row("queries", "red", 2L), row("queries", "sh", 2L), row("queries", "hat", 1L), row("queries", "missing", 1L));
         });
 
-        assertInvalidThrow(SyntaxException.class, "SELECT k FROM %s WHERE NOT (attrs['color'] : 'red')");
-        assertInvalidThrow(SyntaxException.class, "SELECT k FROM %s WHERE attrs['color'] TOKEN_LIKE 'r%%'");
+        assertInvalidThrow(InvalidRequestException.class, "SELECT k FROM %s WHERE NOT (attrs['color'] : 'red')");
+        assertInvalidThrow(InvalidRequestException.class, "SELECT k FROM %s WHERE attrs['color'] TOKEN_LIKE 'r%%'");
         // the conditions of facets are refused as those of a WHERE clause are
         assertInvalidMessage("CONTAINS LIKE is not supported on column numbers", "SELECT FACET(QUERIES (numbers CONTAINS LIKE 37)) FROM %s");
         assertInvalidMessage("CONTAINS LIKE is not supported on column words", "SELECT FACET(QUERIES (words CONTAINS LIKE 'a%%')) FROM %s");

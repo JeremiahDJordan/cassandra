@@ -322,7 +322,7 @@ public class PatternOperatorsParityTest extends SAITester.Versioned
             {
                 for (String col : List.of("l", "s", "m"))
                     assertInvalidThrow(InvalidRequestException.class, "SELECT k FROM %s WHERE " + col + ' ' + op + " ALLOW FILTERING");
-                assertInvalidThrow(SyntaxException.class, "SELECT k FROM %s WHERE m['k'] " + op);
+                assertInvalidThrow(InvalidRequestException.class, "SELECT k FROM %s WHERE m['k'] " + op);
             }
         });
     }

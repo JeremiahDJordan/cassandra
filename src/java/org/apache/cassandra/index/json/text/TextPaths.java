@@ -843,6 +843,12 @@ public final class TextPaths implements AutoCloseable
             weightOf[size++] = weightOf[i];
         }
 
+        // the words that a path doesn't need because another one leaves them out would be needed at that path by itself
+        Set<String> analyzers = new HashSet<>(forms.keySet());
+        analyzers.addAll(formsWithTyping.keySet());
+        if (options.isOfOnePath && (options.isAll || options.minWords != null) && analyzers.size() > 1)
+            throw new InvalidTextQueryException("A search of all or some words at one of several paths needs the same query analyzer for them");
+
         List<List<PlacedTerms>> terms = new ArrayList<>();
         for (Form form : formsWithTyping.values())
             terms.add(form.terms(text));

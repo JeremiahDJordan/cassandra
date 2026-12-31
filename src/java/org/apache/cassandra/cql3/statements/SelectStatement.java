@@ -79,6 +79,7 @@ import org.apache.cassandra.cql3.facets.Facet;
 import org.apache.cassandra.cql3.facets.FacetValueCounter;
 import org.apache.cassandra.cql3.facets.Facets;
 import org.apache.cassandra.cql3.functions.Function;
+import org.apache.cassandra.cql3.restrictions.DocumentSearch;
 import org.apache.cassandra.cql3.restrictions.ExternalRestriction;
 import org.apache.cassandra.cql3.restrictions.IndexRestrictions;
 import org.apache.cassandra.cql3.restrictions.Restrictions;
@@ -2626,9 +2627,14 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
             // which are needed to determine what indexes to use for the query and to validate whether filtering is needed.
             IndexHints indexHints = options.parseIndexHints(table, IndexRegistry.obtain(table));
 
+            checkTrue(selectClause != null || parameters.orderings.isEmpty(), "ORDER BY is not supported with SELECT FACET");
+            // a view has no index to answer them, and refuses them with its other conditions
+            DocumentSearch.Rest rest = forView ? null : DocumentSearch.extract(table, whereClause, parameters.orderings, IndexRegistry.obtain(table), indexHints);
+            if (rest != null)
+                return with(rest.where, rest.orderings).prepare(state, false, keyspaceMapper);
+
             if (selectClause == null)
             {
-                checkTrue(parameters.orderings.isEmpty(), "ORDER BY is not supported with SELECT FACET");
                 checkTrue(parameters.groups.isEmpty(), "GROUP BY is not supported with SELECT FACET");
                 checkNull(perPartitionLimit, "PER PARTITION LIMIT is not supported with SELECT FACET");
                 checkNull(offset, "OFFSET is not supported with SELECT FACET");
@@ -2717,6 +2723,18 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                                        options.prepare(table, bindVariables),
                                        null,
                                        facets.isEmpty() ? null : prepareFacetsOfRows(state, table, indexHints));
+        }
+
+        /**
+         * @return this statement with other conditions and orders
+         */
+        private RawStatement with(WhereClause where, List<Ordering.Raw> orderings)
+        {
+            Parameters others = new Parameters(orderings, parameters.groups, parameters.isDistinct, parameters.allowFiltering, parameters.isJson);
+            RawStatement statement = new RawStatement(qualifiedName, others, selectClause, where, limit, perPartitionLimit, offset, options, facets);
+            statement.bindVariables = bindVariables;
+            statement.rawCQLStatement = rawCQLStatement;
+            return statement;
         }
 
         /**

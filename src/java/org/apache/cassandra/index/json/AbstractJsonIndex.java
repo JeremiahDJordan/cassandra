@@ -471,6 +471,23 @@ public abstract class AbstractJsonIndex implements Index
     }
 
     /**
+     * @return {@code null} for an index of whole rows
+     */
+    @Nullable
+    public ColumnMetadata column()
+    {
+        return column;
+    }
+
+    /**
+     * @return whether it has all rows of the table
+     */
+    public boolean isBuilt()
+    {
+        return baseCfs.indexManager.isIndexQueryable(this);
+    }
+
+    /**
      * @return {@code null} when the index has none
      */
     @Nullable

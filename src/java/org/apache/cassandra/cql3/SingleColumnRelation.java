@@ -55,6 +55,8 @@ import static org.apache.cassandra.cql3.statements.RequestValidations.invalidReq
  */
 public final class SingleColumnRelation extends Relation
 {
+    static final String MAP_ENTRY_OPERATORS = "Only EQ, NEQ, SLICE and analyzer match (:) relations are supported on map entries";
+
     private final ColumnIdentifier entity;
     private final Term.Raw mapKey;
     private final Term.Raw value;
@@ -568,7 +570,7 @@ public final class SingleColumnRelation extends Relation
             checkFalse(receiver.type instanceof ListType, "Indexes on list entries (%s[index] = value) are not currently supported.", receiver.name);
             checkTrue(receiver.type instanceof MapType, "Column %s cannot be used as a map", receiver.name);
             checkTrue(receiver.type.isMultiCell(), "Map-entry equality predicates on frozen map column %s are not supported", receiver.name);
-            checkTrue(isMapEntryComparison(), "Only EQ, NEQ, SLICE and analyzer match (:) relations are supported on map entries");
+            checkTrue(isMapEntryComparison(), MAP_ENTRY_OPERATORS);
         }
 
         // Non-frozen UDTs don't support any operator

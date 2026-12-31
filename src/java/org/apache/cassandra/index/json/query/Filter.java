@@ -32,8 +32,8 @@ import org.apache.cassandra.index.json.text.TextQuery;
  * An immutable filter without {@code $not} and without constants, or one constant. A {@link Group} has at least two
  * members, none of them a constant.
  * <p>
- * On every node a filter has at most 100 conditions, and so at most 99 levels of groups: a method that goes through it
- * can be recursive. That does not hold for the arrays and objects among its literals, see {@link JsonValue}.
+ * Each of the 40 levels of the expression can give two levels of groups, one of each kind. A method that goes
+ * through them can be recursive. That does not hold for the arrays and objects among its literals, see {@link JsonValue}.
  * <p>
  * Filters are not compared: what is kept by filter has the text of the expression as its key.
  */

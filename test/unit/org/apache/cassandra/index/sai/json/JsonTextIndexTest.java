@@ -1379,9 +1379,11 @@ public class JsonTextIndexTest extends JsonTextIndexTester
         assertThat(ids("{\"sort\": {" + search + "}}", 1000)).hasSize(2);
         assertRefused("{\"sort\": {" + search + "}}", 0, "LIMIT");
         assertRefused("{\"sort\": {" + search + "}}", 1001, "LIMIT");
-        assertRefused("{\"sort\": {" + search + "}}", 0, "COUNT(*)");
+        assertRefused("{\"sort\": {" + search + "}}", 0, "aggregate");
         String count = select("{\"sort\": {" + search + "}}", 10).replace("id, doc, note", "count(*)");
-        assertThatThrownBy(() -> executeNet(count)).isInstanceOf(InvalidQueryException.class).hasMessageContaining("COUNT(*)");
+        assertThat(executeNet(count).one().getLong(0)).isEqualTo(2);
+        // of all rows that the search finds, whatever the LIMIT is
+        assertThat(executeNet(count.replace("count(*)", "max(id)").replace("LIMIT 10", "LIMIT 1")).one().getString(0)).isEqualTo(Collections.max(ids("{\"sort\": {" + search + "}}", 10)));
         assertRefused("{\"sort\": {" + search + ", \"price\": 1}}", 10, "text score cannot have other fields");
         for (String value : new String[]{ "{\"sku\": \"red\"}", "{\"$search\": {\"query\": \"red\", \"path\": [\"title\", \"sku\"]}}" })
             assertRefused("{\"sort\": " + value + '}', 10, "sku");

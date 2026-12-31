@@ -93,7 +93,6 @@ import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.index.transactions.IndexTransaction;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.Prefetches;
-import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.CompressionParams;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.TableMetadata;
@@ -214,11 +213,6 @@ public class JsonIndex extends AbstractJsonIndex implements AttachedIndex, KeyFi
     Set<String> patternPaths()
     {
         return setOfPatternPaths;
-    }
-
-    ColumnMetadata column()
-    {
-        return column;
     }
 
     DocumentSource documents()

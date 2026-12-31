@@ -1348,6 +1348,7 @@ public class RowFilter
         private final IndexRegistry indexRegistry;
         private final IndexHints indexHints;
         private final OptimizerOptions optimizerOptions;
+        private BM25Options bm25OptionsOfDocuments = BM25Options.NONE;
         // the column of the last != and the index whose analyzer it uses, as a NOT IN adds a != per value
         private ColumnMetadata notEqualsColumn;
         private Optional<Index> notEqualsIndex;
@@ -1363,6 +1364,20 @@ public class RowFilter
             this.indexRegistry = indexRegistry;
             this.indexHints = indexHints;
             this.optimizerOptions = optimizerOptions;
+        }
+
+        /**
+         * @param options for the words of a custom expression, which has them in its value, and not for those of a column
+         */
+        public Builder withBM25OptionsOfDocuments(BM25Options options)
+        {
+            bm25OptionsOfDocuments = options;
+            return this;
+        }
+
+        public BM25Options bm25OptionsOfDocuments()
+        {
+            return bm25OptionsOfDocuments;
         }
 
         public RowFilter build()
@@ -4256,7 +4271,7 @@ public class RowFilter
         }
 
         /**
-         * @return whether it gives an order that doesn't change which rows are found
+         * @return whether it gives an order, and {@link #withoutOrder} finds the same rows
          */
         public boolean isOrderedByValues()
         {

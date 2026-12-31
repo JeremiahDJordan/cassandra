@@ -290,6 +290,20 @@ public class TextPathsTest
         assertThat(paths("standard", "a").hash()).isNotEqualTo(paths("standard", "a", "b").hash());
     }
 
+    /**
+     * A word that only one of the analyzers leaves out isn't needed in a search of all paths together.
+     */
+    @Test
+    public void testSearchOfOnePathWithDifferentAnalyzers() throws InvalidTextQueryException
+    {
+        TextPaths paths = new TextPaths(List.of(new Definition("title", "english", null), new Definition("body", "standard", null), new Definition("note", "standard", null)));
+        TextQuery.Options all = new TextQuery.Options(true, 0, 0, false, false, null, false, 0, true);
+        TextQuery.Options any = new TextQuery.Options(false, 0, 0, false, false, null, false, 0, true);
+        assertThatExceptionOfType(InvalidTextQueryException.class).isThrownBy(() -> paths.query("the river", Map.of("title", 1f, "body", 1f), all)).withMessageContaining("same query analyzer");
+        assertThat(paths.query("the river", Map.of("title", 1f, "body", 1f), any).isOfOnePath()).isTrue();
+        assertThat(paths.query("the river", Map.of("body", 1f, "note", 1f), all).words()).hasSize(2);
+    }
+
     @Test
     public void testInvalidOptions()
     {

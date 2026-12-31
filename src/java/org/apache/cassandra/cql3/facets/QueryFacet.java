@@ -230,6 +230,7 @@ public final class QueryFacet extends Facet
             for (int i = 0; i < conditions.size(); i++)
             {
                 WhereClause condition = conditions.get(i);
+                checkFalse(condition.root().exists(WhereClause.NotElement.class::isInstance), "NOT around conditions is not supported in a facet: %s", condition);
                 Element root = new Element(condition.root(), table, boundNames, indexRegistry, indexHints);
                 prepared.add(new Condition(root, aliases.get(i) == null ? condition.toCQLString() : aliases.get(i).toString()));
             }

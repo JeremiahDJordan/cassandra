@@ -181,8 +181,8 @@ public final class SortedQueryPager implements QueryPager
         if (command.limits().isGroupByLimit())
             throw new InvalidRequestException("GROUP BY is not supported by a sorted query on a JSON index");
         if (search != null && command.limits().count() == DataLimits.NO_LIMIT)
-            throw new InvalidRequestException("A sort by the score of a text needs a LIMIT of at most " + MAX_RANKED_ROWS + " rows. It can't be used with COUNT(*) or " +
-                                              "another aggregate, which reads all rows whatever the LIMIT of the query is");
+            throw new InvalidRequestException("A sort by the score of a text needs a LIMIT of at most " + MAX_RANKED_ROWS + " rows. It can't be used with an " +
+                                              "aggregate that depends on the order of the rows, as that reads all rows whatever the LIMIT of the query is");
         if (search != null && command.limits().count() > MAX_RANKED_ROWS)
             throw new InvalidRequestException("A sort by the score of a text needs a LIMIT of at most " + MAX_RANKED_ROWS + " rows");
         if (state != null)
