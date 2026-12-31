@@ -41,9 +41,10 @@ final class RowsOfKeys
     /**
      * @param isSearched whether to look into a segment
      * @param isWanted whether to look for a key
+     * @param findsDeletions whether {@link #isDeletion} is asked for, which reads more of each row
      * @param owner of the memory, who releases it
      */
-    static RowsOfKeys find(JsonIndexView view, List<RowKey> wanted, IntPredicate isSearched, IntPredicate isWanted, Object owner, SearchLimit work) throws IOException
+    static RowsOfKeys find(JsonIndexView view, List<RowKey> wanted, IntPredicate isSearched, IntPredicate isWanted, boolean findsDeletions, Object owner, SearchLimit work) throws IOException
     {
         RowsOfKeys found = new RowsOfKeys();
         for (int i = 0; i < view.segments().size(); i++)
@@ -65,7 +66,7 @@ final class RowsOfKeys
         view.lookUp(found.rows.length, i -> {
             JsonIndexView.Segment segment = view.segments().get(found.segments.get(i));
             int row = segment.findInKeys(wanted.get(found.keys.get(i)));
-            if (row >= 0 && segment.hash(row) == KeyedRows.DELETION)
+            if (findsDeletions && row >= 0 && segment.hash(row) == KeyedRows.DELETION)
                 found.deletions.set(i);
             found.rows[i] = row;
         }, work);
