@@ -23,6 +23,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.EnumSet;
+import java.util.HashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -68,11 +69,15 @@ import org.apache.cassandra.cql3.PageSize;
 import org.apache.cassandra.cql3.QualifiedName;
 import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.cql3.QueryProcessor;
+import org.apache.cassandra.cql3.Relation;
 import org.apache.cassandra.cql3.ResultSet;
 import org.apache.cassandra.cql3.SystemKeyspacesFiltering;
 import org.apache.cassandra.cql3.Term;
 import org.apache.cassandra.cql3.VariableSpecifications;
 import org.apache.cassandra.cql3.WhereClause;
+import org.apache.cassandra.cql3.facets.Facet;
+import org.apache.cassandra.cql3.facets.FacetValueCounter;
+import org.apache.cassandra.cql3.facets.Facets;
 import org.apache.cassandra.cql3.functions.Function;
 import org.apache.cassandra.cql3.restrictions.ExternalRestriction;
 import org.apache.cassandra.cql3.restrictions.IndexRestrictions;
@@ -113,6 +118,7 @@ import org.apache.cassandra.db.Slice;
 import org.apache.cassandra.db.Slices;
 import org.apache.cassandra.db.aggregation.AggregationSpecification;
 import org.apache.cassandra.db.aggregation.GroupMaker;
+import org.apache.cassandra.db.filter.BM25Options;
 import org.apache.cassandra.db.filter.ClusteringIndexFilter;
 import org.apache.cassandra.db.filter.ClusteringIndexNamesFilter;
 import org.apache.cassandra.db.filter.ClusteringIndexSliceFilter;
@@ -142,6 +148,8 @@ import org.apache.cassandra.exceptions.UnauthorizedException;
 import org.apache.cassandra.gms.DataStaxFeatureSupport;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.IndexRegistry;
+import org.apache.cassandra.index.sai.analyzer.PhraseQuery;
+import org.apache.cassandra.index.sai.plan.FacetIndexCount;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.metrics.ClientRequestSizeMetrics;
 import org.apache.cassandra.metrics.ClientRequestsMetrics;
@@ -207,6 +215,24 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
     public static final String GROUP_BY_FUNCTION_PEER_VERSION_ERROR = "GROUP BY functions aren't supported while the query can contact nodes on a " +
                                                                       "messaging version before 5.0: nodes %s may run DataStax 4.0, which can't read them";
 
+    public static final String FACET_BY_PROTOCOL_VERSION_ERROR = "FACET BY needs native protocol v4 or later, as the custom payload of the response " +
+                                                                 "has the counts. SELECT FACET(...) returns them as rows.";
+
+    public static final String FACET_BY_NONDETERMINISTIC_FUNCTION_ERROR = "FACET BY is not supported with the function %s in the WHERE clause or a BM25 search, " +
+                                                                          "as the reads of the rows and of the facets can get different values from it. " +
+                                                                          "Bind its value instead.";
+
+    public static final String FACET_BY_BM25_PHRASE_ERROR = "FACET BY is not supported with a BM25 search of a value that starts with a double quote on an " +
+                                                            "index with positions, as its facets would only count the rows with the phrase.";
+
+    public static final String FACET_BY_DISJUNCTIVE_BM25_ERROR = "FACET BY is not supported with the operator OR or a minimum_should_match in " +
+                                                                 "bm25_options, as its facets only count the rows with all the terms.";
+
+    public static final String FACET_BY_PATTERN_BM25_ERROR = "FACET BY is not supported with fuzziness or prefix in " +
+                                                             "bm25_options, as its facets only count the rows with the exact terms.";
+
+    public static final String FACET_BY_MULTI_COLUMN_BM25_ERROR = "FACET BY is not supported with multi-column BM25 ordering";
+
     private static final int NO_OFFSET = -1; // sentinel value meaning no offset has been explicitly requested
 
     private final String rawCQLStatement;
@@ -233,6 +259,18 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
      */
     private final ColumnComparator<List<ByteBuffer>> orderingComparator;
 
+    /**
+     * The facets that the statement counts and returns instead of rows, or {@code null}. The selection has their columns.
+     */
+    @Nullable
+    private final Facets facets;
+
+    /**
+     * The statement that counts the facets of the rows of this one, or {@code null} if it has none.
+     */
+    @Nullable
+    private final SelectStatement facetStatement;
+
     // Used by forSelection below
     private static final Parameters defaultParameters = new Parameters(Collections.emptyList(),
                                                                        Collections.emptyList(),
@@ -254,6 +292,26 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                            Term offset,
                            SelectOptions selectOptions)
     {
+        this(queryString, table, bindVariables, parameters, selection, restrictions, isReversed, aggregationSpecFactory,
+             orderingComparator, limit, perPartitionLimit, offset, selectOptions, null, null);
+    }
+
+    private SelectStatement(String queryString,
+                            TableMetadata table,
+                            VariableSpecifications bindVariables,
+                            Parameters parameters,
+                            Selection selection,
+                            StatementRestrictions restrictions,
+                            boolean isReversed,
+                            AggregationSpecification.Factory aggregationSpecFactory,
+                            ColumnComparator<List<ByteBuffer>> orderingComparator,
+                            Term limit,
+                            Term perPartitionLimit,
+                            Term offset,
+                            SelectOptions selectOptions,
+                            @Nullable Facets facets,
+                            @Nullable SelectStatement facetStatement)
+    {
         this.rawCQLStatement = queryString;
         this.table = table;
         this.bindVariables = bindVariables;
@@ -267,6 +325,8 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
         this.perPartitionLimit = perPartitionLimit;
         this.offset = offset;
         this.selectOptions = selectOptions;
+        this.facets = facets;
+        this.facetStatement = facetStatement;
     }
 
     @Override
@@ -311,6 +371,12 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
 
         if (perPartitionLimit != null)
             perPartitionLimit.addFunctionsTo(functions);
+
+        if (facets != null)
+            facets.addFunctionsTo(functions);
+
+        if (facetStatement != null)
+            facetStatement.addFunctionsTo(functions);
     }
 
     /**
@@ -344,7 +410,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
 
     public ResultSet.ResultMetadata getResultMetadata()
     {
-        return selection.getResultMetadata();
+        return facets == null ? selection.getResultMetadata() : facets.getResultMetadata();
     }
 
     public void authorize(ClientState state) throws InvalidRequestException, UnauthorizedException
@@ -362,6 +428,11 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
 
         for (Function function : getFunctions())
             state.ensurePermission(Permission.EXECUTE, function);
+
+        if (facets != null)
+            authorizeFacets(state);
+        if (facetStatement != null)
+            facetStatement.authorizeFacets(state);
 
         if (!state.hasTablePermission(table, Permission.UNMASK) &&
             !state.hasTablePermission(table, Permission.SELECT_MASKED))
@@ -448,6 +519,24 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                && aggregationSpecFactory.usesFunctionOf(column);
     }
 
+    /**
+     * The buckets of a facet have the values of its column, which only users with UNMASK can see. If masking is
+     * disabled, all users see the values anyway.
+     */
+    private void authorizeFacets(ClientState state)
+    {
+        if (!DatabaseDescriptor.getDynamicDataMaskingEnabled() || state.hasTablePermission(table, Permission.UNMASK))
+            return;
+
+        for (ColumnMetadata column : facets.columns())
+        {
+            if (column.isMasked())
+                throw new UnauthorizedException(format("User %s has no UNMASK permission on table %s.%s, " +
+                                                       "cannot count masked column %s in a facet",
+                                                       state.getUser().getName(), keyspace(), table(), column.name));
+        }
+    }
+
     @Override
     public void validate(ClientState state) throws InvalidRequestException
     {
@@ -476,7 +565,9 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                                    limit,
                                    perPartitionLimit,
                                    offset,
-                                   selectOptions);
+                                   selectOptions,
+                                   facets,
+                                   facetStatement == null ? null : facetStatement.addIndexRestrictions(indexRestrictions));
     }
 
     /**
@@ -499,7 +590,9 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                                    limit,
                                    perPartitionLimit,
                                    offset,
-                                   selectOptions);
+                                   selectOptions,
+                                   facets,
+                                   facetStatement == null ? null : facetStatement.addIndexRestrictions(indexRestrictions));
     }
 
     private void validateQueryOptions(QueryState queryState, QueryOptions options)
@@ -536,7 +629,55 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
     @Override
     public ResultMessage.Rows execute(QueryState state, QueryOptions options, Dispatcher.RequestTime requestTime)
     {
-        return execute(state, options, null, requestTime);
+        return hasFacetsToCount(state, options) ? executeWithFacets(state, options, requestTime)
+                                                : executeInternal(state, options, null, requestTime, null);
+    }
+
+    /**
+     * The facets are the same for all the pages of a result, so only the first one has them.
+     */
+    private boolean hasFacetsToCount(QueryState state, QueryOptions options)
+    {
+        if (facetStatement == null)
+            return false;
+
+        checkTrue(state.getClientState().isInternal || options.getProtocolVersion().isGreaterOrEqualTo(ProtocolVersion.V4),
+                  FACET_BY_PROTOCOL_VERSION_ERROR);
+        return options.getPagingState() == null;
+    }
+
+    private ResultMessage.Rows executeWithFacets(QueryState state, QueryOptions options, Dispatcher.RequestTime requestTime)
+    {
+        // an ordering by an index lowers the consistency level of the options, while the facets keep the requested one
+        QueryOptions facetOptions = facetOptions(state, options);
+        Facets.Counts facetCounts = facetStatement.facets.newCounts(facetOptions, state.getClientState());
+        ResultMessage.Rows rows = executeInternal(state, options, null, requestTime, facetCounts);
+        // a read of nothing has no sensors of its own
+        RequestTracker.instance.set(null);
+        addFacets(rows, facetStatement.executeInternal(state, facetOptions, null, requestTime, facetCounts));
+        return rows;
+    }
+
+    private static QueryOptions facetOptions(QueryState state, QueryOptions options)
+    {
+        return QueryOptions.create(options.getConsistency(),
+                                   options.getValues(),
+                                   options.skipMetadata(),
+                                   PageSize.NONE,
+                                   null,
+                                   options.getSerialConsistency(state),
+                                   options.getProtocolVersion(),
+                                   options.getKeyspace(),
+                                   options.getTimestamp(state),
+                                   options.getNowInSeconds(state));
+    }
+
+    private static void addFacets(ResultMessage.Rows rows, ResultMessage.Rows facets)
+    {
+        SensorsCustomParams.addSensorsOfResponse(rows, facets);
+        Map<String, ByteBuffer> customPayload = rows.getCustomPayload() == null ? new HashMap<>() : new HashMap<>(rows.getCustomPayload());
+        customPayload.put(Facets.PAYLOAD_KEY, facets.result.rows.get(0).get(0));
+        rows.setCustomPayload(customPayload);
     }
 
     /**
@@ -551,6 +692,19 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                                        QueryOptions options,
                                        @Nullable ReadQuery externalQuery,
                                        Dispatcher.RequestTime requestTime)
+    {
+        return executeInternal(state, options, externalQuery, requestTime, null);
+    }
+
+    /**
+     * @param facetCounts the bound facets of a request with FACET BY, for each of its two reads. The read of the rows
+     *                    guards its filters together with theirs, and that of the facets counts with them.
+     */
+    private ResultMessage.Rows executeInternal(QueryState state,
+                                             QueryOptions options,
+                                             @Nullable ReadQuery externalQuery,
+                                             Dispatcher.RequestTime requestTime,
+                                             @Nullable Facets.Counts facetCounts)
     {
         checkNotNull(options.getConsistency(), "Invalid empty consistency level");
 
@@ -570,7 +724,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
         if (externalQuery == null)
         {
             query = getQuery(options, state.getClientState(), selectors.getColumnFilter(),
-                             nowInSec, userLimit, userPerPartitionLimit, userOffset, aggregationSpec);
+                             nowInSec, userLimit, userPerPartitionLimit, userOffset, aggregationSpec, facetCounts);
         }
         else
         {
@@ -594,7 +748,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
         try
         {
             rows = executeQuery(query, cl, state, options, selectors, pageSize, nowInSec, userLimit, userOffset,
-                                aggregationSpec, requestTime, unmask);
+                                aggregationSpec, requestTime, unmask, facetCounts);
         }
         catch (ReadFailureException e)
         {
@@ -613,7 +767,8 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
             if (options.isReadThresholdsEnabled())
                 retry.trackWarnings();
             rows = executeQuery(retry, cl, state, options, selection.newSelectors(options), pageSize, nowInSec,
-                                userLimit, userOffset, getAggregationSpec(options), requestTime, unmask);
+                                userLimit, userOffset, getAggregationSpec(options), requestTime, unmask,
+                                facets == null ? null : facets.newCounts(options, state.getClientState()));
         }
 
         if (!SchemaConstants.isSystemKeyspace(table.keyspace))
@@ -633,7 +788,8 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                                             int userOffset,
                                             AggregationSpecification aggregationSpec,
                                             Dispatcher.RequestTime requestTime,
-                                            boolean unmask)
+                                            boolean unmask,
+                                            @Nullable Facets.Counts facetCounts)
     {
         if (canSkipPaging(query, pageSize, userOffset, aggregationSpec, options, state.getClientState()))
             return execute(query, options, state.getClientState(), selectors, nowInSec, userLimit, userOffset, null,
@@ -651,7 +807,8 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                        userOffset,
                        aggregationSpec,
                        requestTime,
-                       unmask);
+                       unmask,
+                       facetCounts);
     }
 
     /**
@@ -725,6 +882,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
         // Top-K needs the specific validation/CL-downgrade handling in getQuery, which this entry point bypasses.
         checkFalse(query.isTopK() || readsOneReplica(query.rowFilter()), "Top-K queries are not supported by executeWithReadQuery");
         checkSerialReads(query.rowFilter(), options.getConsistency());
+        checkTrue(facetStatement == null, "FACET BY is not supported by executeWithReadQuery");
         checkFalse(SystemKeyspacesFiltering.filters(table, state.getClientState())
                    && !SystemKeyspacesFiltering.isRestricted(query.rowFilter()),
                    "executeWithReadQuery needs a query built with the request's ClientState: " +
@@ -760,6 +918,28 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                               int userOffset,
                               AggregationSpecification aggregationSpec)
     {
+        return getQuery(options, state, columnFilter, nowInSec, userLimit, perPartitionLimit, userOffset, aggregationSpec, null);
+    }
+
+    private boolean isPhrase(RowFilter.Expression expression, IndexRegistry indexRegistry)
+    {
+        return indexRegistry.getAnalyzerFor(expression.column(), Operator.ANALYZER_MATCHES, expression.getIndexValue(), restrictions.indexHints())
+                            .orElse(null) instanceof PhraseQuery;
+    }
+
+    /**
+     * @param facetCounts the bound facets of a request with FACET BY, see {@code executeInternal}
+     */
+    private ReadQuery getQuery(QueryOptions options,
+                               ClientState state,
+                               ColumnFilter columnFilter,
+                               long nowInSec,
+                               int userLimit,
+                               int perPartitionLimit,
+                               int userOffset,
+                               AggregationSpecification aggregationSpec,
+                               @Nullable Facets.Counts facetCounts)
+    {
         if (restrictions.multiColumnBm25Columns() != null)
         {
             TableMetadata current = Schema.instance.getTableMetadata(table.id);
@@ -771,10 +951,21 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
 
         IndexRegistry indexRegistry = IndexRegistry.obtain(table);
         SelectOptions boundOptions = selectOptions.bind(options);
+        // The filters of a query with facets are guarded together with the conditions of the facets. A read of facets does
+        // that when it binds them. The read of their rows does it here, as it is the first of the two.
+        boolean guardFilters = facets == null && facetCounts == null;
         boolean ignoresOrder = aggregationSpec == AggregationSpecification.AGGREGATE_EVERYTHING && selection.ignoresOrder();
-        RowFilter restrictionsFilter = restrictions.getRowFilter(indexRegistry, options, state, boundOptions);
-        if (ignoresOrder && isOrderedByValues(restrictionsFilter))
+        RowFilter restrictionsFilter = restrictions.getRowFilter(indexRegistry, options, state, boundOptions, guardFilters);
+        if ((facetStatement != null || facets != null) && restrictionsFilter.customExpression != null)
+            restrictionsFilter.customExpression.validateForFacets();
+        if (facets != null || ignoresOrder && isOrderedByValues(restrictionsFilter))
             restrictionsFilter = restrictionsFilter.withoutOrder();
+        if (facets == null && facetCounts != null)
+        {
+            facetCounts.guardFilters(restrictionsFilter, state);
+            for (RowFilter.Expression expression : restrictionsFilter.expressions())
+                checkFalse(expression.operator() == Operator.BM25 && isPhrase(expression, indexRegistry), FACET_BY_BM25_PHRASE_ERROR);
+        }
         RowFilter rowFilter = SystemKeyspacesFiltering.filter(restrictionsFilter, table, state);
         authorizeCustomExpressions(rowFilter, state);
         boolean hasIndexBasedOrdering = restrictions.hasIndexBasedOrdering();
@@ -861,7 +1052,9 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                 ConsistencyLevel supplied = options.getConsistency();
                 ConsistencyLevel downgrade = supplied.isDatacenterLocal() ? ConsistencyLevel.LOCAL_ONE : ConsistencyLevel.ONE;
                 options.updateConsistency(downgrade);
-                ClientWarn.instance.warn(String.format(TOPK_CONSISTENCY_LEVEL_WARNING, supplied, downgrade));
+                // a response with facets has no warnings, see execute
+                if (facetCounts == null)
+                    ClientWarn.instance.warn(String.format(TOPK_CONSISTENCY_LEVEL_WARNING, supplied, downgrade));
 
                 // The row filter was built for the requested consistency level, which needs reconciliation, so it
                 // would ask the replicas to relax their filtering (see RowFilter#isStrict). The query reads with the
@@ -1218,11 +1411,13 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                                        int userOffset,
                                        AggregationSpecification aggregationSpec,
                                        Dispatcher.RequestTime requestTime,
-                                       boolean unmask)
+                                       boolean unmask,
+                                       @Nullable Facets.Counts facetCounts)
     {
         pageSize.guard(table(), state.getClientState());
 
-        if (aggregationSpecFactory != null)
+        // Facets don't warn. The Java driver 3 can't read a response that has both warnings and a custom payload.
+        if (aggregationSpecFactory != null && facets == null)
         {
             if (!restrictions.hasPartitionKeyRestrictions())
             {
@@ -1243,6 +1438,9 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
         checkFalse(pageSize.isDefined() && needsPostQueryOrdering(),
                   "Cannot page queries with both ORDER BY and a IN restriction on the partition key;"
                   + " you must either remove the ORDER BY or the IN and sort client side, or disable paging for this query");
+
+        if (facets != null)
+            return executeFacets(state, query, pager, options, pageSize, nowInSec, userLimit, requestTime, facetCounts);
 
         if (aggregationSpec == AggregationSpecification.AGGREGATE_EVERYTHING && selectors.isCountStar()
             && userOffset == NO_OFFSET && userLimit == NO_LIMIT && perPartitionLimit == null && !parameters.isDistinct
@@ -1309,6 +1507,52 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
             }
         }
         return count;
+    }
+
+    private ResultMessage.Rows executeFacets(QueryState state,
+                                             ReadQuery query,
+                                             Pager pager,
+                                             QueryOptions options,
+                                             PageSize pageSize,
+                                             long nowInSec,
+                                             int userLimit,
+                                             Dispatcher.RequestTime requestTime,
+                                             @Nullable Facets.Counts guardedCounts)
+    {
+        Facets.Counts counts = guardedCounts;
+        if (counts == null)
+        {
+            counts = facets.newCounts(options, state.getClientState());
+            counts.guardFilters(query.rowFilter(), state.getClientState());
+        }
+        if (!countFacetsFromIndexes(counts, state, query, pager, options, pageSize, requestTime))
+        {
+            try (PartitionIterator partitions = pager.fetchPage(pageSize, requestTime))
+            {
+                counts.add(partitions, restrictions.returnStaticContentOnPartitionWithNoRows(), nowInSec);
+            }
+        }
+        // The iterator is now closed, so the sensors have the values of the read.
+        ResultMessage.Rows msg = new ResultMessage.Rows(counts.toResultSet(userLimit));
+        addSensors(msg, options);
+        return msg;
+    }
+
+    private boolean countFacetsFromIndexes(Facets.Counts counts,
+                                           QueryState state,
+                                           ReadQuery query,
+                                           Pager pager,
+                                           QueryOptions options,
+                                           PageSize pageSize,
+                                           Dispatcher.RequestTime requestTime)
+    {
+        List<FacetValueCounter> counters = counts.valueCounters();
+        return counters != null
+               && options.getPagingState() == null && (!pageSize.isDefined() || pageSize.getUnit() == PageSize.PageUnit.ROWS)
+               && !restrictions.hasPartitionKeyRestrictions() && !restrictions.hasClusteringColumnsRestrictions()
+               && query instanceof PartitionRangeReadCommand
+               && FacetIndexCount.tryCount((PartitionRangeReadCommand) query, restrictions.indexHints(), counters,
+                                           indexCountConsistency(pager, options, state), requestTime);
     }
 
     /**
@@ -1394,6 +1638,24 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                                               long nowInSec,
                                               Dispatcher.RequestTime requestTime)
     {
+        if (!hasFacetsToCount(state, options))
+            return executeInternal(state, options, nowInSec, requestTime, null);
+
+        QueryOptions facetOptions = facetOptions(state, options);
+        Facets.Counts facetCounts = facetStatement.facets.newCounts(facetOptions, state.getClientState());
+        ResultMessage.Rows rows = executeInternal(state, options, nowInSec, requestTime, facetCounts);
+        // counts from indexes at NODE_LOCAL have sensors, but reads of rows don't
+        RequestTracker.instance.set(null);
+        addFacets(rows, facetStatement.executeInternal(state, facetOptions, nowInSec, requestTime, facetCounts));
+        return rows;
+    }
+
+    private ResultMessage.Rows executeInternal(QueryState state,
+                                               QueryOptions options,
+                                               long nowInSec,
+                                               Dispatcher.RequestTime requestTime,
+                                               @Nullable Facets.Counts facetCounts)
+    {
         int userLimit = getLimit(options);
         int userPerPartitionLimit = getPerPartitionLimit(options);
         int userOffset = getOffset(options);
@@ -1409,7 +1671,8 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                                    userLimit,
                                    userPerPartitionLimit,
                                    userOffset,
-                                   aggregationSpec);
+                                   aggregationSpec,
+                                   facetCounts);
 
         // Sensors are not tracked for internal execution: RequestSensors is only initialised by StorageProxy and the
         // verb handlers (for internode messages), so RequestTracker.instance.get() always returns null here.
@@ -1436,7 +1699,8 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                            userOffset,
                            aggregationSpec,
                            requestTime,
-                           unmask);
+                           unmask,
+                           facetCounts);
         }
     }
 
@@ -2240,12 +2504,15 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
     public static class RawStatement extends QualifiedStatement<SelectStatement>
     {
         public final Parameters parameters;
+        /** The selected columns, or {@code null} to return the facets instead of rows. */
+        @Nullable
         public final List<RawSelector> selectClause;
         public final WhereClause whereClause;
         public final Term.Raw limit;
         public final Term.Raw perPartitionLimit;
         public final Term.Raw offset;
         public final SelectOptions options;
+        public final List<Facet.Raw> facets;
 
         public RawStatement(QualifiedName cfName,
                             Parameters parameters,
@@ -2256,6 +2523,19 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                             Term.Raw offset,
                             SelectOptions options)
         {
+            this(cfName, parameters, selectClause, whereClause, limit, perPartitionLimit, offset, options, Collections.emptyList());
+        }
+
+        public RawStatement(QualifiedName cfName,
+                            Parameters parameters,
+                            @Nullable List<RawSelector> selectClause,
+                            WhereClause whereClause,
+                            Term.Raw limit,
+                            Term.Raw perPartitionLimit,
+                            Term.Raw offset,
+                            SelectOptions options,
+                            List<Facet.Raw> facets)
+        {
             super(cfName);
             this.parameters = parameters;
             this.selectClause = selectClause;
@@ -2264,6 +2544,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
             this.perPartitionLimit = perPartitionLimit;
             this.offset = offset;
             this.options = options;
+            this.facets = facets;
         }
 
         @Override
@@ -2281,6 +2562,15 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
             // Besides actual restrictions (where clauses), prepareRestrictions will include the user-provided index hints,
             // which are needed to determine what indexes to use for the query and to validate whether filtering is needed.
             IndexHints indexHints = options.parseIndexHints(table, IndexRegistry.obtain(table));
+
+            checkTrue(selectClause != null || parameters.orderings.isEmpty(), "ORDER BY is not supported with SELECT FACET");
+            if (selectClause == null)
+            {
+                checkTrue(parameters.groups.isEmpty(), "GROUP BY is not supported with SELECT FACET");
+                checkNull(perPartitionLimit, "PER PARTITION LIMIT is not supported with SELECT FACET");
+                checkNull(offset, "OFFSET is not supported with SELECT FACET");
+                return prepareFacets(state, table, whereClause, indexHints, options, prepareLimit(bindVariables, limit, ks, limitReceiver()), false);
+            }
 
             List<Ordering> orderings = getOrderings(table);
             List<Selectable> selectables = RawSelector.toSelectables(selectClause, table, getScoreColumn(table, orderings));
@@ -2361,7 +2651,91 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                                        prepareLimit(bindVariables, limit, ks, limitReceiver()),
                                        prepareLimit(bindVariables, perPartitionLimit, ks, perPartitionLimitReceiver()),
                                        prepareLimit(bindVariables, offset, ks, offsetReceiver()),
-                                       options.prepare(table, bindVariables));
+                                       options.prepare(table, bindVariables),
+                                       null,
+                                       facets.isEmpty() ? null : prepareFacetsOfRows(state, table, indexHints));
+        }
+
+        /**
+         * Prepares the statement that counts the facets of the rows of this one. They don't depend on the order of the
+         * rows, except that an ordering by BM25 also selects them. The included indexes stay in the hints even if only the
+         * rows use them, because they also decide what = means and which analyzer has the terms of a column.
+         */
+        private SelectStatement prepareFacetsOfRows(ClientState state, TableMetadata table, IndexHints indexHints)
+        {
+            checkFalse(parameters.isDistinct, "FACET BY is not supported with SELECT DISTINCT");
+            checkTrue(parameters.groups.isEmpty(), "FACET BY is not supported with GROUP BY");
+
+            BM25Options bm25Options = options.parseBM25Options();
+            checkFalse(bm25Options.isDisjunctive(), FACET_BY_DISJUNCTIVE_BM25_ERROR);
+            checkFalse(bm25Options.hasPatternOptions(), FACET_BY_PATTERN_BM25_ERROR);
+
+            WhereClause where = whereClause;
+            for (Ordering.Raw ordering : parameters.orderings)
+            {
+                checkFalse(ordering.isMultiColumnBm25(), FACET_BY_MULTI_COLUMN_BM25_ERROR);
+                Relation relation = ordering.selectingRelation();
+                if (relation != null)
+                    where = where.and(relation);
+            }
+            SelectStatement statement = prepareFacets(state, table, where, indexHints, options.forFacets(), null, true);
+
+            List<Function> functions = new ArrayList<>();
+            statement.restrictions.addFunctionsTo(functions);
+            for (Function function : functions)
+                checkTrue(function.isDeterministic(), FACET_BY_NONDETERMINISTIC_FUNCTION_ERROR, function.name());
+            return statement;
+        }
+
+        /**
+         * Prepares a statement that reads the columns of the facets of all the rows that match the WHERE clause and
+         * counts them.
+         */
+        private SelectStatement prepareFacets(ClientState state,
+                                              TableMetadata table,
+                                              WhereClause where,
+                                              IndexHints indexHints,
+                                              SelectOptions options,
+                                              @Nullable Term limit,
+                                              boolean isJson)
+        {
+            StatementRestrictions restrictions = StatementRestrictions.create(state,
+                                                                              StatementType.SELECT,
+                                                                              table,
+                                                                              where,
+                                                                              bindVariables,
+                                                                              Collections.emptyList(),
+                                                                              indexHints,
+                                                                              false,
+                                                                              parameters.allowFiltering,
+                                                                              false);
+            Facets prepared = Facets.prepare(table, bindVariables, indexHints, facets, isJson);
+            Selection selection = Selection.fromSelectors(table,
+                                                          new ArrayList<>(prepared.columns()),
+                                                          bindVariables,
+                                                          Collections.emptySet(),
+                                                          restrictions.nonPKRestrictedColumns(false),
+                                                          false,
+                                                          false,
+                                                          restrictions.returnStaticContentOnPartitionWithNoRows());
+            checkNeedsFiltering(table, restrictions, state);
+            checkDisjunctionIsSupported(table, restrictions);
+
+            return new SelectStatement(rawCQLStatement,
+                                       table,
+                                       bindVariables,
+                                       new Parameters(Collections.emptyList(), Collections.emptyList(), false, parameters.allowFiltering, false),
+                                       selection,
+                                       restrictions,
+                                       false,
+                                       AggregationSpecification.AGGREGATE_EVERYTHING_FACTORY,
+                                       null,
+                                       limit,
+                                       null,
+                                       null,
+                                       options.prepare(table, bindVariables),
+                                       prepared,
+                                       null);
         }
 
         /**
