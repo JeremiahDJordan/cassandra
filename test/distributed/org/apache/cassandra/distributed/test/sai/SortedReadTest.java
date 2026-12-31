@@ -26,10 +26,12 @@ import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
+import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.distributed.Cluster;
+import org.apache.cassandra.distributed.shared.WithProperties;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -198,6 +200,27 @@ public class SortedReadTest extends SortedReadTester
                 assertThat(keys(cluster, coordinator, "SELECT * FROM " + table + " ORDER BY v LIMIT 20", consistency, 20)).containsExactly(expected);
         }
         assertThat(requestsByKey()).isPositive();
+    }
+
+    @Test
+    public void testMoreDifferencesThanTheLimit()
+    {
+        try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.SORTED_READS_MAX_READS_OF_DIFFERENCES, 1))
+        {
+            Integer[] expected = new Integer[20];
+            for (int i = 0; i < expected.length; i++)
+            {
+                insert(nodes(1, 2), i, i, 0, 10);
+                expected[i] = i;
+            }
+            // the first two replicas are the same
+            String query = "SELECT * FROM " + table + " ORDER BY v LIMIT 20";
+            for (int coordinator : ALL)
+            {
+                assertThat(keys(cluster, coordinator, query, ConsistencyLevel.QUORUM, 10)).containsExactly(expected);
+                assertThatThrownBy(() -> keys(cluster, coordinator, query, ConsistencyLevel.ALL, 10)).hasStackTraceContaining("differ in too many rows");
+            }
+        }
     }
 
     @Test
