@@ -678,6 +678,35 @@ public class SegmentsOfSSTablesTest extends SegmentsOfSSTablesTester
     }
 
     /**
+     * A verification opens both of them, and the index is hidden for the first one already when it comes to the second.
+     */
+    @Test
+    public void testTwoDamagedSegmentsThatAreNotOpen() throws Throwable
+    {
+        withReplicas(() -> {
+            createTableWithSegments(2);
+            Index stopped = stopIndex();
+            for (File file : files())
+            {
+                if (!file.name().endsWith("+JsonMeta.db"))
+                    continue;
+                byte[] bytes = Files.readAllBytes(file.toPath());
+                // so that it can't be opened
+                for (int at = 0; at < bytes.length; at++)
+                    bytes[at] ^= 0x55;
+                Files.write(file.toPath(), bytes);
+            }
+            ColumnFamilyStore table = getCurrentColumnFamilyStore();
+            Index started = new JsonIndex(table, stopped.getIndexMetadata());
+            started.register(table.indexManager);
+            table.indexManager.makeIndexQueryable(started, Index.Status.BUILD_SUCCEEDED);
+            assertThat(table.indexManager.validateSSTableAttachedIndexes(table.getLiveSSTables(), false, true)).isFalse();
+            waitForAssert(() -> assertThat(isQueryable()).isTrue(), 60, TimeUnit.SECONDS);
+            assertThat(sorted()).isEqualTo(expected());
+        });
+    }
+
+    /**
      * Nothing else would start the build.
      */
     @Test

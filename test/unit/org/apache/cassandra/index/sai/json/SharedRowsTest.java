@@ -18,6 +18,7 @@ package org.apache.cassandra.index.sai.json;
 
 import java.io.IOException;
 import java.nio.file.Files;
+import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashSet;
@@ -133,7 +134,7 @@ public class SharedRowsTest extends JsonIndexTester
     }
 
     /**
-     * The comparison of the segments asks for those that are missing, while the first build goes on.
+     * Those that are done are compared while the first build goes on with the others.
      */
     @Test
     public void testFirstBuildReadsEachSSTableOnce() throws Throwable
@@ -160,9 +161,7 @@ public class SharedRowsTest extends JsonIndexTester
         createTableOfRows();
         write("a", 0, 1000, 1);
         write("b", 0, 1000, 2);
-        Injection stop = Injections.newCustom("stop_" + UUID.randomUUID()).add(in(JsonIndexBuilder.class, "build", SSTableReader.class, long.class))
-                                   .add(ActionBuilder.newActionBuilder().actions().doThrow(IllegalStateException.class, Expression.quote("stopped"))).build();
-        Injections.inject(stop);
+        Injections.inject(stopBuilds());
         index = createIndexAsync("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
         ColumnFamilyStore table = getCurrentColumnFamilyStore();
         waitForAssert(() -> assertThat(table.indexManager.isIndexBuilding(index)).isFalse());
@@ -170,8 +169,12 @@ public class SharedRowsTest extends JsonIndexTester
         assertThatThrownBy(() -> find(BOTH)).isInstanceOf(IndexNotAvailableException.class);
         Injections.deleteAll();
 
+        slowDownBuildsOfMoreRowsThan(500);
+        Injections.Counter builds = countBuilds();
         table.indexManager.rebuildIndexesBlocking(Set.of(index));
         assertThat(find(BOTH)).isEqualTo(500);
+        waitForBuilds();
+        assertThat(builds.get()).isEqualTo(2);
     }
 
     @Test
@@ -439,19 +442,122 @@ public class SharedRowsTest extends JsonIndexTester
         write("b", 0, 5000, 10);
         assertThat(find(BOTH)).isEqualTo(500);
         deleteLists();
-        for (SSTableReader sstable : getCurrentColumnFamilyStore().getLiveSSTables())
+        damageRowKeys(true);
+        Injections.Counter builds = countBuilds();
+        ColumnFamilyStore table = getCurrentColumnFamilyStore();
+        ReplacedJsonDocumentsTest.openAgain(table, index);
+        assertFoundInTheEnd(500);
+        waitForBuilds();
+        assertThat(builds.get()).isEqualTo(2);
+        assertThat(table.indexManager.validateSSTableAttachedIndexes(table.getLiveSSTables(), false, true)).isTrue();
+    }
+
+    /**
+     * Whatever is compared meanwhile, the next search starts the builds again. No other one comes, as the other replicas answer them.
+     */
+    @Test
+    public void testSearchAfterStoppedBuildsOfDamagedSegments() throws Throwable
+    {
+        schemaChange("ALTER KEYSPACE " + KEYSPACE + " WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 3}");
+        try
         {
-            for (File file : sstable.descriptor.directory.tryList((dir, name) -> name.endsWith("RowKeys.db")))
-            {
-                byte[] content = Files.readAllBytes(file.toPath());
-                content[content.length / 2] ^= 0x55;
-                // the old one can be mapped into memory
-                Files.delete(file.toPath());
-                Files.write(file.toPath(), content);
-            }
+            createTableOfRows();
+            createRowIndex();
+            write("a", 0, 5000, 1);
+            write("b", 0, 5000, 10);
+            assertThat(find(BOTH)).isEqualTo(500);
+            damageAndStopBuilds();
+            Injections.Counter builds = countBuilds();
+            write("a", 5000, 5010, 1);
+            Util.spinAssertEquals(0, () -> SharedRows.comparer.getActiveTaskCount() + SharedRows.comparer.getPendingTaskCount(), 60);
+            waitForBuilds();
+            assertThat(builds.get()).isZero();
+            ColumnFamilyStore table = getCurrentColumnFamilyStore();
+            assertThat(table.indexManager.isIndexQueryable(index)).isTrue();
+            assertThatThrownBy(() -> find(BOTH)).isInstanceOf(IndexNotAvailableException.class);
+            Util.spinAssertEquals(true, () -> table.indexManager.isIndexQueryable(index), 60);
+            assertThat(find(BOTH)).isEqualTo(500);
         }
-        ReplacedJsonDocumentsTest.openAgain(getCurrentColumnFamilyStore(), index);
-        Util.spinAssertEquals(500, () -> {
+        finally
+        {
+            schemaChange("ALTER KEYSPACE " + KEYSPACE + " WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}");
+        }
+    }
+
+    /**
+     * The lists are brought up to date after the comparison, by another thread.
+     */
+    @Test
+    public void testRebuildOfAnIndexWithListsForSorts() throws Throwable
+    {
+        createTableOfRows();
+        createRowIndex();
+        write("a", 0, 1000, 1);
+        write("b", 0, 1000, 2);
+        assertThat(find(BOTH)).isEqualTo(500);
+        ColumnFamilyStore table = getCurrentColumnFamilyStore();
+        JsonIndexGroup group = (JsonIndexGroup) table.indexManager.listIndexGroups().iterator().next();
+        PartsWithoutPlace.Sort byA = new PartsWithoutPlace.Sort(List.of("a"), false);
+        group.withoutPlace.get(byA).want();
+        group.findSkippedParts();
+        Util.spinAssertEquals(true, () -> group.withoutPlace.get(byA).lists() != null, 30);
+        damageAndStopBuilds();
+
+        slowDownBuildsOfMoreRowsThan(500);
+        Injections.Counter builds = countBuilds();
+        table.indexManager.rebuildIndexesBlocking(Set.of(index));
+        assertThat(find(BOTH)).isEqualTo(500);
+        waitForBuilds();
+        assertThat(builds.get()).isEqualTo(2);
+    }
+
+    private void damageAndStopBuilds() throws Throwable
+    {
+        damageRowKeys(false);
+        Injections.inject(stopBuilds());
+        ColumnFamilyStore table = getCurrentColumnFamilyStore();
+        assertThat(table.indexManager.validateSSTableAttachedIndexes(table.getLiveSSTables(), false, true)).isFalse();
+        waitForBuilds();
+        Injections.deleteAll();
+    }
+
+    /** So that the segments of the others are compared before. */
+    private static void slowDownBuildsOfMoreRowsThan(int rows) throws Throwable
+    {
+        Injections.inject(Injections.newCustom("slow_build_" + UUID.randomUUID()).add(in(JsonIndexBuilder.class, "scan", SSTableReader.class, SSTableSegmentWriter.class, long.class))
+                                    .add(ActionBuilder.newActionBuilder().conditions().when(Expression.expr("$1.getTotalRows").args().append(" > " + rows + "L"))
+                                                      .actions().doAction(Expression.expr("Thread.sleep").args("1000L"))).build());
+    }
+
+    private static Injection stopBuilds()
+    {
+        return Injections.newCustom("stop_" + UUID.randomUUID()).add(in(JsonIndexBuilder.class, "build", SSTableReader.class, long.class))
+                         .add(ActionBuilder.newActionBuilder().actions().doThrow(IllegalStateException.class, Expression.quote("stopped"))).build();
+    }
+
+    /**
+     * @param isReplaced whether only those that open the files again meet the damage
+     */
+    private void damageRowKeys(boolean isReplaced) throws IOException
+    {
+        int damaged = 0;
+        Set<SSTableReader> sstables = getCurrentColumnFamilyStore().getLiveSSTables();
+        for (File file : sstables.iterator().next().descriptor.directory.tryList((dir, name) -> name.endsWith("RowKeys.db")))
+        {
+            byte[] content = Files.readAllBytes(file.toPath());
+            content[content.length / 2] ^= 0x55;
+            // the old one can be mapped into memory, so it isn't cut
+            if (isReplaced)
+                Files.delete(file.toPath());
+            Files.write(file.toPath(), content, isReplaced ? StandardOpenOption.CREATE_NEW : StandardOpenOption.WRITE);
+            damaged++;
+        }
+        assertThat(damaged).isEqualTo(sstables.size());
+    }
+
+    private void assertFoundInTheEnd(int rows)
+    {
+        Util.spinAssertEquals(rows, () -> {
             try
             {
                 return find(BOTH);

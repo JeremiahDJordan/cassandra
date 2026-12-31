@@ -76,10 +76,18 @@ final class JsonIndexView implements Closeable
         VALUES,
         /** Row-producing search without initial value-block prefetching. */
         NO_PREFETCH,
+        /** The same for a comparison in the background, which can come while a build has some of the segments still to do. */
+        COMPARISON,
         /** The same without memtables, for work in the background that can take long. Their memory couldn't be freed until it ends. */
         SSTABLES_ONLY,
         /** Whole-index word reads that never check replaced rows or value indexes. */
-        TEXTS_ONLY
+        TEXTS_ONLY;
+
+        /** Only a search starts the build of a segment that is missing. */
+        boolean isOfSearch()
+        {
+            return this != COMPARISON && this != SSTABLES_ONLY;
+        }
     }
 
     private final JsonIndexGroup group;

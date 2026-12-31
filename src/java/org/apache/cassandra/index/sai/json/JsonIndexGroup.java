@@ -169,8 +169,6 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
     private final Set<Descriptor> builtInBackground = ConcurrentHashMap.newKeySet();
     /** Whether the documents that were in a memtable before the index have left it. */
     private volatile boolean hasFlushed;
-    /** Whether the first build is still to come or runs, which goes on until no sstable is without a segment. */
-    private volatile boolean isFirstBuildDue = true;
     /** Whether the rows that some search needs are looked for in the background. */
     private final AtomicBoolean isFindingRows = new AtomicBoolean();
     private final AtomicBoolean isFindingSkippedParts = new AtomicBoolean();
@@ -517,25 +515,10 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
         {
             flushDocumentsBeforeIndex();
             hasFlushed = true;
-            isFirstBuildDue = false;
             openAllIfPossible(segments.sstables());
             return;
         }
 
-        try
-        {
-            buildAllMissing();
-        }
-        finally
-        {
-            isFirstBuildDue = false;
-        }
-        // those that came after the last look
-        openAll(segments.sstables(), true);
-    }
-
-    private void buildAllMissing()
-    {
         StorageAttachedIndex.stopCompactionsAndFlush(cfs);
         hasFlushed = true;
 
@@ -567,7 +550,6 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
         if (!buildsMissingSegments() || !StorageAttachedIndex.isCompleteAtStart(cfs, this::openAll) || areMerged() && !areCompared())
             return false;
         hasFlushed = true;
-        isFirstBuildDue = false;
         cfs.indexManager.makeIndexQueryable(index, Index.Status.BUILD_SUCCEEDED);
         return true;
     }
@@ -939,11 +921,10 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
 
     /**
      * Until this is done, queries that need the segment fail on this node. If the build is stopped, the next one of them starts another.
-     * The first build does it itself, unless it is left to others.
      */
     private void buildInBackground(SSTableReader sstable)
     {
-        if ((isFirstBuildDue && buildsMissingSegments()) || segments.isRefused(sstable) || !builtInBackground.add(sstable.descriptor))
+        if (segments.isRefused(sstable) || !builtInBackground.add(sstable.descriptor))
             return;
         logger.info("Building the segment of {} for the JSON index {}, see nodetool compactionstats", sstable.descriptor, name);
         CompactionManager.instance.submitIndexBuild(new JsonIndexBuilder(cfs, this, segments, Collections.singleton(sstable), false, false, () -> countBuilds(Collections.singleton(sstable)))
@@ -1061,7 +1042,7 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
             JsonIndexView view = new JsonIndexView(this, fragment, snapshot, time, takenAt, ranges, deletedIn(fragment.memtables, deletedInMemtables), newPrefetches);
             try
             {
-                if (addMemtables(view, fragment.memtables, mode) && addSegments(view, snapshot, ranges, fragment.sstables, gone, work))
+                if (addMemtables(view, fragment.memtables, mode) && addSegments(view, snapshot, ranges, fragment.sstables, gone, mode, work))
                 {
                     // the documents of the memtables are gone then
                     if (segments.isClosed())
@@ -1253,7 +1234,7 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
             if (segments.isClosed())
                 throw new AbortedOperationException();
         };
-        try (OpOrder.Group reading = cfs.readOrdering.start(); JsonIndexView view = view(all, JsonIndexView.Mode.NO_PREFETCH, work, Prefetches::new))
+        try (OpOrder.Group reading = cfs.readOrdering.start(); JsonIndexView view = view(all, JsonIndexView.Mode.COMPARISON, work, Prefetches::new))
         {
             logger.trace("Compared {} shards of memtables with {} segments", view.shards().size(), view.segments().size());
         }
@@ -1616,7 +1597,7 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
      * @param gone gets the sstables whose documents are in others that the next view has
      * @return whether the view is still good; it isn't when an sstable has gone, or has just come, as its segment has to be known before the fragment is taken
      */
-    private boolean addSegments(JsonIndexView view, SSTableSegments.Snapshot snapshot, List<AbstractBounds<PartitionPosition>> ranges, Iterable<SSTableReader> sstables, Set<Descriptor> gone, SearchLimit work)
+    private boolean addSegments(JsonIndexView view, SSTableSegments.Snapshot snapshot, List<AbstractBounds<PartitionPosition>> ranges, Iterable<SSTableReader> sstables, Set<Descriptor> gone, JsonIndexView.Mode mode, SearchLimit work)
     {
         boolean isGood = true;
         for (SSTableReader sstable : sstables)
@@ -1632,9 +1613,10 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
             }
             if (segments.isClosed())
                 throw new IndexNotAvailableException(index);
-            if (!segments.open(sstable))
+            // to open a damaged one hides the index and starts its build
+            if (!(mode.isOfSearch() ? segments.open(sstable) : segments.has(sstable.descriptor) || !segments.needsSegment(sstable)))
             {
-                if (buildsMissingSegments())
+                if (mode.isOfSearch() && buildsMissingSegments())
                     buildInBackground(sstable);
                 throw new IndexNotAvailableException(index);
             }
