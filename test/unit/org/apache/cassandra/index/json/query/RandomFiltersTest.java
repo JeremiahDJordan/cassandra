@@ -44,6 +44,8 @@ public class RandomFiltersTest
 
     private static final String EVERYTHING = "{}";
     private static final String NOTHING = "{\"$or\":[]}";
+    /** The start of a filter for an element. */
+    private static final String ON_MEMBER = "{\"m\":{\"$";
 
     private static final String[] PATHS = { "a", "b.c", "a&.b", ".x", "d.0", "\u20ac", "a,*", "_id", "$vector" };
     private static final String[] SCALARS = { "0", "-1.50", "1e2", "true", "false", "\"\"", "\"x y\"",
@@ -66,7 +68,10 @@ public class RandomFiltersTest
             Random random = new Random(seed);
             Node written = Node.random(random, DEPTH);
             String text = "{\"filter\":" + written.text(random) + '}';
-            if (written.conditions().size() > MAX_OPERATORS)
+            int operators = 0;
+            for (Node condition : written.conditions())
+                operators += condition.operand.startsWith(ON_MEMBER) ? 2 : 1;
+            if (operators > MAX_OPERATORS)
             {
                 tooLarge++;
                 assertInvalid(seed, text);
@@ -207,7 +212,8 @@ public class RandomFiltersTest
                 case "$exists":
                     return Boolean.toString(random.nextBoolean());
                 case "$elemMatch":
-                    return "{\"" + any(random, new String[]{ "$gt", "$gte", "$lt", "$lte" }) + "\":" + any(random, SCALARS) + '}';
+                    String range = "{\"" + any(random, new String[]{ "$gt", "$gte", "$lt", "$lte" }) + "\":" + any(random, SCALARS) + '}';
+                    return random.nextInt(3) == 0 ? "{\"m\":" + range + '}' : range;
                 case "$size":
                     return Integer.toString(random.nextInt(3));
                 case "$in":

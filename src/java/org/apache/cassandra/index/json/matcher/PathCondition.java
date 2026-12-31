@@ -41,6 +41,8 @@ final class PathCondition
     private static final JsonValue[] NO_LITERALS = new JsonValue[0];
 
     private final PathLookup path;
+    /** Whether it is about an element itself, which isn't looked into if it is an array. */
+    private final boolean isOfElement;
     private final Operator operator;
     /** Sorted, each once. */
     private final JsonValue[] literals;
@@ -56,6 +58,7 @@ final class PathCondition
     PathCondition(Filter.Condition condition)
     {
         path = new PathLookup(condition.segments());
+        isOfElement = condition.segments().isEmpty();
         operator = condition.operator();
         literals = sortedOnce(condition.literals());
         boolean hasScalar = false;
@@ -86,7 +89,7 @@ final class PathCondition
         return unique == size ? array : Arrays.copyOf(array, unique);
     }
 
-    boolean matches(ObjectValue document)
+    boolean matches(JsonValue document)
     {
         JsonValue value = path.find(document);
         switch (operator)
@@ -158,7 +161,7 @@ final class PathCondition
      */
     private boolean hasScalarElement(JsonValue value)
     {
-        if (!hasScalar || value.kind() != JsonValue.Kind.ARRAY)
+        if (!hasScalar || isOfElement || value.kind() != JsonValue.Kind.ARRAY)
             return false;
         ArrayValue array = (ArrayValue) value;
         for (int i = 0; i < array.size(); i++)
@@ -200,6 +203,8 @@ final class PathCondition
             return false;
         if (value.kind() != JsonValue.Kind.ARRAY)
             return value.kind() == JsonValue.Kind.STRING && pattern.matches(((TextValue) value).text());
+        if (isOfElement)
+            return false;
         ArrayValue array = (ArrayValue) value;
         for (int i = 0; i < array.size(); i++)
         {
@@ -216,6 +221,8 @@ final class PathCondition
             return false;
         if (value.kind() != JsonValue.Kind.ARRAY)
             return area.contains(value);
+        if (isOfElement)
+            return false;
         ArrayValue array = (ArrayValue) value;
         for (int i = 0; i < array.size(); i++)
         {

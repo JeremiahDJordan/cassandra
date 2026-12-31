@@ -457,6 +457,7 @@ public class StatementRestrictions
                     "Root of the WHERE clause expression tree must be a conjunction";
             // a SELECT has none left, see DocumentSearch
             checkFalse(element.exists(WhereClause.NotElement.class::isInstance), "NOT is not supported in %s. It can only be around conditions of a SELECT on paths of a text column", element);
+            checkFalse(element.exists(WhereClause.ElementsElement.class::isInstance), WhereClause.ElementsElement.NOT_SUPPORTED, element);
 
             PartitionKeySingleRestrictionSet.Builder partitionKeyRestrictionSet = PartitionKeySingleRestrictionSet.builder(table.partitionKeyAsClusteringComparator());
             ClusteringColumnRestrictions.Builder clusteringColumnsRestrictionSet = ClusteringColumnRestrictions.builder(table, allowFiltering, indexRegistry, indexHints);

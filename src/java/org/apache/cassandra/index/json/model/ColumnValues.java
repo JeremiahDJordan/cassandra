@@ -900,12 +900,13 @@ public final class ColumnValues
         AbstractType<?> member = null;
         int position = EscapedPaths.arrayPosition(name);
         String memberName = EscapedPaths.memberName(name);
+        boolean isElement = position >= 0 || name.equals(EscapedPaths.ANY);
         if (type instanceof MapType)
             member = memberName == null ? null : ((MapType<?, ?>) type).getValuesType();
         else if (type instanceof ListType)
-            member = position < 0 ? null : ((ListType<?>) type).getElementsType();
+            member = isElement ? ((ListType<?>) type).getElementsType() : null;
         else if (type instanceof SetType)
-            member = position < 0 ? null : ((SetType<?>) type).getElementsType();
+            member = isElement ? ((SetType<?>) type).getElementsType() : null;
         else if (type instanceof TupleType)
         {
             int field = !(type instanceof UserType) ? position : memberName == null ? -1 : ((UserType) type).fieldNames().indexOf(FieldIdentifier.forInternalString(memberName));

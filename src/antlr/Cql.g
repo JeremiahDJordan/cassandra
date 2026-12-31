@@ -23,7 +23,7 @@ options {
     language = Java;
 }
 
-import Parser,Lexer;
+import Parser,Documents,Lexer;
 
 @header {
     package org.apache.cassandra.cql3;

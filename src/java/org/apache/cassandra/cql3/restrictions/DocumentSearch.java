@@ -41,6 +41,7 @@ import org.apache.cassandra.cql3.VariableSpecifications;
 import org.apache.cassandra.cql3.WhereClause;
 import org.apache.cassandra.cql3.WhereClause.ContainerElement;
 import org.apache.cassandra.cql3.WhereClause.ExpressionElement;
+import org.apache.cassandra.cql3.WhereClause.ElementsElement;
 import org.apache.cassandra.cql3.WhereClause.NotElement;
 import org.apache.cassandra.cql3.functions.Function;
 import org.apache.cassandra.db.filter.BM25Options;
@@ -230,6 +231,11 @@ public final class DocumentSearch extends CustomIndexExpression
     {
         if (element instanceof NotElement)
             addPaths(((NotElement) element).child(), table, paths);
+        else if (element instanceof ElementsElement)
+        {
+            paths.add(((ElementsElement) element).array());
+            addPaths(((ElementsElement) element).child(), table, paths);
+        }
         else if (element instanceof ContainerElement)
         {
             for (ExpressionElement child : ((ContainerElement) element).children())
@@ -263,6 +269,8 @@ public final class DocumentSearch extends CustomIndexExpression
     {
         if (element instanceof NotElement)
             checkIsAboutDocuments(((NotElement) element).child(), table);
+        else if (element instanceof ElementsElement)
+            checkIsAboutDocuments(((ElementsElement) element).child(), table);
         else if (element instanceof ContainerElement)
         {
             for (ExpressionElement child : ((ContainerElement) element).children())
@@ -375,6 +383,8 @@ public final class DocumentSearch extends CustomIndexExpression
         {
             if (element instanceof NotElement)
                 add(((NotElement) element).child());
+            else if (element instanceof ElementsElement)
+                add(((ElementsElement) element).child());
             else if (element instanceof ContainerElement)
             {
                 for (ExpressionElement child : ((ContainerElement) element).children())
@@ -393,10 +403,23 @@ public final class DocumentSearch extends CustomIndexExpression
                 return;
             Operator operator = relation.operator();
             boolean isOfWords = operator == Operator.ANALYZER_MATCHES || operator.isTokenPattern();
+            // these are refused with an error of their own
+            if (isOfWords && relation.paths.get(0).isInElement())
+                return;
             if (!isOfWords && operator != Operator.LIKE && operator != Operator.REGEX)
                 return;
             for (DocumentPath path : relation.paths)
-                (isOfWords ? paths : patternPaths).add(SearchWriter.path(path.names()));
+                (isOfWords ? paths : patternPaths).add(isOfWords ? SearchWriter.path(path.names()) : EscapedPaths.withoutPositions(SearchWriter.path(namesFromDocument(path))));
+        }
+
+        /**
+         * @return the names on the way to the value, without the arrays in between
+         */
+        private static List<String> namesFromDocument(DocumentPath path)
+        {
+            List<String> names = path.isInElement() ? new ArrayList<>(namesFromDocument(path.array())) : new ArrayList<>();
+            names.addAll(path.names());
+            return names;
         }
 
         /**
@@ -443,6 +466,13 @@ public final class DocumentSearch extends CustomIndexExpression
             Condition negated = prepare(((NotElement) element).child(), depth + 1, count, context);
             return options -> SearchWriter.not(negated.write(options));
         }
+        if (element instanceof ElementsElement)
+        {
+            checkIsAboutOneThing((ElementsElement) element);
+            String array = SearchWriter.path(((ElementsElement) element).array().names());
+            Condition ofElement = prepare(((ElementsElement) element).child(), depth + 1, count, context);
+            return options -> SearchWriter.condition(array, "$elemMatch", ofElement.write(options));
+        }
         if (element instanceof ContainerElement)
         {
             List<Condition> members = new ArrayList<>();
@@ -453,6 +483,33 @@ public final class DocumentSearch extends CustomIndexExpression
         }
         checkTrue(++count[0] <= FilterLimits.MAX_CLAUSES, "More than %d conditions on documents", FilterLimits.MAX_CLAUSES);
         return prepare((PathRelation) element.relations().get(0), context);
+    }
+
+    /**
+     * An element has members or is a value, and with a condition on both none could match.
+     */
+    private static void checkIsAboutOneThing(ElementsElement elements)
+    {
+        List<DocumentPath> paths = new ArrayList<>();
+        addPathsOfElement(elements.child(), paths);
+        boolean isOfElement = paths.get(0).toString().isEmpty();
+        for (DocumentPath path : paths)
+            checkTrue(path.toString().isEmpty() == isOfElement, "The conditions in CONTAINS (..) on %s can be on members of the element or on the element itself, but not on both", elements.array().fullName());
+    }
+
+    private static void addPathsOfElement(ExpressionElement element, List<DocumentPath> paths)
+    {
+        if (element instanceof NotElement)
+            addPathsOfElement(((NotElement) element).child(), paths);
+        else if (element instanceof ElementsElement)
+            paths.add(((ElementsElement) element).array());
+        else if (element instanceof ContainerElement)
+        {
+            for (ExpressionElement child : ((ContainerElement) element).children())
+                addPathsOfElement(child, paths);
+        }
+        else
+            paths.addAll(((PathRelation) element.relations().get(0)).paths);
     }
 
     private static List<String> paths(List<DocumentPath> written)
@@ -475,8 +532,10 @@ public final class DocumentSearch extends CustomIndexExpression
     {
         List<String> paths = paths(relation.paths);
         String path = paths.get(0);
-        String name = relation.paths.get(0).toString();
+        String name = relation.paths.get(0).fullName();
         Operator operator = relation.operator();
+        checkFalse(relation.paths.get(0).isInElement() && (operator == Operator.ANALYZER_MATCHES || operator.isTokenPattern()),
+                   "Words can't be searched in one element of an array, as in %s. Without [*] and outside of CONTAINS they are found in all elements", name);
         switch (relation.form)
         {
             case MISSING:

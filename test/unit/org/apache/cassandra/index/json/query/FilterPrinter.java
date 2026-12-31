@@ -51,6 +51,10 @@ final class FilterPrinter
                     group.append(print(member)).append(',');
                 group.setLength(group.length() - 1);
                 return group.append("]}").toString();
+            case ELEMENTS:
+                Filter.ElementMatch match = (Filter.ElementMatch) filter;
+                String elements = '{' + string(match.path()) + ":{\"$elemMatch\":" + print(match.filter()) + "}}";
+                return match.isNegated() ? "{\"$not\":" + elements + '}' : elements;
             default:
                 return print((Filter.Condition) filter);
         }
