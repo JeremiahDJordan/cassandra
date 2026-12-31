@@ -63,6 +63,7 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLStatement;
 import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.cql3.ColumnSpecification;
+import org.apache.cassandra.cql3.Constants;
 import org.apache.cassandra.cql3.EncodedRows;
 import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.cql3.PageSize;
@@ -79,6 +80,7 @@ import org.apache.cassandra.cql3.facets.Facet;
 import org.apache.cassandra.cql3.facets.FacetValueCounter;
 import org.apache.cassandra.cql3.facets.Facets;
 import org.apache.cassandra.cql3.functions.Function;
+import org.apache.cassandra.cql3.restrictions.CustomIndexExpression;
 import org.apache.cassandra.cql3.restrictions.DocumentSearch;
 import org.apache.cassandra.cql3.restrictions.ExternalRestriction;
 import org.apache.cassandra.cql3.restrictions.IndexRestrictions;
@@ -131,6 +133,7 @@ import org.apache.cassandra.db.marshal.CompositeType;
 import org.apache.cassandra.db.marshal.FloatType;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.Redaction;
+import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.partitions.PartitionIterator;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.RowIterator;
@@ -2723,6 +2726,20 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                                        options.prepare(table, bindVariables),
                                        null,
                                        facets.isEmpty() ? null : prepareFacetsOfRows(state, table, indexHints));
+        }
+
+        /**
+         * Adds a search in a JSON index to the conditions, as {@code expr()} does. For callers in the server, which prepare and execute the result like the statement of a
+         * client, with its permissions, limit and consistency level.
+         *
+         * @param index the name of the index
+         * @param expression with a filter and an order, see {@link org.apache.cassandra.index.json.query.SearchWriter}
+         */
+        public RawStatement withSearch(String index, ByteBuffer expression)
+        {
+            CustomIndexExpression search = new CustomIndexExpression(new QualifiedName(null, index), Constants.Literal.string(UTF8Type.instance.compose(expression)));
+            List<WhereClause.ExpressionElement> elements = List.of(whereClause.root(), new WhereClause.CustomIndexExpressionElement(search));
+            return with(WhereClause.ofAll(elements), parameters.orderings);
         }
 
         /**

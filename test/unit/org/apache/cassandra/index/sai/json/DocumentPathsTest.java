@@ -20,13 +20,20 @@ import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.function.UnaryOperator;
 
 import org.junit.Before;
 import org.junit.Test;
 
+import org.apache.cassandra.cql3.QueryOptions;
+import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.cql3.UntypedResultSet;
+import org.apache.cassandra.cql3.statements.SelectStatement;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.json.JsonCQLTester;
+import org.apache.cassandra.service.ClientState;
+import org.apache.cassandra.service.QueryState;
+import org.apache.cassandra.utils.ByteBufferUtil;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -259,6 +266,25 @@ public class DocumentPathsTest extends JsonCQLTester
         assertThatThrownBy(() -> ids("doc.at = (map<text, bigint>) ?", java.util.Map.of("$date", 1L))).hasMessageContaining("begins with $");
         assertInvalid("doc.at < {'$date': 1700000000000}", "begins with $");
         assertThatThrownBy(() -> ids("doc.price = (double) ?", Double.NaN)).hasMessageContaining("A document has no value like NaN");
+    }
+
+    /**
+     * A caller in the server adds a search to a statement that has none, or other conditions.
+     */
+    @Test
+    public void testSearchOfACaller()
+    {
+        String expression = "{\"filter\": {\"tags\": \"walk\"}, \"sort\": {\"price\": -1}}";
+        for (String where : List.of("", "WHERE doc.price > 1", "WHERE id IN ('walk', 'odd', 'maps')"))
+        {
+            String statement = formatQuery("SELECT id FROM %s " + where + " LIMIT 5");
+            SelectStatement.RawStatement raw = (SelectStatement.RawStatement) QueryProcessor.parseStatement(statement);
+            SelectStatement select = raw.withSearch(index, ByteBufferUtil.bytes(expression)).prepare(ClientState.forInternalCalls(), UnaryOperator.identity());
+            List<String> ids = new ArrayList<>();
+            for (UntypedResultSet.Row row : UntypedResultSet.create(select.executeLocally(QueryState.forInternalCalls(), QueryOptions.DEFAULT).result))
+                ids.add(row.getString("id"));
+            assertThat(ids).as(where).containsExactly("walk", "odd");
+        }
     }
 
     /**
