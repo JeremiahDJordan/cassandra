@@ -147,4 +147,33 @@ public class AccordEmptyBranchRecoveryTest extends TestBaseImpl
         assertRows(cluster.coordinator(3).execute("SELECT v FROM ks.tbl2 WHERE k = 1 AND c = 0", ConsistencyLevel.SERIAL), row(2));
         assertRows(cluster.coordinator(3).execute("SELECT v FROM ks.tbl2 WHERE k = 4 AND c = 0", ConsistencyLevel.SERIAL), row(2));
     }
+
+    @Test
+    public void letThatCannotMatchWithRecovery()
+    {
+        // Node 3 has no replica of key 1, so node 1 has to finish the txn
+        String[] restrictions = { "k = 1 AND c = 9", "k IN () AND c = 0", "k = 1 AND c IN () LIMIT 1" };
+        for (int i = 0; i < restrictions.length; i++)
+            cluster.schemaChange("CREATE TABLE ks.unmatched" + i + " (k int, c int, v int, primary key (k, c)) WITH " + TransactionalMode.full.asCqlParam());
+
+        // recovery must not preempt the coordinator
+        setRecoveryDelay("1s");
+        IMessageFilters.Filter lostApply = cluster.filters().outbound().from(3).verbs(Verb.ACCORD_APPLY_REQ.id).drop();
+        for (int i = 0; i < restrictions.length; i++)
+        {
+            String table = "ks.unmatched" + i;
+            String query = "BEGIN TRANSACTION\n" +
+                           "  LET row1 = (SELECT * FROM " + table + " WHERE " + restrictions[i] + ");\n" +
+                           "  IF row1 IS NULL THEN\n" +
+                           "    INSERT INTO " + table + " (k, c, v) VALUES (1, 0, 1);\n" +
+                           "  ELSE\n" +
+                           "    INSERT INTO " + table + " (k, c, v) VALUES (1, 0, 2);\n" +
+                           "  END IF\n" +
+                           "COMMIT TRANSACTION";
+            cluster.coordinator(3).execute(query, ConsistencyLevel.SERIAL);
+
+            assertRows(cluster.coordinator(1).execute("SELECT c, v FROM " + table + " WHERE k = 1", ConsistencyLevel.SERIAL), row(0, 1));
+        }
+        lostApply.off();
+    }
 }
