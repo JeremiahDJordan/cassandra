@@ -150,7 +150,7 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
     private final AtomicBoolean isComparing = new AtomicBoolean();
     /** For one thread at a time, as the others would do the same. */
     private final ReentrantLock comparing = new ReentrantLock();
-    /** Since when segments are compared in the background or wait for it, {@code null} if there are none. */
+    /** Since when searches wait for the comparison in the background, {@code null} if none does. */
     @Nullable
     private volatile Long comparedSince;
     /** Whether there can be segments that the comparison that is going on doesn't know. */
@@ -1099,6 +1099,8 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
             throw new RowsNotComparedException("The JSON index " + name + " can't compare its SSTables on this node, which has to be done before a search. The log has the reason");
         // long enough for the SSTables of a flush, but the thread is one of all reads of the node, so only the first searches wait for a longer one
         Long since = isCompared ? null : comparedSince;
+        if (since == null && !isCompared && mode.isOfSearch() && isComparing.get())
+            comparedSince = start;
         long waited = nanoTime() - (since != null && since - start < 0 ? since : start);
         if (!mode.isOfSearch() || waited > Math.min(MAX_WAIT_FOR_COMPARISON_NANOS, DatabaseDescriptor.getRangeRpcTimeout(TimeUnit.NANOSECONDS) / 10 * 8))
             throw new RowsNotComparedException("The JSON index " + name + " is still comparing its SSTables on this node or flushing a memtable, which has to be done before a search. Try again later");
@@ -1129,8 +1131,8 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
         isComparisonWanted = true;
         if (hasComparisonFailed() || !isComparing.compareAndSet(false, true))
             return;
-        // others can have all threads
-        comparedSince = nanoTime();
+        // a search that waits begins to count. Others can have all threads for a while
+        comparedSince = null;
         boolean isStarted = false;
         try
         {

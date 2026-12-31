@@ -517,6 +517,40 @@ public class SharedRowsTest extends JsonIndexTester
     }
 
     /**
+     * The same with an SSTable that has to be compared. That others had the threads for longer than a search waits doesn't count.
+     */
+    @Test
+    public void testSearchAfterComparisonHasWaitedForThreads() throws Throwable
+    {
+        createTableOfRows();
+        createRowIndex();
+        write("a", 0, 100, 1);
+        CountDownLatch end = new CountDownLatch(1);
+        int threads = SharedRows.comparer.getMaximumPoolSize();
+        for (int i = 0; i < threads; i++)
+            SharedRows.comparer.execute(() -> Uninterruptibles.awaitUninterruptibly(end));
+        try
+        {
+            Util.spinAssertEquals(threads, () -> SharedRows.comparer.getActiveTaskCount(), 10);
+            Injections.Counter looks = Injections.newCounter("looks").add(in(JsonIndexGroup.class, "waitForComparison")).build();
+            Injections.inject(looks, Injections.newCustom("not_prepared").add(in(SSTableSegments.class, "compareShared")).add(ActionBuilder.newActionBuilder().actions().doReturn("")).build());
+            write("b", 0, 50, 1);
+            assertThat(SharedRows.comparer.getPendingTaskCount()).isOne();
+            Thread.sleep(1500);
+            CompletableFuture<Void> ended = CompletableFuture.runAsync(() -> {
+                Util.spinAssertEquals(true, () -> looks.get() > 1, 10);
+                end.countDown();
+            });
+            assertThat(find(BOTH)).isEqualTo(50);
+            ended.join();
+        }
+        finally
+        {
+            end.countDown();
+        }
+    }
+
+    /**
      * The SSTables from before the start are compared already, also if the writes of the commit log are flushed before the index has opened them.
      */
     @Test
