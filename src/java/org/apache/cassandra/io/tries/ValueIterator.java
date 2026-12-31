@@ -179,7 +179,7 @@ public class ValueIterator<CONCRETE extends ValueIterator<CONCRETE>> extends Bas
             stackPrev = new IterationPosition(position, childIndex, limitByte, stackPrev);
             if (collector != null)
                 collector.add(skipToFirstByte);
-            go(transition(childIndex)); // child index is positive, transition must exist
+            goToChild(transition(childIndex)); // child index is positive, transition must exist
 
             if (limitByte < 256)
             {
@@ -274,10 +274,8 @@ public class ValueIterator<CONCRETE extends ValueIterator<CONCRETE>> extends Bas
 
             if (child != NONE)
             {
-                assert child >= 0 : String.format("Expected value >= 0 but got %d - %s", child, this);
-
                 // descend
-                go(child);
+                goToChild(child);
 
                 int l = 256;
                 if (transitionByte == stack.limit)

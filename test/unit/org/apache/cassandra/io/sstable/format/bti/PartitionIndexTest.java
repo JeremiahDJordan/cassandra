@@ -55,6 +55,7 @@ import org.apache.cassandra.dht.ByteOrderedPartitioner;
 import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.dht.RandomPartitioner;
 import org.apache.cassandra.io.compress.CorruptBlockException;
+import org.apache.cassandra.io.sstable.CorruptSSTableException;
 import org.apache.cassandra.io.sstable.metadata.ZeroCopyMetadata;
 import org.apache.cassandra.io.tries.TrieNode;
 import org.apache.cassandra.io.util.File;
@@ -161,7 +162,7 @@ public class PartitionIndexTest
             ch.write(generateRandomKey().getKey(), f.length() * 2 / 3);
         }
 
-        assertThatThrownBy(() -> testGetEq(data)).satisfies(t -> Throwables.assertAnyCause(t, AssertionError.class, IndexOutOfBoundsException.class, IllegalArgumentException.class, CorruptBlockException.class));
+        assertThatThrownBy(() -> testGetEq(data)).satisfies(t -> Throwables.assertAnyCause(t, AssertionError.class, IndexOutOfBoundsException.class, IllegalArgumentException.class, CorruptBlockException.class, CorruptSSTableException.class));
     }
 
     @Test
