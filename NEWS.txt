@@ -56,6 +56,12 @@ using the provided 'sstableupgrade' tool.
 
 Upgrading
 ---------
+    - SELECT, UPDATE and DELETE with an IN on a partition key column reach each partition that it names, also when two
+      values are equal for their type but have different bytes, such as the decimals 1.1 and 1.10. Earlier releases read
+      or changed only one of these partitions. Without paging, such a SELECT at SERIAL or LOCAL_SERIAL is refused,
+      as these levels allow one partition only. A paged one can end early, or skip or repeat rows, without an error
+      if nodes of both versions serve its pages during a rolling upgrade, and has to be started again from its first
+      page. (CASSANDRA-XXXXX)
     - The hostname column in system_views.clients will no longer perform a reverse DNS lookup and will instead
       return the same value as the address column. This avoids the risk of client connections overwhelming
       DNS. (CASSANDRA-21539)
