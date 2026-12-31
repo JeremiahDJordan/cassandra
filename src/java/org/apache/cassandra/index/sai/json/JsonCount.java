@@ -30,6 +30,8 @@ import java.util.function.ToLongFunction;
 import javax.annotation.Nullable;
 
 import org.agrona.collections.IntArrayList;
+import org.apache.cassandra.db.rows.RowPurger;
+import org.apache.cassandra.index.json.query.ArrayWays;
 import org.apache.lucene.util.BitSet;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
@@ -41,7 +43,6 @@ import org.apache.cassandra.db.ReadExecutionController;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.partitions.PartitionIterator;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterators;
-import org.apache.cassandra.db.rows.RowPurger;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.index.IndexNotAvailableException;
 import org.apache.cassandra.index.json.JsonExpression;
@@ -195,13 +196,16 @@ final class JsonCount extends StorageAttachedIndexQueryPlan.IndexCount
             List<SegmentCondition> cut = new ArrayList<>();
             Filter filter = expression.query().filter();
             boolean areMerged = group.index.documents().areMerged();
-            FilterConditions conditions = new FilterConditions(filter, group.index.patternPaths(), areMerged ? group.index : null, work, cut);
+            // the documents of the view tell the ways through arrays
+            boolean needsView = !areMerged && ArrayWays.areIn(filter);
+            FilterConditions conditions = needsView ? null : new FilterConditions(areMerged ? group.index.withWays(filter, null, work) : filter, group.index.patternPaths(),
+                                                                                  areMerged ? group.index : null, work, cut);
             if (areMerged && !cut.isEmpty())
             {
                 readInstead(group, "the lists alone cannot decide the filter");
                 return;
             }
-            if (!conditions.isExact())
+            if (!needsView && !conditions.isExact())
             {
                 readInstead(group, "the lists cannot decide the filter");
                 return;
@@ -237,6 +241,15 @@ final class JsonCount extends StorageAttachedIndexQueryPlan.IndexCount
                 {
                     readInstead(group, reason);
                     return;
+                }
+                if (needsView)
+                {
+                    conditions = new FilterConditions(group.index.withWays(filter, view, work), group.index.patternPaths(), null, work, cut);
+                    if (!conditions.isExact())
+                    {
+                        readInstead(group, "the lists cannot decide the filter");
+                        return;
+                    }
                 }
                 List<SegmentCondition> wanted = FilterConditions.orAnyDocument(conditions.conditions);
                 ComparedRows compared = areMerged ? null : compare(view, wanted, cut.isEmpty(), work, limit);
@@ -393,7 +406,7 @@ final class JsonCount extends StorageAttachedIndexQueryPlan.IndexCount
                 // a condition that is only a list of rows stands for the ranges themselves
                 toRead.add(SegmentCondition.union(List.of(divided.asCondition())));
                 // the read would find out that they have a value
-                for (String path : JsonIndex.missingPaths(expression.query().filter()))
+                for (String path : JsonIndex.missingPaths(group.index.withWays(expression.query().filter(), null, work)))
                     toRead.add(divided.withoutValue(path));
                 scan(view, toRead, null, (source, row) -> add(view, source, row, keys, work, limit), work);
             }

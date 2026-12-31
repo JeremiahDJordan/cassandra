@@ -32,6 +32,9 @@ public final class PathLookup
     private final String[] names;
     /** The array position that each segment addresses, or -1. */
     private final int[] positions;
+    /** Whether each segment is {@link EscapedPaths#EACH}, {@code null} if none is. */
+    @Nullable
+    private final boolean[] isEach;
 
     /**
      * @param segments of the path, without escapes
@@ -45,6 +48,22 @@ public final class PathLookup
             names[i] = EscapedPaths.memberName(segments.get(i));
             positions[i] = EscapedPaths.arrayPosition(segments.get(i));
         }
+        boolean[] each = new boolean[names.length];
+        boolean hasEach = false;
+        for (int i = 0; i < names.length; i++)
+        {
+            each[i] = segments.get(i).equals(EscapedPaths.EACH);
+            hasEach |= each[i];
+        }
+        isEach = hasEach ? each : null;
+    }
+
+    /**
+     * @return whether a document can have several values at the path, which only {@link #anyMatch} finds
+     */
+    public boolean hasSeveral()
+    {
+        return isEach != null;
     }
 
     /**
@@ -81,6 +100,18 @@ public final class PathLookup
     {
         for (int i = from; i < names.length && value != null; i++)
         {
+            if (isEach != null && isEach[i])
+            {
+                if (value.kind() != JsonValue.Kind.ARRAY)
+                    continue;
+                ArrayValue objects = (ArrayValue) value;
+                for (int j = 0; j < objects.size(); j++)
+                {
+                    if (objects.element(j).kind() == JsonValue.Kind.OBJECT && anyMatch(objects.element(j), i + 1, test))
+                        return true;
+                }
+                return false;
+            }
             if (value.kind() == JsonValue.Kind.OBJECT)
                 value = names[i] == null ? null : ((ObjectValue) value).get(names[i]);
             else if (value.kind() == JsonValue.Kind.ARRAY)

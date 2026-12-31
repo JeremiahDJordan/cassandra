@@ -589,7 +589,7 @@ public class QueryExpressionParserTest
         String at = ", at path 'filter.a.$elemMatch";
         for (String mixed : List.of("\"x\": 1, \"\": 2", "\"x\": 1, \"&0\": 2", "\"&0\": 1, \"\": 2"))
             assertInvalidFilter("{\"a\": {\"$elemMatch\": {" + mixed + "}}}", "Conditions on members, on positions and on the element itself can't be in the filter for one element" + at + "'");
-        assertInvalidFilter("{\"a\": {\"$elemMatch\": {\"x\": {\"$match\": \"red\"}}}}", "This release does not support words in the filter for an element of an array" + at + ".x.$match'");
+        assertInvalid("{\"sort\": {\"a.&+.b\": 1}}", "A sort goes through no array, at path 'sort.a&.&&+&.b'");
         assertInvalidFilter("{\"a\": {\"$elemMatch\": {\"x\": 1, \"$y\": 2}}}", "Unknown operator, or path segment that starts with $" + at + ".$y'");
         // an element of an array has no key
         assertThat(((Filter.ElementMatch) filter("{\"a\": {\"$elemMatch\": {\"_id\": 1}}}")).filter()).isInstanceOf(Filter.Condition.class);

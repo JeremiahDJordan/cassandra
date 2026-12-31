@@ -316,6 +316,8 @@ public final class TextPaths implements AutoCloseable
     {
         if (filter instanceof Filter.TextMatch)
             include(((Filter.TextMatch) filter).query());
+        else if (filter instanceof Filter.ElementMatch)
+            include(((Filter.ElementMatch) filter).filter());
         else if (filter instanceof Filter.Group)
         {
             for (Filter member : ((Filter.Group) filter).members())

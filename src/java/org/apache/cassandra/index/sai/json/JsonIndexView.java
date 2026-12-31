@@ -24,6 +24,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
@@ -47,20 +48,26 @@ import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.index.json.DocumentSource;
 import org.apache.cassandra.index.json.RowDocument;
 import org.apache.cassandra.index.json.RowKey;
+import org.apache.cassandra.index.json.model.EscapedPaths;
+import org.apache.cassandra.index.json.model.JsonValue;
 import org.apache.cassandra.index.json.search.NamedPartitions;
 import org.apache.cassandra.index.json.text.SearchLimit;
 import org.apache.cassandra.index.json.text.SearchSteps;
 import org.apache.cassandra.index.json.text.TextSegment;
+import org.apache.cassandra.index.sai.disk.json.ConditionEstimate;
+import org.apache.cassandra.index.sai.disk.json.KeyLookups;
 import org.apache.cassandra.index.sai.disk.json.KeyedRows;
 import org.apache.cassandra.index.sai.disk.json.MemorySearch;
 import org.apache.cassandra.index.sai.disk.json.RowKeyLookUps;
 import org.apache.cassandra.index.sai.disk.json.RowKeysReader;
+import org.apache.cassandra.index.sai.disk.json.SegmentCondition;
 import org.apache.cassandra.index.sai.disk.json.SegmentReader;
 import org.apache.cassandra.index.sai.disk.json.TableRows;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.Prefetches;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.Pair;
 import org.apache.lucene.util.SparseFixedBitSet;
 
 
@@ -117,6 +124,8 @@ final class JsonIndexView implements Closeable
     /** If it isn't that of the snapshot. */
     @Nullable
     private SharedRows<SSTableSegment>.View ownSharedRows;
+    /** Whether a document can have an array or an object at a path, for those that were looked up. */
+    private final Map<Pair<String, JsonValue.Kind>, Boolean> containers = new HashMap<>();
     private final Set<Closeable> closedWithThis = Collections.newSetFromMap(new IdentityHashMap<>());
 
     /**
@@ -537,6 +546,55 @@ final class JsonIndexView implements Closeable
     boolean isInRanges(DecoratedKey key)
     {
         return isIn(ranges, key);
+    }
+
+    /**
+     * @param segments with {@link EscapedPaths#ANY} for the elements of arrays on the way
+     * @param kind of an array or an object
+     * @return whether a document can have one there
+     */
+    boolean hasContainer(List<String> segments, JsonValue.Kind kind, SearchLimit work)
+    {
+        List<KeyPath> paths = KeyPath.of(EscapedPaths.join(segments), segments);
+        for (KeyPath path : paths)
+        {
+            if (containers.computeIfAbsent(Pair.create(path.path, kind), container -> hasContainer(container.left, kind, work)))
+                return true;
+        }
+        // too many to look up
+        return paths.isEmpty();
+    }
+
+    private boolean hasContainer(String path, JsonValue.Kind kind, SearchLimit work)
+    {
+        SegmentCondition isOfKind = SegmentCondition.isContainerOfKind(path, kind);
+        try
+        {
+            if (!segments.isEmpty())
+            {
+                List<SegmentReader> readers = new ArrayList<>(segments.size());
+                for (Segment segment : segments)
+                    readers.add(segment.reader);
+                KeyLookups.askForConditions(readers, List.of(isOfKind), work);
+            }
+            for (Segment segment : segments)
+            {
+                work.spend(SearchSteps.lookedUp(1));
+                if (ConditionEstimate.of(segment.reader, isOfKind).share > 0)
+                    return true;
+            }
+            for (int i = 0; i < shards.size(); i++)
+            {
+                work.spend(SearchSteps.LOOKUP_IN_MEMORY);
+                if (ConditionEstimate.of(searchedShard(i), isOfKind).share > 0)
+                    return true;
+            }
+            return false;
+        }
+        catch (IOException e)
+        {
+            throw new UncheckedIOException(e);
+        }
     }
 
     /**

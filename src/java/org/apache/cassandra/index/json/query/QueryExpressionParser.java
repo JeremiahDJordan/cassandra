@@ -345,6 +345,8 @@ public final class QueryExpressionParser
         List<String> steps = new ArrayList<>(segments.size());
         for (String segment : segments)
         {
+            if (segment.equals(EscapedPaths.EACH))
+                throw InvalidExpressionException.at(position, "A sort goes through no array");
             int place = EscapedPaths.arrayPosition(segment);
             if (!steps.isEmpty() && place > 0)
                 throw InvalidExpressionException.at(position, "A sort by an element of an array is only possible for the first one, at position 0" +
@@ -503,7 +505,7 @@ public final class QueryExpressionParser
                 if (operators.size() > 1)
                     throw InvalidExpressionException.at(position, operator + " must be the only operator");
                 if (elements != null)
-                    throw unsupported("words in the filter for an element of an array", position.member(operator));
+                    checkIsInElement(name, position.member(operator));
                 // at one of the paths, or negated at none
                 GroupAccumulator paths = new GroupAccumulator(isNegated);
                 ValuePath at = position.member(operator);
@@ -531,6 +533,22 @@ public final class QueryExpressionParser
                 continue;
             group.add(parseOperator(field, OPERATORS.get(operator), operators.value(i), position.member(operator),
                                     isNegated, operators.get(ESCAPE), depth));
+        }
+    }
+
+    /**
+     * The paths of words begin at the document also in the filter for an element.
+     */
+    private void checkIsInElement(String paths, ValuePath position) throws InvalidExpressionException
+    {
+        List<String> names = segments(EscapedPaths.withoutPositions(EscapedPaths.join(elements.array)), position);
+        for (String path : paths.split(",", -1))
+        {
+            List<String> segments = segments(path.trim(), position);
+            if (segments.size() < names.size() || !segments.subList(0, names.size()).equals(names))
+                throw InvalidExpressionException.at(position, "The path of the words isn't in the element");
+            elements.isOfElements |= segments.size() == names.size();
+            elements.isOfMembers |= segments.size() > names.size();
         }
     }
 
@@ -610,7 +628,8 @@ public final class QueryExpressionParser
     private Field parseFieldOfElement(String name, ValuePath position) throws InvalidExpressionException
     {
         List<String> fromRoot = new ArrayList<>(elements.array);
-        fromRoot.add(EscapedPaths.ANY);
+        if (!fromRoot.get(fromRoot.size() - 1).equals(EscapedPaths.EACH))
+            fromRoot.add(EscapedPaths.ANY);
         int start = fromRoot.size();
         fromRoot.addAll(segments(name, position));
         checkSegments(fromRoot, start, position);
@@ -742,7 +761,7 @@ public final class QueryExpressionParser
         Filter ofValue = current.isOfElements ? conditionOnElement(field, filter, isNegated ? Operator.NOT_ELEM_MATCH : Operator.ELEM_MATCH) : null;
         if (ofValue != null)
             return ofValue;
-        Kind asked = current.isOfMembers ? Kind.OBJECT : current.isOfPositions ? Kind.ARRAY : null;
+        Kind asked = current.isOfMembers || EscapedPaths.EACH.equals(field.segments.isEmpty() ? null : field.segments.get(field.segments.size() - 1)) ? Kind.OBJECT : current.isOfPositions ? Kind.ARRAY : null;
         return new Filter.ElementMatch(field.path, field.segments, asked, filter, isNegated);
     }
 

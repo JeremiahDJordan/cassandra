@@ -68,7 +68,10 @@ import org.apache.cassandra.index.json.RowDocument;
 import org.apache.cassandra.index.json.RowKey;
 import org.apache.cassandra.index.json.SortedEntries;
 import org.apache.cassandra.index.json.SortedPlace;
+import org.apache.cassandra.index.json.model.ColumnValues;
 import org.apache.cassandra.index.json.model.EscapedPaths;
+import org.apache.cassandra.index.json.model.JsonValue;
+import org.apache.cassandra.index.json.query.ArrayWays;
 import org.apache.cassandra.index.json.query.Filter;
 import org.apache.cassandra.index.json.query.Operator;
 import org.apache.cassandra.index.json.query.SortOrder;
@@ -101,6 +104,7 @@ import org.apache.cassandra.service.ClientWarn;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.transport.Dispatcher;
+import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.JsonUtils;
 import org.apache.cassandra.utils.concurrent.OpOrder;
 
@@ -291,6 +295,7 @@ public class JsonIndex extends AbstractJsonIndex implements AttachedIndex, KeyFi
      */
     FilterConditions conditions(Filter filter, JsonIndexView view, @Nullable String place, @Nullable ConditionChoice.Read read, SearchLimit work) throws IOException
     {
+        filter = withWays(filter, view, work);
         FilterConditions conditions = new FilterConditions(filter, setOfPatternPaths, documents.areMerged() ? this : null, work);
         if (view.dividedRows() != null)
         {
@@ -300,6 +305,45 @@ public class JsonIndex extends AbstractJsonIndex implements AttachedIndex, KeyFi
             conditions.addDividedRows(new DividedRows(view, conditions.conditions, ofParts, work), place, missing);
         }
         return conditions;
+    }
+
+    /**
+     * @param view {@code null} for the filter of rows, whose columns tell the ways
+     * @return the filter with only those of its ways through arrays that the documents of the view have
+     */
+    Filter withWays(Filter filter, @Nullable JsonIndexView view, SearchLimit work)
+    {
+        if (!documents.areMerged())
+        {
+            return ArrayWays.of(filter, new ArrayWays.Kinds()
+            {
+                @Override
+                public boolean hasArray(List<String> segments)
+                {
+                    return view.hasContainer(segments, JsonValue.Kind.ARRAY, work);
+                }
+
+                @Override
+                public boolean hasObject(List<String> segments)
+                {
+                    return view.hasContainer(segments, JsonValue.Kind.OBJECT, work);
+                }
+            });
+        }
+        return ArrayWays.of(filter, new ArrayWays.Kinds()
+        {
+            @Override
+            public boolean hasArray(List<String> segments)
+            {
+                return ColumnValues.isArray(baseCfs.metadata().getColumn(ByteBufferUtil.bytes(segments.get(0))).type, segments);
+            }
+
+            @Override
+            public boolean hasObject(List<String> segments)
+            {
+                return !hasArray(segments);
+            }
+        });
     }
 
     /**
