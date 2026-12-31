@@ -46,6 +46,7 @@ import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReadExecutionController;
+import org.apache.cassandra.db.SortedReadCommand;
 import org.apache.cassandra.db.filter.IndexHints;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.guardrails.Guardrails;
@@ -92,6 +93,7 @@ import org.apache.cassandra.service.DseReadGuard;
 import org.apache.cassandra.service.QueryInfoTracker;
 import org.apache.cassandra.service.StorageProxy;
 import org.apache.cassandra.service.reads.range.RangeCommands;
+import org.apache.cassandra.service.reads.sorted.SortedOrder;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.utils.Clock;
 import org.apache.cassandra.utils.FBUtilities;
@@ -629,8 +631,14 @@ public class StorageAttachedIndexQueryPlan implements Index.CountingQueryPlan
         return new StorageAttachedIndexSearcher(cfs,
                                                 queryMetrics,
                                                 command,
-                                                orderer,
+                                                command instanceof SortedReadCommand ? orderer.after(((SortedReadCommand) command).after()) : orderer,
                                                 indexFeatureSet);
+    }
+
+    @Override
+    public SortedOrder sortedOrder()
+    {
+        return orderer.columnOrder();
     }
 
     /**

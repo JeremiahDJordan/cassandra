@@ -60,6 +60,7 @@ import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.service.pager.SortedPagingState;
+import org.apache.cassandra.service.reads.sorted.SortedPlace;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.bytecomparable.ByteSource;
@@ -127,17 +128,17 @@ public class Orderer
 
     public Orderer(IndexContext context, Operator operator, ByteBuffer term, ANNOptions annOptions, BM25Options bm25Options)
     {
-        this(context, operator, term, annOptions, bm25Options, false, null, List.of());
+        this(context, operator, term, annOptions, bm25Options, false, null, null, List.of());
     }
 
     private Orderer(IndexContext context, Operator operator, ByteBuffer term, ANNOptions annOptions, BM25Options bm25Options,
-                    boolean paged, @Nullable SortedPagingState cursor, List<RowFilter.Expression> tieBreakers)
+                    boolean paged, @Nullable PrimaryKey resumeKey, @Nullable ByteBuffer resumeValue, List<RowFilter.Expression> tieBreakers)
     {
-        this(context, operator, term, annOptions, bm25Options, paged, cursor, tieBreakers, null, null);
+        this(context, operator, term, annOptions, bm25Options, paged, resumeKey, resumeValue, tieBreakers, null, null);
     }
 
     private Orderer(IndexContext context, Operator operator, ByteBuffer term, ANNOptions annOptions, BM25Options bm25Options,
-                    boolean paged, @Nullable SortedPagingState cursor, List<RowFilter.Expression> tieBreakers,
+                    boolean paged, @Nullable PrimaryKey resumeKey, @Nullable ByteBuffer resumeValue, List<RowFilter.Expression> tieBreakers,
                     @Nullable List<IndexContext> bm25Contexts, @Nullable float[] bm25Weights)
     {
         this.bm25Options = bm25Options;
@@ -146,9 +147,9 @@ public class Orderer
         if (operator == Operator.BM25)
             bm25Options.validateForColumns(bm25Contexts != null);
         this.paged = paged;
-        this.resumeKey = cursor == null ? null : context.keyFactory().create(cursor.partition, cursor.clustering);
-        this.resumeValue = cursor == null ? null : context.sortKey(cursor.value);
-        if (cursor == null)
+        this.resumeKey = resumeKey;
+        this.resumeValue = resumeValue;
+        if (resumeValue == null)
             resumeTerm = null;
         else if (context.isLiteral())
             resumeTerm = ByteBufferUtil.getArray(resumeValue);
@@ -220,10 +221,24 @@ public class Orderer
     }
 
     /**
+     * @param place {@code null} for the start
+     * @return the orderer that gives the rows after the place, those with equal values by their keys
+     */
+    Orderer after(@Nullable SortedPlace place)
+    {
+        PrimaryKey key = place == null ? null
+                                       : context.keyFactory().create(place.key.partitionKey, place.key.clustering(context.columnFamilyStore().metadata().comparator));
+        return new Orderer(context, operator, term, annOptions, bm25Options, true, key, place == null ? null : columnOrder().value(place), tieBreakers);
+    }
+
+    /**
      * @return the order that a sorted read by the values of the column has on each node
+     * @throws UnsupportedOperationException for another order than that of the values of one column
      */
     public ColumnOrder columnOrder()
     {
+        if (isANN() || isBM25() || isGeo() || includesNulls() || hasTieBreakers())
+            throw new UnsupportedOperationException("A sorted read can't have the order of the index " + getIndexName());
         return new ColumnOrder(context, !isAscending());
     }
 
@@ -422,7 +437,7 @@ public class Orderer
                 contexts.add(idx.getIndexContext());
             }
             return new Orderer(contexts.get(0), Operator.BM25, multi.getIndexValue(), filter.annOptions(), filter.bm25Options,
-                               false, null, List.of(), Collections.unmodifiableList(contexts), multi.weights());
+                               false, null, null, List.of(), Collections.unmodifiableList(contexts), multi.weights());
         }
         StorageAttachedIndex index = indexManager.getBestIndexFor(orderExpression, filter.indexHints, StorageAttachedIndex.class)
                                                  .orElseThrow(() -> new IllegalStateException("No index found for order by clause"));
@@ -433,7 +448,10 @@ public class Orderer
                                   ? null
                                   : SortedPagingState.decode(cursor, context.columnFamilyStore().metadata(), orderExpression);
         return new Orderer(context, orderExpression.operator(), orderExpression.getIndexValue(), filter.annOptions(), filter.bm25Options,
-                           cursor != null, state, orderExpression.tieBreakers());
+                           cursor != null,
+                           state == null ? null : context.keyFactory().create(state.partition, state.clustering),
+                           state == null ? null : context.sortKey(state.value),
+                           orderExpression.tieBreakers());
     }
 
     /**
