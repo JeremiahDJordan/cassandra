@@ -202,7 +202,7 @@ public class View
      * Returns the ReadQuery used to filter this view.  Internal users should access the query this way to ensure it
      * has been prepared.
      */
-    ReadQuery getReadQuery()
+    public ReadQuery getReadQuery()
     {
         if (query == null)
             query = getSelectStatement().queryForView(FBUtilities.nowInSeconds());
