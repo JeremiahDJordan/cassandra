@@ -18,7 +18,9 @@
 
 package org.apache.cassandra.service.reads.range;
 
+import java.util.ArrayList;
 import java.util.Iterator;
+import java.util.List;
 import com.google.common.annotations.VisibleForTesting;
 import org.apache.cassandra.locator.ReplicaPlan;
 import org.slf4j.Logger;
@@ -181,5 +183,35 @@ public class RangeCommands
                                                                    keyspace,
                                                                    consistencyLevel);
         return new ReplicaPlanMerger(replicaPlans, keyspace, consistencyLevel);
+    }
+
+    /**
+     * The parts of the range of a command with the replicas to read, for a read that needs all of them at once because
+     * its rows aren't in token order. Adjacent parts are one if they have the same replicas, so none has fewer
+     * candidates than its tokens.
+     */
+    public static List<ReplicaPlan.ForRangeRead> allReplicaPlans(PartitionRangeReadCommand command, ConsistencyLevel consistencyLevel)
+    {
+        Keyspace keyspace = Keyspace.open(command.metadata().keyspace);
+        ReplicaPlanIterator replicaPlans = new ReplicaPlanIterator(command.dataRange().keyRange(),
+                                                                   command.indexQueryPlan(),
+                                                                   keyspace,
+                                                                   consistencyLevel);
+        List<ReplicaPlan.ForRangeRead> merged = new ArrayList<>();
+        while (replicaPlans.hasNext())
+        {
+            ReplicaPlan.ForRangeRead next = replicaPlans.next();
+            ReplicaPlan.ForRangeRead last = merged.isEmpty() ? null : merged.get(merged.size() - 1);
+            ReplicaPlan.ForRangeRead both = last != null
+                                            && !last.range().right.isMinimum()
+                                            && last.readCandidates().endpoints().equals(next.readCandidates().endpoints())
+                                            ? ReplicaPlans.maybeMerge(keyspace, consistencyLevel, last, next)
+                                            : null;
+            if (both == null)
+                merged.add(next);
+            else
+                merged.set(merged.size() - 1, both);
+        }
+        return merged;
     }
 }

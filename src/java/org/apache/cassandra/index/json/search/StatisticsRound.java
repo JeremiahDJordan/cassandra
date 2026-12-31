@@ -77,6 +77,7 @@ import org.apache.cassandra.service.QueryInfoTracker;
 import org.apache.cassandra.service.StorageProxy;
 import org.apache.cassandra.service.pager.AggregationQueryPager;
 import org.apache.cassandra.service.reads.range.RangeCommandIterator;
+import org.apache.cassandra.service.reads.range.RangeCommands;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.utils.FBUtilities;
@@ -220,7 +221,7 @@ public class StatisticsRound
         OptionalLong counted;
         try
         {
-            List<ReplicaPlan.ForRangeRead> plans = SortedQueryPager.allReplicaPlans(command, consistency);
+            List<ReplicaPlan.ForRangeRead> plans = RangeCommands.allReplicaPlans(command, consistency);
             if (plans.isEmpty())
                 return OptionalLong.empty();
             for (ReplicaPlan.ForRangeRead plan : plans)
