@@ -106,6 +106,15 @@ public final class PreparedDocument
         add(key, key.length);
     }
 
+    /**
+     * For a part of a row that has neither a row marker nor a value that is indexed.
+     */
+    public void setNoValue()
+    {
+        byte[] key = SegmentKeys.prefix("", SegmentKeys.NO_VALUE);
+        add(key, key.length);
+    }
+
     void addTexts(JsonValue root)
     {
         if (textPaths == null)

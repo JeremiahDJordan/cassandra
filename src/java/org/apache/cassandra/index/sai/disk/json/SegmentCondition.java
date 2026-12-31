@@ -185,6 +185,16 @@ public final class SegmentCondition
         return union(any);
     }
 
+    /**
+     * A part of a row has neither a row marker nor a value that is indexed. Only a read tells whether the row is there.
+     */
+    public static SegmentCondition hasNoValue()
+    {
+        SegmentCondition condition = new SegmentCondition(Kind.ANY_OF, "");
+        condition.addKey("", SegmentKeys.NO_VALUE, new byte[0]);
+        return condition;
+    }
+
     RowSet in(MemorySearch.Shard shard)
     {
         return RowSet.of(rowsByShard.getOrDefault(shard, new int[0]).clone());
@@ -207,40 +217,6 @@ public final class SegmentCondition
         for (SegmentCondition member : members)
             member.ofWholeValue();
         return this;
-    }
-
-    /**
-     * @return whether a document without any value can't match
-     */
-    public boolean needsValue()
-    {
-        switch (kind)
-        {
-            case ANY_OF:
-            case RANGE:
-            case PATTERN:
-            case ELEMENT_IN_RANGE:
-            case TEXT:
-                return true;
-            case EXISTS:
-                return !Arrays.equals(prefix, isDocument().prefix);
-            case UNION:
-                for (SegmentCondition member : members)
-                {
-                    if (!member.needsValue())
-                        return false;
-                }
-                return true;
-            case INTERSECTION:
-                for (SegmentCondition member : members)
-                {
-                    if (member.needsValue())
-                        return true;
-                }
-                return false;
-            default:
-                return false;
-        }
     }
 
     public boolean isUnion()

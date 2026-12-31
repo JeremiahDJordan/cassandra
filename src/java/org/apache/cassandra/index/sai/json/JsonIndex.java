@@ -32,7 +32,6 @@ import java.util.function.ToLongFunction;
 import javax.annotation.Nullable;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
-import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.cql3.statements.schema.IndexTarget;
 import org.apache.cassandra.db.CassandraWriteContext;
 import org.apache.cassandra.db.Clustering;
@@ -285,25 +284,6 @@ public class JsonIndex extends AbstractJsonIndex implements AttachedIndex, KeyFi
     }
 
     /**
-     * @param path in an index of rows
-     */
-    boolean isOfKey(List<String> path)
-    {
-        ColumnMetadata column = baseCfs.metadata().getColumn(new ColumnIdentifier(path.get(0), true));
-        return column != null && column.isPrimaryKeyColumn();
-    }
-
-    boolean hasPathOfKey(TextQuery search)
-    {
-        for (int i = 0; i < search.pathCount(); i++)
-        {
-            if (isOfKey(EscapedPaths.split(textPaths().path(search.path(i)))))
-                return true;
-        }
-        return false;
-    }
-
-    /**
      * @param place as {@link FilterConditions#addDividedRows}
      * @return the conditions of a search in the segments, with the divided rows of the view if there are some
      */
@@ -318,7 +298,7 @@ public class JsonIndex extends AbstractJsonIndex implements AttachedIndex, KeyFi
     /**
      * @return the paths that a document has no value at if it matches
      */
-    private static List<String> missingPaths(Filter filter)
+    static List<String> missingPaths(Filter filter)
     {
         List<String> paths = new ArrayList<>();
         if (filter.kind() == Filter.Kind.AND)

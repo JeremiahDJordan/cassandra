@@ -1321,12 +1321,95 @@ public class RowIndexTest extends JsonIndexTester
             assertCount(1, true, "{\"a\": 3, \"c.x\": 1}");
             assertCount(17, true, "{\"$or\": [{\"a\": 3}, {\"a\": 5}]}");
             assertCount(6, true, "{\"a\": 3, \"c\": {\"$exists\": false}}");
-            assertCount(0, false, "{\"a\": {\"$exists\": false}}");
+            assertCount(0, true, "{\"a\": {\"$exists\": false}}");
             // the index has the key of the row that isn't there
-            assertCount(0, false, "{\"id\": {\"$gt\": 150}}");
+            assertCount(0, true, "{\"id\": {\"$gt\": 150}}");
             assertCount(0, true, "{\"id\": {\"$gt\": 150}, \"a\": {\"$gte\": 0}}");
-            assertCount(93, false, "{\"a\": {\"$ne\": 3}}");
+            assertCount(93, true, "{\"a\": {\"$ne\": 3}}");
         });
+    }
+
+    /**
+     * Filters that a row without any value matches, too.
+     */
+    @Test
+    public void testCountOfRowsWithoutValues() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, s set<int>, v vector<float, 2>)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        execute("INSERT INTO %s (id, a) VALUES (1, 3)");
+        // only a row marker, and only a value that the index doesn't have
+        execute("INSERT INTO %s (id) VALUES (2)");
+        execute("UPDATE %s SET v = [1, 1] WHERE id = 3");
+        // not there
+        execute("UPDATE %s SET a = null WHERE id = 4");
+        execute("UPDATE %s SET s = {} WHERE id = 5");
+        execute("DELETE FROM %s WHERE id = 6");
+        String[] all = { "{}", "{\"id\": {\"$gt\": 0}}" };
+        String[] without = { "{\"a\": {\"$ne\": 3}}", "{\"a\": {\"$nin\": [3, 4]}}", "{\"a\": {\"$exists\": false}}", "{\"id\": {\"$gt\": 1}, \"s\": {\"$exists\": false}}", "{\"$nor\": [{\"a\": 3}]}" };
+        beforeAndAfterFlush(() -> {
+            for (String filter : all)
+                assertCount(3, true, filter);
+            for (String filter : without)
+                assertCount(2, true, filter);
+        });
+
+        // 1 loses its value and keeps the marker, 3 is gone, 4 and 5 are there
+        execute("UPDATE %s SET a = null WHERE id = 1");
+        execute("UPDATE %s SET v = null WHERE id = 3");
+        execute("UPDATE %s SET v = [1, 1] WHERE id = 4");
+        execute("UPDATE %s SET s = s + {1} WHERE id = 5");
+        beforeAndAfterFlush(() -> {
+            for (String filter : all)
+                assertCount(4, true, filter);
+            assertCount(4, true, "{\"a\": {\"$ne\": 3}}");
+            assertCount(3, true, "{\"s\": {\"$exists\": false}}");
+        });
+        compact();
+        assertCount(4, true, "{}");
+        assertCount(3, true, "{\"s\": {\"$exists\": false}}");
+    }
+
+    /**
+     * What the index has of the row is the same in both parts, and also its newest write time.
+     */
+    @Test
+    public void testCountAfterCompactionOfValueThatIsNotIndexed() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, v vector<float, 2>)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        execute("INSERT INTO %s (id, a) VALUES (1, 3)");
+        execute("UPDATE %s USING TIMESTAMP 10 SET v = [1, 1] WHERE id = 2");
+        execute("UPDATE %s USING TIMESTAMP 20 SET a = null WHERE id = 2");
+        flush();
+        assertCount(2, true, "{}");
+        execute("UPDATE %s USING TIMESTAMP 15 SET v = null WHERE id = 2");
+        beforeAndAfterFlush(() -> assertCount(1, true, "{}"));
+        compact();
+        assertCount(1, true, "{}");
+    }
+
+    /**
+     * The only value of a row goes with its column, which the index doesn't have.
+     */
+    @Test
+    public void testCountAfterDropOfColumnThatIsNotIndexed() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, v vector<float, 2>)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        execute("INSERT INTO %s (id, a) VALUES (1, 3)");
+        execute("UPDATE %s SET v = [1, 1] WHERE id = 2");
+        flush();
+        assertCount(2, true, "{}");
+        alterTable("ALTER TABLE %s DROP v");
+        assertCount(1, true, "{}");
+        execute("INSERT INTO %s (id, a) VALUES (3, 3)");
+        beforeAndAfterFlush(() -> assertCount(2, true, "{}"));
+        compact();
+        assertCount(2, true, "{}");
     }
 
     /**
@@ -1455,6 +1538,30 @@ public class RowIndexTest extends JsonIndexTester
     }
 
     /**
+     * An older document without a value is read, and the newer one is in the lists.
+     */
+    @Test
+    public void testCountWhileRowGetsItsFirstValue() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        execute("UPDATE %s SET a = null WHERE id = 1");
+        assertThat(count("{}")).isZero();
+        Injections.Hold view = Injections.newHold("view_of_count_" + UUID.randomUUID())
+                                         .add(InvokePointBuilder.newInvokePoint().onClass(JsonIndexGroup.class.getName()).onMethod("addMemtables").atEntry())
+                                         .build();
+        Injections.inject(view);
+        long before = countedFromLists();
+        CompletableFuture<Long> count = CompletableFuture.supplyAsync(() -> count("{}"));
+        view.awaitHeld();
+        execute("UPDATE %s SET a = 3 WHERE id = 1");
+        view.release();
+        assertThat(count.get(60, TimeUnit.SECONDS)).isOne();
+        assertThat(countedFromLists() - before).isOne();
+    }
+
+    /**
      * A row that the index hasn't whole comes after the end of the rows of the view and before the list of such rows.
      */
     @Test
@@ -1519,28 +1626,6 @@ public class RowIndexTest extends JsonIndexTester
     }
 
     /**
-     * So many divided rows match that the read of the rows tests them. To collect all rows of the range to find that out takes twice as many steps as this search has.
-     */
-    @Test
-    public void testWideRangeWithManyDividedRows() throws Throwable
-    {
-        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int)");
-        disableCompaction();
-        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
-        for (int id = 0; id < 60000; id++)
-            execute("INSERT INTO %s (id, a) VALUES (?, ?)", id, id);
-        flush();
-        compact();
-        for (int id = 0; id < 60000; id += 2)
-            execute("UPDATE %s SET b = 1 WHERE id = ?", id);
-        flush();
-        try (WithProperties ignored = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT, 80000))
-        {
-            assertRows(execute("SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 3", "{\"filter\": {\"a\": {\"$lte\": 50000}}, \"sort\": {\"a\": -1}}"), row(50000), row(49999), row(49998));
-        }
-    }
-
-    /**
      * Each of the two matches many rows, and both only few, which the search has to know before it leaves them to the read.
      */
     @Test
@@ -1601,6 +1686,107 @@ public class RowIndexTest extends JsonIndexTester
             assertThat(count("{\"a\": {\"$lte\": 3000}}")).isEqualTo(3001);
             assertThat(rowsRead() - read).isEqualTo(31);
         });
+    }
+
+    /**
+     * The keys of the rows to read take more than the memory of a query, and all rows are read instead.
+     */
+    @Test
+    public void testCountWithLongKeys() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id text PRIMARY KEY, a int, b int)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        String start = "k".repeat(1 << 15);
+        for (int i = 0; i < 100; i++)
+            execute("UPDATE %s SET a = 1 WHERE id = ?", start + i);
+        flush();
+        for (int i = 0; i < 100; i++)
+            execute("UPDATE %s SET b = 1 WHERE id = ?", start + i);
+        assertCount(100, true, "{}");
+        try (WithProperties ignored = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_MAX_MEMORY_OF_FILTERS, "16MiB"))
+        {
+            assertCount(100, false, "{}");
+        }
+    }
+
+    /**
+     * So many divided rows match that the read of the rows tests them. To collect all rows of the range to find that out takes twice as many steps as this search has.
+     */
+    @Test
+    public void testWideRangeWithManyDividedRows() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        for (int id = 0; id < 60000; id++)
+            execute("INSERT INTO %s (id, a) VALUES (?, ?)", id, id);
+        flush();
+        compact();
+        for (int id = 0; id < 60000; id += 2)
+            execute("UPDATE %s SET b = 1 WHERE id = ?", id);
+        flush();
+        try (WithProperties ignored = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT, 80000))
+        {
+            assertRows(execute("SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 3", "{\"filter\": {\"a\": {\"$lte\": 50000}}, \"sort\": {\"a\": -1}}"), row(50000), row(49999), row(49998));
+        }
+    }
+
+    @Test
+    public void testCountWithManyDividedRows() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        for (int id = 0; id < 800; id++)
+            execute("UPDATE %s SET a = 1 WHERE id = ?", id);
+        flush();
+        for (int id = 0; id < 805; id++)
+            execute("UPDATE %s SET b = 1 WHERE id = ?", id);
+        execute("DELETE a FROM %s WHERE id = 7");
+        beforeAndAfterFlush(() -> {
+            // those with a value in one of their parts aren't read, unless another part can take it away
+            long read = rowsRead();
+            assertCount(6, true, "{\"a\": {\"$exists\": false}}");
+            assertThat(rowsRead() - read).isOne();
+            assertCount(805, true, "{}");
+        });
+        for (int id = 1000; id < 4000; id++)
+            execute("UPDATE %s SET a = 1 WHERE id = ?", id);
+        flush();
+        for (int id = 1000; id < 4000; id++)
+            execute("UPDATE %s SET b = 1 WHERE id = ?", id);
+        // to read each by its key would take longer than to read them all
+        beforeAndAfterFlush(() -> assertCount(3805, false, "{\"a\": {\"$ne\": 2}}"));
+        compact();
+        assertCount(3805, true, "{\"a\": {\"$ne\": 2}}");
+    }
+
+    /**
+     * Few of them match in each SSTable, so all are found, but to read each by its key would take longer than to read all rows.
+     */
+    @Test
+    public void testCountWithManyDividedRowsInManySSTables() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        DividedRows.minMatches = 1000;
+        for (int id = 0; id < 4000; id++)
+        {
+            execute("INSERT INTO %s (id, a) VALUES (?, ?)", id, id < 3000 ? 1 : 2);
+            if (id % 800 == 799)
+                flush();
+        }
+        for (int id = 0; id < 4000; id++)
+        {
+            execute("UPDATE %s SET b = 1 WHERE id = ?", id);
+            if (id % 800 == 799)
+                flush();
+        }
+        assertCount(4000, false, "{}");
+        assertCount(3000, false, "{\"a\": 1}");
+        assertCount(1000, true, "{\"a\": 2}");
     }
 
     /**
@@ -1672,6 +1858,48 @@ public class RowIndexTest extends JsonIndexTester
         assertThat(execute("SELECT id FROM %s WHERE expr(" + index + ", '{\"filter\": {\"a\": 1}, \"sort\": {\"n\": -1}}') AND token(id) <= token(?) LIMIT 50", byToken.get(2499)).size()).isEqualTo(50);
         // only those that match
         assertThat(rowsRead() - read).isEqualTo(50);
+    }
+
+    /**
+     * The time of a drop can be older than that of cells, which don't count without their column either.
+     */
+    @Test
+    public void testCountAfterDropWithAnOlderTime() throws Throwable
+    {
+        for (boolean isAddedAgain : new boolean[]{ false, true })
+        {
+            createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, x int, m map<text, int>)");
+            disableCompaction();
+            execute("INSERT INTO %s (id, a) VALUES (1, 3)");
+            execute("UPDATE %s USING TIMESTAMP 100 SET x = 1, m['k'] = 1 WHERE id = 2");
+            flush();
+            execute("UPDATE %s USING TIMESTAMP 10 SET x = 1, m['k'] = 1 WHERE id = 3");
+            // only the drop flushes this one
+            execute("UPDATE %s USING TIMESTAMP 100 SET x = 1 WHERE id = 4");
+            for (String column : new String[]{ "x", "m" })
+            {
+                alterTable("ALTER TABLE %s DROP " + column + " USING TIMESTAMP 50");
+                if (isAddedAgain)
+                    alterTable("ALTER TABLE %s ADD " + column + (column.equals("x") ? " int" : " map<text, int>"));
+            }
+            index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+            int rows = execute("SELECT id FROM %s").size();
+            assertThat(rows).isEqualTo(isAddedAgain ? 3 : 1);
+            CheckedFunction check = () -> {
+                assertCount(rows, true, "{}");
+                assertCount(rows, true, "{\"a\": {\"$ne\": 7}}");
+                assertCount(rows - 1, true, "{\"id\": {\"$gt\": 1}}");
+                assertCount(rows - 1, true, "{\"a\": {\"$exists\": false}}");
+                assertThat(search("{\"filter\": {}}").size()).isEqualTo(rows);
+            };
+            check.apply();
+            compact();
+            check.apply();
+            execute("UPDATE %s SET a = null WHERE id = 2");
+            beforeAndAfterFlush(check);
+            compact();
+            check.apply();
+        }
     }
 
     /**
@@ -2399,6 +2627,7 @@ public class RowIndexTest extends JsonIndexTester
                     Util.spinAssertEquals(true, () -> ofSort.lists() != null && ofFilter.lists() != null, 30);
                     assertRows(search(sort), row(0), row(1), row(2));
                     assertRows(search(missing));
+                    assertCount(0, true, "{\"a\": {\"$exists\": false}}");
 
                     if (!isSeen)
                         Injections.inject(Injections.newCustom("no_update_of_lists_" + UUID.randomUUID())
@@ -2417,11 +2646,13 @@ public class RowIndexTest extends JsonIndexTester
                         Util.spinAssertEquals(isInMemory ? 2 : 3, () -> ofSort.lists() == null ? 0 : ofSort.lists().size(), 30);
                     assertRows(search(sort), row(1), row(0), row(2));
                     assertRows(search(missing), row(1));
+                    assertCount(1, true, "{\"a\": {\"$exists\": false}}");
                     // the compaction has nothing of the row left
                     FBUtilities.waitOnFuture(CompactionManager.instance.submitUserDefined(table, merged, FBUtilities.nowInSeconds() + 10));
                     assertThat(table.getLiveSSTables()).as(what).hasSize(isInMemory ? 1 : 2);
                     assertRows(search(sort), row(1), row(0), row(2));
                     assertRows(search(missing), row(1));
+                    assertCount(1, true, "{\"a\": {\"$exists\": false}}");
                     Injections.deleteAll();
                 }
             }

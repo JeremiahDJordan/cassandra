@@ -193,6 +193,9 @@ final class RowDocuments implements DocumentSource
         {
             // a column that was added again: reads leave out what was written before the drop, and so do those of sstables
             DroppedColumn dropped = droppedColumns.get(ofColumn.column().name.bytes);
+            // the drop can have an older time than its cells
+            if (dropped != null && columns().table.getColumn(ofColumn.column().name) == null)
+                continue;
             ColumnData left = dropped == null ? ofColumn : ofColumn.purgeDataOlderThan(dropped.droppedTime + 1);
             boolean isEmpty = left == null || left instanceof ComplexColumnData && !((ComplexColumnData) left).hasCells() && ((ComplexColumnData) left).complexDeletion().isLive();
             if (!isEmpty)
@@ -433,6 +436,8 @@ final class RowDocuments implements DocumentSource
             PreparedDocument document = new PreparedDocument(null, patternPaths, textPaths, ParsedDocument.of(values), count);
             if (hasDeletion)
                 document.addDeletion("");
+            if (row.primaryKeyLivenessInfo().isEmpty() && !hasValue())
+                document.setNoValue();
             for (ColumnData ofColumn : data)
             {
                 String name = ofColumn.column().name.toString();
@@ -442,6 +447,30 @@ final class RowDocuments implements DocumentSource
                     document.setNotWhole();
             }
             return document;
+        }
+
+        /**
+         * @return whether the row has a live cell in a column that is indexed
+         */
+        private boolean hasValue()
+        {
+            for (ColumnData ofColumn : data)
+            {
+                if (!isIndexed(ofColumn.column()))
+                    continue;
+                if (!(ofColumn instanceof ComplexColumnData))
+                {
+                    if (!((Cell<?>) ofColumn).isTombstone())
+                        return true;
+                    continue;
+                }
+                for (Cell<?> cell : (ComplexColumnData) ofColumn)
+                {
+                    if (!cell.isTombstone())
+                        return true;
+                }
+            }
+            return false;
         }
 
         /**

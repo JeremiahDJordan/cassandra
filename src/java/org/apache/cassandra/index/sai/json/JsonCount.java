@@ -49,6 +49,7 @@ import org.apache.cassandra.index.json.query.Filter;
 import org.apache.cassandra.index.json.search.PageLimit;
 import org.apache.cassandra.index.json.search.RefusedSearchException;
 import org.apache.cassandra.index.json.search.SearchCounts;
+import org.apache.cassandra.index.json.search.SearchTooExpensiveException;
 import org.apache.cassandra.index.json.search.StatisticsRound;
 import org.apache.cassandra.index.json.search.UnorderedRows;
 import org.apache.cassandra.index.json.text.RowIterator;
@@ -74,6 +75,8 @@ import static org.apache.cassandra.utils.Clock.Global.nanoTime;
 /** Counts each matching document either in one list search or in one read of its key. */
 final class JsonCount extends StorageAttachedIndexQueryPlan.IndexCount
 {
+    /** Of a key that is held for a read, without its own bytes. */
+    static final int BYTES_OF_A_KEY = 200;
     private final JsonIndexGroup group;
     private final TableMetadata table;
     private final PartitionRangeReadCommand command;
@@ -87,6 +90,9 @@ final class JsonCount extends StorageAttachedIndexQueryPlan.IndexCount
     private OptionalLong result = OptionalLong.empty();
     private int read;
     private boolean noCandidates;
+    /** Of the keys of {@link #countMerged}, and what is counted for them ahead. */
+    private long bytesOfKeys;
+    private long bytesHeld;
 
     private JsonCount(JsonIndexGroup group, TableMetadata table, PartitionRangeReadCommand command, JsonExpression expression,
                       @Nullable ReadExecutionController local, List<AbstractBounds<PartitionPosition>> ranges, @Nullable PageLimit supplied)
@@ -189,15 +195,9 @@ final class JsonCount extends StorageAttachedIndexQueryPlan.IndexCount
             Filter filter = expression.query().filter();
             boolean areMerged = group.index.documents().areMerged();
             FilterConditions conditions = new FilterConditions(filter, group.index.patternPaths(), areMerged ? group.index : null, work, cut);
-            // a row whose only cells are deletions has a document, but isn't there
             if (areMerged && !cut.isEmpty())
             {
                 readInstead(group, "the lists only have the beginning of a string of the filter");
-                return;
-            }
-            if (areMerged && !FilterConditions.needsValue(filter, group.index, work))
-            {
-                readInstead(group, "the lists cannot tell which of the rows are there");
                 return;
             }
             if (!conditions.isExact())
@@ -371,7 +371,7 @@ final class JsonCount extends StorageAttachedIndexQueryPlan.IndexCount
     /**
      * Counts the rows that one source has all of from the lists, and reads the others that may match.
      *
-     * @return -1 if it isn't known which divided rows can match, if there are more than can be read, or if a condition was left to the documents
+     * @return -1 if more divided rows can match than can be read, or if a condition was left to the documents
      */
     private long countMerged(JsonIndexView view, List<SegmentCondition> filter, ReadExecutionController controller, SearchLimit work, PageLimit limit) throws IOException
     {
@@ -382,11 +382,17 @@ final class JsonCount extends StorageAttachedIndexQueryPlan.IndexCount
             DividedRows divided = new DividedRows(view, filter, work);
             if (!divided.isEmpty())
             {
-                if (!divided.areCandidatesKnown())
-                    return -1;
                 divided.testCandidates();
+                if (!divided.canBeRead(limit.remainingSteps() / SearchSteps.ROW_READ))
+                    return -1;
                 wanted.add(divided.notCandidates());
-                divided.forEachCandidate((source, row) -> add(view, source, row, keys, work));
+                List<SegmentCondition> toRead = new ArrayList<>();
+                // a condition that is only a list of rows stands for the ranges themselves
+                toRead.add(SegmentCondition.union(List.of(divided.asCondition())));
+                // the read would find out that they have a value
+                for (String path : JsonIndex.missingPaths(expression.query().filter()))
+                    toRead.add(divided.withoutValue(path));
+                scan(view, toRead, null, (source, row) -> add(view, source, row, keys, work, limit), work);
             }
         }
         // what the index has of these can match or not
@@ -396,7 +402,7 @@ final class JsonCount extends StorageAttachedIndexQueryPlan.IndexCount
             for (int row : segment.segment.notWhole)
             {
                 if (isIn(runs, row))
-                    add(view, segment, row, keys, work);
+                    add(view, segment, row, keys, work, limit);
             }
         }
         for (Shard shard : view.shards())
@@ -407,12 +413,18 @@ final class JsonCount extends StorageAttachedIndexQueryPlan.IndexCount
             for (int row : shard.notWhole())
             {
                 if (shard.isLast(row))
-                    add(view, shard, row, keys, work);
+                    add(view, shard, row, keys, work, limit);
             }
         }
 
-        if ((long) keys.size() * SearchSteps.ROW_READ > limit.remainingSteps())
-            return -1;
+        // a row whose only cells are deletions has a document, but isn't there
+        List<SegmentCondition> withoutValue = new ArrayList<>(wanted);
+        withoutValue.add(SegmentCondition.hasNoValue());
+        scan(view, withoutValue, null, (source, row) -> {
+            if (!(source instanceof Shard) || ((Shard) source).isLast(row))
+                add(view, source, row, keys, work, limit);
+        }, work);
+        wanted.add(SegmentCondition.not(SegmentCondition.hasNoValue()));
 
         long found = 0;
         view.askForEdges(work);
@@ -466,14 +478,21 @@ final class JsonCount extends StorageAttachedIndexQueryPlan.IndexCount
         return place < 0 ? (~place & 1) == 1 : (place & 1) == 0;
     }
 
-    private static void add(JsonIndexView view, Source source, int row, TreeSet<RowKey> keys, SearchLimit work) throws IOException
+    private void add(JsonIndexView view, Source source, int row, TreeSet<RowKey> keys, SearchLimit work, PageLimit limit) throws IOException
     {
         RowKey key = source.rowKey(row);
         if (!view.isInRanges(key.partitionKey))
             return;
-        if ((keys.size() & 1023) == 0)
-            work.hold(keys, keys, 200L * (keys.size() + 1024));
-        keys.add(key);
+        if (!keys.add(key))
+            return;
+        if ((long) keys.size() * SearchSteps.ROW_READ > limit.remainingSteps())
+            throw new SearchTooExpensiveException("The rows that have to be read one by one take too long");
+        bytesOfKeys += BYTES_OF_A_KEY + key.partitionKey.getKey().remaining();
+        if (bytesOfKeys > bytesHeld)
+        {
+            bytesHeld = bytesOfKeys + 1024 * BYTES_OF_A_KEY;
+            work.hold(keys, keys, bytesHeld);
+        }
     }
 
     private long countMatching(Iterator<RowKey> keys, ReadExecutionController controller, SearchLimit work)
@@ -514,7 +533,7 @@ final class JsonCount extends StorageAttachedIndexQueryPlan.IndexCount
 
     private interface Hit
     {
-        void add(Source source, int row);
+        void add(Source source, int row) throws IOException;
     }
 
     private static boolean isExact(List<SegmentCondition> filter)

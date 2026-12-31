@@ -50,6 +50,8 @@ public final class SegmentKeys
     static final byte MISSING = 7;
     /** Only for the document itself, which has no {@link #EMPTY}: it is over a limit of the walk, so not all of its values have a key. */
     static final byte NOT_WHOLE = EMPTY;
+    /** Only for the document of a part of a row, which has no {@link #LENGTH}: it has neither a row marker nor a value that is indexed, so the row may not be there. */
+    static final byte NO_VALUE = LENGTH;
 
     /** Never occurs in UTF-8. */
     static final byte END_OF_PATH = (byte) 0xFF;

@@ -83,6 +83,10 @@ final class DividedRows
     private static final int TIMES_OF_LIMIT = 2;
     /** To go through more of them for each row that is left costs more than to read it. */
     private static final long MATCHES_FOR_A_ROW = SearchSteps.ROW_READ / SearchSteps.ROW_TESTED;
+    /** To read a row by its key takes so many times as long as in a read of all rows, about. */
+    private static final int COST_OF_READ_BY_KEY = 4;
+    /** So few rows are read by their keys in any case. */
+    private static final int MIN_ROWS_TO_COMPARE = 1000;
     private static final int ROWS_BETWEEN_CHECKS = 1024;
     private static final int MAX_LOOKUPS_IN_MEMORY = 1000;
     private static final int LOOKUPS_AT_ONCE = 1024;
@@ -101,7 +105,6 @@ final class DividedRows
     static volatile int stepsOfWalkPerLookUp = 8;
     /** About what each match takes until its rows in all sources are found. */
     private static final int BYTES_OF_A_MATCH = 64;
-    private static final int BYTES_OF_A_KEY = 200;
 
     /**
      * Parts of rows that match a condition, by the tokens of their keys. Two keys with the same token only make each other a candidate.
@@ -174,6 +177,8 @@ final class DividedRows
     private long bytesInMemory;
     /** The rows that {@link #forEachWithoutPlace} has given, whose parts have no other place. */
     private final Set<RowKey> given = new HashSet<>();
+    private long bytesOfGiven;
+    private long bytesHeld;
 
     /**
      * @param view with {@link JsonIndexView#dividedRows}
@@ -878,7 +883,7 @@ final class DividedRows
     }
 
     /**
-     * @return a condition that all other rows match, if the candidates {@link #areCandidatesKnown are known}
+     * @return a condition that all other rows match
      */
     SegmentCondition notCandidates() throws IOException
     {
@@ -1949,11 +1954,33 @@ final class DividedRows
     }
 
     /**
-     * @return false if all divided rows are candidates, as too many match
+     * @param most how many rows can be read
+     * @return false if there can be more candidates than that, or so many that it takes less time to read all rows. If too many match or no part can tell, all divided rows are
+     * candidates
      */
-    boolean areCandidatesKnown()
+    boolean canBeRead(long most) throws IOException
     {
-        return candidates != null;
+        long parts = 0;
+        long rows = 0;
+        for (int source = 0; source < sources.size(); source++)
+        {
+            JsonIndexView.Segment segment = source < view.segments().size() ? view.segments().get(source) : null;
+            rows += segment == null ? view.shards().get(source - view.segments().size()).end : segment.rowCount();
+            parts += countInMemory(source);
+            if (isShared[source])
+                parts += view.sharedRows().count(segment.segment);
+        }
+        // a row has at least two parts, and a list can have more rows than there are, which only gives up sooner
+        long divided = parts / 2;
+        long read = divided;
+        if (candidates != null)
+        {
+            long partsOfCandidates = 0;
+            for (int[] ofSource : candidates)
+                partsOfCandidates += ofSource.length;
+            read = partsOfCandidates / 2;
+        }
+        return read <= Math.min(most, Math.max(MIN_ROWS_TO_COMPARE, (rows - divided) / COST_OF_READ_BY_KEY));
     }
 
     /**
@@ -1961,6 +1988,8 @@ final class DividedRows
      */
     void testCandidates() throws IOException
     {
+        if (candidates == null)
+            return;
         for (SegmentCondition condition : leftOut)
         {
             long parts = 0;
@@ -1988,7 +2017,7 @@ final class DividedRows
         }
     }
 
-    void forEachCandidate(RowConsumer consumer) throws IOException
+    private void forEachCandidate(RowConsumer consumer) throws IOException
     {
         for (int i = 0; i < sources.size(); i++)
         {
@@ -2019,10 +2048,15 @@ final class DividedRows
         if (!isCandidate(source, row))
             return;
         // other sources have parts of the row, and a shard can have several versions of it
-        if (!given.add(sources.get(source).rowKey(row)))
+        RowKey key = sources.get(source).rowKey(row);
+        if (!given.add(key))
             return;
-        if ((given.size() & ROWS_BETWEEN_CHECKS - 1) == 0)
-            work.hold(this, given, (long) BYTES_OF_A_KEY * given.size());
+        bytesOfGiven += JsonCount.BYTES_OF_A_KEY + key.partitionKey.getKey().remaining();
+        if (bytesOfGiven > bytesHeld)
+        {
+            bytesHeld = bytesOfGiven + ROWS_BETWEEN_CHECKS * JsonCount.BYTES_OF_A_KEY;
+            work.hold(this, given, bytesHeld);
+        }
         consumer.accept(sources.get(source), row);
     }
 

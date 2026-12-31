@@ -795,8 +795,8 @@ public class JsonCountTest extends JsonSAITester
         flush();
         execute("INSERT INTO %s (id, a, b) VALUES (2, 1, 3)");
         assertThat(count("{\"a\": 1}")).isEqualTo(2);
-        assertThat(metric("CountedFromLists")).isOne();
         assertThat(count("{\"a\": {\"$exists\": false}}")).isZero();
-        assertThat(metric("CountedByReading")).isOne();
+        assertThat(metric("CountedFromLists")).isEqualTo(2);
+        assertThat(metric("CountedByReading")).isZero();
     }
 }
