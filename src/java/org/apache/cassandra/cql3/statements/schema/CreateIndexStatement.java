@@ -49,6 +49,7 @@ import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.internal.CassandraIndex;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
+import org.apache.cassandra.index.sai.json.JsonIndex;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.KeyspaceMetadata;
@@ -291,7 +292,7 @@ public final class CreateIndexStatement extends AlterSchemaStatement
             validatePeers.run();
 
         // the files of a JSON index are named as those of SAI
-        if (StorageAttachedIndex.isStorageAttachedIndexClass(className))
+        if (StorageAttachedIndex.isStorageAttachedIndexClass(className) || JsonIndex.class.getName().equals(className))
             StorageAttachedIndex.validateNoBuildOfDroppedIndex(table, index.name);
 
         return schema.withAddedOrUpdated(keyspace.withSwapped(keyspace.tables.withSwapped(newTable)));

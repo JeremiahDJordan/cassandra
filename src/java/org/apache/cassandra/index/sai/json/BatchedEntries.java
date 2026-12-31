@@ -1,0 +1,454 @@
+/*
+ * Copyright IBM Corp.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.cassandra.index.sai.json;
+
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
+import java.util.PriorityQueue;
+import java.util.Queue;
+
+import javax.annotation.Nullable;
+
+import org.apache.cassandra.db.ClusteringComparator;
+import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.DeletionTime;
+import org.apache.cassandra.db.PartitionPosition;
+import org.apache.cassandra.db.ReadExecutionController;
+import org.apache.cassandra.db.SinglePartitionReadCommand;
+import org.apache.cassandra.db.partitions.ImmutableBTreePartition;
+import org.apache.cassandra.db.rows.Row;
+import org.apache.cassandra.db.rows.UnfilteredRowIterator;
+import org.apache.cassandra.dht.AbstractBounds;
+import org.apache.cassandra.index.json.DocumentSource;
+import org.apache.cassandra.index.json.JsonExpression;
+import org.apache.cassandra.index.json.RowDocument;
+import org.apache.cassandra.index.json.SortedEntries;
+import org.apache.cassandra.index.json.SortedPlace;
+import org.apache.cassandra.index.json.query.Filter;
+import org.apache.cassandra.index.json.RowKey;
+import org.apache.cassandra.index.json.text.SearchLimit;
+import org.apache.cassandra.index.sai.disk.json.SegmentCondition;
+import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.concurrent.OpOrder;
+
+/**
+ * The entries of a view of the index, which searches find in batches.
+ */
+abstract class BatchedEntries implements SortedEntries
+{
+    /** About what an entry of a row takes that was read for its place. */
+    static final int BYTES_OF_A_READ_ENTRY = 256;
+
+    final ColumnFamilyStore cfs;
+    final DocumentSource documents;
+    final JsonExpression expression;
+    final List<AbstractBounds<PartitionPosition>> ranges;
+    final Comparator<SortedPlace> order;
+    final SearchLimit work;
+    /** The place that the next entries come after, that of the last one that was given or left out. */
+    @Nullable
+    SortedPlace after;
+
+    /** The readers of the memory of the view. */
+    private final OpOrder.Group reading;
+    final JsonIndexView view;
+    final ConditionChoice conditions;
+    final FilterConditions filter;
+
+    Queue<Found> found = new ArrayDeque<>();
+    /** Those of {@link #conditions} that {@link #found} knows. */
+    private int changes;
+    /** The rows that were read for their place, by that. Those that aren't indexed whole are among them. */
+    @Nullable
+    Queue<Found> notWhole;
+    boolean isOver;
+
+    /**
+     * An entry with the document that it is of.
+     */
+    static final class Found extends Entry
+    {
+        final JsonIndexView.Source source;
+        final int row;
+        private final long timestamp;
+        private long hash;
+
+        @Override
+        public boolean matches(RowDocument document)
+        {
+            return hash != 0 && timestamp == document.timestamp() && hash == SegmentSource.hash(document);
+        }
+
+        Found(SortedPlace place, JsonIndexView.Source source, int row, long timestamp)
+        {
+            super(place);
+            this.source = source;
+            this.row = row;
+            this.timestamp = timestamp;
+        }
+    }
+
+    /**
+     * @param limit how many entries are wanted, about
+     * @param read how the row of each entry is read
+     */
+    BatchedEntries(ColumnFamilyStore cfs, JsonIndexGroup group, JsonExpression expression, List<AbstractBounds<PartitionPosition>> ranges,
+                   Comparator<SortedPlace> order, @Nullable SortedPlace after, int limit, ConditionChoice.Read read, SearchLimit work)
+    {
+        this.cfs = cfs;
+        this.documents = group.index.documents();
+        this.expression = expression;
+        this.ranges = ranges;
+        this.order = order;
+        this.after = after;
+        this.work = work;
+        this.isOver = expression.query().filter().kind() == Filter.Kind.NOTHING;
+
+        reading = cfs.readOrdering.start();
+        try
+        {
+            view = group.view(ranges, read != ConditionChoice.Read.RANKED || expression.query().filter().kind() != Filter.Kind.EVERY_DOCUMENT, work);
+            work.countSSTables(view.segments().size());
+        }
+        catch (Throwable t)
+        {
+            reading.close();
+            throw t;
+        }
+        try
+        {
+            filter = group.index.conditions(expression.query().filter(), view, group.index.pathOfPlace(expression.query().sort()), read, work);
+            conditions = new ConditionChoice(view, filter.conditions, limit, read, work);
+        }
+        catch (IOException e)
+        {
+            close();
+            throw new UncheckedIOException(e);
+        }
+        catch (Throwable t)
+        {
+            close();
+            throw t;
+        }
+    }
+
+    /**
+     * Entries of another order in the view of others, which close it.
+     */
+    BatchedEntries(BatchedEntries others, JsonExpression expression)
+    {
+        this.cfs = others.cfs;
+        this.documents = others.documents;
+        this.expression = expression;
+        this.ranges = others.ranges;
+        this.order = expression.order();
+        this.work = others.work;
+        this.isOver = others.isOver;
+        this.reading = others.reading;
+        this.view = others.view;
+        this.filter = others.filter;
+        this.conditions = others.conditions;
+        this.changes = conditions.changes();
+    }
+
+    /**
+     * Adds the next entries to {@link #found}, or sets {@link #isOver} if there are no more.
+     */
+    abstract void search() throws IOException;
+
+    /**
+     * Lets the next search begin behind {@link #after}, if there is that, with other conditions.
+     */
+    abstract void startAgain();
+
+    /**
+     * The searches leave out the documents that aren't indexed whole.
+     *
+     * @return the entries of those that match, in no order
+     */
+    abstract List<Found> readNotWhole() throws IOException;
+
+    @Override
+    @Nullable
+    public Entry next() throws IOException
+    {
+        if (notWhole == null)
+        {
+            List<Found> all = isOver ? new ArrayList<>() : readNotWhole();
+            if (!isOver && filter.divided() != null)
+                readWithoutPlace(all);
+            notWhole = new PriorityQueue<>(Math.max(1, all.size()), (left, right) -> order.compare(left.place, right.place));
+            notWhole.addAll(all);
+        }
+        Found next;
+        boolean isRead;
+        while (true)
+        {
+            findNext();
+            isRead = !notWhole.isEmpty() && (found.isEmpty() || order.compare(notWhole.peek().place, found.peek().place) < 0);
+            // rows that have to be read for their place can come before
+            if (readGroup(isRead ? notWhole.peek() : found.peek()))
+                continue;
+            // even if it has become known that this one is replaced: a newer one at the same place may not be found any more
+            next = isRead ? notWhole.poll() : pass();
+            if (isRead)
+                after = next.place;
+            if (next == null || isRead || !isPlacedByRead(next))
+                break;
+        }
+        if (next != null && !isRead && conditions.looksUpAll() && filter.isExact() && hasExactPlace(next.place))
+            next.hash = next.source.hash(next.row);
+        if (next != null)
+        {
+            conditions.read();
+            if (areTooManyInVain(0))
+                lookUpAll();
+        }
+        return next;
+    }
+
+    /**
+     * @return the next one of {@link #found}, which is given or left out
+     */
+    @Nullable
+    final Found pass()
+    {
+        Found next = found.poll();
+        if (next != null)
+            after = next.place;
+        return next;
+    }
+
+    /**
+     * Those that were found with the conditions before are found again, if they still match.
+     */
+    private void beginAgainIfChanged()
+    {
+        if (changes == conditions.changes())
+            return;
+        changes = conditions.changes();
+        found.clear();
+        isOver = false;
+        startAgain();
+    }
+
+    /**
+     * @return whether the search has come so far that those that it finds next aren't wanted yet
+     */
+    boolean isPastLast()
+    {
+        return false;
+    }
+
+    /**
+     * Searches until there is an entry in {@link #found}, or no more that is wanted.
+     */
+    final void findNext() throws IOException
+    {
+        beginAgainIfChanged();
+        dropReplaced();
+        while (found.isEmpty() && !isOver && !isPastLast())
+        {
+            // those of the entries before
+            view.spendOnKeyPages(work);
+            search();
+            beginAgainIfChanged();
+            dropReplaced();
+        }
+        if (found.isEmpty())
+            view.spendOnKeyPages(work);
+    }
+
+    /**
+     * Reads the next rows that have to be read for their place, and adds them to {@link #notWhole}, if they can come before an entry.
+     *
+     * @param next {@code null} if there is none
+     * @return false if there are no such rows
+     */
+    boolean readGroup(@Nullable Found next) throws IOException
+    {
+        return false;
+    }
+
+    /**
+     * @return whether the row of an entry was read for its place, so that the entry doesn't count
+     */
+    boolean isPlacedByRead(Found entry)
+    {
+        return false;
+    }
+
+    /**
+     * @return the columns whose rows are read at the start if several parts have something of them
+     */
+    @Nullable
+    List<String> columnsReadAtStart()
+    {
+        return columnsOfPlace();
+    }
+
+    /**
+     * If more rows would be read than it costs to find out which of them match, that is done before.
+     */
+    private void readWithoutPlace(List<Found> all) throws IOException
+    {
+        DividedRows.RowConsumer read = (source, row) -> addByRead(source, row, all);
+        while (filter.isAnyLeftOut())
+        {
+            if (filter.divided().forEachWithoutPlace(columnsReadAtStart(), hasPlace(), filter.divided().readsBeforeLookUps(), read))
+                return;
+            lookUpAll();
+        }
+        filter.divided().forEachWithoutPlace(columnsReadAtStart(), hasPlace(), DividedRows.NO_LIMIT, read);
+    }
+
+    /**
+     * @param more how many will be read in vain beside those that were
+     */
+    final boolean areTooManyInVain(int more)
+    {
+        return filter.isAnyLeftOut() && filter.readsInVain + more > filter.divided().readsBeforeLookUps();
+    }
+
+    /**
+     * @return whether the conditions have changed
+     */
+    final boolean lookUpAll() throws IOException
+    {
+        int before = conditions.changes();
+        if (filter.isAnyLeftOut() && filter.lookUpLeftOut())
+            conditions.changed();
+        // the others wait as well if more should be read first
+        if (!filter.isAnyLeftOut())
+            conditions.lookUpAll();
+        return conditions.changes() != before;
+    }
+
+    abstract boolean hasExactPlace(SortedPlace place);
+
+    /**
+     * @return the columns with the values that give the place of a row, {@code null} if it is one value
+     */
+    @Nullable
+    abstract List<String> columnsOfPlace();
+
+    /**
+     * @return a condition that one of the parts of each row with a place matches, or {@code null}
+     */
+    @Nullable
+    SegmentCondition hasPlace()
+    {
+        return null;
+    }
+
+    /**
+     * Adds a row at the place that it has as a whole, if it matches the filter.
+     */
+    private void addByRead(JsonIndexView.Source source, int row, List<Found> all) throws IOException
+    {
+        Found placed = readForPlace(source, row);
+        if (placed == null)
+            return;
+        all.add(placed);
+        work.hold(this, order, (long) BYTES_OF_A_READ_ENTRY * all.size());
+    }
+
+    /**
+     * @return the entry of a row at the place that it has as a whole, {@code null} if it doesn't match the filter or comes before the search
+     */
+    @Nullable
+    final Found readForPlace(JsonIndexView.Source source, int row) throws IOException
+    {
+        RowKey key = source.rowKey(row);
+        if (!JsonIndexView.isIn(ranges, key.partitionKey))
+            return null;
+        work.readRows(1);
+        Row current = row(read(key), key);
+        // the caller tests whether it is still alive
+        SortedPlace place = current == null ? null : expression.place(key, current, 0, work);
+        if (place == null)
+            filter.readsInVain++;
+        return place == null || after != null && order.compare(place, after) <= 0 ? null : new Found(place, source, row, source.timestamp(row));
+    }
+
+    /**
+     * Leaves out the next entries whose rows needn't be read. The last one of a batch stays, because the newer document can be at the same place, where the next search
+     * doesn't look.
+     */
+    private void dropReplaced() throws IOException
+    {
+        while (found.size() > (isOver ? 0 : 1))
+        {
+            Found next = found.peek();
+            if (!next.source.isReplaced(next.row, next.place.key, next.timestamp, work))
+                return;
+            found.poll();
+        }
+    }
+
+    /**
+     * @return the partition of the key with this row only
+     */
+    final ImmutableBTreePartition read(RowKey key)
+    {
+        ClusteringComparator comparator = cfs.metadata().comparator;
+        SinglePartitionReadCommand command = comparator.size() == 0
+                                             ? SinglePartitionReadCommand.fullPartitionRead(cfs.metadata(), FBUtilities.nowInSeconds(), key.partitionKey)
+                                             : SinglePartitionReadCommand.create(cfs.metadata(), FBUtilities.nowInSeconds(), key.partitionKey, key.clustering(comparator));
+        try (ReadExecutionController controller = command.executionController();
+             UnfilteredRowIterator partition = command.queryMemtableAndDisk(cfs, controller))
+        {
+            return ImmutableBTreePartition.create(partition);
+        }
+    }
+
+    @Nullable
+    final Row row(ImmutableBTreePartition partition, RowKey key)
+    {
+        return partition.getRow(key.clustering(cfs.metadata().comparator));
+    }
+
+    @Override
+    public void rejected(Entry entry, DeletionTime partitionDeletion, @Nullable Row row)
+    {
+        filter.readsInVain++;
+        Found rejected = (Found) entry;
+        RowDocument document = row == null ? null : documents.documentOf(entry.place.key.partitionKey, row);
+        // otherwise it is the document of the entry, which has expired or doesn't match
+        if (document != null && !document.isDeletion() && document.timestamp() == rejected.timestamp)
+            return;
+        try
+        {
+            rejected.source.rejected(rejected.row, entry.place.key, rejected.timestamp);
+        }
+        catch (IOException e)
+        {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    @Override
+    public void close()
+    {
+        view.close();
+        reading.close();
+    }
+}

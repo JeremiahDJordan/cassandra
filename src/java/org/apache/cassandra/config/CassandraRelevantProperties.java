@@ -629,6 +629,8 @@ public enum CassandraRelevantProperties
      * those that search. By default as many as concurrent_reads. With 0 each search reads its rows one after the other.
      */
     JSON_INDEX_CONCURRENT_ROW_READS("cassandra.index.json.concurrent_row_reads"),
+    /** Whether to count matching JSON documents from the lists of the index where they give the exact count. */
+    JSON_INDEX_COUNT_FROM_LISTS("cassandra.index.json.count_from_lists", "true"),
     /**
      * Whether searches map the files of JSON indexes into memory. Otherwise they read them through the chunk cache. The files with the words follow disk_access_mode instead.
      * Only the default storage provider goes by this, another one decides itself how it opens the files.
@@ -1349,6 +1351,8 @@ public enum CassandraRelevantProperties
     TEST_COMPRESSION_ALGO("cassandra.test.compression.algo", "lz4"),
     /** Directory with the DataStax 4.0 dtest jar that upgrade tests run their 4.0 nodes from. */
     TEST_DATASTAX_40_DTEST_JAR_DIR("cassandra.test.datastax_40_dtest_jar_dir"),
+    /** Directory with the dtest jar of an earlier DataStax 5.0 release that upgrade tests run their old nodes from. */
+    TEST_DATASTAX_50_DTEST_JAR_DIR("cassandra.test.datastax_50_dtest_jar_dir"),
     TEST_DEBUG_REF_COUNT("cassandra.debugrefcount"),
     /**
      * Scale knobs for the cursor-vs-iterator differential compaction suite. The bigvolume and
