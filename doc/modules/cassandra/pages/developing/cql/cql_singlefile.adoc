@@ -3839,6 +3839,7 @@ or not.
 |`AUTHORIZE` |yes
 |`BATCH` |yes
 |`BEGIN` |yes
+|`BETWEEN` |no
 |`BIGINT` |no
 |`BLOB` |no
 |`BOOLEAN` |no
@@ -3875,6 +3876,12 @@ or not.
 |`FULL` |yes
 |`FUNCTION` |no
 |`FUNCTIONS` |no
+|`FUZZY` |no
+|`GEO_CONTAINS` |no
+|`GEO_DISTANCE` |yes
+|`GEO_INTERSECTS` |no
+|`GEO_WITHIN` |no
+|`GEO_WITHIN_BOX` |no
 |`GRANT` |yes
 |`GROUP` |no
 |`IF` |yes
@@ -3921,10 +3928,12 @@ or not.
 |`PERMISSION` |no
 |`PERMISSIONS` |no
 |`PRIMARY` |yes
+|`REGEX` |no
 |`RENAME` |yes
 |`REPLACE` |yes
 |`RETURNS` |no
 |`REVOKE` |yes
+|`RLIKE` |no
 |`ROLE` |no
 |`ROLES` |no
 |`SCHEMA` |yes
@@ -3945,6 +3954,10 @@ or not.
 |`TINYINT` |no
 |`TO` |yes
 |`TOKEN` |yes
+|`TOKEN_FUZZY` |no
+|`TOKEN_LIKE` |no
+|`TOKEN_REGEX` |no
+|`TOKEN_RLIKE` |no
 |`TRIGGER` |no
 |`TRUNCATE` |yes
 |`TTL` |no

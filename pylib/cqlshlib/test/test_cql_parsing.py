@@ -148,6 +148,29 @@ class TestCqlParsing(TestCase):
                                   ('1000', 'wholenumber')])
 
         parsed = parse_cqlsh_statements(
+            "SELECT k FROM tab ORDER BY (title ^ 2.0, body) BM25 OF 'red' LIMIT 3;")
+        self.assertSequenceEqual(tokens_with_types(parsed),
+                                 [('SELECT', 'reserved_identifier'),
+                                  ('k', 'identifier'),
+                                  ('FROM', 'reserved_identifier'),
+                                  ('tab', 'identifier'),
+                                  ('ORDER', 'reserved_identifier'),
+                                  ('BY', 'reserved_identifier'),
+                                  ('(', 'op'),
+                                  ('title', 'identifier'),
+                                  ('^', 'op'),
+                                  ('2.0', 'float'),
+                                  (',', 'op'),
+                                  ('body', 'identifier'),
+                                  (')', 'op'),
+                                  ('BM25', 'identifier'),
+                                  ('OF', 'reserved_identifier'),
+                                  ("'red'", 'quotedStringLiteral'),
+                                  ('LIMIT', 'reserved_identifier'),
+                                  ('3', 'wholenumber'),
+                                  (';', 'endtoken')])
+
+        parsed = parse_cqlsh_statements(
             'SELECT FROM tab WHERE clustering_column > 200 '
             'AND clustering_column < 400 ALLOW FILTERING')
         self.assertSequenceEqual(tokens_with_types(parsed),
