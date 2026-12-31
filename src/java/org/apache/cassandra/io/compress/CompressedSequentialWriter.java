@@ -518,7 +518,7 @@ public class CompressedSequentialWriter extends SequentialWriter
             }
             catch (IOException e)
             {
-                throw new FSWriteError(e, digest);
+                throw new FSWriteError(e, file);
             }
             logger.info("Successfully recomputed checksum for {}", digest);
         }
