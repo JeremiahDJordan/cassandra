@@ -240,6 +240,14 @@ public class MmappedRegions extends SharedCloseableImpl
     }
 
     /**
+     * @return the position on disk where the first region starts
+     */
+    public long start()
+    {
+        return state.onDiskSliceOffset;
+    }
+
+    /**
      * Get the region containing the given position
      *
      * @param position the position on disk (not in the uncompressed data) in the original file (not in the slice)
