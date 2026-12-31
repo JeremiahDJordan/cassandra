@@ -402,6 +402,32 @@ public class StrictFilteringTest extends TestBaseImpl
         assertTokenRestrictions("SELECT a FROM %s.token_composite WHERE k1 = 0 AND k2 = 0 AND token(k1, k2) ", "token(0, 0)", "token(0, 1)");
     }
 
+    @Test
+    public void testEmptyPartitionKey()
+    {
+        CLUSTER.schemaChange(withKeyspace("CREATE TABLE %s.empty_single (k text PRIMARY KEY, a int, b int)"));
+        CLUSTER.schemaChange(withKeyspace("CREATE TABLE %s.empty_composite (k1 text, k2 text, a int, b int, PRIMARY KEY ((k1, k2)))"));
+        for (String table : new String[]{ "empty_single", "empty_composite" })
+        {
+            CLUSTER.schemaChange(withKeyspace("CREATE INDEX ON %s." + table + "(a) USING 'sai'"));
+            CLUSTER.schemaChange(withKeyspace("CREATE INDEX ON %s." + table + "(b) USING 'sai'"));
+        }
+        SAIUtil.waitForIndexQueryable(CLUSTER, KEYSPACE);
+
+        CLUSTER.coordinator(1).execute(withKeyspace("INSERT INTO %s.empty_single(k, a, b) VALUES ('key', 1, 2)"), ConsistencyLevel.ALL);
+        CLUSTER.coordinator(1).execute(withKeyspace("INSERT INTO %s.empty_composite(k1, k2, a, b) VALUES ('', '', 1, 2)"), ConsistencyLevel.ALL);
+        CLUSTER.coordinator(1).execute(withKeyspace("INSERT INTO %s.empty_composite(k1, k2, a, b) VALUES ('key', '', 1, 2)"), ConsistencyLevel.ALL);
+
+        for (ConsistencyLevel cl : new ConsistencyLevel[]{ ConsistencyLevel.ONE, ConsistencyLevel.QUORUM })
+        {
+            Assertions.assertThatThrownBy(() -> CLUSTER.coordinator(1).execute(withKeyspace("SELECT k FROM %s.empty_single WHERE k = '' AND a = 1 AND b = 2"), cl))
+                      .hasMessageContaining("Key may not be empty");
+
+            // a composite key isn't empty if its components are
+            assertRows(CLUSTER.coordinator(1).execute(withKeyspace("SELECT k1, k2 FROM %s.empty_composite WHERE k1 = '' AND k2 = '' AND a = 1 AND b = 2"), cl), row("", ""));
+        }
+    }
+
     private static void assertTokenRestrictions(String select, String token, String otherToken)
     {
         for (ConsistencyLevel cl : new ConsistencyLevel[]{ ConsistencyLevel.ONE, ConsistencyLevel.QUORUM })
