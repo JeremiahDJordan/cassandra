@@ -26,6 +26,7 @@ import org.agrona.collections.IntArrayList;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.disk.PrimaryKeyMap;
+import org.apache.cassandra.index.sai.disk.v1.SegmentMetadata;
 import org.apache.cassandra.index.sai.disk.v10.dict.V10DictionaryReader;
 import org.apache.cassandra.index.sai.plan.Orderer;
 import org.apache.cassandra.index.sai.plan.Plan;
@@ -68,25 +69,23 @@ final class V10FilteredOrderIterator extends AbstractIterator<PrimaryKeyWithSort
     private PrimaryKeyWithSortKey lastEmitted;
     private int remainingCount;
 
-    V10FilteredOrderIterator(IndexContext indexContext,
-                             SSTableId<?> sstableId,
-                             long segmentRowIdOffset,
-                             QueryContext context,
-                             Orderer orderer,
-                             List<PrimaryKey> keysOfSegment,
-                             IntArrayList rowsOfSegment,
-                             BitSet remainingRows,
-                             PrimaryKeyMap primaryKeyMap,
-                             V10DictionaryReader.OrderedPostings walkIterator,
-                             FallbackOpener fallbackOpener)
+    private V10FilteredOrderIterator(IndexContext indexContext,
+                                     long segmentRowIdOffset,
+                                     QueryContext context,
+                                     Orderer orderer,
+                                     SegmentCandidates candidates,
+                                     BitSet remainingRows,
+                                     PrimaryKeyMap primaryKeyMap,
+                                     V10DictionaryReader.OrderedPostings walkIterator,
+                                     FallbackOpener fallbackOpener)
     {
         this.indexContext = indexContext;
-        this.sstableId = sstableId;
+        this.sstableId = primaryKeyMap.getSSTableId();
         this.segmentRowIdOffset = segmentRowIdOffset;
         this.context = context;
         this.orderer = orderer;
-        this.keysOfSegment = keysOfSegment;
-        this.rowsOfSegment = rowsOfSegment;
+        this.keysOfSegment = candidates.keys;
+        this.rowsOfSegment = candidates.rows;
         this.remainingRows = remainingRows;
         this.remainingCount = remainingRows.cardinality();
         this.primaryKeyMap = primaryKeyMap;
@@ -94,11 +93,48 @@ final class V10FilteredOrderIterator extends AbstractIterator<PrimaryKeyWithSort
         this.fallbackOpener = fallbackOpener;
     }
 
+    static V10FilteredOrderIterator open(IndexContext indexContext,
+                                         SegmentMetadata metadata,
+                                         PrimaryKeyMap.Factory primaryKeyMapFactory,
+                                         V10DictionaryReader reader,
+                                         QueryContext context,
+                                         Orderer orderer,
+                                         int resumeRow,
+                                         SegmentCandidates candidates,
+                                         FallbackOpener fallbackOpener) throws IOException
+    {
+        BitSet rows = candidates.toBitSet();
+        long maxWalked = maxWalkedPostings(candidates.keys.size());
+        V10DictionaryReader.OrderedPostings walkIterator = null;
+        PrimaryKeyMap pkm = null;
+        try
+        {
+            walkIterator = reader.orderedPostings(null, true, null, true, null, orderer.isAscending(),
+                                                  context, orderer.resumeTerm, resumeRow, rows, maxWalked);
+            pkm = primaryKeyMapFactory.newPerSSTablePrimaryKeyMap();
+            return new V10FilteredOrderIterator(indexContext,
+                                                metadata.segmentRowIdOffset,
+                                                context,
+                                                orderer,
+                                                candidates,
+                                                rows,
+                                                pkm,
+                                                walkIterator,
+                                                fallbackOpener);
+        }
+        catch (Throwable t)
+        {
+            FileUtils.closeQuietly(walkIterator);
+            FileUtils.closeQuietly(pkm);
+            throw t;
+        }
+    }
+
     /**
      * Maximum dictionary postings to walk before falling back to reading the candidate cells directly.
      * {@code SAI_OPEN_COST} is omitted because the walk is already open when this budget is checked.
      */
-    static long maxWalkedPostings(int candidateRows)
+    private static long maxWalkedPostings(int candidateRows)
     {
         double readCost = Plan.CostCoefficients.orderedReadCost(candidateRows);
         double keyCost = candidateRows * Plan.CostCoefficients.ORDERED_SORT_KEY_COST;

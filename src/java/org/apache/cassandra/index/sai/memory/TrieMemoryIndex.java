@@ -40,7 +40,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.NavigableSet;
 import java.util.NoSuchElementException;
-import java.util.PriorityQueue;
 import java.util.Set;
 import java.util.SortedSet;
 import java.util.concurrent.ConcurrentSkipListMap;
@@ -98,6 +97,7 @@ import org.apache.cassandra.index.sai.utils.PrimaryKeyWithByteComparable;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithDistance;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithSortKey;
 import org.apache.cassandra.index.sai.utils.PrimaryKeys;
+import org.apache.cassandra.index.sai.utils.TruncatedTermWindow;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.utils.AbstractGuavaIterator;
@@ -2188,20 +2188,6 @@ public class TrieMemoryIndex extends MemoryIndex
         }
     }
 
-    private static final long MAX_GROUP_WINDOW_BYTES = 4L * 1024 * 1024;
-
-    private static final class SizedEntry
-    {
-        final PrimaryKeyWithByteComparable entry;
-        final int bytes;
-
-        SizedEntry(PrimaryKeyWithByteComparable entry, int bytes)
-        {
-            this.entry = entry;
-            this.bytes = bytes;
-        }
-    }
-
     private static boolean hasPrefix(byte[] term, byte[] prefix)
     {
         return term.length >= prefix.length && Arrays.equals(term, 0, prefix.length, prefix, 0, prefix.length);
@@ -2231,8 +2217,7 @@ public class TrieMemoryIndex extends MemoryIndex
         private final Iterator<Map.Entry<ByteComparable.Preencoded, PrimaryKeys>> walk;
         private final int groupPrefixLen;
         private final Orderer orderer;
-        private final Comparator<PrimaryKeyWithByteComparable> groupComparator;
-        private final Comparator<SizedEntry> heapComparator;
+        private final TruncatedTermWindow window;
         @Nullable
         private final Expression slice;
         @Nullable
@@ -2241,10 +2226,6 @@ public class TrieMemoryIndex extends MemoryIndex
         private final AbstractBounds<PartitionPosition> keyRange;
         private final QueryContext queryContext;
         private final Function<PrimaryKey, ByteBuffer> fullValueReader;
-        private int windowSize;
-        private long activeHeapBytes;
-        @Nullable
-        private PrimaryKeyWithByteComparable overflowCutoff;
 
         private Iterator<PrimaryKey> shortKeysIter = Collections.emptyIterator();
         private ByteComparable.Preencoded shortTerm;
@@ -2253,16 +2234,6 @@ public class TrieMemoryIndex extends MemoryIndex
         private Map.Entry<ByteComparable.Preencoded, PrimaryKeys> peekedEntry;
         @Nullable
         private byte[] peekedTermBytes;
-
-        @Nullable
-        private PrimaryKeyWithByteComparable[] groupBatch;
-        private int groupBatchIdx;
-        private int groupBatchLen;
-        @Nullable
-        private byte[] activeGroupPrefix;
-        private boolean activeGroupOverflow;
-        @Nullable
-        private PrimaryKeyWithByteComparable lastEmittedInGroup;
 
         LazyTruncatedOrderByIterator(Trie<PrimaryKeys> subtrie,
                                      int groupPrefixLen,
@@ -2278,19 +2249,12 @@ public class TrieMemoryIndex extends MemoryIndex
             this.walk = subtrie.entrySet(orderer.isAscending() ? Direction.FORWARD : Direction.REVERSE).iterator();
             this.groupPrefixLen = groupPrefixLen;
             this.orderer = orderer;
-            this.groupComparator = (a, b) -> {
-                int cmp = orderer.compareTerms(a.term(), b.term());
-                if (cmp != 0)
-                    return orderer.isAscending() ? cmp : -cmp;
-                return PrimaryKey.STATIC_BEFORE_ROWS.compare(a.primaryKey(), b.primaryKey());
-            };
-            this.heapComparator = (a, b) -> groupComparator.compare(b.entry, a.entry);
+            this.window = new TruncatedTermWindow(orderer, limit);
             this.slice = slice;
             this.automaton = automaton;
             this.keyRange = keyRange;
             this.queryContext = queryContext;
             this.fullValueReader = fullValueReader;
-            this.windowSize = Math.max(64, Math.min(limit <= 0 ? 1024 : limit, 4096));
         }
 
         @Override
@@ -2311,26 +2275,15 @@ public class TrieMemoryIndex extends MemoryIndex
                     return candidate;
                 }
 
-                if (groupBatch != null && groupBatchIdx < groupBatchLen)
-                {
-                    PrimaryKeyWithByteComparable next = groupBatch[groupBatchIdx++];
-                    lastEmittedInGroup = next;
+                PrimaryKeyWithByteComparable next = window.next();
+                if (next != null)
                     return next;
-                }
 
-                if (activeGroupPrefix != null && activeGroupOverflow)
+                if (window.hasMore())
                 {
                     refillActiveGroup();
-                    if (groupBatch != null && groupBatchIdx < groupBatchLen)
-                        continue;
+                    continue;
                 }
-
-                activeGroupPrefix = null;
-                activeGroupOverflow = false;
-                lastEmittedInGroup = null;
-                groupBatch = null;
-                groupBatchIdx = 0;
-                groupBatchLen = 0;
 
                 Map.Entry<ByteComparable.Preencoded, PrimaryKeys> entry;
                 byte[] termBytes;
@@ -2370,10 +2323,8 @@ public class TrieMemoryIndex extends MemoryIndex
         private void loadPrefixGroup(Map.Entry<ByteComparable.Preencoded, PrimaryKeys> firstEntry, byte[] firstTermBytes)
         {
             byte[] groupPrefix = Arrays.copyOf(firstTermBytes, groupPrefixLen);
-            PriorityQueue<SizedEntry> heap = new PriorityQueue<>(Math.min(windowSize, 64), heapComparator);
-            activeHeapBytes = 0L;
-            overflowCutoff = null;
-            offerTrieEntry(firstEntry.getKey(), firstTermBytes, firstEntry.getValue(), groupPrefix, null, heap);
+            window.startGroup(groupPrefix);
+            offerTrieEntry(firstEntry.getKey(), firstTermBytes, firstEntry.getValue(), groupPrefix);
 
             while (walk.hasNext())
             {
@@ -2385,20 +2336,18 @@ public class TrieMemoryIndex extends MemoryIndex
                     peekedTermBytes = nextTermBytes;
                     break;
                 }
-                offerTrieEntry(next.getKey(), nextTermBytes, next.getValue(), groupPrefix, null, heap);
+                offerTrieEntry(next.getKey(), nextTermBytes, next.getValue(), groupPrefix);
             }
 
-            installGroupBatch(heap, groupPrefix, overflowCutoff != null);
+            window.sort();
         }
 
         private void refillActiveGroup()
         {
-            windowSize = Math.min(windowSize * 2, 4096);
-            PriorityQueue<SizedEntry> heap = new PriorityQueue<>(Math.min(windowSize, 64), heapComparator);
-            activeHeapBytes = 0L;
-            overflowCutoff = null;
-            ByteComparable groupStart = asByteComparable(ByteBuffer.wrap(activeGroupPrefix));
-            byte[] upperBytes = AutomatonQueries.prefixUpperBound(activeGroupPrefix);
+            window.continueGroup();
+            byte[] groupPrefix = window.prefix();
+            ByteComparable groupStart = asByteComparable(ByteBuffer.wrap(groupPrefix));
+            byte[] upperBytes = AutomatonQueries.prefixUpperBound(groupPrefix);
             ByteComparable groupEnd = upperBytes == null ? null : asByteComparable(ByteBuffer.wrap(upperBytes));
             Trie<PrimaryKeys> groupTrie = subtrie.slice(groupStart, true, groupEnd, false);
             Iterator<Map.Entry<ByteComparable.Preencoded, PrimaryKeys>> scoped = groupTrie.entrySet(orderer.isAscending() ? Direction.FORWARD : Direction.REVERSE).iterator();
@@ -2406,17 +2355,15 @@ public class TrieMemoryIndex extends MemoryIndex
             {
                 Map.Entry<ByteComparable.Preencoded, PrimaryKeys> entry = scoped.next();
                 byte[] termBytes = ByteSourceInverse.readBytes(entry.getKey().getPreencodedBytes());
-                offerTrieEntry(entry.getKey(), termBytes, entry.getValue(), activeGroupPrefix, lastEmittedInGroup, heap);
+                offerTrieEntry(entry.getKey(), termBytes, entry.getValue(), groupPrefix);
             }
-            installGroupBatch(heap, activeGroupPrefix, overflowCutoff != null);
+            window.sort();
         }
 
         private void offerTrieEntry(ByteComparable.Preencoded termComparable,
                                     byte[] termBytes,
                                     PrimaryKeys primaryKeys,
-                                    byte[] groupPrefix,
-                                    @Nullable PrimaryKeyWithByteComparable afterEntry,
-                                    PriorityQueue<SizedEntry> heap)
+                                    byte[] groupPrefix)
         {
             ConcurrentSkipListMap<PrimaryKey, Integer> truncatedMap = truncatedKeys;
             for (PrimaryKey pk : primaryKeys.keys())
@@ -2450,57 +2397,8 @@ public class TrieMemoryIndex extends MemoryIndex
                     candidateBytes = sortKey.remaining();
                 }
 
-                if (!orderer.isAfterCursor(candidate))
-                    continue;
-                if (afterEntry != null && groupComparator.compare(candidate, afterEntry) <= 0)
-                    continue;
-                if (overflowCutoff != null && groupComparator.compare(candidate, overflowCutoff) >= 0)
-                    continue;
-
-                if (!heap.isEmpty()
-                    && (heap.size() >= windowSize || activeHeapBytes + candidateBytes > MAX_GROUP_WINDOW_BYTES)
-                    && groupComparator.compare(candidate, heap.peek().entry) >= 0)
-                {
-                    updateOverflowCutoff(candidate);
-                    continue;
-                }
-                heap.add(new SizedEntry(candidate, candidateBytes));
-                activeHeapBytes += candidateBytes;
-                while (heap.size() > 1 && (heap.size() > windowSize || activeHeapBytes > MAX_GROUP_WINDOW_BYTES))
-                {
-                    SizedEntry evicted = heap.poll();
-                    activeHeapBytes -= evicted.bytes;
-                    updateOverflowCutoff(evicted.entry);
-                }
+                window.offer(candidate, candidateBytes);
             }
-        }
-
-        private void updateOverflowCutoff(PrimaryKeyWithByteComparable candidate)
-        {
-            if (overflowCutoff == null || groupComparator.compare(candidate, overflowCutoff) < 0)
-                overflowCutoff = candidate;
-        }
-
-        private void installGroupBatch(PriorityQueue<SizedEntry> heap, byte[] groupPrefix, boolean overflow)
-        {
-            int count = heap.size();
-            if (count == 0)
-            {
-                groupBatch = null;
-                groupBatchIdx = 0;
-                groupBatchLen = 0;
-                activeGroupPrefix = null;
-                activeGroupOverflow = false;
-                return;
-            }
-            PrimaryKeyWithByteComparable[] sorted = new PrimaryKeyWithByteComparable[count];
-            for (int i = count - 1; i >= 0; i--)
-                sorted[i] = heap.poll().entry;
-            groupBatch = sorted;
-            groupBatchIdx = 0;
-            groupBatchLen = count;
-            activeGroupPrefix = overflow ? groupPrefix : null;
-            activeGroupOverflow = overflow;
         }
     }
 }

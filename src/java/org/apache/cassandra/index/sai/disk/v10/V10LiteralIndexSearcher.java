@@ -32,7 +32,6 @@ import javax.annotation.Nullable;
 
 import com.google.common.base.MoreObjects;
 import io.netty.util.concurrent.FastThreadLocal;
-import org.agrona.collections.IntArrayList;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -65,8 +64,6 @@ import org.apache.cassandra.index.sai.disk.v1.postings.MergePostingList;
 import org.apache.cassandra.index.sai.disk.v10.dict.V10DictionaryReader;
 import org.apache.cassandra.index.sai.disk.v10.dict.V10SegmentMeta;
 import org.apache.cassandra.index.sai.disk.v10.postings.V10PostingList;
-import org.apache.cassandra.index.sai.disk.v10.postings.V10PostingsWriter;
-import org.apache.cassandra.index.sai.disk.v2.PrimaryKeyWithSource;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
 import org.apache.cassandra.index.sai.metrics.MulticastQueryEventListeners;
 import org.apache.cassandra.index.sai.metrics.QueryEventListener;
@@ -81,6 +78,7 @@ import org.apache.cassandra.index.sai.utils.PrimaryKeyWithByteComparable;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithScore;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithSortKey;
 import org.apache.cassandra.index.sai.utils.RowIdWithByteComparable;
+import org.apache.cassandra.index.sai.utils.TruncatedTermWindow;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.io.sstable.SSTableReadsListener;
 import org.apache.cassandra.io.sstable.format.CellReader;
@@ -99,7 +97,6 @@ import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.bytecomparable.ByteSource;
 import org.apache.cassandra.utils.bytecomparable.ByteSourceInverse;
-import org.apache.lucene.util.BitSet;
 import org.apache.lucene.util.SparseFixedBitSet;
 import org.apache.lucene.util.automaton.CompiledAutomaton;
 
@@ -113,7 +110,6 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
 {
     private static final Logger logger = LoggerFactory.getLogger(MethodHandles.lookup().lookupClass());
     private static final int SCRATCH_TERM_LIMIT = 4096;
-    private static final int SMALL_CANDIDATE_KEYS_LIMIT = 4 * V10PostingsWriter.BP128_SIZE;
     private static final FastThreadLocal<byte[]> DIRECT_TERM_SCRATCH = new FastThreadLocal<byte[]>()
     {
         @Override
@@ -903,20 +899,6 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
         return term.length >= prefix.length && Arrays.equals(term, 0, prefix.length, prefix, 0, prefix.length);
     }
 
-    private static final long MAX_GROUP_WINDOW_BYTES = 4L * 1024 * 1024;
-
-    private static final class SizedEntry
-    {
-        final PrimaryKeyWithByteComparable entry;
-        final int bytes;
-
-        SizedEntry(PrimaryKeyWithByteComparable entry, int bytes)
-        {
-            this.entry = entry;
-            this.bytes = bytes;
-        }
-    }
-
     private final class LazyTruncatedOrderByIterator extends AbstractIterator<PrimaryKeyWithSortKey>
     {
         private final CloseableIterator<RowIdWithByteComparable> walk;
@@ -924,8 +906,7 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
         private final SparseFixedBitSet truncatedSet;
         private final int groupPrefixLen;
         private final Orderer orderer;
-        private final Comparator<PrimaryKeyWithByteComparable> groupComparator;
-        private final Comparator<SizedEntry> heapComparator;
+        private final TruncatedTermWindow window;
         @Nullable
         private final Expression slice;
         @Nullable
@@ -936,10 +917,6 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
         private final ColumnMetadata column;
         @Nullable
         private final ColumnFilter staticFilter;
-        private int windowSize;
-        private long activeHeapBytes;
-        @Nullable
-        private PrimaryKeyWithByteComparable overflowCutoff;
 
         @Nullable
         private CellReader cells;
@@ -947,16 +924,6 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
         private RowIdWithByteComparable peekedItem;
         @Nullable
         private byte[] peekedTermBytes;
-
-        @Nullable
-        private PrimaryKeyWithByteComparable[] groupBatch;
-        private int groupBatchIdx;
-        private int groupBatchLen;
-        @Nullable
-        private byte[] activeGroupPrefix;
-        private boolean activeGroupOverflow;
-        @Nullable
-        private PrimaryKeyWithByteComparable lastEmittedInGroup;
 
         LazyTruncatedOrderByIterator(CloseableIterator<RowIdWithByteComparable> walk,
                                      PrimaryKeyMap pkm,
@@ -974,20 +941,13 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
             this.truncatedSet = truncatedSet;
             this.groupPrefixLen = groupPrefixLen;
             this.orderer = orderer;
-            this.groupComparator = (a, b) -> {
-                int cmp = orderer.compareTerms(a.term(), b.term());
-                if (cmp != 0)
-                    return orderer.isAscending() ? cmp : -cmp;
-                return PrimaryKey.STATIC_BEFORE_ROWS.compare(a.primaryKey(), b.primaryKey());
-            };
-            this.heapComparator = (a, b) -> groupComparator.compare(b.entry, a.entry);
+            this.window = new TruncatedTermWindow(orderer, limit);
             this.slice = slice;
             this.automaton = automaton;
             this.keyRange = keyRange;
             this.queryContext = queryContext;
             this.column = indexContext.getDefinition();
             this.staticFilter = column.isStatic() ? ColumnFilter.selection(RegularAndStaticColumns.of(column)) : null;
-            this.windowSize = Math.max(64, Math.min(limit <= 0 ? 1024 : limit, 4096));
         }
 
         @Override
@@ -997,26 +957,15 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
             {
                 while (true)
                 {
-                    if (groupBatch != null && groupBatchIdx < groupBatchLen)
-                    {
-                        PrimaryKeyWithByteComparable next = groupBatch[groupBatchIdx++];
-                        lastEmittedInGroup = next;
+                    PrimaryKeyWithByteComparable next = window.next();
+                    if (next != null)
                         return next;
-                    }
 
-                    if (activeGroupPrefix != null && activeGroupOverflow)
+                    if (window.hasMore())
                     {
                         refillActiveGroup();
-                        if (groupBatch != null && groupBatchIdx < groupBatchLen)
-                            continue;
+                        continue;
                     }
-
-                    activeGroupPrefix = null;
-                    activeGroupOverflow = false;
-                    lastEmittedInGroup = null;
-                    groupBatch = null;
-                    groupBatchIdx = 0;
-                    groupBatchLen = 0;
 
                     RowIdWithByteComparable item;
                     byte[] termBytes;
@@ -1062,10 +1011,8 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
         private void loadPrefixGroup(RowIdWithByteComparable firstItem, byte[] firstTermBytes)
         {
             byte[] groupPrefix = Arrays.copyOf(firstTermBytes, groupPrefixLen);
-            PriorityQueue<SizedEntry> heap = new PriorityQueue<>(Math.min(windowSize, 64), heapComparator);
-            activeHeapBytes = 0L;
-            overflowCutoff = null;
-            offerGroupItem(firstItem.getSegmentRowId(), firstTermBytes, firstItem.term(), null, heap);
+            window.startGroup(groupPrefix);
+            offerGroupItem(firstItem.getSegmentRowId(), firstTermBytes, firstItem.term());
 
             while (walk.hasNext())
             {
@@ -1078,20 +1025,18 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
                     break;
                 }
                 queryContext.checkpoint();
-                offerGroupItem(next.getSegmentRowId(), nextTermBytes, next.term(), null, heap);
+                offerGroupItem(next.getSegmentRowId(), nextTermBytes, next.term());
             }
 
-            installGroupBatch(heap, groupPrefix, overflowCutoff != null);
+            window.sort();
         }
 
         private void refillActiveGroup() throws IOException
         {
-            windowSize = Math.min(windowSize * 2, 4096);
-            PriorityQueue<SizedEntry> heap = new PriorityQueue<>(Math.min(windowSize, 64), heapComparator);
-            activeHeapBytes = 0L;
-            overflowCutoff = null;
-            byte[] groupUpper = AutomatonQueries.prefixUpperBound(activeGroupPrefix);
-            try (CloseableIterator<RowIdWithByteComparable> scoped = reader.orderedPostings(activeGroupPrefix, true, groupUpper, false,
+            window.continueGroup();
+            byte[] groupPrefix = window.prefix();
+            byte[] groupUpper = AutomatonQueries.prefixUpperBound(groupPrefix);
+            try (CloseableIterator<RowIdWithByteComparable> scoped = reader.orderedPostings(groupPrefix, true, groupUpper, false,
                                                                                             null, orderer.isAscending(), queryContext))
             {
                 while (scoped.hasNext())
@@ -1099,17 +1044,15 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
                     queryContext.checkpoint();
                     RowIdWithByteComparable item = scoped.next();
                     byte[] termBytes = ByteSourceInverse.readBytes(TypeUtil.termBytes(item.term()));
-                    offerGroupItem(item.getSegmentRowId(), termBytes, item.term(), lastEmittedInGroup, heap);
+                    offerGroupItem(item.getSegmentRowId(), termBytes, item.term());
                 }
             }
-            installGroupBatch(heap, activeGroupPrefix, overflowCutoff != null);
+            window.sort();
         }
 
         private void offerGroupItem(int rowId,
                                     byte[] termBytes,
-                                    ByteComparable termComparable,
-                                    @Nullable PrimaryKeyWithByteComparable afterEntry,
-                                    PriorityQueue<SizedEntry> heap)
+                                    ByteComparable termComparable)
         {
             boolean isTruncated = rowId >= 0 && rowId < truncatedSet.length() && truncatedSet.get(rowId);
             PrimaryKeyWithByteComparable entry;
@@ -1144,56 +1087,7 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
                 entryBytes = sortKey.remaining();
             }
 
-            if (!orderer.isAfterCursor(entry))
-                return;
-            if (afterEntry != null && groupComparator.compare(entry, afterEntry) <= 0)
-                return;
-            if (overflowCutoff != null && groupComparator.compare(entry, overflowCutoff) >= 0)
-                return;
-
-            if (!heap.isEmpty()
-                && (heap.size() >= windowSize || activeHeapBytes + entryBytes > MAX_GROUP_WINDOW_BYTES)
-                && groupComparator.compare(entry, heap.peek().entry) >= 0)
-            {
-                updateOverflowCutoff(entry);
-                return;
-            }
-            heap.add(new SizedEntry(entry, entryBytes));
-            activeHeapBytes += entryBytes;
-            while (heap.size() > 1 && (heap.size() > windowSize || activeHeapBytes > MAX_GROUP_WINDOW_BYTES))
-            {
-                SizedEntry evicted = heap.poll();
-                activeHeapBytes -= evicted.bytes;
-                updateOverflowCutoff(evicted.entry);
-            }
-        }
-
-        private void updateOverflowCutoff(PrimaryKeyWithByteComparable candidate)
-        {
-            if (overflowCutoff == null || groupComparator.compare(candidate, overflowCutoff) < 0)
-                overflowCutoff = candidate;
-        }
-
-        private void installGroupBatch(PriorityQueue<SizedEntry> heap, byte[] groupPrefix, boolean overflow)
-        {
-            int count = heap.size();
-            if (count == 0)
-            {
-                groupBatch = null;
-                groupBatchIdx = 0;
-                groupBatchLen = 0;
-                activeGroupPrefix = null;
-                activeGroupOverflow = false;
-                return;
-            }
-            PrimaryKeyWithByteComparable[] sorted = new PrimaryKeyWithByteComparable[count];
-            for (int i = count - 1; i >= 0; i--)
-                sorted[i] = heap.poll().entry;
-            groupBatch = sorted;
-            groupBatchIdx = 0;
-            groupBatchLen = count;
-            activeGroupPrefix = overflow ? groupPrefix : null;
-            activeGroupOverflow = overflow;
+            window.offer(entry, entryBytes);
         }
 
         @Nullable
@@ -1848,109 +1742,23 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
         if (!isOrderedWalkCheaper(keys.size(), limit))
             return super.orderResultsBy(sstableReader, queryContext, keys, orderer, limit);
 
-        Object rowIdSpace = primaryKeyMapFactory.rowIdSpace();
-        int ownSegmentCount = 0;
-        int foreignSourceCount = 0;
-        int nonSourceCount = 0;
-        if (rowIdSpace != null)
-        {
-            for (int i = 0; i < keys.size(); i++)
-            {
-                queryContext.checkpointPeriodically(i);
-                PrimaryKey key = keys.get(i);
-                if (key instanceof PrimaryKeyWithSource)
-                {
-                    PrimaryKeyWithSource pkws = (PrimaryKeyWithSource) key;
-                    if (pkws.hasRowIdsOf(rowIdSpace))
-                    {
-                        long row = pkws.getSourceRowId();
-                        if (row >= metadata.minSSTableRowId && row <= metadata.maxSSTableRowId)
-                            ownSegmentCount++;
-                    }
-                    else
-                    {
-                        foreignSourceCount++;
-                    }
-                }
-                else
-                {
-                    nonSourceCount++;
-                }
-            }
-            if (foreignSourceCount == 0 && nonSourceCount == 0 && ownSegmentCount == 0)
-                return CloseableIterator.emptyIterator();
-            // Keys from other SSTables are excluded from this small-list pre-check, bounding cross-SSTable partial updates to at most SMALL_CANDIDATE_KEYS_LIMIT cell reads.
-            if (keys.size() <= SMALL_CANDIDATE_KEYS_LIMIT && !isOrderedWalkCheaper(ownSegmentCount + nonSourceCount, limit))
-                return super.orderResultsBy(sstableReader, queryContext, keys, orderer, limit);
-        }
-
-        IntArrayList rowsOfSegment = new IntArrayList();
-        List<PrimaryKey> keysOfSegment = new ArrayList<>(rowIdSpace != null && foreignSourceCount == 0 && nonSourceCount == 0 ? ownSegmentCount : keys.size());
-        if (rowIdSpace != null && foreignSourceCount == 0 && nonSourceCount == 0)
-        {
-            for (int i = 0; i < keys.size(); i++)
-            {
-                queryContext.checkpointPeriodically(i);
-                PrimaryKeyWithSource pkws = (PrimaryKeyWithSource) keys.get(i);
-                long row = pkws.getSourceRowId();
-                if (row >= metadata.minSSTableRowId && row <= metadata.maxSSTableRowId)
-                {
-                    rowsOfSegment.addInt(metadata.toSegmentRowId(row));
-                    keysOfSegment.add(pkws);
-                }
-            }
-        }
-        else
-        {
-            try (PrimaryKeyMap primaryKeyMap = primaryKeyMapFactory.newPerSSTablePrimaryKeyMap())
-            {
-                for (int i = 0; i < keys.size(); i++)
-                {
-                    queryContext.checkpoint();
-                    PrimaryKey key = keys.get(i);
-                    long row = primaryKeyMap.exactRowIdOrInvertedCeiling(key);
-                    if (row >= metadata.minSSTableRowId && row <= metadata.maxSSTableRowId)
-                    {
-                        rowsOfSegment.addInt(metadata.toSegmentRowId(row));
-                        keysOfSegment.add(key);
-                    }
-                }
-            }
-        }
-        if (keysOfSegment.isEmpty())
+        SegmentCandidates candidates = SegmentCandidates.of(keys, primaryKeyMapFactory, metadata, queryContext, rows -> isOrderedWalkCheaper(rows, limit));
+        if (candidates == null)
+            return super.orderResultsBy(sstableReader, queryContext, keys, orderer, limit);
+        if (candidates.keys.isEmpty())
             return CloseableIterator.emptyIterator();
-        if (!isOrderedWalkCheaper(keysOfSegment.size(), limit))
-            return super.orderResultsBy(sstableReader, queryContext, keysOfSegment, orderer, limit);
+        if (!isOrderedWalkCheaper(candidates.keys.size(), limit))
+            return super.orderResultsBy(sstableReader, queryContext, candidates.keys, orderer, limit);
 
-        BitSet rows = new SparseFixedBitSet(1 + metadata.toSegmentRowId(metadata.maxSSTableRowId));
-        for (int i = 0; i < rowsOfSegment.size(); i++)
-            rows.set(rowsOfSegment.getInt(i));
-        long maxWalked = V10FilteredOrderIterator.maxWalkedPostings(keysOfSegment.size());
-        V10DictionaryReader.OrderedPostings walkIterator = null;
-        PrimaryKeyMap pkm = null;
-        try
-        {
-            walkIterator = reader.orderedPostings(null, true, null, true, null, orderer.isAscending(),
-                                                  queryContext, orderer.resumeTerm, resumeRow(orderer), rows, maxWalked);
-            pkm = primaryKeyMapFactory.newPerSSTablePrimaryKeyMap();
-            return new V10FilteredOrderIterator(indexContext,
-                                                pkm.getSSTableId(),
-                                                metadata.segmentRowIdOffset,
-                                                queryContext,
-                                                orderer,
-                                                keysOfSegment,
-                                                rowsOfSegment,
-                                                rows,
-                                                pkm,
-                                                walkIterator,
-                                                remainingKeys -> super.orderResultsBy(sstableReader, queryContext, remainingKeys, orderer, limit));
-        }
-        catch (Throwable t)
-        {
-            FileUtils.closeQuietly(walkIterator);
-            FileUtils.closeQuietly(pkm);
-            throw t;
-        }
+        return V10FilteredOrderIterator.open(indexContext,
+                                             metadata,
+                                             primaryKeyMapFactory,
+                                             reader,
+                                             queryContext,
+                                             orderer,
+                                             resumeRow(orderer),
+                                             candidates,
+                                             remainingKeys -> super.orderResultsBy(sstableReader, queryContext, remainingKeys, orderer, limit));
     }
 
     private boolean isOrderedWalkCheaper(int rows, int limit)

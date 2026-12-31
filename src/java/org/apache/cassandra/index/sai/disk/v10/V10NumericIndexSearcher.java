@@ -28,7 +28,6 @@ import java.util.function.LongPredicate;
 
 import com.google.common.base.MoreObjects;
 import io.netty.util.concurrent.FastThreadLocal;
-import org.agrona.collections.IntArrayList;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -49,8 +48,6 @@ import org.apache.cassandra.index.sai.disk.v1.PerIndexFiles;
 import org.apache.cassandra.index.sai.disk.v1.SegmentMetadata;
 import org.apache.cassandra.index.sai.disk.v10.dict.V10DictionaryReader;
 import org.apache.cassandra.index.sai.disk.v10.dict.V10SegmentMeta;
-import org.apache.cassandra.index.sai.disk.v10.postings.V10PostingsWriter;
-import org.apache.cassandra.index.sai.disk.v2.PrimaryKeyWithSource;
 import org.apache.cassandra.index.sai.geo.GeoCover;
 import org.apache.cassandra.index.sai.geo.GeoKeyRanges;
 import org.apache.cassandra.index.sai.geo.GeoPredicate;
@@ -64,15 +61,12 @@ import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithSortKey;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
-import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.Clock;
 import org.apache.cassandra.utils.CloseableIterator;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.bytecomparable.ByteSource;
-import org.apache.lucene.util.BitSet;
-import org.apache.lucene.util.SparseFixedBitSet;
 
 /**
  * Executes 1D numeric {@link Expression} and {@link Orderer} queries against a SAI format JA
@@ -92,7 +86,6 @@ public final class V10NumericIndexSearcher extends IndexSearcher implements V10C
 
     // small key ranges are counted for an estimate as long as their blocks don't have more bytes together
     private static final int MAX_COUNTED_BYTES = 16 * V10DictionaryReader.BlockPositions.SMALL_KEY_RANGE_BYTES;
-    private static final int SMALL_CANDIDATE_KEYS_LIMIT = 4 * V10PostingsWriter.BP128_SIZE;
 
     private final SSTableReader sstable;
     private final V10DictionaryReader reader;
@@ -425,125 +418,32 @@ public final class V10NumericIndexSearcher extends IndexSearcher implements V10C
         if (!orderer.isGeo() && !isOrderedWalkCheaper(keys.size(), limit))
             return super.orderResultsBy(sstable, context, keys, orderer, limit);
 
-        Object rowIdSpace = primaryKeyMapFactory.rowIdSpace();
-        int ownSegmentCount = 0;
-        int foreignSourceCount = 0;
-        int nonSourceCount = 0;
-        if (rowIdSpace != null)
-        {
-            for (int i = 0; i < keys.size(); i++)
-            {
-                context.checkpointPeriodically(i);
-                PrimaryKey key = keys.get(i);
-                if (key instanceof PrimaryKeyWithSource)
-                {
-                    PrimaryKeyWithSource pkws = (PrimaryKeyWithSource) key;
-                    if (pkws.hasRowIdsOf(rowIdSpace))
-                    {
-                        long row = pkws.getSourceRowId();
-                        if (row >= metadata.minSSTableRowId && row <= metadata.maxSSTableRowId)
-                            ownSegmentCount++;
-                    }
-                    else
-                    {
-                        foreignSourceCount++;
-                    }
-                }
-                else
-                {
-                    nonSourceCount++;
-                }
-            }
-            if (foreignSourceCount == 0 && nonSourceCount == 0 && ownSegmentCount == 0)
-                return CloseableIterator.emptyIterator();
-            // Keys from other SSTables are excluded from this small-list pre-check, bounding cross-SSTable partial updates to at most SMALL_CANDIDATE_KEYS_LIMIT cell reads.
-            if (!orderer.isGeo() && keys.size() <= SMALL_CANDIDATE_KEYS_LIMIT && !isOrderedWalkCheaper(ownSegmentCount + nonSourceCount, limit))
-                return super.orderResultsBy(sstable, context, keys, orderer, limit);
-        }
-
-        IntArrayList rowsOfSegment = new IntArrayList();
-        List<PrimaryKey> keysOfSegment = new ArrayList<>(rowIdSpace != null && foreignSourceCount == 0 && nonSourceCount == 0 ? ownSegmentCount : keys.size());
-        if (rowIdSpace != null && foreignSourceCount == 0 && nonSourceCount == 0)
-        {
-            for (int i = 0; i < keys.size(); i++)
-            {
-                context.checkpointPeriodically(i);
-                PrimaryKeyWithSource pkws = (PrimaryKeyWithSource) keys.get(i);
-                long row = pkws.getSourceRowId();
-                if (row >= metadata.minSSTableRowId && row <= metadata.maxSSTableRowId)
-                {
-                    rowsOfSegment.addInt(metadata.toSegmentRowId(row));
-                    keysOfSegment.add(pkws);
-                }
-            }
-        }
-        else
-        {
-            try (PrimaryKeyMap primaryKeyMap = primaryKeyMapFactory.newPerSSTablePrimaryKeyMap())
-            {
-                for (int i = 0; i < keys.size(); i++)
-                {
-                    context.checkpoint();
-                    PrimaryKey key = keys.get(i);
-                    long row = primaryKeyMap.exactRowIdOrInvertedCeiling(key);
-                    if (row >= metadata.minSSTableRowId && row <= metadata.maxSSTableRowId)
-                    {
-                        rowsOfSegment.addInt(metadata.toSegmentRowId(row));
-                        keysOfSegment.add(key);
-                    }
-                }
-            }
-        }
-        if (keysOfSegment.isEmpty())
+        SegmentCandidates candidates = SegmentCandidates.of(keys, primaryKeyMapFactory, metadata, context, orderer.isGeo() ? null : rows -> isOrderedWalkCheaper(rows, limit));
+        if (candidates == null)
+            return super.orderResultsBy(sstable, context, keys, orderer, limit);
+        if (candidates.keys.isEmpty())
             return CloseableIterator.emptyIterator();
 
         if (orderer.isGeo())
         {
-            if (!isNearestCheaper(keysOfSegment.size(), limit))
-                return super.orderResultsBy(sstable, context, keysOfSegment, orderer, limit);
+            if (!isNearestCheaper(candidates.keys.size(), limit))
+                return super.orderResultsBy(sstable, context, candidates.keys, orderer, limit);
 
-            BitSet rows = toSegmentBitSet(rowsOfSegment);
-            return toMetaSortedIterator(reader.nearest(orderer.geoOrder(), null, rows, new SegmentRows(null), context), context);
+            return toMetaSortedIterator(reader.nearest(orderer.geoOrder(), null, candidates.toBitSet(), new SegmentRows(null), context), context);
         }
 
-        if (!isOrderedWalkCheaper(keysOfSegment.size(), limit))
-            return super.orderResultsBy(sstable, context, keysOfSegment, orderer, limit);
+        if (!isOrderedWalkCheaper(candidates.keys.size(), limit))
+            return super.orderResultsBy(sstable, context, candidates.keys, orderer, limit);
 
-        BitSet rows = toSegmentBitSet(rowsOfSegment);
-        long maxWalked = V10FilteredOrderIterator.maxWalkedPostings(keysOfSegment.size());
-        V10DictionaryReader.OrderedPostings walkIterator = null;
-        PrimaryKeyMap pkm = null;
-        try
-        {
-            walkIterator = reader.orderedPostings(null, true, null, true, null, orderer.isAscending(),
-                                                  context, orderer.resumeTerm, resumeRow(orderer), rows, maxWalked);
-            pkm = primaryKeyMapFactory.newPerSSTablePrimaryKeyMap();
-            return new V10FilteredOrderIterator(indexContext,
-                                                pkm.getSSTableId(),
-                                                metadata.segmentRowIdOffset,
-                                                context,
-                                                orderer,
-                                                keysOfSegment,
-                                                rowsOfSegment,
-                                                rows,
-                                                pkm,
-                                                walkIterator,
-                                                remainingKeys -> super.orderResultsBy(sstable, context, remainingKeys, orderer, limit));
-        }
-        catch (Throwable t)
-        {
-            FileUtils.closeQuietly(walkIterator);
-            FileUtils.closeQuietly(pkm);
-            throw t;
-        }
-    }
-
-    private BitSet toSegmentBitSet(IntArrayList rowsOfSegment)
-    {
-        BitSet rows = new SparseFixedBitSet(1 + metadata.toSegmentRowId(metadata.maxSSTableRowId));
-        for (int i = 0; i < rowsOfSegment.size(); i++)
-            rows.set(rowsOfSegment.getInt(i));
-        return rows;
+        return V10FilteredOrderIterator.open(indexContext,
+                                             metadata,
+                                             primaryKeyMapFactory,
+                                             reader,
+                                             context,
+                                             orderer,
+                                             resumeRow(orderer),
+                                             candidates,
+                                             remainingKeys -> super.orderResultsBy(sstable, context, remainingKeys, orderer, limit));
     }
 
     private boolean isNearestCheaper(int rows, int limit)
