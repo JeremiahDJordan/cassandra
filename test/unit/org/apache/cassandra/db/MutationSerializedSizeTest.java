@@ -31,6 +31,7 @@ import org.apache.cassandra.utils.FBUtilities;
 
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_20;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_22;
+import static org.apache.cassandra.net.MessagingService.VERSION_DS_23;
 import static org.junit.Assert.assertEquals;
 
 /**
@@ -42,7 +43,10 @@ public class MutationSerializedSizeTest extends CQLTester
     private static final int[][] RECEIVED_AND_SENT_VERSIONS = { { VERSION_DS_20, VERSION_DS_20 },
                                                                 { VERSION_DS_20, VERSION_DS_22 },
                                                                 { VERSION_DS_22, VERSION_DS_20 },
-                                                                { VERSION_DS_22, VERSION_DS_22 } };
+                                                                { VERSION_DS_22, VERSION_DS_22 },
+                                                                { VERSION_DS_20, VERSION_DS_23 },
+                                                                { VERSION_DS_23, VERSION_DS_20 },
+                                                                { VERSION_DS_23, VERSION_DS_23 } };
 
     @Test
     public void testCounterUpdate() throws IOException

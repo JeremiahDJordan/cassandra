@@ -270,7 +270,9 @@ public class HintsDescriptorTest
             MessagingService.VERSION_DS_10,
             MessagingService.VERSION_DS_11,
             MessagingService.VERSION_DS_12,
-            MessagingService.VERSION_DS_20
+            MessagingService.VERSION_DS_20,
+            MessagingService.VERSION_DS_22,
+            MessagingService.VERSION_DS_23
         };
 
         for (int msgVersion : messagingVersions)
@@ -282,6 +284,8 @@ public class HintsDescriptorTest
             assertThat(roundTripped).as("Messaging version for hints version derived from " + msgVersion)
                                     .isGreaterThan(0);
         }
+        for (int version : new int[]{ MessagingService.VERSION_DS_22, MessagingService.VERSION_DS_23 })
+            assertThat(HintsDescriptor.hintsVersionFromMessagingVersion(version)).isEqualTo(HintsDescriptor.hintsVersionFromMessagingVersion(MessagingService.VERSION_DS_20));
     }
 
     @Test
