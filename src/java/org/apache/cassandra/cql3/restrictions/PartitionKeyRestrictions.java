@@ -180,9 +180,12 @@ final class PartitionKeyRestrictions extends RestrictionSetWrapper
         if (needFiltering())
             return new org.apache.cassandra.dht.Range<>(partitioner.getMinimumToken().minKeyBound(), partitioner.getMinimumToken().maxKeyBound());
 
-        // the request is for an index query for a single partition
-        ByteBuffer partitionKey = nonTokenRestrictionValues(options, null).get(0);
-        PartitionPosition position = PartitionPosition.ForKey.get(partitionKey, partitioner);
+        // the request is for an index query for a single partition, which a token restriction can exclude
+        List<ByteBuffer> partitionKeys = values(partitioner, options, null);
+        if (partitionKeys.isEmpty())
+            return null;
+
+        PartitionPosition position = PartitionPosition.ForKey.get(partitionKeys.get(0), partitioner);
         return new Bounds<>(position, position);
     }
 

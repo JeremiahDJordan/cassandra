@@ -376,6 +376,40 @@ public class StrictFilteringTest extends TestBaseImpl
         assertRows(CLUSTER.coordinator(1).execute(select, ConsistencyLevel.ALL), row(0, 1, Set.of(1, 2)));
     }
 
+    @Test
+    public void testTokenRestrictionWithFullPartitionKey()
+    {
+        CLUSTER.schemaChange(withKeyspace("CREATE TABLE %s.token_single (k int PRIMARY KEY, a int, b int)"));
+        CLUSTER.schemaChange(withKeyspace("CREATE TABLE %s.token_composite (k1 int, k2 int, a int, b int, PRIMARY KEY ((k1, k2)))"));
+        for (String table : new String[]{ "token_single", "token_composite" })
+        {
+            CLUSTER.schemaChange(withKeyspace("CREATE INDEX ON %s." + table + "(a) USING 'sai'"));
+            CLUSTER.schemaChange(withKeyspace("CREATE INDEX ON %s." + table + "(b) USING 'sai'"));
+        }
+        SAIUtil.waitForIndexQueryable(CLUSTER, KEYSPACE);
+
+        CLUSTER.coordinator(1).execute(withKeyspace("INSERT INTO %s.token_single(k, a, b) VALUES (0, 1, 2)"), ConsistencyLevel.ALL);
+        CLUSTER.coordinator(1).execute(withKeyspace("INSERT INTO %s.token_composite(k1, k2, a, b) VALUES (0, 0, 1, 2)"), ConsistencyLevel.ALL);
+
+        assertTokenRestrictions("SELECT a FROM %s.token_single WHERE k = 0 AND token(k) ", "token(0)", "token(1)");
+        assertTokenRestrictions("SELECT a FROM %s.token_composite WHERE k1 = 0 AND k2 = 0 AND token(k1, k2) ", "token(0, 0)", "token(0, 1)");
+    }
+
+    private static void assertTokenRestrictions(String select, String token, String otherToken)
+    {
+        for (ConsistencyLevel cl : new ConsistencyLevel[]{ ConsistencyLevel.ONE, ConsistencyLevel.QUORUM })
+        {
+            for (String filter : new String[]{ " AND a = 1", " AND a = 1 AND b = 2" })
+            {
+                for (String matching : new String[]{ "= " + token, ">= " + token, "<= " + token })
+                    assertRows(CLUSTER.coordinator(1).execute(withKeyspace(select + matching + filter), cl), row(1));
+
+                for (String notMatching : new String[]{ "> " + token, "< " + token, "= " + otherToken })
+                    assertRows(CLUSTER.coordinator(1).execute(withKeyspace(select + notMatching + filter), cl));
+            }
+        }
+    }
+
     @AfterClass
     public static void shutDownCluster()
     {
