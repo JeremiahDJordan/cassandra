@@ -177,9 +177,10 @@ public class StringPatternTest
     @Test
     public void testPatternsThatAreRefused()
     {
-        for (String pattern : new String[]{ "", "%", "%%" })
+        for (String pattern : new String[]{ "%", "%%" })
             assertRefused(() -> StringPattern.like(pattern, null), "a character other than %");
-        assertRefused(() -> StringPattern.like("", "%"), "a character other than %");
+        for (String escape : new String[]{ null, "%" })
+            assertRefused(() -> StringPattern.like("", escape), "The pattern is empty");
         for (String pattern : new String[]{ "abc!", "a!bc", "a!" })
             assertRefused(() -> StringPattern.like(pattern, "!"), "must be before");
         assertRefused(() -> StringPattern.like("abc", ""), "must be one character");

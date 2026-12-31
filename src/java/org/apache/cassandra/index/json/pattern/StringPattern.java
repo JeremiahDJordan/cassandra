@@ -163,7 +163,9 @@ public final class StringPattern
             throw new IllegalArgumentException("The pattern has more than " + MAX_CHARACTERS + " characters");
         if (escape != null && escape.codePointCount(0, escape.length()) != 1)
             throw new IllegalArgumentException("The escape must be one character");
-        if (pattern.isEmpty() || !"%".equals(escape) && CharMatcher.is('%').matchesAllOf(pattern))
+        if (pattern.isEmpty())
+            throw new IllegalArgumentException("The pattern is empty");
+        if (!"%".equals(escape) && CharMatcher.is('%').matchesAllOf(pattern))
             throw new IllegalArgumentException("The pattern must have a character other than %");
         return internalForm(pattern, escape == null ? -1 : escape.codePointAt(0));
     }

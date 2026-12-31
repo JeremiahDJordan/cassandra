@@ -98,7 +98,7 @@ public class TextOperandsTest
         assertThat(query.words().get(0).pattern().matches("metadata1%")).isTrue();
         assertThat(query.words().get(0).pattern().matches("data12")).isFalse();
 
-        assertInvalid("{\"filter\": {\"title\": {\"$match\": {\"like\": \"\"}}}}", "a character other than %");
+        assertInvalid("{\"filter\": {\"title\": {\"$match\": {\"like\": \"\"}}}}", "The pattern is empty");
         assertInvalid("{\"filter\": {\"title\": {\"$match\": {\"like\": 1}}}}", "Not a string");
         assertInvalid("{\"filter\": {\"title\": {\"$match\": {\"like\": \"a\", \"escape\": \"\"}}}}", "one character");
         assertInvalid("{\"filter\": {\"title\": {\"$match\": {\"like\": \"%\", \"escape\": \"ab\"}}}}", "one character");

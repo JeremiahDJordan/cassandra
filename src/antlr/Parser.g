@@ -328,6 +328,7 @@ facet[List<Facet.Raw> facets]
     }
     : ( (K_QUERIES '(')=> K_QUERIES '(' facetQuery[queries] ( ',' facetQuery[queries] )* ')' { f = queries; }
       | c=cident
+        ( documentStep { addRecognitionError("FACET takes whole columns. Elements, fields and paths of them can only be used in WHERE and ORDER BY"); } )*
         ( K_RANGES '(' facetRange[ranges] ( ',' facetRange[ranges] )* ')' { f = new RangeFacet.Raw(c, ranges); }
         | ( K_TOP n=intValue { top = n; } )? { f = new FieldFacet.Raw(c, top); }
         )

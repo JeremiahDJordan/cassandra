@@ -117,6 +117,8 @@ public class DataApiParserTest
         reject("{'filter':{'a&b':1}}", "filter.a&b");
         reject("{'filter':{'a..b':1}}", "filter.a..b");
         reject("{'filter':{'a.$b':1}}", "filter.a.$b");
+        filter("'cost$':1", "'cost$':{'$eq':1}");
+        reject("{'filter':{'a':{'$not':{'$gt':1}}}}", "$not goes around a condition");
         reject("{'filter':{'a':1,'a':2}}", "Duplicate member");
         reject("{'filter':{'a':{'$eq':[{'n':18014398509481985.1}]}}}", "filter.a.$eq.0.n");
         reject("{'filter':{'a':{'$eq':{'$gt':1}}}}", "filter.a.$eq.$gt");

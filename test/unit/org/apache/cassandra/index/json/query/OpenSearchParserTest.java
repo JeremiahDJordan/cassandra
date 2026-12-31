@@ -155,6 +155,7 @@ public class OpenSearchParserTest
         reject("{'query':{'term':{'a':{'value':{'x':1}}}}}", "scalar");
         reject("{'query':{'term':{'a':18014398509481985.1}}}", "digits");
         reject("{'query':{'term':{'a.$b':1}}}", "at query.term.a.$b");
+        clause("'term':{'cost$':1}", "'cost$':{'$eq':1}");
         reject("{'query':{'bool':{'must':{'bool':{'must':{'match':{'title':'a'}}}}}}}", "Move it to filter");
         reject("{'query':{'bool':{'should':[{'match':{'title':'a'}},{'term':{'n':1}}]}}}", "Move it to filter");
         String alternatives = "'bool':{'should':[{'term':{'n':1}},{'term':{'n':2}}]}";

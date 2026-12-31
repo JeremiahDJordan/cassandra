@@ -553,7 +553,7 @@ public class JsonIndexTest extends JsonIndexTester
         createTableWithIndex();
         execute("INSERT INTO %s (id, doc, note) VALUES ('a', '{\"price\": 1}', 'x')");
         String expression = "expr(" + index + ", '{\"filter\": {\"price\": 1}}')";
-        String another = "can't have another restriction beside the expression";
+        String another = "can only restrict the full partition key";
         assertRefused(expression + " AND note = 'x' ALLOW FILTERING", another);
         assertThat(executeNet("SELECT id FROM %s WHERE " + expression + " AND id = 'a'").all()).hasSize(1);
         assertThat(executeNet("SELECT id FROM %s WHERE " + expression + " AND id = 'b'").all()).isEmpty();

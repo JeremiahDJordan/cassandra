@@ -82,7 +82,7 @@ final class DataApiParser extends SearchParser
                     throw error(key, "Use LIMIT, OFFSET and score() in CQL instead of options");
                 case "aggs":
                 case "aggregations":
-                    throw error(key, "Use FACET in CQL instead of " + key);
+                    throw error(key, key + " is not supported. FACET in CQL counts the values of columns");
                 case "pageState":
                     throw error(key, "Use the paging state of the CQL driver");
                 default:
@@ -182,6 +182,8 @@ final class DataApiParser extends SearchParser
                 if (!operator.equals("$all"))
                     return condition(path, operator.equals("$in") != negated ? "$in" : "$nin", argument);
                 break;
+            case "$not":
+                throw error(at, "$not goes around a condition with its field, as in {\"$not\": {\"price\": {\"$gt\": 20}}}");
             default:
                 throw unknown(at);
         }
@@ -196,7 +198,7 @@ final class DataApiParser extends SearchParser
         if (id && (value.isContainer() || value.kind() == Kind.NULL))
             throw error(at, "Expected a non-null partition key for _id");
         return SearchWriter.value(value, (path, item) -> {
-            if (!path.isRoot() && !path.isElement() && (path.segment().contains("$") || path.segment().isEmpty()))
+            if (!path.isRoot() && !path.isElement() && (path.segment().startsWith("$") || path.segment().isEmpty()))
                 throw error(place(at, path), "Invalid member name in a value");
             if (item.kind() == Kind.BINARY)
                 throw error(place(at, path), "$binary is not accepted in a filter");
@@ -219,8 +221,6 @@ final class DataApiParser extends SearchParser
     {
         if (name.startsWith("$"))
             throw unknown(at);
-        if (name.isEmpty() || name.contains("$"))
-            throw error(at, "Field names can't be empty or contain $");
         try
         {
             List<String> segments = EscapedPaths.split(name);

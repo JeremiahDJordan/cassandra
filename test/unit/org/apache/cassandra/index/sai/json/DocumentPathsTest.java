@@ -173,7 +173,10 @@ public class DocumentPathsTest extends JsonCQLTester
         String different = "doc.price != 40";
         assertThat(ids(String.join(" AND ", Collections.nCopies(64, different)))).containsExactlyInAnyOrder("walk", "night", "maps", "odd");
         assertInvalid(String.join(" AND ", Collections.nCopies(65, different)), "More than 64 conditions");
+        for (String filtering : List.of("", " ALLOW FILTERING"))
+            assertInvalid("doc.price = 1 AND votes = 2" + filtering, "can only restrict the full partition key");
         assertInvalid("doc.price = 1 OR votes = 2", "votes = 2 can't be in an OR or a NOT with a condition on a document path");
+        assertInvalid("id = 'walk' AND doc.price = 1 OR doc.price = 2", "id = 1 AND (doc.a = 1 OR doc.b = 2)");
         assertInvalid("doc.price = 1 OR expr(" + index + ", '{}')", "expr() can only be combined with other conditions by AND");
         assertInvalid("NOT (doc.price = 1 AND expr(" + index + ", '{}'))", "expr() can only be combined with other conditions by AND");
     }
@@ -266,7 +269,7 @@ public class DocumentPathsTest extends JsonCQLTester
         assertThat(ids("doc.edition = (map<text, int>) ?", java.util.Map.of("x", 1))).isEmpty();
         assertThat(ids("collection_count(doc.tags) = ?", 0)).containsExactly("maps");
         assertThat(ids("doc.title : ?", "maps")).containsExactly("maps");
-        assertInvalid("doc.price = ?", "as in doc.price = (text) ?");
+        assertInvalid("doc.price = ?", "as in (text) ? or (double) ?");
         assertInvalid("doc.tags IN ?", "as in doc.tags IN (list<text>) ?");
         assertThatThrownBy(() -> ids("doc.price = (int) ?", (Object) null)).hasMessageContaining("Invalid null value for doc.price");
         assertThatThrownBy(() -> ids("doc.price = (decimal) ?", new BigDecimal("1e2147483647"))).hasMessageContaining("more digits than");
@@ -334,6 +337,11 @@ public class DocumentPathsTest extends JsonCQLTester
     @Test
     public void testRefused() throws Throwable
     {
+        // of what is written, and not of its form for the index
+        for (String condition : List.of("doc.title TOKEN_LIKE ''", "doc.title REGEX '(?i)river'"))
+            assertThatThrownBy(() -> ids(condition)).as(condition).isInstanceOf(InvalidRequestException.class).hasMessageContaining(index).hasMessageNotContaining("$");
+        assertThatThrownBy(() -> execute("SELECT doc.title FROM %s")).hasMessageContaining("can only be used in WHERE and ORDER BY");
+        assertThatThrownBy(() -> execute("SELECT id FROM %s ORDER BY doc.title BM25 OF 'river'")).hasMessageContaining("needs a LIMIT of at most 1000 rows");
         assertInvalid("doc.\"_id\" = 'walk'", "Use a condition on the key column");
         assertInvalid("doc.\"$x\" = 1", "begins with $");
         assertInvalid("doc.tags[00] = 1", "Invalid place [00]");
@@ -355,6 +363,8 @@ public class DocumentPathsTest extends JsonCQLTester
         for (String condition : List.of("TOKEN_LIKE 'x%'", "TOKEN_REGEX 'x.*'", "TOKEN_FUZZY 'x'~1"))
             assertInvalid("expr(" + index + ", '{}') AND doc['title,summary'] " + condition, "at a path with a comma");
         assertInvalid("(doc.title, note.title) : 'river'", "documents of one column");
+        for (String statement : List.of("SELECT FACET(doc.author.name) FROM %s", "SELECT id FROM %s LIMIT 5 FACET BY doc.author.name"))
+            assertThatThrownBy(() -> execute(statement)).as(statement).hasMessageContaining("only be used in WHERE and ORDER BY");
         assertThatThrownBy(() -> execute("SELECT FACET(votes) FROM %s ORDER BY doc.price")).hasMessageContaining("ORDER BY is not supported with SELECT FACET");
         for (String condition : List.of("votes > 0 AND NOT (doc.price = 1)", "NOT (doc.price = 1)", "doc.title NOT LIKE 'a%%'", "doc.price = 1"))
             assertThatThrownBy(() -> execute("SELECT FACET(QUERIES(" + condition + ")) FROM %s")).as(condition).isInstanceOf(InvalidRequestException.class);
@@ -390,6 +400,8 @@ public class DocumentPathsTest extends JsonCQLTester
         assertInvalid("m['k'] LIKE 'a%%'", "relations are supported on map entries");
         assertInvalid("u.f = 'a'", "u.f is not supported in this place, as u is a regular column of the type");
         assertInvalid("c.f = 'a'", "c is a clustering column of the type text");
+        for (String place : List.of("m['k'].f", "u.f.g", "c.f"))
+            assertDoesNotNameDocuments("SELECT " + place + " FROM %s");
         // the same as two comparisons
         assertThat(ids("m['k'] BETWEEN 'a' AND 'c' ALLOW FILTERING")).containsExactly("a");
         assertThat(ids("m['k'] BETWEEN 'c' AND 'd' ALLOW FILTERING")).isEmpty();

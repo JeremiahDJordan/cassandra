@@ -844,7 +844,7 @@ public class JsonClusteringsTest extends JsonClusteringsTester
         assertRefused(select + " AND doc = 'd' AND chunk = 1" + filtering, "a restriction of the clustering columns");
         assertRefused(select + " AND doc IN ('d', 'e')" + filtering, "a restriction of the clustering columns");
         assertRefused(select + " AND doc > 'a'" + filtering, "a restriction of the clustering columns");
-        assertRefused(select + " AND note = 'x' ALLOW FILTERING", select.contains(" IN ") ? "with IN clause for the PRIMARY KEY" : "another restriction beside the expression");
+        assertRefused(select + " AND note = 'x' ALLOW FILTERING", select.contains(" IN ") ? "with IN clause for the PRIMARY KEY" : "can only restrict the full partition key");
         assertRefused(select + " OR doc = 'd' ALLOW FILTERING", "");
         assertRefused(select + " PER PARTITION LIMIT 1", "PER PARTITION LIMIT");
         assertRefused(select.replace("note", "tenant, bucket, doc, COUNT(*)") + " GROUP BY tenant, bucket, doc", "GROUP BY");
@@ -879,8 +879,8 @@ public class JsonClusteringsTest extends JsonClusteringsTester
         String partition = "tenant = 't' AND bucket = 0";
         for (String expression : new String[]{ BY_PRICE, PRICE_1, "{}" })
         {
-            assertRefused(select("tenant = 't'", expression) + " ALLOW FILTERING", "another restriction beside the expression");
-            assertRefused(select("bucket = 0", expression) + " ALLOW FILTERING", "another restriction beside the expression");
+            assertRefused(select("tenant = 't'", expression) + " ALLOW FILTERING", "can only restrict the full partition key");
+            assertRefused(select("bucket = 0", expression) + " ALLOW FILTERING", "can only restrict the full partition key");
             assertClausesRefused(select(partition, expression), "");
             assertClausesRefused(select("tenant = 't' AND bucket IN (0, 1)", expression), "");
             // CQL has its own message for these without it
@@ -983,7 +983,7 @@ public class JsonClusteringsTest extends JsonClusteringsTester
         execute("UPDATE %s SET s = 1 WHERE k = 1");
         String from = " FROM %s WHERE expr(" + index + ", '" + PRICE_1 + "')";
         assertRowsNet(executeNet("SELECT k, c, s" + from), row(1, 1, 1));
-        assertRefused("SELECT k, c" + from + " AND s = 1 ALLOW FILTERING", "another restriction beside the expression");
+        assertRefused("SELECT k, c" + from + " AND s = 1 ALLOW FILTERING", "can only restrict the full partition key");
         assertRefused("SELECT DISTINCT k, s" + from, "DISTINCT");
         assertRefused("SELECT k, s" + from + " PER PARTITION LIMIT 1", "PER PARTITION LIMIT");
         flush();

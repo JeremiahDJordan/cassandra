@@ -1181,6 +1181,9 @@ public class StatementRestrictions
 
     public void throwRequiresAllowFilteringError(TableMetadata table, ClientState state)
     {
+        // filtering doesn't make it possible either
+        if (documentSearch() != null)
+            throw invalidRequest(DocumentSearch.OTHER_RESTRICTION);
         if (hasIndexBasedOrdering())
             throw invalidRequest(StatementRestrictions.NON_CLUSTER_ORDERING_REQUIRES_ALL_RESTRICTED_NON_PARTITION_KEY_COLUMNS_INDEXED_MESSAGE);
 

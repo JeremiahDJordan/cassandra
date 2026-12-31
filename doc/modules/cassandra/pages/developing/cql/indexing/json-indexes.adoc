@@ -148,6 +148,7 @@ Numbers with more digits than a 64-bit integer or a `double` can hold are refuse
 `NaN` and infinite numbers are refused.
 
 Extended JSON `$date`, `$uuid`, and `$objectId` values are distinct types and do not equal strings.
+A `$date` takes whole milliseconds since 1970, as in `{"$date": 1762768800000}`. Text such as `2025-11-10T10:00:00Z` is refused there, and stays a string without `$date`.
 In CQL, write timestamps with a cast such as `(timestamp) 1700000000000`, and write UUIDs without quotes.
 
 A bind marker `?` needs a CQL type cast unless the operator implies `text`, `int`, or a geo type.
@@ -407,6 +408,8 @@ DROP INDEX books_en;
 
 Word operators (`:`, `TOKEN_LIKE`, `TOKEN_REGEX`, `TOKEN_RLIKE`, `TOKEN_FUZZY`) require the path to be in `text_paths`.
 Whole-string operators (`LIKE`, `NOT LIKE`, `REGEX`, `RLIKE`, `FUZZY`) work on any path and match strings and string arrays as written, never `$date`, `$uuid`, or `$objectId` values.
+The `:` operator reads double quotes and `~` in its text. For text that people type into a search box, use `BM25 OF` or OpenSearch's `match`, which read all of it as words.
+A phrase is analyzed like any other text. With the `english` analyzer, `'"in ten minutes"'` also finds `Ten Minutes in Paris`, as the analyzer drops `in`.
 Leading wildcards scan every word or value at the path unless `pattern_paths` accelerates a whole-string `LIKE` or `REGEX`.
 
 [cols="2,3,3,2",options="header"]

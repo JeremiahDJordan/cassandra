@@ -982,7 +982,7 @@ public class JsonIndexVectorTest extends JsonCQLTester
         {
             String statement = select.replace(" ORDER BY", " AND " + clause + " ORDER BY") + "5 ALLOW FILTERING";
             Object[] values = clause.contains("?") ? new Object[]{ filter, cqlVector(query), cqlVector(query) } : new Object[]{ filter, cqlVector(query) };
-            assertInvalidMessage(clause.contains("?") ? "embedding cannot be restricted by both BOUNDED_ANN" : "another restriction beside the expression", statement, values);
+            assertInvalidMessage(clause.contains("?") ? "embedding cannot be restricted by both BOUNDED_ANN" : "can only restrict the full partition key", statement, values);
         }
         dropIndex("DROP INDEX %s." + vectorIndex);
         assertInvalidMessage("requires the column to be indexed", select + 5, filter, cqlVector(query));

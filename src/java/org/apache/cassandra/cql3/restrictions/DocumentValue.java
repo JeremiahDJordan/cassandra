@@ -109,7 +109,7 @@ abstract class DocumentValue
         if (literal != null)
             return constant(literal);
         if (raw instanceof AbstractMarker.Raw)
-            throw new InvalidRequestException(String.format("The type of the value for %1$s is unknown, as a document can have any. Write it before the marker, as in %1$s = (text) ?", name));
+            throw new InvalidRequestException(String.format("The type of the value for %1$s is unknown, as a document can have any. Write it before the marker, as in (text) ? or (double) ?", name));
         AbstractType<?> type = raw.getExactTypeIfKnown(context.table.keyspace);
         if (type == null)
             throw new InvalidRequestException(String.format("The type of the value %s for %s is unknown. Write it before the value, as in (text) %1$s", raw.getText(), name));

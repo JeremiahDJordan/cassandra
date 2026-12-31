@@ -111,7 +111,7 @@ public final class DocumentValidator
         if (!name.startsWith("$"))
             return;
         if (object.size() == 1 && !path.isRoot() && SpecialNames.isExtendedValue(name))
-            throw InvalidJsonException.at(path.escaped(), "Invalid value for " + name);
+            throw InvalidJsonException.at(path.escaped(), "Invalid value for " + name + (name.equals(SpecialNames.DATE) ? ", which takes whole milliseconds since 1970 as in {\"$date\": 1762768800000}," : ""));
         throw InvalidJsonException.at(path.escaped(), "Member name that starts with $");
     }
 

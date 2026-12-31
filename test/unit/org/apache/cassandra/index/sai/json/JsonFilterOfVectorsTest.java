@@ -715,7 +715,7 @@ public class JsonFilterOfVectorsTest extends JsonCQLTester
         assertThat(result.metadata().stream().map(column -> column.name.toString()).collect(Collectors.toList())).containsExactlyInAnyOrder("id", "doc", "embedding", "note");
 
         assertInvalidMessage("The query has two orders", select(5), "{\"sort\": {\"kind\": 1}}", vector);
-        assertInvalidMessage("another restriction beside the expression", select(5).replace(" ORDER BY", " AND note = 'n' ORDER BY"), "{}", vector);
+        assertInvalidMessage("can only restrict the full partition key", select(5).replace(" ORDER BY", " AND note = 'n' ORDER BY"), "{}", vector);
         assertInvalidMessage("can only have ORDER BY with ANN OF a vector", "SELECT id FROM %s WHERE expr(" + index + ", ?) ORDER BY note LIMIT 5", "{}");
         assertThatThrownBy(() -> execute(select(5), "{\"filter\": 1}", vector)).isInstanceOf(InvalidRequestException.class);
         assertThat(execute(select(5), "{\"filter\": {\"kind\": 2}}", vector)).isEmpty();

@@ -111,7 +111,7 @@ final class OpenSearchParser extends SearchParser
                     throw error(key, "Select the columns in CQL instead of using _source");
                 case "aggs":
                 case "aggregations":
-                    throw error(key, "Use FACET in CQL instead of " + key);
+                    throw error(key, key + " is not supported. FACET in CQL counts the values of columns");
                 case "track_total_hits":
                     throw error(key, "Use count(*) in CQL instead of track_total_hits");
                 default:
@@ -277,8 +277,6 @@ final class OpenSearchParser extends SearchParser
 
     private Field field(String name, String at)
     {
-        if (name.contains("$"))
-            throw error(at, "Field names can't contain $");
         if (name.equals("_id") || name.startsWith("_id."))
             throw error(at, "Use ids for the key");
         List<String> names = Arrays.asList(name.split("\\.", -1));

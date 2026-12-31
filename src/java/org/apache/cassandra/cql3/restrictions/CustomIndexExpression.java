@@ -108,6 +108,15 @@ public class CustomIndexExpression implements ExternalRestriction
         IndexMetadata index = target.getIndexMetadata();
         ByteBuffer translated = SearchParser.translate(input, target.textPaths(), () -> VectorColumn.target(table, index.options.get(AbstractJsonIndex.VECTOR_COLUMN_OPTION)),
                                                        filter.documentLimit(), filter.countsDocuments(), conditions, count, order, isFilterOfOrdering);
+        addTranslated(filter, table, index, translated);
+        return true;
+    }
+
+    /**
+     * An error of the index would name operators and places that the client hasn't written.
+     */
+    static void addTranslated(RowFilter.Builder filter, TableMetadata table, IndexMetadata index, ByteBuffer translated)
+    {
         try
         {
             filter.addCustomIndexExpression(table, index, translated);
@@ -120,7 +129,6 @@ public class CustomIndexExpression implements ExternalRestriction
                 message = message.substring(0, position);
             throw new InvalidRequestException("Can't search with the index " + index.name + ". " + (message.contains("$") ? "Invalid query or sort" : message));
         }
-        return true;
     }
 
     @Override

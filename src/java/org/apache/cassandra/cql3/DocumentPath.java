@@ -98,7 +98,7 @@ public final class DocumentPath
     /**
      * @return whether an index of documents is possible on the column
      */
-    static boolean canHaveDocuments(ColumnMetadata column)
+    public static boolean canHaveDocuments(ColumnMetadata column)
     {
         return column.isRegular() && column.type.unwrap() instanceof UTF8Type;
     }

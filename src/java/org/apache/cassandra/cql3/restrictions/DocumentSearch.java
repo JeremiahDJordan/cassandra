@@ -83,6 +83,8 @@ import static org.apache.cassandra.cql3.statements.RequestValidations.invalidReq
  */
 public final class DocumentSearch extends CustomIndexExpression
 {
+    public static final String OTHER_RESTRICTION = "Beside the conditions on documents a query on a JSON index can only restrict the full partition key or its token, also with ALLOW FILTERING";
+
     private static final int MAX_NUMBER_LENGTH = 1000;
     private static final Pattern PHRASE = Pattern.compile("\\s*\"([^\"]*)\"(?:~([0-9]{1,9}))?\\s*", Pattern.DOTALL);
 
@@ -270,7 +272,7 @@ public final class DocumentSearch extends CustomIndexExpression
         {
             checkTrue(element.expressions().isEmpty(), "expr() can only be combined with other conditions by AND, and not be in an OR or a NOT");
             for (Relation relation : element.relations())
-                checkTrue(isOnDocument(relation, table), "%s can't be in an OR or a NOT with a condition on a document path, as different indexes have them", relation);
+                checkTrue(isOnDocument(relation, table), "%s can't be in an OR or a NOT with a condition on a document path. A condition on the partition key can stand beside them, as in id = 1 AND (doc.a = 1 OR doc.b = 2)", relation);
         }
     }
 
@@ -879,7 +881,7 @@ public final class DocumentSearch extends CustomIndexExpression
         List<String> written = writeAll(prepared, options);
         String sort = order == null ? null : order.write(options, filter.bm25OptionsOfDocuments());
         if (expression == null)
-            filter.addCustomIndexExpression(table, index, SearchWriter.expression(written.isEmpty() ? null : SearchWriter.and(written), sort));
+            addTranslated(filter, table, index, SearchWriter.expression(written.isEmpty() ? null : SearchWriter.and(written), sort));
         else
         {
             ByteBuffer value = expression.bindAndGet(options);

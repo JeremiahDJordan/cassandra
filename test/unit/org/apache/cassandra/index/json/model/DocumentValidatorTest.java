@@ -284,7 +284,8 @@ public class DocumentValidatorTest
     @Test
     public void testInvalidExtendedValues()
     {
-        reject("{\"a\":{\"$date\":1.5}}", "Invalid value for $date at path 'a'");
+        reject("{\"a\":{\"$date\":1.5}}", "whole milliseconds since 1970 as in {\"$date\": 1762768800000}, at path 'a'");
+        reject("{\"a\":{\"$date\":\"2025-11-10T10:00:00Z\"}}", "whole milliseconds since 1970");
         reject("{\"a\":{\"$date\":{\"$date\":5}}}", "Invalid value for $date");
         reject("{\"a\":[{\"$uuid\":\"x\"}]}", "Invalid value for $uuid at path 'a.0'");
         reject("{\"a\":{\"$objectId\":\"x\"}}", "Invalid value for $objectId");

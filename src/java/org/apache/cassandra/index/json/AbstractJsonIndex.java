@@ -37,6 +37,7 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.cql3.Ordering;
+import org.apache.cassandra.cql3.restrictions.DocumentSearch;
 import org.apache.cassandra.cql3.statements.schema.IndexTarget;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.ConsistencyLevel;
@@ -590,7 +591,7 @@ public abstract class AbstractJsonIndex implements Index
     {
         // rows are found by their documents alone: another replica could have the other column that makes a row match
         if (command.rowFilter().root.size() > (command.rowFilter().hasANN() ? 2 : 1))
-            throw new InvalidRequestException("A query on a JSON index can't have another restriction beside the expression");
+            throw new InvalidRequestException(DocumentSearch.OTHER_RESTRICTION);
         if (command.metadata().comparator.size() > 0)
             validateClauses(command);
     }
