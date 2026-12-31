@@ -17,6 +17,7 @@
 package org.apache.cassandra.db;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Random;
@@ -82,6 +83,37 @@ public class ReplicatedRangesTest
         assertThatThrownBy(() -> new ReplicatedRanges().add(new Range<>(high, low))).isInstanceOf(IllegalArgumentException.class);
     }
 
+    @Test
+    public void testIntersects()
+    {
+        // (20, 40] and the end of the ring from 80 on with its start up to 10
+        ReplicatedRanges ranges = new ReplicatedRanges();
+        ranges.add(new Range<>(Murmur3Partitioner.MINIMUM.minKeyBound(), bound(10)));
+        ranges.add(new Range<>(bound(20), bound(40)));
+        ranges.add(new Range<>(bound(80), Murmur3Partitioner.MINIMUM.minKeyBound()));
+
+        assertIntersects(ranges, true, new long[][]{ { 5, 5 }, { 10, 10 }, { 10, 15 }, { 15, 21 }, { 20, 21 }, { 40, 40 }, { 40, 50 }, { 15, 60 },
+                                                     { 50, 81 }, { 81, 81 }, { Long.MIN_VALUE + 1, 5 }, { 90, Long.MAX_VALUE }, { Long.MIN_VALUE + 1, Long.MAX_VALUE } });
+        // the start of a range isn't in it
+        assertIntersects(ranges, false, new long[][]{ { 11, 11 }, { 11, 20 }, { 20, 20 }, { 41, 80 }, { 80, 80 } });
+
+        ReplicatedRanges all = new ReplicatedRanges();
+        all.add(new Range<>(Murmur3Partitioner.MINIMUM.minKeyBound(), Murmur3Partitioner.MINIMUM.minKeyBound()));
+        assertIntersects(all, true, new long[][]{ { 5, 5 }, { Long.MIN_VALUE + 1, Long.MIN_VALUE + 1 }, { Long.MAX_VALUE, Long.MAX_VALUE }, { -100, 100 } });
+        assertIntersects(new ReplicatedRanges(), false, new long[][]{ { 5, 5 }, { -100, 100 } });
+    }
+
+    private static PartitionPosition bound(long token)
+    {
+        return new Murmur3Partitioner.LongToken(token).maxKeyBound();
+    }
+
+    private static void assertIntersects(ReplicatedRanges ranges, boolean isExpected, long[][] tokens)
+    {
+        for (long[] pair : tokens)
+            assertThat(ranges.intersects(new Murmur3Partitioner.LongToken(pair[0]), new Murmur3Partitioner.LongToken(pair[1]))).as(pair[0] + " to " + pair[1]).isEqualTo(isExpected);
+    }
+
     /**
      * Checks what a node knows of its ranges, for a query of the whole ring and for others that start or end in
      * the middle of a range.
@@ -94,7 +126,12 @@ public class ReplicatedRangesTest
         while (ring.size() < NODES * tokensPerNode)
             ring.add(partitioner.getRandomToken(random));
         List<Token> tokens = new ArrayList<>(ring);
-        int[] owners = random.ints(tokens.size(), 0, NODES).toArray();
+        // each node has the same number of tokens
+        List<Integer> nodes = new ArrayList<>();
+        for (int i = 0; i < tokens.size(); i++)
+            nodes.add(i % NODES);
+        Collections.shuffle(nodes, random);
+        int[] owners = nodes.stream().mapToInt(Integer::intValue).toArray();
         PartitionPosition minimum = partitioner.getMinimumToken().minKeyBound();
         PartitionPosition first = new BufferDecoratedKey(partitioner.getRandomToken(random), ByteBufferUtil.bytes(1));
         PartitionPosition last = new BufferDecoratedKey(partitioner.getRandomToken(random), ByteBufferUtil.bytes(1));
@@ -143,8 +180,26 @@ public class ReplicatedRangesTest
                 if ((start.isMinimum() || key.compareTo(start) > 0) && (end.isMinimum() || key.compareTo(end) <= 0))
                     assertThat(received.contains(token)).as(token.toString()).isEqualTo(replicated.stream().anyMatch(range -> range.contains(key)));
             }
+            for (int i = 0; i < 2000; i++)
+            {
+                int from = random.nextInt(tokens.size());
+                Token low = i % 2 == 0 ? tokens.get(from) : partitioner.getRandomToken(random);
+                Token high = i % 3 == 0 ? low : tokens.get(Math.min(tokens.size() - 1, from + random.nextInt(3)));
+                if (low.compareTo(high) > 0)
+                    continue;
+                boolean isExpected = replicated.stream().anyMatch(range -> (range.right.isMinimum() || tokenOrder(range.right, low) >= 0)
+                                                                           && (range.left.isMinimum() || tokenOrder(range.left, high) < 0));
+                // a query that starts or ends in a range is treated as if it had all of it
+                if (start.isMinimum() && end.isMinimum())
+                    assertThat(received.intersects(low, high)).as(low + " to " + high).isEqualTo(isExpected);
+            }
         }
         return size;
+    }
+
+    private static int tokenOrder(PartitionPosition position, Token token)
+    {
+        return position.getToken().compareTo(token);
     }
 
     /**
