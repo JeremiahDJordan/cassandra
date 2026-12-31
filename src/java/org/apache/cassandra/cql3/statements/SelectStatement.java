@@ -60,6 +60,7 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLStatement;
 import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.cql3.ColumnSpecification;
+import org.apache.cassandra.cql3.CqlBuilder;
 import org.apache.cassandra.cql3.PageSize;
 import org.apache.cassandra.cql3.QualifiedName;
 import org.apache.cassandra.cql3.QueryOptions;
@@ -2410,7 +2411,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
 
     private String loggableTokens(QueryOptions options, ClientState state)
     {
-        if (restrictions.isKeyRange() || restrictions.usesSecondaryIndexing())
+        if (restrictions.isKeyRange())
         {
             AbstractBounds<PartitionPosition> bounds = restrictions.getPartitionKeyBounds(options);
             return "token range: " + (bounds.inclusiveLeft() ? '[' : '(') +
@@ -2451,7 +2452,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
 
         sb.append("SELECT ").append(queriedColumns().toCQLString(Redaction.REDACT));
         sb.append(" FROM ").append(table.keyspace).append('.').append(table.name);
-        if (restrictions.isKeyRange() || restrictions.usesSecondaryIndexing())
+        if (restrictions.isKeyRange())
         {
             // partition range
             ClusteringIndexFilter clusteringIndexFilter = makeClusteringIndexFilter(options, state, columnFilter);
@@ -2523,13 +2524,9 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                 sb.append(')');
             }
 
-            RowFilter rowFilter = getRowFilter(options, state);
-            if (!rowFilter.isEmpty())
-                sb.append(" AND ").append(rowFilter.toCQLString(Redaction.REDACT));
-
-            String filterString = filter.toCQLString(table, rowFilter, Redaction.REDACT);
-            if (!filterString.isEmpty())
-                sb.append(" AND ").append(filterString);
+            // the clustering filter appends the row filter
+            String filterString = filter.toCQLString(table, getRowFilter(options, state), Redaction.REDACT);
+            sb.append(new CqlBuilder().appendRestrictions(filterString, true));
         }
 
         DataLimits limits = getDataLimits(state, getLimit(options), getPerPartitionLimit(options), getOffset(options), getAggregationSpec(options));
