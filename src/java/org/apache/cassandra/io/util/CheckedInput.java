@@ -17,12 +17,15 @@
 package org.apache.cassandra.io.util;
 
 import java.io.IOException;
+import java.util.Arrays;
 
 /**
  * Reads the lengths and counts of paging states and messages, and checks them before memory is taken for what follows.
  */
 public final class CheckedInput
 {
+    private static final int CHUNK_SIZE = 1 << 16;
+
     private CheckedInput()
     {
     }
@@ -55,8 +58,16 @@ public final class CheckedInput
      */
     public static byte[] readBytes(DataInputPlus in, int limit) throws IOException
     {
-        byte[] bytes = new byte[readCount(in, limit)];
+        int length = readCount(in, limit);
+        // the input of a message in several frames can't say that it has fewer bytes
+        byte[] bytes = new byte[in instanceof DataInputBuffer ? length : Math.min(length, CHUNK_SIZE)];
         in.readFully(bytes);
+        while (bytes.length < length)
+        {
+            int read = bytes.length;
+            bytes = Arrays.copyOf(bytes, (int) Math.min(length, 2L * read));
+            in.readFully(bytes, read, bytes.length - read);
+        }
         return bytes;
     }
 }

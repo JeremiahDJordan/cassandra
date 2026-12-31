@@ -111,6 +111,7 @@ public class ReplicatedRangesTest
         assertDamaged(20, 10);
         assertDamaged(10, 10);
         assertDamaged(10, 30, 20, 40);
+        assertDamaged(10, 20, 20, 30);
         assertDamaged(10, 20, Long.MIN_VALUE, 40);
         assertDamaged();
 

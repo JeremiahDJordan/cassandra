@@ -22,7 +22,6 @@ import java.util.Arrays;
 import java.util.List;
 import javax.annotation.Nullable;
 
-import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ClusteringComparator;
 import org.apache.cassandra.db.ClusteringPrefix;
@@ -33,7 +32,9 @@ import org.apache.cassandra.db.filter.ClusteringIndexFilter;
 import org.apache.cassandra.db.filter.ClusteringIndexNamesFilter;
 import org.apache.cassandra.db.filter.ClusteringIndexSliceFilter;
 import org.apache.cassandra.db.marshal.ByteBufferAccessor;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.dht.AbstractBounds;
+import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.io.util.CheckedInput;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
@@ -151,10 +152,18 @@ public final class RowKey implements Comparable<RowKey>
         ByteBufferUtil.writeWithVIntLength(clusteringBytes(), out);
     }
 
+    /**
+     * For messages that don't name the table. All tables that other nodes read have the partitioner of the node.
+     */
     public static RowKey deserialize(DataInputPlus in) throws IOException
     {
+        return deserialize(in, DatabaseDescriptor.getPartitioner());
+    }
+
+    public static RowKey deserialize(DataInputPlus in, IPartitioner partitioner) throws IOException
+    {
         ByteBuffer partitionKey = ByteBuffer.wrap(CheckedInput.readBytes(in, FBUtilities.MAX_UNSIGNED_SHORT));
-        return ofBytes(DatabaseDescriptor.getPartitioner().decorateKey(partitionKey), CheckedInput.readBytes(in, MAX_CLUSTERING_BYTES));
+        return ofBytes(partitioner.decorateKey(partitionKey), CheckedInput.readBytes(in, MAX_CLUSTERING_BYTES));
     }
 
     public long serializedSize()
