@@ -264,6 +264,26 @@ final class SSTableSegment implements SharedRows.Source<SSTableSegment>
                && (range.right.isMinimum() || firstToken <= range.right.getToken().getLongValue()) && (range.left.isMinimum() || lastToken >= range.left.getToken().getLongValue());
     }
 
+    /**
+     * @param ranges in the order of the ring and without overlaps
+     */
+    boolean overlapsAny(List<AbstractBounds<PartitionPosition>> ranges)
+    {
+        // the first one that doesn't end before the segment
+        int first = 0;
+        int end = ranges.size();
+        while (first < end)
+        {
+            int middle = (first + end) >>> 1;
+            PartitionPosition right = ranges.get(middle).right;
+            if (!right.isMinimum() && right.getToken().getLongValue() < firstToken)
+                first = middle + 1;
+            else
+                end = middle;
+        }
+        return first < ranges.size() && overlaps(ranges.get(first));
+    }
+
     @Override
     public boolean overlaps(SSTableSegment other)
     {
