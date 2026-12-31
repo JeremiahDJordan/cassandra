@@ -19,15 +19,14 @@
 package org.apache.cassandra.index.sai.disk.v1;
 
 import java.io.Closeable;
-import java.io.UncheckedIOException;
 import java.util.EnumMap;
-import java.util.HashSet;
 import java.util.Map;
+import javax.annotation.Nullable;
 
 import org.slf4j.Logger;
 
-import org.apache.cassandra.index.sai.disk.format.IndexComponents;
 import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
+import org.apache.cassandra.index.sai.disk.format.IndexComponents;
 import org.apache.cassandra.io.util.FileHandle;
 import org.apache.cassandra.io.util.FileUtils;
 
@@ -40,27 +39,15 @@ public class PerIndexFiles implements Closeable
 
     public PerIndexFiles(IndexComponents.ForRead perIndexComponents)
     {
+        this(perIndexComponents, null);
+    }
+
+    public PerIndexFiles(IndexComponents.ForRead perIndexComponents, @Nullable MetadataSource metadataSource)
+    {
         this.perIndexComponents = perIndexComponents;
+        this.files.putAll(perIndexComponents.onDiskFormat().openPerIndexFiles(perIndexComponents, metadataSource));
 
-        var toOpen = new HashSet<>(perIndexComponents.expectedComponentsForVersion());
-        toOpen.remove(IndexComponentType.META);
-        toOpen.remove(IndexComponentType.COLUMN_COMPLETION_MARKER);
-
-        var componentsPresent = new HashSet<IndexComponentType>();
-        for (IndexComponentType component : toOpen)
-        {
-            try
-            {
-                files.put(component, perIndexComponents.get(component).createFileHandle());
-                componentsPresent.add(component);
-            }
-            catch (UncheckedIOException e)
-            {
-                // leave logging until we're done
-            }
-        }
-
-        logger.info("Components present for {} are {}", perIndexComponents.indexDescriptor(), componentsPresent);
+        logger.info("Components present for {} are {}", perIndexComponents.indexDescriptor(), files.keySet());
     }
 
     public IndexComponents.ForRead usedPerIndexComponents()
@@ -78,6 +65,17 @@ public class PerIndexFiles implements Closeable
     public FileHandle postingLists()
     {
         return getFile(IndexComponentType.POSTING_LISTS).sharedCopy();
+    }
+
+    /**
+     * Returns a shared copy of the optional {@code POSTING_POSITIONS} handle, or {@code null} if absent.
+     * It is the caller's responsibility to close any non-null returned file handle.
+     */
+    @Nullable
+    public FileHandle postingPositions()
+    {
+        FileHandle file = files.get(IndexComponentType.POSTING_POSITIONS);
+        return file == null ? null : file.sharedCopy();
     }
 
     /** It is the caller's responsibility to close the returned file handle. */

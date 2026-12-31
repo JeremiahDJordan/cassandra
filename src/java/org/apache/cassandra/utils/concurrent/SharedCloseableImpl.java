@@ -18,6 +18,8 @@
 */
 package org.apache.cassandra.utils.concurrent;
 
+import javax.annotation.Nullable;
+
 /**
  * A simple abstract implementation of SharedCloseable
  */
@@ -33,6 +35,17 @@ public abstract class SharedCloseableImpl implements SharedCloseable
     protected SharedCloseableImpl(SharedCloseableImpl copy)
     {
         this.ref = copy.ref.ref();
+    }
+
+    protected SharedCloseableImpl(Ref<?> ref)
+    {
+        this.ref = ref;
+    }
+
+    @Nullable
+    protected final Ref<?> tryRef()
+    {
+        return ref.tryRef();
     }
 
     public boolean isCleanedUp()

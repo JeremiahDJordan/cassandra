@@ -38,7 +38,7 @@ import org.apache.cassandra.utils.NoSpamLogger;
  * Do not move closing the tracker here (to @{code onClose} method). One read may include more than
  * one row iterator, closing the tracker here may result in multiple close callbacks.
  */
-class ReadTrackingTransformation extends Transformation<UnfilteredRowIterator>
+public class ReadTrackingTransformation extends Transformation<UnfilteredRowIterator>
 {
     private final QueryInfoTracker.ReadTracker readTracker;
     private static final Logger logger = LoggerFactory.getLogger(ReadTrackingTransformation.class);

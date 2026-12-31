@@ -21,6 +21,7 @@ import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -35,6 +36,7 @@ import org.apache.cassandra.cql3.ColumnSpecification;
 import org.apache.cassandra.cql3.LikePatterns;
 import org.apache.cassandra.cql3.MarkerOrTerms;
 import org.apache.cassandra.cql3.Operator;
+import org.apache.cassandra.cql3.Ordering.NullPlacement;
 import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.cql3.Term;
 import org.apache.cassandra.cql3.Terms;
@@ -45,6 +47,9 @@ import org.apache.cassandra.db.MultiClusteringBuilder;
 import org.apache.cassandra.db.filter.ANNOptions;
 import org.apache.cassandra.db.filter.IndexHints;
 import org.apache.cassandra.db.filter.RowFilter;
+import org.apache.cassandra.db.marshal.AbstractType;
+import org.apache.cassandra.db.marshal.CollectionType;
+import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.StringType;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.gms.DataStaxFeatureSupport;
@@ -319,9 +324,25 @@ public abstract class SingleColumnRestriction implements SingleRestriction
         }
 
         @Override
-        public final boolean isSupportedBy(Index index)
+        public boolean isSupportedBy(Index index)
         {
             return index.supportsExpression(columnDef, Operator.IN);
+        }
+
+        /**
+         * Returns this IN on a partition key column for a disjunction, where it compares whole values, so an index with
+         * an analyzer doesn't serve it.
+         */
+        INRestriction comparingWholeKeys()
+        {
+            return new INRestriction(columnDef, terms)
+            {
+                @Override
+                public boolean isSupportedBy(Index index)
+                {
+                    return !index.isAnalyzed() && super.isSupportedBy(index);
+                }
+            };
         }
 
         @Override
@@ -341,6 +362,12 @@ public abstract class SingleColumnRestriction implements SingleRestriction
         public AnalyzerMatchesINRestriction(ColumnMetadata columnDef, MarkerOrTerms terms)
         {
             super(columnDef, terms);
+        }
+
+        @Override
+        public boolean shouldMerge(SingleRestriction other)
+        {
+            return !(other instanceof AnalyzerMatchesRestriction);
         }
 
         @Override
@@ -364,31 +391,40 @@ public abstract class SingleColumnRestriction implements SingleRestriction
     {
         private final TermSlice slice;
         private final List<MarkerOrTerms> skippedValues; // values passed in NOT IN
+        private final boolean normalized; // whether the bounds apply to NORMALIZED(column)
 
-        private SliceRestriction(ColumnMetadata columnDef, TermSlice slice, List<MarkerOrTerms> skippedValues)
+        private SliceRestriction(ColumnMetadata columnDef, TermSlice slice, List<MarkerOrTerms> skippedValues, boolean normalized)
         {
             super(columnDef);
             assert slice != null;
             assert skippedValues != null;
             this.slice = slice;
             this.skippedValues = skippedValues;
+            this.normalized = normalized;
         }
 
         public static SliceRestriction fromBound(ColumnMetadata columnDef, Bound bound, boolean inclusive, Term term)
         {
+            return fromBound(columnDef, bound, inclusive, term, false);
+        }
+
+        public static SliceRestriction fromBound(ColumnMetadata columnDef, Bound bound, boolean inclusive, Term term, boolean normalized)
+        {
             TermSlice slice = TermSlice.newInstance(bound, inclusive, term);
-            return new SliceRestriction(columnDef, slice, Collections.emptyList());
+            return new SliceRestriction(columnDef, slice, Collections.emptyList(), normalized);
         }
 
         public static SliceRestriction fromSkippedValues(ColumnMetadata columnDef, MarkerOrTerms skippedValues)
         {
-            return new SliceRestriction(columnDef, TermSlice.UNBOUNDED, Collections.singletonList(skippedValues));
+            return new SliceRestriction(columnDef, TermSlice.UNBOUNDED, Collections.singletonList(skippedValues), false);
         }
 
         @Override
         public void addFunctionsTo(List<Function> functions)
         {
             slice.addFunctionsTo(functions);
+            for (MarkerOrTerms values : skippedValues)
+                values.addFunctionsTo(functions);
         }
 
         @Override
@@ -458,6 +494,8 @@ public abstract class SingleColumnRestriction implements SingleRestriction
 
             SingleColumnRestriction.SliceRestriction otherSlice = (SingleColumnRestriction.SliceRestriction) otherRestriction;
 
+            checkTrue(!hasAnyBound() || !otherSlice.hasAnyBound() || normalized == otherSlice.normalized,
+                      "Cannot mix raw and NORMALIZED bounds on %s", columnDef.name);
             checkFalse(hasBound(Bound.START) && otherSlice.hasBound(Bound.START),
                        "More than one restriction was found for the start bound on %s", columnDef.name);
 
@@ -467,7 +505,12 @@ public abstract class SingleColumnRestriction implements SingleRestriction
             List<MarkerOrTerms> newSkippedValues = new ArrayList<>(skippedValues.size() + otherSlice.skippedValues.size());
             newSkippedValues.addAll(skippedValues);
             newSkippedValues.addAll(otherSlice.skippedValues);
-            return new SliceRestriction(columnDef,  slice.merge(otherSlice.slice), newSkippedValues);
+            return new SliceRestriction(columnDef, slice.merge(otherSlice.slice), newSkippedValues, normalized || otherSlice.normalized);
+        }
+
+        private boolean hasAnyBound()
+        {
+            return hasBound(Bound.START) || hasBound(Bound.END);
         }
 
         @Override
@@ -479,7 +522,10 @@ public abstract class SingleColumnRestriction implements SingleRestriction
         {
             for (Bound b : Bound.values())
                 if (hasBound(b))
-                    filter.add(columnDef, slice.getIndexOperator(b), slice.bound(b).bindAndGet(options));
+                {
+                    Operator operator = slice.getIndexOperator(b);
+                    filter.add(columnDef, normalized ? operator.normalizedSlice() : operator, slice.bound(b).bindAndGet(options));
+                }
 
             for (MarkerOrTerms markerOrTerms : skippedValues)
             {
@@ -491,6 +537,13 @@ public abstract class SingleColumnRestriction implements SingleRestriction
         @Override
         protected boolean isSupportedBy(Index index)
         {
+            if (normalized)
+            {
+                for (Bound bound : Bound.values())
+                    if (hasBound(bound) && !index.supportsExpression(columnDef, slice.getIndexOperator(bound).normalizedSlice()))
+                        return false;
+                return skippedValues.isEmpty() || index.supportsExpression(columnDef, Operator.NEQ);
+            }
             boolean supportsSlice = slice.isSupportedBy(columnDef, index);
             boolean supportsNeq = index.supportsExpression(columnDef, Operator.NEQ);
             return  supportsSlice || !skippedValues.isEmpty() && supportsNeq;
@@ -641,7 +694,8 @@ public abstract class SingleColumnRestriction implements SingleRestriction
         }
     }
 
-    // This holds CONTAINS, CONTAINS_KEY, NOT CONTAINS, NOT CONTAINS KEY and map[key] = value restrictions because we might want to have any combination of them.
+    // This holds CONTAINS, CONTAINS_KEY, NOT CONTAINS, NOT CONTAINS KEY, map[key] = value, map[key] : value and
+    // CONTAINS [KEY] LIKE or slice restrictions because we might want to have any combination of them.
     public static final class ContainsRestriction extends SingleColumnRestriction
     {
         public static final String MULTIPLE_INDEXES_WARNING = "Multiple indexes found for CONTAINS restriction on %s. " +
@@ -656,6 +710,9 @@ public abstract class SingleColumnRestriction implements SingleRestriction
         private final List<Term> entryValues = new ArrayList<>(); // for map[key] = value
         private final List<Term> negativeEntryKeys = new ArrayList<>(); // for map[key] != value
         private final List<Term> negativeEntryValues = new ArrayList<>(); // for map[key] != value
+        private final List<Term> entryMatchKeys = new ArrayList<>(); // for map[key] : value
+        private final List<Term> entryMatchValues = new ArrayList<>(); // for map[key] : value
+        private final List<ElementCondition> elementConditions = new ArrayList<>(); // for CONTAINS [KEY] LIKE and slices
 
         public ContainsRestriction(ColumnMetadata columnDef, Term t, boolean isKey, boolean isNot)
         {
@@ -696,6 +753,30 @@ public abstract class SingleColumnRestriction implements SingleRestriction
             super(columnDef);
         }
 
+        /**
+         * Returns a restriction of a map entry by an analyzer match: {@code map[key] : value}.
+         */
+        public static ContainsRestriction entryMatch(ColumnMetadata columnDef, Term mapKey, Term mapValue)
+        {
+            ContainsRestriction restriction = new ContainsRestriction(columnDef);
+            restriction.entryMatchKeys.add(mapKey);
+            restriction.entryMatchValues.add(mapValue);
+            return restriction;
+        }
+
+        /**
+         * Returns a restriction by a condition on the elements of the collection, or the keys of the map.
+         *
+         * @param operator an operator that is a {@link Operator#isContainsElement()}
+         * @param escape the escape character of a LIKE pattern, {@code null} if there is none
+         */
+        public static ContainsRestriction element(ColumnMetadata columnDef, Operator operator, Term value, @Nullable Term escape)
+        {
+            ContainsRestriction restriction = new ContainsRestriction(columnDef);
+            restriction.elementConditions.add(new ElementCondition(operator, value, escape));
+            return restriction;
+        }
+
         @Override
         MultiColumnRestriction toMultiColumnRestriction()
         {
@@ -724,7 +805,7 @@ public abstract class SingleColumnRestriction implements SingleRestriction
         public SingleRestriction doMergeWith(SingleRestriction otherRestriction)
         {
             checkTrue(otherRestriction.isContains(),
-                      "Collection column %s can only be restricted by CONTAINS, CONTAINS KEY, or map-entry equality",
+                      "Collection column %s can only be restricted by CONTAINS, CONTAINS KEY, or map-entry equality or match",
                       columnDef.name);
 
             SingleColumnRestriction.ContainsRestriction newContains = new ContainsRestriction(columnDef);
@@ -762,32 +843,86 @@ public abstract class SingleColumnRestriction implements SingleRestriction
             for (int i = 0; i < neks.size(); i++)
                 filter.addMapComparison(columnDef, neks.get(i), Operator.NEQ, nevs.get(i));
 
+            List<ByteBuffer> emks = bindAndGet(entryMatchKeys, options);
+            List<ByteBuffer> emvs = bindAndGet(entryMatchValues, options);
+            assert emks.size() == emvs.size();
+            for (int i = 0; i < emks.size(); i++)
+                filter.addMapComparison(columnDef, emks.get(i), Operator.ANALYZER_MATCHES, emvs.get(i));
+
+            for (ElementCondition condition : elementConditions)
+            {
+                if (condition.operator.elementOperator().isLike())
+                {
+                    // StatementRestrictions checks this for the WHERE clause, but not for the conditions of facets
+                    if (!indexRegistry.getBestIndexFor(columnDef, condition.operator, indexHints).isPresent()
+                        && !LikeRestriction.supportsElementFiltering(columnDef, condition.operator, indexRegistry))
+                        throw invalidRequest(StatementRestrictions.INDEX_DOES_NOT_SUPPORT_CONTAINS_LIKE_MESSAGE, condition.operator, columnDef);
+
+                    ByteBuffer pattern = LikeRestriction.bindPattern(columnDef, Operator.LIKE, condition.value, condition.escape, options);
+                    // the replicas filter the rows with the automaton of the pattern, so it must compile
+                    LikePatterns.forPatternOperator(Operator.LIKE_MATCHES, pattern, columnDef.name);
+                    filter.add(columnDef, condition.operator, pattern);
+                }
+                else
+                {
+                    filter.add(columnDef, condition.operator, condition.value.bindAndGet(options));
+                }
+            }
         }
 
         @Override
         protected boolean isSupportedBy(Index index)
         {
-            boolean supported = false;
+            for (Operator operator : operators())
+            {
+                if (index.supportsExpression(columnDef, operator))
+                    return true;
+            }
+            return false;
+        }
 
+        /**
+         * With an analyzer match of a map entry, or a condition on the elements or keys, every condition must have an index
+         * that serves it.
+         */
+        @Override
+        public boolean needsFiltering(Index.Group indexGroup, IndexHints indexHints)
+        {
+            if (numberOfElementConditions() == 0)
+                return super.needsFiltering(indexGroup, indexHints);
+
+            for (Operator operator : operators())
+            {
+                boolean supported = false;
+                for (Index index : indexGroup.getIndexes())
+                    supported |= !indexHints.excludes(index) && index.supportsExpression(columnDef, operator);
+
+                if (!supported)
+                    return true;
+            }
+            return false;
+        }
+
+        private Set<Operator> operators()
+        {
+            Set<Operator> operators = EnumSet.noneOf(Operator.class);
             if (numberOfValues() > 0)
-                supported |= index.supportsExpression(columnDef, Operator.CONTAINS);
-
+                operators.add(Operator.CONTAINS);
             if (numberOfKeys() > 0)
-                supported |= index.supportsExpression(columnDef, Operator.CONTAINS_KEY);
-
+                operators.add(Operator.CONTAINS_KEY);
             if (numberOfNegativeValues() > 0)
-                supported |= index.supportsExpression(columnDef, Operator.NOT_CONTAINS);
-
+                operators.add(Operator.NOT_CONTAINS);
             if (numberOfNegativeKeys() > 0)
-                supported |= index.supportsExpression(columnDef, Operator.NOT_CONTAINS_KEY);
-
+                operators.add(Operator.NOT_CONTAINS_KEY);
             if (numberOfEntries() > 0)
-                supported |= index.supportsExpression(columnDef, Operator.EQ);
-
+                operators.add(Operator.EQ);
             if (numberOfNegativeEntries() > 0)
-                supported |= index.supportsExpression(columnDef, Operator.NEQ);
-
-            return supported;
+                operators.add(Operator.NEQ);
+            if (!entryMatchKeys.isEmpty())
+                operators.add(Operator.ANALYZER_MATCHES);
+            for (ElementCondition condition : elementConditions)
+                operators.add(condition.operator);
+            return operators;
         }
 
         public boolean needsFiltering(Index.Group indexGroup)
@@ -832,6 +967,14 @@ public abstract class SingleColumnRestriction implements SingleRestriction
         public int numberOfNegativeEntries()
         {
             return negativeEntryKeys.size();
+        }
+
+        /**
+         * @return the number of analyzer matches of map entries, and of conditions on the elements or keys
+         */
+        public int numberOfElementConditions()
+        {
+            return entryMatchKeys.size() + elementConditions.size();
         }
 
         @Override
@@ -881,13 +1024,24 @@ public abstract class SingleColumnRestriction implements SingleRestriction
             Terms.addFunctions(negativeKeys, functions);
             Terms.addFunctions(negativeEntryKeys, functions);
             Terms.addFunctions(negativeEntryValues, functions);
+
+            Terms.addFunctions(entryMatchKeys, functions);
+            Terms.addFunctions(entryMatchValues, functions);
+            for (ElementCondition condition : elementConditions)
+            {
+                condition.value.addFunctionsTo(functions);
+                if (condition.escape != null)
+                    condition.escape.addFunctionsTo(functions);
+            }
         }
 
         @Override
         public String toString()
         {
-            return String.format("CONTAINS(values=%s, keys=%s, entryKeys=%s, entryValues=%s)",
-                                 values, keys, entryKeys, entryValues);
+            String matches = entryMatchKeys.isEmpty() ? "" : String.format(", entryMatchKeys=%s, entryMatchValues=%s", entryMatchKeys, entryMatchValues);
+            String elements = elementConditions.isEmpty() ? "" : String.format(", elements=%s", elementConditions);
+            return String.format("CONTAINS(values=%s, keys=%s, entryKeys=%s, entryValues=%s%s%s)",
+                                 values, keys, entryKeys, entryValues, matches, elements);
         }
 
         @Override
@@ -939,7 +1093,30 @@ public abstract class SingleColumnRestriction implements SingleRestriction
             to.entryValues.addAll(from.entryValues);
             to.negativeEntryKeys.addAll(from.negativeEntryKeys);
             to.negativeEntryValues.addAll(from.negativeEntryValues);
+            to.entryMatchKeys.addAll(from.entryMatchKeys);
+            to.entryMatchValues.addAll(from.entryMatchValues);
+            to.elementConditions.addAll(from.elementConditions);
+        }
 
+        private static final class ElementCondition
+        {
+            private final Operator operator;
+            private final Term value;
+            @Nullable
+            private final Term escape;
+
+            private ElementCondition(Operator operator, Term value, @Nullable Term escape)
+            {
+                this.operator = operator;
+                this.value = value;
+                this.escape = escape;
+            }
+
+            @Override
+            public String toString()
+            {
+                return operator + " " + value;
+            }
         }
 
         public Index findSupportingIndex(IndexRegistry indexRegistry)
@@ -975,11 +1152,14 @@ public abstract class SingleColumnRestriction implements SingleRestriction
     }
 
 
-    public static final class IsNotNullRestriction extends SingleColumnRestriction
+    public static final class NullRestriction extends SingleColumnRestriction
     {
-        public IsNotNullRestriction(ColumnMetadata columnDef)
+        private final Operator operator;
+
+        public NullRestriction(ColumnMetadata columnDef, Operator operator)
         {
             super(columnDef);
+            this.operator = operator;
         }
 
         @Override
@@ -990,7 +1170,7 @@ public abstract class SingleColumnRestriction implements SingleRestriction
         @Override
         public boolean isNotNull()
         {
-            return true;
+            return operator == Operator.IS_NOT;
         }
 
         @Override
@@ -1006,7 +1186,7 @@ public abstract class SingleColumnRestriction implements SingleRestriction
                                    ANNOptions annOptions,
                                    IndexHints indexHints)
         {
-            throw new UnsupportedOperationException("Secondary indexes do not support IS NOT NULL restrictions");
+            filter.add(columnDef, operator, ByteBufferUtil.EMPTY_BYTE_BUFFER);
         }
 
         @Override
@@ -1018,7 +1198,7 @@ public abstract class SingleColumnRestriction implements SingleRestriction
         @Override
         public String toString()
         {
-            return "IS NOT NULL";
+            return operator + " NULL";
         }
 
         @Override
@@ -1030,7 +1210,7 @@ public abstract class SingleColumnRestriction implements SingleRestriction
         @Override
         protected boolean isSupportedBy(Index index)
         {
-            return index.supportsExpression(columnDef, Operator.IS_NOT);
+            return index.supportsExpression(columnDef, operator);
         }
     }
 
@@ -1050,14 +1230,14 @@ public abstract class SingleColumnRestriction implements SingleRestriction
         private final Operator operator;
         private final Term value;
         @Nullable
-        private final Term escape;
+        private final Term modifier;
 
-        public LikeRestriction(ColumnMetadata columnDef, Operator operator, Term value, @Nullable Term escape)
+        public LikeRestriction(ColumnMetadata columnDef, Operator operator, Term value, @Nullable Term modifier)
         {
             super(columnDef);
             this.operator = operator;
             this.value = value;
-            this.escape = escape;
+            this.modifier = modifier;
         }
 
         /**
@@ -1075,14 +1255,19 @@ public abstract class SingleColumnRestriction implements SingleRestriction
         public void addFunctionsTo(List<Function> functions)
         {
             value.addFunctionsTo(functions);
-            if (escape != null)
-                escape.addFunctionsTo(functions);
+            if (modifier != null)
+                modifier.addFunctionsTo(functions);
         }
 
         @Override
         public boolean isLIKE()
         {
-            return true;
+            return !operator.withoutNegation().isTokenPattern();
+        }
+
+        boolean isNegated()
+        {
+            return operator.isNegatedPattern();
         }
 
         @Override
@@ -1104,21 +1289,70 @@ public abstract class SingleColumnRestriction implements SingleRestriction
                                    ANNOptions annOptions,
                                    IndexHints indexHints)
         {
-            ByteBuffer pattern = value.bindAndGet(options);
-            if (pattern == null || pattern == ByteBufferUtil.UNSET_BYTE_BUFFER)
-                throw invalidRequest("Invalid null or unset value for LIKE on column %s", columnDef.name);
+            Operator patternOperator = operator.withoutNegation();
+            if (patternOperator == Operator.TOKEN_LIKE)
+            {
+                RowFilter.SimpleExpression expression = filter.add(columnDef, operator, bindPattern(columnDef, operator, value, modifier, options));
+                checkTrue(expression.analyzer() != null,
+                          "%s requires an analyzed text index on %s.%s", operator, columnDef.name, counterpartHint(operator, columnDef));
+                ByteBuffer normalized = expression.analyzer().queriedTokens().get(0);
+                checkNotAnyString(operator, normalized);
+                LikePatterns.forPatternOperator(patternOperator, normalized, columnDef.name);
+                return;
+            }
 
-            Pair<Operator, ByteBuffer> operation = makeSpecific(pattern, bindEscape(options));
+            if (patternOperator == Operator.TOKEN_REGEX || patternOperator == Operator.TOKEN_FUZZY)
+            {
+                ByteBuffer pattern = bindValue(columnDef, operator, value, options);
+                if (patternOperator == Operator.TOKEN_FUZZY)
+                    pattern = LikePatterns.fuzzyValue(patternOperator, pattern, bindMaxEdits(options), columnDef.name);
 
-            RowFilter.SimpleExpression expression = filter.add(columnDef, operation.left, operation.right);
+                RowFilter.SimpleExpression expression = filter.add(columnDef, operator, pattern);
+                checkTrue(expression.analyzer() != null,
+                          "%s requires an analyzed text index on %s.%s", operator, columnDef.name, counterpartHint(operator, columnDef));
+                if (patternOperator == Operator.TOKEN_FUZZY)
+                    pattern = expression.analyzer().queriedTokens().get(0);
+                LikePatterns.forPatternOperator(patternOperator, pattern, columnDef.name);
+                return;
+            }
+
+            if (patternOperator == Operator.REGEX || patternOperator == Operator.FUZZY)
+            {
+                if (!indexRegistry.getBestIndexFor(columnDef, operator, indexHints).isPresent() && !supportsFiltering(columnDef, indexRegistry))
+                {
+                    String hint = hasAnalyzedIndex(columnDef, indexRegistry) ? counterpartHint(operator, columnDef) : "";
+                    throw invalidRequest("%s is not supported on column %s%s", operator, columnDef, hint.isEmpty() ? "" : "." + hint);
+                }
+
+                ByteBuffer pattern = bindValue(columnDef, operator, value, options);
+                if (patternOperator == Operator.FUZZY)
+                    pattern = LikePatterns.fuzzyValue(patternOperator, pattern, bindMaxEdits(options), columnDef.name);
+
+                filter.add(columnDef, operator, pattern);
+                LikePatterns.forPatternOperator(patternOperator, pattern, columnDef.name);
+                return;
+            }
+
+            Pair<Operator, ByteBuffer> operation = makeSpecific(bindValue(columnDef, operator, value, options),
+                                                                bindEscape(columnDef, operator, modifier, options));
+
+            RowFilter.SimpleExpression expression = filter.add(columnDef,
+                                                               isNegated() ? operation.left.negatedPattern() : operation.left,
+                                                               operation.right);
 
             // Without a suitable index, the rows are filtered with the pattern (CASSANDRA-17198). StatementRestrictions
             // only lets that happen with ALLOW FILTERING, on string columns.
-            if (!indexRegistry.getBestIndexFor(expression, indexHints).isPresent())
-                checkTrue(supportsFiltering(columnDef, indexRegistry), "%s is only supported on properly indexed columns", expression);
+            if (!indexRegistry.getBestIndexFor(expression, indexHints).isPresent() && !supportsFiltering(columnDef, indexRegistry))
+            {
+                if (hasAnalyzedIndex(columnDef, indexRegistry))
+                    throw invalidRequest(StatementRestrictions.INDEX_DOES_NOT_SUPPORT_LIKE_MESSAGE + counterpartHint(operator, columnDef), columnDef);
+                throw invalidRequest("%s is only supported on properly indexed columns", expression);
+            }
 
-            // whether an index serves it or not, the replicas filter the rows with the pattern
-            checkReplicasSupportLike(columnDef, options.getConsistency());
+            // whether an index serves it or not, the replicas filter the rows with the pattern; the nodes that don't
+            // support a negation are checked with the whole filter (see RowFilter#validateForPeers)
+            if (!isNegated())
+                checkReplicasSupportLike(columnDef, options.getConsistency());
 
             // the rows are filtered with the automaton of a LIKE_MATCHES pattern: reject one that can't be compiled here
             // rather than on the replicas (an index searching with the automaton of a suffix or contains literal is
@@ -1128,16 +1362,67 @@ public abstract class SingleColumnRestriction implements SingleRestriction
         }
 
         /**
-         * Whether a LIKE restriction on the given column can be evaluated by filtering: string columns, as LIKE
-         * patterns are matched against UTF-8 bytes, without an index with an analyzer, whose terms aren't the values.
+         * Whether a LIKE, REGEX or FUZZY restriction on the given column can be evaluated by filtering: string columns,
+         * as patterns are matched against UTF-8 bytes, without an index with an analyzer, whose terms aren't the values.
          */
         public static boolean supportsFiltering(ColumnMetadata columnDef, IndexRegistry indexRegistry)
         {
-            if (!(columnDef.type.unwrap() instanceof StringType))
+            return columnDef.type.unwrap() instanceof StringType && !hasAnalyzedIndex(columnDef, indexRegistry);
+        }
+
+        public static boolean hasAnalyzedIndex(ColumnMetadata columnDef, @Nullable IndexRegistry indexRegistry)
+        {
+            if (indexRegistry == null)
                 return false;
             for (Index index : indexRegistry.listIndexes())
             {
                 if (index.isAnalyzed() && index.dependsOn(columnDef))
+                    return true;
+            }
+            return false;
+        }
+
+        /**
+         * Returns the counterpart operator guidance for a pattern operator rejected on the wrong index kind,
+         * or an empty string when no counterpart applies (such as primary key columns or non-pattern operators).
+         */
+        public static String counterpartHint(Operator operator, ColumnMetadata columnDef)
+        {
+            if (columnDef.isPrimaryKeyColumn())
+                return "";
+
+            Operator pattern = operator.withoutNegation();
+            if (pattern == Operator.TOKEN_LIKE)
+                return " Use LIKE to match whole values.";
+            if (pattern == Operator.TOKEN_REGEX)
+                return " Use REGEX to match whole values.";
+            if (pattern == Operator.TOKEN_FUZZY)
+                return " Use FUZZY to match whole values.";
+            if (pattern.isLike())
+                return " Use TOKEN_LIKE to match analyzed tokens.";
+            if (pattern == Operator.REGEX)
+                return " Use TOKEN_REGEX to match analyzed tokens.";
+            if (pattern == Operator.FUZZY)
+                return " Use TOKEN_FUZZY to match analyzed tokens.";
+            return "";
+        }
+
+        /**
+         * Whether a {@code CONTAINS [KEY] LIKE} restriction on the given column can be evaluated by filtering: string
+         * elements or keys, without an index with an analyzer on them.
+         *
+         * @param operator {@link Operator#CONTAINS_LIKE} or {@link Operator#CONTAINS_KEY_LIKE}
+         */
+        public static boolean supportsElementFiltering(ColumnMetadata columnDef, Operator operator, IndexRegistry indexRegistry)
+        {
+            boolean isKey = operator.isContainsKeyElement();
+            CollectionType<?> type = (CollectionType<?>) columnDef.type.unwrap();
+            AbstractType<?> elementType = isKey || type.kind == CollectionType.Kind.SET ? type.nameComparator() : type.valueComparator();
+            if (!(elementType.unwrap() instanceof StringType))
+                return false;
+            for (Index index : indexRegistry.listIndexes())
+            {
+                if (index.isAnalyzed() && index.supportsExpression(columnDef, isKey ? Operator.CONTAINS_KEY : Operator.CONTAINS))
                     return false;
             }
             return true;
@@ -1156,22 +1441,68 @@ public abstract class SingleColumnRestriction implements SingleRestriction
                 throw invalidRequest(LIKE_UNSUPPORTED_BY_NODES_MESSAGE, columnDef.name, unsupported);
         }
 
+        private static ByteBuffer bindValue(ColumnMetadata columnDef, Operator operator, Term value, QueryOptions options)
+        {
+            ByteBuffer pattern = value.bindAndGet(options);
+            if (pattern == null || pattern == ByteBufferUtil.UNSET_BYTE_BUFFER)
+                throw invalidRequest("Invalid null or unset value for %s on column %s", operator, columnDef.name);
+            return pattern;
+        }
+
+        /**
+         * Returns the bound LIKE pattern in internal form (see {@link LikePatterns#ESCAPE}), whatever its wildcards.
+         */
+        static ByteBuffer bindPattern(ColumnMetadata columnDef, Operator operator, Term value, @Nullable Term escape, QueryOptions options)
+        {
+            int[] tokens = tokenize(operator, bindValue(columnDef, operator, value, options), bindEscape(columnDef, operator, escape, options));
+            ByteBuffer pattern = toPattern(tokens, 0, tokens.length);
+            checkNotAnyString(operator, pattern);
+            return pattern;
+        }
+
+        private static void checkNotAnyString(Operator operator, ByteBuffer pattern)
+        {
+            checkFalse(!pattern.hasRemaining() || (pattern.remaining() == 1 && pattern.get(pattern.position()) == '%'),
+                       "%s value can't be empty.", operator);
+        }
+
+        /**
+         * Returns the operator that an index serves the given pattern in internal form with, and its value. A pattern
+         * that is a literal and a trailing {@code '%'} is a prefix, and the others stay whole.
+         */
+        public static Pair<Operator, ByteBuffer> toIndexedPattern(ByteBuffer pattern)
+        {
+            Pair<Operator, ByteBuffer> specific = makeSpecific(pattern, ByteBufferUtil.bytes(String.valueOf(LikePatterns.ESCAPE)));
+            return specific.left == Operator.LIKE_PREFIX ? specific : Pair.create(Operator.LIKE_MATCHES, pattern);
+        }
+
+        private int bindMaxEdits(QueryOptions options)
+        {
+            if (modifier == null)
+                return LikePatterns.MAX_EDITS;
+
+            ByteBuffer bound = modifier.bindAndGet(options);
+            if (bound == null || bound == ByteBufferUtil.UNSET_BYTE_BUFFER || !bound.hasRemaining())
+                throw invalidRequest("Invalid null, empty or unset edit limit for %s on column %s", operator, columnDef.name);
+            return Int32Type.instance.compose(bound);
+        }
+
         /**
          * Returns the UTF-8 bytes of the bound escape character, {@code null} if there is no {@code ESCAPE} clause.
          */
         @Nullable
-        private ByteBuffer bindEscape(QueryOptions options)
+        private static ByteBuffer bindEscape(ColumnMetadata columnDef, Operator operator, @Nullable Term escape, QueryOptions options)
         {
             if (escape == null)
                 return null;
 
             ByteBuffer bound = escape.bindAndGet(options);
             if (bound == null || bound == ByteBufferUtil.UNSET_BYTE_BUFFER)
-                throw invalidRequest("Invalid null or unset ESCAPE for LIKE on column %s", columnDef.name);
+                throw invalidRequest("Invalid null or unset ESCAPE for %s on column %s", operator, columnDef.name);
             String escapeChar = UTF8Type.instance.compose(bound);
             if (escapeChar.codePointCount(0, escapeChar.length()) != 1)
-                throw invalidRequest("ESCAPE for LIKE on column %s must be a single character, got '%s'",
-                                     columnDef.name, escapeChar);
+                throw invalidRequest("ESCAPE for %s on column %s must be a single character, got '%s'",
+                                     operator, columnDef.name, escapeChar);
             return bound;
         }
 
@@ -1200,6 +1531,27 @@ public abstract class SingleColumnRestriction implements SingleRestriction
         protected boolean isSupportedBy(Index index)
         {
             return index.supportsExpression(columnDef, operator);
+        }
+
+        /**
+         * Whether the restriction is a pattern that a single term of an analyzed value can match, so that several of them,
+         * and matches of the column, can hold for different terms.
+         */
+        static boolean isTermPattern(SingleRestriction restriction)
+        {
+            return restriction instanceof LikeRestriction && ((LikeRestriction) restriction).isTermPattern();
+        }
+
+        private boolean isTermPattern()
+        {
+            return operator.isTokenPattern();
+        }
+
+        @Override
+        public boolean shouldMerge(SingleRestriction other)
+        {
+            // Each pattern may match a different token of the same value.
+            return !isTermPattern() || !(isTermPattern(other) || other.isAnalyzerMatches());
         }
 
         @VisibleForTesting
@@ -1238,7 +1590,7 @@ public abstract class SingleColumnRestriction implements SingleRestriction
         @VisibleForTesting
         public static Pair<Operator, ByteBuffer> makeSpecific(ByteBuffer value, @Nullable ByteBuffer escape)
         {
-            int[] tokens = tokenize(value, escape);
+            int[] tokens = tokenize(Operator.LIKE, value, escape);
             int end = tokens.length;
             int beginIndex = 0;
             while (beginIndex < end && tokens[beginIndex] == ANY_STRING)
@@ -1271,10 +1623,11 @@ public abstract class SingleColumnRestriction implements SingleRestriction
         /**
          * Splits a LIKE pattern into its wildcards ({@link #ANY_STRING}, {@link #ANY_CHAR}) and literal bytes
          * (0 to 255), resolving the escapes. {@code '%'}, {@code '_'} and the escape character are whole UTF-8
-         * characters, so comparing bytes never matches part of a multibyte character.
+         * characters, so comparing bytes never matches part of a multibyte character. The operator is only used in
+         * error messages.
          */
         @VisibleForTesting
-        static int[] tokenize(ByteBuffer value, @Nullable ByteBuffer escape)
+        static int[] tokenize(Operator operator, ByteBuffer value, @Nullable ByteBuffer escape)
         {
             int[] tokens = new int[value.remaining()];
             int count = 0;
@@ -1285,7 +1638,7 @@ public abstract class SingleColumnRestriction implements SingleRestriction
                 {
                     i += escape.remaining();
                     if (i >= value.limit())
-                        throw invalidRequest("LIKE pattern can't end with its escape character");
+                        throw invalidRequest("%s pattern can't end with its escape character", operator);
                     if (value.get(i) == '%' || value.get(i) == '_')
                     {
                         tokens[count++] = value.get(i++);
@@ -1298,7 +1651,7 @@ public abstract class SingleColumnRestriction implements SingleRestriction
                     }
                     else
                     {
-                        throw invalidRequest("The escape character of a LIKE pattern must be followed by '%', '_' or itself");
+                        throw invalidRequest("The escape character of a %s pattern must be followed by '%%', '_' or itself", operator);
                     }
                     continue;
                 }
@@ -1383,24 +1736,40 @@ public abstract class SingleColumnRestriction implements SingleRestriction
         private final SingleColumnRestriction otherRestriction;
         private final Operator direction;
 
-        public OrderRestriction(ColumnMetadata columnDef, Operator direction)
+        private final NullPlacement nulls;
+
+        // The orderings of the columns that follow this one in the ORDER BY clause, which don't need an index
+        private final List<OrderRestriction> tieBreakers;
+
+        public OrderRestriction(ColumnMetadata columnDef, Operator direction, NullPlacement nulls, List<OrderRestriction> tieBreakers)
         {
-            this(columnDef, null, direction);
+            this(columnDef, null, direction, nulls, tieBreakers);
         }
 
-        private OrderRestriction(ColumnMetadata columnDef, SingleColumnRestriction otherRestriction, Operator direction)
+        private OrderRestriction(ColumnMetadata columnDef,
+                                 SingleColumnRestriction otherRestriction,
+                                 Operator direction,
+                                 NullPlacement nulls,
+                                 List<OrderRestriction> tieBreakers)
         {
             super(columnDef);
+            this.nulls = nulls;
+            this.tieBreakers = tieBreakers;
             this.otherRestriction = otherRestriction;
             this.direction = direction;
 
-            if (direction != Operator.ORDER_BY_ASC && direction != Operator.ORDER_BY_DESC)
+            if (direction.termOperator() != Operator.ORDER_BY_ASC && direction.termOperator() != Operator.ORDER_BY_DESC)
                 throw new IllegalArgumentException("Ordering restriction must be ASC or DESC");
         }
 
         public Operator getDirection()
         {
             return direction;
+        }
+
+        public List<OrderRestriction> getTieBreakers()
+        {
+            return tieBreakers;
         }
 
         @Override
@@ -1423,7 +1792,10 @@ public abstract class SingleColumnRestriction implements SingleRestriction
                                    ANNOptions annOptions,
                                    IndexHints indexHints)
         {
-            filter.add(columnDef, direction, ByteBufferUtil.EMPTY_BYTE_BUFFER);
+            List<RowFilter.Expression> expressions = new ArrayList<>(tieBreakers.size());
+            for (OrderRestriction tieBreaker : tieBreakers)
+                expressions.add(new RowFilter.SimpleExpression(tieBreaker.columnDef, tieBreaker.direction, tieBreaker.nulls.encode(), null, null));
+            filter.addOrdering(columnDef, direction, nulls.encode(), expressions);
             if (otherRestriction != null)
                 otherRestriction.addToRowFilter(filter, indexRegistry, options, annOptions, indexHints);
         }
@@ -1437,7 +1809,15 @@ public abstract class SingleColumnRestriction implements SingleRestriction
         @Override
         public String toString()
         {
-            return String.format("ORDER BY %s %s", columnDef.name, direction);
+            StringBuilder sb = new StringBuilder("ORDER BY ").append(orderingToString());
+            for (OrderRestriction tieBreaker : tieBreakers)
+                sb.append(", ").append(tieBreaker.orderingToString());
+            return sb.toString();
+        }
+
+        private String orderingToString()
+        {
+            return String.format("%s %s%s", columnDef.name, direction, nulls.suffix());
         }
 
         @Override
@@ -1449,9 +1829,17 @@ public abstract class SingleColumnRestriction implements SingleRestriction
                                      otherRestriction.toString());
             var otherSingleColumnRestriction = (SingleColumnRestriction) otherRestriction;
             if (this.otherRestriction == null)
-                return new OrderRestriction(columnDef, otherSingleColumnRestriction, direction);
+                return new OrderRestriction(columnDef, otherSingleColumnRestriction, direction, nulls, tieBreakers);
             var mergedOtherRestriction = this.otherRestriction.doMergeWith(otherSingleColumnRestriction);
-            return new OrderRestriction(columnDef, (SingleColumnRestriction) mergedOtherRestriction, direction);
+            return new OrderRestriction(columnDef, (SingleColumnRestriction) mergedOtherRestriction, direction, nulls, tieBreakers);
+        }
+
+        @Override
+        public boolean shouldMerge(SingleRestriction other)
+        {
+            return otherRestriction == null
+                   ? !LikeRestriction.isTermPattern(other)
+                   : otherRestriction.shouldMerge(other);
         }
 
         @Override
@@ -1640,12 +2028,13 @@ public abstract class SingleColumnRestriction implements SingleRestriction
         @Override
         public boolean shouldMerge(SingleRestriction other)
         {
-            // we don't want to merge MATCH restrictions, nor an IN of them, with ORDER BY BM25
+            // we don't want to merge MATCH restrictions, nor an IN of them, nor TOKEN_LIKE, TOKEN_REGEX
+            // and TOKEN_FUZZY, with ORDER BY BM25
             // so shouldMerge = false for that scenario, and true for others
             // (because even though we can't meaningfully merge with others, we want doMergeWith to be called to throw)
             //
             // (Note that because ORDER BY is processed before WHERE, we only need this check in the BM25 class)
-            return !other.isAnalyzerMatches() && !(other instanceof AnalyzerMatchesINRestriction);
+            return !other.isAnalyzerMatches() && !(other instanceof AnalyzerMatchesINRestriction) && !LikeRestriction.isTermPattern(other);
         }
     }
 
@@ -1733,14 +2122,22 @@ public abstract class SingleColumnRestriction implements SingleRestriction
 
         private final List<Term> values;
 
+        private final Operator operator;
+
         public AnalyzerMatchesRestriction(ColumnMetadata columnDef, Term value)
         {
-            this(columnDef, Collections.singletonList(value));
+            this(columnDef, value, Operator.ANALYZER_MATCHES);
         }
 
-        public AnalyzerMatchesRestriction(ColumnMetadata columnDef, List<Term> values)
+        public AnalyzerMatchesRestriction(ColumnMetadata columnDef, Term value, Operator operator)
+        {
+            this(columnDef, Collections.singletonList(value), operator);
+        }
+
+        private AnalyzerMatchesRestriction(ColumnMetadata columnDef, List<Term> values, Operator operator)
         {
             super(columnDef);
+            this.operator = operator;
             // If we don't fail here, we would alternatively fail with the call to this::appendTo, which produces
             // an unhelpful error message.
             if (columnDef.isClusteringColumn())
@@ -1752,6 +2149,18 @@ public abstract class SingleColumnRestriction implements SingleRestriction
         public boolean isAnalyzerMatches()
         {
             return true;
+        }
+
+        @Override
+        public boolean shouldMerge(SingleRestriction other)
+        {
+            // an IN is a disjunction of matches, so it stays a restriction of its own
+            return !(other instanceof AnalyzerMatchesINRestriction) && !LikeRestriction.isTermPattern(other);
+        }
+
+        boolean isNegated()
+        {
+            return operator == Operator.NOT_ANALYZER_MATCHES;
         }
 
         List<Term> getValues()
@@ -1783,7 +2192,7 @@ public abstract class SingleColumnRestriction implements SingleRestriction
         {
             for (Term value : values)
             {
-                filter.add(columnDef, Operator.ANALYZER_MATCHES, value.bindAndGet(options));
+                filter.add(columnDef, operator, value.bindAndGet(options));
             }
         }
 
@@ -1796,7 +2205,7 @@ public abstract class SingleColumnRestriction implements SingleRestriction
         @Override
         public String toString()
         {
-            return String.format("ANALYZER_MATCHES(%s)", values);
+            return String.format(isNegated() ? "NOT ANALYZER_MATCHES(%s)" : "ANALYZER_MATCHES(%s)", values);
         }
 
         /**
@@ -1814,13 +2223,13 @@ public abstract class SingleColumnRestriction implements SingleRestriction
             List<Term> newValues = new ArrayList<>(values.size() + otherValues.size());
             newValues.addAll(values);
             newValues.addAll(otherValues);
-            return new AnalyzerMatchesRestriction(columnDef, newValues);
+            return new AnalyzerMatchesRestriction(columnDef, newValues, operator);
         }
 
         @Override
         protected boolean isSupportedBy(Index index)
         {
-            return index.supportsExpression(columnDef, Operator.ANALYZER_MATCHES);
+            return index.supportsExpression(columnDef, operator);
         }
     }
 }

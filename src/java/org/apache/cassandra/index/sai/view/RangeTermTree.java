@@ -130,9 +130,10 @@ public class RangeTermTree implements TermTree
 
         public void addIndex(SSTableIndex index)
         {
-            if (index.getVersion().isApache() && !ApacheOnDiskFormat.canPruneByTermRange(comparator))
+            if ((index.getVersion().isApache() && !ApacheOnDiskFormat.canPruneByTermRange(comparator))
+                || index.hasTruncatedTerms())
             {
-                // see ApacheOnDiskFormat#canPruneByTermRange
+                // see ApacheOnDiskFormat#canPruneByTermRange; truncated literal indexes store prefixes shorter than full values
                 unprunable.add(index);
                 return;
             }

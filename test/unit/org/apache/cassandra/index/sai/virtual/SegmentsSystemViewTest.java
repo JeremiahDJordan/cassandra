@@ -19,9 +19,11 @@ package org.apache.cassandra.index.sai.virtual;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.Collectors;
 
 import com.google.common.collect.ImmutableList;
 import org.junit.Before;
@@ -29,10 +31,6 @@ import org.junit.BeforeClass;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
-import java.util.Collection;
-import java.util.stream.Collectors;
-import org.apache.cassandra.index.sai.disk.format.Version;
-import org.apache.cassandra.index.sai.SAIUtil;
 
 import org.apache.cassandra.cql3.ColumnSpecification;
 import org.apache.cassandra.cql3.UntypedResultSet;
@@ -45,10 +43,12 @@ import org.apache.cassandra.db.virtual.VirtualTable;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.SAITester;
+import org.apache.cassandra.index.sai.SAIUtil;
 import org.apache.cassandra.index.sai.SSTableIndex;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
 import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
+import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.v1.SegmentBuilder;
 import org.apache.cassandra.index.sai.disk.v1.SegmentMetadata;
 import org.apache.cassandra.index.sai.utils.SAICodecUtils;
@@ -274,7 +274,8 @@ public class SegmentsSystemViewTest extends SAITester
                 {
                     addComponentSizeToMap(lengths, IndexComponentType.TERMS_DATA, index.getIndexContext(), indexDescriptor);
                     addComponentSizeToMap(lengths, IndexComponentType.POSTING_LISTS, index.getIndexContext(), indexDescriptor);
-                    if (version.onOrAfter(Version.BM25_EARLIEST))
+                    // JA has document lengths only for analyzed indexes, and this index has no analyzer
+                    if (version.onOrAfter(Version.BM25_EARLIEST) && !version.onOrAfter(Version.JA))
                     {
                         addComponentSizeToMap(lengths, IndexComponentType.DOC_LENGTHS, index.getIndexContext(), indexDescriptor);
                         // Version EC does not count the length of the segment header in the DOC_LENGTHS file, so
@@ -285,6 +286,11 @@ public class SegmentsSystemViewTest extends SAITester
                             lengths.computeIfPresent(IndexComponentType.DOC_LENGTHS.name(), (typeName, acc) -> acc - error);
                         }
                     }
+                }
+                else if (version.onOrAfter(Version.JA))
+                {
+                    addComponentSizeToMap(lengths, IndexComponentType.TERMS_DATA, index.getIndexContext(), indexDescriptor);
+                    addComponentSizeToMap(lengths, IndexComponentType.POSTING_LISTS, index.getIndexContext(), indexDescriptor);
                 }
                 else
                 {

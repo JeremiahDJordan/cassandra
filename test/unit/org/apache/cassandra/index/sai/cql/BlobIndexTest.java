@@ -134,8 +134,8 @@ public class BlobIndexTest extends SAITester
     @Test
     public void testAnalyzerOptionsRejected()
     {
-        createTable("CREATE TABLE %s (k int PRIMARY KEY, b blob, l list<blob>, mk map<blob, text>, mv map<text, blob>)");
-        for (String target : new String[]{ "b", "l", "ENTRIES(mk)", "ENTRIES(mv)" })
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, b blob, l list<blob>, m map<text, blob>)");
+        for (String target : new String[]{ "b", "l", "ENTRIES(m)" })
         {
             for (String option : new String[]{ "'case_sensitive': 'false'", "'normalize': 'true'", "'ascii': 'true'",
                                                "'index_analyzer': 'standard'", "'query_analyzer': 'standard'" })

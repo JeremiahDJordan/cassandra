@@ -18,6 +18,7 @@
 package org.apache.cassandra.index.sai.disk.format;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -34,6 +35,7 @@ import javax.annotation.Nullable;
 import com.google.common.base.Preconditions;
 
 import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.StorageAttachedIndexGroup;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
@@ -54,6 +56,24 @@ import org.apache.cassandra.io.sstable.format.SSTableReader;
  */
 public class SSTableIndexComponentsState
 {
+    /**
+     * An index group other than {@link StorageAttachedIndexGroup} whose indexes have per-index components.
+     */
+    public interface ComponentsOwner
+    {
+        /**
+         * @return the state with the complete builds that the TOC of the sstable lists for the indexes of this group
+         */
+        SSTableIndexComponentsState addTo(SSTableIndexComponentsState state, SSTableReader sstable);
+
+        /**
+         * Lets searches use the builds that the TOCs list, where these aren't the open ones. Called for sstables of the
+         * table that others have built an index for, once their files can be read and
+         * {@link org.apache.cassandra.io.sstable.SSTable#reloadComponentsFromTOC} has been called.
+         */
+        void onComponentsChanged(Collection<SSTableReader> sstables);
+    }
+
     public static final SSTableIndexComponentsState EMPTY = new SSTableIndexComponentsState(null, Map.of());
 
     // The state of the per-sstable group of components, if they exist.
@@ -98,11 +118,12 @@ public class SSTableIndexComponentsState
     /**
      * Extracts the current index components state of a particular SSTable.
      * <p>
-     * This method delegates to {@link #of(IndexDescriptor)}, so see that method for additional details.
+     * For the indexes of SAI this method delegates to {@link #of(IndexDescriptor)}, so see that method for additional
+     * details. A {@link ComponentsOwner} adds its own, which don't need the per-sstable group.
      *
      * @param sstable the sstable for which to get the component state.
      * @return the state of the sstable's complete index components. If the sstable belongs to a table that is not
-     * indexed (or not by SAI), then this will be {@link #EMPTY}.
+     * indexed (or not with SAI components), then this will be {@link #EMPTY}.
      *
      * @throws IllegalStateException if the {@link org.apache.cassandra.db.ColumnFamilyStore} of the sstable cannot
      * be found for some reason (it is necessary to retrieve the underlying {@link IndexDescriptor}). This may happen
@@ -115,11 +136,13 @@ public class SSTableIndexComponentsState
             throw new IllegalStateException("Cannot find the ColumnFamilyStore for the sstable " + sstable);
 
         StorageAttachedIndexGroup saiGroup = StorageAttachedIndexGroup.getIndexGroup(cfs);
-        // If the table is not indexed (at least by SAI), fine.
-        if (saiGroup == null)
-            return SSTableIndexComponentsState.EMPTY;
-
-        return SSTableIndexComponentsState.of(saiGroup.descriptorFor(sstable));
+        SSTableIndexComponentsState state = saiGroup == null ? EMPTY : of(saiGroup.descriptorFor(sstable));
+        for (Index.Group group : cfs.indexManager.listIndexGroups())
+        {
+            if (group instanceof ComponentsOwner)
+                state = ((ComponentsOwner) group).addTo(state, sstable);
+        }
+        return state;
     }
 
     public static Builder builder()

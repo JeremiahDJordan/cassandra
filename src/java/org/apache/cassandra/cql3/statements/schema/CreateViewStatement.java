@@ -369,6 +369,7 @@ public final class CreateViewStatement extends AlterSchemaStatement
                       "Data in a materialized view always expire at the same time than " +
                       "the corresponding data in the parent table.");
         }
+
     }
 
     /*

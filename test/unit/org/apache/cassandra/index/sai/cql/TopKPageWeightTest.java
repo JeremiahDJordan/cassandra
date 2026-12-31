@@ -74,7 +74,12 @@ public class TopKPageWeightTest extends SAITester
     @Test
     public void testBestRowsAreReturned() throws Throwable
     {
-        createTable("CREATE TABLE %s (p int, k int, n int, body text, v vector<float, 2>, PRIMARY KEY (p, k))");
+        testBestRowsAreReturned("");
+    }
+
+    private void testBestRowsAreReturned(String options) throws Throwable
+    {
+        createTable("CREATE TABLE %s (p int, k int, n int, body text, v vector<float, 2>, PRIMARY KEY (p, k))" + options);
         createIndex("CREATE CUSTOM INDEX ON %s(n) USING 'StorageAttachedIndex'");
         createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
         createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function': 'euclidean'}");

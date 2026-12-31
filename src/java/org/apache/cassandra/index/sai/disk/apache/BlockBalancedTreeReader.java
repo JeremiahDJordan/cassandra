@@ -22,6 +22,7 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.ByteOrder;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
@@ -178,11 +179,21 @@ class BlockBalancedTreeReader extends BlockBalancedTreeWalker
      */
     public CloseableIterator<RowIdWithByteComparable> iterate(@Nullable IntersectVisitor visitor, boolean ascending, Function<byte[], ByteComparable> termMapper)
     {
+        return iterate(visitor, ascending, termMapper, null, 0);
+    }
+
+    /**
+     * Same as {@link #iterate(IntersectVisitor, boolean, Function)}, without the rows of the value {@code resumeValue},
+     * if any, before {@code resumeRow}.
+     */
+    public CloseableIterator<RowIdWithByteComparable> iterate(@Nullable IntersectVisitor visitor, boolean ascending, Function<byte[], ByteComparable> termMapper,
+                                                              @Nullable byte[] resumeValue, int resumeRow)
+    {
         List<long[]> leaves = new ArrayList<>(); // {nodeID, leafBlockFP}, in increasing order of their values
         collectLeaves(newTraversalState(), visitor, minPackedValue, maxPackedValue, leaves);
         if (!ascending)
             Collections.reverse(leaves);
-        return new LeafIterator(leaves, visitor, ascending, termMapper);
+        return new LeafIterator(leaves, visitor, ascending, termMapper, resumeValue, resumeRow);
     }
 
     private void collectLeaves(TraversalState state, @Nullable IntersectVisitor visitor, byte[] minPackedValue, byte[] maxPackedValue, List<long[]> leaves)
@@ -218,6 +229,9 @@ class BlockBalancedTreeReader extends BlockBalancedTreeWalker
         private final IntersectVisitor visitor;
         private final boolean ascending;
         private final Function<byte[], ByteComparable> termMapper;
+        @Nullable
+        private final byte[] resumeValue;
+        private final int resumeRow;
         private final IndexInput treeInput;
         private final IndexInput postingsInput;
         private final IndexInput postingsSummaryInput;
@@ -226,12 +240,15 @@ class BlockBalancedTreeReader extends BlockBalancedTreeWalker
         private final List<RowIdWithByteComparable> current = new ArrayList<>();
         private int currentIndex = 0;
 
-        LeafIterator(List<long[]> leaves, @Nullable IntersectVisitor visitor, boolean ascending, Function<byte[], ByteComparable> termMapper)
+        LeafIterator(List<long[]> leaves, @Nullable IntersectVisitor visitor, boolean ascending, Function<byte[], ByteComparable> termMapper,
+                     @Nullable byte[] resumeValue, int resumeRow)
         {
             this.leaves = leaves;
             this.visitor = visitor;
             this.ascending = ascending;
             this.termMapper = termMapper;
+            this.resumeValue = resumeValue;
+            this.resumeRow = resumeRow;
             this.treeInput = IndexFileUtils.instance().openInput(treeIndexFile);
             this.postingsInput = IndexFileUtils.instance().openInput(postingsFile);
             this.postingsSummaryInput = IndexFileUtils.instance().openInput(postingsFile);
@@ -286,8 +303,11 @@ class BlockBalancedTreeReader extends BlockBalancedTreeWalker
             for (int i = 0; i < count; i++)
             {
                 int index = ascending ? i : count - 1 - i;
+                int rowId = rowIds[postingOrdinals[index]];
+                if (rowId < resumeRow && Arrays.equals(values[index], resumeValue))
+                    continue;
                 if (visitor == null || visitor.contains(values[index]))
-                    current.add(new RowIdWithByteComparable(rowIds[postingOrdinals[index]], termMapper.apply(values[index])));
+                    current.add(new RowIdWithByteComparable(rowId, termMapper.apply(values[index])));
             }
         }
 

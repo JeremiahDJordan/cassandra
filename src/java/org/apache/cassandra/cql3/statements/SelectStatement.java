@@ -29,10 +29,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.NavigableSet;
 import java.util.Objects;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.SortedSet;
 import java.util.TreeMap;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Predicate;
 import java.util.function.UnaryOperator;
 import java.util.stream.Collectors;
 import javax.annotation.Nullable;
@@ -40,7 +42,6 @@ import javax.annotation.concurrent.ThreadSafe;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.MoreObjects;
-import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Iterables;
 import org.apache.commons.lang3.builder.ToStringBuilder;
@@ -55,12 +56,14 @@ import org.slf4j.LoggerFactory;
 import org.apache.cassandra.audit.AuditLogContext;
 import org.apache.cassandra.audit.AuditLogEntryType;
 import org.apache.cassandra.auth.Permission;
+import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DataStorageSpec;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLStatement;
 import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.cql3.ColumnSpecification;
 import org.apache.cassandra.cql3.CqlBuilder;
+import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.cql3.PageSize;
 import org.apache.cassandra.cql3.QualifiedName;
 import org.apache.cassandra.cql3.QueryOptions;
@@ -72,6 +75,7 @@ import org.apache.cassandra.cql3.VariableSpecifications;
 import org.apache.cassandra.cql3.WhereClause;
 import org.apache.cassandra.cql3.functions.Function;
 import org.apache.cassandra.cql3.restrictions.ExternalRestriction;
+import org.apache.cassandra.cql3.restrictions.IndexRestrictions;
 import org.apache.cassandra.cql3.restrictions.Restrictions;
 import org.apache.cassandra.cql3.restrictions.StatementRestrictions;
 import org.apache.cassandra.db.guardrails.GuardrailsConfigProvider;
@@ -124,6 +128,7 @@ import org.apache.cassandra.db.marshal.Redaction;
 import org.apache.cassandra.db.partitions.PartitionIterator;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.RowIterator;
+import org.apache.cassandra.db.transform.Transformation;
 import org.apache.cassandra.db.view.View;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.dht.Bounds;
@@ -135,6 +140,7 @@ import org.apache.cassandra.exceptions.RequestFailureReason;
 import org.apache.cassandra.exceptions.RequestValidationException;
 import org.apache.cassandra.exceptions.UnauthorizedException;
 import org.apache.cassandra.gms.DataStaxFeatureSupport;
+import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.IndexRegistry;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.metrics.ClientRequestSizeMetrics;
@@ -153,6 +159,7 @@ import org.apache.cassandra.service.StorageProxy;
 import org.apache.cassandra.service.pager.AggregationQueryPager;
 import org.apache.cassandra.service.pager.PagingState;
 import org.apache.cassandra.service.pager.QueryPager;
+import org.apache.cassandra.service.pager.SortedPagingState;
 import org.apache.cassandra.service.reads.thresholds.CoordinatorWarnings;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.transport.Dispatcher;
@@ -169,6 +176,7 @@ import static org.apache.cassandra.cql3.statements.RequestValidations.checkNull;
 import static org.apache.cassandra.cql3.statements.RequestValidations.checkTrue;
 import static org.apache.cassandra.cql3.statements.RequestValidations.invalidRequest;
 import static org.apache.cassandra.db.filter.DataLimits.NO_LIMIT;
+import static org.apache.cassandra.index.sai.disk.v1.IndexWriterConfig.MAX_TOP_K;
 import static org.apache.cassandra.utils.ByteBufferUtil.UNSET_BYTE_BUFFER;
 
 /**
@@ -194,6 +202,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
     public static final String TOPK_CONSISTENCY_LEVEL_WARNING = "Top-K queries can only be run with consistency level ONE " +
                                                                 "/ LOCAL_ONE / NODE_LOCAL. Consistency level %s was requested. " +
                                                                 "Downgrading the consistency level to %s.";
+    public static final String SERIAL_INDEX_SEARCH_ERROR = "Searches with a JSON index of rows can't be run with consistency level %s";
     public static final String TOPK_OFFSET_ERROR = "Top-K queries cannot be run with an offset. Offset was set to %d.";
     public static final String GROUP_BY_FUNCTION_PEER_VERSION_ERROR = "GROUP BY functions aren't supported while the query can contact nodes on a " +
                                                                       "messaging version before 5.0: nodes %s may run DataStax 4.0, which can't read them";
@@ -275,6 +284,9 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
     @Override
     public short[] getPartitionKeyBindVariableIndexes()
     {
+        // Markers in a disjunction do not identify a routing key.
+        if (restrictions.hasRestrictionUnderOr(ColumnMetadata.Kind.PARTITION_KEY))
+            return null;
         return bindVariables.getPartitionKeyBindVariableIndexes(table);
     }
 
@@ -360,11 +372,60 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                                                              .filter(c -> restrictions.isRestricted(c) || isGroupedByFunctionOf(c))
                                                              .collect(Collectors.toList());
 
-            if (!queriedMaskedColumns.isEmpty())
-                throw new UnauthorizedException(format("User %s has no UNMASK nor SELECT_MASKED permission on table %s.%s, " +
-                                                       "cannot query masked columns %s",
-                                                       state.getUser().getName(), keyspace(), table(), queriedMaskedColumns));
+            checkNoMaskedColumns(state, queriedMaskedColumns);
         }
+
+        ColumnMetadata scoreColumn = selection.scoreColumn();
+        if (scoreColumn != null && scoreColumn.sythenticSourceColumn != null)
+        {
+            authorizeScore(state, table.getColumn(scoreColumn.sythenticSourceColumn));
+        }
+    }
+
+    /**
+     * The scores for some chosen vectors or terms give the value of the ordered column, which only users with UNMASK can
+     * see. If masking is disabled, all users see the values anyway.
+     */
+    private void authorizeScore(ClientState state, ColumnMetadata column)
+    {
+        if (column == null || !column.isMasked() || !DatabaseDescriptor.getDynamicDataMaskingEnabled())
+            return;
+
+        if (!state.hasTablePermission(table, Permission.UNMASK))
+            throw new UnauthorizedException(format("User %s has no UNMASK permission on table %s.%s, " +
+                                                   "cannot select the score of masked column %s",
+                                                   state.getUser().getName(), keyspace(), table(), column.name));
+    }
+
+    private void checkNoMaskedColumns(ClientState state, List<ColumnMetadata> queriedMaskedColumns)
+    {
+        if (!queriedMaskedColumns.isEmpty())
+            throw new UnauthorizedException(format("User %s has no UNMASK nor SELECT_MASKED permission on table %s.%s, " +
+                                                   "cannot query masked columns %s",
+                                                   state.getUser().getName(), keyspace(), table(), queriedMaskedColumns));
+    }
+
+    /**
+     * Only the value of a custom expression, which can be a bind variable, tells whether it restricts columns that its index doesn't depend on.
+     */
+    private void authorizeCustomExpressions(RowFilter filter, ClientState state)
+    {
+        if (filter.customExpression == null || !table.hasMaskedColumns()
+            || state.hasTablePermission(table, Permission.UNMASK) || state.hasTablePermission(table, Permission.SELECT_MASKED))
+            return;
+
+        List<ColumnMetadata> maskedColumns = new ArrayList<>();
+        for (ColumnMetadata column : table.columns())
+        {
+            if (!column.isMasked())
+                continue;
+            boolean isRestricted = false;
+            for (RowFilter.Expression expression : filter.expressions())
+                isRestricted |= expression.isCustom() && ((RowFilter.CustomExpression) expression).restricts(column);
+            if (isRestricted)
+                maskedColumns.add(column);
+        }
+        checkNoMaskedColumns(state, maskedColumns);
     }
 
     /**
@@ -457,6 +518,12 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                 pageSize.getUnit() == PageSize.PageUnit.ROWS && !pageSize.isCompleted(userLimits.count(), PageSize.PageUnit.ROWS));
     }
 
+    private boolean canSkipPaging(ReadQuery query, PageSize pageSize, int userOffset, @Nullable AggregationSpecification aggregationSpec, QueryOptions options, ClientState state)
+    {
+        return aggregationSpec == null && canSkipPaging(query.limits(), pageSize, options.getPagingState(), query.isTopK())
+               || needsSinglePage(query, userOffset, aggregationSpec, options, state);
+    }
+
     @Override
     public ResultMessage.Rows execute(QueryState state, QueryOptions options, Dispatcher.RequestTime requestTime)
     {
@@ -476,10 +543,9 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                                        @Nullable ReadQuery externalQuery,
                                        Dispatcher.RequestTime requestTime)
     {
-        ConsistencyLevel cl = options.getConsistency();
-        checkNotNull(cl, "Invalid empty consistency level");
+        checkNotNull(options.getConsistency(), "Invalid empty consistency level");
 
-        cl.validateForRead();
+        options.getConsistency().validateForRead();
         validateQueryOptions(state, options);
 
         long nowInSec = options.getNowInSeconds(state);
@@ -502,10 +568,12 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
             // getQuery(...) validates the query it builds before returning it; do the same for the supplied one.
             query = externalQuery;
             checkOrderingWithoutIndex(query);
-            query.validateSelectOptions(selectOptions, state.getClientState(), options.getConsistency());
+            query.validateSelectOptions(selectOptions.bind(options), state.getClientState(), options.getConsistency());
             checkGroupByFunctionPeers(query, options.getConsistency());
             query.maybeValidateIndexes();
         }
+        // getQuery can lower it
+        ConsistencyLevel cl = options.getConsistency();
 
         if (options.isReadThresholdsEnabled())
             query.trackWarnings();
@@ -558,12 +626,13 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                                             Dispatcher.RequestTime requestTime,
                                             boolean unmask)
     {
-        if (aggregationSpec == null && canSkipPaging(query.limits(), pageSize, options.getPagingState(), query.isTopK()))
+        if (canSkipPaging(query, pageSize, userOffset, aggregationSpec, options, state.getClientState()))
             return execute(query, options, state.getClientState(), selectors, nowInSec, userLimit, userOffset, null,
                            requestTime, unmask);
 
         QueryPager pager = getPager(query, options);
         return execute(state,
+                       query,
                        Pager.forDistributedQuery(pager, cl, state.getClientState()),
                        options,
                        selectors,
@@ -643,8 +712,10 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                                                    Dispatcher.RequestTime requestTime)
     {
         Objects.requireNonNull(query, "query");
+        checkNotNull(options.getConsistency(), "Invalid empty consistency level");
         // Top-K needs the specific validation/CL-downgrade handling in getQuery, which this entry point bypasses.
-        checkFalse(query.isTopK(), "Top-K queries are not supported by executeWithReadQuery");
+        checkFalse(query.isTopK() || readsOneReplica(query.rowFilter()), "Top-K queries are not supported by executeWithReadQuery");
+        checkSerialReads(query.rowFilter(), options.getConsistency());
         checkFalse(SystemKeyspacesFiltering.filters(table, state.getClientState())
                    && !SystemKeyspacesFiltering.isRestricted(query.rowFilter()),
                    "executeWithReadQuery needs a query built with the request's ClientState: " +
@@ -681,14 +752,57 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                               AggregationSpecification aggregationSpec)
     {
         IndexRegistry indexRegistry = IndexRegistry.obtain(table);
-        RowFilter rowFilter = SystemKeyspacesFiltering.filter(restrictions.getRowFilter(indexRegistry, options, state, selectOptions), table, state);
-        DataLimits dataLimits = getDataLimits(state, userLimit, perPartitionLimit, userOffset, aggregationSpec);
-        if (restrictions.hasIndexBasedOrdering())
+        SelectOptions boundOptions = selectOptions.bind(options);
+        boolean ignoresOrder = aggregationSpec == AggregationSpecification.AGGREGATE_EVERYTHING && selection.ignoresOrder();
+        RowFilter restrictionsFilter = restrictions.getRowFilter(indexRegistry, options, state, boundOptions);
+        if (ignoresOrder && isOrderedByValues(restrictionsFilter))
+            restrictionsFilter = restrictionsFilter.withoutOrder();
+        RowFilter rowFilter = SystemKeyspacesFiltering.filter(restrictionsFilter, table, state);
+        authorizeCustomExpressions(rowFilter, state);
+        boolean hasIndexBasedOrdering = restrictions.hasIndexBasedOrdering();
+        if (!hasIndexBasedOrdering && rowFilter.hasANN())
         {
-            // The replicas return the rows in the order of their keys, so a limit on their size could leave out the best ones.
-            // It is applied to the result, see limitPageWeight.
-            dataLimits = dataLimits.withBytesLimit(NO_LIMIT);
+            // the value of a custom expression has the order
+            hasIndexBasedOrdering = true;
+            columnFilter = withOrderOfExpression(columnFilter, rowFilter, indexRegistry, state);
         }
+        DataLimits dataLimits = getDataLimits(state, userLimit, perPartitionLimit, userOffset, aggregationSpec);
+
+        if (restrictions.hasIndexBasedOrdering() && rowFilter.scalarOrdering() != null)
+        {
+            PagingState paging = options.getPagingState();
+            PageSize size = options.getPageSize();
+            boolean enabled = CassandraRelevantProperties.SAI_ENABLE_DEEP_PAGING.getBoolean()
+                              && size.isDefined() && size.rows() > 0 && size.getUnit() == PageSize.PageUnit.ROWS
+                              && perPartitionLimit == NO_LIMIT && !parameters.isDistinct
+                              && userOffset == NO_OFFSET && aggregationSpec == null && dataLimits.bytes() == NO_LIMIT;
+            checkFalse(paging != null && !enabled, "Sorted paging requires row paging and cassandra.sai.enable_deep_paging");
+            boolean paged = enabled && (paging != null || userLimit > Math.min(size.getSize(), MAX_TOP_K));
+            String refusal = paged ? sortedPagingRefusal(options, state, rowFilter.scalarOrdering()) : null;
+            if (refusal != null)
+            {
+                // Without paging, a query within the top-K limit returns all its rows at once.
+                checkTrue(paging == null && userLimit <= MAX_TOP_K, refusal);
+                paged = false;
+            }
+            if (paged)
+            {
+                checkFalse(paging != null && (paging.partitionKey == null || !paging.partitionKey.hasRemaining()
+                                               || paging.rowMark != null || paging.remaining <= 0
+                                               || paging.remaining > userLimit || paging.remainingInPartition != 0),
+                           "Invalid sorted paging state");
+                size.guard(table(), state);
+                int remaining = paging == null ? userLimit : paging.remaining;
+                int pageLimit = Math.min(MAX_TOP_K, size.minRowsCount(remaining));
+                dataLimits = dataLimits.forPaging(PageSize.inRows(pageLimit));
+                rowFilter = rowFilter.withOrderingCursor(paging == null ? ByteBufferUtil.EMPTY_BYTE_BUFFER : paging.partitionKey);
+            }
+        }
+
+        // The replicas return the rows of a top-K query in the order of their keys, so a limit on their size could leave out
+        // the best ones. It is applied to the result, see limitPageWeight.
+        if (hasIndexBasedOrdering)
+            dataLimits = dataLimits.withBytesLimit(NO_LIMIT);
 
         // A top-K read is downgraded to a consistency level without reconciliation below. If its filter is strict, it
         // reads the same way with the filter of the downgraded level, so it's built with that filter from the start.
@@ -707,9 +821,14 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
             Guardrails.nonPartitionRestrictedIndexQueryEnabled.ensureEnabled(state);
 
         checkOrderingWithoutIndex(query);
+        checkPartitionKeyINIndex(query);
+        checkIndexOfOrderedExpression(rowFilter, query);
+        checkScoreOfExpression(rowFilter, state);
 
-        // Handle additional validation for topK queries
-        if (restrictions.hasIndexBasedOrdering())
+        checkSerialReads(rowFilter, options.getConsistency());
+
+        // Top-K queries and sorted searches of an index that can't reconcile the answers of several replicas
+        if (hasIndexBasedOrdering || readsOneReplica(rowFilter))
         {
             // We aren't going to allow SERIAL at all, so we can error out on those.
             checkFalse(options.getConsistency() == ConsistencyLevel.LOCAL_SERIAL ||
@@ -738,10 +857,15 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                 else if (rowFilter.needsReconciliation())
                 {
                     rowFilter = rowFilter.withoutReconciliation();
+                    queryFilter = rowFilter;
                     query = getReadQuery(options, state, columnFilter, rowFilter, dataLimits, nowInSec);
                 }
             }
+        }
 
+        // Handle additional validation for topK queries
+        if (hasIndexBasedOrdering)
+        {
             // We don't support offset for top-k queries.
             checkFalse(userOffset != NO_OFFSET, String.format(TOPK_OFFSET_ERROR, userOffset));
 
@@ -758,7 +882,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
 
         guardIntersectFiltering(rowFilter, options.getConsistency(), state);
 
-        query.validateSelectOptions(selectOptions, state, options.getConsistency());
+        query.validateSelectOptions(boundOptions, state, options.getConsistency());
         checkGroupByFunctionPeers(query, options.getConsistency());
 
         // If there's a secondary index that the command can use, have it validate the request parameters.
@@ -790,8 +914,89 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
      */
     private void checkOrderingWithoutIndex(ReadQuery query)
     {
-        checkFalse(!parameters.orderings.isEmpty() && !query.rowFilter().hasOrdering() && hasIndexQueryPlan(query),
+        checkFalse(!parameters.orderings.isEmpty() && !restrictions.hasIndexBasedOrdering() && hasIndexQueryPlan(query),
                    ORDER_BY_WITH_INDEX_MESSAGE);
+    }
+
+    /**
+     * Rejects a read of the partitions of an IN on the partition key that uses an index that can't serve it. The index
+     * depends on the index hints and on sai_options.prioritize_over_legacy_index when several indexes can serve the read.
+     */
+    private void checkPartitionKeyINIndex(ReadQuery query)
+    {
+        if (restrictions.isKeyRange() || !restrictions.keyIsInRelation())
+            return;
+
+        checkFalse(usesIndexWithoutPartitionKeyIN(query), StatementRestrictions.INDEX_WITH_IN_ON_PK_MESSAGE);
+        if (query instanceof SinglePartitionReadQuery.Group)
+        {
+            for (SinglePartitionReadQuery partitionQuery : ((SinglePartitionReadQuery.Group<?>) query).queries)
+                checkFalse(usesIndexWithoutPartitionKeyIN(partitionQuery), StatementRestrictions.INDEX_WITH_IN_ON_PK_MESSAGE);
+        }
+    }
+
+    private static boolean usesIndexWithoutPartitionKeyIN(ReadQuery query)
+    {
+        return query.indexQueryPlan() != null && !query.indexQueryPlan().supportsPartitionKeyIN();
+    }
+
+    /**
+     * The coordinator merges the rows of the replicas by a column that isn't in the prepared selection, and that the
+     * client doesn't get. It doesn't need the columns of the expression, which the replicas test.
+     */
+    private ColumnFilter withOrderOfExpression(ColumnFilter columnFilter, RowFilter rowFilter, IndexRegistry indexRegistry, ClientState state)
+    {
+        Index index = indexRegistry.getIndex(rowFilter.customExpression.getTargetIndex());
+        for (RowFilter.Expression expression : rowFilter.root().expressions())
+        {
+            if (expression.operator() != Operator.ANN)
+                continue;
+            if (index == null)
+                throw IndexRestrictions.indexNotFound(rowFilter.customExpression.getTargetIndex().name, table);
+            Integer candidates = expression.annOptions().rerankK;
+            if (candidates != null)
+                Guardrails.annRerankKMaxValue.guard(candidates, "candidates", false, state);
+
+            ColumnFilter.Builder builder = columnFilter.isWildcard() ? ColumnFilter.selectionBuilder() : ColumnFilter.allRegularColumnsBuilder(table, false);
+            for (ColumnMetadata column : columnFilter.isWildcard() ? table.regularAndStaticColumns() : columnFilter.queriedColumns())
+            {
+                if (columnFilter.isWildcard() || selection.getColumns().contains(column) || !index.dependsOn(column))
+                    builder.add(column, columnFilter);
+            }
+            builder.add(Ordering.Ann.sortedColumn(expression.column()));
+            return builder.build();
+        }
+        return columnFilter;
+    }
+
+    /**
+     * Without its index, which can be dropped at any time, the rows would come in the order of their tokens.
+     */
+    private void checkIndexOfOrderedExpression(RowFilter rowFilter, ReadQuery query)
+    {
+        RowFilter.CustomExpression expression = rowFilter.customExpression;
+        if (expression != null && !query.isEmpty() && !hasIndexQueryPlan(query) && (expression.isOrdered() || rowFilter.hasANN()))
+            throw IndexRestrictions.indexNotFound(expression.getTargetIndex().name, table);
+    }
+
+    /**
+     * Only the value of a custom expression, which can be a bind variable, tells whether the rows have a score.
+     */
+    private void checkScoreOfExpression(RowFilter rowFilter, ClientState state)
+    {
+        if (selection.scoreColumn() == null || !parameters.orderings.isEmpty())
+            return;
+
+        RowFilter.CustomExpression expression = rowFilter.customExpression;
+        ColumnMetadata column = expression == null ? null : expression.selectScore();
+        checkNotNull(column, Selectable.WithScore.NO_SCORE);
+        // the index can have the column as it was before it got its mask
+        authorizeScore(state, table.getColumn(column.name));
+        for (ColumnMetadata other : table.columns())
+        {
+            if (other.isMasked() && expression.isOrderedBy(other))
+                authorizeScore(state, other);
+        }
     }
 
     /**
@@ -811,6 +1016,22 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
             }
         }
         return false;
+    }
+
+    private static boolean isOrderedByValues(RowFilter filter)
+    {
+        return filter.customExpression != null && filter.customExpression.isOrderedByValues();
+    }
+
+    private static boolean readsOneReplica(RowFilter filter)
+    {
+        return filter.customExpression != null && filter.customExpression.readsOneReplica();
+    }
+
+    private static void checkSerialReads(RowFilter filter, ConsistencyLevel consistency)
+    {
+        checkFalse(consistency.isSerialConsistency() && filter.customExpression != null && !filter.customExpression.supportsSerialReads(),
+                   SERIAL_INDEX_SEARCH_ERROR, consistency);
     }
 
     /**
@@ -866,29 +1087,11 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
         ResultMessage.Rows msg;
         try (PartitionIterator data = limitPageWeight(query, query.execute(options.getConsistency(), state, requestTime), state))
         {
-            msg = processResults(data, options, selectors, nowInSec, userLimit, userOffset, aggregationSpec, unmask, state);
+            msg = processResults(query, data, options, selectors, nowInSec, userLimit, userOffset, aggregationSpec, unmask, state);
         }
         // The iterator is now closed: any doOnClose callbacks (e.g. StorageProxy.getRangeSlice's populateCostSensors)
         // have fired and sensor values are fully populated before we read them below.
-        RequestSensors sensors = RequestTracker.instance.get();
-        if (sensors != null)
-        {
-            sensors.syncAllSensors();
-
-            Context context = Context.from(this.table);
-            SensorsCustomParams.addSensorToCQLResponse(msg, options.getProtocolVersion(), sensors, context, Type.READ_BYTES);
-            SensorsCustomParams.addSensorToCQLResponse(msg, options.getProtocolVersion(), sensors, context, Type.READ_EXECUTION_TIME);
-            Context requestContext = Context.from(sensors);
-            SensorsCustomParams.addSensorToCQLResponse(msg, options.getProtocolVersion(), sensors, requestContext, Type.READ_COST);
-            // Registered only for SERIAL/LOCAL_SERIAL reads (to cover the Paxos write work); absent for regular reads
-            // and silently skipped by addSensorToCQLResponse in that case.
-            SensorsCustomParams.addSensorToCQLResponse(msg, options.getProtocolVersion(), sensors, requestContext, Type.WRITE_COST);
-            SensorsCustomParams.addSensorToCQLResponse(msg, options.getProtocolVersion(), sensors, requestContext, Type.TOTAL_COST);
-            // Non-zero only for SERIAL/LOCAL_SERIAL reads (Paxos Prepare+Propose+optional replay Commit); zero
-            // for regular reads and silently skipped by addSensorToCQLResponse's zero-value guard in that case.
-            SensorsCustomParams.addSensorToCQLResponse(msg, options.getProtocolVersion(), sensors, context, Type.WRITE_EXECUTION_TIME);
-            SensorsCustomParams.addSensorToCQLResponse(msg, options.getProtocolVersion(), sensors, context, Type.WRITE_BYTES);
-        }
+        addSensors(msg, options);
         return msg;
     }
 
@@ -982,6 +1185,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
     }
 
     private ResultMessage.Rows execute(QueryState state,
+                                       ReadQuery query,
                                        Pager pager,
                                        QueryOptions options,
                                        Selectors selectors,
@@ -1017,6 +1221,27 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                   "Cannot page queries with both ORDER BY and a IN restriction on the partition key;"
                   + " you must either remove the ORDER BY or the IN and sort client side, or disable paging for this query");
 
+        if (aggregationSpec == AggregationSpecification.AGGREGATE_EVERYTHING && selectors.isCountStar()
+            && userOffset == NO_OFFSET && userLimit == NO_LIMIT && perPartitionLimit == null && !parameters.isDistinct
+            && options.getPagingState() == null && (!pageSize.isDefined() || pageSize.getUnit() == PageSize.PageUnit.ROWS)
+            && !restrictions.hasPartitionKeyRestrictions() && !restrictions.hasClusteringColumnsRestrictions()
+            && query instanceof PartitionRangeReadCommand && query.indexQueryPlan() instanceof Index.CountingQueryPlan)
+        {
+            Index.CountingQueryPlan plan = (Index.CountingQueryPlan) query.indexQueryPlan();
+            ReadExecutionController local = pager instanceof Pager.InternalPager ? ((Pager.InternalPager) pager).executionController : null;
+            ConsistencyLevel consistency = indexCountConsistency(pager, options, state);
+            OptionalLong count = plan.tryCount((PartitionRangeReadCommand) query, local, consistency, requestTime,
+                                               part -> countRows(part, options, state.getClientState(), requestTime));
+            if (count.isPresent())
+            {
+                ResultSet result = new ResultSet(getResultMetadata().copy());
+                result.addRow(Collections.singletonList(ByteBufferUtil.bytes(count.getAsLong())));
+                ResultMessage.Rows msg = new ResultMessage.Rows(result);
+                addSensors(msg, options);
+                return msg;
+            }
+        }
+
         // If the query has an offset we silently ignore user-facing paging and return all the rows specified by the
         // limit/offset constraints in one go, since regular key-based paging is not supported when using limit/offest
         // paging. However, we still use the query fetch size to internally page the rows. We do that to avoid loading
@@ -1027,10 +1252,93 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                                           ? pager.fetchPage(pageSize, requestTime)
                                           : pager.readAll(pageSize, requestTime))
         {
-            msg = processResults(partitions, options, selectors, nowInSec, userLimit, userOffset, aggregationSpec, unmask, state.getClientState());
+            msg = processResults(query, partitions, options, selectors, nowInSec, userLimit, userOffset, aggregationSpec, unmask, state.getClientState());
         }
         // The iterator is now closed: any doOnClose callbacks (e.g. StorageProxy.getRangeSlice's populateCostSensors)
         // have fired and sensor values are fully populated before we read them below.
+        addSensors(msg, options);
+
+        // Please note that the isExhausted state of the pager only gets updated when we've closed the page, so this
+        // shouldn't be moved inside the 'try' above.
+        if (!pager.isExhausted() && !pager.pager.isTopK())
+            msg.result.metadata.setHasMorePages(pager.state());
+
+        return msg;
+    }
+
+    /** The aggregation pager uses the time left from the original request for each range the index could not count. */
+    private long countRows(PartitionRangeReadCommand command, QueryOptions options, ClientState clientState, Dispatcher.RequestTime requestTime)
+    {
+        QueryPager pager = getPager(command, options);
+        long count = 0;
+        try (PartitionIterator partitions = pager.fetchPage(options.getPageSize(), options.getConsistency(), clientState, requestTime))
+        {
+            while (partitions.hasNext())
+            {
+                try (RowIterator rows = partitions.next())
+                {
+                    while (rows.hasNext())
+                    {
+                        rows.next();
+                        count++;
+                    }
+                }
+            }
+        }
+        return count;
+    }
+
+    /**
+     * Returns the consistency level of a count from indexes, or {@code null} for an internal execution, which has no
+     * timeout and gets the errors as they are. A request of a client at NODE_LOCAL is also executed internally, but it
+     * has the timeout and errors of other requests.
+     */
+    @Nullable
+    private static ConsistencyLevel indexCountConsistency(Pager pager, QueryOptions options, QueryState state)
+    {
+        boolean isClientRequest = !(pager instanceof Pager.InternalPager)
+                                  || (options.getConsistency() == ConsistencyLevel.NODE_LOCAL && !state.getClientState().isInternal);
+        return isClientRequest ? options.getConsistency() : null;
+    }
+
+    private void warn(String msg)
+    {
+        logger.warn(msg);
+        // once per request, even if the query is read again after a refusal
+        ClientWarn.instance.warn(msg, msg);
+    }
+
+    private ResultMessage.Rows processResults(ReadQuery query,
+                                              PartitionIterator partitions,
+                                              QueryOptions options,
+                                              Selectors selectors,
+                                              long nowInSec,
+                                              int userLimit,
+                                              int userOffset,
+                                              AggregationSpecification aggregationSpec,
+                                              boolean unmask,
+                                              ClientState state) throws RequestValidationException
+    {
+        SortedPagingState.LastRow last = null;
+        if (query.isTopK() && query.rowFilter().orderingCursor != null)
+        {
+            last = new SortedPagingState.LastRow();
+            partitions = Transformation.apply(partitions, last);
+        }
+        ResultSet rset = process(partitions, options, selectors, nowInSec, userLimit, userOffset, aggregationSpec, unmask, state);
+        if (last != null && rset.size() == query.limits().count())
+        {
+            int remaining = options.getPagingState() == null ? userLimit : options.getPagingState().remaining;
+            if (remaining != NO_LIMIT)
+                remaining -= rset.size();
+            if (remaining > 0)
+                rset.metadata.setHasMorePages(last.state(query.rowFilter().scalarOrdering(), remaining));
+        }
+        return new ResultMessage.Rows(rset);
+    }
+
+    private void addSensors(ResultMessage<?> msg, QueryOptions options)
+    {
         RequestSensors sensors = RequestTracker.instance.get();
         if (sensors != null)
         {
@@ -1050,34 +1358,6 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
             SensorsCustomParams.addSensorToCQLResponse(msg, options.getProtocolVersion(), sensors, context, Type.WRITE_EXECUTION_TIME);
             SensorsCustomParams.addSensorToCQLResponse(msg, options.getProtocolVersion(), sensors, context, Type.WRITE_BYTES);
         }
-
-        // Please note that the isExhausted state of the pager only gets updated when we've closed the page, so this
-        // shouldn't be moved inside the 'try' above.
-        if (!pager.isExhausted() && !pager.pager.isTopK())
-            msg.result.metadata.setHasMorePages(pager.state());
-
-        return msg;
-    }
-
-    private void warn(String msg)
-    {
-        logger.warn(msg);
-        // once per request, even if the query is read again after a refusal
-        ClientWarn.instance.warn(msg, msg);
-    }
-
-    private ResultMessage.Rows processResults(PartitionIterator partitions,
-                                              QueryOptions options,
-                                              Selectors selectors,
-                                              long nowInSec,
-                                              int userLimit,
-                                              int userOffset,
-                                              AggregationSpecification aggregationSpec,
-                                              boolean unmask,
-                                              ClientState state) throws RequestValidationException
-    {
-        ResultSet rset = process(partitions, options, selectors, nowInSec, userLimit, userOffset, aggregationSpec, unmask, state);
-        return new ResultMessage.Rows(rset);
     }
 
     @Override
@@ -1112,17 +1392,18 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
         // verb handlers (for internode messages), so RequestTracker.instance.get() always returns null here.
         try (ReadExecutionController executionController = query.executionController())
         {
-            if (aggregationSpec == null && canSkipPaging(query.limits(), pageSize, options.getPagingState(), query.isTopK()))
+            if (canSkipPaging(query, pageSize, userOffset, aggregationSpec, options, state.getClientState()))
             {
                 try (PartitionIterator data = limitPageWeight(query, query.executeInternal(executionController), state.getClientState()))
                 {
-                    return processResults(data, options, selectors, nowInSec, userLimit, userOffset, null, unmask, state.getClientState());
+                    return processResults(query, data, options, selectors, nowInSec, userLimit, userOffset, null, unmask, state.getClientState());
                 }
             }
 
             QueryPager pager = getPager(query, options);
 
             return execute(state,
+                           query,
                            Pager.forInternalQuery(pager, executionController),
                            options,
                            selectors,
@@ -1470,6 +1751,72 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
         return builder.build();
     }
 
+    /**
+     * Returns why a query with the given ordering can't be paged, or {@code null} if it can.
+     */
+    @Nullable
+    private String sortedPagingRefusal(QueryOptions options, ClientState state, RowFilter.Expression ordering)
+    {
+        // The paging state only holds the value of one column.
+        if (!ordering.tieBreakers().isEmpty())
+            return "Sorted paging doesn't support ORDER BY on several columns";
+
+        // The rows without a value have no term to resume from.
+        if (Ordering.NullPlacement.decode(ordering.getIndexValue()) != Ordering.NullPlacement.DEFAULT)
+            return "Sorted paging doesn't support NULLS FIRST and NULLS LAST";
+
+        if (!options.getProtocolVersion().isGreaterThan(ProtocolVersion.V3))
+            return "Sorted paging requires native protocol v4 or later";
+
+        if (!MessagingService.supportsDataStax23Features(MessagingService.featureVersion())
+            || !DataStaxFeatureSupport.nodesNotSupportingInAnyMode(table.keyspace, options.getConsistency(),
+                                                                   MessagingService::supportsDataStax23Features).isEmpty())
+            return "Sorted paging requires all participating nodes to support DS 23 in the 5.0 family";
+
+        return maskedPagingRefusal(state, ordering.column()::equals);
+    }
+
+    /**
+     * The paging state of a sorted query holds the values that it is sorted by and the primary key.
+     *
+     * @param sortedBy whether the order of the rows depends on a column
+     * @return why the user can't have a paging state, or {@code null} if they can
+     */
+    @Nullable
+    private String maskedPagingRefusal(ClientState state, Predicate<ColumnMetadata> sortedBy)
+    {
+        if (!table.hasMaskedColumns() || state.hasTablePermission(table, Permission.UNMASK))
+            return null;
+
+        for (ColumnMetadata column : table.columns())
+            if (column.isMasked() && sortedBy.test(column))
+                return "Sorted paging on a masked column requires UNMASK";
+        for (ColumnMetadata key : table.primaryKeyColumns())
+            if (key.isMasked())
+                return "Sorted paging with a masked primary key requires UNMASK";
+        return null;
+    }
+
+    /**
+     * Whether a query that a custom expression sorts returns all its rows at once, as the user can't have its paging state.
+     */
+    private boolean needsSinglePage(ReadQuery query, int userOffset, @Nullable AggregationSpecification aggregationSpec, QueryOptions options, ClientState state)
+    {
+        RowFilter.CustomExpression expression = query.rowFilter().customExpression;
+        if (expression == null || !expression.isOrdered())
+            return false;
+
+        String refusal = maskedPagingRefusal(state, expression::isOrderedBy);
+        if (refusal == null)
+            return false;
+        checkTrue(options.getPagingState() == null, refusal);
+        // these are in one page anyway
+        if (userOffset != NO_OFFSET || aggregationSpec != null)
+            return false;
+        checkTrue(query.limits().count() <= MAX_TOP_K, refusal);
+        return true;
+    }
+
     private DataLimits getDataLimits(ClientState clientState,
                                      int userLimit,
                                      int perPartitionLimit,
@@ -1625,7 +1972,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
 
     public RowFilter getRowFilter(QueryOptions options, ClientState state, IndexRegistry indexRegistry) throws InvalidRequestException
     {
-        RowFilter filter = restrictions.getRowFilter(indexRegistry, options, state, selectOptions);
+        RowFilter filter = restrictions.getRowFilter(indexRegistry, options, state, selectOptions.bind(options), true);
         guardIntersectFiltering(filter, options.getConsistency(), state);
         return SystemKeyspacesFiltering.filter(filter, table, state);
     }
@@ -1786,6 +2133,8 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                         case PARTITION_KEY:
                             result.add(keyComponents[def.position()]);
                             break;
+                        case SYNTHETIC:
+                            // the score of a static or partition key column
                         case STATIC:
                             result.add(partition.staticRow().getColumnData(def), nowInSec);
                             break;
@@ -1925,14 +2274,13 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
             // which are needed to determine what indexes to use for the query and to validate whether filtering is needed.
             IndexHints indexHints = options.parseIndexHints(table, IndexRegistry.obtain(table));
 
-            List<Selectable> selectables = RawSelector.toSelectables(selectClause, table);
+            List<Ordering> orderings = getOrderings(table);
+            List<Selectable> selectables = RawSelector.toSelectables(selectClause, table, getScoreColumn(table, orderings));
             boolean containsOnlyStaticColumns = selectOnlyStaticColumns(table, selectables);
 
             // Besides actual restrictions (where clauses), prepareRestrictions will include pseudo-restrictions
             // on indexed columns to allow pushing ORDER BY into the index; see StatementRestrictions::addOrderingRestrictions.
             // Therefore, we don't want to convert an ANN Ordering column into a +score column until after that.
-            List<Ordering> orderings = getOrderings(table);
-
             StatementRestrictions restrictions = prepareRestrictions(
                     state, table, bindVariables, orderings, indexHints, containsOnlyStaticColumns, forView);
 
@@ -1952,6 +2300,13 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                                                    bindVariables,
                                                    resultSetOrderingColumns,
                                                    restrictions);
+
+            if (selection.scoreColumn() != null)
+            {
+                checkFalse(parameters.isDistinct, "score() is not supported with SELECT DISTINCT");
+                checkTrue(parameters.groups.isEmpty(), "score() is not supported with GROUP BY");
+                checkFalse(selection.isAggregate(), "score() is not supported with aggregate functions");
+            }
 
             if (parameters.isDistinct)
             {
@@ -1998,7 +2353,21 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                                        prepareLimit(bindVariables, limit, ks, limitReceiver()),
                                        prepareLimit(bindVariables, perPartitionLimit, ks, perPartitionLimitReceiver()),
                                        prepareLimit(bindVariables, offset, ks, offsetReceiver()),
-                                       options);
+                                       options.prepare(table, bindVariables));
+        }
+
+        /**
+         * Returns the synthetic column that {@code score()} selects, or {@code null} if the rows have no score.
+         */
+        @Nullable
+        private ColumnMetadata getScoreColumn(TableMetadata table, List<Ordering> orderings)
+        {
+            // see checkScoreOfExpression
+            if (orderings.isEmpty() && !whereClause.root().conjunctiveForm().expressions().isEmpty())
+                return ColumnMetadata.syntheticScoreColumn(table, FloatType.instance);
+            if (orderings.isEmpty() || !orderings.get(0).expression.hasScore())
+                return null;
+            return ColumnMetadata.syntheticScoreColumn(orderings.get(0).expression.getColumn(), FloatType.instance);
         }
 
         private Map<ColumnMetadata, Ordering> getScoreOrdering(List<Ordering> orderings)
@@ -2089,7 +2458,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                             .collect(Collectors.toMap(ordering -> ordering.expression.getColumn(),
                                                       ordering -> ordering,
                                                       (a, b) -> {
-                                                          throw new IllegalStateException("Duplicate keys");
+                                                          throw invalidRequest("Column %s cannot appear more than once in ORDER BY", a.expression.getColumn());
                                                       },
                                                       LinkedHashMap::new));
         }
@@ -2178,7 +2547,8 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                                                       throws InvalidRequestException
         {
             checkFalse(restrictions.hasClusteringColumnsRestrictions() ||
-                       (restrictions.hasNonPrimaryKeyRestrictions() && !restrictions.nonPKRestrictedColumns(true).stream().allMatch(ColumnMetadata::isStatic)),
+                       restrictions.hasRestrictionUnderOr(ColumnMetadata.Kind.CLUSTERING) ||
+                       !Iterables.all(restrictions.nonPKRestrictedColumns(true, false), ColumnMetadata::isStatic),
                        "SELECT DISTINCT with WHERE clause only supports restriction by partition key and/or static columns.");
 
             Collection<ColumnMetadata> requestedColumns = selection.getColumns();
@@ -2306,10 +2676,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
             for (Map.Entry<ColumnMetadata, Ordering> e : orderingColumns.entrySet())
             {
                 if (e.getValue().expression.hasNonClusteredOrdering())
-                {
-                    Preconditions.checkState(orderingColumns.size() == 1);
                     return new IndexColumnComparator();
-                }
             }
 
             if (!restrictions.keyIsInRelation())

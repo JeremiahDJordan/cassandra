@@ -32,11 +32,13 @@ import java.util.Random;
 import org.junit.Test;
 
 import org.apache.cassandra.db.marshal.AbstractType;
+import org.apache.cassandra.db.marshal.CompositeType;
 import org.apache.cassandra.db.marshal.DecimalType;
 import org.apache.cassandra.db.marshal.DoubleType;
 import org.apache.cassandra.db.marshal.FloatType;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.IntegerType;
+import org.apache.cassandra.db.marshal.LongType;
 import org.apache.cassandra.db.marshal.ReversedType;
 import org.apache.cassandra.db.marshal.TimestampType;
 import org.apache.cassandra.db.marshal.UTF8Type;
@@ -556,5 +558,55 @@ public class TermsDistributionTest
     {
         ByteBuffer raw = IntegerType.instance.decompose(BigInteger.valueOf(value));
         return v -> TypeUtil.asComparableBytes(TypeUtil.asIndexBytes(raw, IntegerType.instance), IntegerType.instance, v);
+    }
+
+    @Test
+    public void testJABigintAndMapEntriesOss50() throws IOException
+    {
+        for (AbstractType<?> type : new AbstractType<?>[]{ LongType.instance, ReversedType.getInstance(LongType.instance) })
+        {
+            TermsDistribution.Builder builder = new TermsDistribution.Builder(type, ByteComparable.Version.OSS50, 10, 10, Version.JA);
+            List<ByteComparable> terms = new ArrayList<>();
+            for (long i = -500L; i < 500L; i++)
+                terms.add(Version.JA.onDiskFormat().encodeForTrie(LongType.instance.decompose(i), type));
+            terms.sort((a, b) -> ByteComparable.compare(a, b, ByteComparable.Version.OSS50));
+            for (ByteComparable term : terms)
+                builder.add(term, 1);
+
+            TermsDistribution td = builder.build();
+            byte[] serialized;
+            try (ModernResettableByteBuffersIndexOutput out = new ModernResettableByteBuffersIndexOutput(1024, "", Version.JA))
+            {
+                td.write(out);
+                serialized = out.toArrayCopy();
+            }
+            TermsDistribution deserialized = TermsDistribution.read(new ByteArrayIndexInput("", serialized, ByteOrder.LITTLE_ENDIAN), type);
+            ByteComparable boundA = Version.JA.onDiskFormat().encodeForTrie(LongType.instance.decompose(-200L), type);
+            ByteComparable boundB = Version.JA.onDiskFormat().encodeForTrie(LongType.instance.decompose(200L), type);
+            ByteComparable lower = type.isReversed() ? boundB : boundA;
+            ByteComparable upper = type.isReversed() ? boundA : boundB;
+            long estimate = deserialized.estimateNumRowsInRange(lower, true, upper, true);
+            assertTrue("Unexpected estimate " + estimate + " for " + type, estimate >= 350 && estimate <= 450);
+        }
+
+        CompositeType mapEntryType = CompositeType.getInstance(UTF8Type.instance, LongType.instance);
+        TermsDistribution.Builder builder = new TermsDistribution.Builder(mapEntryType, ByteComparable.Version.OSS50, 10, 10, Version.JA);
+        for (long i = 0; i < 500; i++)
+        {
+            ByteBuffer entry = mapEntryType.decompose("k", i);
+            builder.add(Version.JA.onDiskFormat().encodeForTrie(entry, mapEntryType), 1);
+        }
+        TermsDistribution td = builder.build();
+        byte[] serialized;
+        try (ModernResettableByteBuffersIndexOutput out = new ModernResettableByteBuffersIndexOutput(1024, "", Version.JA))
+        {
+            td.write(out);
+            serialized = out.toArrayCopy();
+        }
+        TermsDistribution deserialized = TermsDistribution.read(new ByteArrayIndexInput("", serialized, ByteOrder.LITTLE_ENDIAN), mapEntryType);
+        ByteComparable lower = Version.JA.onDiskFormat().encodeForTrie(mapEntryType.decompose("k", 100L), mapEntryType);
+        ByteComparable upper = Version.JA.onDiskFormat().encodeForTrie(mapEntryType.decompose("k", 300L), mapEntryType);
+        long estimate = deserialized.estimateNumRowsInRange(lower, true, upper, true);
+        assertTrue("Unexpected map entry estimate " + estimate, estimate >= 160 && estimate <= 240);
     }
 }

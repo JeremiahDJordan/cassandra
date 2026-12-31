@@ -29,7 +29,9 @@ import java.math.BigDecimal;
 import java.math.MathContext;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -37,19 +39,25 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.NavigableSet;
+import java.util.NoSuchElementException;
 import java.util.Set;
 import java.util.SortedSet;
+import java.util.concurrent.ConcurrentSkipListMap;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.function.Function;
+import java.util.function.IntPredicate;
 import java.util.function.LongConsumer;
 import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.Iterators;
+import com.google.common.collect.Maps;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import io.github.jbellis.jvector.util.RamUsageEstimator;
 import io.netty.util.concurrent.FastThreadLocal;
+import org.agrona.collections.IntArrayList;
 import org.apache.cassandra.cql3.LikePatterns;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.DecoratedKey;
@@ -63,10 +71,16 @@ import org.apache.cassandra.db.tries.Direction;
 import org.apache.cassandra.db.tries.Trie;
 import org.apache.cassandra.db.tries.TrieSpaceExhaustedException;
 import org.apache.cassandra.dht.AbstractBounds;
+import org.apache.cassandra.index.json.pattern.StringPattern;
+import org.apache.cassandra.index.json.pattern.Words;
 import org.apache.cassandra.index.sai.IndexContext;
+import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.analyzer.ByteLimitedMaterializer;
+import org.apache.cassandra.index.sai.analyzer.PhraseQuery;
 import org.apache.cassandra.index.sai.disk.format.Version;
+import org.apache.cassandra.index.sai.iterators.KeyRangeIntersectionIterator;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
+import org.apache.cassandra.index.sai.iterators.KeyRangeUnionIterator;
 import org.apache.cassandra.index.sai.disk.v6.TermsDistribution;
 import org.apache.cassandra.index.sai.plan.Expression;
 import org.apache.cassandra.index.sai.plan.Orderer;
@@ -75,6 +89,7 @@ import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithByteComparable;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithSortKey;
 import org.apache.cassandra.index.sai.utils.PrimaryKeys;
+import org.apache.cassandra.index.sai.utils.TruncatedTermWindow;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.utils.AbstractGuavaIterator;
@@ -82,6 +97,7 @@ import org.apache.cassandra.utils.AbstractIterator;
 import org.apache.cassandra.utils.BinaryHeap;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.CloseableIterator;
+import org.apache.cassandra.utils.ObjectSizes;
 import org.apache.cassandra.utils.Pair;
 import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
@@ -93,6 +109,19 @@ public class TrieMemoryIndex extends MemoryIndex
     private static final Logger logger = LoggerFactory.getLogger(TrieMemoryIndex.class);
     private static final int MINIMUM_QUEUE_SIZE = 128;
     private static final int MAX_RECURSIVE_KEY_LENGTH = 128;
+    private static final int INTEGER_CACHE_LOW = -128;
+    private static final int INTEGER_CACHE_HIGH = 127;
+    private static final long BOXED_INTEGER_SIZE = ObjectSizes.measure(Integer.valueOf(INTEGER_CACHE_HIGH + 1));
+    private static final long DOC_LENGTHS_ENTRY_OVERHEAD = measureDocLengthsEntryOverhead();
+    private static final long DOC_LENGTHS_NODE_SIZE = measureDocLengthsNodeSize();
+    private static final ClassValue<AtomicLong> SHALLOW_SIZES = new ClassValue<AtomicLong>()
+    {
+        @Override
+        protected AtomicLong computeValue(Class<?> type)
+        {
+            return new AtomicLong(-1L);
+        }
+    };
 
     private final InMemoryTrie<PrimaryKeys> data;
     private final LongAdder primaryKeysHeapAllocations;
@@ -100,8 +129,15 @@ public class TrieMemoryIndex extends MemoryIndex
     private final PrimaryKeysRemover primaryKeysRemover;
     private final SeenPrimaryKeys seenPrimaryKeys = new SeenPrimaryKeys();
     private final Map<PrimaryKey, Integer> docLengths = new HashMap<>();
+    private int maxDocLengthsSize;
+    private DecoratedKey lastPartitionKey;
     private volatile int indexedRows = 0;
     private volatile long totalTermCount = 0;
+    private volatile boolean hasSkippedTerms = false;
+    private volatile boolean hasSkippedRemovals = false;
+    private final int literalPrefixBytes;
+    @Nullable
+    private volatile ConcurrentSkipListMap<PrimaryKey, Integer> truncatedKeys;
 
     private final Memtable memtable;
     private AbstractBounds<PartitionPosition> keyBounds;
@@ -151,11 +187,88 @@ public class TrieMemoryIndex extends MemoryIndex
         this.primaryKeysRemover = new PrimaryKeysRemover(primaryKeysHeapAllocations);
         this.data = InMemoryTrie.longLivedOrdered(TypeUtil.byteComparableVersionForTermsData(version), TrieMemtable.BUFFER_TYPE, indexContext.columnFamilyStore().readOrdering());
         this.memtable = memtable;
+        this.literalPrefixBytes = indexContext.usesLiteralPrefix(version) ? IndexContext.literalPrefixBytes() : 0;
     }
 
     public synchronized Map<PrimaryKey, Integer> getDocLengths()
     {
-        return docLengths;
+        return Maps.transformValues(docLengths, TrieMemoryIndex::decodeTokenCount);
+    }
+
+    public boolean hasSkippedTerms()
+    {
+        return hasSkippedTerms;
+    }
+
+    public boolean hasSkippedRemovals()
+    {
+        return hasSkippedRemovals;
+    }
+
+    public int literalPrefixBytes()
+    {
+        return literalPrefixBytes;
+    }
+
+    public boolean hasTruncatedTerms()
+    {
+        ConcurrentSkipListMap<PrimaryKey, Integer> keys = truncatedKeys;
+        return keys != null && !keys.isEmpty();
+    }
+
+    @Nullable
+    public NavigableSet<PrimaryKey> truncatedKeys()
+    {
+        ConcurrentSkipListMap<PrimaryKey, Integer> keys = truncatedKeys;
+        return keys == null ? null : keys.navigableKeySet();
+    }
+
+    private void recordTruncatedKey(PrimaryKey primaryKey, boolean increment, LongConsumer onHeapAllocationsTracker)
+    {
+        ConcurrentSkipListMap<PrimaryKey, Integer> keys = truncatedKeys;
+        if (keys == null)
+        {
+            keys = new ConcurrentSkipListMap<>(PrimaryKey.STATIC_BEFORE_ROWS);
+            truncatedKeys = keys;
+            onHeapAllocationsTracker.accept(PrimaryKeys.mapBaseSize());
+        }
+        Integer prev = keys.get(primaryKey);
+        if (prev == null)
+        {
+            keys.put(primaryKey, Integer.valueOf(1));
+            onHeapAllocationsTracker.accept(PrimaryKeys.mapEntryOverhead());
+        }
+        else if (increment)
+        {
+            int next = prev.intValue() + 1;
+            keys.put(primaryKey, Integer.valueOf(next));
+            long delta = boxedIntegerHeapSize(next) - boxedIntegerHeapSize(prev.intValue());
+            if (delta != 0L)
+                onHeapAllocationsTracker.accept(delta);
+        }
+    }
+
+    private void releaseTruncatedKey(PrimaryKey primaryKey, boolean decrement, LongConsumer onHeapAllocationsTracker)
+    {
+        ConcurrentSkipListMap<PrimaryKey, Integer> keys = truncatedKeys;
+        if (keys == null)
+            return;
+        Integer prev = keys.get(primaryKey);
+        if (prev == null)
+            return;
+        int next = decrement ? prev.intValue() - 1 : 0;
+        if (next <= 0)
+        {
+            keys.remove(primaryKey);
+            onHeapAllocationsTracker.accept(-(PrimaryKeys.mapEntryOverhead() + boxedIntegerHeapSize(prev.intValue())));
+        }
+        else
+        {
+            keys.put(primaryKey, Integer.valueOf(next));
+            long delta = boxedIntegerHeapSize(next) - boxedIntegerHeapSize(prev.intValue());
+            if (delta != 0L)
+                onHeapAllocationsTracker.accept(delta);
+        }
     }
 
     @Override
@@ -184,7 +297,8 @@ public class TrieMemoryIndex extends MemoryIndex
                                  @Nullable Row row)
     {
         final PrimaryKey primaryKey = keyFactory.create(key, clustering);
-        int tokenCount = applyTransformer(primaryKey, value, onHeapAllocationsTracker, offHeapAllocationsTracker, primaryKeysAccumulator, row);
+        int tokenCount = decodeTokenCountFromApply(applyTransformer(primaryKey, value, onHeapAllocationsTracker, offHeapAllocationsTracker,
+                                                                    primaryKeysAccumulator, row, indexContext.isCollection(), false));
         recordAddedDocLength(primaryKey, tokenCount, onHeapAllocationsTracker);
     }
 
@@ -206,11 +320,17 @@ public class TrieMemoryIndex extends MemoryIndex
         try
         {
             boolean indexesNewValue = TypeUtil.indexesValue(newValue, indexContext.getValidator());
-            int newTokenCount = indexesNewValue
-                                ? applyTransformer(primaryKey, newValue, onHeapAllocationsTracker, offHeapAllocationsTracker, primaryKeysAccumulator, newRow)
-                                : 0;
+            long addResult = indexesNewValue
+                             ? applyTransformer(primaryKey, newValue, onHeapAllocationsTracker, offHeapAllocationsTracker,
+                                                primaryKeysAccumulator, newRow, false, false)
+                             : 0L;
+            int newTokenCount = decodeTokenCountFromApply(addResult);
+            boolean newTruncated = addResult < 0L;
             if (TypeUtil.indexesValue(oldValue, indexContext.getValidator()))
-                applyTransformer(primaryKey, oldValue, onHeapAllocationsTracker, offHeapAllocationsTracker, primaryKeysRemover, null);
+                applyTransformer(primaryKey, oldValue, onHeapAllocationsTracker, offHeapAllocationsTracker,
+                                 primaryKeysRemover, null, false, false);
+            if (!newTruncated)
+                releaseTruncatedKey(primaryKey, false, onHeapAllocationsTracker);
 
             // The document length is that of the new value, or none if the update indexes no new value
             if (indexesNewValue)
@@ -244,7 +364,8 @@ public class TrieMemoryIndex extends MemoryIndex
             ByteBuffer newValue = newValues.next();
             if (TypeUtil.indexesValue(newValue, indexContext.getValidator()))
             {
-                int tokenCount = applyTransformer(primaryKey, newValue, onHeapAllocationsTracker, offHeapAllocationsTracker, primaryKeysAccumulator, newRow);
+                int tokenCount = decodeTokenCountFromApply(applyTransformer(primaryKey, newValue, onHeapAllocationsTracker, offHeapAllocationsTracker,
+                                                                            primaryKeysAccumulator, newRow, true, false));
                 recordAddedDocLength(primaryKey, tokenCount, onHeapAllocationsTracker);
             }
         }
@@ -254,28 +375,39 @@ public class TrieMemoryIndex extends MemoryIndex
             ByteBuffer oldValue = oldValues.next();
             if (TypeUtil.indexesValue(oldValue, indexContext.getValidator()))
             {
-                int tokenCount = applyTransformer(primaryKey, oldValue, onHeapAllocationsTracker, offHeapAllocationsTracker, primaryKeysRemover, null);
+                int tokenCount = decodeTokenCountFromApply(applyTransformer(primaryKey, oldValue, onHeapAllocationsTracker, offHeapAllocationsTracker,
+                                                                            primaryKeysRemover, null, false, true));
                 if (docLengths.containsKey(primaryKey))
                     totalTermCount -= tokenCount;
             }
         }
     }
 
-    // Adds or removes the terms of a value of the row with the transformer, and returns the number of terms. An added
-    // value that isn't (fully) indexed warns the client if it's live in the given row it comes from.
-    private int applyTransformer(PrimaryKey primaryKey,
-                                 ByteBuffer value,
-                                 LongConsumer onHeapAllocationsTracker,
-                                 LongConsumer offHeapAllocationsTracker,
-                                 InMemoryTrie.UpsertTransformer<PrimaryKeys, PrimaryKey> transformer,
-                                 @Nullable Row row)
+    private static int decodeTokenCountFromApply(long encoded)
+    {
+        return (int) (encoded & ~Long.MIN_VALUE);
+    }
+
+    // Adds or removes the terms of a value of the row with the transformer, returning the token count packed with
+    // the sign bit set when a truncated term was indexed. An added value that isn't (fully) indexed warns the client
+    // if it's live in the given row it comes from.
+    private long applyTransformer(PrimaryKey primaryKey,
+                                  ByteBuffer value,
+                                  LongConsumer onHeapAllocationsTracker,
+                                  LongConsumer offHeapAllocationsTracker,
+                                  InMemoryTrie.UpsertTransformer<PrimaryKeys, PrimaryKey> transformer,
+                                  @Nullable Row row,
+                                  boolean incrementTruncated,
+                                  boolean releaseTruncatedAfterRemove)
     {
         ByteBuffer rowValue = value;
         // The terms the sstable writers produce (see SegmentBuilder#analyzeAndAdd), so a value is indexed the same way
         // in memtables and sstables.
-        value = indexContext.asIndexTerm(value, indexContext.version());
-        List<ByteBuffer> terms = ByteLimitedMaterializer.materializeTokens(indexContext.getAnalyzerFactory().create(), value, indexContext, primaryKey);
-        boolean warn = row != null && transformer == primaryKeysAccumulator;
+        value = indexContext.asIndexTerm(value, version);
+        boolean isAdd = transformer == primaryKeysAccumulator;
+        Map<ByteBuffer, IntArrayList> positions = indexContext.hasPositions() && isAdd ? new HashMap<>() : null;
+        List<ByteBuffer> terms = ByteLimitedMaterializer.materializeTokens(indexContext.getAnalyzerFactory().create(), value, indexContext, primaryKey, positions, version);
+        boolean warn = row != null && isAdd;
         if (warn && terms == ByteLimitedMaterializer.NOT_INDEXED && indexContext.isLiveValue(row, rowValue))
             indexContext.warnNotIndexed(IndexContext.ANALYZED_VALUE_NOT_INDEXED_WARNING);
         final long initialSizeOnHeap = data.usedSizeOnHeap();
@@ -284,29 +416,69 @@ public class TrieMemoryIndex extends MemoryIndex
 
         int tokenCount = 0;
         boolean termNotIndexed = false;
+        boolean indexedTruncated = false;
         for (ByteBuffer term : terms)
         {
-            if (!indexContext.validateMaxTermSize(primaryKey.partitionKey(), term, indexContext.version()))
+            boolean termTruncated = false;
+            if (literalPrefixBytes > 0 && term.remaining() > literalPrefixBytes)
+            {
+                term = IndexContext.truncateUtf8Prefix(term, literalPrefixBytes);
+                termTruncated = true;
+            }
+            if (!indexContext.validateMaxTermSize(primaryKey.partitionKey(), term, version))
             {
                 termNotIndexed = true;
                 continue;
             }
 
             tokenCount++;
+            IntArrayList occurrences = null;
+            if (positions != null)
+            {
+                occurrences = positions.remove(term);
+                if (occurrences == null)
+                    continue;
+            }
+
+            // Publish truncated-key membership before inserting the truncated term into `data` so lock-free readers
+            // observing the term in `data` are guaranteed to observe the key in `truncatedKeys`.
+            if (isAdd && termTruncated)
+            {
+                recordTruncatedKey(primaryKey, incrementTruncated, onHeapAllocationsTracker);
+                indexedTruncated = true;
+            }
 
             // Note that this term is already encoded once by the TypeUtil.encode call above.
-            setMinMaxTerm(term.duplicate());
+            if (isAdd)
+                setMinMaxTerm(term.duplicate());
 
             final ByteComparable encodedTerm = asByteComparable(term.duplicate());
 
             try
             {
+                if (occurrences != null)
+                    primaryKeysAccumulator.positions = occurrences.toIntArray();
                 data.putSingleton(encodedTerm, primaryKey, transformer, term.remaining() <= MAX_RECURSIVE_KEY_LENGTH);
             }
             catch (TrieSpaceExhaustedException e)
             {
                 Throwables.throwAsUncheckedException(e);
             }
+            finally
+            {
+                primaryKeysAccumulator.positions = null;
+            }
+
+            // Release truncated-key membership after removing the old term from `data`.
+            if (!isAdd && termTruncated && releaseTruncatedAfterRemove)
+                releaseTruncatedKey(primaryKey, true, onHeapAllocationsTracker);
+        }
+
+        if (terms == ByteLimitedMaterializer.NOT_INDEXED || termNotIndexed)
+        {
+            hasSkippedTerms = true;
+            if (!isAdd)
+                hasSkippedRemovals = true;
         }
 
         if (warn && termNotIndexed && indexContext.isLiveValue(row, rowValue))
@@ -316,34 +488,63 @@ public class TrieMemoryIndex extends MemoryIndex
         onHeapAllocationsTracker.accept((data.usedSizeOnHeap() - initialSizeOnHeap) +
                                         (primaryKeysHeapAllocations.longValue() - initialPrimaryKeysHeapAllocations));
         offHeapAllocationsTracker.accept(data.usedSizeOffHeap() - initialSizeOffHeap);
-        return tokenCount;
+        return indexedTruncated ? ((long) tokenCount | Long.MIN_VALUE) : (long) tokenCount;
     }
 
     // A row with several values (collection elements) has the document length of the last; only BM25 uses it
     private void recordAddedDocLength(PrimaryKey primaryKey, int tokenCount, LongConsumer onHeapAllocationsTracker)
     {
-        Integer previous = docLengths.put(primaryKey, tokenCount);
+        Integer previous = docLengths.get(primaryKey);
         totalTermCount += tokenCount;
         if (previous == null)
         {
+            boolean chargePk = primaryKey.partitionKey() != lastPartitionKey;
+            if (chargePk)
+                lastPartitionKey = primaryKey.partitionKey();
+            int encoded = encodeTokenCount(tokenCount, chargePk);
+            docLengths.put(primaryKey, encoded);
             indexedRows++;
-            onHeapAllocationsTracker.accept(docLengthHeapSize(primaryKey));
+            onHeapAllocationsTracker.accept(newDocLengthEntryOverhead()
+                                            + primaryKeyHeapSize(primaryKey, chargePk)
+                                            + boxedIntegerHeapSize(encoded));
+        }
+        else
+        {
+            int prevEncoded = previous.intValue();
+            int encoded = encodeTokenCount(tokenCount, prevEncoded < 0);
+            docLengths.put(primaryKey, encoded);
+            long boxedDelta = boxedIntegerHeapSize(encoded) - boxedIntegerHeapSize(prevEncoded);
+            if (boxedDelta != 0)
+                onHeapAllocationsTracker.accept(boxedDelta);
         }
     }
 
     // Only the new value of an update sets the document length
     private void recordUpdatedDocLength(PrimaryKey primaryKey, int tokenCount, LongConsumer onHeapAllocationsTracker)
     {
-        Integer previous = docLengths.put(primaryKey, tokenCount);
+        Integer previous = docLengths.get(primaryKey);
         if (previous == null)
         {
+            boolean chargePk = primaryKey.partitionKey() != lastPartitionKey;
+            if (chargePk)
+                lastPartitionKey = primaryKey.partitionKey();
+            int encoded = encodeTokenCount(tokenCount, chargePk);
+            docLengths.put(primaryKey, encoded);
             indexedRows++;
             totalTermCount += tokenCount;
-            onHeapAllocationsTracker.accept(docLengthHeapSize(primaryKey));
+            onHeapAllocationsTracker.accept(newDocLengthEntryOverhead()
+                                            + primaryKeyHeapSize(primaryKey, chargePk)
+                                            + boxedIntegerHeapSize(encoded));
         }
         else
         {
-            totalTermCount += tokenCount - previous;
+            int prevEncoded = previous.intValue();
+            int encoded = encodeTokenCount(tokenCount, prevEncoded < 0);
+            docLengths.put(primaryKey, encoded);
+            totalTermCount += tokenCount - decodeTokenCount(prevEncoded);
+            long boxedDelta = boxedIntegerHeapSize(encoded) - boxedIntegerHeapSize(prevEncoded);
+            if (boxedDelta != 0)
+                onHeapAllocationsTracker.accept(boxedDelta);
         }
     }
 
@@ -352,21 +553,47 @@ public class TrieMemoryIndex extends MemoryIndex
         Integer previous = docLengths.remove(primaryKey);
         if (previous != null)
         {
+            int prevEncoded = previous.intValue();
             indexedRows--;
-            totalTermCount -= previous;
-            onHeapAllocationsTracker.accept(-docLengthHeapSize(primaryKey));
+            totalTermCount -= decodeTokenCount(prevEncoded);
+            if (docLengths.isEmpty())
+                lastPartitionKey = null;
+            onHeapAllocationsTracker.accept(-(DOC_LENGTHS_NODE_SIZE
+                                              + primaryKeyHeapSize(primaryKey, prevEncoded < 0)
+                                              + boxedIntegerHeapSize(prevEncoded)));
         }
     }
 
-    private static long docLengthHeapSize(PrimaryKey primaryKey)
+    private long newDocLengthEntryOverhead()
     {
-        return RamUsageEstimator.HASHTABLE_RAM_BYTES_PER_ENTRY
-               + primaryKey.ramBytesUsed() // TODO do we count these bytes?
-               + Integer.BYTES;
+        int size = docLengths.size();
+        if (size > maxDocLengthsSize)
+        {
+            maxDocLengthsSize = size;
+            return DOC_LENGTHS_ENTRY_OVERHEAD;
+        }
+        return DOC_LENGTHS_NODE_SIZE;
+    }
+
+    private static int encodeTokenCount(int tokenCount, boolean chargedPk)
+    {
+        assert tokenCount >= 0;
+        return chargedPk ? ~tokenCount : tokenCount;
+    }
+
+    private static int decodeTokenCount(int encoded)
+    {
+        return encoded < 0 ? ~encoded : encoded;
     }
 
     @Override
     public KeyRangeIterator search(Expression expression, AbstractBounds<PartitionPosition> keyRange)
+    {
+        return search(null, expression, keyRange);
+    }
+
+    @Override
+    public KeyRangeIterator search(@Nullable QueryContext queryContext, Expression expression, AbstractBounds<PartitionPosition> keyRange)
     {
         if (logger.isTraceEnabled())
             logger.trace("Searching memtable index on expression '{}'...", expression);
@@ -377,7 +604,7 @@ public class TrieMemoryIndex extends MemoryIndex
             case EQ:
             case CONTAINS_KEY:
             case CONTAINS_VALUE:
-                return exactMatch(expression, keyRange);
+                return exactMatch(queryContext, expression, keyRange);
             case RANGE:
             case PREFIX:
                 return rangeMatch(expression, keyRange);
@@ -402,16 +629,85 @@ public class TrieMemoryIndex extends MemoryIndex
                 {
                     Map.Entry<ByteComparable.Preencoded, PrimaryKeys> entry = iterator.next();
                     PrimaryKeys primaryKeys = entry.getValue();
-                    if (primaryKeys.isEmpty())
+                    Iterator<PkWithFrequency> pkIterator = primaryKeys.iterator();
+                    if (!pkIterator.hasNext())
                         continue;
 
-                    var pairs = new ArrayList<PkWithFrequency>(primaryKeys.size());
-                    Iterators.addAll(pairs, primaryKeys.iterator());
+                    PkWithFrequency first = pkIterator.next();
+                    if (!pkIterator.hasNext())
+                        return Pair.create(entry.getKey(), Collections.singletonList(first));
+
+                    List<PkWithFrequency> pairs = new ArrayList<>();
+                    pairs.add(first);
+                    Iterators.addAll(pairs, pkIterator);
                     return Pair.create(entry.getKey(), pairs);
                 }
                 return endOfData();
             }
         };
+    }
+
+    private static long boxedIntegerHeapSize(int value)
+    {
+        return value < INTEGER_CACHE_LOW || value > INTEGER_CACHE_HIGH ? BOXED_INTEGER_SIZE : 0;
+    }
+
+    private static long measureDocLengthsEntryOverhead()
+    {
+        int entries = 12;
+        HashMap<Integer, Integer> map = new HashMap<>(16);
+        Integer value = Integer.valueOf(1);
+        long intSize = ObjectSizes.measure(value);
+        for (int i = 0; i < entries; i++)
+            map.put(Integer.valueOf(1000 + i), value);
+        long deep = ObjectSizes.measureDeep(map);
+        long empty = ObjectSizes.measureDeep(new HashMap<>(0));
+        return Math.round((deep - empty - (entries + 1L) * intSize) / (double) entries);
+    }
+
+    private static long measureDocLengthsNodeSize()
+    {
+        Integer value = Integer.valueOf(1);
+        Integer secondKey = Integer.valueOf(2);
+        HashMap<Integer, Integer> map = new HashMap<>(16);
+        map.put(value, value);
+        long oneEntry = ObjectSizes.measureDeep(map);
+        map.put(secondKey, value);
+        long twoEntries = ObjectSizes.measureDeep(map);
+        return twoEntries - oneEntry - ObjectSizes.measure(secondKey);
+    }
+
+    private static long shallowSize(Object o)
+    {
+        AtomicLong cached = SHALLOW_SIZES.get(o.getClass());
+        long size = cached.get();
+        if (size < 0)
+        {
+            size = ObjectSizes.measure(o);
+            cached.set(size);
+        }
+        return size;
+    }
+
+    static long primaryKeyHeapSize(PrimaryKey primaryKey, boolean includePartitionKey)
+    {
+        long size = shallowSize(primaryKey);
+        if (includePartitionKey)
+        {
+            DecoratedKey partitionKey = primaryKey.partitionKey();
+            size += shallowSize(partitionKey) + partitionKey.getToken().getHeapSize();
+            ByteBuffer key = partitionKey.getKey();
+            if (key.isDirect())
+                size += ObjectSizes.DIRECT_BUFFER_SHALLOW_SIZE;
+            else if (key.hasArray() && !key.isReadOnly())
+                size += ObjectSizes.sizeOnHeapOf(key);
+            else
+                size += ObjectSizes.HEAP_BUFFER_SHALLOW_SIZE + key.remaining();
+        }
+        Clustering<?> clustering = primaryKey.clustering();
+        if (clustering != null)
+            size += clustering.unsharedHeapSize();
+        return size;
     }
 
     @VisibleForTesting
@@ -420,17 +716,158 @@ public class TrieMemoryIndex extends MemoryIndex
         return primaryKeysHeapAllocations.longValue();
     }
 
+    @VisibleForTesting
+    long unusedReservedOnHeapMemory()
+    {
+        return data.unusedReservedOnHeapMemory();
+    }
+
     @Override
     public CloseableIterator<PrimaryKeyWithSortKey> orderBy(Orderer orderer, @Nullable Expression filter)
     {
         if (data.isEmpty())
             return CloseableIterator.emptyIterator();
 
-        Trie<PrimaryKeys> subtrie = getSubtrie(filter);
-        var iter = subtrie.entrySet(orderer.isAscending() ? Direction.FORWARD : Direction.REVERSE).iterator();
+        Trie<PrimaryKeys> subtrie = getSubtrie(filter, false);
+        if (orderer.resumeValue != null)
+        {
+            ByteComparable start = asByteComparable(orderer.resumeValue);
+            subtrie = orderer.isAscending() ? subtrie.slice(start, true, null, true) : subtrie.slice(null, true, start, true);
+        }
+        Iterator<Map.Entry<ByteComparable.Preencoded, PrimaryKeys>> iter = subtrie.entrySet(orderer.isAscending() ? Direction.FORWARD : Direction.REVERSE).iterator();
         if (filter != null && filter.getOp() == Expression.Op.AUTOMATON)
             iter = acceptedEntries(iter, filter.getAutomaton());
-        return new AllTermsIterator(iter);
+        return new AllTermsIterator(iter, orderer);
+    }
+
+    public CloseableIterator<PrimaryKeyWithSortKey> orderBy(Orderer orderer,
+                                                            @Nullable Expression filter,
+                                                            @Nullable AbstractBounds<PartitionPosition> keyRange,
+                                                            QueryContext queryContext,
+                                                            int limit,
+                                                            Function<PrimaryKey, ByteBuffer> fullValueReader)
+    {
+        if (data.isEmpty())
+            return CloseableIterator.emptyIterator();
+        if (!hasTruncatedTerms())
+            return orderBy(orderer, filter);
+
+        int groupPrefixLen = Math.max(1, literalPrefixBytes - 3);
+        CompiledAutomaton automaton = filter != null && filter.getOp() == Expression.Op.AUTOMATON
+                                      ? filter.getAutomaton()
+                                      : null;
+        Trie<PrimaryKeys> subtrie = getSubtrieForTruncatedOrderBy(filter, groupPrefixLen, orderer);
+        return new LazyTruncatedOrderByIterator(subtrie, groupPrefixLen, orderer, filter, automaton,
+                                                keyRange, queryContext, limit, fullValueReader);
+    }
+
+    private Trie<PrimaryKeys> getSubtrieForTruncatedOrderBy(@Nullable Expression expression,
+                                                            int groupPrefixLen,
+                                                            Orderer orderer)
+    {
+        ByteComparable lower = null;
+        boolean lowerInc = true;
+        ByteComparable upper = null;
+        boolean upperInc = true;
+
+        if (expression != null)
+        {
+            if (expression.getOp() == Expression.Op.PREFIX)
+            {
+                byte[] prefix = ByteBufferUtil.getArray(expression.lower.value.encoded);
+                if (prefix.length >= groupPrefixLen)
+                    prefix = Arrays.copyOf(prefix, groupPrefixLen);
+                lower = prefix.length == 0 ? null : asByteComparable(ByteBuffer.wrap(prefix));
+                byte[] prefixUpper = AutomatonQueries.prefixUpperBound(prefix);
+                upper = prefixUpper == null ? null : asByteComparable(ByteBuffer.wrap(prefixUpper));
+                upperInc = false;
+            }
+            else if (expression.getOp() == Expression.Op.AUTOMATON)
+            {
+                byte[] prefix = expression.getAutomatonCommonPrefix();
+                if (prefix.length >= groupPrefixLen)
+                    prefix = Arrays.copyOf(prefix, groupPrefixLen);
+                lower = prefix.length == 0 ? null : asByteComparable(ByteBuffer.wrap(prefix));
+                byte[] prefixUpper = AutomatonQueries.prefixUpperBound(prefix);
+                upper = prefixUpper == null ? null : asByteComparable(ByteBuffer.wrap(prefixUpper));
+                upperInc = false;
+            }
+            else if (expression.isLiteralTermRange())
+            {
+                lower = expression.lower == null ? null : expression.getEncodedLowerBoundByteComparable(version);
+                lowerInc = expression.lower == null || expression.lower.inclusive;
+                upper = expression.upper == null ? null : expression.getEncodedUpperBoundByteComparable(version);
+                upperInc = expression.upper == null || expression.upper.inclusive;
+                if (isEmptyRange(lower, lowerInc, upper, upperInc))
+                    return Trie.empty(data.byteComparableVersion());
+                if (expression.lower != null && expression.lower.value.encoded.remaining() >= groupPrefixLen)
+                {
+                    byte[] rawLower = ByteBufferUtil.getArray(expression.lower.value.encoded);
+                    lower = asByteComparable(ByteBuffer.wrap(IndexContext.rawPrefix(rawLower, groupPrefixLen)));
+                    lowerInc = true;
+                }
+                if (expression.upper != null && expression.upper.value.encoded.remaining() > literalPrefixBytes)
+                {
+                    byte[] rawUpper = ByteBufferUtil.getArray(expression.upper.value.encoded);
+                    upper = asByteComparable(ByteBuffer.wrap(IndexContext.rawPrefix(rawUpper, literalPrefixBytes)));
+                    upperInc = true;
+                }
+            }
+        }
+
+        if (orderer.resumeTerm != null)
+        {
+            if (orderer.resumeTerm.length < groupPrefixLen)
+            {
+                ByteComparable resume = asByteComparable(orderer.resumeValue);
+                if (orderer.isAscending())
+                {
+                    if (lower == null || ByteComparable.compare(resume, lower, data.byteComparableVersion()) > 0)
+                    {
+                        lower = resume;
+                        lowerInc = true;
+                    }
+                }
+                else
+                {
+                    if (upper == null || ByteComparable.compare(resume, upper, data.byteComparableVersion()) < 0)
+                    {
+                        upper = resume;
+                        upperInc = true;
+                    }
+                }
+            }
+            else
+            {
+                byte[] resumeGroup = Arrays.copyOf(orderer.resumeTerm, groupPrefixLen);
+                if (orderer.isAscending())
+                {
+                    ByteComparable resumeStart = asByteComparable(ByteBuffer.wrap(resumeGroup));
+                    if (lower == null || ByteComparable.compare(resumeStart, lower, data.byteComparableVersion()) > 0)
+                    {
+                        lower = resumeStart;
+                        lowerInc = true;
+                    }
+                }
+                else
+                {
+                    byte[] groupUpper = AutomatonQueries.prefixUpperBound(resumeGroup);
+                    if (groupUpper != null)
+                    {
+                        ByteComparable resumeEnd = asByteComparable(ByteBuffer.wrap(groupUpper));
+                        if (upper == null || ByteComparable.compare(resumeEnd, upper, data.byteComparableVersion()) <= 0)
+                        {
+                            upper = resumeEnd;
+                            upperInc = false;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (isEmptyRange(lower, lowerInc, upper, upperInc))
+            return Trie.empty(data.byteComparableVersion());
+        return data.slice(lower, lowerInc, upper, upperInc);
     }
 
     /**
@@ -450,13 +887,54 @@ public class TrieMemoryIndex extends MemoryIndex
 
     public KeyRangeIterator exactMatch(Expression expression, AbstractBounds<PartitionPosition> keyRange)
     {
-        final ByteComparable prefix = expression.lower == null ? ByteComparable.EMPTY : asByteComparable(expression.lower.value.encoded);
-        final PrimaryKeys primaryKeys = data.get(prefix);
-        if (primaryKeys == null)
-            return KeyRangeIterator.empty();
+        return exactMatch(null, expression, keyRange);
+    }
 
-        SortedSetKeyRangeIterator keys = SortedSetKeyRangeIterator.create(primaryKeys, mayHaveStaticKeys(), keyFactory);
+    private KeyRangeIterator exactMatch(@Nullable QueryContext queryContext, Expression expression, AbstractBounds<PartitionPosition> keyRange)
+    {
+        PhraseQuery phrase = expression.phrase();
+        if (phrase != null)
+            return phraseCandidates(queryContext, phrase, keyRange);
+
+        final ByteComparable prefix;
+        if (expression.lower == null)
+        {
+            prefix = ByteComparable.EMPTY;
+        }
+        else
+        {
+            ByteBuffer encoded = expression.lower.value.encoded;
+            if (hasTruncatedTerms() && encoded.remaining() > literalPrefixBytes)
+                encoded = IndexContext.truncateUtf8Prefix(encoded, literalPrefixBytes);
+            prefix = asByteComparable(encoded);
+        }
+        SortedSetKeyRangeIterator keys = keysOf(prefix);
         return keys == null ? KeyRangeIterator.empty() : new FilteringKeyRangeIterator(keys, keyRange);
+    }
+
+    /**
+     * Returns the keys holding all the terms of the phrase. An update replaces the positions of a row term by term, so
+     * a concurrent search could combine those of two values; the filter on the rows checks the phrase.
+     */
+    private KeyRangeIterator phraseCandidates(@Nullable QueryContext queryContext, PhraseQuery phrase, AbstractBounds<PartitionPosition> keyRange)
+    {
+        KeyRangeIntersectionIterator.Builder builder = KeyRangeIntersectionIterator.builder(phrase.terms().size());
+        if (queryContext != null)
+            builder.withTimeoutChecks(queryContext);
+        for (ByteBuffer term : phrase.terms())
+        {
+            SortedSetKeyRangeIterator keys = keysOf(asByteComparable(term));
+            if (keys == null)
+                return KeyRangeIterator.empty();
+            builder.add(keys);
+        }
+        return new FilteringKeyRangeIterator(builder.build(), keyRange);
+    }
+
+    private @Nullable SortedSetKeyRangeIterator keysOf(ByteComparable term)
+    {
+        PrimaryKeys primaryKeys = data.get(term);
+        return primaryKeys == null ? null : SortedSetKeyRangeIterator.create(primaryKeys, mayHaveStaticKeys(), keyFactory);
     }
 
     // Only an index on a static or partition key column of a table with static columns holds static row keys; checked
@@ -473,6 +951,7 @@ public class TrieMemoryIndex extends MemoryIndex
     static class PrimaryKeysAccumulator implements InMemoryTrie.UpsertTransformer<PrimaryKeys, PrimaryKey>
     {
         private final LongAdder heapAllocations;
+        private int[] positions;
         // the terms of the new single value seen so far during an update (under the lock of the TrieMemoryIndex)
         private SeenPrimaryKeys seenPrimaryKeys;
 
@@ -491,7 +970,10 @@ public class TrieMemoryIndex extends MemoryIndex
             }
 
             boolean reset = seenPrimaryKeys != null && seenPrimaryKeys.add(existing);
-            heapAllocations.add(reset ? existing.addAndResetFrequency(neww) : existing.addAndIncrementFrequency(neww));
+            if (positions != null)
+                heapAllocations.add(existing.putPositions(neww, positions));
+            else
+                heapAllocations.add(reset ? existing.addAndResetFrequency(neww) : existing.addAndIncrementFrequency(neww));
             return existing;
         }
     }
@@ -712,26 +1194,21 @@ public class TrieMemoryIndex extends MemoryIndex
 
             public void add(PrimaryKeys primaryKeys)
             {
-                PrimaryKey first = primaryKeys.first();
-                if (first == null)
+                SortedSet<PrimaryKey> keys = primaryKeys.keys();
+                Iterator<PrimaryKey> iterator = keys.iterator();
+                if (!iterator.hasNext())
                     return;
 
-                NavigableSet<PrimaryKey> keys = primaryKeys.keys();
-                if (keys.higher(first) == null)
+                PrimaryKey first = iterator.next();
+                if (!iterator.hasNext())
                 {
                     keySets.add(first);
                     count++;
                     return;
                 }
 
-                // the keys may have changed since first(): the item takes its first key from the iterator it continues
-                Iterator<PrimaryKey> iterator = keys.iterator();
-                if (!iterator.hasNext())
-                    return;
-
-                // the size can be 0 while keys are moved
-                long size = Math.max(1, primaryKeys.size());
-                keySets.add(new SortedSetKeyRangeIterator(keys, iterator, iterator.next(), min, max, size, mayHaveStaticKeys, factory));
+                long size = Math.max(2, keys.size());
+                keySets.add(new SortedSetKeyRangeIterator(keys, iterator, first, min, max, size, mayHaveStaticKeys, factory));
                 count += size;
             }
 
@@ -772,14 +1249,32 @@ public class TrieMemoryIndex extends MemoryIndex
          */
         static @Nullable SortedSetKeyRangeIterator create(PrimaryKeys keys, boolean mayHaveStaticKeys, PrimaryKey.Factory keyFactory)
         {
+            return create(keys.keys(), mayHaveStaticKeys, keyFactory);
+        }
+
+        static @Nullable SortedSetKeyRangeIterator create(SortedSet<PrimaryKey> set, boolean mayHaveStaticKeys, PrimaryKey.Factory keyFactory)
+        {
+            if (set.isEmpty())
+                return null;
+
             // a key present across both reads is between them: there is none if they are absent or inverted
-            PrimaryKey min = keys.first();
-            PrimaryKey max = min == null ? null : keys.last();
-            if (max == null || keys.keys().comparator().compare(min, max) > 0)
+            PrimaryKey min;
+            PrimaryKey max;
+            try
+            {
+                min = set.first();
+                max = set.last();
+            }
+            catch (NoSuchElementException e)
+            {
+                return null;
+            }
+            Comparator<? super PrimaryKey> comparator = set.comparator();
+            if (comparator != null ? comparator.compare(min, max) > 0 : min.compareTo(max) > 0)
                 return null;
 
             // the size can be 0 while keys are moved
-            return new SortedSetKeyRangeIterator(keys.keys(), min, max, Math.max(1, keys.size()), true, mayHaveStaticKeys, keyFactory);
+            return new SortedSetKeyRangeIterator(set, min, max, Math.max(1, set.size()), true, mayHaveStaticKeys, keyFactory);
         }
 
         private SortedSetKeyRangeIterator(SortedSet<PrimaryKey> source,
@@ -906,7 +1401,116 @@ public class TrieMemoryIndex extends MemoryIndex
 
     private KeyRangeIterator rangeMatch(Expression expression, AbstractBounds<PartitionPosition> keyRange)
     {
-        return iterateSubtrie(getSubtrie(expression), expression, keyRange);
+        if (expression.getOp() == Expression.Op.PREFIX && hasTruncatedTerms())
+        {
+            ByteBuffer encoded = expression.lower.value.encoded;
+            if (encoded.remaining() > literalPrefixBytes)
+            {
+                ByteBuffer trunc = IndexContext.truncateUtf8Prefix(encoded, literalPrefixBytes);
+                SortedSetKeyRangeIterator keys = keysOf(asByteComparable(trunc));
+                return keys == null ? KeyRangeIterator.empty() : new FilteringKeyRangeIterator(keys, keyRange);
+            }
+        }
+        return iterateSubtrie(getSubtrie(expression, true), expression, keyRange);
+    }
+
+    @Nullable
+    Words wordList(@Nullable QueryContext queryContext)
+    {
+        if (data.isEmpty())
+            return null;
+        if (!TypeUtil.isLiteral(indexContext.getValidator()) || TypeUtil.isComposite(indexContext.getValidator()))
+            throw new IllegalStateException("Word list iteration is only supported on non-composite literal indexes");
+        return new TrieWordList(queryContext);
+    }
+
+    private final class TrieWordList implements Words
+    {
+        @Nullable
+        private final QueryContext queryContext;
+        @Nullable
+        private Iterator<Map.Entry<ByteComparable.Preencoded, PrimaryKeys>> iter;
+        private StringPattern walkPattern;
+        private byte[] currentWord;
+        private long currentCount;
+        private int steps;
+
+        private TrieWordList(@Nullable QueryContext queryContext)
+        {
+            this.queryContext = queryContext;
+        }
+
+        @Override
+        public boolean seek(ByteBuffer from)
+        {
+            Trie<PrimaryKeys> slice = from.hasRemaining()
+                                      ? data.slice(asByteComparable(from.duplicate()), true, null, false)
+                                      : data;
+            iter = slice.entrySet().iterator();
+            return next();
+        }
+
+        @Override
+        public boolean next()
+        {
+            return advanceEntry(null, null);
+        }
+
+        @Override
+        public boolean supportsPatternWalk(StringPattern pattern)
+        {
+            return pattern.isPrefix();
+        }
+
+        @Override
+        public boolean startMatching(StringPattern pattern, IntPredicate spendSteps)
+        {
+            walkPattern = pattern;
+            iter = prefixSubtrie(pattern.prefix()).entrySet().iterator();
+            return advanceEntry(pattern, spendSteps);
+        }
+
+        @Override
+        public boolean nextMatch(IntPredicate spendSteps)
+        {
+            return advanceEntry(walkPattern, spendSteps);
+        }
+
+        private boolean advanceEntry(@Nullable StringPattern pattern, @Nullable IntPredicate spendSteps)
+        {
+            if (iter == null)
+                return false;
+            while (iter.hasNext())
+            {
+                if (queryContext != null)
+                    queryContext.checkpointPeriodically(++steps);
+                if (spendSteps != null && !spendSteps.test(1))
+                    return false;
+                Map.Entry<ByteComparable.Preencoded, PrimaryKeys> entry = iter.next();
+                byte[] word = ByteSourceInverse.readBytes(entry.getKey().getPreencodedBytes());
+                if (pattern != null && !pattern.matches(word))
+                    continue;
+                int count = entry.getValue().size();
+                if (count <= 0)
+                    continue;
+                currentWord = word;
+                currentCount = count;
+                return true;
+            }
+            return false;
+        }
+
+        @Override
+        public ByteBuffer word()
+        {
+            return ByteBuffer.wrap(currentWord);
+        }
+
+        @Override
+        public long documents()
+        {
+            return currentCount;
+        }
     }
 
     /**
@@ -943,6 +1547,8 @@ public class TrieMemoryIndex extends MemoryIndex
     {
         if (!TypeUtil.isLiteral(indexContext.getValidator()) || TypeUtil.isComposite(indexContext.getValidator()))
             throw new IllegalStateException("Automaton matching is only supported on non-composite literal indexes");
+        if (automaton.type == CompiledAutomaton.AUTOMATON_TYPE.NONE)
+            return KeyRangeIterator.empty();
 
         var capacity = Math.max(MINIMUM_QUEUE_SIZE, lastQueueSize.get());
         var mergingIteratorBuilder = MergingKeyRangeIterator.builder(keyBounds, keyFactory, capacity, mayHaveStaticKeys());
@@ -950,9 +1556,18 @@ public class TrieMemoryIndex extends MemoryIndex
 
         acceptedEntries(subtrie.entrySet().iterator(), automaton).forEachRemaining(entry -> mergingIteratorBuilder.add(entry.getValue()));
 
-        return mergingIteratorBuilder.isEmpty()
-               ? KeyRangeIterator.empty()
-               : new FilteringKeyRangeIterator(mergingIteratorBuilder.build(), keyRange);
+        KeyRangeIterator result = mergingIteratorBuilder.isEmpty()
+                                  ? KeyRangeIterator.empty()
+                                  : new FilteringKeyRangeIterator(mergingIteratorBuilder.build(), keyRange);
+        if (!hasTruncatedTerms())
+            return result;
+
+        NavigableSet<PrimaryKey> truncated = truncatedKeys();
+        SortedSetKeyRangeIterator truncatedIter = truncated == null ? null : SortedSetKeyRangeIterator.create(truncated, mayHaveStaticKeys(), keyFactory);
+        if (truncatedIter == null)
+            return result;
+        KeyRangeIterator filteredTruncated = new FilteringKeyRangeIterator(truncatedIter, keyRange);
+        return result.getMaxKeys() == 0 ? filteredTruncated : KeyRangeUnionIterator.build(List.of(result, filteredTruncated));
     }
 
     private KeyRangeIterator iterateSubtrie(Trie<PrimaryKeys> subtrie, Expression expression, AbstractBounds<PartitionPosition> keyRange)
@@ -1006,7 +1621,18 @@ public class TrieMemoryIndex extends MemoryIndex
      */
     int estimateNumRowsMatchingExact(Expression expression)
     {
-        final ByteComparable prefix = expression.lower == null ? ByteComparable.EMPTY : asByteComparable(expression.lower.value.encoded);
+        final ByteComparable prefix;
+        if (expression.lower == null)
+        {
+            prefix = ByteComparable.EMPTY;
+        }
+        else
+        {
+            ByteBuffer encoded = expression.lower.value.encoded;
+            if (hasTruncatedTerms() && encoded.remaining() > literalPrefixBytes)
+                encoded = IndexContext.truncateUtf8Prefix(encoded, literalPrefixBytes);
+            prefix = asByteComparable(encoded);
+        }
         final PrimaryKeys primaryKeys = data.get(prefix);
         return primaryKeys == null ? 0 : primaryKeys.size();
     }
@@ -1017,12 +1643,37 @@ public class TrieMemoryIndex extends MemoryIndex
         ByteComparable queryUpper = expression.upper != null ? expression.getEncodedUpperBoundByteComparable(version) : null;
         boolean lowerExclusive = expression.lower != null && !expression.lower.inclusive;
         boolean upperExclusive = expression.upper != null && !expression.upper.inclusive;
+        if (hasTruncatedTerms() && expression.isLiteralTermRange())
+        {
+            if (isEmptyRange(queryLower, !lowerExclusive, queryUpper, !upperExclusive))
+                return 0;
+            int lowerPrefixLen = Math.max(0, literalPrefixBytes - 3);
+            if (expression.lower != null && expression.lower.value.encoded.remaining() >= lowerPrefixLen)
+            {
+                byte[] rawLower = ByteBufferUtil.getArray(expression.lower.value.encoded);
+                queryLower = asByteComparable(ByteBuffer.wrap(IndexContext.rawPrefix(rawLower, lowerPrefixLen)));
+                lowerExclusive = false;
+            }
+            if (expression.upper != null && expression.upper.value.encoded.remaining() > literalPrefixBytes)
+            {
+                byte[] rawUpper = ByteBufferUtil.getArray(expression.upper.value.encoded);
+                queryUpper = asByteComparable(ByteBuffer.wrap(IndexContext.rawPrefix(rawUpper, literalPrefixBytes)));
+                upperExclusive = false;
+            }
+        }
         return estimateNumRowsInTermRange(queryLower, lowerExclusive, queryUpper, upperExclusive);
     }
 
     private long estimateNumRowsMatchingPrefix(Expression expression)
     {
-        return estimateNumRowsMatchingPrefix(ByteBufferUtil.getArray(expression.lower.value.encoded));
+        byte[] prefix = ByteBufferUtil.getArray(expression.lower.value.encoded);
+        if (hasTruncatedTerms() && prefix.length > literalPrefixBytes)
+        {
+            byte[] trunc = IndexContext.truncateUtf8Prefix(prefix, literalPrefixBytes);
+            PrimaryKeys primaryKeys = data.get(asByteComparable(ByteBuffer.wrap(trunc)));
+            return primaryKeys == null ? 0 : primaryKeys.size();
+        }
+        return estimateNumRowsMatchingPrefix(prefix);
     }
 
     /**
@@ -1049,7 +1700,9 @@ public class TrieMemoryIndex extends MemoryIndex
         byte[] commonPrefix = expression.getAutomatonCommonPrefix();
         if (commonPrefix.length == 0)
             return indexedRows;
-        return estimateNumRowsMatchingPrefix(commonPrefix);
+        long estimate = estimateNumRowsMatchingPrefix(commonPrefix);
+        ConcurrentSkipListMap<PrimaryKey, Integer> truncated = truncatedKeys;
+        return truncated == null ? estimate : Math.min(indexedRows, estimate + truncated.size());
     }
 
     /**
@@ -1167,7 +1820,7 @@ public class TrieMemoryIndex extends MemoryIndex
     private BigDecimal toBigDecimal(ByteComparable term)
     {
         AbstractType<?> type = indexContext.getValidator();
-        return TermsDistribution.toBigDecimal(term, type, version, TypeUtil.BYTE_COMPARABLE_VERSION);
+        return TermsDistribution.toBigDecimal(term, type, version, data.byteComparableVersion());
     }
 
     /**
@@ -1177,10 +1830,15 @@ public class TrieMemoryIndex extends MemoryIndex
     private BigDecimal toBigDecimalRoundingUp(ByteComparable term)
     {
         AbstractType<?> type = indexContext.getValidator();
-        return TermsDistribution.toBigDecimalRoundingUp(term, type, version, TypeUtil.BYTE_COMPARABLE_VERSION);
+        return TermsDistribution.toBigDecimalRoundingUp(term, type, version, data.byteComparableVersion());
     }
 
     private Trie<PrimaryKeys> getSubtrie(@Nullable Expression expression)
+    {
+        return getSubtrie(expression, true);
+    }
+
+    private Trie<PrimaryKeys> getSubtrie(@Nullable Expression expression, boolean widenForTruncated)
     {
         if (expression == null)
             return data;
@@ -1200,6 +1858,23 @@ public class TrieMemoryIndex extends MemoryIndex
 
         if (isEmptyRange(lower, lowerInclusive, upper, upperInclusive))
             return Trie.empty(data.byteComparableVersion());
+
+        if (widenForTruncated && hasTruncatedTerms() && expression.isLiteralTermRange())
+        {
+            int lowerPrefixLen = Math.max(0, literalPrefixBytes - 3);
+            if (expression.lower != null && expression.lower.value.encoded.remaining() >= lowerPrefixLen)
+            {
+                byte[] rawLower = ByteBufferUtil.getArray(expression.lower.value.encoded);
+                lower = asByteComparable(ByteBuffer.wrap(IndexContext.rawPrefix(rawLower, lowerPrefixLen)));
+                lowerInclusive = true;
+            }
+            if (expression.upper != null && expression.upper.value.encoded.remaining() > literalPrefixBytes)
+            {
+                byte[] rawUpper = ByteBufferUtil.getArray(expression.upper.value.encoded);
+                upper = asByteComparable(ByteBuffer.wrap(IndexContext.rawPrefix(rawUpper, literalPrefixBytes)));
+                upperInclusive = true;
+            }
+        }
 
         // A null bound is unbounded: a range without lower bound includes the empty term of an empty string value.
         return data.slice(lower, lowerInclusive, upper, upperInclusive);
@@ -1262,31 +1937,247 @@ public class TrieMemoryIndex extends MemoryIndex
     private class AllTermsIterator extends AbstractIterator<PrimaryKeyWithSortKey>
     {
         private final Iterator<Map.Entry<ByteComparable.Preencoded, PrimaryKeys>> iterator;
+        private final Orderer orderer;
         private Iterator<PrimaryKey> primaryKeysIterator = CloseableIterator.emptyIterator();
         private ByteComparable.Preencoded byteComparableTerm = null;
 
-        public AllTermsIterator(Iterator<Map.Entry<ByteComparable.Preencoded, PrimaryKeys>> iterator)
+        public AllTermsIterator(Iterator<Map.Entry<ByteComparable.Preencoded, PrimaryKeys>> iterator,
+                                Orderer orderer)
         {
             this.iterator = iterator;
+            this.orderer = orderer;
         }
 
         @Override
         protected PrimaryKeyWithSortKey computeNext()
         {
             assert memtable != null;
-            if (primaryKeysIterator.hasNext())
-                return new PrimaryKeyWithByteComparable(indexContext, memtable, primaryKeysIterator.next(), byteComparableTerm);
-
-            while (iterator.hasNext())
+            while (!primaryKeysIterator.hasNext())
             {
-                var entry = iterator.next();
-                primaryKeysIterator = entry.getValue().keys().iterator();
-                if (!primaryKeysIterator.hasNext())
-                    continue;
+                if (!iterator.hasNext())
+                    return endOfData();
+                Map.Entry<ByteComparable.Preencoded, PrimaryKeys> entry = iterator.next();
+                NavigableSet<PrimaryKey> keys = entry.getValue().keys();
+                if (orderer.isResumeTerm(entry.getKey()))
+                    keys = keys.tailSet(orderer.resumeKey, false);
+                primaryKeysIterator = keys.iterator();
                 byteComparableTerm = entry.getKey();
-                return new PrimaryKeyWithByteComparable(indexContext, memtable, primaryKeysIterator.next(), byteComparableTerm);
             }
-            return endOfData();
+            return new PrimaryKeyWithByteComparable(indexContext, memtable, primaryKeysIterator.next(), byteComparableTerm);
+        }
+    }
+
+    private static boolean hasPrefix(byte[] term, byte[] prefix)
+    {
+        return term.length >= prefix.length && Arrays.equals(term, 0, prefix.length, prefix, 0, prefix.length);
+    }
+
+    private static boolean hasPrefix(ByteBuffer buf, byte[] prefix)
+    {
+        if (buf.remaining() < prefix.length)
+            return false;
+        int pos = buf.position();
+        for (int i = 0; i < prefix.length; i++)
+        {
+            if (buf.get(pos + i) != prefix[i])
+                return false;
+        }
+        return true;
+    }
+
+    /**
+     * Lazy prefix-grouped ORDER BY iterator for memtable shards containing truncated literal terms.
+     * Emits terms shorter than {@code groupPrefixLen} directly with zero cell reads, and sorts each
+     * {@code groupPrefixLen}-byte prefix group with a count- and byte-bounded top-K heap + refill.
+     */
+    private class LazyTruncatedOrderByIterator extends AbstractIterator<PrimaryKeyWithSortKey>
+    {
+        private final Trie<PrimaryKeys> subtrie;
+        private final Iterator<Map.Entry<ByteComparable.Preencoded, PrimaryKeys>> walk;
+        private final int groupPrefixLen;
+        private final Orderer orderer;
+        private final TruncatedTermWindow window;
+        @Nullable
+        private final Expression slice;
+        @Nullable
+        private final CompiledAutomaton automaton;
+        @Nullable
+        private final AbstractBounds<PartitionPosition> keyRange;
+        private final QueryContext queryContext;
+        private final Function<PrimaryKey, ByteBuffer> fullValueReader;
+
+        private Iterator<PrimaryKey> shortKeysIter = Collections.emptyIterator();
+        private ByteComparable.Preencoded shortTerm;
+
+        @Nullable
+        private Map.Entry<ByteComparable.Preencoded, PrimaryKeys> peekedEntry;
+        @Nullable
+        private byte[] peekedTermBytes;
+
+        LazyTruncatedOrderByIterator(Trie<PrimaryKeys> subtrie,
+                                     int groupPrefixLen,
+                                     Orderer orderer,
+                                     @Nullable Expression slice,
+                                     @Nullable CompiledAutomaton automaton,
+                                     @Nullable AbstractBounds<PartitionPosition> keyRange,
+                                     QueryContext queryContext,
+                                     int limit,
+                                     Function<PrimaryKey, ByteBuffer> fullValueReader)
+        {
+            this.subtrie = subtrie;
+            this.walk = subtrie.entrySet(orderer.isAscending() ? Direction.FORWARD : Direction.REVERSE).iterator();
+            this.groupPrefixLen = groupPrefixLen;
+            this.orderer = orderer;
+            this.window = new TruncatedTermWindow(orderer, limit);
+            this.slice = slice;
+            this.automaton = automaton;
+            this.keyRange = keyRange;
+            this.queryContext = queryContext;
+            this.fullValueReader = fullValueReader;
+        }
+
+        @Override
+        protected PrimaryKeyWithSortKey computeNext()
+        {
+            assert memtable != null;
+            while (true)
+            {
+                while (shortKeysIter.hasNext())
+                {
+                    queryContext.checkpoint();
+                    PrimaryKey pk = shortKeysIter.next();
+                    if (keyRange != null && !keyRange.contains(pk.partitionKey()))
+                        continue;
+                    PrimaryKeyWithByteComparable candidate = new PrimaryKeyWithByteComparable(indexContext, memtable, pk, shortTerm);
+                    if (!orderer.isAfterCursor(candidate))
+                        continue;
+                    return candidate;
+                }
+
+                PrimaryKeyWithByteComparable next = window.next();
+                if (next != null)
+                    return next;
+
+                if (window.hasMore())
+                {
+                    refillActiveGroup();
+                    continue;
+                }
+
+                Map.Entry<ByteComparable.Preencoded, PrimaryKeys> entry;
+                byte[] termBytes;
+                if (peekedEntry != null)
+                {
+                    entry = peekedEntry;
+                    termBytes = peekedTermBytes;
+                    peekedEntry = null;
+                    peekedTermBytes = null;
+                }
+                else
+                {
+                    if (!walk.hasNext())
+                        return endOfData();
+                    entry = walk.next();
+                    termBytes = ByteSourceInverse.readBytes(entry.getKey().getPreencodedBytes());
+                }
+
+                queryContext.checkpoint();
+
+                if (termBytes.length < groupPrefixLen)
+                {
+                    if (automaton != null && !LikePatterns.accepts(automaton, termBytes))
+                        continue;
+                    NavigableSet<PrimaryKey> keys = entry.getValue().keys();
+                    if (orderer.isResumeTerm(entry.getKey()))
+                        keys = keys.tailSet(orderer.resumeKey, false);
+                    shortKeysIter = keys.iterator();
+                    shortTerm = entry.getKey();
+                    continue;
+                }
+
+                loadPrefixGroup(entry, termBytes);
+            }
+        }
+
+        private void loadPrefixGroup(Map.Entry<ByteComparable.Preencoded, PrimaryKeys> firstEntry, byte[] firstTermBytes)
+        {
+            byte[] groupPrefix = Arrays.copyOf(firstTermBytes, groupPrefixLen);
+            window.startGroup(groupPrefix);
+            offerTrieEntry(firstEntry.getKey(), firstTermBytes, firstEntry.getValue(), groupPrefix);
+
+            while (walk.hasNext())
+            {
+                Map.Entry<ByteComparable.Preencoded, PrimaryKeys> next = walk.next();
+                byte[] nextTermBytes = ByteSourceInverse.readBytes(next.getKey().getPreencodedBytes());
+                if (!hasPrefix(nextTermBytes, groupPrefix))
+                {
+                    peekedEntry = next;
+                    peekedTermBytes = nextTermBytes;
+                    break;
+                }
+                offerTrieEntry(next.getKey(), nextTermBytes, next.getValue(), groupPrefix);
+            }
+
+            window.sort();
+        }
+
+        private void refillActiveGroup()
+        {
+            window.continueGroup();
+            byte[] groupPrefix = window.prefix();
+            ByteComparable groupStart = asByteComparable(ByteBuffer.wrap(groupPrefix));
+            byte[] upperBytes = AutomatonQueries.prefixUpperBound(groupPrefix);
+            ByteComparable groupEnd = upperBytes == null ? null : asByteComparable(ByteBuffer.wrap(upperBytes));
+            Trie<PrimaryKeys> groupTrie = subtrie.slice(groupStart, true, groupEnd, false);
+            Iterator<Map.Entry<ByteComparable.Preencoded, PrimaryKeys>> scoped = groupTrie.entrySet(orderer.isAscending() ? Direction.FORWARD : Direction.REVERSE).iterator();
+            while (scoped.hasNext())
+            {
+                Map.Entry<ByteComparable.Preencoded, PrimaryKeys> entry = scoped.next();
+                byte[] termBytes = ByteSourceInverse.readBytes(entry.getKey().getPreencodedBytes());
+                offerTrieEntry(entry.getKey(), termBytes, entry.getValue(), groupPrefix);
+            }
+            window.sort();
+        }
+
+        private void offerTrieEntry(ByteComparable.Preencoded termComparable,
+                                    byte[] termBytes,
+                                    PrimaryKeys primaryKeys,
+                                    byte[] groupPrefix)
+        {
+            ConcurrentSkipListMap<PrimaryKey, Integer> truncatedMap = truncatedKeys;
+            for (PrimaryKey pk : primaryKeys.keys())
+            {
+                queryContext.checkpoint();
+                if (keyRange != null && !keyRange.contains(pk.partitionKey()))
+                    continue;
+                boolean isTruncated = truncatedMap != null && truncatedMap.containsKey(pk);
+                PrimaryKeyWithByteComparable candidate;
+                int candidateBytes;
+                if (!isTruncated)
+                {
+                    if (automaton != null && !LikePatterns.accepts(automaton, termBytes))
+                        continue;
+                    if (slice != null && automaton == null && !slice.isIndexedLiteralTermSatisfiedBy(termBytes))
+                        continue;
+                    candidate = new PrimaryKeyWithByteComparable(indexContext, memtable, pk, termComparable);
+                    candidateBytes = termBytes.length;
+                }
+                else
+                {
+                    ByteBuffer raw = fullValueReader.apply(pk);
+                    if (raw == null)
+                        continue;
+                    if (slice != null && !slice.isSatisfiedBy(raw))
+                        continue;
+                    ByteBuffer sortKey = indexContext.sortKey(raw);
+                    if (sortKey == null || !hasPrefix(sortKey, groupPrefix))
+                        continue;
+                    candidate = new PrimaryKeyWithByteComparable(indexContext, memtable, pk, asByteComparable(TypeUtil.asIndexBytes(sortKey, indexContext.getValidator())));
+                    candidateBytes = sortKey.remaining();
+                }
+
+                window.offer(candidate, candidateBytes);
+            }
         }
     }
 }

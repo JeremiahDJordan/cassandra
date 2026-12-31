@@ -302,6 +302,9 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
         // some may not have been created here yet, only added to schema
         for (IndexMetadata tableIndex : tableIndexes)
             addIndex(tableIndex, false);
+
+        for (Index.Group group : indexGroups.values())
+            group.onTableMetadataChanged();
     }
 
     private Future<?> reloadIndex(IndexMetadata indexDef)
@@ -1916,18 +1919,13 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
         if (indexes.isEmpty() || rowFilter.isEmpty())
             return null;
 
-        for (RowFilter.Expression expression : rowFilter.expressions())
+        RowFilter.CustomExpression customExpression = rowFilter.customExpression;
+        if (customExpression != null)
         {
-            if (expression.isCustom())
-            {
-                // Only a single custom expression is allowed per query and, if present,
-                // we want to always favour the index specified in such an expression
-                RowFilter.CustomExpression customExpression = (RowFilter.CustomExpression) expression;
-                logger.trace("Command contains a custom index expression, using target index {}", customExpression.getTargetIndex().name);
-                Tracing.trace("Command contains a custom index expression, using target index {}", customExpression.getTargetIndex().name);
-                Index.Group group = getIndexGroup(customExpression.getTargetIndex());
-                return group == null ? null : group.queryPlanFor(rowFilter);
-            }
+            logger.trace("Command contains a custom index expression, using target index {}", customExpression.getTargetIndex().name);
+            Tracing.trace("Command contains a custom index expression, using target index {}", customExpression.getTargetIndex().name);
+            Index.Group group = getIndexGroup(customExpression.getTargetIndex());
+            return group == null ? null : group.queryPlanFor(rowFilter);
         }
 
         Set<Index.QueryPlan> queryPlans = new HashSet<>(indexGroups.size());
@@ -2014,13 +2012,13 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
 
     public Optional<Index> getBestIndexFor(ColumnMetadata column, Operator operator)
     {
-        return IndexHints.NONE.getBestIndexFor(indexes.values(), i -> i.supportsExpression(column, operator), operator.isAnyContains());
+        return IndexHints.NONE.getBestIndexFor(indexes.values(), i -> i.supportsExpression(column, operator), operator.prefersUnanalyzedIndex());
     }
 
     @Override
     public Optional<Index> getBestIndexFor(ColumnMetadata column, Operator operator, IndexHints hints)
     {
-        return hints.getBestIndexFor(indexes.values(), i -> i.supportsExpression(column, operator), operator.isAnyContains());
+        return hints.getBestIndexFor(indexes.values(), i -> i.supportsExpression(column, operator), operator.prefersUnanalyzedIndex());
     }
 
     public boolean isSaiIndexed(RowFilter.Expression expression, IndexHints hints)
@@ -2032,7 +2030,7 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
     {
         return hints.getBestIndexFor(indexes.values(),
                                      i -> i.supportsExpression(expression) && indexType.isInstance(i),
-                                     expression.isAnyContains())
+                                     expression.operator().prefersUnanalyzedIndex())
                          .map(indexType::cast);
     }
 

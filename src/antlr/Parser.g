@@ -84,7 +84,7 @@ options {
             listeners.get(i).syntaxError(this, msg);
     }
 
-    public Map<String, String> convertPropertyMap(Maps.Literal map)
+    public Map<String, String> convertPropertyMap(Maps.Literal map, Map<String, AbstractMarker.Raw> markers)
     {
         if (map == null || map.entries == null || map.entries.isEmpty())
             return Collections.<String, String>emptyMap();
@@ -107,7 +107,8 @@ options {
                 addRecognitionError(msg);
                 break;
             }
-            if (!(entry.right instanceof Constants.Literal))
+            boolean isMarker = markers != null && entry.right instanceof AbstractMarker.Raw;
+            if (!isMarker && !(entry.right instanceof Constants.Literal))
             {
                 String msg = "Invalid property value: " + entry.right + " for property: " + entry.left;
                 if (entry.right instanceof AbstractMarker.Raw)
@@ -116,13 +117,28 @@ options {
                 break;
             }
 
-            if (res.put(((Constants.Literal)entry.left).getRawText(), ((Constants.Literal)entry.right).getRawText()) != null)
-            {
-                addRecognitionError(String.format("Multiple definition for property " + ((Constants.Literal)entry.left).getRawText()));
-            }
+            String name = ((Constants.Literal)entry.left).getRawText();
+            if (res.containsKey(name) || (markers != null && markers.containsKey(name)))
+                addRecognitionError("Multiple definition for property " + name);
+
+            if (isMarker)
+                markers.put(name, (AbstractMarker.Raw)entry.right);
+            else
+                res.put(name, ((Constants.Literal)entry.right).getRawText());
         }
 
         return res;
+    }
+
+    private void addMapProperty(PropertyDefinitions props, String name, Maps.Literal map)
+    {
+        if (props instanceof SelectOptions && SelectOptions.ANN_OPTIONS.equals(name))
+        {
+            Map<String, AbstractMarker.Raw> markers = new HashMap<>();
+            ((SelectOptions)props).addANNOptions(convertPropertyMap(map, markers), markers);
+        }
+        else
+            props.addProperty(name, convertPropertyMap(map, null));
     }
 
     public void addRawUpdate(List<Pair<ColumnIdentifier, Operation.RawUpdate>> operations, ColumnIdentifier key, Operation.RawUpdate update)
@@ -465,15 +481,23 @@ orderByClause[List<Ordering.Raw> orderings]
     @init {
         Ordering.Direction direction = Ordering.Direction.ASC;
         Ordering.Raw.Expression expr = null;
+        Ordering.NullPlacement nulls = Ordering.NullPlacement.DEFAULT;
+        boolean normalized = false;
     }
-    : c=cident
+    : ( K_NORMALIZED '(' c=cident ')' { normalized = true; }
+      | c=cident
         ( K_ANN K_OF t=term { expr = new Ordering.Raw.Ann(c, t); }
         | K_BM25 K_OF t=term { expr = new Ordering.Raw.Bm25(c, t); }
         )?
+      )
         (K_ASC | K_DESC { direction = Ordering.Direction.DESC; })?
+        (K_NULLS (K_FIRST { nulls = Ordering.NullPlacement.FIRST; }
+                 | K_LAST  { nulls = Ordering.NullPlacement.LAST; }))?
     {
         if (expr == null)
-            expr = new Ordering.Raw.SingleColumn(c);
+            expr = new Ordering.Raw.SingleColumn(c, normalized, nulls);
+        else if (nulls != Ordering.NullPlacement.DEFAULT)
+            addRecognitionError("NULLS FIRST and NULLS LAST require a scalar ordering");
         orderings.add(new Ordering.Raw(expr, direction));
     }
     ;
@@ -1418,7 +1442,7 @@ roleOptions[RoleOptions opts, DCPermissions.Builder dcperms, CIDRPermissions.Bui
 roleOption[RoleOptions opts, DCPermissions.Builder dcperms, CIDRPermissions.Builder cidrperms]
     :  K_PASSWORD '=' v=STRING_LITERAL { opts.setOption(IRoleManager.Option.PASSWORD, $v.text); }
     |  K_HASHED K_PASSWORD '=' v=STRING_LITERAL { opts.setOption(IRoleManager.Option.HASHED_PASSWORD, $v.text); }
-    |  K_OPTIONS '=' m=fullMapLiteral { opts.setOption(IRoleManager.Option.OPTIONS, convertPropertyMap(m)); }
+    |  K_OPTIONS '=' m=fullMapLiteral { opts.setOption(IRoleManager.Option.OPTIONS, convertPropertyMap(m, null)); }
     |  K_SUPERUSER '=' b=BOOLEAN { opts.setOption(IRoleManager.Option.SUPERUSER, Boolean.valueOf($b.text)); }
     |  K_LOGIN '=' b=BOOLEAN { opts.setOption(IRoleManager.Option.LOGIN, Boolean.valueOf($b.text)); }
     |  K_ACCESS K_TO K_ALL K_DATACENTERS { dcperms.all(); }
@@ -1665,7 +1689,7 @@ allowedFunctionName returns [String s]
     | f=QUOTED_NAME                 { $s = $f.text; }
     | u=unreserved_function_keyword { $s = u; }
     | K_TOKEN                       { $s = "token"; }
-    | K_GEO_DISTANCE                { $s = "GEO_DISTANCE"; }
+    | K_GEO_DISTANCE                { $s = "geo_distance"; }
     | K_COUNT                       { $s = "count"; }
     ;
 
@@ -1804,7 +1828,7 @@ properties[PropertyDefinitions props]
 
 property[PropertyDefinitions props]
     : k=noncol_ident '=' simple=propertyValue { try { $props.addProperty(k.toString(), simple); } catch (SyntaxException e) { addRecognitionError(e.getMessage()); } }
-    | k=noncol_ident '=' map=fullMapLiteral { try { $props.addProperty(k.toString(), convertPropertyMap(map)); } catch (SyntaxException e) { addRecognitionError(e.getMessage()); } }
+    | k=noncol_ident '=' map=fullMapLiteral { try { addMapProperty($props, k.toString(), map); } catch (SyntaxException e) { addRecognitionError(e.getMessage()); } }
     | k=noncol_ident '=' names=indexNames { try { $props.addProperty(k.toString(), names); } catch (SyntaxException e) { addRecognitionError(e.getMessage()); } }
     ;
 
@@ -1823,9 +1847,37 @@ relationType returns [Operator op]
     | ':'  { $op = Operator.ANALYZER_MATCHES; }
     ;
 
+inequalityType returns [Operator op]
+    : '<'  { $op = Operator.LT; }
+    | '<=' { $op = Operator.LTE; }
+    | '>'  { $op = Operator.GT; }
+    | '>=' { $op = Operator.GTE; }
+    ;
+
+normalizedRelationType returns [Operator op]
+    : it=inequalityType { $op = it == null ? null : it.normalizedSlice(); }
+    ;
+
 relation[WhereClause.Builder clauses]
+    @init { boolean isKey = false; }
     : name=cident type=relationType t=term { $clauses.add(new SingleColumnRelation(name, type, t)); }
-    | name=cident K_LIKE t=term (K_ESCAPE e=likeEscape)? { $clauses.add(SingleColumnRelation.createLikeRelation(name, t, e)); }
+    | K_NORMALIZED '(' name=cident ')' nt=normalizedRelationType t=term { $clauses.add(new SingleColumnRelation(name, nt, t)); }
+    | name=cident K_BETWEEN lo=term K_AND hi=term
+        {
+            $clauses.add(SingleColumnRelation.createBetweenStart(name, lo));
+            $clauses.setCurrentOperator("AND");
+            $clauses.add(new SingleColumnRelation(name, Operator.LTE, hi));
+        }
+    | name=cident p=patternRelation[name] { if (p != null) $clauses.add(p); }
+    | name=cident K_NOT K_LIKE t=term (K_ESCAPE e=likeEscape)? { $clauses.add(SingleColumnRelation.createLikeRelation(name, t, e).negatedPattern()); }
+    | K_NOT '('
+        ( name=cident
+          ( ':' t=term { $clauses.add(new SingleColumnRelation(name, Operator.NOT_ANALYZER_MATCHES, t)); }
+          | p=patternRelation[name] { if (p != null) $clauses.add(p.negatedPattern()); }
+          )
+        )
+      ')'
+    | name=cident K_IS K_NULL { $clauses.add(new SingleColumnRelation(name, Operator.IS_NULL, Constants.NULL_LITERAL)); }
     | name=cident K_IS K_NOT K_NULL { $clauses.add(new SingleColumnRelation(name, Operator.IS_NOT, Constants.NULL_LITERAL)); }
     | K_TOKEN l=tupleOfIdentifiers type=relationType t=term
         { $clauses.add(new TokenRelation(l, type, t)); }
@@ -1839,7 +1891,14 @@ relation[WhereClause.Builder clauses]
         { $clauses.add(SingleColumnRelation.createInRelation($name.id, inValues)); }
     | name=cident K_NOT K_IN inValues=singleColumnInValues
             { $clauses.add(SingleColumnRelation.createNotInRelation($name.id, inValues)); }
-    | name=cident rt=containsOperator t=term { $clauses.add(new SingleColumnRelation(name, rt, t)); }
+    | name=cident K_NOT K_CONTAINS (K_KEY { isKey = true; })? t=term
+        { $clauses.add(new SingleColumnRelation(name, isKey ? Operator.NOT_CONTAINS_KEY : Operator.NOT_CONTAINS, t)); }
+    | name=cident K_CONTAINS (K_KEY { isKey = true; })?
+        ( it=inequalityType t=term { $clauses.add(new SingleColumnRelation(name, Operator.containsElement(isKey, it), t)); }
+        // LIKE followed by a parenthesis or a dot is a call of a function, or the keyspace of one, of that name
+        | (K_LIKE ~('(' | '.'))=> K_LIKE t=term (K_ESCAPE e=likeEscape)? { $clauses.add(SingleColumnRelation.createContainsLikeRelation(name, isKey, t, e)); }
+        | t=term { $clauses.add(new SingleColumnRelation(name, isKey ? Operator.CONTAINS_KEY : Operator.CONTAINS, t)); }
+        )
     | name=cident '[' key=term ']' type=relationType t=term { $clauses.add(new SingleColumnRelation(name, key, type, t)); }
     | ids=tupleOfIdentifiers
       ( K_IN
@@ -1871,6 +1930,15 @@ relation[WhereClause.Builder clauses]
       | type=relationType tupleMarker=markerForTuple /* (a, b, c) >= ? */
           { $clauses.add(MultiColumnRelation.createNonInRelation(ids, type, tupleMarker)); }
       )
+    ;
+
+patternRelation[ColumnIdentifier name] returns [SingleColumnRelation r]
+    : K_LIKE t=term (K_ESCAPE e=likeEscape)? { $r = SingleColumnRelation.createLikeRelation(name, t, e); }
+    | K_TOKEN_LIKE t=term (K_ESCAPE e=likeEscape)? { $r = SingleColumnRelation.createTokenLikeRelation(name, t, e); }
+    | (K_REGEX | K_RLIKE) t=term { $r = new SingleColumnRelation(name, Operator.REGEX, t); }
+    | (K_TOKEN_REGEX | K_TOKEN_RLIKE) t=term { $r = new SingleColumnRelation(name, Operator.TOKEN_REGEX, t); }
+    | K_FUZZY t=term (TILDE edits=intValue)? { $r = SingleColumnRelation.createFuzzyRelation(name, t, edits); }
+    | K_TOKEN_FUZZY t=term (TILDE edits=intValue)? { $r = SingleColumnRelation.createTokenFuzzyRelation(name, t, edits); }
     ;
 
 containsOperator returns [Operator o]
@@ -2004,12 +2072,14 @@ vector_type returns [CQL3Type.Raw vt]
 
 username
     : IDENT
+    | name_keyword
     | STRING_LITERAL
     | QUOTED_NAME { addRecognitionError("Quoted strings are are not supported for user names and USER is deprecated, please use ROLE");}
     ;
 
 identity
     : IDENT
+    | name_keyword
     | STRING_LITERAL
     | QUOTED_NAME { addRecognitionError("Quoted strings are are not supported for identity");}
     ;
@@ -2117,4 +2187,23 @@ basic_unreserved_keyword returns [String str]
         | K_DETERMINISTIC
         | K_MONOTONIC
         ) { $str = $k.text; }
+    | n=name_keyword { $str = n; }
+    ;
+
+// Unreserved keywords that are also names of users and identities. They are in lowercase, as the names of functions keep
+// the case of the other keywords.
+name_keyword returns [String str]
+    : k=( K_TOKEN_LIKE
+        | K_TOKEN_REGEX
+        | K_TOKEN_RLIKE
+        | K_TOKEN_FUZZY
+        | K_NORMALIZED
+        | K_NULLS
+        | K_FIRST
+        | K_LAST
+        | K_BETWEEN
+        | K_REGEX
+        | K_RLIKE
+        | K_FUZZY
+        ) { $str = $k.text.toLowerCase(Locale.US); }
     ;

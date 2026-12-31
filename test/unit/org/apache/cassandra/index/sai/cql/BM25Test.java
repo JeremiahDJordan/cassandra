@@ -18,6 +18,7 @@ package org.apache.cassandra.index.sai.cql;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -43,6 +44,7 @@ import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.memtable.AbstractShardedMemtable;
 import org.apache.cassandra.db.memtable.ShardBoundaries;
+import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.SAITester;
@@ -887,9 +889,15 @@ public class BM25Test extends SAITester
         createAnalyzedIndex("bodyset", true);
         createAnalyzedIndex("map_body", true);
 
-        // Improve message issue CNDB-13514
-        assertInvalidMessage("BM25 ordering on column bodyset requires an analyzed index",
+        assertInvalidMessage(String.format(StatementRestrictions.BM25_ORDERING_ON_COLLECTION_MESSAGE, "bodyset"),
                              "SELECT * FROM %s ORDER BY bodyset BM25 OF ? LIMIT 10");
+        assertInvalidMessage(String.format(StatementRestrictions.BM25_ORDERING_ON_COLLECTION_MESSAGE, "bodyset"),
+                             "SELECT * FROM %s ORDER BY bodyset BM25 OF 'climate' LIMIT 10");
+
+        assertInvalidMessage("Descending BM25 ordering is not supported",
+                             "SELECT * FROM %s ORDER BY body BM25 OF 'climate' DESC LIMIT 10");
+        assertInvalidMessage("Descending BM25 ordering is not supported",
+                             "SELECT * FROM %s ORDER BY body BM25 OF ? DESC LIMIT 10");
 
         // Discussion of message incosistency CNDB-13526
         assertInvalidMessage(StatementRestrictions.NON_CLUSTER_ORDERING_REQUIRES_ALL_RESTRICTED_NON_PARTITION_KEY_COLUMNS_INDEXED_MESSAGE,
@@ -1143,8 +1151,8 @@ public class BM25Test extends SAITester
     public void testOrderByPartitionKey()
     {
         createTable("CREATE TABLE %s (k text PRIMARY KEY)");
-        assertInvalidMessage("Cannot create secondary index on the only partition key column k",
-                             "CREATE CUSTOM INDEX ON %s(k) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(k) USING 'StorageAttachedIndex' WITH OPTIONS = { 'index_analyzer': 'standard' }");
+        assertRejectsBM25OnNonRegularColumn("SELECT * FROM %s ORDER BY k BM25 OF 'orange' LIMIT 10", "partition key", "k");
     }
 
     @Test
@@ -1244,8 +1252,10 @@ public class BM25Test extends SAITester
         execute(insert, row4);
 
         assertRows(execute("SELECT * FROM %s WHERE l CONTAINS 'orange' LIMIT 10"), row1, row2, row3);
-        assertInvalidMessage("Invalid STRING constant (orange) for \"l\" of type list<text>",
+        assertInvalidMessage(String.format(StatementRestrictions.BM25_ORDERING_ON_COLLECTION_MESSAGE, "l"),
                              "SELECT * FROM %s ORDER BY l BM25 OF 'orange' LIMIT 10");
+        assertInvalidMessage(String.format(StatementRestrictions.BM25_ORDERING_ON_COLLECTION_MESSAGE, "l"),
+                             "SELECT * FROM %s ORDER BY l BM25 OF ? LIMIT 10");
     }
 
     @Test
@@ -1254,6 +1264,10 @@ public class BM25Test extends SAITester
         createTable("CREATE TABLE %s (k int PRIMARY KEY, l frozen<list<text>>)");
         assertInvalidMessage("Cannot use an analyzer on full(l) because it's a frozen collection.",
                              "CREATE CUSTOM INDEX ON %s(FULL(l)) USING 'StorageAttachedIndex' WITH OPTIONS = { 'index_analyzer': 'standard' }");
+        assertInvalidMessage(String.format(StatementRestrictions.BM25_ORDERING_ON_COLLECTION_MESSAGE, "l"),
+                             "SELECT * FROM %s ORDER BY l BM25 OF 'orange' LIMIT 10");
+        assertInvalidMessage(String.format(StatementRestrictions.BM25_ORDERING_ON_COLLECTION_MESSAGE, "l"),
+                             "SELECT * FROM %s ORDER BY l BM25 OF ? LIMIT 10");
     }
 
     @Test
@@ -1273,8 +1287,10 @@ public class BM25Test extends SAITester
         execute(insert, row4);
 
         assertRows(execute("SELECT * FROM %s WHERE s CONTAINS 'orange' LIMIT 10"), row1, row2, row3);
-        assertInvalidMessage("Invalid STRING constant (orange) for \"s\" of type set<text>",
+        assertInvalidMessage(String.format(StatementRestrictions.BM25_ORDERING_ON_COLLECTION_MESSAGE, "s"),
                              "SELECT * FROM %s ORDER BY s BM25 OF 'orange' LIMIT 10");
+        assertInvalidMessage(String.format(StatementRestrictions.BM25_ORDERING_ON_COLLECTION_MESSAGE, "s"),
+                             "SELECT * FROM %s ORDER BY s BM25 OF ? LIMIT 10");
     }
 
     @Test
@@ -1283,6 +1299,10 @@ public class BM25Test extends SAITester
         createTable("CREATE TABLE %s (k int PRIMARY KEY, s frozen<set<text>>)");
         assertInvalidMessage("Cannot use an analyzer on full(s) because it's a frozen collection.",
                              "CREATE CUSTOM INDEX ON %s(FULL(s)) USING 'StorageAttachedIndex' WITH OPTIONS = { 'index_analyzer': 'standard' }");
+        assertInvalidMessage(String.format(StatementRestrictions.BM25_ORDERING_ON_COLLECTION_MESSAGE, "s"),
+                             "SELECT * FROM %s ORDER BY s BM25 OF 'orange' LIMIT 10");
+        assertInvalidMessage(String.format(StatementRestrictions.BM25_ORDERING_ON_COLLECTION_MESSAGE, "s"),
+                             "SELECT * FROM %s ORDER BY s BM25 OF ? LIMIT 10");
     }
 
     @Test
@@ -1304,8 +1324,10 @@ public class BM25Test extends SAITester
 
         assertRows(execute("SELECT * FROM %s WHERE m CONTAINS KEY 'orange' LIMIT 10"), row1, row2, row3);
         assertRows(execute("SELECT * FROM %s WHERE m CONTAINS 'orange' LIMIT 10"), row2, row4, row3);
-        assertInvalidMessage("Invalid STRING constant (orange) for \"m\" of type map<text, text>",
+        assertInvalidMessage(String.format(StatementRestrictions.BM25_ORDERING_ON_COLLECTION_MESSAGE, "m"),
                              "SELECT * FROM %s ORDER BY m BM25 OF 'orange' LIMIT 10");
+        assertInvalidMessage(String.format(StatementRestrictions.BM25_ORDERING_ON_COLLECTION_MESSAGE, "m"),
+                             "SELECT * FROM %s ORDER BY m BM25 OF ? LIMIT 10");
     }
 
     @Test
@@ -1314,6 +1336,10 @@ public class BM25Test extends SAITester
         createTable("CREATE TABLE %s (k int PRIMARY KEY, m frozen<map<text, text>>)");
         assertInvalidMessage("Cannot use an analyzer on full(m) because it's a frozen collection.",
                              "CREATE CUSTOM INDEX ON %s(FULL(m)) USING 'StorageAttachedIndex' WITH OPTIONS = { 'index_analyzer': 'standard' }");
+        assertInvalidMessage(String.format(StatementRestrictions.BM25_ORDERING_ON_COLLECTION_MESSAGE, "m"),
+                             "SELECT * FROM %s ORDER BY m BM25 OF 'orange' LIMIT 10");
+        assertInvalidMessage(String.format(StatementRestrictions.BM25_ORDERING_ON_COLLECTION_MESSAGE, "m"),
+                             "SELECT * FROM %s ORDER BY m BM25 OF ? LIMIT 10");
     }
 
     @Test
@@ -1382,7 +1408,7 @@ public class BM25Test extends SAITester
         // Verify hybrid queries
 
         assertThatPlanFor("SELECT c FROM %s WHERE n = 1 ORDER BY s BM25 OF 'apple' LIMIT 5", row(0), row(1), row(2))
-                .uses(Plan.NumericIndexScan.class, Plan.LiteralIndexScan.class);
+                .uses(Plan.Bm25IndexScan.class);
         assertThatPlanFor("SELECT c FROM %s WHERE n = 1 ORDER BY s BM25 OF 'orange' LIMIT 5", row(3), row(4), row(5), row(6), row(7))
                 .uses(Plan.Bm25IndexScan.class);
         assertThatPlanFor("SELECT c FROM %s WHERE n = 1 ORDER BY s BM25 OF 'banana' LIMIT 5")
@@ -1400,7 +1426,7 @@ public class BM25Test extends SAITester
         assertThatPlanFor("SELECT c FROM %s WHERE n = -1 ORDER BY s BM25 OF 'banana' LIMIT 5")
                 .uses(Plan.NumericIndexScan.class);
 
-        // Verify index hints with a hybrid query that would use filter-then-sort with the BM25 term scan without hints
+        // Verify index hints with a hybrid query that would use the sort-then-filter index without hints
 
         assertThatPlanFor("SELECT c FROM %s WHERE n = 1 ORDER BY s BM25 OF 'apple' LIMIT 5 WITH included_indexes = {" + numericIndex + '}',
                           row(0), row(1), row(2))
@@ -1456,10 +1482,9 @@ public class BM25Test extends SAITester
         for (int c = 10; c < 2000; c++)
             execute("INSERT INTO %s (k, c, a, b, s) VALUES (0, ?, 1, 1, 'orange')", c);
 
-        // The BM25 term scan narrows a WHERE intersection that doesn't match every row, so filter-then-sort is chosen even
-        // when the BM25 orderer is more selective
+        // When the BM25 orderer is more selective than the WHERE intersection, sort-then-filter (Bm25IndexScan) is chosen
         assertThatPlanFor("SELECT c FROM %s WHERE a = 1 AND b = 1 ORDER BY s BM25 OF 'apple' LIMIT 1")
-                .uses(Plan.NumericIndexScan.class, Plan.LiteralIndexScan.class);
+                .uses(Plan.Bm25IndexScan.class);
 
         // When the WHERE filters combined with the BM25 term are more selective than the BM25 orderer alone,
         // filter-then-sort is chosen and the BM25 term scan is included in the intersection.
@@ -1510,10 +1535,15 @@ public class BM25Test extends SAITester
         assertThatPlanFor("SELECT k FROM %s WHERE a < 500 AND b < 500 ORDER BY s BM25 OF '0' LIMIT 10", 10)
                 .uses(Plan.Bm25IndexScan.class);
 
-        // Intersection is better than BM25 but the individual intersected filters are not better;
-        // we use filter-then-sort including BM25 as a filter
-        assertThatPlanFor("SELECT k FROM %s WHERE a < 200 AND b < 200 ORDER BY s BM25 OF '0' LIMIT 10", 10)
-                .uses(Plan.NumericIndexScan.class, Plan.LiteralIndexScan.class);
+        // Intersection is better than BM25, while the individual intersected filters are not.
+        // Format JA scores less selective BM25 terms per segment against the candidate bitset,
+        // while older formats keep the BM25 term in the intersection.
+        if (testVersion.onOrAfter(Version.JA))
+            assertThatPlanFor("SELECT k FROM %s WHERE a < 200 AND b < 200 ORDER BY s BM25 OF '0' LIMIT 10", 10)
+                    .uses(Plan.NumericIndexScan.class);
+        else
+            assertThatPlanFor("SELECT k FROM %s WHERE a < 200 AND b < 200 ORDER BY s BM25 OF '0' LIMIT 10", 10)
+                    .uses(Plan.NumericIndexScan.class, Plan.LiteralIndexScan.class);
 
         // Intersection and its components are better than BM25;
         // we use filter-then-sort without including BM25 as a filter
@@ -1564,6 +1594,70 @@ public class BM25Test extends SAITester
         assertRows(execute("SELECT k FROM %s ORDER BY s BM25 OF 'apple banana' LIMIT 1"), row(moreBananas));
         flush();
         assertRows(execute("SELECT k FROM %s ORDER BY s BM25 OF 'apple banana' LIMIT 1"), row(moreBananas));
+    }
+
+    @Test
+    public void testDeterministicScoreTieBreaking() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, category int, body text, PRIMARY KEY (pk, ck))");
+        createAnalyzedIndex("body", true);
+        createIndex("CREATE CUSTOM INDEX ON %s(category) USING 'StorageAttachedIndex'");
+        disableCompaction();
+
+        IPartitioner partitioner = getCurrentColumnFamilyStore().getPartitioner();
+        List<Integer> orderedPks = new ArrayList<>();
+        for (int pk = 0; pk < 12; pk++)
+            orderedPks.add(pk);
+        orderedPks.sort(Comparator.comparing((Integer pk) -> partitioner.decorateKey(Int32Type.instance.decompose(pk))));
+
+        // Spread identical-score rows across three flushed SSTables and the live memtable so that ties
+        // span both partitions and clusterings across every source.
+        for (int bucket = 0; bucket < 4; bucket++)
+        {
+            for (int i = 0; i < orderedPks.size(); i++)
+            {
+                int pk = orderedPks.get(i);
+                int category = i % 2;
+                for (int ck = 0; ck < 3; ck++)
+                {
+                    if ((i + ck) % 4 == bucket)
+                        execute("INSERT INTO %s (pk, ck, category, body) VALUES (?, ?, ?, ?)", pk, ck, category, "alpha beta");
+                }
+            }
+            if (bucket < 3)
+                flush();
+        }
+
+        List<Object[]> allExpected = new ArrayList<>();
+        List<Object[]> categoryZeroExpected = new ArrayList<>();
+        List<Object[]> perPartitionExpected = new ArrayList<>();
+        for (int i = 0; i < orderedPks.size(); i++)
+        {
+            int pk = orderedPks.get(i);
+            perPartitionExpected.add(row(pk, 0));
+            for (int ck = 0; ck < 3; ck++)
+            {
+                allExpected.add(row(pk, ck));
+                if (i % 2 == 0)
+                    categoryZeroExpected.add(row(pk, ck));
+            }
+        }
+
+        runThenFlushThenCompact(() -> {
+            assertRows(execute("SELECT pk, ck FROM %s ORDER BY body BM25 OF 'alpha' LIMIT 5"),
+                       allExpected.subList(0, 5).toArray(new Object[0][]));
+            assertRows(execute("SELECT pk, ck FROM %s ORDER BY body BM25 OF 'alpha' LIMIT 10"),
+                       allExpected.subList(0, 10).toArray(new Object[0][]));
+            assertRows(execute("SELECT pk, ck FROM %s ORDER BY body BM25 OF 'alpha beta' LIMIT 7"),
+                       allExpected.subList(0, 7).toArray(new Object[0][]));
+            for (String plan : new String[]{ "", FILTER_THEN_SORT, SORT_THEN_FILTER })
+            {
+                assertRows(execute("SELECT pk, ck FROM %s WHERE category = 0 ORDER BY body BM25 OF 'alpha' LIMIT 5" + plan),
+                           categoryZeroExpected.subList(0, 5).toArray(new Object[0][]));
+            }
+            assertRows(execute("SELECT pk, ck FROM %s ORDER BY body BM25 OF 'alpha' PER PARTITION LIMIT 1 LIMIT 5"),
+                       perPartitionExpected.subList(0, 5).toArray(new Object[0][]));
+        });
     }
 
     private void assertCannotBeRestrictedByClustering(String query, String column)

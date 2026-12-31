@@ -24,6 +24,8 @@ import java.util.List;
 
 import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
+import org.apache.cassandra.index.sai.disk.format.IndexComponents;
+import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.v1.SegmentMetadata;
 import org.apache.cassandra.index.sai.disk.v10.dict.V10PageCursor;
 import org.apache.cassandra.io.util.FileHandle;
@@ -68,6 +70,17 @@ public final class V10PresentRows implements Closeable
         }
         this.present = present;
         this.context = context;
+    }
+
+    public static BitSet builder(IndexComponents.ForWrite components)
+    {
+        return supports(components) ? new BitSet() : null;
+    }
+
+    public static boolean supports(IndexComponents.ForWrite components)
+    {
+        return components.version() == Version.JA && components.context().getDefinition().isRegular()
+               && !components.context().isVector() && !components.context().isNonFrozenCollection();
     }
 
     public static void discard(SegmentMetadata.ComponentMetadataMap components)
