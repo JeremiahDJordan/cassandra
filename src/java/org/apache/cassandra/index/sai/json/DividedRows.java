@@ -76,6 +76,11 @@ final class DividedRows
     private static final int ROWS_FOR_A_MATCH = 64;
     @VisibleForTesting
     static volatile int minMatches = 4096;
+    /** Tested against a condition at first, which tells how many of all will match. */
+    @VisibleForTesting
+    static volatile int rowsAtOnce = 1024;
+    /** A search is ended before that limit if it will probably find so many times as many rows. */
+    private static final int TIMES_OF_LIMIT = 2;
     /** To go through more of them for each row that is left costs more than to read it. */
     private static final long MATCHES_FOR_A_ROW = SearchSteps.ROW_READ / SearchSteps.ROW_TESTED;
     private static final int ROWS_BETWEEN_CHECKS = 1024;
@@ -717,13 +722,15 @@ final class DividedRows
         if (ranges.length == 0)
             return true;
         long limit = hasLimit ? Math.min(most, Math.max(minMatches, segment.rowCount() / ROWS_FOR_A_MATCH)) : most;
-        int[] batch = new int[1024];
+        int[] batch = new int[rowsAtOnce];
         IntArrayList rows = new IntArrayList();
         try (ListedRows divided = listed(source); RowSearch search = search(segment, divided, condition, ranges))
         {
             for (int size = search.next(batch); size > 0; size = search.next(batch))
             {
                 if (rows.size() + size > limit || !work.tryHold(temporary, condition, (long) BYTES_OF_A_MATCH * (matches.tokens.size() + rows.size() + size)))
+                    return false;
+                if (hasLimit && search.projectedRows() > TIMES_OF_LIMIT * limit)
                     return false;
                 rows.add(batch, 0, size);
             }

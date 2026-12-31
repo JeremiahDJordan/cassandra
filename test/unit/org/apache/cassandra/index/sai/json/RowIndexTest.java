@@ -21,6 +21,7 @@ import java.math.BigInteger;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.Date;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -126,6 +127,7 @@ public class RowIndexTest extends JsonIndexTester
     @After
     public void releaseHolds()
     {
+        DividedRows.minMatches = 4096;
         Injections.Hold.releaseAll();
         Injections.deleteAll();
     }
@@ -1509,6 +1511,167 @@ public class RowIndexTest extends JsonIndexTester
             assertThat(count("{\"a\": 5, \"b\": 7}")).isOne();
             assertThat(reads.get() - before).isBetween(1L, 5L);
         });
+    }
+
+    private long rowsRead()
+    {
+        return ((JsonIndexGroup) getCurrentColumnFamilyStore().indexManager.listIndexGroups().iterator().next()).queryMetrics.totalRowsFetched.getCount();
+    }
+
+    /**
+     * So many divided rows match that the read of the rows tests them. To collect all rows of the range to find that out takes twice as many steps as this search has.
+     */
+    @Test
+    public void testWideRangeWithManyDividedRows() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        for (int id = 0; id < 60000; id++)
+            execute("INSERT INTO %s (id, a) VALUES (?, ?)", id, id);
+        flush();
+        compact();
+        for (int id = 0; id < 60000; id += 2)
+            execute("UPDATE %s SET b = 1 WHERE id = ?", id);
+        flush();
+        try (WithProperties ignored = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT, 80000))
+        {
+            assertRows(execute("SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 3", "{\"filter\": {\"a\": {\"$lte\": 50000}}, \"sort\": {\"a\": -1}}"), row(50000), row(49999), row(49998));
+        }
+    }
+
+    /**
+     * Each of the two matches many rows, and both only few, which the search has to know before it leaves them to the read.
+     */
+    @Test
+    public void testFrequentWordsThatAreRarelyTogether() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, t text, s text, b int)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "' WITH OPTIONS = {'text_paths': 't', 'pattern_paths': 's'}");
+        for (int id = 0; id < 4000; id++)
+        {
+            boolean isBoth = id % 400 == 0;
+            execute("INSERT INTO %s (id, t, s) VALUES (?, ?, ?)", id, isBoth ? "red blue" : id % 2 == 0 ? "red" : "blue", isBoth ? "xabcdx" : id % 2 == 0 ? "xabcx" : "xbcdx");
+        }
+        flush();
+        for (int id = 0; id < 4000; id++)
+            execute("UPDATE %s SET b = 1 WHERE id = ?", id);
+        flush();
+        int before = DividedRows.minMatches;
+        DividedRows.minMatches = 64;
+        try
+        {
+            for (String filter : new String[]{ "{\"t\": {\"$match\": {\"query\": \"red blue\", \"minimumShouldMatch\": 2}}}", "{\"s\": {\"$like\": \"%abcd%\"}}" })
+            {
+                long read = rowsRead();
+                assertThat(search("{\"filter\": " + filter + '}').size()).as(filter).isEqualTo(10);
+                assertThat(rowsRead() - read).as(filter).isEqualTo(10);
+                read = rowsRead();
+                assertThat(count(filter)).as(filter).isEqualTo(10);
+                assertThat(rowsRead() - read).as(filter).isEqualTo(10);
+            }
+        }
+        finally
+        {
+            DividedRows.minMatches = before;
+        }
+    }
+
+    /**
+     * The list of divided rows has a row of a memtable once for each write.
+     */
+    @Test
+    public void testDividedRowsWrittenManyTimes() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        for (int id = 0; id < 4000; id++)
+            execute("INSERT INTO %s (id, a) VALUES (?, ?)", id, id);
+        flush();
+        for (int i = 0; i < 60; i++)
+        {
+            for (int id = 0; id < 4000; id += 100)
+                execute("UPDATE %s SET b = ? WHERE id = ?", i, id);
+        }
+        DividedRows.minMatches = 64;
+        beforeAndAfterFlush(() -> {
+            long read = rowsRead();
+            assertThat(count("{\"a\": {\"$lte\": 3000}}")).isEqualTo(3001);
+            assertThat(rowsRead() - read).isEqualTo(31);
+        });
+    }
+
+    /**
+     * The first of them that are read are a sample of a small part of the rows only.
+     */
+    @Test
+    public void testDividedRowsBesideEachOther() throws Throwable
+    {
+        long seed = System.nanoTime();
+        Random random = new Random(seed);
+        DividedRows.minMatches = 600;
+        for (int round = 0; round < 5; round++)
+        {
+            createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int)");
+            disableCompaction();
+            index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+            List<Integer> byToken = new ArrayList<>();
+            for (int id = 0; id < 5000; id++)
+                byToken.add(id);
+            byToken.sort(Comparator.comparing(id -> getCurrentColumnFamilyStore().decorateKey(Int32Type.instance.decompose(id))));
+            int divided = 1030 + random.nextInt(150);
+            int first = random.nextInt(100);
+            int percent = 35 + random.nextInt(10);
+            int matches = 0;
+            int matchesOfDivided = 0;
+            for (int i = 0; i < byToken.size(); i++)
+            {
+                boolean isDivided = i >= first && i < first + divided;
+                boolean isMatch = random.nextInt(100) < (isDivided ? percent : 60);
+                matches += isMatch ? 1 : 0;
+                matchesOfDivided += isDivided && isMatch ? 1 : 0;
+                execute("INSERT INTO %s (id, a) VALUES (?, ?)", byToken.get(i), isMatch ? 1 : 2);
+            }
+            flush();
+            for (int id : byToken.subList(first, first + divided))
+                execute("UPDATE %s SET b = 1 WHERE id = ?", id);
+            flush();
+            String as = String.format("seed %d, %d divided from %d on, %d match", seed, divided, first, matchesOfDivided);
+            long read = rowsRead();
+            assertThat(count("{\"a\": 1}")).as(as).isEqualTo(matches);
+            assertThat(rowsRead() - read).as(as).isEqualTo(matchesOfDivided);
+        }
+    }
+
+    /**
+     * The few of them that a search of some tokens can find are the first rows there, and the others are outside.
+     */
+    @Test
+    public void testDividedRowsAtTheStartOfTheTokens() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int, n int)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        List<Integer> byToken = new ArrayList<>();
+        for (int id = 0; id < 5000; id++)
+            byToken.add(id);
+        byToken.sort(Comparator.comparing(id -> getCurrentColumnFamilyStore().decorateKey(Int32Type.instance.decompose(id))));
+        for (int i = 0; i < byToken.size(); i++)
+            execute("INSERT INTO %s (id, a, n) VALUES (?, ?, ?)", byToken.get(i), i % 4 == 0 ? 2 : 1, -i);
+        flush();
+        for (int i = 0; i < byToken.size(); i++)
+        {
+            if (i < 100 || i >= 2500)
+                execute("UPDATE %s SET b = 1 WHERE id = ?", byToken.get(i));
+        }
+        flush();
+        DividedRows.minMatches = 200;
+        long read = rowsRead();
+        assertThat(execute("SELECT id FROM %s WHERE expr(" + index + ", '{\"filter\": {\"a\": 1}, \"sort\": {\"n\": -1}}') AND token(id) <= token(?) LIMIT 50", byToken.get(2499)).size()).isEqualTo(50);
+        // only those that match
+        assertThat(rowsRead() - read).isEqualTo(50);
     }
 
     /**

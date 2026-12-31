@@ -61,6 +61,8 @@ public final class RowSearch implements Closeable
     private int untested = -1;
     private int batchSize;
     private final boolean isExact;
+    /** The last row that was read, or the last one of all if there are no more. */
+    private int lastRead = -1;
     /** How many rows were tested so far, and how many of them match. */
     private long tested;
     private long matching;
@@ -163,6 +165,7 @@ public final class RowSearch implements Closeable
         int size = readRows();
         if (size == 0)
             return false;
+        lastRead = size < batchSize ? end - 1 : batch[size - 1];
         // there can be many batches of which nothing is left
         work.spend(size * SearchSteps.ENTRY_OF_SEVERAL);
         untested = tableRows.withoutDead(batch, size);
@@ -185,6 +188,9 @@ public final class RowSearch implements Closeable
             {
                 if (!isExact)
                     SegmentMatches.expectTests(matches, tested * found.length / (matching + 1));
+                else
+                    // a caller can end the search after the first batch, so that isn't the time to collect a wide range
+                    SegmentMatches.expectTests(matches, tested == 0 ? kept : 0);
                 tested += kept;
                 kept = SegmentMatches.filterCandidates(matches, batch, kept);
                 matching += kept;
@@ -199,6 +205,24 @@ public final class RowSearch implements Closeable
     public double estimatedRows()
     {
         return SegmentMatches.countInRuns(matches);
+    }
+
+    /**
+     * The rows come in the order of their tokens, so those up to the last one that was read are a sample of all in the runs. If they are close together there, the first condition
+     * tells how many there can be at most.
+     *
+     * @return how many rows there will be in all, about
+     */
+    public double projectedRows()
+    {
+        long all = 0;
+        long passed = 0;
+        for (int i = 0; i < runs.length; i += 2)
+        {
+            all += runs[i + 1] - runs[i];
+            passed += Math.max(0, Math.min(runs[i + 1], lastRead + 1) - runs[i]);
+        }
+        return passed == 0 ? 0 : Math.min((double) matching * all / passed, matches.get(0).countInRuns());
     }
 
     public boolean coversSegment()

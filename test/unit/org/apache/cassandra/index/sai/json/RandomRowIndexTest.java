@@ -140,6 +140,7 @@ public class RandomRowIndexTest extends JsonIndexTester
     public void restore()
     {
         DividedRows.minMatches = 4096;
+        DividedRows.rowsAtOnce = 1024;
         SharedRows.rowsOfAPart = 1 << 18;
         setBatches(false);
     }
@@ -176,7 +177,9 @@ public class RandomRowIndexTest extends JsonIndexTester
         lastTimestamp = 1000 * time;
         purges = random.nextInt(3) == 0;
         // the ways for many rows
-        DividedRows.minMatches = random.nextBoolean() ? 1 : 4096;
+        // with a few at once it can be told from them that there are too many
+        DividedRows.rowsAtOnce = random.nextBoolean() ? 2 : 1024;
+        DividedRows.minMatches = random.nextBoolean() ? 1 + random.nextInt(4) : 4096;
         SharedRows.rowsOfAPart = random.nextBoolean() ? 2 : 1 << 18;
         setBatches(random.nextBoolean());
         create();
