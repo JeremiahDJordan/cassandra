@@ -168,6 +168,8 @@ public class FilterTree
      * whose key range overlaps the given key range, which {@link QueryView.Builder} puts in the query view of the column
      * and {@link org.apache.cassandra.index.sai.iterators.KeyRangeTermIterator} searches. This includes the expressions
      * that order the results (ANN, BM25, ORDER BY), which search every index in the key range.
+     * The key range goes from the start of the first range of the query to the end of the last one, so indexes of SSTables
+     * that the query leaves out because they are between its token ranges count too.
      * <p>
      * This is what the {@code sai_sstable_indexes_per_query} guardrail limits: how many SSTable indexes a single
      * column search touches, not how many indexed columns the query has.

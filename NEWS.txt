@@ -850,6 +850,9 @@ Upgrading
       that filter first on another column no longer miss rows of a partition whose static row is the first row of an
       index segment.
     - SAI BM25 queries no longer fail with a ClassCastException on a row that was deleted and written again.
+    - SAI queries no longer search SSTables whose first and last token don't overlap a token range that a node is asked
+      for, such as some of those that wait for nodetool cleanup. BM25 scores don't count the rows of these SSTables
+      either, so the order of the results can change.
     - SAI ORDER BY queries (ANN, BM25 and generic ORDER BY) with PER PARTITION LIMIT return the best ranked rows of
       each partition, up to LIMIT rows. Earlier releases could return the first rows of a partition in clustering
       order instead, or fewer rows than the limit.
