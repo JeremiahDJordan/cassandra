@@ -258,7 +258,7 @@ public class RowFilter
     }
 
     /**
-     * An index can order the rows by the expression that selects them.
+     * An index can order the rows by the expression that selects them. The facets only need the selection.
      */
     public RowFilter withoutOrder()
     {
@@ -4331,6 +4331,10 @@ public class RowFilter
         public boolean supportsSerialReads()
         {
             return true;
+        }
+
+        public void validateForFacets()
+        {
         }
 
         /** The expression without the order of the rows, when it is the only restriction of the filter. */
