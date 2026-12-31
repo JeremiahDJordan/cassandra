@@ -25,6 +25,7 @@ import javax.annotation.Nullable;
 
 import io.netty.util.concurrent.FastThreadLocal;
 
+import org.apache.cassandra.index.sai.disk.v10.V10RebuffererPageSource;
 import org.apache.cassandra.index.sai.disk.v10.dict.V10PageSource;
 import org.apache.cassandra.io.util.FileHandle;
 import org.apache.cassandra.io.util.PageAware;
@@ -287,7 +288,7 @@ public final class TextInput extends IndexInput implements RandomAccessInput, V1
     {
         if (start < 0 || length < 0 || start > file.dataLength() - length)
             throw new IllegalArgumentException("slice out of bounds: start=" + start + ",length=" + length + ",fileLength=" + file.dataLength() + ": " + file.path());
-        int chunkSize = file.rebuffererFactory().chunkSize();
+        int chunkSize = file.scanBufferSize(V10RebuffererPageSource.SCAN_BUFFER_BYTES);
         int bufferBytes = chunkSize > 0 ? chunkSize : BYTES_OF_WHOLE;
         return new TextInput(file.path(), new OpenFile(name, file, true), start, start + length, false, bufferBytes);
     }
@@ -318,7 +319,7 @@ public final class TextInput extends IndexInput implements RandomAccessInput, V1
     @Override
     public int pageSize()
     {
-        return Math.max(PageAware.PAGE_SIZE, bytesOfReader());
+        return Math.max(PageAware.PAGE_SIZE, file.isForMerge && !file.isMapped ? pageBytes : bytesOfReader());
     }
 
     /**
@@ -388,7 +389,8 @@ public final class TextInput extends IndexInput implements RandomAccessInput, V1
 
     private void readChunk(long place)
     {
-        Rebufferer rebufferer = file.handle.instantiateRebufferer(null, ReadPattern.RANDOM);
+        Rebufferer rebufferer = file.isForMerge ? file.handle.instantiateScanRebufferer(V10RebuffererPageSource.SCAN_BUFFER_BYTES)
+                                                : file.handle.instantiateRebufferer(null, ReadPattern.RANDOM);
         try
         {
             Rebufferer.BufferHolder chunk = rebufferer.rebuffer(place);
