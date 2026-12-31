@@ -306,7 +306,7 @@ public class V1SearchableIndex implements SearchableIndex
 
         for (SegmentMetadata metadata : metadatas)
         {
-            boolean hasReadableTerms = !indexContext.isVector();
+            boolean hasReadableTerms = !indexContext.isVector() && !TypeUtil.isGeo(indexContext.getValidator());
             String minTerm = hasReadableTerms ? indexContext.getValidator().getSerializer().deserialize(metadata.minTerm).toString() : "N/A";
             String maxTerm = hasReadableTerms ? indexContext.getValidator().getSerializer().deserialize(metadata.maxTerm).toString() : "N/A";
 

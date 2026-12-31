@@ -96,6 +96,7 @@ import org.apache.cassandra.index.sai.utils.BM25Utils;
 import org.apache.cassandra.index.sai.utils.CellWithSource;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithByteComparable;
+import org.apache.cassandra.index.sai.utils.PrimaryKeyWithDistance;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithMultiColumnScore;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithScore;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithSortKey;
@@ -1276,6 +1277,8 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
             ByteBuffer sortKey = context.sortKey(cell);
             if (sortKey == null)
                 return null;
+            if (orderer.isGeo())
+                return PrimaryKeyWithDistance.create(context, source, pk, orderer.geoOrder(), sortKey);
 
             ByteBuffer value = TypeUtil.asIndexBytes(sortKey, context.getValidator());
             if (!context.validateMaxTermSize(pk.partitionKey(), value, context.version()))

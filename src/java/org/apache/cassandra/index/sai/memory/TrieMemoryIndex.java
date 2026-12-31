@@ -51,6 +51,7 @@ import java.util.function.LongConsumer;
 import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.Iterables;
 import com.google.common.collect.Iterators;
 import com.google.common.collect.Maps;
 import org.slf4j.Logger;
@@ -82,11 +83,18 @@ import org.apache.cassandra.index.sai.iterators.KeyRangeIntersectionIterator;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
 import org.apache.cassandra.index.sai.iterators.KeyRangeUnionIterator;
 import org.apache.cassandra.index.sai.disk.v6.TermsDistribution;
+import org.apache.cassandra.index.sai.geo.GeoBoxes;
+import org.apache.cassandra.index.sai.geo.GeoCover;
+import org.apache.cassandra.index.sai.geo.GeoKeyRanges;
+import org.apache.cassandra.index.sai.geo.GeoNearest;
+import org.apache.cassandra.index.sai.geo.GeoOrder;
+import org.apache.cassandra.index.sai.geo.GeoPredicate;
 import org.apache.cassandra.index.sai.plan.Expression;
 import org.apache.cassandra.index.sai.plan.Orderer;
 import org.apache.cassandra.index.sai.utils.AutomatonQueries;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithByteComparable;
+import org.apache.cassandra.index.sai.utils.PrimaryKeyWithDistance;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithSortKey;
 import org.apache.cassandra.index.sai.utils.PrimaryKeys;
 import org.apache.cassandra.index.sai.utils.TruncatedTermWindow;
@@ -95,6 +103,7 @@ import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.utils.AbstractGuavaIterator;
 import org.apache.cassandra.utils.AbstractIterator;
 import org.apache.cassandra.utils.BinaryHeap;
+import org.apache.cassandra.utils.ByteArrayUtil;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.CloseableIterator;
 import org.apache.cassandra.utils.ObjectSizes;
@@ -109,6 +118,8 @@ public class TrieMemoryIndex extends MemoryIndex
     private static final Logger logger = LoggerFactory.getLogger(TrieMemoryIndex.class);
     private static final int MINIMUM_QUEUE_SIZE = 128;
     private static final int MAX_RECURSIVE_KEY_LENGTH = 128;
+    // key ranges of places up to this size are read instead of divided
+    private static final int MAX_KEYS_OF_SMALL_RANGE = 128;
     private static final int INTEGER_CACHE_LOW = -128;
     private static final int INTEGER_CACHE_HIGH = 127;
     private static final long BOXED_INTEGER_SIZE = ObjectSizes.measure(Integer.valueOf(INTEGER_CACHE_HIGH + 1));
@@ -406,7 +417,9 @@ public class TrieMemoryIndex extends MemoryIndex
         value = indexContext.asIndexTerm(value, version);
         boolean isAdd = transformer == primaryKeysAccumulator;
         Map<ByteBuffer, IntArrayList> positions = indexContext.hasPositions() && isAdd ? new HashMap<>() : null;
-        List<ByteBuffer> terms = ByteLimitedMaterializer.materializeTokens(indexContext.getAnalyzerFactory().create(), value, indexContext, primaryKey, positions, version);
+        List<ByteBuffer> terms = TypeUtil.isLineOrPolygon(indexContext.getValidator())
+                                 ? GeoBoxes.split(value)
+                                 : ByteLimitedMaterializer.materializeTokens(indexContext.getAnalyzerFactory().create(), value, indexContext, primaryKey, positions, version);
         boolean warn = row != null && isAdd;
         if (warn && terms == ByteLimitedMaterializer.NOT_INDEXED && indexContext.isLiveValue(row, rowValue))
             indexContext.warnNotIndexed(IndexContext.ANALYZED_VALUE_NOT_INDEXED_WARNING);
@@ -611,6 +624,8 @@ public class TrieMemoryIndex extends MemoryIndex
             case AUTOMATON:
                 // the terms starting with the automaton's common prefix, filtered by the automaton
                 return automatonMatch(expression.getAutomaton(), getSubtrie(expression), keyRange);
+            case GEO:
+                return geoMatch(expression.getGeoPredicate(), keyRange);
             default:
                 throw new IllegalArgumentException("Unsupported expression: " + expression);
         }
@@ -720,6 +735,16 @@ public class TrieMemoryIndex extends MemoryIndex
     long unusedReservedOnHeapMemory()
     {
         return data.unusedReservedOnHeapMemory();
+    }
+
+    /**
+     * The rows by their distance.
+     *
+     * @param slice what the places have to match too, or null
+     */
+    public CloseableIterator<PrimaryKeyWithSortKey> nearest(GeoOrder order, @Nullable GeoPredicate slice, QueryContext context)
+    {
+        return new NearestIterator(order, slice, context);
     }
 
     @Override
@@ -1570,6 +1595,154 @@ public class TrieMemoryIndex extends MemoryIndex
         return result.getMaxKeys() == 0 ? filteredTruncated : KeyRangeUnionIterator.build(List.of(result, filteredTruncated));
     }
 
+    private KeyRangeIterator geoMatch(GeoPredicate predicate, AbstractBounds<PartitionPosition> keyRange)
+    {
+        int capacity = Math.max(MINIMUM_QUEUE_SIZE, lastQueueSize.get());
+        MergingKeyRangeIterator.Builder builder = MergingKeyRangeIterator.builder(keyBounds, keyFactory, capacity, mayHaveStaticKeys());
+        lastQueueSize.set(builder.size());
+
+        boolean isLineOrPolygon = TypeUtil.isLineOrPolygon(indexContext.getValidator());
+        GeoKeyRanges ranges = isLineOrPolygon ? predicate.boxes() : GeoCover.of(predicate, places(null));
+        for (int range = 0; range < ranges.size(); range++)
+        {
+            for (Map.Entry<ByteComparable.Preencoded, PrimaryKeys> entry : placesSubtrie(ranges.first(range), ranges.last(range)).entrySet())
+            {
+                if (isLineOrPolygon || ranges.isInside(range) || predicate.mayMatch(keyOf(entry)))
+                    builder.add(entry.getValue());
+            }
+        }
+
+        return builder.isEmpty() ? KeyRangeIterator.empty() : new FilteringKeyRangeIterator(builder.build(), keyRange)
+        {
+            private PrimaryKey last;
+
+            // several boxes of a line or polygon can be found
+            @Override
+            protected PrimaryKey computeNext()
+            {
+                PrimaryKey next = super.computeNext();
+                while (next != null && next.equals(last))
+                    next = super.computeNext();
+                last = next;
+                return next;
+            }
+        };
+    }
+
+    private GeoNearest.Keys<PrimaryKeys> places(@Nullable QueryContext context)
+    {
+        return new GeoNearest.Keys<>()
+        {
+            @Override
+            public void read(long first, long last, GeoNearest.Visitor<PrimaryKeys> places)
+            {
+                for (Map.Entry<ByteComparable.Preencoded, PrimaryKeys> entry : placesSubtrie(first, last).entrySet())
+                    places.visit(keyOf(entry), entry.getValue());
+            }
+
+            @Override
+            public boolean[] areSmall(long[] first, long[] last)
+            {
+                boolean[] small = new boolean[first.length];
+                for (int i = 0; i < small.length; i++)
+                    small[i] = isSmall(first[i], last[i]);
+                return small;
+            }
+
+            private boolean isSmall(long first, long last)
+            {
+                int keys = 0;
+                for (PrimaryKeys ignored : placesSubtrie(first, last).values())
+                {
+                    if (++keys > MAX_KEYS_OF_SMALL_RANGE)
+                        return false;
+                }
+                return true;
+            }
+
+            @Override
+            public void checkpoint()
+            {
+                // the searches and estimates of a memtable don't have the context of the query, orderings do
+                if (context != null)
+                    context.checkpoint();
+            }
+        };
+    }
+
+    private static long keyOf(Map.Entry<ByteComparable.Preencoded, PrimaryKeys> entry)
+    {
+        return ByteArrayUtil.getLong(ByteSourceInverse.readBytes(entry.getKey().getPreencodedBytes()), 0);
+    }
+
+    /**
+     * The subtrie of the {@link org.apache.cassandra.index.sai.geo.GeoKeys} in a range, bounds included.
+     */
+    private Trie<PrimaryKeys> placesSubtrie(long first, long last)
+    {
+        return data.slice(asByteComparable(ByteBufferUtil.bytes(first)), true, asByteComparable(ByteBufferUtil.bytes(last)), true);
+    }
+
+    private long estimateNumRowsMatchingGeo(GeoPredicate predicate)
+    {
+        if (TypeUtil.isLineOrPolygon(indexContext.getValidator()))
+            return estimateNumRowsOfBoxes(predicate.boxes());
+
+        long rows = 0;
+        GeoKeyRanges ranges = GeoCover.forEstimate(predicate, places(null));
+        for (int range = 0; range < ranges.size(); range++)
+        {
+            long first = ranges.first(range);
+            long last = ranges.last(range);
+            rows += ranges.isInside(range) ? estimateNumRowsOfPlaces(first, last) : estimateNumRowsAtEdge(predicate, first, last);
+        }
+        return rows;
+    }
+
+    /**
+     * Tests the places of a range at the edge of the area, unless they or their rows are so many that the range is
+     * estimated as a whole.
+     */
+    private long estimateNumRowsAtEdge(GeoPredicate predicate, long first, long last)
+    {
+        long rows = 0;
+        int keys = 0;
+        for (Map.Entry<ByteComparable.Preencoded, PrimaryKeys> entry : placesSubtrie(first, last).entrySet())
+        {
+            if (++keys > MAX_KEYS_OF_SMALL_RANGE)
+                return estimateNumRowsOfPlaces(first, last);
+            if (predicate.mayMatch(keyOf(entry)))
+                rows += Iterables.size(Iterables.limit(entry.getValue().keys(), MAX_COUNTED_ROWS));
+            if (rows >= MAX_COUNTED_ROWS)
+                return estimateNumRowsOfPlaces(first, last);
+        }
+        return rows;
+    }
+
+    private long estimateNumRowsOfBoxes(GeoKeyRanges ranges)
+    {
+        // each box of a row that is inside the search finds it
+        double boxesPerRow = Math.max(1, (double) totalTermCount / Math.max(1, indexedRows));
+        double rows = 0;
+        for (int range = 0; range < ranges.size(); range++)
+        {
+            if (ranges.isInside(range))
+            {
+                rows += estimateNumRowsOfPlaces(ranges.first(range), ranges.last(range)) / boxesPerRow;
+                continue;
+            }
+            PrimaryKeys ofBox = data.get(asByteComparable(ByteBufferUtil.bytes(ranges.first(range))));
+            rows += ofBox == null ? 0 : ofBox.size();
+        }
+        return Math.min(indexedRows, Math.round(rows));
+    }
+
+    private long estimateNumRowsOfPlaces(long first, long last)
+    {
+        return estimateNumRowsInTermRange(asByteComparable(ByteBufferUtil.bytes(first)), false,
+                                          asByteComparable(ByteBufferUtil.bytes(last)), false);
+    }
+
     private KeyRangeIterator iterateSubtrie(Trie<PrimaryKeys> subtrie, Expression expression, AbstractBounds<PartitionPosition> keyRange)
     {
         var capacity = Math.max(MINIMUM_QUEUE_SIZE, lastQueueSize.get());
@@ -1610,6 +1783,8 @@ public class TrieMemoryIndex extends MemoryIndex
                 return estimateNumRowsMatchingPrefix(expression);
             case AUTOMATON:
                 return estimateNumRowsMatchingAutomaton(expression);
+            case GEO:
+                return estimateNumRowsMatchingGeo(expression.getGeoPredicate());
             default:
                 throw new IllegalArgumentException("Unsupported expression: " + expression);
         }
@@ -1763,6 +1938,8 @@ public class TrieMemoryIndex extends MemoryIndex
             return 0;
 
         AbstractType<?> termType = indexContext.getValidator();
+        // a line or polygon has several, which the caller takes into account
+        long entries = TypeUtil.isLineOrPolygon(termType) ? totalTermCount : indexedRows;
         ByteComparable minTermComparable = version.onDiskFormat().encodeForTrie(minTerm, termType);
         ByteComparable maxTermComparable = version.onDiskFormat().encodeForTrie(maxTerm, termType);
         // The min/max terms are tracked with TypeUtil#compare, which for most types of a reversed (DESC clustering)
@@ -1788,7 +1965,7 @@ public class TrieMemoryIndex extends MemoryIndex
         if (queryUpperBound.compareTo(indexLowerBound) == 0 && upperExclusive)
             return 0;
         if (queryLowerBound.compareTo(indexLowerBound) <= 0 && queryUpperBound.compareTo(indexUpperBound) >= 0)
-            return indexedRows;
+            return entries;
 
         // A contradictory range (lower bound sorting after the upper bound) cannot always be rejected at
         // prepare time because the bounds may be bind markers, and none of the early-outs above fires when both
@@ -1809,7 +1986,7 @@ public class TrieMemoryIndex extends MemoryIndex
                              ? 1.0
                              : TermsDistribution.divide(queryRangeSize, indexRangeSize);
         assert selectivity >= 0.0 && selectivity <= 1.0 : "selectivity (" + selectivity + ") should be between 0.0 and 1.0";
-        return Math.round(selectivity * indexedRows);
+        return Math.round(selectivity * entries);
     }
 
     /**
@@ -1925,6 +2102,40 @@ public class TrieMemoryIndex extends MemoryIndex
         // mapping.
         minTerm = TypeUtil.min(term, minTerm, indexContext.getValidator(), version);
         maxTerm = TypeUtil.max(term, maxTerm, indexContext.getValidator(), version);
+    }
+
+    /**
+     * The rows by their distance, those at the same distance in the order of their primary keys.
+     */
+    private class NearestIterator extends AbstractIterator<PrimaryKeyWithSortKey>
+    {
+        private final GeoOrder order;
+        private final GeoNearest<PrimaryKeys> places;
+        private Iterator<PrimaryKey> primaryKeys = Collections.emptyIterator();
+        private double distance;
+
+        private NearestIterator(GeoOrder order, @Nullable GeoPredicate slice, QueryContext context)
+        {
+            this.order = order;
+            this.places = new GeoNearest<>(order, slice, places(context));
+        }
+
+        @Override
+        protected PrimaryKeyWithSortKey computeNext()
+        {
+            while (!primaryKeys.hasNext())
+            {
+                if (!places.hasNext())
+                    return endOfData();
+                GeoNearest.Place<PrimaryKeys> place = places.next();
+                distance = place.distance;
+                List<Iterator<PrimaryKey>> iterators = new ArrayList<>(place.rows.size());
+                for (PrimaryKeys keys : place.rows)
+                    iterators.add(keys.keys().iterator());
+                primaryKeys = iterators.size() == 1 ? iterators.get(0) : Iterators.mergeSorted(iterators, Comparator.naturalOrder());
+            }
+            return new PrimaryKeyWithDistance(indexContext, memtable, primaryKeys.next(), order, distance);
+        }
     }
 
     /**

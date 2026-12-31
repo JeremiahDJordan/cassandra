@@ -118,6 +118,7 @@ public class Version implements Comparable<Version>
     // Indexes before this version map terms to partitions rather than rows (see IndexFeatureSet#isRowAware)
     public static final Version ROW_AWARE_EARLIEST = BA;
     public static final Version JVECTOR_EARLIEST = CA;
+    public static final Version GEO_EARLIEST = JA;
     public static final Version BM25_EARLIEST = EC;
     // GA stays the default and fallback version while JA is opt-in.
     public static final Version LATEST = GA;
@@ -220,14 +221,14 @@ public class Version implements Comparable<Version>
                 continue;
 
             Pair<ColumnMetadata, IndexTarget.Type> target = TargetParser.parse(table, index);
-            AbstractType<?> type = TypeUtil.cellValueType(target.left, target.right);
+            AbstractType<?> type = TypeUtil.indexedType(target.left, target.right, index.options);
             if (!canWrite(type))
-                return "vector index " + index.name;
+                return (type.isVector() ? "vector index " : "geo index ") + index.name;
         }
         for (StorageAttachedIndex index : indexes)
         {
             if (!canWrite(index.getIndexContext()))
-                return "vector index " + index.getIndexMetadata().name;
+                return (index.getIndexContext().isVector() ? "vector index " : "geo index ") + index.getIndexMetadata().name;
         }
         return null;
     }
@@ -255,7 +256,9 @@ public class Version implements Comparable<Version>
     @Nullable
     public static Version earliestFor(AbstractType<?> indexedType)
     {
-        return indexedType.isVector() ? JVECTOR_EARLIEST : null;
+        if (indexedType.isVector())
+            return JVECTOR_EARLIEST;
+        return TypeUtil.isGeo(indexedType) ? GEO_EARLIEST : null;
     }
 
     /**

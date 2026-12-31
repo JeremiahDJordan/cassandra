@@ -50,7 +50,10 @@ import org.apache.cassandra.db.marshal.CompositeType;
 import org.apache.cassandra.db.marshal.DecimalType;
 import org.apache.cassandra.db.marshal.InetAddressType;
 import org.apache.cassandra.db.marshal.IntegerType;
+import org.apache.cassandra.db.marshal.LineStringType;
 import org.apache.cassandra.db.marshal.LongType;
+import org.apache.cassandra.db.marshal.PointType;
+import org.apache.cassandra.db.marshal.PolygonType;
 import org.apache.cassandra.db.marshal.TupleType;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.marshal.VectorType;
@@ -60,6 +63,11 @@ import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
 import org.apache.cassandra.index.sai.disk.format.Version;
+import org.apache.cassandra.index.sai.geo.GeoBoxes;
+import org.apache.cassandra.index.sai.geo.GeoKeys;
+import org.apache.cassandra.index.sai.geo.GeoShape;
+import org.apache.cassandra.index.sai.geo.GeoText;
+import org.apache.cassandra.index.sai.geo.GeoUtils;
 import org.apache.cassandra.index.sai.plan.Expression;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.serializers.CollectionSerializer;
@@ -165,7 +173,18 @@ public class TypeUtil
             return BIG_INTEGER_APPROXIMATION_BYTES;
         else if (isBigDecimal(type))
             return DECIMAL_APPROXIMATION_BYTES;
+        else if (isGeo(type))
+            return GeoKeys.KEY_SIZE;
         return DEFAULT_FIXED_LENGTH;
+    }
+
+    /**
+     * @param options of the index
+     * @return the type of the values of an index, which is that of the cells unless they are texts with places
+     */
+    public static AbstractType<?> indexedType(ColumnMetadata column, IndexTarget.Type target, Map<String, String> options)
+    {
+        return GeoText.hasPlaces(options) ? PointType.instance : cellValueType(column, target);
     }
 
     public static AbstractType<?> cellValueType(ColumnMetadata columnMetadata, IndexTarget.Type indexType)
@@ -306,6 +325,8 @@ public class TypeUtil
             ByteBufferUtil.copyBytes(value, value.position(), bytes, 0, BIG_INTEGER_APPROXIMATION_BYTES);
         else if (isBigDecimal(type))
             ByteBufferUtil.copyBytes(value, value.position(), bytes, 0, DECIMAL_APPROXIMATION_BYTES);
+        else if (isGeo(type))
+            ByteBufferUtil.copyBytes(value, value.position(), bytes, 0, GeoKeys.KEY_SIZE);
         else
             ByteSourceInverse.readBytesMustFit(type.asComparableBytes(value, BYTE_COMPARABLE_VERSION), bytes);
     }
@@ -324,6 +345,10 @@ public class TypeUtil
             return encodeBigInteger(value);
         else if (isBigDecimal(type))
             return encodeDecimal(value);
+        else if (isPoint(type))
+            return GeoKeys.keyOf(value);
+        else if (isLineOrPolygon(type))
+            return GeoBoxes.termsOf(value);
         else if (type instanceof CompositeType)
             return canonicalizeComponents(value, (CompositeType) type);
         else if (isFrozen(type) && !type.isVector() && hasNonUniqueSerialization(type))
@@ -674,6 +699,7 @@ public class TypeUtil
         // with Version.DB, composite types are compared using their AbstractType.
         return isBigInteger(type)
                || isBigDecimal(type)
+               || isGeo(type)
                || (!isComposite(type) && isFrozen(type))
                || (isComposite(type) && !version.onOrAfter(Version.DB));
     }
@@ -1016,7 +1042,7 @@ public class TypeUtil
      */
     public static boolean isIndexedUnreversed(AbstractType<?> type)
     {
-        return isInetAddress(type) || isBigInteger(type) || isBigDecimal(type);
+        return isInetAddress(type) || isBigInteger(type) || isBigDecimal(type) || isGeo(type);
     }
 
     /**
@@ -1035,6 +1061,33 @@ public class TypeUtil
     {
         type = baseType(type);
         return type instanceof InetAddressType;
+    }
+
+    /**
+     * Returns <code>true</code> if given {@link AbstractType} is {@link PointType}, whose values are indexed by their
+     * {@link GeoKeys}
+     */
+    public static boolean isPoint(AbstractType<?> type)
+    {
+        return baseType(type) instanceof PointType;
+    }
+
+    /**
+     * Returns <code>true</code> if given {@link AbstractType} is {@link LineStringType} or {@link PolygonType}, whose
+     * values are indexed by the numbers of their {@link GeoBoxes}
+     */
+    public static boolean isLineOrPolygon(AbstractType<?> type)
+    {
+        type = baseType(type);
+        return type instanceof LineStringType || type instanceof PolygonType;
+    }
+
+    /**
+     * Returns <code>true</code> if values of the given {@link AbstractType} are indexed for the geo functions
+     */
+    public static boolean isGeo(AbstractType<?> type)
+    {
+        return isPoint(type) || isLineOrPolygon(type);
     }
 
     /**
@@ -1074,12 +1127,17 @@ public class TypeUtil
 
     /**
      * @return {@code true} if the given value of the given type belongs in the index: a non-null value, which is not
-     * empty unless the type indexes empty values (see {@link #skipsEmptyValue(AbstractType)}). Inserts and updates must agree on
-     * this, so that an update adds and removes exactly the values an insert would index.
+     * empty unless the type indexes empty values (see {@link #skipsEmptyValue(AbstractType)}), and only has places on the
+     * earth if {@link #isGeo}. Inserts and updates must agree on this, so that an update adds and removes exactly the
+     * values an insert would index.
      */
     public static boolean indexesValue(@Nullable ByteBuffer value, AbstractType<?> type)
     {
-        return value != null && (value.hasRemaining() || !skipsEmptyValue(type));
+        if (value == null || !value.hasRemaining())
+            return value != null && !skipsEmptyValue(type);
+        if (isPoint(type))
+            return GeoUtils.isValid(GeoUtils.longitude(value), GeoUtils.latitude(value));
+        return !isLineOrPolygon(type) || GeoShape.parse(value).canMatch();
     }
 
     /**
