@@ -33,6 +33,7 @@ import java.util.TreeMap;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
+import javax.annotation.Nullable;
 import javax.annotation.concurrent.ThreadSafe;
 
 import com.google.common.annotations.VisibleForTesting;
@@ -365,11 +366,13 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
     /**
      * Paging can be skipped when no page size is specified or the query limit fits within a row page.
      * A byte page size cannot establish whether the query limit fits.
+     * A query with a paging state goes on after the page before, so it needs its pager.
      */
-    private boolean canSkipPaging(DataLimits userLimits, PageSize pageSize)
+    private boolean canSkipPaging(DataLimits userLimits, PageSize pageSize, @Nullable PagingState pagingState)
     {
-        return !pageSize.isDefined() ||
-               pageSize.getUnit() == PageSize.PageUnit.ROWS && userLimits.count() <= pageSize.rows();
+        return pagingState == null &&
+               (!pageSize.isDefined() ||
+                pageSize.getUnit() == PageSize.PageUnit.ROWS && userLimits.count() <= pageSize.rows());
     }
 
     @Override
@@ -450,7 +453,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
         if (query.limits().isGroupByLimit() && pageSize.isDefined() && pageSize.getUnit() == PageSize.PageUnit.BYTES)
             throw new InvalidRequestException("Paging in bytes cannot be specified for aggregation queries");
 
-        if (aggregationSpec == null && ((options.getPagingState() == null && canSkipPaging(query.limits(), options.getPageSize())) || query.isTopK()))
+        if (aggregationSpec == null && (canSkipPaging(query.limits(), options.getPageSize(), options.getPagingState()) || query.isTopK()))
         {
             rows = execute(query, options, state.getClientState(), selectors, nowInSec, userLimit, null, requestTime, unmask);
         }
@@ -734,7 +737,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
 
         try (ReadExecutionController executionController = query.executionController())
         {
-            if (aggregationSpec == null && (canSkipPaging(query.limits(), pageSize) || query.isTopK()))
+            if (aggregationSpec == null && (canSkipPaging(query.limits(), pageSize, options.getPagingState()) || query.isTopK()))
             {
                 try (PartitionIterator data = query.executeInternal(executionController))
                 {
