@@ -786,7 +786,7 @@ public final class MultiColumnBM25Query
 
     public int fieldMinimumShouldMatch(int fieldIndex)
     {
-        return fieldMinimumShouldMatch[fieldIndex];
+        return fieldWords == null ? minimumShouldMatch() : fieldMinimumShouldMatch[fieldIndex];
     }
 
     /**
@@ -1513,44 +1513,20 @@ public final class MultiColumnBM25Query
         }
 
         /**
-         * @return the words matched so far under per-word scoring modes, as often as they are in the query
+         * @return the words matched so far, as often as they are in the query. Under per-field scoring modes only those of
+         * the field
          */
-        public int matchedWordCount()
-        {
-            int fieldCount = prepared.fieldCount();
-            int matchedWords = 0;
-            for (int w = 0; w < bestParts.length; w++)
-            {
-                boolean matched = bestParts[w] > 0.0f;
-                if (!matched && shareParts != null)
-                {
-                    int base = w * fieldCount;
-                    for (int f = 0; f < fieldCount; f++)
-                    {
-                        if (shareParts[base + f] > 0.0f)
-                        {
-                            matched = true;
-                            break;
-                        }
-                    }
-                }
-                if (matched)
-                    matchedWords += prepared.wordMultiplicity(w, 0);
-            }
-            return matchedWords;
-        }
-
-        /**
-         * @return the words matched so far for {@code fieldIndex} under per-field scoring modes, as often as they are in the query
-         */
-        public int matchedFieldWordCount(int fieldIndex)
+        public int matchedWordCount(int fieldIndex)
         {
             int wordCount = prepared.fieldWordCount(fieldIndex);
-            int offset = prepared.fieldWordOffsets[fieldIndex];
+            int offset = prepared.isPerFieldMode() ? prepared.fieldWordOffsets[fieldIndex] : 0;
             int matchedWords = 0;
             for (int w = 0; w < wordCount; w++)
             {
-                if (bestParts[offset + w] > 0.0f)
+                boolean isMatched = bestParts[offset + w] > 0.0f;
+                for (int f = 0; !isMatched && shareParts != null && f < prepared.fieldCount(); f++)
+                    isMatched = shareParts[w * prepared.fieldCount() + f] > 0.0f;
+                if (isMatched)
                     matchedWords += prepared.wordMultiplicity(w, fieldIndex);
             }
             return matchedWords;
@@ -1563,7 +1539,7 @@ public final class MultiColumnBM25Query
         {
             for (int f = 0; f < fieldLimit; f++)
             {
-                if (prepared.isFieldMatchable(f) && matchedFieldWordCount(f) >= prepared.fieldMinimumShouldMatch(f))
+                if (prepared.isFieldMatchable(f) && matchedWordCount(f) >= prepared.fieldMinimumShouldMatch(f))
                     return true;
             }
             return false;

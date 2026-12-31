@@ -2930,7 +2930,7 @@ public class MultiColumnBM25Test extends SAITester
                                                             .atExit();
         InvokePointBuilder beforeScoring = InvokePointBuilder.newInvokePoint()
                                                              .onClass(MultiColumnBM25Executor.class.getName() + "$CompactMemtableIterator")
-                                                             .onMethod("fillInitialBatch")
+                                                             .onMethod("scoreAll")
                                                              .atEntry();
         for (String memtable : MEMTABLES)
         {
@@ -2974,7 +2974,7 @@ public class MultiColumnBM25Test extends SAITester
 
             InvokePointBuilder afterFirstBatch = InvokePointBuilder.newInvokePoint()
                                                                    .onClass(MultiColumnBM25Executor.class.getName() + "$CompactMemtableIterator")
-                                                                   .onMethod("fillInitialBatch")
+                                                                   .onMethod("scoreAll")
                                                                    .atExit();
             List<Integer> keys = keysWithWriteDuringQuery("SELECT k FROM %s WHERE keep = 1 ORDER BY (title ^ 3.0, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 3",
                                                           afterFirstBatch, 100);

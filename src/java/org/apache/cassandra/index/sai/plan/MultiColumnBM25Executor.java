@@ -44,7 +44,6 @@ import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReadExecutionController;
 import org.apache.cassandra.db.RegularAndStaticColumns;
 import org.apache.cassandra.db.SinglePartitionReadCommand;
-import org.apache.cassandra.db.filter.ClusteringIndexFilter;
 import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.filter.DataLimits;
 import org.apache.cassandra.db.filter.RowFilter;
@@ -374,8 +373,7 @@ public final class MultiColumnBM25Executor
                                                                        queryContext,
                                                                        softLimit,
                                                                        sortedCandidates);
-        iterator.fillInitialBatch();
-        if (iterator.hasBufferedRows())
+        if (iterator.fillBatch())
             out.add(iterator);
         else
             FileUtils.closeQuietly(iterator);
@@ -1505,39 +1503,37 @@ public final class MultiColumnBM25Executor
         List<DirtyMemtableSource> dividedMemtables = hasMemtableDivided ? memtableSources : Collections.emptyList();
         int fieldCount = query.fieldCount();
 
-        if (!prepared.isPerFieldMode())
+        // Per-field scoring modes need enough words in one field, the others in all fields together.
+        int fieldsTogether = prepared.isPerFieldMode() ? 1 : fieldCount;
+        for (int from = 0; from < fieldCount; from += fieldsTogether)
         {
-            int wordCount = query.wordCount();
-            int minimum = prepared.minimumShouldMatch();
+            if (!prepared.isFieldMatchable(from))
+                continue;
+            int to = from + fieldsTogether;
+            int wordCount = prepared.fieldWordCount(from);
+            int minimum = prepared.fieldMinimumShouldMatch(from);
             long[] wordDfs = new long[wordCount];
             for (int w = 0; w < wordCount; w++)
             {
-                long df = 0L;
-                for (int f = 0; f < fieldCount; f++)
+                for (int f = from; f < to; f++)
                 {
                     WeightedTerm[] terms = prepared.wordTerms(f, w);
-                    Map<ByteBuffer, Long> dfs = fieldTermDfs[f];
                     for (int t = 0; t < terms.length; t++)
-                    {
-                        Long termDf = dfs.get(terms[t].term);
-                        if (termDf != null)
-                            df += termDf.longValue();
-                    }
+                        wordDfs[w] += fieldTermDfs[f].getOrDefault(terms[t].term, 0L);
                 }
-                wordDfs[w] = df;
             }
             int[] wordOrder = byAscendingEstimate(wordDfs);
             // The words that are left, as often as they are in the query. A row without a word so far needs enough of them.
-            int remainingWords = query.typedWordCount(0);
+            int remainingWords = prepared.typedWordCount(from);
             for (int ord = 0; ord < wordCount; ord++)
             {
                 boolean createAllowed = remainingWords >= minimum;
-                if (!createAllowed && dividedUpperBounds.isEmpty())
+                if (!createAllowed && !anyCandidateHasWords(dividedUpperBounds, from, minimum - remainingWords))
                     break;
                 int w = wordOrder[ord];
                 if (!collectDividedWordAcrossSources(w,
-                                                     0,
-                                                     fieldCount,
+                                                     from,
+                                                     to,
                                                      createAllowed,
                                                      excludedJaSstables,
                                                      fallbackSources,
@@ -1556,79 +1552,15 @@ public final class MultiColumnBM25Executor
                 {
                     return false;
                 }
-                remainingWords -= query.multiplicity(0, w);
-                if (!createAllowed && remainingWords > 0 && !dividedUpperBounds.isEmpty())
-                {
-                    int neededSoFar = minimum - remainingWords;
-                    Iterator<Map.Entry<PrimaryKey, RowAccumulator>> it = dividedUpperBounds.entrySet().iterator();
-                    while (it.hasNext())
-                    {
-                        if (it.next().getValue().matchedWordCount() < neededSoFar)
-                            it.remove();
-                    }
-                }
-            }
-            return true;
-        }
-
-        for (int f = 0; f < fieldCount; f++)
-        {
-            if (!prepared.isFieldMatchable(f))
-                continue;
-            int wordCount = prepared.fieldWordCount(f);
-            int minimum = prepared.fieldMinimumShouldMatch(f);
-            long[] wordDfs = new long[wordCount];
-            Map<ByteBuffer, Long> dfs = fieldTermDfs[f];
-            for (int w = 0; w < wordCount; w++)
-            {
-                long df = 0L;
-                WeightedTerm[] terms = prepared.wordTerms(f, w);
-                for (int t = 0; t < terms.length; t++)
-                {
-                    Long termDf = dfs.get(terms[t].term);
-                    if (termDf != null)
-                        df += termDf.longValue();
-                }
-                wordDfs[w] = df;
-            }
-            int[] wordOrder = byAscendingEstimate(wordDfs);
-            int remainingWords = query.typedWordCount(f);
-            for (int ord = 0; ord < wordCount; ord++)
-            {
-                boolean createAllowed = remainingWords >= minimum;
-                if (!createAllowed && !anyCandidateCanMatchField(dividedUpperBounds, f, minimum - remainingWords))
-                    break;
-                int w = wordOrder[ord];
-                if (!collectDividedWordAcrossSources(w,
-                                                     f,
-                                                     f + 1,
-                                                     createAllowed,
-                                                     excludedJaSstables,
-                                                     fallbackSources,
-                                                     dividedMemtables,
-                                                     memtableOverlap,
-                                                     sharedSnapshot,
-                                                     memtableSharedKeys,
-                                                     query,
-                                                     prepared,
-                                                     mergeRange,
-                                                     queryContext,
-                                                     sortedAllowedKeys,
-                                                     candidateSet,
-                                                     maxDividedCandidates,
-                                                     dividedUpperBounds))
-                {
-                    return false;
-                }
-                remainingWords -= query.multiplicity(f, w);
+                remainingWords -= prepared.wordMultiplicity(w, from);
                 int neededSoFar = minimum - remainingWords;
                 if (neededSoFar > 0)
                 {
-                    Iterator<Map.Entry<PrimaryKey, RowAccumulator>> it = dividedUpperBounds.entrySet().iterator();
+                    Iterator<RowAccumulator> it = dividedUpperBounds.values().iterator();
                     while (it.hasNext())
                     {
-                        RowAccumulator acc = it.next().getValue();
-                        if (acc.matchedFieldWordCount(f) < neededSoFar && !acc.hasMatchedFieldBefore(f))
+                        RowAccumulator acc = it.next();
+                        if (acc.matchedWordCount(from) < neededSoFar && !acc.hasMatchedFieldBefore(from))
                             it.remove();
                     }
                 }
@@ -1637,17 +1569,11 @@ public final class MultiColumnBM25Executor
         return true;
     }
 
-    private static boolean anyCandidateCanMatchField(Map<PrimaryKey, RowAccumulator> dividedUpperBounds,
-                                                     int fieldIndex,
-                                                     int neededSoFar)
+    private static boolean anyCandidateHasWords(Map<PrimaryKey, RowAccumulator> candidates, int fieldIndex, int words)
     {
-        if (dividedUpperBounds.isEmpty())
-            return false;
-        if (neededSoFar <= 0)
-            return true;
-        for (RowAccumulator acc : dividedUpperBounds.values())
+        for (RowAccumulator acc : candidates.values())
         {
-            if (acc.matchedFieldWordCount(fieldIndex) >= neededSoFar)
+            if (acc.matchedWordCount(fieldIndex) >= words)
                 return true;
         }
         return false;
@@ -2368,13 +2294,131 @@ public final class MultiColumnBM25Executor
     }
 
     /**
+     * Gives the rows in the order of their scores from batches of the best ones. When a caller reads past a batch, all
+     * rows are scored again for a larger one, with those below the last row given.
+     */
+    private abstract static class BatchIterator extends AbstractIterator<PrimaryKeyWithSortKey>
+    {
+        protected final QueryController controller;
+        protected final MultiColumnBM25Query query;
+        protected final MultiColumnBM25Query.Prepared prepared;
+        protected final AbstractBounds<PartitionPosition> mergeRange;
+        protected final QueryContext queryContext;
+        protected final long nowInSec;
+        protected final boolean enforceStrictLiveness;
+        protected final boolean hasClustering;
+        // The memtable that all scores are from, if the reader has to check that the cell still is
+        @Nullable
+        private final Memtable source;
+        @Nullable
+        private AbstractAnalyzer[] docAnalyzers;
+
+        private int batchSize;
+        private PriorityQueue<ScoredPrimaryKey> heap;
+        private boolean isTruncated;
+        @Nullable
+        private ScoredPrimaryKey lastGiven;
+        private List<ScoredPrimaryKey> batch = Collections.emptyList();
+        private int batchPos;
+
+        BatchIterator(QueryController controller,
+                      ColumnFamilyStore cfs,
+                      ReadCommand command,
+                      MultiColumnBM25Query query,
+                      MultiColumnBM25Query.Prepared prepared,
+                      AbstractBounds<PartitionPosition> mergeRange,
+                      QueryContext queryContext,
+                      int softLimit,
+                      @Nullable Memtable source)
+        {
+            this.controller = controller;
+            this.query = query;
+            this.prepared = prepared;
+            this.mergeRange = mergeRange;
+            this.queryContext = queryContext;
+            this.nowInSec = command.nowInSec();
+            this.enforceStrictLiveness = cfs.metadata().enforceStrictLiveness();
+            this.hasClustering = cfs.metadata().hasClustering();
+            this.source = source;
+            this.batchSize = softLimit <= 0 ? MAX_WAND_BATCH : Math.min(Math.max(softLimit, MIN_REFILL_BATCH), MAX_WAND_BATCH);
+        }
+
+        /**
+         * Calls {@link #offer} for each row that matches.
+         */
+        protected abstract void scoreAll();
+
+        /**
+         * @return whether there are rows
+         */
+        boolean fillBatch()
+        {
+            heap = new PriorityQueue<>(Math.min(batchSize, 1024), ScoredPrimaryKey.WORST_FIRST);
+            isTruncated = false;
+            scoreAll();
+            batch = new ArrayList<>(heap);
+            batch.sort(ScoredPrimaryKey.COMPARATOR);
+            batchPos = 0;
+            return !batch.isEmpty();
+        }
+
+        @Override
+        protected PrimaryKeyWithSortKey computeNext()
+        {
+            if (batchPos >= batch.size())
+            {
+                if (!isTruncated)
+                    return endOfData();
+                batchSize = V10Bm25TopK.nextRefillBatchK(batchSize);
+                if (!fillBatch())
+                    return endOfData();
+            }
+            lastGiven = batch.get(batchPos++);
+            List<IndexContext> contexts = query.contexts();
+            if (source != null)
+                return new PrimaryKeyWithMultiColumnScore(contexts.get(0), contexts, source, lastGiven.primaryKey, lastGiven.score, prepared);
+            return new PrimaryKeyWithMultiColumnScore(contexts.get(0), contexts, lastGiven.primaryKey, lastGiven.score, prepared);
+        }
+
+        /**
+         * @return whether the batch has only better rows, so that this one is for a later batch
+         */
+        protected final boolean isForLaterBatch(ScoredPrimaryKey row)
+        {
+            if (heap.size() < batchSize || ScoredPrimaryKey.COMPARATOR.compare(row, heap.peek()) < 0)
+                return false;
+            isTruncated = true;
+            return true;
+        }
+
+        protected final void offer(ScoredPrimaryKey row)
+        {
+            if (lastGiven != null && ScoredPrimaryKey.COMPARATOR.compare(row, lastGiven) <= 0)
+                return;
+            if (isForLaterBatch(row))
+                return;
+            if (heap.size() == batchSize)
+            {
+                heap.poll();
+                isTruncated = true;
+            }
+            heap.offer(row);
+        }
+
+        protected final float scoreRow(DecoratedKey partitionKey, Row row)
+        {
+            if (docAnalyzers == null)
+                docAnalyzers = prepared.createDocAnalyzers();
+            return prepared.scoreRow(partitionKey, row, nowInSec, docAnalyzers);
+        }
+    }
+
+    /**
      * Direct bounded-memory top-K scorer over {@link CompactTextMemtableIndex} shards for rows that
      * live exclusively in one memtable.
      */
-    private static final class CompactMemtableIterator extends AbstractIterator<PrimaryKeyWithSortKey>
+    private static final class CompactMemtableIterator extends BatchIterator
     {
-        private final QueryController controller;
-        private final ColumnFamilyStore cfs;
         private final Memtable memtable;
         private final CompactTextMemtableIndex[] compact;
         private final int[][] visibleRowsByField;
@@ -2384,28 +2428,9 @@ public final class MultiColumnBM25Executor
         private final int endPart;
         private final Set<PrimaryKey> excludedKeys;
         private final Set<PrimaryKey> multiMemtableExcluded;
-        private final MultiColumnBM25Query query;
-        private final MultiColumnBM25Query.Prepared prepared;
-        private final AbstractBounds<PartitionPosition> mergeRange;
-        private final QueryContext queryContext;
         @Nullable
         private final List<PrimaryKey> sortedAllowedKeys;
-        private final long nowInSec;
-        private final boolean enforceStrictLiveness;
-        private final boolean hasClustering;
-        private final List<IndexContext> contexts;
-        private final IndexContext primaryContext;
-        @Nullable
-        private AbstractAnalyzer[] docAnalyzers;
         private final boolean scoresRowByRow;
-
-        private int currentBatchK;
-        private boolean hasCeiling;
-        private float ceilingScore;
-        private PrimaryKey ceilingKey;
-        private boolean exhausted;
-        private List<ScoredPrimaryKey> batch = Collections.emptyList();
-        private int batchPos;
 
         CompactMemtableIterator(QueryController controller,
                                 ColumnFamilyStore cfs,
@@ -2425,8 +2450,7 @@ public final class MultiColumnBM25Executor
                                 int softLimit,
                                 @Nullable List<PrimaryKey> sortedAllowedKeys)
         {
-            this.controller = controller;
-            this.cfs = cfs;
+            super(controller, cfs, command, query, prepared, mergeRange, queryContext, softLimit, compact.length == 1 ? memtable : null);
             this.memtable = memtable;
             this.compact = compact;
             this.visibleRowsByField = visibleRowsByField;
@@ -2435,98 +2459,42 @@ public final class MultiColumnBM25Executor
             this.endPart = endPart;
             this.excludedKeys = excludedKeys;
             this.multiMemtableExcluded = multiMemtableExcluded;
-            this.query = query;
-            this.prepared = prepared;
-            this.mergeRange = mergeRange;
-            this.queryContext = queryContext;
             this.sortedAllowedKeys = sortedAllowedKeys;
-            this.nowInSec = command.nowInSec();
-            this.enforceStrictLiveness = cfs.metadata().enforceStrictLiveness();
-            this.hasClustering = cfs.metadata().hasClustering();
-            this.contexts = query.contexts();
-            this.primaryContext = contexts.get(0);
-            this.scoresRowByRow = contexts.size() == 1 && !query.hasAnyPattern();
-            this.currentBatchK = Math.min(Math.max(softLimit, MIN_REFILL_BATCH), MAX_WAND_BATCH);
-        }
-
-        void fillInitialBatch()
-        {
-            runBatch(currentBatchK);
-        }
-
-        boolean hasBufferedRows()
-        {
-            return batchPos < batch.size();
+            this.scoresRowByRow = compact.length == 1 && !query.hasAnyPattern();
         }
 
         @Override
-        protected PrimaryKeyWithSortKey computeNext()
+        protected void scoreAll()
         {
-            if (batchPos >= batch.size())
-            {
-                if (exhausted)
-                    return endOfData();
-                currentBatchK = V10Bm25TopK.nextRefillBatchK(currentBatchK);
-                runBatch(currentBatchK);
-                if (batchPos >= batch.size())
-                    return endOfData();
-            }
-            ScoredPrimaryKey entry = batch.get(batchPos++);
-            ceilingScore = entry.score;
-            ceilingKey = entry.primaryKey;
-            hasCeiling = true;
-            if (contexts.size() == 1)
-                return new PrimaryKeyWithMultiColumnScore(primaryContext, contexts, memtable, entry.primaryKey, entry.score, prepared);
-            return new PrimaryKeyWithMultiColumnScore(primaryContext, contexts, entry.primaryKey, entry.score, prepared);
-        }
-
-        private void runBatch(int batchK)
-        {
-            PriorityQueue<ScoredPrimaryKey> heap = new PriorityQueue<>(Math.min(batchK, 1024), ScoredPrimaryKey.WORST_FIRST);
-            boolean truncated = false;
             for (int p = startPart; p <= endPart; p++)
             {
                 queryContext.checkpoint();
                 if (scoresRowByRow)
                 {
-                    truncated |= scoreRows(p, heap, batchK);
+                    scoreRows(p);
                     continue;
                 }
                 Map<PrimaryKey, RowAccumulator> rows = new HashMap<>();
-                if (prepared.isPerFieldMode())
+                int fieldsTogether = prepared.isPerFieldMode() ? 1 : compact.length;
+                for (int f = 0; f < compact.length; f += fieldsTogether)
                 {
-                    for (int f = 0; f < compact.length; f++)
-                    {
-                        if (prepared.isFieldMatchable(f))
-                            collectMatches(p, f, f + 1, prepared.fieldMinimumShouldMatch(f), rows);
-                    }
-                }
-                else
-                {
-                    collectMatches(p, 0, compact.length, prepared.minimumShouldMatch(), rows);
+                    if (prepared.isFieldMatchable(f))
+                        collectMatches(p, f, f + fieldsTogether, prepared.fieldMinimumShouldMatch(f), rows);
                 }
 
                 for (Map.Entry<PrimaryKey, RowAccumulator> e : rows.entrySet())
                 {
                     float score = e.getValue().score();
-                    if (!Float.isNaN(score) && offerCandidate(e.getKey(), score, heap, batchK))
-                        truncated = true;
+                    if (!Float.isNaN(score))
+                        offerCandidate(e.getKey(), score);
                 }
             }
-
-            List<ScoredPrimaryKey> drained = new ArrayList<>(heap);
-            drained.sort(ScoredPrimaryKey.COMPARATOR);
-            batch = drained;
-            batchPos = 0;
-            exhausted = !truncated;
         }
 
         /**
          * Scores the matches of a search for whole words of one column.
-         *
-         * @return whether a row didn't fit in the heap
          */
-        private boolean scoreRows(int p, PriorityQueue<ScoredPrimaryKey> heap, int batchK)
+        private void scoreRows(int p)
         {
             WeightedTerm[][] ofWords = wordTerms[0];
             List<WeightedTerm> terms = new ArrayList<>(ofWords.length);
@@ -2543,7 +2511,6 @@ public final class MultiColumnBM25Executor
             for (int t = 0; t < termBytes.length; t++)
                 termBytes[t] = terms.get(t).bytes;
 
-            boolean[] truncated = new boolean[1];
             compact[0].forEachPartRowMatch(p, visibleRowsByField[0][p], queryContext, termBytes, prepared.fewestWords(0, prepared.minimumShouldMatch()), mergeRange, sortedAllowedKeys, (pk, tfs, docLen) -> {
                 if (isExcludedFromClean(pk))
                     return;
@@ -2554,10 +2521,9 @@ public final class MultiColumnBM25Executor
                         accumulator.add(0, words.get(t).intValue(), terms.get(t).weight, tfs[t], docLen);
                 }
                 float score = accumulator.score();
-                if (!Float.isNaN(score) && offerCandidate(pk, score, heap, batchK))
-                    truncated[0] = true;
+                if (!Float.isNaN(score))
+                    offerCandidate(pk, score);
             });
-            return truncated[0];
         }
 
         /**
@@ -2617,36 +2583,20 @@ public final class MultiColumnBM25Executor
             return excludedKeys.contains(pk) || multiMemtableExcluded.contains(pk);
         }
 
-        private boolean offerCandidate(PrimaryKey pk, float score, PriorityQueue<ScoredPrimaryKey> heap, int batchK)
+        private void offerCandidate(PrimaryKey pk, float score)
         {
-            if (!controller.selects(pk))
-                return false;
-            if (heap.size() >= batchK && ScoredPrimaryKey.COMPARATOR.compare(new ScoredPrimaryKey(pk, score), heap.peek()) >= 0)
-                return true;
-            // Verify liveness and recompute for deletions or expiring cells before ceiling check.
+            if (!controller.selects(pk) || isForLaterBatch(new ScoredPrimaryKey(pk, score)))
+                return;
+            // Verify liveness and recompute for deletions or expiring cells.
             float liveScore = verifyMemtableRowScore(pk, score);
-            if (Float.isNaN(liveScore))
-                return false;
-            score = liveScore;
-            if (hasCeiling && isAlreadyEmitted(score, pk))
-                return false;
-            if (heap.size() >= batchK && ScoredPrimaryKey.COMPARATOR.compare(new ScoredPrimaryKey(pk, score), heap.peek()) >= 0)
-                return true;
-            ScoredPrimaryKey entry = new ScoredPrimaryKey(pk, score);
-            if (heap.size() < batchK)
-            {
-                heap.offer(entry);
-                return false;
-            }
-            heap.poll();
-            heap.offer(entry);
-            return true;
+            if (!Float.isNaN(liveScore))
+                offer(new ScoredPrimaryKey(pk, liveScore));
         }
 
         private float verifyMemtableRowScore(PrimaryKey pk, float indexScore)
         {
             // The reader drops a row whose only cell is gone.
-            if (contexts.size() == 1)
+            if (compact.length == 1)
                 return indexScore;
             Partition part = memtable.getPartition(pk.partitionKey());
             if (part == null)
@@ -2657,9 +2607,9 @@ public final class MultiColumnBM25Executor
             boolean needsRecompute = !part.partitionLevelDeletion().isLive() || !row.deletion().isLive();
             if (!needsRecompute)
             {
-                for (int f = 0; f < contexts.size(); f++)
+                for (int f = 0; f < query.fieldCount(); f++)
                 {
-                    Cell<?> cell = row.getCell(contexts.get(f).getDefinition());
+                    Cell<?> cell = row.getCell(query.context(f).getDefinition());
                     if (cell != null && !cell.isLive(nowInSec))
                     {
                         needsRecompute = true;
@@ -2667,19 +2617,7 @@ public final class MultiColumnBM25Executor
                     }
                 }
             }
-            if (needsRecompute)
-            {
-                if (docAnalyzers == null)
-                    docAnalyzers = prepared.createDocAnalyzers();
-                return prepared.scoreRow(pk.partitionKey(), row, nowInSec, docAnalyzers);
-            }
-            return indexScore;
-        }
-
-        private boolean isAlreadyEmitted(float score, PrimaryKey pk)
-        {
-            int cmp = Float.compare(score, ceilingScore);
-            return cmp > 0 || (cmp == 0 && pk.compareTo(ceilingKey) <= 0);
+            return needsRecompute ? scoreRow(pk.partitionKey(), row) : indexScore;
         }
     }
 
@@ -2884,160 +2822,103 @@ public final class MultiColumnBM25Executor
                                                                      executionController,
                                                                      softLimit,
                                                                      candidates);
-        iterator.fillInitialBatch();
-        return iterator.hasBufferedRows() ? iterator : CloseableIterator.emptyIterator();
+        return iterator.fillBatch() ? iterator : CloseableIterator.emptyIterator();
     }
 
     /**
-     * Base iterator for bounded-memory top-K reconciled scoring with lazy bounded refill batches.
-     * Each pass retains at most {@code currentBatchK <= MAX_WAND_BATCH} candidates strictly
-     * worse than the last emitted {@code (ceilingScore, ceilingKey)} boundary.
+     * Scores the live rows of the candidates, which are read by partition.
      */
-    private abstract static class BoundedTopKIterator extends AbstractIterator<PrimaryKeyWithSortKey>
+    private static final class ReconciledLiveIterator extends BatchIterator
     {
-        protected final QueryController controller;
-        protected final ColumnFamilyStore cfs;
-        protected final @Nullable ColumnFamilyStore.ViewFragment consistentView;
-        protected final MultiColumnBM25Query query;
-        protected final MultiColumnBM25Query.Prepared prepared;
-        protected final AbstractBounds<PartitionPosition> mergeRange;
-        protected final QueryContext queryContext;
-        protected final @Nullable ReadExecutionController executionController;
-        protected final ColumnFilter bm25Columns;
-        protected final AbstractAnalyzer[] docAnalyzers;
-        protected final long nowInSec;
-        protected final boolean enforceStrictLiveness;
-        protected final boolean hasClustering;
-        private final List<IndexContext> contexts;
-        private final IndexContext primaryContext;
+        private final ColumnFamilyStore cfs;
+        @Nullable
+        private final ColumnFamilyStore.ViewFragment consistentView;
+        @Nullable
+        private final ReadExecutionController executionController;
+        private final ColumnFilter bm25Columns;
+        @Nullable
+        private final List<PrimaryKey> candidates;
 
-        private int currentBatchK;
-        private boolean hasCeiling = false;
-        private float ceilingScore;
-        private PrimaryKey ceilingKey;
-        private boolean exhausted = false;
-        private List<ScoredPrimaryKey> batch = Collections.emptyList();
-        private int batchPos = 0;
-
-        BoundedTopKIterator(QueryController controller,
-                            ColumnFamilyStore cfs,
-                            ReadCommand command,
-                            @Nullable ColumnFamilyStore.ViewFragment consistentView,
-                            MultiColumnBM25Query query,
-                            MultiColumnBM25Query.Prepared prepared,
-                            AbstractBounds<PartitionPosition> mergeRange,
-                            QueryContext queryContext,
-                            @Nullable ReadExecutionController executionController,
-                            int softLimit)
+        ReconciledLiveIterator(QueryController controller,
+                               ColumnFamilyStore cfs,
+                               ReadCommand command,
+                               @Nullable ColumnFamilyStore.ViewFragment consistentView,
+                               MultiColumnBM25Query query,
+                               MultiColumnBM25Query.Prepared prepared,
+                               AbstractBounds<PartitionPosition> mergeRange,
+                               QueryContext queryContext,
+                               @Nullable ReadExecutionController executionController,
+                               int softLimit,
+                               @Nullable List<PrimaryKey> candidates)
         {
-            this.controller = controller;
+            super(controller, cfs, command, query, prepared, mergeRange, queryContext, softLimit, null);
             this.cfs = cfs;
             this.consistentView = consistentView;
-            this.query = query;
-            this.prepared = prepared;
-            this.mergeRange = mergeRange;
-            this.queryContext = queryContext;
             this.executionController = executionController;
             this.bm25Columns = bm25ColumnFilter(query);
-            this.docAnalyzers = prepared.createDocAnalyzers();
-            this.nowInSec = command.nowInSec();
-            this.enforceStrictLiveness = cfs.metadata().enforceStrictLiveness();
-            this.hasClustering = cfs.metadata().hasClustering();
-            this.contexts = query.contexts();
-            this.primaryContext = contexts.get(0);
-            this.currentBatchK = (softLimit <= 0 || softLimit == Integer.MAX_VALUE)
-                                 ? MAX_WAND_BATCH
-                                 : Math.min(Math.max(softLimit, MIN_REFILL_BATCH), MAX_WAND_BATCH);
-        }
-
-        void fillInitialBatch()
-        {
-            runBoundedPass(currentBatchK);
-        }
-
-        boolean hasBufferedRows()
-        {
-            return batchPos < batch.size();
+            this.candidates = candidates;
         }
 
         @Override
-        protected PrimaryKeyWithSortKey computeNext()
+        protected void scoreAll()
         {
-            if (batchPos >= batch.size())
+            if (candidates != null)
             {
-                if (exhausted)
-                    return endOfData();
-                currentBatchK = V10Bm25TopK.nextRefillBatchK(currentBatchK);
-                runBoundedPass(currentBatchK);
-                if (batchPos >= batch.size())
-                    return endOfData();
+                scoreRows(candidates.iterator(), null);
+                return;
             }
 
-            ScoredPrimaryKey entry = batch.get(batchPos++);
-            ceilingScore = entry.score;
-            ceilingKey = entry.primaryKey;
-            hasCeiling = true;
-            return new PrimaryKeyWithMultiColumnScore(primaryContext, contexts, entry.primaryKey, entry.score, prepared);
-        }
-
-        private void runBoundedPass(int batchK)
-        {
-            PriorityQueue<ScoredPrimaryKey> heap = new PriorityQueue<>(Math.min(batchK, 1024), ScoredPrimaryKey.WORST_FIRST);
-            boolean[] truncated = new boolean[]{ false };
-            scanPass(heap, batchK, truncated);
-            List<ScoredPrimaryKey> drained = new ArrayList<>(heap);
-            drained.sort(ScoredPrimaryKey.COMPARATOR);
-            batch = drained;
-            batchPos = 0;
-            exhausted = !truncated[0];
-        }
-
-        protected abstract void scanPass(PriorityQueue<ScoredPrimaryKey> heap, int batchK, boolean[] truncated);
-
-        protected void scoreSortedCandidates(List<PrimaryKey> sortedKeys,
-                                             PriorityQueue<ScoredPrimaryKey> heap,
-                                             int batchK,
-                                             boolean[] truncated)
-        {
-            PrimaryKey lastCandidate = null;
-            DecoratedKey currentPartition = null;
-            List<PrimaryKey> partitionBatch = new ArrayList<>();
-            for (int i = 0; i < sortedKeys.size(); i++)
+            KeyRangeIterator matches = buildCandidateIterator(controller, query, prepared, queryContext);
+            try
             {
-                queryContext.checkpointPeriodically(i);
-                PrimaryKey pk = sortedKeys.get(i);
-                if (lastCandidate != null && lastCandidate.equals(pk))
+                if (!mergeRange.left.isMinimum())
+                    matches.skipTo(controller.primaryKeyFactory().createTokenOnly(mergeRange.left.getToken()));
+                PrimaryKey maxToken = controller.primaryKeyFactory().createTokenOnly(mergeRange.right.getToken());
+                scoreRows(matches, maxToken.token().isMinimum() ? null : maxToken);
+            }
+            finally
+            {
+                FileUtils.closeQuietly(matches);
+            }
+        }
+
+        private void scoreRows(Iterator<? extends PrimaryKey> sortedKeys, @Nullable PrimaryKey last)
+        {
+            PrimaryKey previous = null;
+            List<PrimaryKey> ofPartition = new ArrayList<>();
+            int scanned = 0;
+            while (sortedKeys.hasNext())
+            {
+                queryContext.checkpointPeriodically(scanned++);
+                PrimaryKey pk = sortedKeys.next();
+                if (last != null && pk.compareTo(last) > 0)
+                    break;
+                if (previous != null && previous.equals(pk))
                     continue;
-                lastCandidate = pk;
+                previous = pk;
                 if (!controller.selects(pk))
                     continue;
-                DecoratedKey dk = pk.partitionKey();
-                if (currentPartition != null && (!currentPartition.equals(dk) || partitionBatch.size() >= PARTITION_READ_BATCH))
+                if (!ofPartition.isEmpty() && (ofPartition.size() >= PARTITION_READ_BATCH || !ofPartition.get(0).partitionKey().equals(pk.partitionKey())))
                 {
-                    scorePartitionRead(currentPartition, controller.clusteringIndexFilter(partitionBatch), false, heap, batchK, truncated);
-                    partitionBatch.clear();
+                    scorePartition(ofPartition);
+                    ofPartition.clear();
                 }
-                currentPartition = dk;
-                partitionBatch.add(pk);
+                ofPartition.add(pk);
             }
-            if (currentPartition != null && !partitionBatch.isEmpty())
-                scorePartitionRead(currentPartition, controller.clusteringIndexFilter(partitionBatch), false, heap, batchK, truncated);
+            if (!ofPartition.isEmpty())
+                scorePartition(ofPartition);
         }
 
-        protected void scorePartitionRead(DecoratedKey partitionKey,
-                                          ClusteringIndexFilter clusteringFilter,
-                                          boolean checkSelects,
-                                          PriorityQueue<ScoredPrimaryKey> heap,
-                                          int batchK,
-                                          boolean[] truncated)
+        private void scorePartition(List<PrimaryKey> keys)
         {
+            DecoratedKey partitionKey = keys.get(0).partitionKey();
             SinglePartitionReadCommand readCmd = SinglePartitionReadCommand.create(cfs.metadata(),
                                                                                    nowInSec,
                                                                                    bm25Columns,
                                                                                    RowFilter.REJECT_NONE,
                                                                                    DataLimits.NONE,
                                                                                    partitionKey,
-                                                                                   clusteringFilter);
+                                                                                   controller.clusteringIndexFilter(keys));
             ReadExecutionController execCtrl = executionController != null ? executionController : readCmd.executionController();
             boolean ownsController = executionController == null;
             try (UnfilteredRowIterator partition = consistentView != null
@@ -3054,119 +2935,19 @@ public final class MultiColumnBM25Executor
                     Row row = (Row) unfiltered;
                     if (!row.hasLiveData(nowInSec, enforceStrictLiveness))
                         continue;
+                    float score = scoreRow(partitionKey, row);
+                    if (Float.isNaN(score))
+                        continue;
                     PrimaryKey rowKey = hasClustering
                                         ? controller.primaryKeyFactory().create(partitionKey, row.clustering())
                                         : controller.primaryKeyFactory().createPartitionKeyOnly(partitionKey);
-                    if (checkSelects && !controller.selects(rowKey))
-                        continue;
-                    float score = prepared.scoreRow(partitionKey, row, nowInSec, docAnalyzers);
-                    if (Float.isNaN(score))
-                        continue;
-                    if (hasCeiling && isAlreadyEmitted(score, rowKey))
-                        continue;
-                    ScoredPrimaryKey entry = new ScoredPrimaryKey(rowKey, score);
-                    if (heap.size() < batchK)
-                    {
-                        heap.offer(entry);
-                    }
-                    else if (ScoredPrimaryKey.COMPARATOR.compare(entry, heap.peek()) < 0)
-                    {
-                        heap.poll();
-                        heap.offer(entry);
-                        truncated[0] = true;
-                    }
-                    else
-                    {
-                        truncated[0] = true;
-                    }
+                    offer(new ScoredPrimaryKey(rowKey, score));
                 }
             }
             finally
             {
                 if (ownsController)
                     execCtrl.close();
-            }
-        }
-
-        private boolean isAlreadyEmitted(float score, PrimaryKey pk)
-        {
-            int cmp = Float.compare(score, ceilingScore);
-            return cmp > 0 || (cmp == 0 && pk.compareTo(ceilingKey) <= 0);
-        }
-    }
-
-    /**
-     * Bounded-memory reconciled live scorer with partition-grouped reads and lazy top-K refill.
-     */
-    private static final class ReconciledLiveIterator extends BoundedTopKIterator
-    {
-        private final @Nullable List<PrimaryKey> candidates;
-
-        ReconciledLiveIterator(QueryController controller,
-                               ColumnFamilyStore cfs,
-                               ReadCommand command,
-                               @Nullable ColumnFamilyStore.ViewFragment consistentView,
-                               MultiColumnBM25Query query,
-                               MultiColumnBM25Query.Prepared prepared,
-                               AbstractBounds<PartitionPosition> mergeRange,
-                               QueryContext queryContext,
-                               @Nullable ReadExecutionController executionController,
-                               int softLimit,
-                               @Nullable List<PrimaryKey> candidates)
-        {
-            super(controller, cfs, command, consistentView, query, prepared, mergeRange, queryContext, executionController, softLimit);
-            this.candidates = candidates;
-        }
-
-        @Override
-        protected void scanPass(PriorityQueue<ScoredPrimaryKey> heap, int batchK, boolean[] truncated)
-        {
-            if (candidates != null)
-            {
-                scoreSortedCandidates(candidates, heap, batchK, truncated);
-                return;
-            }
-
-            KeyRangeIterator candidateIterator = buildCandidateIterator(controller, query, prepared, queryContext);
-            try
-            {
-                if (!mergeRange.left.isMinimum())
-                    candidateIterator.skipTo(controller.primaryKeyFactory().createTokenOnly(mergeRange.left.getToken()));
-                PrimaryKey maxToken = controller.primaryKeyFactory().createTokenOnly(mergeRange.right.getToken());
-                boolean hasLimitingMax = !maxToken.token().isMinimum()
-                                         && candidateIterator.getMaximum() != null
-                                         && maxToken.compareTo(candidateIterator.getMaximum()) < 0;
-
-                PrimaryKey lastCandidate = null;
-                DecoratedKey currentPartition = null;
-                List<PrimaryKey> partitionBatch = new ArrayList<>();
-                int scanned = 0;
-                while (candidateIterator.hasNext())
-                {
-                    queryContext.checkpointPeriodically(++scanned);
-                    PrimaryKey pk = candidateIterator.next();
-                    if (hasLimitingMax && pk.compareTo(maxToken) > 0)
-                        break;
-                    if (lastCandidate != null && lastCandidate.equals(pk))
-                        continue;
-                    lastCandidate = pk;
-                    if (!controller.selects(pk))
-                        continue;
-                    DecoratedKey dk = pk.partitionKey();
-                    if (currentPartition != null && (!currentPartition.equals(dk) || partitionBatch.size() >= PARTITION_READ_BATCH))
-                    {
-                        scorePartitionRead(currentPartition, controller.clusteringIndexFilter(partitionBatch), false, heap, batchK, truncated);
-                        partitionBatch.clear();
-                    }
-                    currentPartition = dk;
-                    partitionBatch.add(pk);
-                }
-                if (currentPartition != null && !partitionBatch.isEmpty())
-                    scorePartitionRead(currentPartition, controller.clusteringIndexFilter(partitionBatch), false, heap, batchK, truncated);
-            }
-            finally
-            {
-                FileUtils.closeQuietly(candidateIterator);
             }
         }
     }
