@@ -20,11 +20,13 @@ package org.apache.cassandra.cql3.restrictions;
 import java.nio.ByteBuffer;
 import java.util.List;
 import java.util.Objects;
+import javax.annotation.Nullable;
 
 import org.apache.cassandra.cql3.*;
 import org.apache.cassandra.cql3.functions.Function;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.marshal.AbstractType;
+import org.apache.cassandra.db.marshal.Redaction;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.Index;
@@ -57,6 +59,29 @@ public class CustomIndexExpression implements ExternalRestriction
     public static CustomIndexExpression search(String index, ByteBuffer expression)
     {
         return new CustomIndexExpression(new QualifiedName(null, index), Constants.Literal.string(UTF8Type.instance.compose(expression)), false, true);
+    }
+
+    /**
+     * @return a {@link #search} as slow queries show it, with its paths and operators but no values, as the server can't know whether a client has bound them. It can't end a
+     * comment. {@code null} without the index.
+     */
+    @Nullable
+    public String toRedactedComment(TableMetadata table)
+    {
+        IndexMetadata metadata = table.indexes.get(targetIndex.getName()).orElse(null);
+        Index index = metadata == null ? null : IndexRegistry.obtain(table).getIndex(metadata);
+        if (!(index instanceof AbstractJsonIndex))
+            return null;
+        try
+        {
+            ByteBuffer json = UTF8Type.instance.decompose(((Constants.Literal) valueRaw).getRawText());
+            return "/* " + index.customExpressionFor(table, json).toCQLString(Redaction.REDACT).replace("*/", "* /") + " */";
+        }
+        catch (InvalidRequestException e)
+        {
+            // the execution fails with it
+            return "/* expr(" + ColumnIdentifier.maybeQuote(metadata.name) + ", ?) */";
+        }
     }
 
     CustomIndexExpression(QualifiedName targetIndex, Term.Raw value, boolean isFilterOfOrdering, boolean internal)

@@ -26,18 +26,25 @@ import java.util.function.UnaryOperator;
 import org.junit.Before;
 import org.junit.Test;
 
+import org.apache.cassandra.audit.AuditLogEntry;
+import org.apache.cassandra.audit.AuditLogManager;
+import org.apache.cassandra.audit.InMemoryAuditLogger;
+import org.apache.cassandra.cql3.QueryEvents;
 import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.cql3.statements.SelectStatement;
+import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.marshal.PointType;
 import org.apache.cassandra.db.marshal.PolygonType;
 import org.apache.cassandra.db.marshal.Redaction;
+import org.apache.cassandra.db.marshal.RedactionUtil;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.json.JsonCQLTester;
 import org.apache.cassandra.index.sai.geo.GeoUtils;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.QueryState;
+import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.ByteBufferUtil;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -328,6 +335,42 @@ public class DocumentPathsTest extends JsonCQLTester
                 ids.add(row.getString("id"));
             assertThat(ids).as(where).containsExactly("walk", "odd");
         }
+    }
+
+    /**
+     * The logs show the paths and operators of the search of a caller with the text of the statement, but no values.
+     */
+    @Test
+    public void testSearchOfACallerInLogs()
+    {
+        String statement = formatQuery("SELECT id FROM %s LIMIT 5");
+        SelectStatement.RawStatement raw = (SelectStatement.RawStatement) QueryProcessor.parseStatement(statement);
+        String expression = "{\"filter\": {\"a*/b\": {\"$eq\": {\"secret\": \"hidden\"}}}, \"sort\": {\"price\": -1}}";
+        SelectStatement select = raw.withSearch(index, ByteBufferUtil.bytes(expression)).prepare(ClientState.forInternalCalls(), UnaryOperator.identity());
+
+        StorageService.instance.enableAuditLog("InMemoryAuditLogger", null, null, null, null, null, null, null);
+        try
+        {
+            QueryEvents.instance.notifyExecuteSuccess(select, QueryOptions.DEFAULT, QueryState.forInternalCalls(), 1, null);
+            assertThat(((InMemoryAuditLogger) AuditLogManager.instance.getLogger()).inMemQueue).extracting(AuditLogEntry::getOperation)
+            .containsExactly(statement + " /* expr(" + index + ", 'a* /b' EQ ORDER BY 'price' DESC) */");
+        }
+        finally
+        {
+            StorageService.instance.disableAuditLog();
+        }
+
+        // the text can still be parsed, and the one of the original has not changed
+        assertThat(QueryProcessor.parseStatement(select.getRawCQLStatement())).isInstanceOf(SelectStatement.RawStatement.class);
+        assertThat(raw.getRawCQLStatement()).isEqualTo(statement);
+        assertThat(RedactionUtil.redactUnparsedCQL(select.getRawCQLStatement())).isEqualTo("SELECT ...");
+        // of slow queries
+        assertThat(((ReadCommand) select.getQuery(QueryOptions.DEFAULT, 0)).toCQLString(Redaction.REDACT)).contains("expr(" + index + ", 'a*/b' EQ ORDER BY 'price' DESC)");
+
+        // the caller can have a text of its own
+        SelectStatement.RawStatement renamed = raw.withSearch(index, ByteBufferUtil.bytes(expression));
+        renamed.setRawCQLStatement("SELECT something else");
+        assertThat(renamed.prepare(ClientState.forInternalCalls(), UnaryOperator.identity()).getRawCQLStatement()).isEqualTo("SELECT something else");
     }
 
     @Test

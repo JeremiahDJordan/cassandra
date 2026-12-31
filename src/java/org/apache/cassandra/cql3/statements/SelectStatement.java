@@ -2581,6 +2581,9 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
         public final Term.Raw offset;
         public final SelectOptions options;
         public final List<Facet.Raw> facets;
+        /** The one of {@link #withSearch}, as long as the text of the statement lacks it. */
+        @Nullable
+        private CustomIndexExpression addedSearch;
 
         public RawStatement(QualifiedName cfName,
                             Parameters parameters,
@@ -2616,6 +2619,13 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
         }
 
         @Override
+        public void setRawCQLStatement(String queryString)
+        {
+            super.setRawCQLStatement(queryString);
+            addedSearch = null;
+        }
+
+        @Override
         public SelectStatement prepare(ClientState state, UnaryOperator<String> keyspaceMapper)
         {
             setKeyspace(state);
@@ -2626,6 +2636,14 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
         {
             String ks = keyspaceMapper.apply(keyspace());
             TableMetadata table = Schema.instance.validateTable(ks, name());
+
+            String comment = addedSearch == null || rawCQLStatement == null ? null : addedSearch.toRedactedComment(table);
+            if (comment != null)
+            {
+                RawStatement shown = with(whereClause, parameters.orderings);
+                shown.rawCQLStatement = rawCQLStatement + ' ' + comment;
+                return shown.prepare(state, forView, keyspaceMapper);
+            }
 
             // Besides actual restrictions (where clauses), prepareRestrictions will include the user-provided index hints,
             // which are needed to determine what indexes to use for the query and to validate whether filtering is needed.
@@ -2731,7 +2749,8 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
 
         /**
          * Adds a search in a JSON index to the conditions, as {@code expr()} does. For callers in the server, which prepare and execute the result like the statement of a
-         * client, with its permissions, limit and consistency level.
+         * client, with its permissions, limit and consistency level. The text of the prepared statement has the search as a comment without its
+         * values, for the logs that show this text. A text that is set after this call stays as it is.
          *
          * @param index the name of the index
          * @param expression with a filter and an order, see {@link org.apache.cassandra.index.json.query.SearchWriter}
@@ -2740,7 +2759,9 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
         {
             CustomIndexExpression search = CustomIndexExpression.search(index, expression);
             List<WhereClause.ExpressionElement> elements = List.of(whereClause.root(), new WhereClause.CustomIndexExpressionElement(search));
-            return with(WhereClause.ofAll(elements), parameters.orderings);
+            RawStatement statement = with(WhereClause.ofAll(elements), parameters.orderings);
+            statement.addedSearch = search;
+            return statement;
         }
 
         /**
