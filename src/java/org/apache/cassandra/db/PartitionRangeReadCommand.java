@@ -527,6 +527,16 @@ public class PartitionRangeReadCommand extends ReadCommand implements PartitionR
     }
 
     /**
+     * Returns a copy of this command for a node that replicates only the given ranges of those it selects.
+     */
+    public PartitionRangeReadCommand withReplicatedRanges(@Nullable ReplicatedRanges ranges)
+    {
+        PartitionRangeReadCommand copy = copy();
+        copy.replicatedRanges = ranges;
+        return copy;
+    }
+
+    /**
      * The ranges that this node replicates according to the coordinator of a top-K query, or null if it didn't send any.
      * The node gets such a query once, for all ranges, so it must leave out what it still has of the others.
      */

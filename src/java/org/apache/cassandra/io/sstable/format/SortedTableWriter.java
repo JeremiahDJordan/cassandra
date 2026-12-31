@@ -256,6 +256,8 @@ public abstract class SortedTableWriter<P extends SortedTablePartitionWriter, I 
             metadataCollector.updatePartitionDeletion(partitionLevelDeletion);
 
             onStartPartition(key);
+            if (!partitionLevelDeletion.isLive())
+                notifyObservers(o -> o.partitionLevelDeletion(partitionLevelDeletion));
         }
         catch (IOException | RuntimeException ex)
         {

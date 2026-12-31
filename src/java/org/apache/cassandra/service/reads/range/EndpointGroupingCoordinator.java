@@ -50,6 +50,7 @@ import org.apache.cassandra.db.partitions.PartitionIterators;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.db.rows.RowIterator;
 import org.apache.cassandra.dht.AbstractBounds;
+import org.apache.cassandra.exceptions.InternalRequestExecutionException;
 import org.apache.cassandra.exceptions.QueryCancelledException;
 import org.apache.cassandra.exceptions.RequestFailureReason;
 import org.apache.cassandra.index.IndexBuildInProgressException;
@@ -85,6 +86,7 @@ import static java.util.concurrent.TimeUnit.NANOSECONDS;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.apache.cassandra.utils.Clock.Global.nanoTime;
 import static org.apache.cassandra.utils.MonotonicClock.Global.preciseTime;
+
 
 /**
  * Coordinates the process of endpoint grouping queries for given vnode ranges based on concurrency factor:
@@ -376,7 +378,8 @@ public class EndpointGroupingCoordinator
                         t instanceof IndexNotAvailableException ||
                         t instanceof IndexBuildInProgressException)
                         NoSpamLogger.log(logger, NoSpamLogger.Level.ERROR, t.getClass().getName(), 1, SECONDS, "{}", t.getMessage());
-                    else if (!(t instanceof AbortedOperationException))
+                    else if (!(t instanceof AbortedOperationException)
+                             && !(t instanceof InternalRequestExecutionException && ((InternalRequestExecutionException) t).report()))
                         throw t;
                     return;
                 }
