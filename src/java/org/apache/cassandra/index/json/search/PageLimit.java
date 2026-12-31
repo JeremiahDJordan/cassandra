@@ -83,6 +83,7 @@ public final class PageLimit implements SearchLimit
     private final int maxOpenLists;
     private final String advice;
     private final AtomicLong usedSteps;
+    private final long stepsBefore;
     /** Of these, for walks through the words of the index. */
     private final AtomicLong stepsOnWords = new AtomicLong();
     /** To count the rows of the words that were found. */
@@ -127,6 +128,7 @@ public final class PageLimit implements SearchLimit
         this.expiresAtNanos = expiresAtNanos;
         this.lateAtNanos = lateAtNanos;
         this.usedSteps = new AtomicLong(usedSteps);
+        this.stepsBefore = usedSteps;
         this.maxSteps = maxSteps;
         this.maxStepsOnCounts = maxSteps / partOfCounts;
         this.maxStepsInIndex = maxSteps / partInIndex;
@@ -312,7 +314,7 @@ public final class PageLimit implements SearchLimit
      */
     SearchCounts counts(long startedAtNanos)
     {
-        return new SearchCounts(nanoTime() - startedAtNanos, sstables.get(), rowsRead.get(), rowsFound, isExpired());
+        return new SearchCounts(nanoTime() - startedAtNanos, sstables.get(), rowsRead.get(), rowsFound, stepsOfSearch(), isExpired());
     }
 
     /**
@@ -502,6 +504,14 @@ public final class PageLimit implements SearchLimit
     public long remainingSteps()
     {
         return Math.max(0, maxSteps - usedSteps.get());
+    }
+
+    /**
+     * @return without those that the page has used before
+     */
+    public long stepsOfSearch()
+    {
+        return usedSteps.get() - stepsBefore;
     }
 
     /**

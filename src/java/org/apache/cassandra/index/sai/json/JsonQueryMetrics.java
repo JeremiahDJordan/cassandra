@@ -31,19 +31,21 @@ import org.apache.cassandra.index.sai.metrics.TableQueryMetrics;
 import static org.apache.cassandra.metrics.CassandraMetricsRegistry.Metrics;
 
 /**
- * Those of the metrics of {@link TableQueryMetrics} that the searches of a JSON index have, with the same names.
+ * Those of the metrics of {@link TableQueryMetrics} that the searches of a JSON index have, with the same names, and the steps of a search.
  */
 final class JsonQueryMetrics extends AbstractMetrics
 {
     @Nullable
     final Timer queryLatency;
-    /** The three are {@code null} if {@link CassandraRelevantProperties#SAI_HISTOGRAMS_ENABLED} is false. */
+    /** The four are {@code null} if {@link CassandraRelevantProperties#SAI_HISTOGRAMS_ENABLED} is false. */
     @Nullable
     final Histogram sstablesHit;
     @Nullable
     final Histogram rowsFetched;
     @Nullable
     final Histogram rowsReturned;
+    @Nullable
+    final Histogram searchSteps;
     final Counter totalRowsFetched;
     final Counter totalRowsReturned;
     final Counter totalQueriesCompleted;
@@ -62,6 +64,7 @@ final class JsonQueryMetrics extends AbstractMetrics
         sstablesHit = hasHistograms ? Metrics.histogram(createMetricName("SSTableIndexesHit"), false) : null;
         rowsFetched = hasHistograms ? Metrics.histogram(createMetricName("RowsFetched"), false) : null;
         rowsReturned = hasHistograms ? Metrics.histogram(createMetricName("RowsReturned"), false) : null;
+        searchSteps = hasHistograms ? Metrics.histogram(createMetricName("SearchSteps"), false) : null;
 
         totalRowsFetched = Metrics.counter(createMetricName("TotalRowsFetched", TableQueryMetrics.PerTable.METRIC_TYPE));
         totalRowsReturned = Metrics.counter(createMetricName("TotalRowsReturned", TableQueryMetrics.PerTable.METRIC_TYPE));
@@ -80,6 +83,7 @@ final class JsonQueryMetrics extends AbstractMetrics
             sstablesHit.update(search.sstables);
             rowsFetched.update(search.rowsRead);
             rowsReturned.update(search.rowsFound);
+            searchSteps.update(search.steps);
         }
 
         totalRowsFetched.inc(search.rowsRead);

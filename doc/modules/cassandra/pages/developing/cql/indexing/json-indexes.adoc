@@ -1242,9 +1242,9 @@ The table counts all rows that a search reads in its scanned rows and tombstones
 | `SSTablesWithoutIndex` can rise briefly after flushes or compactions. `SSTableRowsInParts` and `SkippedPartsBytes` apply only to whole-row indexes.
 
 | Query metrics (per index)
-| `QueryLatency`, `RowsFetched`, `RowsReturned`, `SSTableIndexesHit`, `TotalRowsFetched`, `TotalRowsReturned`, `TotalQueriesCompleted`, `TotalQueryTimeouts`, `CountedFromLists`, `CountedByReading`
-| `CountedFromLists` and `CountedByReading` track `SELECT count(*)` execution paths.
-  `RowsFetched`, `RowsReturned`, and `SSTableIndexesHit` are histograms, which are only kept while the system property `cassandra.sai.metrics.histograms.enabled` is `true`, the default. The timer `QueryLatency` is kept while this property or `cassandra.sai.metrics.histograms.all_queries.enabled` is `true`, also the default.
+| `QueryLatency`, `RowsFetched`, `RowsReturned`, `SearchSteps`, `SSTableIndexesHit`, `TotalRowsFetched`, `TotalRowsReturned`, `TotalQueriesCompleted`, `TotalQueryTimeouts`, `CountedFromLists`, `CountedByReading`
+| `SearchSteps` is the work of a search on a node, such as words looked up, rows tested and rows read, in the steps that also limit a search and that the slow query log shows. A count from the lists that gives up has an entry of its own beside that of the read. `CountedFromLists` and `CountedByReading` track `SELECT count(*)` execution paths.
+  `RowsFetched`, `RowsReturned`, `SearchSteps`, and `SSTableIndexesHit` are histograms, which are only kept while the system property `cassandra.sai.metrics.histograms.enabled` is `true`, the default. The timer `QueryLatency` is kept while this property or `cassandra.sai.metrics.histograms.all_queries.enabled` is `true`, also the default.
 
 | `JsonSearch` (node-wide)
 | `EndedByLimit`, `EndedLate`, `TurnedAway`, `NotCompared`, `UnusedRows`, `BestWordsOfPrefix`, `BestWordsOfFuzzy`

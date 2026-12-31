@@ -101,9 +101,11 @@ public class JsonQueryMetricsTest extends SegmentsOfSSTablesTester
         assertThat(ids("{\"filter\": {\"kind\": 7}}")).isEmpty();
         assertCounted(before, 1, 0, 0);
 
-        for (String histogram : new String[]{ "QueryLatency", "RowsFetched", "RowsReturned", "SSTableIndexesHit" })
+        for (String histogram : new String[]{ "QueryLatency", "RowsFetched", "RowsReturned", "SearchSteps", "SSTableIndexesHit" })
             assertThat(getMBeanAttribute(objectName(histogram, KEYSPACE, currentTable(), index, "PerQuery"), "Count")).as(histogram).isEqualTo(3L);
         assertThat(getMBeanAttribute(objectName("SSTableIndexesHit", KEYSPACE, currentTable(), index, "PerQuery"), "Max")).isEqualTo(2L);
+        // each row that was read is several steps
+        assertThat((Long) getMBeanAttribute(objectName("SearchSteps", KEYSPACE, currentTable(), index, "PerQuery"), "Max")).isGreaterThan(KIND);
     }
 
     /**
@@ -126,7 +128,7 @@ public class JsonQueryMetricsTest extends SegmentsOfSSTablesTester
                 assertThat(total("TotalQueriesCompleted")).as(as).isEqualTo(1);
                 assertThat(total("TotalRowsFetched")).as(as).isEqualTo(KIND);
                 assertThat(total("TotalRowsReturned")).as(as).isEqualTo(KIND);
-                for (String name : new String[]{ "SSTableIndexesHit", "RowsFetched", "RowsReturned", "QueryLatency" })
+                for (String name : new String[]{ "SSTableIndexesHit", "RowsFetched", "RowsReturned", "SearchSteps", "QueryLatency" })
                 {
                     ObjectName histogram = objectName(name, KEYSPACE, currentTable(), index, "PerQuery");
                     boolean isThere = histograms || latency && name.equals("QueryLatency");
