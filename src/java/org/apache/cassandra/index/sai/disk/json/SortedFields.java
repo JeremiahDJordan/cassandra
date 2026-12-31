@@ -30,13 +30,13 @@ import java.util.PriorityQueue;
 import javax.annotation.Nullable;
 
 import org.apache.cassandra.index.json.KeyColumns;
-import org.apache.cassandra.index.json.RowKey;
 import org.apache.cassandra.index.json.model.Encodings;
 import org.apache.cassandra.index.json.query.SortOrder;
 import org.apache.cassandra.index.json.text.SearchLimit;
 import org.apache.cassandra.index.json.text.SearchSteps;
 import org.apache.cassandra.index.sai.disk.PostingList;
 import org.apache.cassandra.io.util.FileUtils;
+import org.apache.cassandra.service.reads.sorted.RowKey;
 
 /**
  * The order within a segment or shard. Ranks can be compared within one segment only. The rows that leave

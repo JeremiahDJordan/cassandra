@@ -32,11 +32,11 @@ import com.google.common.hash.Hashing;
 import com.google.common.primitives.Longs;
 
 import org.apache.cassandra.db.TypeSizes;
-import org.apache.cassandra.index.json.CheckedInput;
 import org.apache.cassandra.index.json.pattern.Expansions.Expansion;
 import org.apache.cassandra.index.json.pattern.Words;
 import org.apache.cassandra.index.json.search.SearchTooExpensiveException;
 import org.apache.cassandra.io.IVersionedSerializer;
+import org.apache.cassandra.io.util.CheckedInput;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.io.util.Prefetches;

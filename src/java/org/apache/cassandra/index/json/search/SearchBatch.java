@@ -29,13 +29,13 @@ import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.ReadResponse;
 import org.apache.cassandra.db.TypeSizes;
 import org.apache.cassandra.index.json.AbstractJsonIndex;
-import org.apache.cassandra.index.json.CheckedInput;
-import org.apache.cassandra.index.json.RowKey;
-import org.apache.cassandra.index.json.SortedPlace;
 import org.apache.cassandra.index.json.query.SortOrder;
 import org.apache.cassandra.io.IVersionedSerializer;
+import org.apache.cassandra.io.util.CheckedInput;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
+import org.apache.cassandra.service.reads.sorted.RowKey;
+import org.apache.cassandra.service.reads.sorted.SortedPlace;
 import org.apache.cassandra.utils.ByteArrayUtil;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
@@ -47,8 +47,6 @@ public final class SearchBatch
 {
     public static final IVersionedSerializer<SearchBatch> serializer = new Serializer();
 
-    /** The values of a clustering have at most 64 KB together, and twice as many bytes in this form if all are escaped. */
-    private static final int MAX_CLUSTERING_BYTES = 4 * FBUtilities.MAX_UNSIGNED_SHORT;
     /** Of a string, with the byte of its type. */
     private static final int MAX_SORT_KEY_BYTES = SortOrder.MAX_FIELDS * (2 * (1 + AbstractJsonIndex.SORT_KEY_BYTES) + 2);
 
@@ -94,23 +92,6 @@ public final class SearchBatch
         this.usedSteps = usedSteps;
     }
 
-    static void writePlace(SortedPlace place, DataOutputPlus out) throws IOException
-    {
-        ByteArrayUtil.writeWithVIntLength(place.sortKey, out);
-        writeKey(place.key, out);
-    }
-
-    static SortedPlace readPlace(DataInputPlus in) throws IOException
-    {
-        byte[] sortKey = CheckedInput.readBytes(in, MAX_SORT_KEY_BYTES);
-        return new SortedPlace(sortKey, readKey(in));
-    }
-
-    static long sizeOfPlace(SortedPlace place)
-    {
-        return ByteArrayUtil.serializedSizeWithVIntLength(place.sortKey) + sizeOfKey(place.key);
-    }
-
     /**
      * For a paging state. Writes the clustering values so they can be checked by their types when the state comes back.
      */
@@ -145,25 +126,9 @@ public final class SearchBatch
         return new SortedPlace(sortKey, values.length == 0 ? RowKey.of(partitionKey) : RowKey.of(partitionKey, Clustering.make(values), comparator));
     }
 
-    static void writeKey(RowKey key, DataOutputPlus out) throws IOException
-    {
-        ByteBufferUtil.writeWithVIntLength(key.partitionKey.getKey(), out);
-        ByteBufferUtil.writeWithVIntLength(key.clusteringBytes(), out);
-    }
-
-    static RowKey readKey(DataInputPlus in) throws IOException
-    {
-        return RowKey.ofBytes(readPartitionKey(in), CheckedInput.readBytes(in, MAX_CLUSTERING_BYTES));
-    }
-
     private static DecoratedKey readPartitionKey(DataInputPlus in) throws IOException
     {
         return DatabaseDescriptor.getPartitioner().decorateKey(ByteBuffer.wrap(CheckedInput.readBytes(in, FBUtilities.MAX_UNSIGNED_SHORT)));
-    }
-
-    static long sizeOfKey(RowKey key)
-    {
-        return ByteBufferUtil.serializedSizeWithVIntLength(key.partitionKey.getKey()) + ByteBufferUtil.serializedSizeWithVIntLength(key.clusteringBytes());
     }
 
     private static final class Serializer implements IVersionedSerializer<SearchBatch>
@@ -174,7 +139,7 @@ public final class SearchBatch
             out.writeUnsignedVInt32(batch.hits.size());
             for (Hit hit : batch.hits)
             {
-                writePlace(hit.place, out);
+                hit.place.serialize(out);
                 ByteBufferUtil.writeWithVIntLength(hit.digest == null ? ByteBufferUtil.EMPTY_BYTE_BUFFER : hit.digest, out);
                 if (hit.digest != null)
                     out.writeBoolean(hit.row != null);
@@ -192,7 +157,7 @@ public final class SearchBatch
             List<Hit> hits = new ArrayList<>();
             for (int i = 0; i < count; i++)
             {
-                SortedPlace place = readPlace(in);
+                SortedPlace place = SortedPlace.deserialize(in);
                 byte[] digest = CheckedInput.readBytes(in, FBUtilities.MAX_UNSIGNED_SHORT);
                 ReadResponse row = digest.length == 0 || in.readBoolean() ? ReadResponse.serializer.deserialize(in, version) : null;
                 hits.add(new Hit(place, digest.length == 0 ? null : ByteBuffer.wrap(digest), row));
@@ -205,7 +170,7 @@ public final class SearchBatch
         {
             long size = TypeSizes.sizeofUnsignedVInt(batch.hits.size()) + TypeSizes.sizeof(batch.isLast) + TypeSizes.sizeofUnsignedVInt(batch.usedSteps);
             for (Hit hit : batch.hits)
-                size += sizeOfPlace(hit.place) + (hit.digest == null ? TypeSizes.sizeofUnsignedVInt(0) : ByteBufferUtil.serializedSizeWithVIntLength(hit.digest) + TypeSizes.BOOL_SIZE)
+                size += hit.place.serializedSize() + (hit.digest == null ? TypeSizes.sizeofUnsignedVInt(0) : ByteBufferUtil.serializedSizeWithVIntLength(hit.digest) + TypeSizes.BOOL_SIZE)
                         + (hit.row == null ? 0 : ReadResponse.serializer.serializedSize(hit.row, version));
             return size;
         }

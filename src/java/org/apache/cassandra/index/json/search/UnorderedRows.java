@@ -46,8 +46,8 @@ import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.index.json.RowDocument;
-import org.apache.cassandra.index.json.RowKey;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.service.reads.sorted.RowKey;
 import org.apache.cassandra.utils.btree.BTreeSet;
 
 import static org.apache.cassandra.utils.MonotonicClock.Global.approxTime;

@@ -53,7 +53,6 @@ import org.apache.cassandra.index.json.FilteredKeys;
 import org.apache.cassandra.index.json.JsonCQLTester;
 import org.apache.cassandra.index.json.JsonExpression;
 import org.apache.cassandra.index.json.ReferenceExample;
-import org.apache.cassandra.index.json.RowKey;
 import org.apache.cassandra.index.json.SortedEntries;
 import org.apache.cassandra.index.json.matcher.JsonMatcher;
 import org.apache.cassandra.index.json.matcher.MatchedDocument;
@@ -63,6 +62,7 @@ import org.apache.cassandra.index.json.query.Filter;
 import org.apache.cassandra.index.json.query.Operator;
 import org.apache.cassandra.index.json.text.RankedText;
 import org.apache.cassandra.index.json.text.TextDocument;
+import org.apache.cassandra.service.reads.sorted.RowKey;
 import org.apache.cassandra.utils.ByteBufferUtil;
 
 import static org.assertj.core.api.Assertions.assertThat;

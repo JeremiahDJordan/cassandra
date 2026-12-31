@@ -57,9 +57,7 @@ import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.exceptions.ReadFailureException;
 import org.apache.cassandra.index.json.JsonCQLTester;
 import org.apache.cassandra.index.json.JsonTableModel;
-import org.apache.cassandra.index.json.RowKey;
 import org.apache.cassandra.index.json.ScanningJsonIndex;
-import org.apache.cassandra.index.json.SortedPlace;
 import org.apache.cassandra.index.json.text.RankedText;
 import org.apache.cassandra.index.json.text.TextPaths;
 import org.apache.cassandra.index.json.text.TextQuery;
@@ -73,6 +71,8 @@ import org.apache.cassandra.service.QueryInfoTracker;
 import org.apache.cassandra.service.QueryInfoTrackerTest;
 import org.apache.cassandra.service.StorageProxy;
 import org.apache.cassandra.service.pager.PagingState;
+import org.apache.cassandra.service.reads.sorted.RowKey;
+import org.apache.cassandra.service.reads.sorted.SortedPlace;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.transport.ProtocolVersion;
 import org.apache.cassandra.utils.ByteBufferUtil;
@@ -182,7 +182,7 @@ public class SortedQueryPagerTest extends JsonCQLTester
             try (DataOutputBuffer out = new DataOutputBuffer())
             {
                 out.write(pager.state().partitionKey.duplicate().limit(SortedQueryPager.STATE_HEADER_BYTES));
-                SearchBatch.writePlace(new SortedPlace(broken, key), out);
+                new SortedPlace(broken, key).serialize(out);
                 PagingState changed = withHash(pager, out.toByteArray());
                 assertThatThrownBy(() -> new SortedQueryPager(command, changed)).isInstanceOf(InvalidRequestException.class).hasMessageContaining("paging state");
             }
@@ -488,13 +488,13 @@ public class SortedQueryPagerTest extends JsonCQLTester
     {
         PagingState state = pager.state();
         ByteBuffer weights = state.partitionKey.duplicate();
-        SortedPlace ofState = SearchBatch.readPlace(new DataInputBuffer(tail(weights, last), true));
+        SortedPlace ofState = SortedPlace.deserialize(new DataInputBuffer(tail(weights, last), true));
         assertThat(ofState.key).isEqualTo(RowKey.of(last));
-        weights.limit(weights.limit() - (int) SearchBatch.sizeOfPlace(ofState));
+        weights.limit(weights.limit() - (int) ofState.serializedSize());
         try (DataOutputBuffer out = new DataOutputBuffer())
         {
             out.write(weights.duplicate());
-            SearchBatch.writePlace(place, out);
+            place.serialize(out);
             return withHash(pager, out.toByteArray());
         }
     }
@@ -510,7 +510,7 @@ public class SortedQueryPagerTest extends JsonCQLTester
     private static ByteBuffer tail(ByteBuffer state, DecoratedKey key)
     {
         ByteBuffer tail = state.duplicate();
-        tail.position(tail.limit() - (int) SearchBatch.sizeOfPlace(new SortedPlace(new byte[Float.BYTES], RowKey.of(key))));
+        tail.position(tail.limit() - (int) new SortedPlace(new byte[Float.BYTES], RowKey.of(key)).serializedSize());
         return tail;
     }
 
@@ -545,7 +545,7 @@ public class SortedQueryPagerTest extends JsonCQLTester
             try (DataOutputBuffer out = new DataOutputBuffer())
             {
                 out.write(byName.state().partitionKey.duplicate().limit(SortedQueryPager.STATE_HEADER_BYTES));
-                SearchBatch.writePlace(new SortedPlace(new byte[]{ 1 }, RowKey.of(sorted.metadata().partitioner.decorateKey(ByteBuffer.allocate(keyBytes)))), out);
+                new SortedPlace(new byte[]{ 1 }, RowKey.of(sorted.metadata().partitioner.decorateKey(ByteBuffer.allocate(keyBytes)))).serialize(out);
                 state = out.toByteArray();
             }
             // more than 36 KB is no state, whatever is in it

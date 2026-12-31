@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-package org.apache.cassandra.index.json;
+package org.apache.cassandra.service.reads.sorted;
 
 import java.io.Closeable;
 import java.io.IOException;
@@ -22,6 +22,7 @@ import java.util.Arrays;
 import java.util.List;
 import javax.annotation.Nullable;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ClusteringComparator;
 import org.apache.cassandra.db.ClusteringPrefix;
@@ -33,7 +34,11 @@ import org.apache.cassandra.db.filter.ClusteringIndexNamesFilter;
 import org.apache.cassandra.db.filter.ClusteringIndexSliceFilter;
 import org.apache.cassandra.db.marshal.ByteBufferAccessor;
 import org.apache.cassandra.dht.AbstractBounds;
+import org.apache.cassandra.io.util.CheckedInput;
+import org.apache.cassandra.io.util.DataInputPlus;
+import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.btree.BTreeSet;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.bytecomparable.ByteSourceInverse;
@@ -67,6 +72,8 @@ public final class RowKey implements Comparable<RowKey>
 
     private static final ByteComparable.Version VERSION = ByteComparable.Version.OSS50;
     private static final byte[] NO_CLUSTERING = new byte[0];
+    /** The values of a clustering have at most 64 KB together, and twice as many bytes in this form if all are escaped. */
+    private static final int MAX_CLUSTERING_BYTES = 4 * FBUtilities.MAX_UNSIGNED_SHORT;
 
     public final DecoratedKey partitionKey;
     /** In its byte-comparable form, of no bytes in a table without clustering columns. */
@@ -136,6 +143,23 @@ public final class RowKey implements Comparable<RowKey>
     {
         return comparator.size() == 0 ? new ClusteringIndexSliceFilter(Slices.ALL, false)
                                       : new ClusteringIndexNamesFilter(BTreeSet.of(comparator, clustering(comparator)), false);
+    }
+
+    public void serialize(DataOutputPlus out) throws IOException
+    {
+        ByteBufferUtil.writeWithVIntLength(partitionKey.getKey(), out);
+        ByteBufferUtil.writeWithVIntLength(clusteringBytes(), out);
+    }
+
+    public static RowKey deserialize(DataInputPlus in) throws IOException
+    {
+        ByteBuffer partitionKey = ByteBuffer.wrap(CheckedInput.readBytes(in, FBUtilities.MAX_UNSIGNED_SHORT));
+        return ofBytes(DatabaseDescriptor.getPartitioner().decorateKey(partitionKey), CheckedInput.readBytes(in, MAX_CLUSTERING_BYTES));
+    }
+
+    public long serializedSize()
+    {
+        return ByteBufferUtil.serializedSizeWithVIntLength(partitionKey.getKey()) + ByteBufferUtil.serializedSizeWithVIntLength(clusteringBytes());
     }
 
     /** The range of the key among sorted, disjoint ranges, or -1 if none has it. */
