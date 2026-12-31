@@ -125,7 +125,7 @@ public final class StatisticsRequest
         if (question == Question.EXACT_COUNT)
             return NodeSearches.read(() -> exactCount(coordinator, createdAtNanos, expiresAtNanos));
         PageLimit work = PageLimit.ofStatistics(expiresAtNanos, usedSteps);
-        MonitoredSearch monitored = new MonitoredSearch(command::name, question.name().toLowerCase(Locale.ROOT), false, work, coordinator, createdAtNanos);
+        MonitoredSearch monitored = new MonitoredSearch(command::name, question.name().toLowerCase(Locale.ROOT), countRows || question == Question.FILTERED_ROWS, work, coordinator, createdAtNanos);
         Future<ReplicaAnswer<StatisticsAnswer>> answer = NodeSearches.instance.submitRanked(coordinator, page, work, 1, mayRefuse, () -> ReplicaAnswer.of(() -> answer(work, coordinator), command.isTrackingWarnings(),
                                                                                                                                                         new StatisticsAnswer(usedSteps, 0, null, null)));
         answer.addListener(monitored::end);
@@ -171,6 +171,11 @@ public final class StatisticsRequest
                             e.report();
                             return new StatisticsAnswer(work.usedSteps(), StatisticsAnswer.FILTER_TOO_EXPENSIVE, ofAll, null);
                         }
+                        finally
+                        {
+                            // for the log of slow queries
+                            work.countRowsRead((int) filter.rowsRead());
+                        }
                     });
                 }
                 return new StatisticsAnswer(work.usedSteps(), StatisticsAnswer.NOT_COUNTED, ofAll, null);
@@ -185,13 +190,19 @@ public final class StatisticsRequest
     private long count(AbstractJsonIndex index, JsonExpression expression, @Nullable List<AbstractBounds<PartitionPosition>> named, PageLimit work)
     {
         List<AbstractBounds<PartitionPosition>> ranges = named == null ? Collections.singletonList(command.dataRange().keyRange()) : named;
-        try (RowKey.Source keys = NamedKeys.filteredKeys(index, command, expression, ranges, work))
+        // it reads the rows that the filter names
+        try (CountedRows counted = work.countIn(new CountedRows(ReplicaSearch.localRead(command, ranges), work));
+             RowKey.Source keys = NamedKeys.filteredKeys(index, command, expression, ranges, work))
         {
             return NarrowSearch.countRows(keys);
         }
         catch (IOException e)
         {
             throw new FSReadError("Failed to read index " + index.getIndexMetadata().name, e);
+        }
+        finally
+        {
+            index.onRowsFetched(work.rowsRead());
         }
     }
 

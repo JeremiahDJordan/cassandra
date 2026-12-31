@@ -342,11 +342,11 @@ final class NarrowSearch
                 return null;
             if (++read[0] > MAX_READ_ROWS)
                 throw new SearchTooExpensiveException("A search has many more rows to read than were counted for it");
-            work.readRows(1);
+            work.spend(SearchSteps.ROW_READ);
             asked.add(key);
             return ReplicaSearch.readByKey(command, key);
         };
-        try (RowReads.Rows rows = RowReads.instance.rows(command.metadata().id, source, ReplicaSearch::read, work::isOver))
+        try (RowReads.Rows rows = RowReads.instance.rows(command.metadata().id, source, work::read, work::isOver))
         {
             for (ImmutableBTreePartition partition = rows.next(MAX_READ_ROWS); partition != null; partition = rows.next(MAX_READ_ROWS))
             {

@@ -146,7 +146,6 @@ final class JsonScoredEntries extends BatchedEntries
     {
         if (!JsonIndexView.isIn(ranges, key.partitionKey))
             return;
-        work.readRows(1);
         ImmutableBTreePartition partition = read(key);
         Row current = row(partition, key);
         RowDocument document = current == null ? null : documents.documentOf(key.partitionKey, current);
@@ -156,7 +155,7 @@ final class JsonScoredEntries extends BatchedEntries
         // a newer document may have come after the view was taken, so nothing else finds the row
         if (!hasDocument)
             return;
-        // an expiring document counts, as it does for all entries
+        // a document that has expired since the query began counts, as it does for all entries
         SortedPlace place = expression.place(key, current, 0, work);
         if (place != null && (after == null || order.compare(place, after) > 0))
             all.add(new Found(place, source, row, timestamp));

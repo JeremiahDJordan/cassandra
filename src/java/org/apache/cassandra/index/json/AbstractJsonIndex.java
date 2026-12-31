@@ -747,6 +747,13 @@ public abstract class AbstractJsonIndex implements Index
     {
     }
 
+    /**
+     * Called for the rows that a request before a search has read from the table.
+     */
+    public void onRowsFetched(long rows)
+    {
+    }
+
     @Override
     public AbstractType<?> customExpressionValueType()
     {

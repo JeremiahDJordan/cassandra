@@ -23,6 +23,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
 
@@ -30,6 +31,8 @@ import org.apache.cassandra.concurrent.Stage;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ReadCommand;
+import org.apache.cassandra.db.SinglePartitionReadCommand;
+import org.apache.cassandra.db.partitions.ImmutableBTreePartition;
 import org.apache.cassandra.index.json.text.SearchLimit;
 import org.apache.cassandra.index.json.text.SearchSteps;
 import org.apache.cassandra.index.sai.utils.AbortedOperationException;
@@ -86,6 +89,9 @@ public final class PageLimit implements SearchLimit
     private final AtomicLong stepsOnCounts = new AtomicLong();
     private final AtomicLong stepsInIndex = new AtomicLong();
     private final AtomicLong rowsRead = new AtomicLong();
+    /** Set before other threads read rows for the search. */
+    @Nullable
+    private CountedRows countedRows;
     private volatile long rowsFound;
     /** The most that a view for the request has. */
     private final AtomicInteger sstables = new AtomicInteger();
@@ -263,6 +269,21 @@ public final class PageLimit implements SearchLimit
     public void countRowsRead(int rows)
     {
         rowsRead.addAndGet(rows);
+    }
+
+    /**
+     * @param rows reads all that the search asks for from now on
+     */
+    CountedRows countIn(CountedRows rows)
+    {
+        countedRows = rows;
+        return rows;
+    }
+
+    @Override
+    public ImmutableBTreePartition read(SinglePartitionReadCommand read)
+    {
+        return countedRows == null ? SearchLimit.super.read(read) : countedRows.read(read);
     }
 
     void countRowsFound(int rows)

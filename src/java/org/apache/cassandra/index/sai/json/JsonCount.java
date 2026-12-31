@@ -510,12 +510,11 @@ final class JsonCount extends StorageAttachedIndexQueryPlan.IndexCount
             {
                 if (!keys.hasNext())
                     return null;
-                work.readRows(1);
-                read++;
+                work.spend(SearchSteps.ROW_READ);
                 return new Entry(keys.next(), null);
             }
         };
-        try (PartitionIterator partitions = UnfilteredPartitionIterators.filter(command.countAsRead(rows), command.nowInSec()))
+        try (PartitionIterator partitions = UnfilteredPartitionIterators.filter(command.countAsRead(rows, merged -> command.withoutPurgeableTombstones(merged, group.cfs, controller)), command.nowInSec()))
         {
             while (partitions.hasNext())
             {
@@ -528,6 +527,11 @@ final class JsonCount extends StorageAttachedIndexQueryPlan.IndexCount
                     }
                 }
             }
+        }
+        finally
+        {
+            read += rows.rowsRead();
+            work.countRowsRead(rows.rowsRead());
         }
         return found;
     }

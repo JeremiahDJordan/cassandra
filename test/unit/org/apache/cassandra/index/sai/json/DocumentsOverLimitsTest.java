@@ -27,6 +27,7 @@ import org.junit.Test;
 
 import com.datastax.driver.core.exceptions.ReadFailureException;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.DataRange;
 import org.apache.cassandra.db.RowUpdateBuilder;
@@ -263,15 +264,25 @@ public class DocumentsOverLimitsTest extends JsonSAITester
         writeUnchecked("green", "{\"title\": \"green\", \"long\": \"" + "a".repeat(4_200_000) + "\"}");
         writeUnchecked("red20", "{\"title\": \"red\"}");
         writeUnchecked("blue", "{\"title\": \"blue\", \"many\": [1" + ",1".repeat(100_001) + "]}");
-        assertFoundByOwnWords("in memory");
-        flush();
-        assertFoundByOwnWords("on disk");
-        writeUnchecked("red20", "{\"title\": \"red\"}");
-        flush();
-        compact();
-        assertFoundByOwnWords("compacted");
-        getCurrentColumnFamilyStore().indexManager.rebuildIndexesBlocking(Set.of(index));
-        assertFoundByOwnWords("built again");
+        // a search reads such documents for their place and as hits, which is more than the tests let a read have
+        boolean areEnabled = DatabaseDescriptor.getReadThresholdsEnabled();
+        DatabaseDescriptor.setReadThresholdsEnabled(false);
+        try
+        {
+            assertFoundByOwnWords("in memory");
+            flush();
+            assertFoundByOwnWords("on disk");
+            writeUnchecked("red20", "{\"title\": \"red\"}");
+            flush();
+            compact();
+            assertFoundByOwnWords("compacted");
+            getCurrentColumnFamilyStore().indexManager.rebuildIndexesBlocking(Set.of(index));
+            assertFoundByOwnWords("built again");
+        }
+        finally
+        {
+            DatabaseDescriptor.setReadThresholdsEnabled(areEnabled);
+        }
     }
 
     private void assertFoundByOwnWords(String message)

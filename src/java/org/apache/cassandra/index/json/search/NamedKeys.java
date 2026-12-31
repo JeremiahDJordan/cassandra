@@ -28,6 +28,7 @@ import javax.annotation.Nullable;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
+import org.apache.cassandra.db.partitions.ImmutableBTreePartition;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.index.json.AbstractJsonIndex;
@@ -35,6 +36,7 @@ import org.apache.cassandra.index.json.FilteredKeys;
 import org.apache.cassandra.index.json.JsonExpression;
 import org.apache.cassandra.index.json.RowKey;
 import org.apache.cassandra.index.json.text.SearchLimit;
+import org.apache.cassandra.index.json.text.SearchSteps;
 
 /**
  * The keys that a filter names, whose rows are read, among those that an index finds for the rest of the filter. A statement has at most 64 KB, so it can't
@@ -123,8 +125,9 @@ final class NamedKeys implements RowKey.Source
 
     private boolean isMatch(RowKey key)
     {
-        work.readRows(1);
-        Row row = ReplicaSearch.read(ReplicaSearch.readByKey(command, key)).getRow(key.clustering(command.metadata().comparator));
+        work.spend(SearchSteps.ROW_READ);
+        ImmutableBTreePartition partition = work.read(ReplicaSearch.readByKey(command, key));
+        Row row = partition.getRow(key.clustering(command.metadata().comparator));
         return row != null && expression.isSatisfiedBy(key.partitionKey, row, command.nowInSec(), null, work);
     }
 
