@@ -364,6 +364,16 @@ public class DamagedSegmentsOfSSTablesTest extends SegmentsOfSSTablesTester
         {
             logger.detachAppender(log);
         }
-        waitForAssert(() -> assertThat(executeNet("SELECT id FROM %s WHERE expr(" + index + ", '" + search + "') LIMIT 10").all()).hasSize(10), 60, TimeUnit.SECONDS);
+        // the search fails until the segment is built again
+        waitForAssert(() -> {
+            try
+            {
+                assertThat(executeNet("SELECT id FROM %s WHERE expr(" + index + ", '" + search + "') LIMIT 10").all()).hasSize(10);
+            }
+            catch (DriverException e)
+            {
+                throw new AssertionError(e);
+            }
+        }, 60, TimeUnit.SECONDS);
     }
 }
