@@ -287,7 +287,7 @@ public class SortedJsonQueryTest extends SortedJsonQueryTester
     @Test
     public void testMoreDifferencesThanTheLimit()
     {
-        try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_MAX_READS_OF_DIFFERENCES, 1))
+        try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.SORTED_READS_MAX_READS_OF_DIFFERENCES, 1))
         {
             createTable(cluster, "NONE");
             List<String> expected = new ArrayList<>();

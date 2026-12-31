@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-package org.apache.cassandra.index.json.search;
+package org.apache.cassandra.service.reads.sorted;
 
 import java.util.Collections;
 import java.util.concurrent.TimeUnit;
@@ -35,7 +35,7 @@ public final class TooManyDifferencesException extends ReadFailureException
     private static final Logger logger = LoggerFactory.getLogger(TooManyDifferencesException.class);
     private static final NoSpamLogger noSpamLogger = NoSpamLogger.getLogger(logger, 1, TimeUnit.MINUTES);
 
-    TooManyDifferencesException(ConsistencyLevel consistency, int blockFor, String range, int maxReads)
+    public TooManyDifferencesException(ConsistencyLevel consistency, int blockFor, String range, int maxReads)
     {
         super("The replicas of the token range " + range + " differ in too many rows for a sorted query: a page may read " + maxReads +
               " of them by key. Repair the table",
@@ -45,8 +45,8 @@ public final class TooManyDifferencesException extends ReadFailureException
     /**
      * To be called when this is the answer to the client, whose driver can replace the text. An operator sees one in a minute.
      */
-    void report(TableMetadata table)
+    public void report(TableMetadata table)
     {
-        noSpamLogger.warn("Refused a query on the JSON index of {}: {}", table, getMessage());
+        noSpamLogger.warn("Refused a sorted query on {}: {}", table, getMessage());
     }
 }
