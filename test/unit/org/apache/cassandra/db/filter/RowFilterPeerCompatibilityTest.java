@@ -16,11 +16,13 @@
 
 package org.apache.cassandra.db.filter;
 
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 
 import org.junit.After;
 import org.junit.Test;
@@ -37,12 +39,15 @@ import org.apache.cassandra.db.ReadQuery;
 import org.apache.cassandra.db.SinglePartitionReadQuery;
 import org.apache.cassandra.exceptions.IncompatibleMessagingVersionException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.gms.FakePeer;
 import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataOutputBuffer;
+import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.Verb;
+import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.FBUtilities;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -58,6 +63,14 @@ public class RowFilterPeerCompatibilityTest extends SAITester
 {
     private static final int APACHE_50 = MessagingService.VERSION_50;
 
+    // query -> the DataStax-only feature it uses
+    private static final String[][] ANALYZED_TERM_QUERIES = {
+        { "SELECT * FROM %s WHERE body TOKEN_LIKE 'Sh_e'", "The TOKEN_LIKE operator" },
+        { "SELECT * FROM %s WHERE NORMALIZED(name) >= 'A' AND NORMALIZED(name) < 'M'", "A range restriction on NORMALIZED" },
+        { "SELECT * FROM %s ORDER BY NORMALIZED(name) DESC LIMIT 5", "ORDER BY NORMALIZED" },
+        { "SELECT * FROM %s ORDER BY NORMALIZED(name) NULLS LAST LIMIT 5", "ORDER BY NORMALIZED" },
+    };
+
     private boolean previousNonStrict;
 
     @After
@@ -67,10 +80,81 @@ public class RowFilterPeerCompatibilityTest extends SAITester
     }
 
     @Test
+    public void testBM25Options() throws Exception
+    {
+        previousNonStrict = DatabaseDescriptor.getSAINonStrictReplicaFilteringEnabled();
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, body text)");
+        createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+
+        String query = "SELECT k FROM %s ORDER BY body BM25 OF 'red green blue' LIMIT 5";
+        RowFilter defaults = rowFilter(query);
+        RowFilter and = rowFilter(query + " WITH bm25_options = {'operator': 'AND'}");
+        String disjunction = query + " WITH bm25_options = {'minimum_should_match': '75%%'}";
+        RowFilter or = rowFilter(disjunction);
+        int ds23 = MessagingService.VERSION_DS_23;
+        for (int version : new int[]{ MessagingService.VERSION_DS_22, ds23, MessagingService.VERSION_DS_30 })
+        {
+            assertThat(serialize(and, version)).isEqualTo(serialize(defaults, version));
+            if (version != ds23)
+                assertThatThrownBy(() -> serialize(or, version)).isInstanceOf(IncompatibleMessagingVersionException.class)
+                                                               .hasMessageContaining("A BM25 search with the operator OR or a minimum_should_match needs DS 23");
+        }
+
+        assertReadRequestSize(disjunction, ds23);
+        byte[] bytes = serialize(or, ds23);
+        assertThat(RowFilter.serializer.serializedSize(or, ds23)).isEqualTo(bytes.length);
+        try (DataInputBuffer in = new DataInputBuffer(bytes))
+        {
+            RowFilter copy = RowFilter.serializer.deserialize(in, ds23, currentTableMetadata(), or.needsReconciliation());
+            assertThat(in.available()).isZero();
+            assertThat(copy.bm25Options).isEqualTo(or.bm25Options);
+            assertThat(copy.bm25Options.minimumShouldMatch(3)).isEqualTo(2);
+            assertThat(copy.bm25Options.minimumShouldMatch(4)).isEqualTo(3);
+            assertThat(serialize(copy, ds23)).isEqualTo(bytes);
+        }
+    }
+
+    @Test
+    public void testSortedPaging() throws Exception
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, v int)");
+        createIndex("CREATE INDEX ON %s(v) USING 'sai'");
+        RowFilter base = rowFilter("SELECT k FROM %s ORDER BY v DESC LIMIT 7");
+        BM25Options or = BM25Options.fromMap(Collections.singletonMap("operator", "OR"));
+        assertThat(serialize(base, MessagingService.VERSION_DS_23)[0]).isEqualTo((byte) 0);
+        assertThat(serialize(base.withBM25Options(or), MessagingService.VERSION_DS_23)[0]).isEqualTo((byte) 2);
+        for (byte[] cursor : new byte[][]{ new byte[0], new byte[]{ 1, 2, 3, 4 }, new byte[65536] })
+        {
+            assertSortedPaging(base, cursor, 1);
+            assertSortedPaging(base.withBM25Options(or), cursor, 3);
+        }
+    }
+
+    private void assertSortedPaging(RowFilter base, byte[] cursor, int flags) throws Exception
+    {
+        RowFilter filter = base.withOrderingCursor(ByteBuffer.wrap(cursor));
+        int version = MessagingService.VERSION_DS_23;
+        byte[] bytes = serialize(filter, version);
+        assertThat(bytes[0]).isEqualTo((byte) flags);
+        assertThat(RowFilter.serializer.serializedSize(filter, version)).isEqualTo(bytes.length);
+        try (DataInputBuffer in = new DataInputBuffer(bytes))
+        {
+            RowFilter copy = RowFilter.serializer.deserialize(in, version, currentTableMetadata(), false);
+            assertThat(copy.orderingCursor).isEqualTo(filter.orderingCursor);
+            assertThat(copy.bm25Options).isEqualTo(base.bm25Options);
+            assertThat(copy.expressions()).isEqualTo(base.expressions());
+            assertThat(in.available()).isZero();
+        }
+
+        for (int old : new int[]{ MessagingService.VERSION_DS_22, MessagingService.VERSION_DS_30 })
+            assertThatThrownBy(() -> serialize(filter, old)).isInstanceOf(IncompatibleMessagingVersionException.class);
+    }
+
+    @Test
     public void testFilters() throws Throwable
     {
         createTable("CREATE TABLE %s (k int, c int, n int, t text, a text, b text, u text, " +
-                    "m map<text, int>, s set<int>, vec vector<float, 2>, PRIMARY KEY (k, c))");
+                    "m map<text, int>, s set<int>, vec vector<float, 2>, loc 'PointType', PRIMARY KEY (k, c))");
         createIndex("CREATE CUSTOM INDEX ON %s(n) USING 'StorageAttachedIndex'");
         createIndex("CREATE CUSTOM INDEX ON %s(t) USING 'StorageAttachedIndex'");
         createIndex("CREATE CUSTOM INDEX ON %s(a) USING 'StorageAttachedIndex' WITH OPTIONS = {'case_sensitive': 'false'}");
@@ -86,6 +170,11 @@ public class RowFilterPeerCompatibilityTest extends SAITester
         Map<String, String> queries = new LinkedHashMap<>();
         queries.put("SELECT * FROM %s WHERE n = 1", null);
         queries.put("SELECT * FROM %s WHERE n > 1 AND n <= 5", null);
+        queries.put("SELECT * FROM %s WHERE n BETWEEN 1 AND 5", null);
+        queries.put("SELECT * FROM %s WHERE t REGEX 'ab.*'", "The REGEX operator");
+        queries.put("SELECT * FROM %s WHERE b TOKEN_REGEX 'ab.*'", "The TOKEN_REGEX operator");
+        queries.put("SELECT * FROM %s WHERE t FUZZY 'abc'~1", "The FUZZY operator");
+        queries.put("SELECT * FROM %s WHERE b TOKEN_FUZZY 'abc'~1", "The TOKEN_FUZZY operator");
         queries.put("SELECT * FROM %s WHERE n IN (1, 2)", null);
         queries.put("SELECT * FROM %s WHERE n NOT IN (1, 2)", null); // sent as != expressions
         queries.put("SELECT * FROM %s WHERE n != 1", null);
@@ -120,6 +209,16 @@ public class RowFilterPeerCompatibilityTest extends SAITester
         queries.put("SELECT * FROM %s WHERE n = 1 OR n = 2", "The OR operator");
         queries.put("SELECT * FROM %s ORDER BY n LIMIT 1", "ORDER BY on a non-clustering column");
         queries.put("SELECT * FROM %s WHERE GEO_DISTANCE(vec, [1, 1]) < 1000", "GEO_DISTANCE");
+        queries.put("SELECT * FROM %s WHERE n IS NULL", "IS NULL");
+        queries.put("SELECT * FROM %s WHERE n IS NOT NULL", "IS NOT NULL");
+        queries.put("SELECT * FROM %s WHERE NOT (b : 'x')", "NOT (column : term)");
+        queries.put("SELECT * FROM %s WHERE t NOT LIKE 'abc%%'", "The NOT LIKE operator");
+        queries.put("SELECT * FROM %s WHERE NOT (t FUZZY 'abc'~1)", "The NOT FUZZY operator");
+        queries.put("SELECT * FROM %s WHERE NOT (b TOKEN_REGEX 'ab.*')", "The NOT TOKEN_REGEX operator");
+        queries.put("SELECT * FROM %s WHERE NOT (b TOKEN_FUZZY 'abc'~1)", "The NOT TOKEN_FUZZY operator");
+        queries.put("SELECT * FROM %s WHERE GEO_DISTANCE(loc, 'POINT(1 1)') < 1000 ALLOW FILTERING", "GEO_DISTANCE");
+        queries.put("SELECT * FROM %s WHERE GEO_WITHIN_BOX(loc, 'POINT(1 1)', 'POINT(2 2)') ALLOW FILTERING", "GEO_WITHIN_BOX");
+        queries.put("SELECT * FROM %s WHERE NOT (GEO_DISTANCE(loc, 'POINT(1 1)') < 1000) ALLOW FILTERING", "NOT GEO_DISTANCE");
 
         // check every query before failing, to report all of them
         List<String> failures = new ArrayList<>();
@@ -254,6 +353,67 @@ public class RowFilterPeerCompatibilityTest extends SAITester
         assertThat(failures).isEmpty();
     }
 
+    @Test
+    public void testAnalyzedTermOperators() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, body text, name text)");
+        createIndex("CREATE INDEX ON %s(body) USING 'sai' WITH OPTIONS = {'index_analyzer':'standard'}");
+        createIndex("CREATE INDEX ON %s(name) USING 'sai' WITH OPTIONS = {'case_sensitive':'false'}");
+
+        for (String[] query : ANALYZED_TERM_QUERIES)
+        {
+            RowFilter filter = rowFilter(query[0]);
+            assertThat(filter.dataStaxOnlyFeature()).isEqualTo(query[1]);
+            assertThatThrownBy(() -> serialize(filter, APACHE_50))
+                .isInstanceOf(IncompatibleMessagingVersionException.class)
+                .hasMessageContaining(String.format(RowFilter.DATASTAX_ONLY_FEATURE_ERROR, query[1]));
+            byte[] bytes = serialize(filter, MessagingService.VERSION_DS_23);
+            try (DataInputBuffer in = new DataInputBuffer(bytes))
+            {
+                RowFilter copy = RowFilter.serializer.deserialize(in, MessagingService.VERSION_DS_23, currentTableMetadata(), filter.needsReconciliation());
+                assertThat(copy.expressions()).isEqualTo(filter.expressions());
+                for (int i = 0; i < filter.expressions().size(); i++)
+                    assertThat(copy.expressions().get(i).analyzer().queriedTokens()).isEqualTo(filter.expressions().get(i).analyzer().queriedTokens());
+            }
+        }
+    }
+
+    @Test
+    public void testAnalyzedTermOperatorsWithPeers() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, body text, name text)");
+        createIndex("CREATE INDEX ON %s(body) USING 'sai' WITH OPTIONS = {'index_analyzer':'standard'}");
+        createIndex("CREATE INDEX ON %s(name) USING 'sai' WITH OPTIONS = {'case_sensitive':'false'}");
+
+        InetAddressAndPort peer = InetAddressAndPort.getByName("127.0.0.8");
+        StorageService.instance.getTokenMetadata().updateHostId(UUID.randomUUID(), peer);
+        StorageService.instance.getTokenMetadata().updateNormalToken(DatabaseDescriptor.getPartitioner().getRandomToken(), peer);
+        try
+        {
+            for (String[] query : ANALYZED_TERM_QUERIES)
+            {
+                MessagingService.instance().versions.set(peer, APACHE_50);
+                assertThatThrownBy(() -> rowFilter(query[0]))
+                    .isInstanceOf(InvalidRequestException.class)
+                    .hasMessage(String.format(RowFilter.DATASTAX_ONLY_FEATURE_ERROR, query[1]));
+                for (int version : new int[]{ MessagingService.VERSION_DS_22, MessagingService.VERSION_DS_30 })
+                {
+                    MessagingService.instance().versions.set(peer, version);
+                    assertThatThrownBy(() -> rowFilter(query[0]))
+                        .isInstanceOf(InvalidRequestException.class)
+                        .hasMessageContaining(query[1] + " is not supported while the query can contact nodes on a messaging version without it");
+                }
+                MessagingService.instance().versions.set(peer, MessagingService.VERSION_DS_23);
+                assertThat(rowFilter(query[0]).isEmpty()).isFalse();
+            }
+        }
+        finally
+        {
+            StorageService.instance.getTokenMetadata().removeEndpoint(peer);
+            MessagingService.instance().versions.reset(peer);
+        }
+    }
+
     /**
      * LIKE isn't sent to nodes below DS 22, which may evaluate it with other semantics, unless
      * new_feature_peer_version_check is none. Computing the size of the filter doesn't fail.
@@ -289,6 +449,119 @@ public class RowFilterPeerCompatibilityTest extends SAITester
                     serialize(filter, version);
                 }
             }
+        }
+        finally
+        {
+            DatabaseDescriptor.setNewFeaturePeerVersionCheck(check);
+        }
+    }
+
+    /**
+     * The restrictions and orderings that need DS 23 are only sent to nodes on that version, which read them back, unless
+     * new_feature_peer_version_check is none.
+     */
+    @Test
+    public void testDataStax23Features() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, n int, b text, name text, attrs map<text, text>, s set<int>, m map<text, text>, t text)");
+        createIndex("CREATE INDEX ON %s(t) USING 'sai'");
+        createIndex("CREATE INDEX ON %s(ENTRIES(attrs)) USING 'sai' WITH OPTIONS = {'index_analyzer': 'standard'}");
+        createIndex("CREATE INDEX ON %s(s) USING 'sai'");
+        createIndex("CREATE INDEX ON %s(VALUES(m)) USING 'sai'");
+        createIndex("CREATE INDEX ON %s(KEYS(m)) USING 'sai'");
+        createIndex("CREATE CUSTOM INDEX ON %s(name) USING 'StorageAttachedIndex' WITH OPTIONS = {'case_sensitive': 'false'}");
+        createIndex("CREATE CUSTOM INDEX ON %s(n) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(b) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+
+        Map<String, String> queries = new LinkedHashMap<>();
+        queries.put("SELECT * FROM %s WHERE n IS NULL", "IS NULL");
+        queries.put("SELECT * FROM %s WHERE n = 1 OR (n > 2 AND n IS NOT NULL)", "IS NOT NULL");
+        queries.put("SELECT * FROM %s WHERE NOT (b : 'x')", "NOT (column : term)");
+        queries.put("SELECT * FROM %s ORDER BY n NULLS FIRST LIMIT 1", "ORDER BY with NULLS FIRST");
+        queries.put("SELECT * FROM %s ORDER BY n DESC NULLS LAST LIMIT 1", "ORDER BY with NULLS LAST");
+        queries.put("SELECT * FROM %s WHERE b TOKEN_LIKE 'x%%'", "The TOKEN_LIKE operator");
+        queries.put("SELECT * FROM %s WHERE NORMALIZED(name) >= 'a'", "A range restriction on NORMALIZED");
+        queries.put("SELECT * FROM %s ORDER BY NORMALIZED(name) LIMIT 1", "ORDER BY NORMALIZED");
+        queries.put("SELECT * FROM %s WHERE attrs['color'] : 'Dark Red'", "The : operator on a map entry");
+        queries.put("SELECT * FROM %s WHERE attrs['color'] != 'Dark Red' ALLOW FILTERING", "The != operator on a map entry");
+        queries.put("SELECT * FROM %s WHERE m CONTAINS LIKE 'a_b%%'", "The CONTAINS LIKE operator");
+        queries.put("SELECT * FROM %s WHERE m CONTAINS KEY LIKE 'a%%'", "The CONTAINS KEY LIKE operator");
+        queries.put("SELECT * FROM %s WHERE t RLIKE 'ab.*'", "The REGEX operator");
+        queries.put("SELECT * FROM %s WHERE b TOKEN_REGEX 'ab.*'", "The TOKEN_REGEX operator");
+        queries.put("SELECT * FROM %s WHERE b TOKEN_RLIKE 'ab.*'", "The TOKEN_REGEX operator");
+        queries.put("SELECT * FROM %s WHERE t FUZZY 'abc'~0", "The FUZZY operator");
+        queries.put("SELECT * FROM %s WHERE n = 1 OR b TOKEN_FUZZY 'ABC'~1", "The TOKEN_FUZZY operator");
+        queries.put("SELECT * FROM %s WHERE b TOKEN_FUZZY 'ABC'~1", "The TOKEN_FUZZY operator");
+        for (String pattern : new String[]{ "ab%%", "%%ab", "%%ab%%", "ab", "a_b!%%' ESCAPE '!" })
+            queries.put("SELECT * FROM %s WHERE t NOT LIKE '" + pattern + "'", "The NOT LIKE operator");
+        queries.put("SELECT * FROM %s WHERE NOT (b TOKEN_LIKE '_%%')", "The NOT TOKEN_LIKE operator");
+        queries.put("SELECT * FROM %s WHERE NOT (b TOKEN_REGEX 'ab.*')", "The NOT TOKEN_REGEX operator");
+        queries.put("SELECT * FROM %s WHERE NOT (b TOKEN_RLIKE 'ab.*')", "The NOT TOKEN_REGEX operator");
+        queries.put("SELECT * FROM %s WHERE NOT (b TOKEN_FUZZY 'ABC'~1)", "The NOT TOKEN_FUZZY operator");
+        queries.put("SELECT * FROM %s WHERE NOT (t REGEX 'ab.*')", "The NOT REGEX operator");
+        queries.put("SELECT * FROM %s WHERE NOT (t FUZZY 'abc'~0)", "The NOT FUZZY operator");
+        queries.put("SELECT * FROM %s WHERE n = 1 OR NOT (b TOKEN_FUZZY 'ABC'~1)", "The NOT TOKEN_FUZZY operator");
+        for (String query : new String[]{ "SELECT * FROM %s WHERE k = 1 OR n = 2 ALLOW FILTERING",
+                                          "SELECT * FROM %s WHERE n = 2 OR (k = 1 AND n = 3) ALLOW FILTERING",
+                                          "SELECT * FROM %s WHERE n = 2 AND (k > 1 OR n = 3) ALLOW FILTERING" })
+            queries.put(query, "A partition key restriction under OR");
+        for (String operator : new String[]{ "<", "<=", ">", ">=" })
+        {
+            queries.put("SELECT * FROM %s WHERE s CONTAINS " + operator + " 1", "The CONTAINS " + operator + " operator");
+            queries.put("SELECT * FROM %s WHERE m CONTAINS KEY " + operator + " 'a'", "The CONTAINS KEY " + operator + " operator");
+        }
+        queries.put("SELECT * FROM %s ORDER BY n, b DESC LIMIT 1", "ORDER BY on several columns");
+        queries.put("SELECT * FROM %s WHERE n > 1 AND b : 'x' ORDER BY n DESC NULLS LAST, b NULLS FIRST, k LIMIT 1", "ORDER BY on several columns");
+
+        Config.NewFeaturePeerVersionCheck check = DatabaseDescriptor.getNewFeaturePeerVersionCheck();
+        try
+        {
+            for (Map.Entry<String, String> entry : queries.entrySet())
+            {
+                String query = entry.getKey();
+                RowFilter filter = rowFilter(query);
+                assertReadRequestSize(query, MessagingService.VERSION_DS_23);
+                try (DataInputBuffer in = new DataInputBuffer(serialize(filter, MessagingService.VERSION_DS_23)))
+                {
+                    RowFilter deserialized = RowFilter.serializer.deserialize(in, MessagingService.VERSION_DS_23,
+                                                                              currentTableMetadata(), filter.needsReconciliation());
+                    assertThat(deserialized.expressions()).as(query).isEqualTo(filter.expressions());
+                    assertThat(deserialized.toString()).as(query).isEqualTo(filter.toString());
+                    assertThat(deserialized.requiresIndex()).as(query).isEqualTo(filter.requiresIndex());
+                }
+
+                try (FakePeer peer = new FakePeer("127.0.0.2"))
+                {
+                    DatabaseDescriptor.setNewFeaturePeerVersionCheck(Config.NewFeaturePeerVersionCheck.messaging);
+                    StorageService.instance.getTokenMetadata().updateNormalToken(DatabaseDescriptor.getPartitioner().getRandomToken(), peer.address);
+                    peer.messagingVersion(MessagingService.VERSION_DS_22);
+                    assertThatThrownBy(() -> rowFilter(query))
+                        .isInstanceOf(InvalidRequestException.class)
+                        .hasMessage(String.format(RowFilter.DATASTAX_23_FEATURE_ERROR, entry.getValue(), Collections.singleton(peer.address)));
+                    peer.messagingVersion(MessagingService.VERSION_DS_23);
+                    rowFilter(query);
+                }
+
+                for (int version : new int[]{ MessagingService.VERSION_DS_12, MessagingService.VERSION_DS_20,
+                                              MessagingService.VERSION_DS_22, MessagingService.VERSION_DS_30 })
+                {
+                    DatabaseDescriptor.setNewFeaturePeerVersionCheck(Config.NewFeaturePeerVersionCheck.messaging);
+                    RowFilter.serializer.serializedSize(filter, version);
+                    assertThatThrownBy(() -> serialize(filter, version))
+                        .as(query + " for " + version)
+                        .isInstanceOf(IncompatibleMessagingVersionException.class)
+                        .hasMessage("Cannot serialize a row filter for messaging version " + version +
+                                    ": " + entry.getValue() + " needs DS 23");
+
+                    DatabaseDescriptor.setNewFeaturePeerVersionCheck(Config.NewFeaturePeerVersionCheck.none);
+                    serialize(filter, version);
+                }
+            }
+
+            // a != on a map without an analyzed index compares the values as the nodes on DS 22 do
+            DatabaseDescriptor.setNewFeaturePeerVersionCheck(Config.NewFeaturePeerVersionCheck.messaging);
+            serialize(rowFilter("SELECT * FROM %s WHERE m['a'] != 'b' ALLOW FILTERING"), MessagingService.VERSION_DS_22);
+            serialize(rowFilter("SELECT * FROM %s WHERE k > 1 AND (n = 1 OR n = 2) ALLOW FILTERING"), MessagingService.VERSION_DS_22);
         }
         finally
         {

@@ -67,6 +67,7 @@ import org.apache.cassandra.index.sai.disk.v10.V10SegmentSources;
 import org.apache.cassandra.index.sai.disk.v10.V10TermsMerge;
 import org.apache.cassandra.index.sai.disk.vector.CassandraOnHeapGraph;
 import org.apache.cassandra.index.sai.disk.vector.CompactionGraph;
+import org.apache.cassandra.index.sai.geo.GeoBoxes;
 import org.apache.cassandra.index.sai.metrics.IndexMetrics;
 import org.apache.cassandra.index.sai.utils.NamedMemoryLimiter;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
@@ -773,7 +774,7 @@ public abstract class SegmentBuilder
         }
         else
         {
-            List<ByteBuffer> terms = List.of(rawTerm);
+            List<ByteBuffer> terms = TypeUtil.isLineOrPolygon(type) ? GeoBoxes.split(rawTerm) : List.of(rawTerm);
             totalSize += add(terms, key, sstableRowId);
             totalTermCount += terms.size();
             if (indexMetrics != null)

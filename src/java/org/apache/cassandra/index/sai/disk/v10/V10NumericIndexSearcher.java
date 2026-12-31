@@ -17,11 +17,14 @@
 package org.apache.cassandra.index.sai.disk.v10;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.lang.invoke.MethodHandles;
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
+import java.util.function.LongPredicate;
 
 import com.google.common.base.MoreObjects;
 import io.netty.util.concurrent.FastThreadLocal;
@@ -37,12 +40,17 @@ import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.SSTableContext;
 import org.apache.cassandra.index.sai.disk.PostingList;
+import org.apache.cassandra.index.sai.disk.PrimaryKeyMap;
 import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
 import org.apache.cassandra.index.sai.disk.v1.IndexSearcher;
 import org.apache.cassandra.index.sai.disk.v1.KDTreeIndexSearcher;
 import org.apache.cassandra.index.sai.disk.v1.PerIndexFiles;
 import org.apache.cassandra.index.sai.disk.v1.SegmentMetadata;
 import org.apache.cassandra.index.sai.disk.v10.dict.V10DictionaryReader;
+import org.apache.cassandra.index.sai.disk.v10.dict.V10SegmentMeta;
+import org.apache.cassandra.index.sai.geo.GeoCover;
+import org.apache.cassandra.index.sai.geo.GeoKeyRanges;
+import org.apache.cassandra.index.sai.geo.GeoPredicate;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
 import org.apache.cassandra.index.sai.metrics.MulticastQueryEventListeners;
 import org.apache.cassandra.index.sai.metrics.QueryEventListener;
@@ -53,6 +61,8 @@ import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithSortKey;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.tracing.Tracing;
+import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.Clock;
 import org.apache.cassandra.utils.CloseableIterator;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
@@ -73,6 +83,9 @@ public final class V10NumericIndexSearcher extends IndexSearcher implements V10C
             return new byte[32];
         }
     };
+
+    // small key ranges are counted for an estimate as long as their blocks don't have more bytes together
+    private static final int MAX_COUNTED_BYTES = 16 * V10DictionaryReader.BlockPositions.SMALL_KEY_RANGE_BYTES;
 
     private final SSTableReader sstable;
     private final V10DictionaryReader reader;
@@ -149,6 +162,9 @@ public final class V10NumericIndexSearcher extends IndexSearcher implements V10C
         if (logger.isTraceEnabled())
             logger.trace(indexContext.logMessage("Searching JA numeric segment on expression '{}'..."), exp);
 
+        if (exp.getOp() == Expression.Op.GEO)
+            return searchPlaces(exp.getGeoPredicate(), keyRange, context);
+
         if (!exp.getOp().isEqualityOrRange())
             throw new IllegalArgumentException(indexContext.logMessage("Unsupported expression during index query: " + exp));
 
@@ -189,6 +205,127 @@ public final class V10NumericIndexSearcher extends IndexSearcher implements V10C
         return result;
     }
 
+    private PostingList searchPlaces(GeoPredicate predicate, AbstractBounds<PartitionPosition> keyRange, QueryContext context) throws IOException
+    {
+        checkTermsWidth();
+        QueryEventListener.BKDIndexEventListener listener = MulticastQueryEventListeners.of(context, perColumnEventListener);
+        listener.onSegmentHit();
+        long startNanos = Clock.Global.nanoTime();
+
+        GeoKeyRanges ranges = keyRanges(predicate, context);
+        Tracing.trace("Reading {} key ranges of a segment of the geo index {} with {} places",
+                      ranges.size(), indexContext.getIndexName(), reader.meta().postingCount);
+        PostingList result = reader.numericRangesMatch(ranges, edgeTest(predicate), context, new SegmentRows(keyRange), listener);
+        listener.onIntersectionComplete(Clock.Global.nanoTime() - startNanos, TimeUnit.NANOSECONDS);
+        return result;
+    }
+
+    private GeoKeyRanges keyRanges(GeoPredicate predicate, QueryContext context) throws IOException
+    {
+        if (TypeUtil.isLineOrPolygon(indexContext.getValidator()))
+            return predicate.boxes();
+
+        try (V10DictionaryReader.BlockPositions positions = reader.new BlockPositions(context))
+        {
+            return GeoCover.of(predicate, places(positions, context));
+        }
+        catch (UncheckedIOException e)
+        {
+            throw e.getCause();
+        }
+    }
+
+    /**
+     * @return the test for the keys of ranges that aren't inside
+     */
+    private LongPredicate edgeTest(GeoPredicate predicate)
+    {
+        return TypeUtil.isLineOrPolygon(indexContext.getValidator()) ? number -> true : predicate::mayMatch;
+    }
+
+    private static GeoCover.Keys places(V10DictionaryReader.BlockPositions positions, QueryContext context)
+    {
+        return new GeoCover.Keys()
+        {
+            @Override
+            public boolean[] areSmall(long[] first, long[] last)
+            {
+                return positions.areSmall(first, last);
+            }
+
+            @Override
+            public void checkpoint()
+            {
+                context.checkpoint();
+            }
+        };
+    }
+
+    /**
+     * Estimates the rows matching a geo predicate by the size of the leaf blocks of its key ranges. The rows of small
+     * ranges are counted, up to a number of bytes, as a single key can have any number of rows. Those of further small
+     * ranges come from the histogram, which knows the keys with the most rows.
+     */
+    public long estimatePlaces(GeoPredicate predicate)
+    {
+        V10SegmentMeta meta = reader.meta();
+        double bytesPerRow = (double) (meta.blocksEnd - meta.blocksStart) / meta.postingCount;
+        boolean isLineOrPolygon = TypeUtil.isLineOrPolygon(indexContext.getValidator());
+        // each box of a line or polygon that is inside the search finds its row
+        double entriesPerRow = isLineOrPolygon ? Math.max(1, (double) meta.postingCount / metadata.numRows) : 1;
+        QueryContext context = new QueryContext();
+        GeoKeyRanges inside = new GeoKeyRanges();
+        GeoKeyRanges others = new GeoKeyRanges();
+        double rows = 0;
+        try (V10DictionaryReader.BlockPositions positions = reader.new BlockPositions(context))
+        {
+            GeoKeyRanges ranges = isLineOrPolygon
+                                  ? predicate.boxes()
+                                  : GeoCover.forEstimate(predicate, places(positions, context));
+            long[] firstBlocks = positions.of(ranges.first());
+            long[] lastBlocks = positions.of(ranges.last());
+            long countedBytes = 0;
+            long lastCounted = -1;
+            for (int range = 0; range < ranges.size(); range++)
+            {
+                long bytes = lastBlocks[range] - firstBlocks[range];
+                // several small ranges can be in one block
+                long moreBytes = firstBlocks[range] == lastCounted ? bytes : bytes + V10DictionaryReader.BlockPositions.SMALL_KEY_RANGE_BYTES;
+                if (bytes <= V10DictionaryReader.BlockPositions.SMALL_KEY_RANGE_BYTES && countedBytes + moreBytes <= MAX_COUNTED_BYTES)
+                {
+                    countedBytes += moreBytes;
+                    lastCounted = lastBlocks[range];
+                    (isLineOrPolygon && ranges.isInside(range) ? inside : others).add(ranges.first(range), ranges.last(range), ranges.isInside(range));
+                }
+                else
+                {
+                    double entries = bytes > V10DictionaryReader.BlockPositions.SMALL_KEY_RANGE_BYTES || metadata.termsDistribution == null
+                                     ? bytes / bytesPerRow
+                                     : metadata.termsDistribution.estimateNumRowsInRange(term(ranges.first(range)), true, term(ranges.last(range)), true);
+                    rows += entries / (ranges.isInside(range) ? entriesPerRow : 1);
+                }
+            }
+            if (others.size() > 0)
+                rows += reader.numericRangesCount(others, edgeTest(predicate), context);
+            if (inside.size() > 0)
+                rows += reader.numericRangesCount(inside, edgeTest(predicate), context) / entriesPerRow;
+        }
+        catch (IOException e)
+        {
+            throw new UncheckedIOException(e);
+        }
+        finally
+        {
+            context.closePrefetches();
+        }
+        return Math.min(isLineOrPolygon ? metadata.numRows : meta.postingCount, Math.round(rows));
+    }
+
+    private ByteComparable term(long key)
+    {
+        return metadata.version.onDiskFormat().encodeForTrie(ByteBufferUtil.bytes(key), indexContext.getValidator());
+    }
+
     private PostingList exactMatch(byte[] key, QueryEventListener.BKDIndexEventListener listener) throws IOException
     {
         PostingList postings = reader.exactMatch(key, 0, fixedValueLength, false, listener.postingListEventListener());
@@ -218,6 +355,9 @@ public final class V10NumericIndexSearcher extends IndexSearcher implements V10C
     public CloseableIterator<PrimaryKeyWithSortKey> orderBy(Orderer orderer, Expression slice, AbstractBounds<PartitionPosition> keyRange, QueryContext queryContext, int limit) throws IOException
     {
         checkTermsWidth();
+        if (orderer.isGeo())
+            return nearestPlaces(orderer, slice, keyRange, queryContext, limit);
+
         byte[] lower = null;
         boolean lowerInc = true;
         byte[] upper = null;
@@ -234,7 +374,38 @@ public final class V10NumericIndexSearcher extends IndexSearcher implements V10C
     }
 
     /**
-     * Orders candidate rows by scalar value without reading their table cells when walking the
+     * Orders the rows of the key range by distance. Reads the places of all of them if they are so few, such as those of
+     * a partition, that this is cheaper than looking for them in the index.
+     */
+    private CloseableIterator<PrimaryKeyWithSortKey> nearestPlaces(Orderer orderer, Expression slice, AbstractBounds<PartitionPosition> keyRange, QueryContext context, int limit) throws IOException
+    {
+        SegmentRows rows = new SegmentRows(keyRange);
+        int count = rows.lastRow() - rows.firstRow() + 1;
+        if (count <= 0)
+            return CloseableIterator.emptyIterator();
+
+        if (count <= rows.lastSegmentRow() && !isNearestCheaper(count, limit))
+        {
+            // the keys are read while the map is open
+            try (PrimaryKeyMap primaryKeyMap = primaryKeyMapFactory.newPerSSTablePrimaryKeyMap())
+            {
+                List<PrimaryKey> keys = new ArrayList<>(count);
+                for (int row = rows.firstRow(); row <= rows.lastRow(); row++)
+                {
+                    context.checkpointPeriodically(row - rows.firstRow());
+                    PrimaryKey key = primaryKeyMap.primaryKeyFromRowId(metadata.segmentRowIdOffset + row);
+                    if (!key.isStaticRow())
+                        keys.add(key);
+                }
+                return super.orderResultsBy(sstable, context, keys, orderer, limit);
+            }
+        }
+        GeoPredicate predicate = slice == null ? null : slice.getGeoPredicate();
+        return toMetaSortedIterator(reader.nearest(orderer.geoOrder(), predicate, null, rows, context), context);
+    }
+
+    /**
+     * Orders candidate rows by distance or scalar value without reading their table cells when walking the
      * segment index with a matching-row bitset is cheaper.
      */
     @Override
@@ -244,14 +415,22 @@ public final class V10NumericIndexSearcher extends IndexSearcher implements V10C
             return CloseableIterator.emptyIterator();
 
         checkTermsWidth();
-        if (!isOrderedWalkCheaper(keys.size(), limit))
+        if (!orderer.isGeo() && !isOrderedWalkCheaper(keys.size(), limit))
             return super.orderResultsBy(sstable, context, keys, orderer, limit);
 
-        SegmentCandidates candidates = SegmentCandidates.of(keys, primaryKeyMapFactory, metadata, context, rows -> isOrderedWalkCheaper(rows, limit));
+        SegmentCandidates candidates = SegmentCandidates.of(keys, primaryKeyMapFactory, metadata, context, orderer.isGeo() ? null : rows -> isOrderedWalkCheaper(rows, limit));
         if (candidates == null)
             return super.orderResultsBy(sstable, context, keys, orderer, limit);
         if (candidates.keys.isEmpty())
             return CloseableIterator.emptyIterator();
+
+        if (orderer.isGeo())
+        {
+            if (!isNearestCheaper(candidates.keys.size(), limit))
+                return super.orderResultsBy(sstable, context, candidates.keys, orderer, limit);
+
+            return toMetaSortedIterator(reader.nearest(orderer.geoOrder(), null, candidates.toBitSet(), new SegmentRows(null), context), context);
+        }
 
         if (!isOrderedWalkCheaper(candidates.keys.size(), limit))
             return super.orderResultsBy(sstable, context, candidates.keys, orderer, limit);
@@ -265,6 +444,11 @@ public final class V10NumericIndexSearcher extends IndexSearcher implements V10C
                                              resumeRow(orderer),
                                              candidates,
                                              remainingKeys -> super.orderResultsBy(sstable, context, remainingKeys, orderer, limit));
+    }
+
+    private boolean isNearestCheaper(int rows, int limit)
+    {
+        return Plan.CostCoefficients.geoWalkCost(rows, limit, reader.meta().postingCount) < Plan.CostCoefficients.geoReadCost(rows);
     }
 
     private boolean isOrderedWalkCheaper(int rows, int limit)

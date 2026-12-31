@@ -84,6 +84,9 @@ import org.apache.cassandra.index.sai.disk.v1.IndexWriterConfig;
 import org.apache.cassandra.index.sai.disk.vector.CassandraOnHeapGraph;
 import org.apache.cassandra.index.sai.disk.vector.VectorMemtableIndex;
 import org.apache.cassandra.index.sai.disk.vector.VectorValidation;
+import org.apache.cassandra.index.sai.geo.GeoShape;
+import org.apache.cassandra.index.sai.geo.GeoText;
+import org.apache.cassandra.index.sai.geo.GeoUtils;
 import org.apache.cassandra.index.sai.iterators.KeyRangeAntiJoinIterator;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
 import org.apache.cassandra.index.sai.iterators.KeyRangeUnionIterator;
@@ -148,6 +151,12 @@ public class IndexContext implements ComponentsContext
     private static final int INITIAL_LITERAL_PREFIX_BYTES = literalPrefixBytes();
     // The largest term RAMStringIndexer's BytesRefHash holds; larger ones would fail flushes and compactions.
     public static final long MAX_ON_DISK_TERM_SIZE = ByteBlockPool.BYTE_BLOCK_SIZE - 2;
+    private static final String INVALID_PLACE_MESSAGE =
+    "Cannot write a point to column %s, which has the storage-attached index %s, with a longitude that isn't between -180 " +
+    "and 180 degrees or a latitude that isn't between -90 and 90: got longitude %s and latitude %s";
+    private static final String INVALID_SHAPE_MESSAGE =
+    "Cannot write a line or polygon to column %s, which has the storage-attached index %s, with a longitude that isn't " +
+    "between -180 and 180 degrees or a latitude that isn't between -90 and 90";
 
     private static final String TERM_OVERSIZE_LOG_MESSAGE =
     "Can't add term of column {} to index for key: {}, term size {} max allowed size {}.";
@@ -191,6 +200,8 @@ public class IndexContext implements ComponentsContext
     private final ColumnMetadata column;
     private final IndexTarget.Type indexType;
     private final AbstractType<?> validator;
+    /** Whether the column is a text and the {@link #validator} is the type of its places, see {@link GeoText}. */
+    private final boolean hasPlacesAsText;
     private final ColumnFamilyStore cfs;
 
     // Config can be null if the column context is "fake" (i.e. created for a filtering expression).
@@ -242,7 +253,8 @@ public class IndexContext implements ComponentsContext
         this.indexType = indexType;
         this.config = config;
         this.viewManager = new IndexViewManager(this);
-        this.validator = TypeUtil.cellValueType(column, indexType);
+        this.hasPlacesAsText = config != null && GeoText.hasPlaces(config.options);
+        this.validator = config == null ? TypeUtil.cellValueType(column, indexType) : TypeUtil.indexedType(column, indexType, config.options);
         this.cfs = cfs;
 
         String columnName = column.name.toString();
@@ -865,6 +877,10 @@ public class IndexContext implements ComponentsContext
      */
     public boolean validateMaxTermSize(DecoratedKey key, ByteBuffer term, Version version)
     {
+        // these terms are always small, but can come together
+        if (TypeUtil.isLineOrPolygon(getValidator()))
+            return true;
+
         long maxTermSize = maxTermSize();
         if (!fitsMaxTermSize(term, maxTermSize, version))
         {
@@ -1514,8 +1530,18 @@ public class IndexContext implements ComponentsContext
     @Nullable
     public ByteBuffer sortKey(@Nullable Cell<?> cell)
     {
-        ByteBuffer value = cell == null ? null : cell.buffer();
+        ByteBuffer value = cell == null ? null : indexedValue(cell.buffer());
         return value == null || !TypeUtil.indexesValue(value, validator) ? null : sortKey(value);
+    }
+
+    /**
+     * @param value of the column
+     * @return the value of the {@link #validator} that is indexed for it, or {@code null} for a text that isn't a place
+     */
+    @Nullable
+    public ByteBuffer indexedValue(ByteBuffer value)
+    {
+        return hasPlacesAsText ? GeoText.toPoint(value) : value;
     }
 
     /** The term used to order a live cell or compare it to a key read from the index. */
@@ -1543,6 +1569,12 @@ public class IndexContext implements ComponentsContext
     {
         if (op.isNegatedPattern())
             return !column.isPrimaryKeyColumn() && supports(op.withoutNegation());
+
+        // Geometric types are indexed by numbers that only the geo functions can use
+        if (op == Operator.GEO_ORDER)
+            return TypeUtil.isPoint(validator) && column.isRegular();
+        if (TypeUtil.isGeo(validator) || op == Operator.GEO)
+            return TypeUtil.isGeo(validator) && op == Operator.GEO;
 
         if (op.isTokenPattern())
             return isAnalyzed && TypeUtil.isUTF8OrAscii(column.type) && !column.isPrimaryKeyColumn();
@@ -1655,7 +1687,7 @@ public class IndexContext implements ComponentsContext
                     return null;
             case REGULAR:
                 Cell cell = row.getCell(column);
-                return cell == null || !cell.isLive(nowInSecs) ? null : cell.buffer();
+                return cell == null || !cell.isLive(nowInSecs) ? null : indexedValue(cell.buffer());
 
             default:
                 return null;
@@ -1803,8 +1835,10 @@ public class IndexContext implements ComponentsContext
     {
         validateIndexableMapEntries(row);
 
-        // Validate the size of the inserted term
-        if (validateMaxTermSize == null)
+        // Validate the size of the inserted term. Those of a line or polygon have 8 bytes, however large it is.
+        if (TypeUtil.isLineOrPolygon(getValidator()))
+            validateShape(key, row);
+        else if (validateMaxTermSize == null)
             guardTermSizeForRow(key, row, state);
         else if (validateMaxTermSize)
             validateMaxTermSizeForRow(key, row);
@@ -1816,6 +1850,22 @@ public class IndexContext implements ComponentsContext
             if (value != null)
                 VectorValidation.validateIndexable(value, vectorSimilarityFunction);
         }
+
+        if (TypeUtil.isPoint(getValidator()))
+        {
+            ByteBuffer value = getValueOf(key, row, FBUtilities.nowInSeconds());
+            if (value != null && value.hasRemaining() && !TypeUtil.indexesValue(value, getValidator()))
+                throw new InvalidRequestException(String.format(INVALID_PLACE_MESSAGE, getColumnName(), getIndexName(),
+                                                                GeoUtils.longitude(value), GeoUtils.latitude(value)));
+        }
+    }
+
+    private void validateShape(DecoratedKey key, Row row)
+    {
+        ByteBuffer value = getValueOf(key, row, FBUtilities.nowInSeconds());
+        // an empty one is only left out of the index
+        if (value != null && value.hasRemaining() && !GeoShape.parse(value).isValid())
+            throw new InvalidRequestException(String.format(INVALID_SHAPE_MESSAGE, getColumnName(), getIndexName()));
     }
 
     public void validate(RowFilter rowFilter)

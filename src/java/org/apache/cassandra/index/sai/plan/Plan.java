@@ -1207,10 +1207,11 @@ abstract public class Plan
             if (predicate == null
                 || predicate.getOp() == Expression.Op.RANGE
                 || predicate.getOp() == Expression.Op.PREFIX
-                || predicate.getOp() == Expression.Op.AUTOMATON)
+                || predicate.getOp() == Expression.Op.AUTOMATON
+                || predicate.getOp() == Expression.Op.GEO)
             {
-                // prefix and pattern (automaton) predicates scan ranges of terms and merge their posting lists, like range
-                // predicates
+                // prefix, pattern (automaton) and geo predicates scan ranges of terms and merge their posting lists,
+                // like range predicates
                 skipCostFactor = RANGE_SCAN_SKIP_COST;
                 postingsCountFactor = RANGE_SCAN_SKIP_COST_POSTINGS_COUNT_FACTOR;
                 postingsCountExponent = RANGE_SCAN_SKIP_COST_POSTINGS_COUNT_EXPONENT;
@@ -1795,6 +1796,8 @@ abstract public class Plan
                 return estimateAnnSortCost();
             else if (ordering.isBM25())
                 return estimateBm25SortCost();
+            else if (ordering.isGeo())
+                return estimateGeoSortCost();
             else
                 return estimateGlobalSortCost();
         }
@@ -1844,9 +1847,23 @@ abstract public class Plan
             return new KeysIterationCost(expectedKeys, initCost, 0);
         }
 
+        /**
+         * The index walks from place to place until enough are of the rows of the source, without reading them, or reads
+         * the places of all the rows if that is cheaper (see V10NumericIndexSearcher#orderResultsBy).
+         */
+        private KeysIterationCost estimateGeoSortCost()
+        {
+            double keys = source.expectedKeys();
+            double walkCost = geoWalkCost(keys, access.expectedAccessCount(keys), factory.tableMetrics.rows);
+            double expectedKeys = access.expectedAccessCount(keys);
+            return new KeysIterationCost(expectedKeys,
+                                         source.fullCost() + min(walkCost, geoReadCost(keys)),
+                                         expectedKeys * SAI_KEY_COST);
+        }
+
         boolean exceedsFilterThenSortCap()
         {
-            if (ordering.isANN())
+            if (ordering.isANN() || ordering.isGeo())
                 return false;
             int maxKeys = factory.costEstimator.maxFilterThenSortKeys();
             if (maxKeys <= 0 || maxKeys == Integer.MAX_VALUE)
@@ -1969,6 +1986,7 @@ abstract public class Plan
                     IndexScan scan = (IndexScan) restriction;
                     if (scan.predicate != null
                         && (scan.predicate.getOp() == Expression.Op.RANGE
+                            || scan.predicate.getOp() == Expression.Op.GEO
                             || (scan.predicate.getOp() == Expression.Op.EQ && ordering.ordersEqualValues()))
                         && scan.getIndexName().equals(ordering.getIndexName()))
                         return scan;
@@ -2987,6 +3005,29 @@ abstract public class Plan
 
         /** Cost to load the neighbor list for a DiskANN node. Affected by cache hit rate */
         public final static double ANN_EDGELIST_COST = 20.0;
+
+        /** Cost to look up the row of a key in the index of an sstable, to order the rows of a filter by distance */
+        public final static double GEO_SORT_KEY_COST = 0.5;
+
+        /** Cost to look at one place of a geo index when ordering by distance */
+        public final static double GEO_PLACE_COST = 0.5;
+
+        /**
+         * Cost to look up the rows of the given keys in an index, and to walk from place to place until so many of them
+         * are found.
+         */
+        public static double geoWalkCost(double keys, double limit, double allRows)
+        {
+            return keys * GEO_SORT_KEY_COST + min(allRows, limit * allRows / max(1, keys)) * GEO_PLACE_COST;
+        }
+
+        /**
+         * Cost to read the places of so many rows.
+         */
+        public static double geoReadCost(double rows)
+        {
+            return orderedReadCost(rows);
+        }
 
         /** Cost to map a candidate key to a segment row ID for filtered format JA ordering. */
         public static final double ORDERED_SORT_KEY_COST = 2.0;

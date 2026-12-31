@@ -103,9 +103,10 @@ public class Operation
                 && e.getIndexValue().hasRemaining())
                 continue;
 
-            // filtered as it is (see FilterTree), without the CompositeType terms of an entries index, or with
-            // the analyzer of the = it negates for a !=
+            // filtered as it is (see FilterTree), without the CompositeType terms of an entries index, with the
+            // analyzer of the = it negates for a !=, or with the function of a place
             if ((e instanceof RowFilter.MapComparisonExpression && !controller.isIndexScanned(indexContext))
+                || e.operator().withoutNegation() == Operator.GEO
                 || (e.operator() == Operator.NEQ && e.analyzer() != null))
             {
                 perColumn.add(Expression.unindexed(indexContext, e));

@@ -29,6 +29,7 @@ import org.apache.cassandra.index.sai.disk.format.IndexComponents;
 import org.apache.cassandra.index.sai.disk.v1.IndexWriterConfig;
 import org.apache.cassandra.index.sai.disk.v1.SegmentMetadata;
 import org.apache.cassandra.index.sai.disk.v10.dict.V10DictionaryWriter;
+import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.schema.CompressionParams;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.bytecomparable.ByteSourceInverse;
@@ -66,7 +67,7 @@ public final class V10NumericIndexWriter implements Closeable
         this.encodingVersion = components.byteComparableVersionFor(IndexComponentType.TERMS_DATA);
         int minLeaves = writerConfig.getBkdPostingsMinLeaves();
         // The posting lists of groups of blocks make a search of a wide area no faster
-        int auxMinBlocks = (expectedDistinctCount >= 0L && expectedDistinctCount < minLeaves)
+        int auxMinBlocks = (expectedDistinctCount >= 0L && expectedDistinctCount < minLeaves) || TypeUtil.isGeo(components.context().getValidator())
                            ? Integer.MAX_VALUE
                            : minLeaves;
         this.dictionaryWriter = new V10DictionaryWriter(outputs,
