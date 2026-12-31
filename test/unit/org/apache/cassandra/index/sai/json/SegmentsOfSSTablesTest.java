@@ -654,6 +654,30 @@ public class SegmentsOfSSTablesTest extends SegmentsOfSSTablesTester
     }
 
     /**
+     * Only one search comes before the other replicas answer, and it ends at the first of the segments.
+     */
+    @Test
+    public void testStoppedBuildsOfTwoDamagedSegments() throws Throwable
+    {
+        withReplicas(() -> {
+            createTableWithSegments(2);
+            damageBlocks("Keys.db");
+            Injections.inject(Injections.newCustom("stop")
+                                        .add(InvokePointBuilder.newInvokePoint().onClass(JsonIndexBuilder.class).onMethod("build", "SSTableReader", "long"))
+                                        .add(ActionBuilder.newActionBuilder().actions().doThrow(IllegalStateException.class, Expression.quote("stopped")))
+                                        .build());
+            ColumnFamilyStore table = getCurrentColumnFamilyStore();
+            assertThat(table.indexManager.validateSSTableAttachedIndexes(table.getLiveSSTables(), false, true)).isFalse();
+            waitUntilNothingIsBuilt();
+            Injections.deleteAll();
+            assertThat(isQueryable()).isTrue();
+            assertThatThrownBy(this::sorted).isInstanceOf(DriverException.class);
+            waitForAssert(() -> assertThat(isQueryable()).isTrue(), 60, TimeUnit.SECONDS);
+            assertThat(sorted()).isEqualTo(expected());
+        });
+    }
+
+    /**
      * Nothing else would start the build.
      */
     @Test

@@ -1010,32 +1010,40 @@ final class SSTableSegments
 
     /**
      * Leaves the searches to the other replicas as long as an sstable of the table has a damaged segment. If this data center has no other one, those that don't need the
-     * sstable go on. Called with the lock.
-     *
-     * @return whether that has just begun
+     * sstable go on. No search comes any more that would start the builds of the damaged ones, so they begin here. Called with the lock.
      */
-    private boolean hide()
+    private void hide()
     {
         if (isClosed || isHidden || ConsistencyLevel.localQuorumForOurDc(cfs.keyspace.getReplicationStrategy()) == 1)
-            return false;
+            return;
         if (!JsonIndexGroup.buildsMissingSegments())
             cfs.indexManager.invalidateRunningBuilds(index);
         else if (!cfs.indexManager.isIndexQueryable(index))
             // it is being built, and if this sstable isn't in that build, the first search after it comes here again
-            return false;
+            return;
         isHidden = true;
         cfs.indexManager.makeIndexNonQueryable(index, Index.Status.BUILD_FAILED);
         logger.warn("The JSON index {} of {}.{} isn't queryable on this node until all of its SSTables have a sound segment again. Until then the other replicas answer its searches",
                     name, cfs.getKeyspaceName(), cfs.name);
-        return true;
+        if (!JsonIndexGroup.buildsMissingSegments())
+            return;
+        for (SSTableReader sstable : sstables())
+        {
+            if (damaged.contains(sstable.descriptor))
+                onDamage.accept(sstable);
+        }
     }
 
     /**
-     * Called with the lock when the segment of the sstable was found damaged, or still is. No search comes any more that would start its build.
+     * Called with the lock when the segment of the sstable was found damaged, or still is.
      */
     private void hideFor(SSTableReader sstable)
     {
-        if (isLive(sstable) && hide() && JsonIndexGroup.buildsMissingSegments())
+        if (!isLive(sstable))
+            return;
+        hide();
+        // it can be hidden for another one
+        if (isHidden && JsonIndexGroup.buildsMissingSegments())
             onDamage.accept(sstable);
     }
 
