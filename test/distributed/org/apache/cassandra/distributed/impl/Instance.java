@@ -115,6 +115,7 @@ import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.io.util.PathUtils;
+import org.apache.cassandra.io.util.Prefetches;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.metrics.CassandraMetricsRegistry;
 import org.apache.cassandra.metrics.Sampler;
@@ -997,6 +998,7 @@ public class Instance extends IsolatedExecutor implements IInvokableInstance
                                 () -> ActiveRepairService.instance().shutdownNowAndWait(1L, MINUTES),
                                 () -> AutoRepair.instance.shutdownBlocking(),
                                 () -> SnapshotManager.shutdownAndWait(1L, MINUTES),
+                                () -> Prefetches.shutdownAndWait(1L, MINUTES),
                                 () -> IndexStatusManager.instance.shutdownAndWait(1L, MINUTES)
             );
 

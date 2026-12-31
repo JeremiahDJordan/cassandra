@@ -50,6 +50,14 @@ public interface NativeLibraryWrapper
     long callGetpid() throws NativeError;
 
     /**
+     * @return how often the calling thread has given up its core by itself
+     */
+    default long callGetVoluntarySwitches() throws UnsatisfiedLinkError, NativeError
+    {
+        throw new UnsatisfiedLinkError();
+    }
+
+    /**
      * This is a checked exception because the correct handling of the error is almost
      * always to log it and move on, not to propagate it up the stack.
      */
