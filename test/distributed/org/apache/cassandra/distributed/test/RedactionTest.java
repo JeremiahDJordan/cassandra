@@ -410,7 +410,11 @@ public class RedactionTest extends TestBaseImpl
         assertReadSizeWarning("SELECT * FROM %s.%s WHERE k IN ('secret_k', 'secret_k2') AND c < 3",
                               "SELECT * FROM %s.%s WHERE k IN (?, ?) AND c < ?");
         assertReadSizeWarning("SELECT * FROM %s.%s WHERE v = '" + value + "' AND c < 3 ALLOW FILTERING",
-                              "SELECT * FROM %s.%s WHERE v = ?[>100B] AND "); // Due to CNDB-20431 the clustering filter is not printed
+                              "SELECT * FROM %s.%s WHERE c < ? AND v = ?[>100B]");
+        assertReadSizeWarning("SELECT * FROM %s.%s WHERE c < 3 ALLOW FILTERING",
+                              "SELECT * FROM %s.%s WHERE c < ?");
+        assertReadSizeWarning("SELECT * FROM %s.%s WHERE k = 'secret_k' AND c < 4 AND c != 2",
+                              "SELECT * FROM %s.%s WHERE k = ? AND c < ? AND c != ?");
 
         // the reads below return 10 rows (~5KiB), which is over the fail threshold
         assertReadSizeFailure("SELECT * FROM %s.%s WHERE k = 'secret_k'",

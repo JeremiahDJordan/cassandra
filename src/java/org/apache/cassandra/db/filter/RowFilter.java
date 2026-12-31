@@ -2906,8 +2906,10 @@ public class RowFilter
                     break;
                 case IN:
                 case NOT_IN:
-                    type = ListType.getInstance(type.freeze(), false);
-                    break;
+                    String list = ListType.getInstance(type.freeze(), false).toCQLString(value, redaction);
+                    if (!redaction.shouldRedact())
+                        list = '(' + list.substring(1, list.length() - 1) + ')';
+                    return String.format("%s %s %s", column.name.toCQLString(), operator, truncateValue(list));
                 case ORDER_BY_ASC:
                 case ORDER_BY_DESC:
                     // These don't have a value, so we return here to prevent an error calling type.getString(value)
@@ -2937,7 +2939,7 @@ public class RowFilter
             String term = type.getString(value);
             if (literal)
                 term = LikePatterns.escape(term);
-            String stringValue = String.format(pattern, term);
+            String stringValue = String.format(pattern, term.replace("'", "''"));
             String escape = term.indexOf(LikePatterns.ESCAPE) >= 0 ? " ESCAPE '" + LikePatterns.ESCAPE + '\'' : "";
             return String.format("%s LIKE %s%s", column.name.toCQLString(), truncateValue(stringValue), escape);
         }

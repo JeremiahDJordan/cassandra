@@ -111,6 +111,10 @@ public class PartitionRangeReadCommandCQLTest extends ReadCommandCQLTester<Parti
                           "SELECT * FROM %s WHERE c > 0 AND (c = 5 OR c = 7) ALLOW FILTERING",
                           "SELECT * FROM %s WHERE c > ? AND (c = ? OR c = ?) ALLOW FILTERING");
 
+        assertToCQLString("SELECT * FROM %s WHERE v IN (1, 2) ALLOW FILTERING",
+                          "SELECT * FROM %s WHERE v IN (1, 2) ALLOW FILTERING",
+                          "SELECT * FROM %s WHERE v IN ? ALLOW FILTERING");
+
         // test with token restrictions
         IPartitioner partitioner = DatabaseDescriptor.getPartitioner();
         String token = partitioner.getToken(Int32Type.instance.decompose(0)).toString();
@@ -147,6 +151,9 @@ public class PartitionRangeReadCommandCQLTest extends ReadCommandCQLTester<Parti
         assertToCQLString("SELECT * FROM %s WHERE c >= 5 AND c <= 5",
                           "SELECT * FROM %s WHERE c = 5 ALLOW FILTERING",
                           "SELECT * FROM %s WHERE c = ? ALLOW FILTERING");
+        assertToCQLString("SELECT * FROM %s WHERE c > 0 AND c != 5",
+                          "SELECT * FROM %s WHERE c > 0 AND c != 5 ALLOW FILTERING",
+                          "SELECT * FROM %s WHERE c > ? AND c != ? ALLOW FILTERING");
         assertToCQLString("SELECT * FROM %s ORDER BY n LIMIT 10",
                           "SELECT * FROM %s ORDER BY n ASC LIMIT 10 ALLOW FILTERING",
                           "SELECT * FROM %s ORDER BY n ASC LIMIT 10 ALLOW FILTERING");
@@ -195,6 +202,9 @@ public class PartitionRangeReadCommandCQLTest extends ReadCommandCQLTester<Parti
         createIndex("CREATE CUSTOM INDEX ON %s(v) USING '" + IndexWithLikeSupport.class.getName() + '\'');
         assertToCQLString("SELECT * FROM %s WHERE v LIKE 'abc'",
                           "SELECT * FROM %s WHERE v LIKE 'abc' ALLOW FILTERING",
+                          "SELECT * FROM %s WHERE v LIKE ? ALLOW FILTERING");
+        assertToCQLString("SELECT * FROM %s WHERE v LIKE 'a''b%%'",
+                          "SELECT * FROM %s WHERE v LIKE 'a''b%%' ALLOW FILTERING",
                           "SELECT * FROM %s WHERE v LIKE ? ALLOW FILTERING");
         assertToCQLString("SELECT * FROM %s WHERE v LIKE '%%abc'",
                           "SELECT * FROM %s WHERE v LIKE '%%abc' ALLOW FILTERING",

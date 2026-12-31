@@ -584,16 +584,22 @@ public abstract class Slices implements Iterable<Slice>
                 if (componentInfo.isEmpty())
                     break;
 
-                // For a given column, there is only 3 cases that CQL currently generates:
+                // For a given column, there is only 4 cases that CQL currently generates:
                 //   1) every slice are EQ with the same value, it's a simple '=' relation.
                 //   2) every slice are EQ but with different values, it's a IN relation.
                 //   3) every slice aren't EQ but have the same values, we have inequality relations.
+                //   4) consecutive slices leave out the single value between them, it's a '!=' or NOT IN relation, which
+                //      can be together with inequality relations.
+                // The last two can be multi-column relations on this column and those after it.
                 // Note that this doesn't cover everything that ReadCommand can express, but
                 // as it's all that CQL support for now, we'll ignore other cases (which would then
                 // display a bogus query but that's not the end of the world).
                 // TODO: we should improve this at some point.
                 ComponentOfSlice first = componentInfo.get(0);
-                if (first.isEQ())
+                boolean isEQ = true;
+                for (ComponentOfSlice component : componentInfo)
+                    isEQ &= component.isEQ();
+                if (isEQ)
                 {
                     if (needAnd)
                         sb.append(" AND ");
@@ -627,35 +633,80 @@ public abstract class Slices implements Iterable<Slice>
                     Operator operator;
 
                     // As said above, we assume (without checking) that this means all ComponentOfSlice for this column
-                    // are the same, so we only bother about the first.
+                    // are the same, so we only bother about the first and those that are separated from it by a value.
+                    ComponentOfSlice last = first;
+                    List<ClusteringBound<?>> excluded = new ArrayList<>();
+                    for (int j = 1; j < componentInfo.size() && last.isAdjacentTo(componentInfo.get(j)); j++)
+                    {
+                        excluded.add(last.slice.end());
+                        last = componentInfo.get(j);
+                    }
+
                     if (first.startValue != null)
                     {
                         if (needAnd)
                             sb.append(" AND ");
                         needAnd = true;
-                        sb.append(column.name.toCQLString());
                         if (isReversed)
                             operator = first.startInclusive ? Operator.LTE : Operator.LT;
                         else
                             operator = first.startInclusive ? Operator.GTE : Operator.GT;
-                        sb.append(' ').append(operator).append(' ')
-                          .append(column.type.toCQLString(first.startValue, redaction));
-                        rowFilter = rowFilter.withoutFirstLevelExpressions(column, operator, Collections.singleton(first.startValue));
+                        ClusteringBound<?> start = first.slice.start();
+                        appendColumns(sb, metadata, i, start.size());
+                        sb.append(' ').append(operator).append(' ');
+                        appendValues(sb, metadata, i, start, redaction);
+                        if (start.size() == i + 1)
+                            rowFilter = rowFilter.withoutFirstLevelExpressions(column, operator, Collections.singleton(first.startValue));
                     }
-                    if (first.endValue != null)
+                    if (last.endValue != null)
                     {
                         if (needAnd)
                             sb.append(" AND ");
                         needAnd = true;
-                        sb.append(column.name.toCQLString());
                         if (isReversed)
-                            operator = first.endInclusive ? Operator.GTE : Operator.GT;
+                            operator = last.endInclusive ? Operator.GTE : Operator.GT;
                         else
-                            operator = first.endInclusive ? Operator.LTE : Operator.LT;
-                        sb.append(' ').append(operator).append(' ')
-                          .append(column.type.toCQLString(first.endValue, redaction));
-                        rowFilter = rowFilter.withoutFirstLevelExpressions(column, operator, Collections.singleton(first.endValue));
+                            operator = last.endInclusive ? Operator.LTE : Operator.LT;
+                        ClusteringBound<?> end = last.slice.end();
+                        appendColumns(sb, metadata, i, end.size());
+                        sb.append(' ').append(operator).append(' ');
+                        appendValues(sb, metadata, i, end, redaction);
+                        if (end.size() == i + 1)
+                            rowFilter = rowFilter.withoutFirstLevelExpressions(column, operator, Collections.singleton(last.endValue));
                     }
+                    // the values that are left out can be on a different number of columns
+                    for (int size = i + 1; size <= clusteringSize; size++)
+                    {
+                        List<ClusteringBound<?>> bounds = new ArrayList<>();
+                        Set<ByteBuffer> values = new HashSet<>();
+                        for (ClusteringBound<?> bound : excluded)
+                        {
+                            if (bound.size() == size)
+                            {
+                                bounds.add(bound);
+                                values.add(bound.bufferAt(i));
+                            }
+                        }
+                        if (bounds.isEmpty())
+                            continue;
+
+                        if (needAnd)
+                            sb.append(" AND ");
+                        needAnd = true;
+                        appendColumns(sb, metadata, i, size);
+                        sb.append(bounds.size() == 1 ? " != " : " NOT IN (");
+                        int j = 0;
+                        for (ClusteringBound<?> bound : bounds)
+                        {
+                            sb.append(j++ == 0 ? "" : ", ");
+                            appendValues(sb, metadata, i, bound, redaction);
+                        }
+                        sb.append(bounds.size() == 1 ? "" : ")");
+                        if (size == i + 1)
+                            rowFilter = rowFilter.withoutFirstLevelExpressions(column, Operator.NEQ, values);
+                    }
+                    // the bounds have the restrictions of the columns after this one
+                    break;
                 }
             }
 
@@ -665,6 +716,23 @@ public abstract class Slices implements Iterable<Slice>
             return sb.toString();
         }
 
+        private static void appendColumns(CqlBuilder sb, TableMetadata metadata, int from, int to)
+        {
+            boolean isSingleColumn = to - from == 1;
+            sb.append(isSingleColumn ? "" : "(")
+              .append(ColumnMetadata.toCQLString(metadata.clusteringColumns().subList(from, to)))
+              .append(isSingleColumn ? "" : ")");
+        }
+
+        private static void appendValues(CqlBuilder sb, TableMetadata metadata, int from, ClusteringBound<?> bound, Redaction redaction)
+        {
+            boolean isSingleColumn = bound.size() - from == 1;
+            sb.append(isSingleColumn ? "" : "(");
+            for (int i = from; i < bound.size(); i++)
+                sb.append(i == from ? "" : ", ").append(metadata.clusteringColumns().get(i).type.toCQLString(bound.bufferAt(i), redaction));
+            sb.append(isSingleColumn ? "" : ")");
+        }
+
         // Somewhat adhoc utility class only used by nameAsCQLString
         private static class ComponentOfSlice
         {
@@ -672,13 +740,15 @@ public abstract class Slices implements Iterable<Slice>
             public final ByteBuffer startValue;
             public final boolean endInclusive;
             public final ByteBuffer endValue;
+            public final Slice slice;
 
-            private ComponentOfSlice(boolean startInclusive, ByteBuffer startValue, boolean endInclusive, ByteBuffer endValue)
+            private ComponentOfSlice(boolean startInclusive, ByteBuffer startValue, boolean endInclusive, ByteBuffer endValue, Slice slice)
             {
                 this.startInclusive = startInclusive;
                 this.startValue = startValue;
                 this.endInclusive = endInclusive;
                 this.endValue = endValue;
+                this.slice = slice;
             }
 
             public static ComponentOfSlice fromSlice(int component, Slice slice)
@@ -701,7 +771,17 @@ public abstract class Slices implements Iterable<Slice>
                     endInclusive = end.isInclusive();
                     endValue = end.bufferAt(component);
                 }
-                return new ComponentOfSlice(startInclusive, startValue, endInclusive, endValue);
+                return new ComponentOfSlice(startInclusive, startValue, endInclusive, endValue, slice);
+            }
+
+            /**
+             * @return whether only a single value separates the slice of this component from that of the provided one,
+             * which comes after it
+             */
+            public boolean isAdjacentTo(ComponentOfSlice next)
+            {
+                return endValue != null && !endInclusive && !next.startInclusive
+                       && Arrays.equals(slice.end().getBufferArray(), next.slice.start().getBufferArray());
             }
 
             public boolean isEQ()
