@@ -338,6 +338,46 @@ public final class RandomJsonTable
         }
     }
 
+    /**
+     * For one of the {@link #lines}, or another object.
+     */
+    private String elementFilter(int depth)
+    {
+        switch (depth == 0 ? 9 : random.nextInt(10))
+        {
+            case 0:
+                return "{\"$not\": " + elementFilter(depth - 1) + '}';
+            case 1:
+                return "{\"$or\": [" + elementFilter(depth - 1) + ", " + elementFilter(depth - 1) + "]}";
+            case 2:
+            case 3:
+                return "{\"$and\": [" + elementFilter(depth - 1) + ", " + elementFilter(depth - 1) + "]}";
+            case 4:
+                return "{\"" + anyOf("a", "b") + "\": {\"$elemMatch\": " + (random.nextBoolean() ? elementItself() : elementFilter(0)) + "}}";
+            default:
+                switch (random.nextInt(5))
+                {
+                    case 0:
+                        return "{\"a\": " + pattern() + '}';
+                    case 1:
+                        return "{\"" + anyOf("a", "b", "a.&0", "a.&1") + "\": {\"" + anyOf("$exists", "$null", "$hasValue") + "\": " + random.nextBoolean() + "}}";
+                    case 2:
+                        return "{\"" + anyOf("a", "a.&0", "a.&1") + "\": " + comparison(() -> quote(word())) + '}';
+                    default:
+                        return "{\"b\": " + comparison(this::number) + '}';
+                }
+        }
+    }
+
+    /**
+     * On the elements of an array themselves.
+     */
+    private String elementItself()
+    {
+        String condition = "{\"\": " + (random.nextInt(4) == 0 ? pattern() : comparison(random.nextBoolean() ? this::number : () -> quote(word()))) + '}';
+        return random.nextInt(4) != 0 ? condition : "{\"" + anyOf("$or", "$and") + "\": [" + condition + ", {\"\": {\"" + anyOf("$null", "$hasValue") + "\": " + random.nextBoolean() + "}}]}";
+    }
+
     private void add(List<String> members, int ofTen, String name, Supplier<String> value)
     {
         if (random.nextInt(10) < ofTen)
@@ -515,19 +555,27 @@ public final class RandomJsonTable
 
     private String pattern()
     {
+        // without a wildcard
+        if (random.nextInt(5) == 0)
+            return "{\"" + anyOf("$like", "$regexp") + "\": " + quote(word()) + '}';
         int pattern = random.nextInt(PATTERNS.length + EXPRESSIONS.length);
         return pattern < PATTERNS.length ? "{\"$like\": " + quote(PATTERNS[pattern]) + '}' : "{\"$regexp\": " + quote(EXPRESSIONS[pattern - PATTERNS.length]) + '}';
     }
 
     private String condition()
     {
-        switch (random.nextInt(18))
+        switch (random.nextInt(21))
         {
             case 14:
                 return quote(anyOf("place", "place", "place.0", "place.1", "place.&1")) + ": {\"$geoWithin\": " + geoWithin() + '}';
             case 16:
             case 17:
                 return lineCondition();
+            case 18:
+            case 19:
+                return "\"lines\": {\"$elemMatch\": " + elementFilter(2) + '}';
+            case 20:
+                return quote(anyOf("tags", "price", "items", "items.0", "items.&1", "address.a")) + ": {\"$elemMatch\": " + (random.nextBoolean() ? elementItself() : elementFilter(1)) + '}';
             case 11:
                 return "\"" + textPath() + "\": " + pattern();
             case 12:

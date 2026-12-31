@@ -607,13 +607,21 @@ public final class SegmentCondition
     }
 
     /**
+     * An object, or an array, is at the path.
+     */
+    public static SegmentCondition isContainerOfKind(String path, JsonValue.Kind kind)
+    {
+        SegmentCondition condition = new SegmentCondition(Kind.ANY_OF, path);
+        condition.addKey(SegmentKeys.ofValues(path), kind == JsonValue.Kind.OBJECT ? SegmentKeys.OBJECT : SegmentKeys.ARRAY);
+        return condition;
+    }
+
+    /**
      * An array is at the path.
      */
     private static SegmentCondition isArray(String path)
     {
-        SegmentCondition condition = new SegmentCondition(Kind.ANY_OF, path);
-        condition.addKey(SegmentKeys.ofValues(path), SegmentKeys.ARRAY);
-        return condition;
+        return isContainerOfKind(path, JsonValue.Kind.ARRAY);
     }
 
     /**
