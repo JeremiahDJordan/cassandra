@@ -852,6 +852,10 @@ public final class StatementRestrictions
         if (partitionKeyRestrictions.needFiltering(table))
             return new Range<>(p.getMinimumToken().minKeyBound(), p.getMinimumToken().maxKeyBound());
 
+        // An index query can have the full partition key, which a token restriction can exclude.
+        if (!partitionKeyRestrictions.isEmpty() && partitionKeyRestrictions.values(options, null).isEmpty())
+            return null;
+
         ByteBuffer startKeyBytes = getPartitionKeyBound(Bound.START, options);
         ByteBuffer finishKeyBytes = getPartitionKeyBound(Bound.END, options);
 

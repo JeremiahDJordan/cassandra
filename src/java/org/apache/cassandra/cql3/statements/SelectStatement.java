@@ -1804,6 +1804,9 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
         if (restrictions.isKeyRange() || restrictions.usesSecondaryIndexing())
         {
             AbstractBounds<PartitionPosition> bounds = restrictions.getPartitionKeyBounds(options);
+            if (bounds == null)
+                return "token range: []";
+
             return "token range: " + (bounds.inclusiveLeft() ? '[' : '(') +
                    bounds.left.getToken().toString() + ", " +
                    bounds.right.getToken().toString() +
