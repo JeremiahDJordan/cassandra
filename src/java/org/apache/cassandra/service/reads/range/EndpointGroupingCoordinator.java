@@ -40,9 +40,10 @@ import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReadCommandVerbHandler;
-import org.apache.cassandra.db.ReadExecutionController;
+import org.apache.cassandra.db.ReadExecution;
 import org.apache.cassandra.db.ReadResponse;
 import org.apache.cassandra.db.RejectException;
+import org.apache.cassandra.db.RepairedDataInfo;
 import org.apache.cassandra.db.filter.DataLimits;
 import org.apache.cassandra.db.filter.TombstoneOverwhelmingException;
 import org.apache.cassandra.db.partitions.PartitionIterator;
@@ -51,7 +52,6 @@ import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.db.rows.RowIterator;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.exceptions.InternalRequestExecutionException;
-import org.apache.cassandra.exceptions.QueryCancelledException;
 import org.apache.cassandra.exceptions.RequestFailureReason;
 import org.apache.cassandra.index.IndexBuildInProgressException;
 import org.apache.cassandra.index.IndexNotAvailableException;
@@ -329,10 +329,11 @@ public class EndpointGroupingCoordinator
             MessagingService.instance().sendWithCallback(message, endpoint, proxy);
         }
 
-        private class LocalRead extends SingleEndpointCallback implements RunnableDebuggableTask
+        private class LocalRead extends SingleEndpointCallback implements RunnableDebuggableTask, ReadExecution
         {
             private final long deadline = requestTime.computeDeadline(Verb.MULTI_RANGE_REQ.expiresAfterNanos());
             private final long createdAtNanos = preciseTime.now();
+            private boolean isRejected;
 
             @Override
             public void run()
@@ -353,26 +354,10 @@ public class EndpointGroupingCoordinator
                     ReadCommandVerbHandler.checkReadiness(multiRangeCommand.metadata());
                     multiRangeCommand.setMonitoringTime(startTimeNanos(), false, deadline - startTimeNanos(),
                                                         DatabaseDescriptor.getSlowQueryTimeout(NANOSECONDS));
-                    try (ReadExecutionController controller = multiRangeCommand.executionController();
-                         UnfilteredPartitionIterator iterator = multiRangeCommand.executeLocally(controller))
-                    {
-                        response = multiRangeCommand.createResponse(iterator, controller.getRepairedDataInfo());
-                    }
-                }
-                catch (QueryCancelledException e)
-                {
-                    logger.debug("Query cancelled (timeout)", e);
-                    response = null;
+                    response = execute(multiRangeCommand, false);
                 }
                 catch (Throwable t)
                 {
-                    if (t instanceof RejectException && multiRangeCommand.isTrackingWarnings() && !(t instanceof TombstoneOverwhelmingException))
-                    {
-                        logger.error(t.getMessage());
-                        respond(multiRangeCommand.createEmptyResponse());
-                        return;
-                    }
-
                     onFailure(endpoint, RequestFailureReason.forException(t));
                     if (t instanceof TombstoneOverwhelmingException ||
                         t instanceof IndexNotAvailableException ||
@@ -381,6 +366,12 @@ public class EndpointGroupingCoordinator
                     else if (!(t instanceof AbortedOperationException)
                              && !(t instanceof InternalRequestExecutionException && ((InternalRequestExecutionException) t).report()))
                         throw t;
+                    return;
+                }
+
+                if (isRejected)
+                {
+                    respond(response);
                     return;
                 }
 
@@ -394,6 +385,19 @@ public class EndpointGroupingCoordinator
                 accumulateExecutionTimeSensor(sensorsContext(), Type.READ_EXECUTION_TIME, nanoTime() - start);
                 respond(response);
                 recordLatency();
+            }
+
+            @Override
+            public ReadResponse createResponse(ReadCommand command, UnfilteredPartitionIterator iterator, RepairedDataInfo repairedDataInfo)
+            {
+                return command.createResponse(iterator, repairedDataInfo);
+            }
+
+            @Override
+            public void onRejection(RejectException rejection)
+            {
+                logger.error(rejection.getMessage());
+                isRejected = true;
             }
 
             private void respond(ReadResponse response)

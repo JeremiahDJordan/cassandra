@@ -67,9 +67,10 @@ import org.apache.cassandra.db.MessageParams;
 import org.apache.cassandra.db.Mutation;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadCommand;
-import org.apache.cassandra.db.ReadExecutionController;
+import org.apache.cassandra.db.ReadExecution;
 import org.apache.cassandra.db.ReadResponse;
 import org.apache.cassandra.db.RejectException;
+import org.apache.cassandra.db.RepairedDataInfo;
 import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.db.TruncateRequest;
 import org.apache.cassandra.db.WriteOptions;
@@ -90,7 +91,6 @@ import org.apache.cassandra.exceptions.InternalRequestExecutionException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.exceptions.IsBootstrappingException;
 import org.apache.cassandra.exceptions.OverloadedException;
-import org.apache.cassandra.exceptions.QueryCancelledException;
 import org.apache.cassandra.exceptions.ReadAbortException;
 import org.apache.cassandra.exceptions.ReadFailureException;
 import org.apache.cassandra.exceptions.ReadTimeoutException;
@@ -3063,12 +3063,13 @@ public class StorageProxy implements StorageProxyMBean
         return concatAndBlockOnRepair(results, repairs);
     }
 
-    public static class LocalReadRunnable extends DroppableRunnable implements RunnableDebuggableTask
+    public static class LocalReadRunnable extends DroppableRunnable implements RunnableDebuggableTask, ReadExecution
     {
         private final ReadCommand command;
         private final ReadCallback handler;
         private final boolean trackRepairedStatus;
         private final long createdAtNanos;
+        private boolean isRejected;
 
         public LocalReadRunnable(ReadCommand command, ReadCallback handler, Dispatcher.RequestTime requestTime)
         {
@@ -3086,47 +3087,15 @@ public class StorageProxy implements StorageProxyMBean
 
         protected void runMayThrow()
         {
-            boolean cancelled = false;
             try
             {
                 MessageParams.reset();
 
-                boolean readRejected = false;
                 long deadline = requestTime.computeDeadline(verb.expiresAfterNanos());
                 command.setMonitoringTime(requestTime.startedAtNanos(), false, deadline - requestTime.startedAtNanos(), DatabaseDescriptor.getSlowQueryTimeout(NANOSECONDS));
 
-                ReadResponse response;
                 long readStartNanos = nanoTime();
-                try (ReadExecutionController controller = command.executionController(trackRepairedStatus);
-                     UnfilteredPartitionIterator iterator = command.executeLocally(controller))
-                {
-                    if (command.isLimitedToOnePartition() && !command.isDigestQuery())
-                    {
-                        ConsistencyLevel cl = handler.consistencyLevel();
-                        boolean localReplicaOnly = cl == ConsistencyLevel.ONE || cl == ConsistencyLevel.LOCAL_ONE;
-                        response = command.createLocalObjectResponse(iterator, controller.getRepairedDataInfo(), localReplicaOnly);
-                    }
-                    else
-                    {
-                        response = command.createLocalResponse(iterator, controller.getRepairedDataInfo());
-                    }
-                }
-                catch (RejectException e)
-                {
-                    // too many tombstones are always a failure, as they aren't among the params of the response
-                    if (!command.isTrackingWarnings() || e instanceof TombstoneOverwhelmingException)
-                        throw e;
-
-                    response = command.createEmptyResponse();
-                    readRejected = true;
-                }
-                catch (QueryCancelledException e)
-                {
-                    logger.debug("Query cancelled (timeout)", e);
-                    response = null;
-                    cancelled = true;
-                    Preconditions.checkState(!command.isCompleted(), "Local read marked as completed despite being aborted by timeout to table %s", command.metadata());
-                }
+                ReadResponse response = execute(command, trackRepairedStatus);
                 long readElapsedNanos = nanoTime() - readStartNanos;
 
                 Context context = Context.from(command);
@@ -3141,10 +3110,10 @@ public class StorageProxy implements StorageProxyMBean
                 {
                     // We track latency based on request processing time
                     MessagingService.instance().metrics.recordSelfDroppedMessage(verb, MonotonicClock.Global.preciseTime.now() - requestTime.startedAtNanos(), NANOSECONDS);
-                    handler.onFailure(FBUtilities.getBroadcastAddressAndPort(), cancelled ? RequestFailureReason.TIMEOUT : RequestFailureReason.UNKNOWN);
+                    handler.onFailure(FBUtilities.getBroadcastAddressAndPort(), response == null ? RequestFailureReason.TIMEOUT : RequestFailureReason.UNKNOWN);
                 }
 
-                if (!readRejected)
+                if (!isRejected)
                     // like a remote replica, timed from when its read was issued
                     MessagingService.instance().latencySubscribers.add(FBUtilities.getBroadcastAddressAndPort(), MonotonicClock.Global.preciseTime.now() - createdAtNanos, NANOSECONDS);
             }
@@ -3169,6 +3138,23 @@ public class StorageProxy implements StorageProxyMBean
                         throw t;
                 }
             }
+        }
+
+        @Override
+        public ReadResponse createResponse(ReadCommand command, UnfilteredPartitionIterator iterator, RepairedDataInfo repairedDataInfo)
+        {
+            if (!command.isLimitedToOnePartition() || command.isDigestQuery())
+                return command.createLocalResponse(iterator, repairedDataInfo);
+
+            ConsistencyLevel cl = handler.consistencyLevel();
+            boolean localReplicaOnly = cl == ConsistencyLevel.ONE || cl == ConsistencyLevel.LOCAL_ONE;
+            return command.createLocalObjectResponse(iterator, repairedDataInfo, localReplicaOnly);
+        }
+
+        @Override
+        public void onRejection(RejectException rejection)
+        {
+            isRejected = true;
         }
 
         @Override
