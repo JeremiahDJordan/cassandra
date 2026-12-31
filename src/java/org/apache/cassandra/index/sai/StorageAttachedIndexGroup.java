@@ -731,7 +731,7 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
     }
 
     @Override
-    public void checkCompleteForImport(Descriptor descriptor)
+    public void checkCompleteForImport(Descriptor descriptor, boolean validateChecksum)
     {
         Set<IndexContext> contexts = new HashSet<>();
         for (StorageAttachedIndex index : indices)
