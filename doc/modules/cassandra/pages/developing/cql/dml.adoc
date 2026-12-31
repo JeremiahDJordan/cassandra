@@ -352,12 +352,18 @@ The options are:
 the terms of the query from `1%` to `100%`. A percentage is rounded down, but at least one term is required. If the
 number is greater than the number of terms of the query, no rows are returned. This option implies `OR`, and can't be
 combined with `AND`.
-* `type`: for multi-column BM25 queries (`ORDER BY (title ^ 2.0, body) BM25 OF 'query'`), selects `best_fields` (the
-default, per-column IDF with the best-scoring column per word) or `cross_fields` (shared IDF across participating
-columns for the same term form). Column weights must be in `[0.01, 100.0]` (default `1.0`). Multi-column BM25
-requires the table option `allow_multi_column_bm25 = true` (default `false`), set on `CREATE TABLE` or `ALTER TABLE`.
-`type` is refused on single-column BM25 queries, and `FACET BY` is refused on multi-column BM25 queries. Multi-column
-BM25 requires messaging version `DS_24` across contacted nodes.
+* `type`: for multi-column BM25 queries (`ORDER BY (title ^ 2.0, body) BM25 OF 'query'`), selects
+`best_fields_per_word` (the default, per-column IDF with the best-scoring column per aligned word), `cross_fields`
+(shared IDF across participating columns for the same term form, with the best-scoring column per aligned word),
+`best_fields` (evaluates `operator` and `minimum_should_match` on each column independently and takes the highest
+matching column score for the whole query), or `most_fields` (evaluates `operator` and `minimum_should_match` on each
+column independently and sums the BM25 scores of all matching columns). Column weights must be in `[0.01, 100.0]`
+(default `1.0`). Multi-column BM25 requires the table option `allow_multi_column_bm25 = true` (default `false`), set on
+`CREATE TABLE` or `ALTER TABLE`. `type` is refused on single-column BM25 queries, and `FACET BY` is refused on
+multi-column BM25 queries. Multi-column BM25 requires messaging version `DS_24` across contacted nodes.
+* `tie_breaker`: for multi-column BM25 queries, a float in `[0.0, 1.0]` (default `0.0`) that adds that share of the
+other matching columns' scores alongside the best column. Allowed with `best_fields_per_word`, `cross_fields`, and
+`best_fields`, and refused with `most_fields` or on single-column BM25 queries.
 
 [[index-hints]]
 === Index hints

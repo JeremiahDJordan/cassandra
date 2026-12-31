@@ -784,12 +784,16 @@ New features
       with two or more analyzed text SAI indexes maintains row-overlap lists across SSTables in saved caches,
       and disabling it removes those lists. Up to 16 distinct regular analyzed text columns
       with SAI indexes can participate in one ordering clause, with optional per-column weights in `[0.01, 100.0]`
-      (default `1.0`). Each aligned query word takes the highest-scoring participating column weighted by its
-      column weight, matching JSON text ranking. In `WITH bm25_options = {...}`, `'type'` selects `'best_fields'`
-      (the default, computing IDF per column) or `'cross_fields'` (computing shared IDF across participating
-      columns for the same term form). `'type'` is rejected on single-column BM25 queries, and `FACET BY` is
-      refused on multi-column BM25 queries. Multi-column BM25 queries require messaging version DS 24 in the
-      5.0 family on every node the read can contact and SAI index version ED or later.
+      (default `1.0`). In `WITH bm25_options = {...}`, `'type'` selects `'best_fields_per_word'` (the default,
+      taking the highest-scoring column per aligned query word with per-column IDF), `'cross_fields'` (taking the
+      highest-scoring column per aligned query word with shared IDF across columns for the same term form),
+      `'best_fields'` (evaluating `operator` and `minimum_should_match` on each column independently and taking the
+      best matching column's score for the whole query), or `'most_fields'` (evaluating each column independently and
+      summing the BM25 scores of all matching columns). `'tie_breaker'` is a float in `[0.0, 1.0]` (default `0.0`)
+      that adds that fraction of non-best columns' scores in `'best_fields_per_word'`, `'cross_fields'`, and
+      `'best_fields'`, and is refused with `'most_fields'`. `'type'` and `'tie_breaker'` are rejected on single-column
+      BM25 queries, and `FACET BY` is refused on multi-column BM25 queries. Multi-column BM25 queries require messaging
+      version DS 24 in the 5.0 family on every node the read can contact and SAI index version ED or later.
     - `score()` in a `SELECT` returns the score by which a query with `ORDER BY ... BM25 OF` or `ORDER BY ... ANN OF`
       orders each row, as in `SELECT id, score() AS relevance FROM docs ORDER BY body BM25 OF 'red shoe' LIMIT 10`.
       It is a `float`, and higher is better. It can be used in other functions, in casts and in arithmetic, and together

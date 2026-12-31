@@ -1583,8 +1583,7 @@ public class StatementRestrictions
 
         ANNOptions annOptions = selectOptions.parseANNOptions();
         BM25Options bm25Options = selectOptions.parseBM25Options();
-        if (bm25Options.hasExplicitType() && !hasMultiColumnBm25Ordering())
-            throw new InvalidRequestException("bm25_options type is only supported for multi-column BM25 ordering");
+        bm25Options.validateForColumns(hasMultiColumnBm25Ordering());
         OptimizerOptions optimizerOptions = selectOptions.parseOptimizerOptions();
 
         RowFilter.Builder filterBuilder = new RowFilter.Builder(needsReconciliation, indexRegistry, indexHints, optimizerOptions);

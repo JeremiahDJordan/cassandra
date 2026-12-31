@@ -900,10 +900,7 @@ public final class RankedText
     public float part(int path, float weight, float frequency, byte encodedLength)
     {
         if (shareOfOtherPaths > 0)
-        {
-            float part = weight - weight / (1f + frequency * lengthFactors[path][encodedLength & 0xFF]);
-            return (float) (Math.max(1, Math.rint(part * 0x1p27)) * 0x1p-27);
-        }
+            return partWithShare(weight, frequency, lengthFactors[path][encodedLength & 0xFF]);
         return part(weight, frequency, lengthFactors[path][encodedLength & 0xFF]);
     }
 
@@ -911,6 +908,12 @@ public final class RankedText
     {
         float part = weight - weight / (1f + frequency * lengthFactor);
         return (float) (Math.max(1, Math.rint(part * 0x1p31)) * 0x1p-31);
+    }
+
+    public static float partWithShare(float weight, float frequency, float lengthFactor)
+    {
+        float part = weight - weight / (1f + frequency * lengthFactor);
+        return (float) (Math.max(1, Math.rint(part * 0x1p27)) * 0x1p-27);
     }
 
     boolean isAlternative(int i)

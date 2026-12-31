@@ -424,8 +424,10 @@ public class RowFilter
     @Nullable
     private String optionsFeature24()
     {
-        if (bm25Options.isCrossFields())
-            return "A BM25 search with type cross_fields";
+        if (bm25Options.type() != BM25Options.Type.BEST_FIELDS_PER_WORD)
+            return "A BM25 search with type " + bm25Options.type().cqlName;
+        if (bm25Options.tieBreaker() > 0.0f)
+            return "A BM25 search with tie_breaker";
         return null;
     }
 
@@ -4457,7 +4459,7 @@ public class RowFilter
     {
         private static final int ORDERING_CURSOR_FLAG = 0x01;
         private static final int BM25_OPTIONS_FLAG = 0x02;
-        private static final int BM25_CROSS_FIELDS_FLAG = 0x04;
+        private static final int BM25_EXTENDED_OPTIONS_FLAG = 0x04;
 
         public void serialize(RowFilter filter, DataOutputPlus out, int version) throws IOException
         {
@@ -4489,11 +4491,11 @@ public class RowFilter
 
             boolean hasCursor = filter.orderingCursor != null;
             boolean hasBM25Options = filter.bm25Options.isDisjunctive();
-            boolean hasBM25CrossFields = filter.bm25Options.isCrossFields();
+            boolean hasBM25Extended = filter.bm25Options.hasExtendedWireOptions();
             // It was the "is for thrift" boolean, which is always false on versions without these flags.
             out.writeByte((hasCursor ? ORDERING_CURSOR_FLAG : 0)
                           | (hasBM25Options ? BM25_OPTIONS_FLAG : 0)
-                          | (hasBM25CrossFields ? BM25_CROSS_FIELDS_FLAG : 0));
+                          | (hasBM25Extended ? BM25_EXTENDED_OPTIONS_FLAG : 0));
             IndexHints.serializer.serialize(filter.indexHints, out, version); // hints first because the expressions might need them
             FilterElement.serializer.serialize(filter.root, out, version);
             OptimizerOptions.serializer.serialize(filter.optimizerOptions, out, version);
@@ -4501,6 +4503,8 @@ public class RowFilter
                 ByteBufferUtil.writeWithVIntLength(filter.orderingCursor, out);
             if (hasBM25Options)
                 filter.bm25Options.serialize(out);
+            if (hasBM25Extended)
+                filter.bm25Options.serializeExtended(out);
         }
 
         /**
@@ -4535,10 +4539,11 @@ public class RowFilter
             FilterElement operation = FilterElement.serializer.deserialize(in, version, metadata, indexHints);
             OptimizerOptions optimizerOptions = OptimizerOptions.serializer.deserialize(in, version);
             ByteBuffer cursor = (flags & ORDERING_CURSOR_FLAG) != 0 ? ByteBufferUtil.readWithVIntLength(in) : null;
-            boolean crossFields = MessagingService.supportsDataStax24Features(version) && (flags & BM25_CROSS_FIELDS_FLAG) != 0;
-            BM25Options bm25Options = (flags & BM25_OPTIONS_FLAG) != 0
-                                      ? BM25Options.deserialize(in, crossFields)
-                                      : (crossFields ? BM25Options.NONE.withCrossFields(true) : BM25Options.NONE);
+            boolean hasMinimum = (flags & BM25_OPTIONS_FLAG) != 0;
+            boolean hasExtended = MessagingService.supportsDataStax24Features(version) && (flags & BM25_EXTENDED_OPTIONS_FLAG) != 0;
+            BM25Options bm25Options = hasMinimum || hasExtended
+                                      ? BM25Options.deserialize(in, hasMinimum, hasExtended)
+                                      : BM25Options.NONE;
             return new RowFilter(operation, needsReconciliation, true, indexHints, optimizerOptions, bm25Options, cursor);
         }
 
@@ -4549,7 +4554,8 @@ public class RowFilter
                    + FilterElement.serializer.serializedSize(filter.root, version)
                    + OptimizerOptions.serializer.serializedSize(filter.optimizerOptions, version)
                    + (filter.orderingCursor == null ? 0 : ByteBufferUtil.serializedSizeWithVIntLength(filter.orderingCursor))
-                   + (filter.bm25Options.isDisjunctive() ? Integer.BYTES : 0);
+                   + (filter.bm25Options.isDisjunctive() ? Integer.BYTES : 0)
+                   + (filter.bm25Options.hasExtendedWireOptions() ? BM25Options.EXTENDED_SERIALIZED_SIZE : 0);
         }
     }
 }

@@ -195,9 +195,40 @@ public class MultiColumnBM25Test extends SAITester
                 assertParityWithRankedText(paths, jsonDocs, weighted, "velo running", true, false,
                                            "SELECT k, score() FROM %s ORDER BY (title ^ 3, brand ^ 2, description) BM25 OF 'velo running' LIMIT 10");
                 assertParityWithRankedText(paths, jsonDocs, equalWeights, "red shoes", false, false,
-                                           "SELECT k, score() FROM %s ORDER BY (title, brand, description) BM25 OF 'red shoes' LIMIT 10 WITH bm25_options = {'operator': 'OR', 'type': 'best_fields'}");
+                                           "SELECT k, score() FROM %s ORDER BY (title, brand, description) BM25 OF 'red shoes' LIMIT 10 WITH bm25_options = {'operator': 'OR', 'type': 'best_fields_per_word'}");
                 assertParityWithRankedText(paths, jsonDocs, equalWeights, "red shoes", false, true,
                                            "SELECT k, score() FROM %s ORDER BY (title, brand, description) BM25 OF 'red shoes' LIMIT 10 WITH bm25_options = {'operator': 'OR', 'type': 'cross_fields'}");
+
+                // Parity across all four scoring types and tie_breaker against RankedText.
+                assertParityWithRankedText(paths, jsonDocs, weighted, "red shoes", true, false, 0.3f, false,
+                                           "SELECT k, score() FROM %s ORDER BY (title ^ 3.0, brand ^ 2.0, description ^ 1.0) BM25 OF 'red shoes' LIMIT 10 WITH bm25_options = {'type': 'best_fields_per_word', 'tie_breaker': '0.3'}");
+                assertParityWithRankedText(paths, jsonDocs, weighted, "red shoes", false, false, 0.5f, false,
+                                           "SELECT k, score() FROM %s ORDER BY (title ^ 3.0, brand ^ 2.0, description ^ 1.0) BM25 OF 'red shoes' LIMIT 10 WITH bm25_options = {'operator': 'OR', 'type': 'best_fields_per_word', 'tie_breaker': '0.5'}");
+                assertParityWithRankedText(paths, jsonDocs, weighted, "red shoes", true, true, 0.3f, false,
+                                           "SELECT k, score() FROM %s ORDER BY (title ^ 3.0, brand ^ 2.0, description ^ 1.0) BM25 OF 'red shoes' LIMIT 10 WITH bm25_options = {'type': 'cross_fields', 'tie_breaker': '0.3'}");
+                assertParityWithRankedText(paths, jsonDocs, weighted, "red shoes", false, true, 0.4f, false,
+                                           "SELECT k, score() FROM %s ORDER BY (title ^ 3.0, brand ^ 2.0, description ^ 1.0) BM25 OF 'red shoes' LIMIT 10 WITH bm25_options = {'operator': 'OR', 'type': 'cross_fields', 'tie_breaker': '0.4'}");
+                assertParityWithRankedText(paths, jsonDocs, weighted, "red shoes", true, false, 0.0f, true,
+                                           "SELECT k, score() FROM %s ORDER BY (title ^ 3.0, brand ^ 2.0, description ^ 1.0) BM25 OF 'red shoes' LIMIT 10 WITH bm25_options = {'type': 'best_fields'}");
+                assertParityWithRankedText(paths, jsonDocs, weighted, "red shoes", false, false, 0.0f, true,
+                                           "SELECT k, score() FROM %s ORDER BY (title ^ 3.0, brand ^ 2.0, description ^ 1.0) BM25 OF 'red shoes' LIMIT 10 WITH bm25_options = {'operator': 'OR', 'type': 'best_fields'}");
+                assertParityWithRankedText(paths, jsonDocs, weighted, "red shoes", false, false, 1.0f, false,
+                                           "SELECT k, score() FROM %s ORDER BY (title ^ 3.0, brand ^ 2.0, description ^ 1.0) BM25 OF 'red shoes' LIMIT 10 WITH bm25_options = {'operator': 'OR', 'type': 'most_fields'}");
+
+                // With tie_breaker 1.0 the best column still adds its smallest part if the matched words are counted.
+                for (boolean crossFields : new boolean[]{ false, true })
+                {
+                    String type = crossFields ? "cross_fields" : "best_fields_per_word";
+                    assertParityWithRankedText(paths, jsonDocs, weighted, "red shoes", true, crossFields, 1.0f, false,
+                                               "SELECT k, score() FROM %s ORDER BY (title ^ 3.0, brand ^ 2.0, description ^ 1.0) BM25 OF 'red shoes' LIMIT 10 WITH bm25_options = {'type': '" + type + "', 'tie_breaker': '1.0'}");
+                    assertParityWithRankedText(paths, jsonDocs, weighted, "red", true, crossFields, 1.0f, false,
+                                               "SELECT k, score() FROM %s ORDER BY (title ^ 3.0, brand ^ 2.0, description ^ 1.0) BM25 OF 'red' LIMIT 10 WITH bm25_options = {'type': '" + type + "', 'tie_breaker': '1.0'}");
+                    assertParityWithRankedText(paths, jsonDocs, weighted, "red shoes", false, crossFields, 1.0f, false,
+                                               "SELECT k, score() FROM %s ORDER BY (title ^ 3.0, brand ^ 2.0, description ^ 1.0) BM25 OF 'red shoes' LIMIT 10 WITH bm25_options = {'operator': 'OR', 'type': '" + type + "', 'tie_breaker': '1.0'}");
+                    assertParityWithRankedText(paths, jsonDocs, weighted, "red running shoes",
+                                               new TextQuery.Options(false, words -> 2, 0, 1, false, false, null, crossFields, 1.0f, false),
+                                               "SELECT k, score() FROM %s ORDER BY (title ^ 3.0, brand ^ 2.0, description ^ 1.0) BM25 OF 'red running shoes' LIMIT 10 WITH bm25_options = {'minimum_should_match': '2', 'type': '" + type + "', 'tie_breaker': '1.0'}");
+                }
             });
         }
     }
@@ -343,7 +374,30 @@ public class MultiColumnBM25Test extends SAITester
                                             boolean crossFields,
                                             String cql) throws Exception
     {
-        TextQuery.Options opts = new TextQuery.Options(isAll, 0, 1, false, false, null, crossFields, 0, false);
+        assertParityWithRankedText(paths, jsonDocs, weights, queryText, isAll, crossFields, 0.0f, false, cql);
+    }
+
+    private void assertParityWithRankedText(TextPaths paths,
+                                            List<TextDocument> jsonDocs,
+                                            Map<String, Float> weights,
+                                            String queryText,
+                                            boolean isAll,
+                                            boolean crossFields,
+                                            float shareOfOtherPaths,
+                                            boolean isOfOnePath,
+                                            String cql) throws Exception
+    {
+        TextQuery.Options opts = new TextQuery.Options(isAll, 0, 1, false, false, null, crossFields, shareOfOtherPaths, isOfOnePath);
+        assertParityWithRankedText(paths, jsonDocs, weights, queryText, opts, cql);
+    }
+
+    private void assertParityWithRankedText(TextPaths paths,
+                                            List<TextDocument> jsonDocs,
+                                            Map<String, Float> weights,
+                                            String queryText,
+                                            TextQuery.Options opts,
+                                            String cql) throws Exception
+    {
         TextQuery query = paths.query(queryText, weights, opts);
         TextScorer scorer = new TextScorer(RankedText.of(query, Texts.statistics(query, jsonDocs), false));
 
@@ -862,6 +916,26 @@ public class MultiColumnBM25Test extends SAITester
                                       execute(qOr + " AND optimizer_options = {'hybrid_sort_order': 'sort_then_filter'}"));
         }
 
+        // Refill and paging past the first batch with per-column matching and tie_breaker.
+        for (String options : new String[]{ "'type': 'best_fields'",
+                                            "'type': 'best_fields', 'tie_breaker': '0.5'",
+                                            "'type': 'most_fields'",
+                                            "'operator': 'OR', 'type': 'most_fields'",
+                                            "'type': 'best_fields_per_word', 'tie_breaker': '0.5'" })
+        {
+            String order = " ORDER BY (title ^ 3.0, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 150 WITH bm25_options = {" + options + '}';
+            for (int cat : new int[]{ 0, 1, 2 })
+            {
+                String query = "SELECT k, score() FROM %s WHERE cat = " + cat + order + " AND optimizer_options = {'hybrid_sort_order': ";
+                assertSameKeyScoreResults(execute(query + "'sort_then_filter'}"), execute(query + "'filter_then_sort'}"));
+            }
+
+            List<Integer> pagedKeys = new ArrayList<>();
+            for (Row row : executeNetWithPaging("SELECT k FROM %s" + order, 7))
+                pagedKeys.add(row.getInt("k"));
+            assertThat(pagedKeys).as(options).hasSize(150).isEqualTo(keysOf(execute("SELECT k FROM %s" + order)));
+        }
+
         // In a staggered multi-segment Format JA SSTable, title is sparse while body splits across multiple segments.
         SegmentBuilder.updateLastValidSegmentRowId(400L);
         compactWithSavedMode();
@@ -1367,19 +1441,35 @@ public class MultiColumnBM25Test extends SAITester
         assertInvalidMessage("is too large to be sent to the replicas",
                              "SELECT pk FROM %s ORDER BY (title, body) BM25 OF ? LIMIT 5", maxQuery.toString());
 
-        // Direction, options, single-column type refusal, empty/stopword query, combining orderings, and FACET BY.
+        // Direction, options, single-column type/tie_breaker refusal, fuzzy/prefix refusal, empty/stopword query, combining orderings, and FACET BY.
         assertInvalidMessage("Descending BM25 ordering is not supported",
                              "SELECT pk FROM %s ORDER BY (title, body) BM25 OF 'hello' DESC LIMIT 5");
-        assertInvalidMessage("bm25_options type must be best_fields or cross_fields",
-                             "SELECT pk FROM %s ORDER BY (title, body) BM25 OF 'hello' LIMIT 5 WITH bm25_options = {'type': 'most_fields'}");
-        assertInvalidMessage("bm25_options type must be best_fields or cross_fields",
-                             "SELECT pk FROM %s ORDER BY (title, body) BM25 OF 'hello' LIMIT 5 WITH bm25_options = {'type': 'best_fields_per_word'}");
+        assertInvalidMessage("bm25_options type must be best_fields_per_word, best_fields, most_fields, or cross_fields",
+                             "SELECT pk FROM %s ORDER BY (title, body) BM25 OF 'hello' LIMIT 5 WITH bm25_options = {'type': 'phrase'}");
+        assertInvalidMessage("Cannot combine tie_breaker with type most_fields",
+                             "SELECT pk FROM %s ORDER BY (title, body) BM25 OF 'hello' LIMIT 5 WITH bm25_options = {'type': 'most_fields', 'tie_breaker': '0.3'}");
         assertInvalidMessage("bm25_options type is only supported for multi-column BM25 ordering",
                              "SELECT pk FROM %s ORDER BY title BM25 OF 'hello' LIMIT 5 WITH bm25_options = {'type': 'cross_fields'}");
+        assertInvalidMessage("bm25_options tie_breaker is only supported for multi-column BM25 ordering",
+                             "SELECT pk FROM %s ORDER BY title BM25 OF 'hello' LIMIT 5 WITH bm25_options = {'tie_breaker': '0.3'}");
+        assertInvalidMessage("Fuzzy and prefix options in bm25_options are not yet supported on column BM25 indexes",
+                             "SELECT pk FROM %s ORDER BY (title, body) BM25 OF 'hello' LIMIT 5 WITH bm25_options = {'fuzziness': 'AUTO'}");
+        assertInvalidMessage("Fuzzy and prefix options in bm25_options are not yet supported on column BM25 indexes",
+                             "SELECT pk FROM %s ORDER BY (title, body) BM25 OF 'hello' LIMIT 5 WITH bm25_options = {'fuzziness': '1', 'prefix_length': '1'}");
+        assertInvalidMessage("Fuzzy and prefix options in bm25_options are not yet supported on column BM25 indexes",
+                             "SELECT pk FROM %s ORDER BY (title, body) BM25 OF 'hello' LIMIT 5 WITH bm25_options = {'prefix': 'true', 'max_expansions': '10'}");
+        assertInvalidMessage("Fuzzy and prefix options in bm25_options are not yet supported on column BM25 indexes",
+                             "SELECT pk FROM %s ORDER BY title BM25 OF 'hello' LIMIT 5 WITH bm25_options = {'fuzziness': '2'}");
         assertInvalidMessage("Unknown bm25_options key 'mode'",
                              "SELECT pk FROM %s ORDER BY (title, body) BM25 OF 'hello' LIMIT 5 WITH bm25_options = {'mode': 'cross_fields'}");
-        assertInvalidMessage("BM25 query must contain at least one term",
-                             "SELECT pk FROM %s ORDER BY (title, body) BM25 OF 'the and' LIMIT 5");
+        execute("INSERT INTO %s (pk, ck, title, body) VALUES ('p', 'c', 'hello world', 'hello world')");
+        for (BM25Options.Type type : BM25Options.Type.values())
+        {
+            for (String query : new String[]{ "", "the and" })
+                assertInvalidMessage("BM25 query must contain at least one term",
+                                     "SELECT pk FROM %s ORDER BY (title, body) BM25 OF '" + query + "' LIMIT 5 WITH bm25_options = {'type': '" + type.cqlName + "'}");
+            assertEmpty(execute("SELECT pk FROM %s ORDER BY (title, body) BM25 OF 'hello world' LIMIT 5 WITH bm25_options = {'type': '" + type.cqlName + "', 'minimum_should_match': '3'}"));
+        }
         assertInvalidMessage("doesn't support other ordering columns",
                              "SELECT pk FROM %s ORDER BY (title, body) BM25 OF 'hello', ck LIMIT 5");
         assertInvalidMessage("FACET BY is not supported with multi-column BM25 ordering",
@@ -2244,6 +2334,214 @@ public class MultiColumnBM25Test extends SAITester
         assertThatThrownBy(() -> execute("SELECT k FROM " + quotedTable + " ORDER BY (title, body) BM25 OF 'alpha' LIMIT 5"))
             .isInstanceOf(InvalidRequestException.class)
             .hasMessageContaining("ALTER TABLE " + quotedTable + " WITH allow_multi_column_bm25 = true");
+    }
+
+    /**
+     * Verifies OpenSearch-aligned {@code best_fields}, {@code most_fields}, {@code best_fields_per_word},
+     * and {@code cross_fields} with {@code tie_breaker}, {@code AND}, {@code OR}, and
+     * {@code minimum_should_match} across GA (reconciled live), JA memtable, clean JA SSTable, and
+     * overlapping JA SSTables with divided rows.
+     */
+    @Test
+    public void testAllScoringTypesTieBreakerAndIndependentPerColumnMatching() throws Throwable
+    {
+        for (Version version : new Version[]{ Version.GA, Version.JA })
+        {
+            SAIUtil.setCurrentVersion(version);
+            createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text, tags text) WITH allow_multi_column_bm25 = true");
+            disableCompaction();
+            createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+            createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+            createIndex("CREATE CUSTOM INDEX ON %s(tags) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+
+            // k=1: has all 3 words in BOTH title and body (benefits from tie_breaker and most_fields).
+            // k=2: has all 3 words in title only (shorter title than k=1, beats k=1 when tie_breaker=0).
+            // k=3: has 'alpha beta' in title and 'gamma' in body (cross-column match only for AND; 2-word match in title for msm=2).
+            // k=4: has 'alpha' in title, 'beta' in body, 'gamma' in tags (cross-column match for bfpw AND; fails best_fields/most_fields for msm>=2).
+            // k=5: has 'alpha beta' in body and 'alpha beta' in tags (matches msm=2 in TWO fields; fails AND).
+            execute("INSERT INTO %s (k, title, body, tags) VALUES (1, 'alpha beta gamma pad', 'alpha beta gamma', 'pad')");
+            execute("INSERT INTO %s (k, title, body, tags) VALUES (2, 'alpha beta gamma', 'pad', 'pad')");
+            execute("INSERT INTO %s (k, title, body, tags) VALUES (3, 'alpha beta pad pad', 'gamma pad pad', 'pad')");
+            execute("INSERT INTO %s (k, title, body, tags) VALUES (4, 'alpha pad pad', 'beta pad pad', 'gamma pad pad')");
+            execute("INSERT INTO %s (k, title, body, tags) VALUES (5, 'pad', 'alpha beta', 'alpha beta')");
+            for (int k = 10; k < 20; k++)
+                execute("INSERT INTO %s (k, title, body, tags) VALUES (?, 'noise one', 'noise two', 'noise three')", k);
+
+            beforeAndAfterFlush(() -> {
+                String base = "SELECT k, score() FROM %s ORDER BY (title ^ 2.0, body ^ 1.5, tags ^ 1.0) BM25 OF 'alpha beta gamma' LIMIT 10";
+
+                // best_fields_per_word AND without tie_breaker: k=1,2,3,4 all match; k=2 beats k=1 due to shorter title.
+                List<Integer> bfpw0 = keysOf(execute(base + " WITH bm25_options = {'type': 'best_fields_per_word'}"));
+                assertThat(bfpw0).containsExactlyInAnyOrder(1, 2, 3, 4);
+                assertThat(bfpw0.get(0)).isEqualTo(2);
+
+                // best_fields_per_word AND with tie_breaker=0.8: k=1 gains body credit and overtakes k=2.
+                List<Integer> bfpwTb = keysOf(execute(base + " WITH bm25_options = {'type': 'best_fields_per_word', 'tie_breaker': '0.8'}"));
+                assertThat(bfpwTb).containsExactlyInAnyOrder(1, 2, 3, 4);
+                assertThat(bfpwTb.get(0)).isEqualTo(1);
+
+                // best_fields AND: only k=1 and k=2 have all 3 words in a single column; k=2 wins without tie_breaker.
+                List<Integer> bfAnd0 = keysOf(execute(base + " WITH bm25_options = {'type': 'best_fields'}"));
+                assertThat(bfAnd0).containsExactly(2, 1);
+
+                // best_fields AND with tie_breaker=0.8: k=1 gains 0.8 * bodyScore and beats k=2.
+                List<Integer> bfAndTb = keysOf(execute(base + " WITH bm25_options = {'type': 'best_fields', 'tie_breaker': '0.8'}"));
+                assertThat(bfAndTb).containsExactly(1, 2);
+
+                // best_fields with minimum_should_match=2 (and 67%): k=1, 2, 3, 5 match (k=4 has at most 1 word per column).
+                List<Integer> bfMsm2 = keysOf(execute(base + " WITH bm25_options = {'type': 'best_fields', 'minimum_should_match': '2'}"));
+                assertThat(bfMsm2).containsExactlyInAnyOrder(1, 2, 3, 5);
+                List<Integer> bfPct = keysOf(execute(base + " WITH bm25_options = {'type': 'best_fields', 'minimum_should_match': '67%%'}"));
+                assertThat(bfPct).isEqualTo(bfMsm2);
+
+                // most_fields AND: only k=1 and k=2 match; k=1 sums title + body and beats k=2.
+                List<Integer> mfAnd = keysOf(execute(base + " WITH bm25_options = {'type': 'most_fields'}"));
+                assertThat(mfAnd).containsExactly(1, 2);
+
+                // most_fields with minimum_should_match=2: k=1, 2, 3, 5 match; k=4 excluded.
+                List<Integer> mfMsm2 = keysOf(execute(base + " WITH bm25_options = {'type': 'most_fields', 'minimum_should_match': '2'}"));
+                assertThat(mfMsm2).containsExactlyInAnyOrder(1, 2, 3, 5);
+                assertThat(mfMsm2.get(0)).isEqualTo(1);
+
+                // most_fields OR: all 5 rows match, k=1 wins.
+                List<Integer> mfOr = keysOf(execute(base + " WITH bm25_options = {'type': 'most_fields', 'operator': 'OR'}"));
+                assertThat(mfOr).containsExactlyInAnyOrder(1, 2, 3, 4, 5);
+                assertThat(mfOr.get(0)).isEqualTo(1);
+            });
+        }
+
+        // Heterogeneous analyzers under best_fields and most_fields evaluate each column's own analyzed words.
+        SAIUtil.setCurrentVersion(Version.JA);
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text) WITH allow_multi_column_bm25 = true");
+        disableCompaction();
+        createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'english'}");
+        createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+
+        // Query 'the running fast':
+        //   title (english): ['run', 'fast'] (2 words)
+        //   body (standard): ['the', 'running', 'fast'] (3 words)
+        // k=1: title has 'running fast' (matches english AND), body has 'running fast' (missing 'the' for standard AND).
+        // k=2: title has 'other', body has 'the running fast' (matches standard AND).
+        // k=3: title has 'other', body has 'running fast' (only 2 of 3 words in standard -> fails AND, passes msm=2).
+        execute("INSERT INTO %s (k, title, body) VALUES (1, 'running fast', 'running fast')");
+        execute("INSERT INTO %s (k, title, body) VALUES (2, 'other', 'the running fast')");
+        execute("INSERT INTO %s (k, title, body) VALUES (3, 'other', 'running fast')");
+
+        beforeAndAfterFlush(() -> {
+            assertRowsIgnoringOrder(execute("SELECT k FROM %s ORDER BY (title ^ 2.0, body ^ 1.0) BM25 OF 'the running fast' LIMIT 10 WITH bm25_options = {'type': 'best_fields'}"),
+                                    row(1), row(2));
+            assertRowsIgnoringOrder(execute("SELECT k FROM %s ORDER BY (title ^ 2.0, body ^ 1.0) BM25 OF 'the running fast' LIMIT 10 WITH bm25_options = {'type': 'most_fields'}"),
+                                    row(1), row(2));
+            assertRowsIgnoringOrder(execute("SELECT k FROM %s ORDER BY (title ^ 2.0, body ^ 1.0) BM25 OF 'the running fast' LIMIT 10 WITH bm25_options = {'type': 'best_fields', 'minimum_should_match': '2'}"),
+                                    row(1), row(2), row(3));
+            // Stopword-only query for english ('the') leaves title with 0 words and matches only via standard body.
+            assertRows(execute("SELECT k FROM %s ORDER BY (title ^ 2.0, body ^ 1.0) BM25 OF 'the' LIMIT 10 WITH bm25_options = {'type': 'best_fields'}"),
+                       row(2));
+            assertRows(execute("SELECT k FROM %s ORDER BY (title ^ 2.0, body ^ 1.0) BM25 OF 'the' LIMIT 10 WITH bm25_options = {'type': 'most_fields'}"),
+                       row(2));
+        });
+
+        // Verify divided rows across overlapping SSTables for tie_breaker > 0, best_fields, and most_fields.
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text) WITH allow_multi_column_bm25 = true");
+        disableCompaction();
+        createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+        createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+
+        // k=1 split across SSTable 1 (title) and SSTable 2 (body); k=2 clean in SSTable 1.
+        execute("INSERT INTO %s (k, title) VALUES (1, 'alpha beta pad')");
+        execute("INSERT INTO %s (k, title, body) VALUES (2, 'alpha beta', 'pad')");
+        for (int k = 10; k < 30; k++)
+            execute("INSERT INTO %s (k, title, body) VALUES (?, 'noise one', 'noise two')", k);
+        flush();
+
+        execute("INSERT INTO %s (k, body) VALUES (1, 'alpha beta')");
+        flush();
+        awaitSharedRows();
+
+        // With tie_breaker=0.8 or most_fields, divided row k=1 must outscore clean row k=2 on the fast path.
+        assertRows(execute("SELECT k FROM %s ORDER BY (title ^ 2.0, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 1 WITH bm25_options = {'type': 'best_fields_per_word', 'tie_breaker': '0.8'}"),
+                   row(1));
+        assertRows(execute("SELECT k FROM %s ORDER BY (title ^ 2.0, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 1 WITH bm25_options = {'type': 'cross_fields', 'tie_breaker': '0.8'}"),
+                   row(1));
+        assertRows(execute("SELECT k FROM %s ORDER BY (title ^ 2.0, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 1 WITH bm25_options = {'type': 'best_fields', 'tie_breaker': '0.8'}"),
+                   row(1));
+        assertRows(execute("SELECT k FROM %s ORDER BY (title ^ 2.0, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 1 WITH bm25_options = {'type': 'most_fields'}"),
+                   row(1));
+    }
+
+    /**
+     * The best row is late, in a block of a dense column that ends long before the blocks of the sparse columns.
+     */
+    @Test
+    public void testPerColumnTypesWithSkewedColumnDensities() throws Throwable
+    {
+        int lateRow = 3520;
+        List<Integer> keys = new ArrayList<>();
+        for (int k = 0; k < 8000; k++)
+            keys.add(k);
+        keys.sort(Comparator.comparing(k -> Murmur3Partitioner.instance.decorateKey(Int32Type.instance.decompose(k))));
+
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text, tags text) WITH allow_multi_column_bm25 = true");
+        disableCompaction();
+        for (String column : new String[]{ "title", "body", "tags" })
+            createIndex("CREATE CUSTOM INDEX ON %s(" + column + ") USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+        for (int i = 0; i < keys.size(); i++)
+        {
+            String title = i == 0 ? "alpha ".repeat(20) : i % 16 == 0 ? "alpha " + "pad ".repeat(12) : "pad pad pad";
+            String body = i == 0 ? "pad" : i == lateRow ? "alpha ".repeat(6) : i % 2 == 0 ? "alpha " + "pad ".repeat(30) : "pad pad pad";
+            execute("INSERT INTO %s (k, title, body, tags) VALUES (?, ?, ?, ?)", keys.get(i), title, body, "pad");
+        }
+        assertSkewedTopK("title, body ^ 3", keys.get(lateRow),
+                         "'type': 'most_fields'",
+                         "'type': 'best_fields', 'tie_breaker': '0.9'");
+
+        // Many rows tie with the best score of tags, so that their blocks are read without raising the threshold.
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text, tags text) WITH allow_multi_column_bm25 = true");
+        disableCompaction();
+        for (String column : new String[]{ "title", "body", "tags" })
+            createIndex("CREATE CUSTOM INDEX ON %s(" + column + ") USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+        for (int i = 0; i < keys.size(); i++)
+        {
+            String body = i == lateRow ? "alpha ".repeat(20) : i % 2 == 0 ? "alpha " + "pad ".repeat(60) : "pad";
+            String other = i % 16 == 0 ? "alpha" : "pad";
+            execute("INSERT INTO %s (k, title, body, tags) VALUES (?, ?, ?, ?)", keys.get(i), other, body, other);
+        }
+        assertSkewedTopK("title ^ 0.9, body ^ 3, tags", keys.get(lateRow), "'type': 'best_fields'");
+    }
+
+    /**
+     * The scores of the memtable, which scores all rows, are the expected ones of the SSTable.
+     */
+    private void assertSkewedTopK(String columns, int bestKey, String... options) throws Throwable
+    {
+        int[] limits = { 1, 2, 10 };
+        List<UntypedResultSet> expected = new ArrayList<>();
+        for (String option : options)
+        {
+            for (int limit : limits)
+                expected.add(execute("SELECT k, score() FROM %s ORDER BY (" + columns + ") BM25 OF 'alpha' LIMIT " + limit + " WITH bm25_options = {" + option + '}'));
+        }
+        flush();
+        assertLiveSstablesHaveNoTombstones();
+
+        int i = 0;
+        for (String option : options)
+        {
+            for (int limit : limits)
+            {
+                UntypedResultSet actual = execute("SELECT k, score() FROM %s ORDER BY (" + columns + ") BM25 OF 'alpha' LIMIT " + limit + " WITH bm25_options = {" + option + '}');
+                assertThat(keysOf(actual).get(0)).as(option + " LIMIT " + limit).isEqualTo(bestKey);
+                assertSameKeyScoreResults(actual, expected.get(i++));
+            }
+        }
+    }
+
+    private static List<Integer> keysOf(UntypedResultSet rs)
+    {
+        List<Integer> keys = new ArrayList<>();
+        for (UntypedResultSet.Row r : rs)
+            keys.add(r.getInt("k"));
+        return keys;
     }
 
     private static List<File> awaitSharedRowsFiles(TableId tableId) throws InterruptedException

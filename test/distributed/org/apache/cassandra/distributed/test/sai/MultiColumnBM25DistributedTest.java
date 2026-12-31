@@ -33,8 +33,10 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /**
  * Multi-node distributed tests for multi-column weighted BM25 ordering, verifying wire serialization,
- * {@code score()} projection, replica merging when leading columns are null, {@code best_fields} vs
- * {@code cross_fields}, {@code OR} / {@code minimum_should_match}, and {@code WHERE} filters.
+ * {@code score()} projection, replica merging when leading columns are null, all four scoring
+ * {@code type}s ({@code best_fields_per_word}, {@code cross_fields}, {@code best_fields}, and
+ * {@code most_fields}), {@code tie_breaker}, {@code OR} / {@code minimum_should_match}, and
+ * {@code WHERE} filters.
  */
 public class MultiColumnBM25DistributedTest extends TestBaseImpl
 {
@@ -179,6 +181,78 @@ public class MultiColumnBM25DistributedTest extends TestBaseImpl
             assertThat(msm).hasNumberOfRows(2);
             assertThat((Integer) msm[0][0]).isEqualTo(3);
             assertThat((Integer) msm[1][0]).isEqualTo(4);
+        };
+
+        verify.run();
+        cluster.forEach(n -> n.flush(KS_RF3));
+        verify.run();
+    }
+
+    @Test
+    public void testAllTypesAndTieBreakerAcrossNodesRF3()
+    {
+        String tbl = createTable(KS_RF3);
+
+        // k=1: both 'alpha' and 'beta' in BOTH title and body (benefits from tie_breaker and most_fields).
+        // k=2: both 'alpha' and 'beta' in title only (strong title match, no body boost).
+        // k=3: 'alpha' in title, 'beta' in body (matches best_fields_per_word/cross_fields AND, fails best_fields/most_fields AND).
+        // k=4: both 'alpha' and 'beta' in body only.
+        cluster.coordinator(1).execute("INSERT INTO " + tbl + " (k, title, body, cat) VALUES (1, 'alpha beta filler', 'alpha beta', 1)", ConsistencyLevel.QUORUM);
+        cluster.coordinator(1).execute("INSERT INTO " + tbl + " (k, title, body, cat) VALUES (2, 'alpha beta', 'filler', 1)", ConsistencyLevel.QUORUM);
+        cluster.coordinator(1).execute("INSERT INTO " + tbl + " (k, title, body, cat) VALUES (3, 'alpha', 'beta', 1)", ConsistencyLevel.QUORUM);
+        cluster.coordinator(1).execute("INSERT INTO " + tbl + " (k, title, body, cat) VALUES (4, 'filler', 'alpha beta', 1)", ConsistencyLevel.QUORUM);
+        for (int k = 10; k < 20; k++)
+            cluster.coordinator(1).execute("INSERT INTO " + tbl + " (k, title, body, cat) VALUES (?, 'noise one', 'noise two', 2)", ConsistencyLevel.QUORUM, k);
+
+        Runnable verify = () -> {
+            // best_fields_per_word without tie_breaker: k=2 (shorter title) beats k=1, and k=3 matches cross-column AND.
+            Object[][] bfpw0 = cluster.coordinator(2).execute(
+                "SELECT k, score() FROM " + tbl + " ORDER BY (title ^ 2.0, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 10 WITH bm25_options = {'type': 'best_fields_per_word'}",
+                ConsistencyLevel.QUORUM);
+            assertThat(bfpw0).hasNumberOfRows(4);
+            assertThat((Integer) bfpw0[0][0]).isEqualTo(2);
+
+            // best_fields_per_word with tie_breaker=0.8: k=1 gains body credit and overtakes k=2.
+            Object[][] bfpwTb = cluster.coordinator(3).execute(
+                "SELECT k, score() FROM " + tbl + " ORDER BY (title ^ 2.0, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 10 WITH bm25_options = {'type': 'best_fields_per_word', 'tie_breaker': '0.8'}",
+                ConsistencyLevel.QUORUM);
+            assertThat(bfpwTb).hasNumberOfRows(4);
+            assertThat((Integer) bfpwTb[0][0]).isEqualTo(1);
+
+            // cross_fields with tie_breaker=0.8: k=1 also overtakes k=2.
+            Object[][] crossTb = cluster.coordinator(1).execute(
+                "SELECT k, score() FROM " + tbl + " ORDER BY (title ^ 2.0, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 10 WITH bm25_options = {'type': 'cross_fields', 'tie_breaker': '0.8'}",
+                ConsistencyLevel.QUORUM);
+            assertThat(crossTb).hasNumberOfRows(4);
+            assertThat((Integer) crossTb[0][0]).isEqualTo(1);
+
+            // best_fields under AND: k=3 is excluded because neither column alone has both words; k=2 wins without tie_breaker.
+            Object[][] bf0 = cluster.coordinator(2).execute(
+                "SELECT k, score() FROM " + tbl + " ORDER BY (title ^ 2.0, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 10 WITH bm25_options = {'type': 'best_fields'}",
+                ConsistencyLevel.QUORUM);
+            assertThat(bf0).hasNumberOfRows(3);
+            assertThat((Integer) bf0[0][0]).isEqualTo(2);
+
+            // best_fields with tie_breaker=0.8 under AND: k=1 gains body credit and wins, k=3 still excluded.
+            Object[][] bfTb = cluster.coordinator(3).execute(
+                "SELECT k, score() FROM " + tbl + " ORDER BY (title ^ 2.0, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 10 WITH bm25_options = {'type': 'best_fields', 'tie_breaker': '0.8'}",
+                ConsistencyLevel.QUORUM);
+            assertThat(bfTb).hasNumberOfRows(3);
+            assertThat((Integer) bfTb[0][0]).isEqualTo(1);
+
+            // most_fields under AND: k=3 excluded; k=1 sums both matching columns and beats k=2.
+            Object[][] mfAnd = cluster.coordinator(1).execute(
+                "SELECT k, score() FROM " + tbl + " ORDER BY (title ^ 2.0, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 10 WITH bm25_options = {'type': 'most_fields'}",
+                ConsistencyLevel.QUORUM);
+            assertThat(mfAnd).hasNumberOfRows(3);
+            assertThat((Integer) mfAnd[0][0]).isEqualTo(1);
+
+            // most_fields under OR: all 4 rows match.
+            Object[][] mfOr = cluster.coordinator(2).execute(
+                "SELECT k, score() FROM " + tbl + " ORDER BY (title ^ 2.0, body ^ 1.0) BM25 OF 'alpha beta' LIMIT 10 WITH bm25_options = {'operator': 'OR', 'type': 'most_fields'}",
+                ConsistencyLevel.QUORUM);
+            assertThat(mfOr).hasNumberOfRows(4);
+            assertThat((Integer) mfOr[0][0]).isEqualTo(1);
         };
 
         verify.run();

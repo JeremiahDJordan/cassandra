@@ -1763,17 +1763,12 @@ abstract public class Plan
             ByteBuffer raw = scan.predicate.lower.value.raw;
             ByteBuffer encoded = scan.predicate.lower.value.encoded;
             int fieldCount = query.fieldCount();
-            int wordCount = query.wordCount();
             for (int f = 0; f < fieldCount; f++)
             {
                 if (!scanIndex.equals(query.context(f).getIndexName()))
                     continue;
-                for (int w = 0; w < wordCount; w++)
-                {
-                    List<ByteBuffer> terms = query.word(w).terms(f);
-                    if (terms.contains(raw) || terms.contains(encoded))
-                        return true;
-                }
+                if (query.containsFieldTerm(f, raw) || query.containsFieldTerm(f, encoded))
+                    return true;
             }
             return false;
         }
@@ -1783,7 +1778,7 @@ abstract public class Plan
             if (ordering.isMultiColumnBM25())
             {
                 MultiColumnBM25Query query = ordering.getMultiColumnBM25Query();
-                if (query.wordCount() == 0)
+                if (!query.hasAnyMatchableField())
                     return false;
                 return source.contains(node -> isMultiColumnBm25QueryTermScan(node, query));
             }

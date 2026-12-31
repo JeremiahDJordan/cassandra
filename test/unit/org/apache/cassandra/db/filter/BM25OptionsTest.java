@@ -18,7 +18,10 @@ package org.apache.cassandra.db.filter;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 import org.junit.After;
 import org.junit.Before;
@@ -27,9 +30,12 @@ import org.junit.Test;
 import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.marshal.Redaction;
+import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.index.SecondaryIndexManager;
 import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.index.sai.SAIUtil;
 import org.apache.cassandra.index.sai.disk.format.Version;
+import org.apache.cassandra.index.sai.plan.Orderer;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.net.MessagingService;
@@ -61,6 +67,188 @@ public class BM25OptionsTest extends SAITester
     }
 
     @Test
+    public void testFromMapAllKeysAndValidation()
+    {
+        assertThat(BM25Options.fromMap(Collections.emptyMap())).isSameAs(BM25Options.NONE);
+        assertThat(BM25Options.NONE.toCQLString()).isEmpty();
+
+        // Type enum parsing (case-insensitive)
+        assertThat(BM25Options.Type.fromCql("best_fields_per_word")).isEqualTo(BM25Options.Type.BEST_FIELDS_PER_WORD);
+        assertThat(BM25Options.Type.fromCql("BEST_FIELDS")).isEqualTo(BM25Options.Type.BEST_FIELDS);
+        assertThat(BM25Options.Type.fromCql("Most_Fields")).isEqualTo(BM25Options.Type.MOST_FIELDS);
+        assertThat(BM25Options.Type.fromCql("CROSS_FIELDS")).isEqualTo(BM25Options.Type.CROSS_FIELDS);
+        assertThatThrownBy(() -> BM25Options.Type.fromCql("phrase"))
+            .isInstanceOf(InvalidRequestException.class)
+            .hasMessageContaining("best_fields_per_word, best_fields, most_fields, or cross_fields");
+
+        // minimum() and minimumShouldMatch()
+        BM25Options or = BM25Options.fromMap(Map.of("operator", "OR"));
+        assertThat(or.minimum()).isEqualTo(1);
+        assertThat(or.isDisjunctive()).isTrue();
+        assertThat(or.minimumShouldMatch(5)).isEqualTo(1);
+
+        BM25Options pct = BM25Options.fromMap(Map.of("minimum_should_match", "75%"));
+        assertThat(pct.minimum()).isEqualTo(-75);
+        assertThat(pct.minimumShouldMatch(1)).isEqualTo(1);
+        assertThat(pct.minimumShouldMatch(3)).isEqualTo(2);
+        assertThat(pct.minimumShouldMatch(4)).isEqualTo(3);
+
+        // most_fields accepts AND and minimum_should_match in BM25Options.fromMap
+        BM25Options mostAnd = BM25Options.fromMap(Map.of("type", "most_fields", "operator", "AND"));
+        assertThat(mostAnd.type()).isEqualTo(BM25Options.Type.MOST_FIELDS);
+        assertThat(mostAnd.isDisjunctive()).isFalse();
+        BM25Options mostMsm = BM25Options.fromMap(Map.of("type", "most_fields", "minimum_should_match", "2"));
+        assertThat(mostMsm.type()).isEqualTo(BM25Options.Type.MOST_FIELDS);
+        assertThat(mostMsm.minimum()).isEqualTo(2);
+
+        // tie_breaker allowed on best_fields_per_word, best_fields, cross_fields; refused on most_fields
+        for (String t : new String[]{ "best_fields_per_word", "best_fields", "cross_fields" })
+        {
+            BM25Options opts = BM25Options.fromMap(Map.of("type", t, "tie_breaker", "0.3"));
+            assertThat(opts.hasTieBreaker()).isTrue();
+            assertThat(opts.tieBreaker()).isEqualTo(0.3f);
+            assertThat(opts.hasExplicitType()).isTrue();
+        }
+        BM25Options negZero = BM25Options.fromMap(Map.of("tie_breaker", "-0.0"));
+        assertThat(negZero.hasTieBreaker()).isTrue();
+        assertThat(Float.floatToIntBits(negZero.tieBreaker())).isEqualTo(Float.floatToIntBits(0.0f));
+        assertThat(negZero).isEqualTo(BM25Options.NONE);
+
+        BM25Options one = BM25Options.fromMap(Map.of("tie_breaker", "1.0"));
+        assertThat(one.tieBreaker()).isEqualTo(1.0f);
+
+        assertThatThrownBy(() -> BM25Options.fromMap(Map.of("type", "most_fields", "tie_breaker", "0.3")))
+            .isInstanceOf(InvalidRequestException.class)
+            .hasMessageContaining("Cannot combine tie_breaker with type most_fields");
+        assertThatThrownBy(() -> BM25Options.fromMap(Map.of("type", "most_fields", "tie_breaker", "0.0")))
+            .isInstanceOf(InvalidRequestException.class)
+            .hasMessageContaining("Cannot combine tie_breaker with type most_fields");
+        for (String badTb : new String[]{ "-0.1", "1.1", "NaN", "Infinity", "-Infinity", "0.5f", "0.5d", "", "abc",
+                                          " 0.5", "0.5 ", "+0.5", "0x1p-1", "0X1P-1" })
+        {
+            assertThatThrownBy(() -> BM25Options.fromMap(Map.of("tie_breaker", badTb)))
+                .as("tie_breaker=" + badTb)
+                .isInstanceOf(InvalidRequestException.class)
+                .hasMessageContaining("tie_breaker");
+        }
+
+        // fuzziness: AUTO, 0, 1, 2
+        BM25Options fuzzyAuto = BM25Options.fromMap(Map.of("fuzziness", "auto"));
+        assertThat(fuzzyAuto.hasFuzziness()).isTrue();
+        assertThat(fuzzyAuto.isFuzzyAuto()).isTrue();
+        assertThat(fuzzyAuto.fuzzinessEdits()).isEqualTo(2);
+        assertThat(fuzzyAuto.maxEdits(0)).isEqualTo(0);
+        assertThat(fuzzyAuto.maxEdits(1)).isEqualTo(0);
+        assertThat(fuzzyAuto.maxEdits(2)).isEqualTo(0);
+        assertThat(fuzzyAuto.maxEdits(3)).isEqualTo(1);
+        assertThat(fuzzyAuto.maxEdits(5)).isEqualTo(1);
+        assertThat(fuzzyAuto.maxEdits(6)).isEqualTo(2);
+        assertThat(fuzzyAuto.maxEdits(12)).isEqualTo(2);
+
+        BM25Options fuzzy0 = BM25Options.fromMap(Map.of("fuzziness", "0"));
+        assertThat(fuzzy0).isEqualTo(BM25Options.NONE).hasSameHashCodeAs(BM25Options.NONE);
+        assertThat(fuzzy0.toCQLString()).isEmpty();
+        assertThat(fuzzy0.hasFuzziness()).isFalse();
+        assertThat(fuzzy0.fuzzinessEdits()).isZero();
+        assertThat(fuzzy0.maxEdits(10)).isZero();
+
+        BM25Options fuzzy1 = BM25Options.fromMap(Map.of("fuzziness", "1"));
+        assertThat(fuzzy1.hasFuzziness()).isTrue();
+        assertThat(fuzzy1.isFuzzyAuto()).isFalse();
+        assertThat(fuzzy1.fuzzinessEdits()).isEqualTo(1);
+        assertThat(fuzzy1.maxEdits(1)).isEqualTo(1);
+        assertThat(fuzzy1.maxEdits(8)).isEqualTo(1);
+
+        BM25Options fuzzy2 = BM25Options.fromMap(Map.of("fuzziness", "2"));
+        assertThat(fuzzy2.hasFuzziness()).isTrue();
+        assertThat(fuzzy2.isFuzzyAuto()).isFalse();
+        assertThat(fuzzy2.fuzzinessEdits()).isEqualTo(2);
+        assertThat(fuzzy2.maxEdits(2)).isEqualTo(2);
+        assertThat(fuzzy2).isNotEqualTo(fuzzyAuto);
+
+        for (String badFuzz : new String[]{ "AUTO:3,6", "3", "-1", "+1", "", "true" })
+        {
+            assertThatThrownBy(() -> BM25Options.fromMap(Map.of("fuzziness", badFuzz)))
+                .as("fuzziness=" + badFuzz)
+                .isInstanceOf(InvalidRequestException.class)
+                .hasMessageContaining("fuzziness");
+        }
+
+        // prefix_length
+        BM25Options withPrefixLen = BM25Options.fromMap(Map.of("fuzziness", "AUTO", "prefix_length", "2"));
+        assertThat(withPrefixLen.prefixLength()).isEqualTo(2);
+        assertThat(withPrefixLen.hasPrefixLength()).isTrue();
+        BM25Options withZeroPrefixLen = BM25Options.fromMap(Map.of("fuzziness", "1", "prefix_length", "0"));
+        assertThat(withZeroPrefixLen.prefixLength()).isZero();
+        assertThat(withZeroPrefixLen.hasPrefixLength()).isTrue();
+
+        assertThatThrownBy(() -> BM25Options.fromMap(Map.of("prefix_length", "1")))
+            .isInstanceOf(InvalidRequestException.class)
+            .hasMessageContaining("prefix_length requires a non-zero fuzziness");
+        assertThatThrownBy(() -> BM25Options.fromMap(Map.of("fuzziness", "0", "prefix_length", "0")))
+            .isInstanceOf(InvalidRequestException.class)
+            .hasMessageContaining("prefix_length requires a non-zero fuzziness");
+        for (String badPl : new String[]{ "-1", "+1", "1.5", "" })
+        {
+            assertThatThrownBy(() -> BM25Options.fromMap(Map.of("fuzziness", "1", "prefix_length", badPl)))
+                .isInstanceOf(InvalidRequestException.class)
+                .hasMessageContaining("prefix_length");
+        }
+
+        // prefix and max_expansions
+        BM25Options prefixTrue = BM25Options.fromMap(Map.of("prefix", "TRUE", "max_expansions", "100"));
+        assertThat(prefixTrue.isPrefix()).isTrue();
+        assertThat(prefixTrue.maxExpansions()).isEqualTo(100);
+        BM25Options prefixFalse = BM25Options.fromMap(Map.of("prefix", "false"));
+        assertThat(prefixFalse).isEqualTo(BM25Options.NONE).hasSameHashCodeAs(BM25Options.NONE);
+        assertThat(prefixFalse.toCQLString()).isEmpty();
+        BM25Options fuzzyExpansions = BM25Options.fromMap(Map.of("fuzziness", "1", "max_expansions", "25"));
+        assertThat(fuzzyExpansions.maxExpansions()).isEqualTo(25);
+
+        assertThatThrownBy(() -> BM25Options.fromMap(Map.of("max_expansions", "50")))
+            .isInstanceOf(InvalidRequestException.class)
+            .hasMessageContaining("max_expansions requires fuzziness or prefix");
+        assertThatThrownBy(() -> BM25Options.fromMap(Map.of("fuzziness", "0", "prefix", "false", "max_expansions", "50")))
+            .isInstanceOf(InvalidRequestException.class)
+            .hasMessageContaining("max_expansions requires fuzziness or prefix");
+        for (String badMe : new String[]{ "0", "-5", "+10", "abc", "" })
+        {
+            assertThatThrownBy(() -> BM25Options.fromMap(Map.of("prefix", "true", "max_expansions", badMe)))
+                .isInstanceOf(InvalidRequestException.class)
+                .hasMessageContaining("max_expansions");
+        }
+        assertThatThrownBy(() -> BM25Options.fromMap(Map.of("prefix", "yes")))
+            .isInstanceOf(InvalidRequestException.class)
+            .hasMessageContaining("prefix must be true or false");
+
+        // Canonical toCQLString(), equals(), hashCode() across all 8 keys
+        Map<String, String> fullA = new LinkedHashMap<>();
+        fullA.put("prefix", "true");
+        fullA.put("max_expansions", "50");
+        fullA.put("prefix_length", "1");
+        fullA.put("fuzziness", "auto");
+        fullA.put("tie_breaker", "0.25");
+        fullA.put("type", "cross_fields");
+        fullA.put("minimum_should_match", "75%");
+        BM25Options optsA = BM25Options.fromMap(fullA);
+
+        Map<String, String> fullB = new LinkedHashMap<>();
+        fullB.put("minimum_should_match", "75%");
+        fullB.put("type", "CROSS_FIELDS");
+        fullB.put("tie_breaker", "0.25");
+        fullB.put("fuzziness", "AUTO");
+        fullB.put("prefix_length", "1");
+        fullB.put("max_expansions", "50");
+        fullB.put("prefix", "TRUE");
+        BM25Options optsB = BM25Options.fromMap(fullB);
+
+        assertThat(optsA).isEqualTo(optsB).hasSameHashCodeAs(optsB);
+        assertThat(optsA.toCQLString()).isEqualTo(
+            "{'minimum_should_match': '75%', 'type': 'cross_fields', 'tie_breaker': '0.25', " +
+            "'fuzziness': 'AUTO', 'prefix_length': '1', 'max_expansions': '50', 'prefix': 'true'}");
+    }
+
+    @Test
     public void testToCQLString() throws Throwable
     {
         createIndexedTable();
@@ -69,9 +257,27 @@ public class BM25OptionsTest extends SAITester
         assertThat(command(" WITH bm25_options = {}").toCQLString(Redaction.NONE)).doesNotContain("bm25_options");
         assertThat(command(" WITH bm25_options = {'operator': 'AND'}").toCQLString(Redaction.NONE)).doesNotContain("bm25_options");
         assertInvalidMessage("bm25_options type is only supported for multi-column BM25 ordering",
+                             QUERY + " WITH bm25_options = {'type': 'best_fields_per_word'}");
+        assertInvalidMessage("bm25_options type is only supported for multi-column BM25 ordering",
                              QUERY + " WITH bm25_options = {'type': 'best_fields'}");
         assertInvalidMessage("bm25_options type is only supported for multi-column BM25 ordering",
+                             QUERY + " WITH bm25_options = {'type': 'most_fields'}");
+        assertInvalidMessage("bm25_options type is only supported for multi-column BM25 ordering",
                              QUERY + " WITH bm25_options = {'type': 'cross_fields'}");
+        assertInvalidMessage("bm25_options tie_breaker is only supported for multi-column BM25 ordering",
+                             QUERY + " WITH bm25_options = {'tie_breaker': '0.3'}");
+        assertInvalidMessage("bm25_options tie_breaker is only supported for multi-column BM25 ordering",
+                             QUERY + " WITH bm25_options = {'tie_breaker': '0.0'}");
+        for (String options : new String[]{ "{'fuzziness': 'AUTO'}",
+                                            "{'fuzziness': '0'}",
+                                            "{'fuzziness': '1', 'prefix_length': '1', 'max_expansions': '10'}",
+                                            "{'prefix': 'true', 'max_expansions': '20'}",
+                                            "{'prefix': 'false'}" })
+        {
+            for (String query : new String[]{ QUERY, MULTI_QUERY })
+                assertInvalidMessage("Fuzzy and prefix options in bm25_options are not yet supported on column BM25 indexes",
+                                     query + " WITH bm25_options = " + options);
+        }
 
         for (String options : new String[]{ "{'operator': 'OR'}",
                                             "{'minimum_should_match': '2'}",
@@ -83,10 +289,15 @@ public class BM25OptionsTest extends SAITester
 
         assertThat(multiCommand("").toCQLString(Redaction.NONE)).contains("ORDER BY (v ^ 2.0, v2) BM25 OF 'red g...");
         assertThat(multiCommand("").toCQLString(Redaction.REDACT)).contains("ORDER BY (v ^ 2.0, v2) BM25 OF ?");
-        assertThat(multiCommand(" WITH bm25_options = {'type': 'best_fields'}").toCQLString(Redaction.NONE)).doesNotContain("bm25_options");
+        assertThat(multiCommand(" WITH bm25_options = {'type': 'best_fields_per_word'}").toCQLString(Redaction.NONE)).doesNotContain("bm25_options");
+        assertThat(multiCommand(" WITH bm25_options = {'tie_breaker': '0.0'}").toCQLString(Redaction.NONE)).doesNotContain("bm25_options");
         for (String options : new String[]{ "{'type': 'cross_fields'}",
-                                            "{'operator': 'OR', 'type': 'cross_fields'}",
-                                            "{'minimum_should_match': '2', 'type': 'cross_fields'}" })
+                                            "{'type': 'best_fields'}",
+                                            "{'type': 'most_fields'}",
+                                            "{'tie_breaker': '0.3'}",
+                                            "{'operator': 'OR', 'type': 'cross_fields', 'tie_breaker': '0.5'}",
+                                            "{'minimum_should_match': '2', 'type': 'best_fields', 'tie_breaker': '0.25'}",
+                                            "{'minimum_should_match': '2', 'type': 'most_fields'}" })
         {
             assertThat(multiCommand(" WITH bm25_options = " + options).toCQLString(Redaction.NONE)).endsWith("WITH bm25_options = " + options);
             assertThat(multiCommand(" WITH bm25_options = " + options).toCQLString(Redaction.REDACT)).endsWith("WITH bm25_options = " + options);
@@ -112,12 +323,28 @@ public class BM25OptionsTest extends SAITester
         assertThat(two).isNotEqualTo(or).isNotEqualTo(percentage).isNotEqualTo(BM25Options.NONE);
         assertThat(or).isNotEqualTo(BM25Options.NONE);
 
-        assertMultiTransport("{'type': 'best_fields'}", BM25Options.NONE);
+        assertMultiTransport("{'type': 'best_fields_per_word'}", BM25Options.NONE);
+        assertMultiTransport("{'tie_breaker': '0.0'}", BM25Options.NONE);
+
+        BM25Options bfpwTb = multiCommand(" WITH bm25_options = {'tie_breaker': '0.3'}").rowFilter().bm25Options;
+        assertMultiTransport("{'type': 'best_fields_per_word', 'tie_breaker': 0.3}", bfpwTb);
+
         BM25Options cross = multiCommand(" WITH bm25_options = {'type': 'cross_fields'}").rowFilter().bm25Options;
         assertMultiTransport("{'type': 'CROSS_FIELDS'}", cross);
-        BM25Options orCross = multiCommand(" WITH bm25_options = {'operator': 'OR', 'type': 'cross_fields'}").rowFilter().bm25Options;
-        assertMultiTransport("{'operator': 'or', 'type': 'cross_fields'}", orCross);
-        assertThat(cross).isNotEqualTo(BM25Options.NONE).isNotEqualTo(orCross);
+        BM25Options orCrossTb = multiCommand(" WITH bm25_options = {'operator': 'OR', 'type': 'cross_fields', 'tie_breaker': '0.5'}").rowFilter().bm25Options;
+        assertMultiTransport("{'operator': 'or', 'type': 'cross_fields', 'tie_breaker': 0.5}", orCrossTb);
+
+        BM25Options bestFields = multiCommand(" WITH bm25_options = {'type': 'best_fields'}").rowFilter().bm25Options;
+        assertMultiTransport("{'type': 'BEST_FIELDS'}", bestFields);
+        BM25Options bestFieldsTb = multiCommand(" WITH bm25_options = {'minimum_should_match': '2', 'type': 'best_fields', 'tie_breaker': '0.25'}").rowFilter().bm25Options;
+        assertMultiTransport("{'minimum_should_match': 2, 'type': 'best_fields', 'tie_breaker': '0.25'}", bestFieldsTb);
+
+        BM25Options mostFields = multiCommand(" WITH bm25_options = {'type': 'most_fields'}").rowFilter().bm25Options;
+        assertMultiTransport("{'type': 'MOST_FIELDS'}", mostFields);
+        BM25Options mostFieldsOr = multiCommand(" WITH bm25_options = {'operator': 'OR', 'type': 'most_fields'}").rowFilter().bm25Options;
+        assertMultiTransport("{'operator': 'or', 'type': 'most_fields'}", mostFieldsOr);
+
+        assertThat(cross).isNotEqualTo(BM25Options.NONE).isNotEqualTo(bestFields).isNotEqualTo(mostFields).isNotEqualTo(bfpwTb);
     }
 
     @Test
@@ -126,22 +353,58 @@ public class BM25OptionsTest extends SAITester
         createIndexedTable();
         TableMetadata table = currentTableMetadata();
 
-        ReadCommand multiCmd = multiCommand(" WITH bm25_options = {'operator': 'OR', 'type': 'cross_fields'}");
-        List<RowFilter.Expression> exprs = multiCmd.rowFilter().expressions();
-        assertThat(exprs).hasSize(1);
-        assertThat(exprs.get(0)).isInstanceOf(RowFilter.MultiColumnBm25Expression.class);
-
-        // VERSION_DS_23 must refuse both multi-column BM25 and cross_fields.
-        try (DataOutputBuffer out = new DataOutputBuffer())
+        // VERSION_DS_23 must refuse multi-column BM25, all non-default types, and tie_breaker.
+        for (String opts : new String[]{ "",
+                                         " WITH bm25_options = {'operator': 'OR', 'type': 'cross_fields'}",
+                                         " WITH bm25_options = {'type': 'best_fields', 'tie_breaker': '0.3'}",
+                                         " WITH bm25_options = {'type': 'most_fields'}",
+                                         " WITH bm25_options = {'tie_breaker': '0.5'}" })
         {
-            assertThatThrownBy(() -> ReadCommand.serializer.serialize(multiCmd, out, MessagingService.VERSION_DS_23))
-                .hasMessageContaining("DS 24");
+            ReadCommand multiCmd = multiCommand(opts);
+            try (DataOutputBuffer out = new DataOutputBuffer())
+            {
+                assertThatThrownBy(() -> ReadCommand.serializer.serialize(multiCmd, out, MessagingService.VERSION_DS_23))
+                    .as(opts)
+                    .hasMessageContaining("DS 24");
+            }
         }
-        ReadCommand defaultTypeMulti = multiCommand("");
+
+        // Corrupt extended BM25Options bytes on the wire must be rejected.
         try (DataOutputBuffer out = new DataOutputBuffer())
         {
-            assertThatThrownBy(() -> ReadCommand.serializer.serialize(defaultTypeMulti, out, MessagingService.VERSION_DS_23))
-                .hasMessageContaining("DS 24");
+            out.writeByte(99);
+            out.writeFloat(0.0f);
+            try (DataInputBuffer in = new DataInputBuffer(out.buffer(), true))
+            {
+                assertThatThrownBy(() -> BM25Options.deserialize(in, false, true))
+                    .isInstanceOf(IOException.class)
+                    .hasMessageContaining("Invalid bm25_options type ordinal");
+            }
+        }
+        for (float badTb : new float[]{ -0.1f, 1.1f, Float.NaN, Float.POSITIVE_INFINITY })
+        {
+            try (DataOutputBuffer out = new DataOutputBuffer())
+            {
+                out.writeByte(BM25Options.Type.BEST_FIELDS.ordinal());
+                out.writeFloat(badTb);
+                try (DataInputBuffer in = new DataInputBuffer(out.buffer(), true))
+                {
+                    assertThatThrownBy(() -> BM25Options.deserialize(in, false, true))
+                        .isInstanceOf(IOException.class)
+                        .hasMessageContaining("tie_breaker");
+                }
+            }
+        }
+        try (DataOutputBuffer out = new DataOutputBuffer())
+        {
+            out.writeByte(BM25Options.Type.MOST_FIELDS.ordinal());
+            out.writeFloat(0.25f);
+            try (DataInputBuffer in = new DataInputBuffer(out.buffer(), true))
+            {
+                assertThatThrownBy(() -> BM25Options.deserialize(in, false, true))
+                    .isInstanceOf(IOException.class)
+                    .hasMessageContaining("most_fields");
+            }
         }
 
         // Duplicate column names on the wire must be rejected.
@@ -171,6 +434,26 @@ public class BM25OptionsTest extends SAITester
                         .hasMessageContaining("Invalid BM25 column weight");
                 }
             }
+        }
+    }
+
+    @Test
+    public void testReplicaRefusesMultiColumnOptionsOnSingleColumn()
+    {
+        createIndexedTable();
+        SecondaryIndexManager indexManager = getCurrentColumnFamilyStore().indexManager;
+
+        RowFilter filter = command("").rowFilter();
+        assertThat(Orderer.from(indexManager, filter.withBM25Options(BM25Options.fromMap(Map.of("operator", "OR")))).isBM25()).isTrue();
+        for (Map<String, String> options : List.of(Map.of("type", "cross_fields"),
+                                                   Map.of("type", "best_fields"),
+                                                   Map.of("type", "most_fields"),
+                                                   Map.of("tie_breaker", "0.3")))
+        {
+            assertThatThrownBy(() -> Orderer.from(indexManager, filter.withBM25Options(BM25Options.fromMap(options))))
+                .as(options.toString())
+                .isInstanceOf(InvalidRequestException.class)
+                .hasMessageContaining("is only supported for multi-column BM25 ordering");
         }
     }
 
@@ -215,7 +498,9 @@ public class BM25OptionsTest extends SAITester
 
         try (DataOutputBuffer out = new DataOutputBuffer())
         {
+            long expectedSize = ReadCommand.serializer.serializedSize(command, MessagingService.VERSION_DS_23);
             ReadCommand.serializer.serialize(command, out, MessagingService.VERSION_DS_23);
+            assertThat(out.getLength()).isEqualTo((int) expectedSize);
             try (DataInputBuffer in = new DataInputBuffer(out.buffer(), true))
             {
                 assertThat(ReadCommand.serializer.deserialize(in, MessagingService.VERSION_DS_23).rowFilter().bm25Options).isEqualTo(expected);
@@ -232,7 +517,9 @@ public class BM25OptionsTest extends SAITester
 
         try (DataOutputBuffer out = new DataOutputBuffer())
         {
+            long expectedSize = ReadCommand.serializer.serializedSize(command, MessagingService.VERSION_DS_24);
             ReadCommand.serializer.serialize(command, out, MessagingService.VERSION_DS_24);
+            assertThat(out.getLength()).isEqualTo((int) expectedSize);
             try (DataInputBuffer in = new DataInputBuffer(out.buffer(), true))
             {
                 ReadCommand deserialized = ReadCommand.serializer.deserialize(in, MessagingService.VERSION_DS_24);

@@ -19,11 +19,14 @@ package org.apache.cassandra.index.sai.disk.v10;
 import java.io.Closeable;
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import javax.annotation.Nullable;
 import javax.annotation.concurrent.NotThreadSafe;
 
+import org.apache.cassandra.db.filter.BM25Options;
 import org.apache.cassandra.index.json.text.RankedText;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.QueryContext;
@@ -50,11 +53,12 @@ import static org.apache.cassandra.index.sai.disk.v10.V10Bm25TopK.nextRefillBatc
 /**
  * Multi-column MaxScore and block-max top-K BM25 scorer for SAI format JA segments.
  * <p>
- * Computes exact {@link RankedText}-aligned best-field-per-word scores across participating columns
- * while skipping coarse skip nodes, 128-row posting blocks, non-essential words, and
- * {@link DocLengthsReader} lookups whose Pareto-skyline upper bounds cannot beat the current K-th
- * threshold. Lazy refill emits additional batches in strict {@code (score DESC, rowId ASC)} order
- * if callers drain past the initial top-K batch.
+ * Computes exact {@link RankedText}-aligned scores across participating columns for
+ * {@code best_fields_per_word}, {@code cross_fields}, {@code best_fields}, and {@code most_fields}
+ * (including {@code tie_breaker}) while skipping coarse skip nodes, 128-row posting blocks,
+ * non-essential words/fields, and {@link DocLengthsReader} lookups whose Pareto-skyline upper bounds
+ * cannot beat the current K-th threshold. Lazy refill emits additional batches in strict
+ * {@code (score DESC, rowId ASC)} order if callers drain past the initial top-K batch.
  */
 @NotThreadSafe
 public final class V10MultiColumnBm25Scorer
@@ -109,9 +113,10 @@ public final class V10MultiColumnBm25Scorer
     }
 
     /**
-     * Scores a format JA SSTable row-ID sub-range with word-level MaxScore and block-max pruning.
-     * Takes ownership of all opened {@code wordPostings}, {@code docLengthsReaders}, {@code pkm},
-     * and {@code rowExclusion} once returned.
+     * Scores a format JA SSTable row-ID sub-range for per-word modes ({@code best_fields_per_word}
+     * and {@code cross_fields}) with word-level MaxScore and block-max pruning. Takes ownership of
+     * all opened {@code wordPostings}, {@code docLengthsReaders}, {@code pkm}, and {@code rowExclusion}
+     * once returned.
      */
     public static CloseableIterator<PrimaryKeyWithSortKey> score(SSTableId<?> sstableId,
                                                                  PrimaryKeyMap pkm,
@@ -143,48 +148,86 @@ public final class V10MultiColumnBm25Scorer
                                                                filter,
                                                                rowExclusion,
                                                                stats);
-        iterator.fillInitialBatch();
-        if (!iterator.hasBufferedRows())
-        {
-            iterator.close();
-            return CloseableIterator.emptyIterator();
-        }
-        return iterator;
+        return firstBatchOf(iterator);
     }
 
-    private static final class MultiColumnIterator extends AbstractIterator<PrimaryKeyWithSortKey>
+    /**
+     * Scores a format JA SSTable row-ID sub-range for per-field modes ({@code best_fields} and
+     * {@code most_fields}) where each participating column evaluates {@code operator} and
+     * {@code minimum_should_match} independently. Takes ownership of all opened
+     * {@code fieldWordPostings}, {@code docLengthsReaders}, {@code pkm}, and {@code rowExclusion}
+     * once returned.
+     */
+    public static CloseableIterator<PrimaryKeyWithSortKey> scorePerField(SSTableId<?> sstableId,
+                                                                         PrimaryKeyMap pkm,
+                                                                         List<IndexContext> contexts,
+                                                                         long rangeBase,
+                                                                         int rangeMaxRelRow,
+                                                                         DocLengthsReader[] docLengthsReaders,
+                                                                         int[] fieldRowShifts,
+                                                                         FieldPosting[][][] fieldWordPostings,
+                                                                         MultiColumnBM25Query.Prepared prepared,
+                                                                         QueryContext queryContext,
+                                                                         int limit,
+                                                                         @Nullable SparseFixedBitSet filter,
+                                                                         @Nullable RowExclusion rowExclusion,
+                                                                         @Nullable V10Bm25Scorer.Stats stats) throws IOException
+    {
+        int boundedLimit = Math.min(Math.max(1, limit), MAX_WAND_BATCH);
+        PerFieldMultiColumnIterator iterator = new PerFieldMultiColumnIterator(sstableId,
+                                                                               pkm,
+                                                                               contexts,
+                                                                               rangeBase,
+                                                                               rangeMaxRelRow,
+                                                                               docLengthsReaders,
+                                                                               fieldRowShifts,
+                                                                               fieldGroups(fieldWordPostings, prepared, fieldRowShifts, rangeMaxRelRow, filter != null),
+                                                                               prepared,
+                                                                               queryContext,
+                                                                               boundedLimit,
+                                                                               filter,
+                                                                               rowExclusion,
+                                                                               stats);
+        return firstBatchOf(iterator);
+    }
+
+    private static CloseableIterator<PrimaryKeyWithSortKey> firstBatchOf(BatchIterator iterator) throws IOException
+    {
+        iterator.runBatch();
+        if (iterator.batchLen > 0)
+            return iterator;
+        iterator.close();
+        return CloseableIterator.emptyIterator();
+    }
+
+    /**
+     * Emits the rows of a segment sub-range in {@code (score DESC, rowId ASC)} order from top-K batches, and scores the
+     * next, larger batch when a caller drains past the current one.
+     */
+    private abstract static class BatchIterator extends AbstractIterator<PrimaryKeyWithSortKey>
     {
         private final SSTableId<?> sstableId;
         private final PrimaryKeyMap pkm;
-        private final IndexContext primaryContext;
         private final List<IndexContext> contexts;
-        private final MultiColumnBM25Query.Prepared prepared;
-        private final long rangeBase;
-        private final int rangeMaxRelRow;
+        protected final MultiColumnBM25Query.Prepared prepared;
+        protected final long rangeBase;
+        protected final int rangeMaxRelRow;
         private final DocLengthsReader[] docLengthsReaders;
         private final int[] fieldRowShifts;
-        private final WordGroup[] allWords;
-        private final int minimumShouldMatch;
-        private final QueryContext queryContext;
-        private final int initialLimit;
+        // The words of all fields under per-field scoring modes
+        protected final WordGroup[] allWords;
+        protected final QueryContext queryContext;
         @Nullable
-        private final SparseFixedBitSet filter;
+        protected final SparseFixedBitSet filter;
         @Nullable
-        private final RowExclusion rowExclusion;
+        protected final RowExclusion rowExclusion;
         @Nullable
-        private final V10Bm25Scorer.Stats stats;
-        private final boolean anyCoarseLevels;
+        protected final V10Bm25Scorer.Stats stats;
+        protected int rangeSteps;
 
         // Per-field doc-length cache for the current candidate row
         private final int[] cachedNormRow;
         private final byte[] cachedNorm;
-
-        // Reusable scratch arrays
-        private final double[] prefixGlobalUpper;
-        private final double[] prefixLocalUpper;
-        private final WordGroup[] matchedWords;
-        private double scratchCoarseUpper;
-        private int rangeSteps;
 
         // Current batch ready to emit in (score DESC, relRowId ASC) order
         private int[] batchRowIds;
@@ -201,91 +244,49 @@ public final class V10MultiColumnBm25Scorer
         private boolean sourcesClosed = false;
         private boolean closed = false;
 
-        MultiColumnIterator(SSTableId<?> sstableId,
-                            PrimaryKeyMap pkm,
-                            List<IndexContext> contexts,
-                            long rangeBase,
-                            int rangeMaxRelRow,
-                            DocLengthsReader[] docLengthsReaders,
-                            int[] fieldRowShifts,
-                            FieldPosting[][] wordPostings,
-                            MultiColumnBM25Query.Prepared prepared,
-                            QueryContext queryContext,
-                            int initialLimit,
-                            @Nullable SparseFixedBitSet filter,
-                            @Nullable RowExclusion rowExclusion,
-                            @Nullable V10Bm25Scorer.Stats stats) throws IOException
+        BatchIterator(SSTableId<?> sstableId,
+                      PrimaryKeyMap pkm,
+                      List<IndexContext> contexts,
+                      long rangeBase,
+                      int rangeMaxRelRow,
+                      DocLengthsReader[] docLengthsReaders,
+                      int[] fieldRowShifts,
+                      WordGroup[] allWords,
+                      MultiColumnBM25Query.Prepared prepared,
+                      QueryContext queryContext,
+                      int initialLimit,
+                      @Nullable SparseFixedBitSet filter,
+                      @Nullable RowExclusion rowExclusion,
+                      @Nullable V10Bm25Scorer.Stats stats)
         {
             this.sstableId = sstableId;
             this.pkm = pkm;
-            this.primaryContext = contexts.get(0);
             this.contexts = contexts;
-            this.prepared = prepared;
             this.rangeBase = rangeBase;
             this.rangeMaxRelRow = rangeMaxRelRow;
             this.docLengthsReaders = docLengthsReaders;
             this.fieldRowShifts = fieldRowShifts;
-            this.minimumShouldMatch = prepared.minimumShouldMatch();
+            this.allWords = allWords;
+            this.prepared = prepared;
             this.queryContext = queryContext;
-            this.initialLimit = initialLimit;
             this.currentBatchK = initialLimit;
             this.filter = filter;
             this.rowExclusion = rowExclusion;
             this.stats = stats;
-
-            int fieldCount = contexts.size();
-            this.cachedNormRow = new int[fieldCount];
+            this.cachedNormRow = new int[contexts.size()];
             Arrays.fill(this.cachedNormRow, -1);
-            this.cachedNorm = new byte[fieldCount];
-
-            int activeWordCount = 0;
-            for (int w = 0; w < wordPostings.length; w++)
-            {
-                if (wordPostings[w] != null && wordPostings[w].length > 0)
-                    activeWordCount++;
-            }
-
-            this.allWords = new WordGroup[activeWordCount];
-            boolean hasFilter = filter != null;
-            boolean hasCoarse = false;
-            int wi = 0;
-            for (int w = 0; w < wordPostings.length; w++)
-            {
-                FieldPosting[] fps = wordPostings[w];
-                if (fps == null || fps.length == 0)
-                    continue;
-                FieldTermCursor[] cursors = new FieldTermCursor[fps.length];
-                for (int c = 0; c < fps.length; c++)
-                {
-                    int f = fps[c].fieldIndex;
-                    FieldTermCursor cursor = new FieldTermCursor(f,
-                                                                 fps[c].postings,
-                                                                 fieldRowShifts[f],
-                                                                 rangeMaxRelRow,
-                                                                 prepared.wordWeight(w, f),
-                                                                 prepared.lengthFactors(f),
-                                                                 hasFilter);
-                    cursors[c] = cursor;
-                    if (cursor.coarseLevelCount > 0)
-                        hasCoarse = true;
-                }
-                this.allWords[wi++] = new WordGroup(w, prepared.wordMultiplicity(w), cursors);
-            }
-            this.anyCoarseLevels = hasCoarse;
-            this.prefixGlobalUpper = new double[activeWordCount];
-            this.prefixLocalUpper = new double[activeWordCount];
-            this.matchedWords = new WordGroup[activeWordCount];
+            this.cachedNorm = new byte[contexts.size()];
         }
 
-        void fillInitialBatch() throws IOException
-        {
-            runBatch(initialLimit);
-        }
+        /**
+         * @return the most rows that can match, 0 if too few words have postings
+         */
+        protected abstract long maxHits();
 
-        boolean hasBufferedRows()
-        {
-            return batchPos < batchLen;
-        }
+        /**
+         * Offers the rows that can be among the best ones to the heap, without those of earlier batches.
+         */
+        protected abstract void scoreInto(TopKHeap heap) throws IOException;
 
         @Override
         protected PrimaryKeyWithSortKey computeNext()
@@ -318,7 +319,7 @@ public final class V10MultiColumnBm25Scorer
             ceilingScore = score;
             ceilingRowId = relRowId;
             hasCeiling = true;
-            return new PrimaryKeyWithMultiColumnScore(primaryContext,
+            return new PrimaryKeyWithMultiColumnScore(contexts.get(0),
                                                       contexts,
                                                       sstableId,
                                                       pkm.primaryKeyFromRowId(rangeBase + relRowId),
@@ -328,59 +329,76 @@ public final class V10MultiColumnBm25Scorer
 
         private void refillNextBatch() throws IOException
         {
-            resetPostings();
+            Arrays.fill(cachedNormRow, -1);
+            for (int w = 0; w < allWords.length; w++)
+                allWords[w].reset();
             if (rowExclusion != null)
                 rowExclusion.reset();
             currentBatchK = nextRefillBatchK(currentBatchK);
-            runBatch(currentBatchK);
+            runBatch();
         }
 
-        private void runBatch(int batchK) throws IOException
+        private void runBatch() throws IOException
         {
             if (stats != null)
                 stats.passes++;
 
-            if (allWords.length < minimumShouldMatch)
-            {
-                batchLen = 0;
-                batchPos = 0;
-                exhausted = true;
-                closeSources();
-                return;
-            }
-
-            long maxHits = 0L;
-            for (int w = 0; w < allWords.length; w++)
-                maxHits += allWords[w].initialPostingCount();
-            maxHits = Math.max(1L, maxHits / minimumShouldMatch);
-
-            TopKHeap heap = new TopKHeap(Math.max(1, (int) Math.min(batchK, maxHits)));
-            scoreWords(heap);
-
-            if (stats != null)
-                stats.impactsDecoded = impactsDecoded();
-
-            int found = heap.size();
-            if (found > 0)
-            {
-                if (batchRowIds == null || batchRowIds.length < found)
-                {
-                    batchRowIds = new int[found];
-                    batchScores = new float[found];
-                }
-                heap.drainDescending(batchRowIds, batchScores);
-            }
-            batchLen = found;
             batchPos = 0;
-            if (found < batchK)
+            batchLen = 0;
+            long maxHits = maxHits();
+            if (maxHits > 0L)
+            {
+                TopKHeap heap = new TopKHeap((int) Math.min(currentBatchK, maxHits));
+                scoreInto(heap);
+
+                if (stats != null)
+                    stats.impactsDecoded = impactsDecoded();
+
+                batchLen = heap.size();
+                if (batchLen > 0)
+                {
+                    if (batchRowIds == null || batchRowIds.length < batchLen)
+                    {
+                        batchRowIds = new int[batchLen];
+                        batchScores = new float[batchLen];
+                    }
+                    heap.drainDescending(batchRowIds, batchScores);
+                }
+            }
+
+            if (batchLen < currentBatchK)
             {
                 exhausted = true;
                 closeSources();
             }
             else
             {
-                releasePostingBuffers();
+                for (int w = 0; w < allWords.length; w++)
+                    allWords[w].releaseBuffers();
             }
+        }
+
+        /**
+         * Skips rows affected by live memtable deletions or cell tombstones and those of earlier batches before they
+         * enter the heap.
+         *
+         * @param thresh the score that a row needs, -1 while the heap isn't full
+         * @return whether the row changed the threshold of the heap
+         */
+        protected final boolean offer(TopKHeap heap, float score, int relRow, float thresh)
+        {
+            if (score < thresh)
+                return false;
+            if (rowExclusion != null && rowExclusion.hasPrimaryKeyCheck())
+            {
+                score = rowExclusion.adjustScoreForPrimaryKey(pkm.primaryKeyFromRowId(rangeBase + relRow), score);
+                if (Float.isNaN(score) || score < thresh)
+                    return false;
+            }
+            if (hasCeiling && isAlreadyEmitted(score, relRow, ceilingScore, ceilingRowId))
+                return false;
+            heap.offer(score, relRow);
+            return heap.isFull() && heap.threshold() > thresh;
         }
 
         private long impactsDecoded()
@@ -398,7 +416,178 @@ public final class V10MultiColumnBm25Scorer
             return decoded;
         }
 
-        private void scoreWords(TopKHeap heap) throws IOException
+        protected final byte getEncodedNorm(int fieldIndex, int relRow) throws IOException
+        {
+            if (cachedNormRow[fieldIndex] == relRow)
+                return cachedNorm[fieldIndex];
+            if (stats != null)
+                stats.docLenReads++;
+            int localRow = relRow - fieldRowShifts[fieldIndex];
+            int docLen = docLengthsReaders[fieldIndex].get(localRow);
+            byte norm = V10Bm25Impacts.encodeNorm(docLen);
+            cachedNormRow[fieldIndex] = relRow;
+            cachedNorm[fieldIndex] = norm;
+            return norm;
+        }
+
+        private void closeSources()
+        {
+            if (sourcesClosed)
+                return;
+            sourcesClosed = true;
+            for (int w = 0; w < allWords.length; w++)
+                allWords[w].closePostings();
+            for (int f = 0; f < docLengthsReaders.length; f++)
+                FileUtils.closeQuietly(docLengthsReaders[f]);
+            FileUtils.closeQuietly(rowExclusion);
+        }
+
+        @Override
+        public void close()
+        {
+            if (closed)
+                return;
+            closed = true;
+            try
+            {
+                closeSources();
+            }
+            finally
+            {
+                FileUtils.closeQuietly(pkm);
+            }
+        }
+    }
+
+    /**
+     * @param wordPostings by word, {@code null} for one without postings
+     */
+    private static WordGroup[] wordGroups(FieldPosting[][] wordPostings,
+                                          MultiColumnBM25Query.Prepared prepared,
+                                          int[] fieldRowShifts,
+                                          int rangeMaxRelRow,
+                                          boolean hasFilter) throws IOException
+    {
+        // Per-field scoring modes apply tie_breaker to the scores of whole fields instead.
+        boolean hasShare = !prepared.isPerFieldMode() && prepared.hasShare();
+        boolean hasBest = !hasShare || prepared.hasBestPart();
+        boolean usePart27 = hasShare || prepared.type() == BM25Options.Type.MOST_FIELDS;
+        float tieBreaker = hasShare ? prepared.tieBreaker() : 0.0f;
+        List<WordGroup> words = new ArrayList<>(wordPostings.length);
+        for (int w = 0; w < wordPostings.length; w++)
+        {
+            FieldPosting[] postings = wordPostings[w];
+            if (postings == null)
+                continue;
+            FieldTermCursor[] cursors = new FieldTermCursor[postings.length];
+            for (int c = 0; c < cursors.length; c++)
+            {
+                int f = postings[c].fieldIndex;
+                float weight = prepared.wordWeight(w, f);
+                cursors[c] = new FieldTermCursor(f,
+                                                 postings[c].postings,
+                                                 fieldRowShifts[f],
+                                                 rangeMaxRelRow,
+                                                 weight * (1.0f - tieBreaker),
+                                                 weight * tieBreaker,
+                                                 hasShare,
+                                                 hasBest,
+                                                 usePart27,
+                                                 prepared.lengthFactors(f),
+                                                 hasFilter);
+            }
+            int multiplicity = prepared.wordMultiplicity(w, postings[0].fieldIndex);
+            words.add(new WordGroup(w, multiplicity, cursors, hasShare, hasBest, prepared.fieldCount()));
+        }
+        return words.toArray(new WordGroup[0]);
+    }
+
+    private static FieldGroup[] fieldGroups(FieldPosting[][][] fieldWordPostings,
+                                            MultiColumnBM25Query.Prepared prepared,
+                                            int[] fieldRowShifts,
+                                            int rangeMaxRelRow,
+                                            boolean hasFilter) throws IOException
+    {
+        List<FieldGroup> fields = new ArrayList<>(fieldWordPostings.length);
+        for (int f = 0; f < fieldWordPostings.length; f++)
+        {
+            if (fieldWordPostings[f] == null)
+                continue;
+            WordGroup[] words = wordGroups(fieldWordPostings[f], prepared, fieldRowShifts, rangeMaxRelRow, hasFilter);
+            fields.add(new FieldGroup(f, prepared.fieldMinimumShouldMatch(f), words));
+        }
+        return fields.toArray(new FieldGroup[0]);
+    }
+
+    private static final class MultiColumnIterator extends BatchIterator
+    {
+        private final int minimumShouldMatch;
+        private final boolean hasShare;
+        private final boolean hasBest;
+        private final float[] scratchFieldShare;
+        private final boolean anyCoarseLevels;
+
+        // Reusable scratch arrays
+        private final double[] prefixGlobalUpper;
+        private final double[] prefixLocalUpper;
+        private final WordGroup[] matchedWords;
+        private double scratchCoarseUpper;
+
+        MultiColumnIterator(SSTableId<?> sstableId,
+                            PrimaryKeyMap pkm,
+                            List<IndexContext> contexts,
+                            long rangeBase,
+                            int rangeMaxRelRow,
+                            DocLengthsReader[] docLengthsReaders,
+                            int[] fieldRowShifts,
+                            FieldPosting[][] wordPostings,
+                            MultiColumnBM25Query.Prepared prepared,
+                            QueryContext queryContext,
+                            int initialLimit,
+                            @Nullable SparseFixedBitSet filter,
+                            @Nullable RowExclusion rowExclusion,
+                            @Nullable V10Bm25Scorer.Stats stats) throws IOException
+        {
+            super(sstableId,
+                  pkm,
+                  contexts,
+                  rangeBase,
+                  rangeMaxRelRow,
+                  docLengthsReaders,
+                  fieldRowShifts,
+                  wordGroups(wordPostings, prepared, fieldRowShifts, rangeMaxRelRow, filter != null),
+                  prepared,
+                  queryContext,
+                  initialLimit,
+                  filter,
+                  rowExclusion,
+                  stats);
+            this.minimumShouldMatch = prepared.minimumShouldMatch();
+            this.hasShare = prepared.hasShare();
+            this.hasBest = prepared.hasBestPart();
+            this.scratchFieldShare = hasShare ? new float[contexts.size()] : null;
+            boolean hasCoarse = false;
+            for (int w = 0; w < allWords.length; w++)
+                hasCoarse |= allWords[w].maxCoarseLevels > 0;
+            this.anyCoarseLevels = hasCoarse;
+            this.prefixGlobalUpper = new double[allWords.length];
+            this.prefixLocalUpper = new double[allWords.length];
+            this.matchedWords = new WordGroup[allWords.length];
+        }
+
+        @Override
+        protected long maxHits()
+        {
+            if (allWords.length < minimumShouldMatch)
+                return 0L;
+            long postings = 0L;
+            for (int w = 0; w < allWords.length; w++)
+                postings += allWords[w].initialPostingCount();
+            return Math.max(1L, postings / minimumShouldMatch);
+        }
+
+        @Override
+        protected void scoreInto(TopKHeap heap) throws IOException
         {
             WordGroup[] active = new WordGroup[allWords.length];
             int count = 0;
@@ -798,10 +987,10 @@ public final class V10MultiColumnBm25Scorer
                 for (int i = localFirstEss; i < count; i++)
                 {
                     int r = active[i].minRow;
-                    if (r < minRow)
+                    if (r >= 0 && (minRow == PostingList.END_OF_STREAM || r < minRow))
                         minRow = r;
                 }
-                if (minRow > rangeEnd)
+                if (minRow == PostingList.END_OF_STREAM || minRow > rangeEnd)
                     return rangeEnd + 1;
 
                 if (filter != null)
@@ -920,31 +1109,11 @@ public final class V10MultiColumnBm25Scorer
                 if (!resolvedExact)
                     exactSum = computeExactSum(matchedWords, matchedCount, minRow);
 
-                // Every RankedText.part is a multiple of 2^-31, so double addition is exact in any order.
+                // Every quantized part is a power-of-two multiple, so double addition is exact in any order.
                 float exact = (float) exactSum;
-                if (prune && exact < thresh)
-                    continue;
-
-                // Skip rows affected by live memtable deletions or cell tombstones before entering the heap.
-                if (rowExclusion != null && rowExclusion.hasPrimaryKeyCheck())
+                if (offer(heap, exact, minRow, thresh))
                 {
-                    float adjusted = rowExclusion.adjustScoreForPrimaryKey(pkm.primaryKeyFromRowId(rangeBase + minRow), exact);
-                    if (Float.isNaN(adjusted))
-                        continue;
-                    exact = adjusted;
-                    if (prune && exact < thresh)
-                        continue;
-                }
-
-                if (hasCeiling && isAlreadyEmitted(exact, minRow, ceilingScore, ceilingRowId))
-                    continue;
-
-                boolean wasFull = heap.isFull();
-                float oldThresh = wasFull ? heap.threshold() : -1.0f;
-                heap.offer(exact, minRow);
-                if (heap.isFull() && (!wasFull || heap.threshold() > oldThresh))
-                {
-                    if (!wasFull)
+                    if (!prune)
                         return minRow + 1;
                     thresh = heap.threshold();
                     while (localFirstEss < count && Math.nextUp((float) prefixLocalUpper[localFirstEss]) <= thresh)
@@ -967,84 +1136,667 @@ public final class V10MultiColumnBm25Scorer
 
         private double computeExactWordScore(WordGroup wg, int relRow) throws IOException
         {
-            float best = 0.0f;
+            if (!hasShare)
+            {
+                float best = 0.0f;
+                for (int m = 0; m < wg.matchedCursorCount; m++)
+                {
+                    FieldTermCursor cur = wg.matchedCursors[m];
+                    int tf = wg.matchedTfs[m];
+                    byte norm = getEncodedNorm(cur.fieldIndex, relRow);
+                    float part = cur.bestPart(tf, cur.lengthFactors[norm & 0xFF]);
+                    if (part > best)
+                        best = part;
+                }
+                return (double) best * wg.multiplicity;
+            }
+
+            Arrays.fill(scratchFieldShare, 0.0f);
+            float maxBest = 0.0f;
             for (int m = 0; m < wg.matchedCursorCount; m++)
             {
                 FieldTermCursor cur = wg.matchedCursors[m];
                 int tf = wg.matchedTfs[m];
                 byte norm = getEncodedNorm(cur.fieldIndex, relRow);
-                float part = RankedText.part(cur.weight, tf, cur.lengthFactors[norm & 0xFF]);
-                if (part > best)
-                    best = part;
+                float lf = cur.lengthFactors[norm & 0xFF];
+                if (hasBest)
+                {
+                    float bp = cur.bestPart(tf, lf);
+                    if (bp > maxBest)
+                        maxBest = bp;
+                }
+                float sp = cur.sharePart(tf, lf);
+                if (sp > scratchFieldShare[cur.fieldIndex])
+                    scratchFieldShare[cur.fieldIndex] = sp;
             }
-            return (double) best * wg.multiplicity;
-        }
-
-        private byte getEncodedNorm(int fieldIndex, int relRow) throws IOException
-        {
-            if (cachedNormRow[fieldIndex] == relRow)
-                return cachedNorm[fieldIndex];
-            if (stats != null)
-                stats.docLenReads++;
-            int localRow = relRow - fieldRowShifts[fieldIndex];
-            int docLen = docLengthsReaders[fieldIndex].get(localRow);
-            byte norm = V10Bm25Impacts.encodeNorm(docLen);
-            cachedNormRow[fieldIndex] = relRow;
-            cachedNorm[fieldIndex] = norm;
-            return norm;
-        }
-
-        private void resetPostings()
-        {
-            Arrays.fill(cachedNormRow, -1);
-            for (int w = 0; w < allWords.length; w++)
-                allWords[w].reset();
-        }
-
-        private void releasePostingBuffers()
-        {
-            for (int w = 0; w < allWords.length; w++)
-                allWords[w].releaseBuffers();
-        }
-
-        private void closeSources()
-        {
-            if (sourcesClosed)
-                return;
-            sourcesClosed = true;
-            for (int w = 0; w < allWords.length; w++)
-                allWords[w].closePostings();
-            for (int f = 0; f < docLengthsReaders.length; f++)
-                FileUtils.closeQuietly(docLengthsReaders[f]);
-            FileUtils.closeQuietly(rowExclusion);
-        }
-
-        @Override
-        public void close()
-        {
-            if (closed)
-                return;
-            closed = true;
-            try
-            {
-                closeSources();
-            }
-            finally
-            {
-                FileUtils.closeQuietly(pkm);
-            }
+            double sum = maxBest;
+            for (int f = 0; f < scratchFieldShare.length; f++)
+                sum += scratchFieldShare[f];
+            return sum * wg.multiplicity;
         }
     }
 
     /**
-     * All {@link FieldTermCursor}s belonging to one logical query word. A word's score for a document
-     * is the maximum score across its participating fields.
+     * Per-field MaxScore and block-max top-K scorer for {@code best_fields} (with optional
+     * {@code tie_breaker}) and {@code most_fields}. Each field evaluates its own words against
+     * {@code fieldMinimumShouldMatch} independently before combining matching fields' scores.
+     */
+    private static final class PerFieldMultiColumnIterator extends BatchIterator
+    {
+        private final FieldGroup[] allFields;
+        private final boolean isBestFieldsZeroTieBreaker;
+
+        // Reusable per-row scratch arrays
+        private final double[] rowFieldScores;
+        private final double[] scratchCombineUppers;
+
+        PerFieldMultiColumnIterator(SSTableId<?> sstableId,
+                                    PrimaryKeyMap pkm,
+                                    List<IndexContext> contexts,
+                                    long rangeBase,
+                                    int rangeMaxRelRow,
+                                    DocLengthsReader[] docLengthsReaders,
+                                    int[] fieldRowShifts,
+                                    FieldGroup[] allFields,
+                                    MultiColumnBM25Query.Prepared prepared,
+                                    QueryContext queryContext,
+                                    int initialLimit,
+                                    @Nullable SparseFixedBitSet filter,
+                                    @Nullable RowExclusion rowExclusion,
+                                    @Nullable V10Bm25Scorer.Stats stats)
+        {
+            super(sstableId,
+                  pkm,
+                  contexts,
+                  rangeBase,
+                  rangeMaxRelRow,
+                  docLengthsReaders,
+                  fieldRowShifts,
+                  wordsOf(allFields),
+                  prepared,
+                  queryContext,
+                  initialLimit,
+                  filter,
+                  rowExclusion,
+                  stats);
+            this.allFields = allFields;
+            this.isBestFieldsZeroTieBreaker = prepared.type() == BM25Options.Type.BEST_FIELDS && !prepared.hasShare();
+            this.rowFieldScores = new double[contexts.size()];
+            this.scratchCombineUppers = new double[contexts.size()];
+        }
+
+        private static WordGroup[] wordsOf(FieldGroup[] fields)
+        {
+            List<WordGroup> words = new ArrayList<>();
+            for (int f = 0; f < fields.length; f++)
+                Collections.addAll(words, fields[f].allWords);
+            return words.toArray(new WordGroup[0]);
+        }
+
+        @Override
+        protected long maxHits()
+        {
+            long maxHits = 0L;
+            for (int f = 0; f < allFields.length; f++)
+                maxHits += allFields[f].initialMaxHits();
+            return maxHits;
+        }
+
+        @Override
+        protected void scoreInto(TopKHeap heap) throws IOException
+        {
+            FieldGroup[] active = new FieldGroup[allFields.length];
+            int count = 0;
+            for (int f = 0; f < allFields.length; f++)
+            {
+                FieldGroup fg = allFields[f];
+                if (fg.init(stats))
+                    active[count++] = fg;
+            }
+            if (count == 0)
+                return;
+
+            boolean prune = heap.isFull();
+            float lastPartitionThresh = prune ? heap.threshold() : -1.0f;
+            int firstGlobalEss = prune ? partition(active, 0, count, lastPartitionThresh, false) : 0;
+            if (firstGlobalEss >= count)
+                return;
+
+            int target = 0;
+            rangeSteps = 0;
+
+            while (count > 0 && target <= rangeMaxRelRow)
+            {
+                queryContext.checkpoint();
+                if (filter != null)
+                {
+                    if (target >= filter.length())
+                        return;
+                    target = filter.nextSetBit(target);
+                    if (target == PostingList.END_OF_STREAM || target > rangeMaxRelRow)
+                        return;
+                }
+
+                boolean removedAny = false;
+                int newCount = 0;
+                for (int i = 0; i < count; i++)
+                {
+                    if (active[i].exhausted)
+                        removedAny = true;
+                    else
+                        active[newCount++] = active[i];
+                }
+                prune = heap.isFull();
+                if (removedAny)
+                {
+                    count = newCount;
+                    if (count == 0)
+                        return;
+                    lastPartitionThresh = prune ? heap.threshold() : -1.0f;
+                    firstGlobalEss = prune ? partition(active, 0, count, lastPartitionThresh, false) : 0;
+                    if (firstGlobalEss >= count)
+                        return;
+                }
+                else if (prune && heap.threshold() > lastPartitionThresh)
+                {
+                    lastPartitionThresh = heap.threshold();
+                    firstGlobalEss = partition(active, 0, count, lastPartitionThresh, false);
+                    if (firstGlobalEss >= count)
+                        return;
+                }
+
+                int minEssBlockEnd = rangeMaxRelRow;
+                boolean essRemoved = false;
+                for (int i = firstGlobalEss; i < count; )
+                {
+                    FieldGroup fg = active[i];
+                    if (!fg.advanceEssBlocksTo(target))
+                    {
+                        active[i] = active[--count];
+                        essRemoved = true;
+                        continue;
+                    }
+                    int end = fg.minEssBlockEnd(rangeMaxRelRow);
+                    if (end < minEssBlockEnd)
+                        minEssBlockEnd = end;
+                    i++;
+                }
+                if (essRemoved)
+                {
+                    if (count == 0)
+                        return;
+                    lastPartitionThresh = prune ? heap.threshold() : -1.0f;
+                    firstGlobalEss = prune ? partition(active, 0, count, lastPartitionThresh, false) : 0;
+                    if (firstGlobalEss >= count)
+                        return;
+                    continue;
+                }
+
+                float thresh = prune ? heap.threshold() : -1.0f;
+
+                // Compute exact window upper bounds per field; fields with fewer than minWords
+                // overlapping [target..minEssBlockEnd] get windowUpper = 0.0 and are skipped.
+                for (int i = 0; i < count; i++)
+                {
+                    FieldGroup fg = active[i];
+                    double u = fg.computeWindowUpper(target, minEssBlockEnd, i >= firstGlobalEss);
+                    scratchCombineUppers[i] = u;
+                }
+                double windowUpper = prepared.combineFieldScores(scratchCombineUppers, count);
+                if (windowUpper == 0.0 || (prune && Math.nextUp((float) windowUpper) <= thresh))
+                {
+                    if (minEssBlockEnd >= rangeMaxRelRow)
+                        return;
+                    target = minEssBlockEnd + 1;
+                    continue;
+                }
+
+                int localFirstEss = partition(active, firstGlobalEss, count, thresh, true);
+                if (localFirstEss >= count)
+                {
+                    if (minEssBlockEnd >= rangeMaxRelRow)
+                        return;
+                    target = minEssBlockEnd + 1;
+                    continue;
+                }
+
+                int nextTarget = scoreRange(active, count, localFirstEss, target, minEssBlockEnd, heap);
+                if (nextTarget == PostingList.END_OF_STREAM || nextTarget > rangeMaxRelRow)
+                    return;
+                target = nextTarget;
+            }
+        }
+
+        /**
+         * Sorts the fields from {@code first} on by their upper bounds in the window, or global ones. Those before it stay
+         * in place, as the window only reaches to the end of a block of the globally essential fields.
+         *
+         * @return the first essential field, before which all fields together can't beat {@code thresh}
+         */
+        private int partition(FieldGroup[] active, int first, int count, float thresh, boolean useWindow)
+        {
+            for (int i = first + 1; i < count; i++)
+            {
+                FieldGroup cur = active[i];
+                double curU = useWindow ? cur.windowUpper : cur.globalUpper;
+                int pos = i;
+                while (pos > first)
+                {
+                    FieldGroup prev = active[pos - 1];
+                    double prevU = useWindow ? prev.windowUpper : prev.globalUpper;
+                    boolean curBefore = prevU > curU || (prevU == curU && prev.fieldIndex > cur.fieldIndex);
+                    if (!curBefore)
+                        break;
+                    active[pos] = prev;
+                    pos--;
+                }
+                active[pos] = cur;
+            }
+
+            for (int i = 0; i < count; i++)
+                scratchCombineUppers[i] = useWindow ? active[i].windowUpper : active[i].globalUpper;
+            while (first < count)
+            {
+                double combined = prepared.combineFieldScores(scratchCombineUppers, first + 1);
+                if (combined > 0.0 && Math.nextUp((float) combined) > thresh)
+                    break;
+                first++;
+            }
+            return first;
+        }
+
+        private int scoreRange(FieldGroup[] active,
+                               int count,
+                               int localFirstEss,
+                               int target,
+                               int rangeEnd,
+                               TopKHeap heap) throws IOException
+        {
+            boolean prune = heap.isFull();
+            float thresh = prune ? heap.threshold() : -1.0f;
+
+            for (int i = localFirstEss; i < count; i++)
+                active[i].advanceEssRowsInBlock(target, rangeEnd, stats);
+
+            while (true)
+            {
+                queryContext.checkpointPeriodically(++rangeSteps);
+
+                int minRow = PostingList.END_OF_STREAM;
+                for (int i = localFirstEss; i < count; i++)
+                {
+                    int r = active[i].minRow;
+                    if (r >= 0 && (minRow == PostingList.END_OF_STREAM || r < minRow))
+                        minRow = r;
+                }
+                if (minRow == PostingList.END_OF_STREAM || minRow > rangeEnd)
+                    return rangeEnd + 1;
+
+                if (filter != null)
+                {
+                    if (minRow >= filter.length())
+                        return PostingList.END_OF_STREAM;
+                    if (!filter.get(minRow))
+                    {
+                        int nextValid = filter.nextSetBit(minRow);
+                        if (nextValid == PostingList.END_OF_STREAM || nextValid > rangeEnd)
+                            return nextValid;
+                        for (int i = localFirstEss; i < count; i++)
+                            active[i].advanceEssRowsInBlock(nextValid, rangeEnd, stats);
+                        continue;
+                    }
+                }
+
+                boolean excluded = rowExclusion != null && rowExclusion.isRowIdExcluded(rangeBase + minRow);
+                Arrays.fill(rowFieldScores, 0.0);
+                boolean anyEssMatched = false;
+
+                for (int i = localFirstEss; i < count; i++)
+                {
+                    FieldGroup fg = active[i];
+                    if (fg.minRow != minRow)
+                        continue;
+                    if (excluded)
+                    {
+                        fg.advanceEssMatchesAt(minRow);
+                        continue;
+                    }
+                    double fieldScore = scoreEssentialFieldAt(fg, minRow);
+                    if (!Double.isNaN(fieldScore))
+                    {
+                        rowFieldScores[fg.fieldIndex] = fieldScore;
+                        anyEssMatched = true;
+                    }
+                }
+
+                if (excluded || !anyEssMatched)
+                    continue;
+
+                boolean dead = false;
+                if (localFirstEss > 0 && !isBestFieldsZeroTieBreaker)
+                {
+                    for (int i = localFirstEss - 1; i >= 0; i--)
+                    {
+                        FieldGroup fg = active[i];
+                        if (fg.exhausted || fg.windowUpper == 0.0)
+                            continue;
+                        if (prune)
+                        {
+                            int uCount = 0;
+                            for (int f = 0; f < rowFieldScores.length; f++)
+                            {
+                                if (rowFieldScores[f] > 0.0)
+                                    scratchCombineUppers[uCount++] = rowFieldScores[f];
+                            }
+                            for (int j = 0; j <= i; j++)
+                            {
+                                double wu = active[j].windowUpper;
+                                if (wu > 0.0)
+                                    scratchCombineUppers[uCount++] = wu;
+                            }
+                            double bound = prepared.combineFieldScores(scratchCombineUppers, uCount);
+                            if (Math.nextUp((float) bound) <= thresh)
+                            {
+                                dead = true;
+                                break;
+                            }
+                        }
+                        double fieldScore = probeNonEssentialFieldAt(fg, minRow);
+                        if (!Double.isNaN(fieldScore))
+                            rowFieldScores[fg.fieldIndex] = fieldScore;
+                    }
+                }
+                if (dead)
+                    continue;
+
+                float exact = (float) prepared.combineFieldScores(rowFieldScores, rowFieldScores.length);
+                if (offer(heap, exact, minRow, thresh))
+                    return minRow + 1;
+            }
+        }
+
+        private double scoreEssentialFieldAt(FieldGroup fg, int relRow) throws IOException
+        {
+            int matchedCount = 0;
+            int nextMin = PostingList.END_OF_STREAM;
+            for (int i = fg.essWordStart; i < fg.activeWordCount; i++)
+            {
+                WordGroup wg = fg.activeWords[i];
+                if (wg.minRow == relRow)
+                {
+                    wg.collectMatchesAt(relRow);
+                    fg.matchedWords[matchedCount++] = wg;
+                }
+                if (wg.minRow >= 0 && (nextMin == PostingList.END_OF_STREAM || wg.minRow < nextMin))
+                    nextMin = wg.minRow;
+            }
+            fg.minRow = nextMin;
+
+            if (matchedCount + fg.essWordStart < fg.minWords)
+                return Double.NaN;
+
+            for (int i = fg.essWordStart - 1; i >= 0; i--)
+            {
+                if (matchedCount + (i + 1) < fg.minWords)
+                    return Double.NaN;
+                WordGroup wg = fg.activeWords[i];
+                if (wg.exhausted || wg.localUpper == 0.0)
+                    continue;
+                double u = wg.probeAndCollectAt(relRow, rangeMaxRelRow, stats);
+                if (!Double.isNaN(u))
+                    fg.matchedWords[matchedCount++] = wg;
+            }
+
+            if (matchedCount < fg.minWords)
+                return Double.NaN;
+            return computeExactFieldScore(fg, matchedCount, relRow);
+        }
+
+        private double probeNonEssentialFieldAt(FieldGroup fg, int relRow) throws IOException
+        {
+            int matchedCount = 0;
+            for (int i = fg.activeWordCount - 1; i >= 0; i--)
+            {
+                if (matchedCount + (i + 1) < fg.minWords)
+                    return Double.NaN;
+                WordGroup wg = fg.activeWords[i];
+                if (wg.exhausted || wg.localUpper == 0.0)
+                    continue;
+                double u = wg.probeAndCollectAt(relRow, rangeMaxRelRow, stats);
+                if (!Double.isNaN(u))
+                    fg.matchedWords[matchedCount++] = wg;
+            }
+            if (matchedCount < fg.minWords)
+                return Double.NaN;
+            return computeExactFieldScore(fg, matchedCount, relRow);
+        }
+
+        private double computeExactFieldScore(FieldGroup fg, int matchedCount, int relRow) throws IOException
+        {
+            byte norm = getEncodedNorm(fg.fieldIndex, relRow);
+            double sum = 0.0;
+            for (int i = 0; i < matchedCount; i++)
+            {
+                WordGroup wg = fg.matchedWords[i];
+                float best = 0.0f;
+                for (int m = 0; m < wg.matchedCursorCount; m++)
+                {
+                    FieldTermCursor cur = wg.matchedCursors[m];
+                    float part = cur.bestPart(wg.matchedTfs[m], cur.lengthFactors[norm & 0xFF]);
+                    if (part > best)
+                        best = part;
+                }
+                sum += (double) best * wg.multiplicity;
+            }
+            return sum;
+        }
+    }
+
+    /**
+     * All {@link WordGroup}s belonging to one participating column under per-field scoring modes.
+     */
+    private static final class FieldGroup
+    {
+        final int fieldIndex;
+        final int minWords;
+        final WordGroup[] allWords;
+        final WordGroup[] activeWords;
+        final WordGroup[] matchedWords;
+
+        int activeWordCount;
+        int essWordStart;
+        double globalUpper;
+        double windowUpper;
+        boolean exhausted;
+        int minRow;
+
+        FieldGroup(int fieldIndex, int minWords, WordGroup[] allWords)
+        {
+            this.fieldIndex = fieldIndex;
+            this.minWords = minWords;
+            this.allWords = allWords;
+            this.activeWords = new WordGroup[allWords.length];
+            this.matchedWords = new WordGroup[allWords.length];
+        }
+
+        long initialMaxHits()
+        {
+            long sum = 0L;
+            for (int i = 0; i < allWords.length; i++)
+                sum += allWords[i].initialPostingCount();
+            return Math.max(1L, sum / Math.max(1, minWords));
+        }
+
+        boolean init(@Nullable V10Bm25Scorer.Stats stats) throws IOException
+        {
+            exhausted = false;
+            minRow = PostingList.END_OF_STREAM;
+            activeWordCount = 0;
+            for (int w = 0; w < allWords.length; w++)
+            {
+                WordGroup wg = allWords[w];
+                if (wg.init(stats))
+                    activeWords[activeWordCount++] = wg;
+            }
+            if (activeWordCount < minWords)
+            {
+                exhausted = true;
+                globalUpper = 0.0;
+                return false;
+            }
+            partitionWords();
+            return true;
+        }
+
+        private void partitionWords()
+        {
+            // Place largest words first so minWords - 1 non-essential slots skip the most postings.
+            for (int i = 1; i < activeWordCount; i++)
+            {
+                WordGroup cur = activeWords[i];
+                int pos = i;
+                while (pos > 0 && (activeWords[pos - 1].totalPostings < cur.totalPostings
+                                   || (activeWords[pos - 1].totalPostings == cur.totalPostings
+                                       && activeWords[pos - 1].wordIndex > cur.wordIndex)))
+                {
+                    activeWords[pos] = activeWords[pos - 1];
+                    pos--;
+                }
+                activeWords[pos] = cur;
+            }
+            essWordStart = minWords - 1;
+            double sum = 0.0;
+            for (int i = 0; i < activeWordCount; i++)
+                sum += activeWords[i].globalUpper;
+            globalUpper = sum;
+        }
+
+        private boolean compactActiveWords()
+        {
+            int kept = 0;
+            for (int i = 0; i < activeWordCount; i++)
+            {
+                if (!activeWords[i].exhausted)
+                    activeWords[kept++] = activeWords[i];
+            }
+            activeWordCount = kept;
+            if (activeWordCount < minWords)
+            {
+                exhausted = true;
+                globalUpper = 0.0;
+                windowUpper = 0.0;
+                return false;
+            }
+            partitionWords();
+            return true;
+        }
+
+        boolean advanceEssBlocksTo(int target) throws IOException
+        {
+            while (!exhausted)
+            {
+                boolean anyExhausted = false;
+                for (int i = essWordStart; i < activeWordCount; i++)
+                {
+                    WordGroup wg = activeWords[i];
+                    if (!wg.advanceBlockTo(target))
+                        anyExhausted = true;
+                }
+                if (!anyExhausted)
+                    return true;
+                if (!compactActiveWords())
+                    return false;
+            }
+            return false;
+        }
+
+        int minEssBlockEnd(int rangeMaxRelRow)
+        {
+            int end = rangeMaxRelRow;
+            for (int i = essWordStart; i < activeWordCount; i++)
+            {
+                int wEnd = activeWords[i].minActiveBlockEnd(rangeMaxRelRow);
+                if (wEnd < end)
+                    end = wEnd;
+            }
+            return end;
+        }
+
+        double computeWindowUpper(int target, int rangeEnd, boolean essAlreadyAtBlock) throws IOException
+        {
+            if (exhausted)
+            {
+                windowUpper = 0.0;
+                return 0.0;
+            }
+            int matchingWords = 0;
+            double sum = 0.0;
+            boolean anyExhausted = false;
+            for (int i = 0; i < activeWordCount; i++)
+            {
+                WordGroup wg = activeWords[i];
+                double u = (essAlreadyAtBlock && i >= essWordStart)
+                           ? wg.blockUpperBound(target, rangeEnd)
+                           : wg.rangeUpperBound(target, rangeEnd);
+                wg.localUpper = u;
+                if (wg.exhausted)
+                    anyExhausted = true;
+                if (u > 0.0)
+                {
+                    matchingWords++;
+                    sum += u;
+                }
+            }
+            if (anyExhausted && !compactActiveWords())
+                return 0.0;
+            if (matchingWords < minWords)
+            {
+                windowUpper = 0.0;
+                return 0.0;
+            }
+            windowUpper = sum;
+            return sum;
+        }
+
+        void advanceEssRowsInBlock(int target, int rangeEnd, @Nullable V10Bm25Scorer.Stats stats) throws IOException
+        {
+            int best = PostingList.END_OF_STREAM;
+            for (int i = essWordStart; i < activeWordCount; i++)
+            {
+                WordGroup wg = activeWords[i];
+                wg.advanceRowInBlock(target, rangeEnd, stats);
+                if (wg.minRow >= 0 && (best == PostingList.END_OF_STREAM || wg.minRow < best))
+                    best = wg.minRow;
+            }
+            minRow = best;
+        }
+
+        void advanceEssMatchesAt(int relRow) throws IOException
+        {
+            int nextMin = PostingList.END_OF_STREAM;
+            for (int i = essWordStart; i < activeWordCount; i++)
+            {
+                WordGroup wg = activeWords[i];
+                if (wg.minRow == relRow)
+                    wg.collectMatchesAt(relRow);
+                if (wg.minRow >= 0 && (nextMin == PostingList.END_OF_STREAM || wg.minRow < nextMin))
+                    nextMin = wg.minRow;
+            }
+            minRow = nextMin;
+        }
+    }
+
+    /**
+     * All {@link FieldTermCursor}s belonging to one logical query word.
      */
     private static final class WordGroup
     {
         final int wordIndex;
         final int multiplicity;
         final FieldTermCursor[] cursors;
+        final boolean hasShare;
+        final boolean hasBest;
+        final float[] scratchFieldShare;
         final int maxCoarseLevels;
         final FieldTermCursor[] matchedCursors;
         final int[] matchedTfs;
@@ -1057,11 +1809,14 @@ public final class V10MultiColumnBm25Scorer
         int minRow;
         int matchedCursorCount;
 
-        WordGroup(int wordIndex, int multiplicity, FieldTermCursor[] cursors)
+        WordGroup(int wordIndex, int multiplicity, FieldTermCursor[] cursors, boolean hasShare, boolean hasBest, int fieldCount)
         {
             this.wordIndex = wordIndex;
             this.multiplicity = multiplicity;
             this.cursors = cursors;
+            this.hasShare = hasShare;
+            this.hasBest = hasBest;
+            this.scratchFieldShare = hasShare ? new float[fieldCount] : null;
             this.matchedCursors = new FieldTermCursor[cursors.length];
             this.matchedTfs = new int[cursors.length];
             int maxCoarse = 0;
@@ -1071,6 +1826,16 @@ public final class V10MultiColumnBm25Scorer
                     maxCoarse = cursors[i].coarseLevelCount;
             }
             this.maxCoarseLevels = maxCoarse;
+        }
+
+        private double combineUpper(float maxBest)
+        {
+            if (!hasShare)
+                return (double) maxBest * multiplicity;
+            double sum = hasBest ? maxBest : 0.0;
+            for (int f = 0; f < scratchFieldShare.length; f++)
+                sum += scratchFieldShare[f];
+            return sum * multiplicity;
         }
 
         long initialPostingCount()
@@ -1087,6 +1852,8 @@ public final class V10MultiColumnBm25Scorer
             minRow = PostingList.END_OF_STREAM;
             long postings = 0L;
             float maxUpper = 0.0f;
+            if (hasShare)
+                Arrays.fill(scratchFieldShare, 0.0f);
             boolean anyActive = false;
             for (int i = 0; i < cursors.length; i++)
             {
@@ -1100,6 +1867,8 @@ public final class V10MultiColumnBm25Scorer
                     float u = c.ensureGlobalUpper();
                     if (u > maxUpper)
                         maxUpper = u;
+                    if (hasShare && c.globalShareUpper > scratchFieldShare[c.fieldIndex])
+                        scratchFieldShare[c.fieldIndex] = c.globalShareUpper;
                 }
             }
             if (!anyActive)
@@ -1108,7 +1877,7 @@ public final class V10MultiColumnBm25Scorer
                 return false;
             }
             totalPostings = Math.max(1L, postings);
-            globalUpper = (double) maxUpper * multiplicity;
+            globalUpper = combineUpper(maxUpper);
             return true;
         }
 
@@ -1145,6 +1914,8 @@ public final class V10MultiColumnBm25Scorer
         {
             int end = rangeMaxRelRow;
             float maxUpper = 0.0f;
+            if (hasShare)
+                Arrays.fill(scratchFieldShare, 0.0f);
             for (int i = 0; i < cursors.length; i++)
             {
                 FieldTermCursor c = cursors[i];
@@ -1158,6 +1929,8 @@ public final class V10MultiColumnBm25Scorer
                     float u = c.coarseUpperBound(lvl, nodeIdx);
                     if (u > maxUpper)
                         maxUpper = u;
+                    if (hasShare && c.coarseNodeShareUpper[lvl] > scratchFieldShare[c.fieldIndex])
+                        scratchFieldShare[c.fieldIndex] = c.coarseNodeShareUpper[lvl];
                     int cEnd = c.coarseMaxRelRow[lvl];
                     if (cEnd < end)
                         end = cEnd;
@@ -1167,17 +1940,21 @@ public final class V10MultiColumnBm25Scorer
                     float u = c.blockUpperBound();
                     if (u > maxUpper)
                         maxUpper = u;
+                    if (hasShare && c.curBlockShareUpper > scratchFieldShare[c.fieldIndex])
+                        scratchFieldShare[c.fieldIndex] = c.curBlockShareUpper;
                     if (c.curBlockMaxRelRow < end)
                         end = c.curBlockMaxRelRow;
                 }
             }
-            scratchCoarseUpper = (double) maxUpper * multiplicity;
+            scratchCoarseUpper = combineUpper(maxUpper);
             return end;
         }
 
         double blockUpperBound(int targetRel, int rangeEndRel) throws IOException
         {
             float maxUpper = 0.0f;
+            if (hasShare)
+                Arrays.fill(scratchFieldShare, 0.0f);
             for (int i = 0; i < cursors.length; i++)
             {
                 FieldTermCursor c = cursors[i];
@@ -1188,13 +1965,17 @@ public final class V10MultiColumnBm25Scorer
                 float u = c.blockUpperBound();
                 if (u > maxUpper)
                     maxUpper = u;
+                if (hasShare && c.curBlockShareUpper > scratchFieldShare[c.fieldIndex])
+                    scratchFieldShare[c.fieldIndex] = c.curBlockShareUpper;
             }
-            return (double) maxUpper * multiplicity;
+            return combineUpper(maxUpper);
         }
 
         double blockUpperAt(int relRow) throws IOException
         {
             float maxUpper = 0.0f;
+            if (hasShare)
+                Arrays.fill(scratchFieldShare, 0.0f);
             for (int i = 0; i < cursors.length; i++)
             {
                 FieldTermCursor c = cursors[i];
@@ -1207,8 +1988,10 @@ public final class V10MultiColumnBm25Scorer
                 float u = c.blockUpperBound();
                 if (u > maxUpper)
                     maxUpper = u;
+                if (hasShare && c.curBlockShareUpper > scratchFieldShare[c.fieldIndex])
+                    scratchFieldShare[c.fieldIndex] = c.curBlockShareUpper;
             }
-            return (double) maxUpper * multiplicity;
+            return combineUpper(maxUpper);
         }
 
         double rangeUpperBound(int fromRel, int toRel) throws IOException
@@ -1216,6 +1999,8 @@ public final class V10MultiColumnBm25Scorer
             if (exhausted)
                 return 0.0;
             float maxUpper = 0.0f;
+            if (hasShare)
+                Arrays.fill(scratchFieldShare, 0.0f);
             boolean anyLeft = false;
             for (int i = 0; i < cursors.length; i++)
             {
@@ -1227,10 +2012,12 @@ public final class V10MultiColumnBm25Scorer
                     anyLeft = true;
                 if (u > maxUpper)
                     maxUpper = u;
+                if (hasShare && c.scratchRangeShareUpper > scratchFieldShare[c.fieldIndex])
+                    scratchFieldShare[c.fieldIndex] = c.scratchRangeShareUpper;
             }
             if (!anyLeft)
                 exhausted = true;
-            return (double) maxUpper * multiplicity;
+            return combineUpper(maxUpper);
         }
 
         void advanceRowInBlock(int targetRel, int rangeEndRel, @Nullable V10Bm25Scorer.Stats stats) throws IOException
@@ -1249,7 +2036,7 @@ public final class V10MultiColumnBm25Scorer
                         continue;
                     c.row = c.advanceRowInBlock(targetRel, stats);
                 }
-                if (c.row >= 0 && c.row < best)
+                if (c.row >= 0 && (best == PostingList.END_OF_STREAM || c.row < best))
                     best = c.row;
             }
             minRow = best;
@@ -1264,6 +2051,8 @@ public final class V10MultiColumnBm25Scorer
         {
             matchedCursorCount = 0;
             float bestUpper = 0.0f;
+            if (hasShare)
+                Arrays.fill(scratchFieldShare, 0.0f);
             int nextMin = PostingList.END_OF_STREAM;
             for (int i = 0; i < cursors.length; i++)
             {
@@ -1279,13 +2068,15 @@ public final class V10MultiColumnBm25Scorer
                     float docUpper = c.docUpperBound(tf);
                     if (docUpper > bestUpper)
                         bestUpper = docUpper;
+                    if (hasShare && c.scratchDocShareUpper > scratchFieldShare[c.fieldIndex])
+                        scratchFieldShare[c.fieldIndex] = c.scratchDocShareUpper;
                     c.row = c.nextRowInBlock();
                 }
-                if (c.row >= 0 && c.row < nextMin)
+                if (c.row >= 0 && (nextMin == PostingList.END_OF_STREAM || c.row < nextMin))
                     nextMin = c.row;
             }
             minRow = nextMin;
-            return (double) bestUpper * multiplicity;
+            return combineUpper(bestUpper);
         }
 
         /**
@@ -1295,7 +2086,9 @@ public final class V10MultiColumnBm25Scorer
         double probeAndCollectAt(int relRow, int rangeMaxRelRow, @Nullable V10Bm25Scorer.Stats stats) throws IOException
         {
             matchedCursorCount = 0;
-            float bestUpper = Float.NaN;
+            float bestUpper = 0.0f;
+            if (hasShare)
+                Arrays.fill(scratchFieldShare, 0.0f);
             boolean anyActive = false;
             for (int i = 0; i < cursors.length; i++)
             {
@@ -1316,14 +2109,16 @@ public final class V10MultiColumnBm25Scorer
                     matchedTfs[matchedCursorCount] = tf;
                     matchedCursorCount++;
                     float docUpper = c.docUpperBound(tf);
-                    if (Float.isNaN(bestUpper) || docUpper > bestUpper)
+                    if (docUpper > bestUpper)
                         bestUpper = docUpper;
+                    if (hasShare && c.scratchDocShareUpper > scratchFieldShare[c.fieldIndex])
+                        scratchFieldShare[c.fieldIndex] = c.scratchDocShareUpper;
                     c.row = c.nextRowInBlock();
                 }
             }
             if (!anyActive)
                 exhausted = true;
-            return Float.isNaN(bestUpper) ? Double.NaN : (double) bestUpper * multiplicity;
+            return matchedCursorCount == 0 ? Double.NaN : combineUpper(bestUpper);
         }
 
         void reset()
@@ -1363,7 +2158,11 @@ public final class V10MultiColumnBm25Scorer
         final int postingCount;
         final int rowShift;
         final int rangeMaxRelRow;
-        final float weight;
+        final float bestWeight;
+        final float shareWeight;
+        final boolean hasShare;
+        final boolean hasBest;
+        final boolean usePart27;
         final float[] lengthFactors;
         final boolean lazyFreqs;
 
@@ -1394,20 +2193,29 @@ public final class V10MultiColumnBm25Scorer
         int curBlockCount;
         int curBlockImpactIdx;
         float curBlockUpper;
+        float curBlockShareUpper;
 
         final int[] rangeImpFreqs = new int[V10Bm25Impacts.MAX_PARETO_PAIRS];
         final byte[] rangeImpNorms = new byte[V10Bm25Impacts.MAX_PARETO_PAIRS];
         final int[] coarseNodeIdx;
         final float[] coarseNodeUpper;
+        final float[] coarseNodeShareUpper;
         final int[] coarseMaxRelRow;
         float globalUpper;
+        float globalShareUpper;
         boolean globalUpperComputed;
+        float scratchRangeShareUpper;
+        float scratchDocShareUpper;
 
         FieldTermCursor(int fieldIndex,
                         PostingList postings,
                         int rowShift,
                         int rangeMaxRelRow,
-                        float weight,
+                        float bestWeight,
+                        float shareWeight,
+                        boolean hasShare,
+                        boolean hasBest,
+                        boolean usePart27,
                         float[] lengthFactors,
                         boolean hasFilter) throws IOException
         {
@@ -1415,7 +2223,11 @@ public final class V10MultiColumnBm25Scorer
             this.postings = postings;
             this.rowShift = rowShift;
             this.rangeMaxRelRow = rangeMaxRelRow;
-            this.weight = weight;
+            this.bestWeight = bestWeight;
+            this.shareWeight = shareWeight;
+            this.hasShare = hasShare;
+            this.hasBest = hasBest;
+            this.usePart27 = usePart27;
             this.lengthFactors = lengthFactors;
             this.postingCount = Math.max(1, postings.size());
 
@@ -1428,6 +2240,7 @@ public final class V10MultiColumnBm25Scorer
                 this.coarseLevelCount = external.coarseLevelCount();
                 this.coarseNodeIdx = new int[coarseLevelCount];
                 this.coarseNodeUpper = new float[coarseLevelCount];
+                this.coarseNodeShareUpper = hasShare ? new float[coarseLevelCount] : null;
                 this.coarseMaxRelRow = new int[coarseLevelCount];
             }
             else
@@ -1439,9 +2252,20 @@ public final class V10MultiColumnBm25Scorer
                 this.coarseLevelCount = 0;
                 this.coarseNodeIdx = null;
                 this.coarseNodeUpper = null;
+                this.coarseNodeShareUpper = null;
                 this.coarseMaxRelRow = null;
             }
             resetState();
+        }
+
+        float bestPart(int tf, float lf)
+        {
+            return usePart27 ? RankedText.partWithShare(bestWeight, tf, lf) : RankedText.part(bestWeight, tf, lf);
+        }
+
+        float sharePart(int tf, float lf)
+        {
+            return RankedText.partWithShare(shareWeight, tf, lf);
         }
 
         private void resetState()
@@ -1598,11 +2422,13 @@ public final class V10MultiColumnBm25Scorer
                     if (inlineFreqs[i] > maxTf)
                         maxTf = inlineFreqs[i];
                 }
-                globalUpper = RankedText.part(weight, maxTf, lengthFactors[0]);
+                globalUpper = hasBest ? bestPart(maxTf, lengthFactors[0]) : 0.0f;
+                globalShareUpper = hasShare ? sharePart(maxTf, lengthFactors[0]) : 0.0f;
                 return globalUpper;
             }
 
-            float max = 0.0f;
+            float maxBest = 0.0f;
+            float maxShare = 0.0f;
             if (coarseLevelCount > 0)
             {
                 int topLevel = coarseLevelCount - 1;
@@ -1611,9 +2437,18 @@ public final class V10MultiColumnBm25Scorer
                 for (int n = 0; n < nodeCount; n++)
                 {
                     int cnt = external.loadCoarseImpacts(topLevel, n, rangeImpFreqs, rangeImpNorms);
-                    float u = paretoUpperBound(rangeImpFreqs, rangeImpNorms, cnt);
-                    if (u > max)
-                        max = u;
+                    if (hasBest)
+                    {
+                        float u = paretoBestUpperBound(rangeImpFreqs, rangeImpNorms, cnt);
+                        if (u > maxBest)
+                            maxBest = u;
+                    }
+                    if (hasShare)
+                    {
+                        float su = paretoShareUpperBound(rangeImpFreqs, rangeImpNorms, cnt);
+                        if (su > maxShare)
+                            maxShare = su;
+                    }
                 }
             }
             else
@@ -1621,23 +2456,38 @@ public final class V10MultiColumnBm25Scorer
                 for (int b = 0; b < blockCount; b++)
                 {
                     int cnt = external.loadBlockImpacts(b, rangeImpFreqs, rangeImpNorms);
-                    float u = paretoUpperBound(rangeImpFreqs, rangeImpNorms, cnt);
-                    if (u > max)
-                        max = u;
+                    if (hasBest)
+                    {
+                        float u = paretoBestUpperBound(rangeImpFreqs, rangeImpNorms, cnt);
+                        if (u > maxBest)
+                            maxBest = u;
+                    }
+                    if (hasShare)
+                    {
+                        float su = paretoShareUpperBound(rangeImpFreqs, rangeImpNorms, cnt);
+                        if (su > maxShare)
+                            maxShare = su;
+                    }
                 }
             }
-            globalUpper = max;
+            globalUpper = maxBest;
+            globalShareUpper = maxShare;
             return globalUpper;
         }
 
         float blockUpperBound() throws IOException
         {
             if (!hasImpacts)
-                return ensureGlobalUpper();
+            {
+                ensureGlobalUpper();
+                curBlockShareUpper = globalShareUpper;
+                return globalUpper;
+            }
             if (curBlockImpactIdx != curBlockIdx)
             {
                 curBlockCount = external.loadBlockImpacts(curBlockIdx, curBlockFreqs, curBlockNorms);
-                curBlockUpper = paretoUpperBound(curBlockFreqs, curBlockNorms, curBlockCount);
+                curBlockUpper = hasBest ? paretoBestUpperBound(curBlockFreqs, curBlockNorms, curBlockCount) : 0.0f;
+                curBlockShareUpper = hasShare ? paretoShareUpperBound(curBlockFreqs, curBlockNorms, curBlockCount) : 0.0f;
                 curBlockImpactIdx = curBlockIdx;
             }
             return curBlockUpper;
@@ -1648,7 +2498,9 @@ public final class V10MultiColumnBm25Scorer
             if (coarseNodeIdx[level] != nodeIdx)
             {
                 int cnt = external.loadCoarseImpacts(level, nodeIdx, rangeImpFreqs, rangeImpNorms);
-                coarseNodeUpper[level] = paretoUpperBound(rangeImpFreqs, rangeImpNorms, cnt);
+                coarseNodeUpper[level] = hasBest ? paretoBestUpperBound(rangeImpFreqs, rangeImpNorms, cnt) : 0.0f;
+                if (hasShare)
+                    coarseNodeShareUpper[level] = paretoShareUpperBound(rangeImpFreqs, rangeImpNorms, cnt);
                 long maxRel = (long) external.coarseMaxRowId(level, nodeIdx) + rowShift;
                 coarseMaxRelRow[level] = maxRel > rangeMaxRelRow ? rangeMaxRelRow : (int) maxRel;
                 coarseNodeIdx[level] = nodeIdx;
@@ -1658,6 +2510,7 @@ public final class V10MultiColumnBm25Scorer
 
         float rangeUpperBound(int fromRel, int toRel) throws IOException
         {
+            scratchRangeShareUpper = 0.0f;
             if (exhausted)
                 return 0.0f;
             if (!hasImpacts)
@@ -1669,7 +2522,9 @@ public final class V10MultiColumnBm25Scorer
                 }
                 if (toRel < inlineRows[0])
                     return 0.0f;
-                return ensureGlobalUpper();
+                float u = ensureGlobalUpper();
+                scratchRangeShareUpper = globalShareUpper;
+                return u;
             }
 
             if (curBlockMaxRelRow < fromRel && !advanceBlockTo(fromRel))
@@ -1684,7 +2539,8 @@ public final class V10MultiColumnBm25Scorer
             if (b > 0 && external.blockMaxRowId(b - 1) >= toLocal)
                 return 0.0f;
 
-            float max = 0.0f;
+            float maxBest = 0.0f;
+            float maxShare = 0.0f;
             while (b < blockCount)
             {
                 if (b > 0 && external.blockMaxRowId(b - 1) >= toLocal)
@@ -1703,8 +2559,10 @@ public final class V10MultiColumnBm25Scorer
                         if (nodeMax <= toLocal || b + span >= blockCount)
                         {
                             float u = coarseUpperBound(lvl, nodeIdx);
-                            if (u > max)
-                                max = u;
+                            if (u > maxBest)
+                                maxBest = u;
+                            if (hasShare && coarseNodeShareUpper[lvl] > maxShare)
+                                maxShare = coarseNodeShareUpper[lvl];
                             usedSpan = span;
                             break;
                         }
@@ -1716,41 +2574,65 @@ public final class V10MultiColumnBm25Scorer
                     }
                 }
 
-                float u;
                 if (b == curBlockIdx)
                 {
-                    u = blockUpperBound();
+                    float u = blockUpperBound();
+                    if (u > maxBest)
+                        maxBest = u;
+                    if (hasShare && curBlockShareUpper > maxShare)
+                        maxShare = curBlockShareUpper;
                 }
                 else
                 {
                     int cnt = external.loadBlockImpacts(b, rangeImpFreqs, rangeImpNorms);
-                    u = paretoUpperBound(rangeImpFreqs, rangeImpNorms, cnt);
+                    if (hasBest)
+                    {
+                        float u = paretoBestUpperBound(rangeImpFreqs, rangeImpNorms, cnt);
+                        if (u > maxBest)
+                            maxBest = u;
+                    }
+                    if (hasShare)
+                    {
+                        float su = paretoShareUpperBound(rangeImpFreqs, rangeImpNorms, cnt);
+                        if (su > maxShare)
+                            maxShare = su;
+                    }
                 }
-                if (u > max)
-                    max = u;
                 if (external.blockMaxRowId(b) >= toLocal)
                     break;
                 b++;
             }
-            return max;
+            scratchRangeShareUpper = maxShare;
+            return maxBest;
         }
 
         float docUpperBound(int tf)
         {
-            if (hasImpacts && curBlockImpactIdx == curBlockIdx)
-            {
-                int effNorm = V10Bm25Impacts.minUnsignedNormForFreq(curBlockFreqs, curBlockNorms, curBlockCount, tf);
-                return RankedText.part(weight, tf, lengthFactors[effNorm]);
-            }
-            return RankedText.part(weight, tf, lengthFactors[0]);
+            float lf = (hasImpacts && curBlockImpactIdx == curBlockIdx)
+                       ? lengthFactors[V10Bm25Impacts.minUnsignedNormForFreq(curBlockFreqs, curBlockNorms, curBlockCount, tf)]
+                       : lengthFactors[0];
+            scratchDocShareUpper = hasShare ? sharePart(tf, lf) : 0.0f;
+            return hasBest ? bestPart(tf, lf) : 0.0f;
         }
 
-        private float paretoUpperBound(int[] freqs, byte[] norms, int count)
+        private float paretoBestUpperBound(int[] freqs, byte[] norms, int count)
         {
             float best = 0.0f;
             for (int i = 0; i < count; i++)
             {
-                float p = RankedText.part(weight, freqs[i], lengthFactors[norms[i] & 0xFF]);
+                float p = bestPart(freqs[i], lengthFactors[norms[i] & 0xFF]);
+                if (p > best)
+                    best = p;
+            }
+            return best;
+        }
+
+        private float paretoShareUpperBound(int[] freqs, byte[] norms, int count)
+        {
+            float best = 0.0f;
+            for (int i = 0; i < count; i++)
+            {
+                float p = sharePart(freqs[i], lengthFactors[norms[i] & 0xFF]);
                 if (p > best)
                     best = p;
             }

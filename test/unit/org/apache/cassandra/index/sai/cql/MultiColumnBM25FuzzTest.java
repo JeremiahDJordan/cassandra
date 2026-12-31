@@ -33,9 +33,16 @@ import org.junit.Test;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.DecoratedKey;
+import org.apache.cassandra.db.filter.BM25Options;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.index.json.text.RankedText;
+import org.apache.cassandra.index.json.text.TextDocument;
+import org.apache.cassandra.index.json.text.TextPaths;
+import org.apache.cassandra.index.json.text.TextQuery;
+import org.apache.cassandra.index.json.text.TextScorer;
+import org.apache.cassandra.index.json.text.TextStatistics;
+import org.apache.cassandra.index.json.text.Texts;
 import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.index.sai.SAIUtil;
 import org.apache.cassandra.index.sai.SaiSharedRows;
@@ -57,10 +64,14 @@ public class MultiColumnBM25FuzzTest extends SAITester
     private static final long SEED = 0x5A1B25F022L;
     private static final int NUM_DOCS = 6000;
     private static final int SEGMENT_ROW_LIMIT = 2500;
-    private static final int NUM_QUERIES = 40;
+    private static final int NUM_QUERIES = 48;
     private static final String[] COLUMNS = { "title", "body", "tags" };
     private static final int VOCAB_SIZE = 30;
     private static final String[] VOCAB = buildVocab();
+    /** Words that are rare in one column, common in another and in most rows of the third one. */
+    private static final String[] SKEWED = { "skew0", "skew1", "skew2" };
+    private static final double[] SKEWED_DENSITIES = { 0.02, 0.15, 0.6 };
+    private static final TextPaths PATHS = Texts.paths("standard", COLUMNS);
 
     private StorageCompatibilityMode savedMode;
 
@@ -104,6 +115,17 @@ public class MultiColumnBM25FuzzTest extends SAITester
             this.key = key;
             this.decoratedKey = Murmur3Partitioner.instance.decorateKey(Int32Type.instance.decompose(key));
             this.bucket = bucket;
+        }
+
+        TextDocument toTextDocument()
+        {
+            List<String> members = new ArrayList<>(3);
+            for (int f = 0; f < 3; f++)
+            {
+                if (text[f] != null)
+                    members.add('"' + COLUMNS[f] + "\": \"" + text[f] + '"');
+            }
+            return Texts.document(PATHS, '{' + String.join(", ", members) + '}');
         }
     }
 
@@ -155,6 +177,7 @@ public class MultiColumnBM25FuzzTest extends SAITester
         Map<String, Long>[] fieldDfs = new Map[3];
         for (int f = 0; f < 3; f++)
             fieldDfs[f] = new HashMap<>();
+        List<TextDocument> indexed = new ArrayList<>(NUM_DOCS);
 
         int half = NUM_DOCS / 2;
         for (int idx = 0; idx < NUM_DOCS; idx++)
@@ -166,15 +189,8 @@ public class MultiColumnBM25FuzzTest extends SAITester
             populateField(doc, 1, rng, tieCluster, 1.00, 12, 75);
             populateField(doc, 2, rng, tieCluster, 0.85, 3, 12);
 
-            for (int f = 0; f < 3; f++)
-            {
-                if (doc.text[f] == null)
-                    continue;
-                fieldDocCounts[f]++;
-                fieldTotalTerms[f] += doc.length[f];
-                for (String term : doc.tf[f].keySet())
-                    fieldDfs[f].merge(term, 1L, Long::sum);
-            }
+            addDocStats(doc, fieldDocCounts, fieldTotalTerms, fieldDfs);
+            indexed.add(doc.toTextDocument());
 
             // Omit absent columns instead of binding null so SSTables stay tombstone-free for the V10 fast path.
             insertWithoutTombstones(doc);
@@ -203,12 +219,14 @@ public class MultiColumnBM25FuzzTest extends SAITester
                 weights[c] = pickWeight(rng);
             }
 
-            int wordCount = 4 + rng.nextInt(7); // 4..10 query words
+            int wordCount = 1 + rng.nextInt(8);
             List<String> queryWords = new ArrayList<>(wordCount);
             for (int w = 0; w < wordCount; w++)
             {
                 int tier = rng.nextInt(10);
-                if (tier < 3)
+                if (tier == 0)
+                    queryWords.add(SKEWED[rng.nextInt(SKEWED.length)]);
+                else if (tier < 3)
                     queryWords.add(VOCAB[rng.nextInt(4)]);            // very common (coarse skip pyramid)
                 else if (tier < 7)
                     queryWords.add(VOCAB[4 + rng.nextInt(10)]);       // medium
@@ -227,8 +245,10 @@ public class MultiColumnBM25FuzzTest extends SAITester
                 distinctWords.merge(w, 1, Integer::sum);
             int distinctCount = distinctWords.size();
 
-            boolean crossFields = rng.nextBoolean();
-            int mode = q % 6;
+            BM25Options.Type[] types = BM25Options.Type.values();
+            BM25Options.Type type = types[q % types.length];
+            float tieBreaker = pickTieBreaker(rng, type);
+            int mode = q / types.length % 6;
             boolean useOr = mode == 1;
             int explicitMsm = -1;
             String percentMsm = null;
@@ -266,18 +286,23 @@ public class MultiColumnBM25FuzzTest extends SAITester
             int limit = limitChoices[rng.nextInt(limitChoices.length)];
             int filterBucket = (q % 5 == 0) ? rng.nextInt(5) : -1;
 
-            String cql = buildCql(cols, weights, queryText, limit, crossFields, useOr, explicitMsm, percentMsm, filterBucket);
-            List<ScoredDoc> expected = bruteForceTopK(docs,
-                                                      fieldDocCounts,
-                                                      fieldTotalTerms,
-                                                      fieldDfs,
-                                                      cols,
-                                                      weights,
-                                                      distinctWords,
-                                                      crossFields,
-                                                      effectiveMsm,
-                                                      filterBucket,
-                                                      limit);
+            String cql = buildCql(cols, weights, queryText, limit, type, tieBreaker, useOr, explicitMsm, percentMsm, filterBucket);
+            List<ScoredDoc> expected = expectedTopK(docs,
+                                                    indexed,
+                                                    indexed,
+                                                    fieldDocCounts,
+                                                    fieldTotalTerms,
+                                                    fieldDfs,
+                                                    cols,
+                                                    weights,
+                                                    queryText,
+                                                    distinctWords,
+                                                    type,
+                                                    tieBreaker,
+                                                    mode == 0,
+                                                    effectiveMsm,
+                                                    filterBucket,
+                                                    limit);
 
             UntypedResultSet actual = execute(cql);
             assertThat(actual.size()).as("query #" + q + " " + cql).isEqualTo(expected.size());
@@ -323,6 +348,7 @@ public class MultiColumnBM25FuzzTest extends SAITester
         Map<String, Long>[] fieldDfs = new Map[3];
         for (int f = 0; f < 3; f++)
             fieldDfs[f] = new HashMap<>();
+        List<TextDocument> indexed = new ArrayList<>();
 
         // Flush 4 overlapping SSTables of 600 base keys each (interleaved keys guarantee token overlap).
         for (int s = 0; s < 4; s++)
@@ -395,8 +421,11 @@ public class MultiColumnBM25FuzzTest extends SAITester
             }
 
             flush();
-            for (Doc indexed : batchIndexed.values())
-                addDocStats(indexed, fieldDocCounts, fieldTotalTerms, fieldDfs);
+            for (Doc doc : batchIndexed.values())
+            {
+                addDocStats(doc, fieldDocCounts, fieldTotalTerms, fieldDfs);
+                indexed.add(doc.toTextDocument());
+            }
         }
 
         assertThat(getCurrentColumnFamilyStore().getLiveSSTables()).hasSize(4);
@@ -460,11 +489,17 @@ public class MultiColumnBM25FuzzTest extends SAITester
                 memIndexed.put(targetKey, updated);
             }
         }
-        for (Doc indexed : memIndexed.values())
-            addDocStats(indexed, fieldDocCounts, fieldTotalTerms, fieldDfs);
+        for (Doc doc : memIndexed.values())
+        {
+            addDocStats(doc, fieldDocCounts, fieldTotalTerms, fieldDfs);
+            indexed.add(doc.toTextDocument());
+        }
 
         List<Doc> liveList = new ArrayList<>(liveDocs.values());
-        for (int q = 0; q < 30; q++)
+        List<TextDocument> liveTexts = new ArrayList<>(liveList.size());
+        for (Doc doc : liveList)
+            liveTexts.add(doc.toTextDocument());
+        for (int q = 0; q < 32; q++)
         {
             int colCount = rng.nextBoolean() ? 3 : 2;
             List<Integer> colOrder = new ArrayList<>(List.of(0, 1, 2));
@@ -477,18 +512,20 @@ public class MultiColumnBM25FuzzTest extends SAITester
                 weights[c] = pickWeight(rng);
             }
 
-            int wordCount = 3 + rng.nextInt(5);
+            int wordCount = 1 + rng.nextInt(7);
             List<String> queryWords = new ArrayList<>(wordCount);
             for (int w = 0; w < wordCount; w++)
-                queryWords.add(VOCAB[rng.nextInt(VOCAB_SIZE)]);
+                queryWords.add(rng.nextInt(4) == 0 ? SKEWED[rng.nextInt(SKEWED.length)] : VOCAB[rng.nextInt(VOCAB_SIZE)]);
             String queryText = String.join(" ", queryWords);
             LinkedHashMap<String, Integer> distinctWords = new LinkedHashMap<>();
             for (String w : queryWords)
                 distinctWords.merge(w, 1, Integer::sum);
             int distinctCount = distinctWords.size();
 
-            boolean crossFields = rng.nextBoolean();
-            int mode = q % 4;
+            BM25Options.Type[] types = BM25Options.Type.values();
+            BM25Options.Type type = types[q % types.length];
+            float tieBreaker = pickTieBreaker(rng, type);
+            int mode = q / types.length % 4;
             boolean useOr = mode == 1;
             int explicitMsm = mode == 2 ? Math.min(distinctCount, 2) : -1;
             int effectiveMsm = mode == 0 ? distinctCount : (mode == 1 ? 1 : (mode == 2 ? explicitMsm : Math.max(1, distinctCount / 2)));
@@ -497,18 +534,23 @@ public class MultiColumnBM25FuzzTest extends SAITester
             int limit = limitChoices[rng.nextInt(limitChoices.length)];
             int filterBucket = (q % 5 == 0) ? rng.nextInt(5) : -1;
 
-            String cql = buildCql(cols, weights, queryText, limit, crossFields, useOr, explicitMsm, percentMsm, filterBucket);
-            List<ScoredDoc> expected = bruteForceTopK(liveList,
-                                                      fieldDocCounts,
-                                                      fieldTotalTerms,
-                                                      fieldDfs,
-                                                      cols,
-                                                      weights,
-                                                      distinctWords,
-                                                      crossFields,
-                                                      effectiveMsm,
-                                                      filterBucket,
-                                                      limit);
+            String cql = buildCql(cols, weights, queryText, limit, type, tieBreaker, useOr, explicitMsm, percentMsm, filterBucket);
+            List<ScoredDoc> expected = expectedTopK(liveList,
+                                                    liveTexts,
+                                                    indexed,
+                                                    fieldDocCounts,
+                                                    fieldTotalTerms,
+                                                    fieldDfs,
+                                                    cols,
+                                                    weights,
+                                                    queryText,
+                                                    distinctWords,
+                                                    type,
+                                                    tieBreaker,
+                                                    mode == 0,
+                                                    effectiveMsm,
+                                                    filterBucket,
+                                                    limit);
 
             UntypedResultSet actual = execute(cql);
             assertThat(actual.size()).as("overlap query #" + q + " " + cql).isEqualTo(expected.size());
@@ -611,6 +653,11 @@ public class MultiColumnBM25FuzzTest extends SAITester
                 tok = "pad" + rng.nextInt(40);               // filler tokens for realistic doc lengths
             tokens.add(tok);
         }
+        for (int i = 0; i < SKEWED.length; i++)
+        {
+            if (rng.nextDouble() < SKEWED_DENSITIES[(i + field) % 3])
+                tokens.addAll(Collections.nCopies(rng.nextInt(50) == 0 ? 8 : 1, SKEWED[i]));
+        }
         setFieldTokens(doc, field, tokens.toArray(new String[0]));
     }
 
@@ -643,11 +690,29 @@ public class MultiColumnBM25FuzzTest extends SAITester
         execute("INSERT INTO %s (" + cols + ") VALUES (" + vals + ")", params.toArray());
     }
 
+    private static float pickTieBreaker(Random rng, BM25Options.Type type)
+    {
+        if (type == BM25Options.Type.MOST_FIELDS)
+            return 0.0f;
+        switch (rng.nextInt(4))
+        {
+            case 0:
+                return 0.0f;
+            case 1:
+                return 0.25f;
+            case 2:
+                return 0.5f;
+            default:
+                return 1.0f;
+        }
+    }
+
     private static String buildCql(int[] cols,
                                    float[] weights,
                                    String queryText,
                                    int limit,
-                                   boolean crossFields,
+                                   BM25Options.Type type,
+                                   float tieBreaker,
                                    boolean useOr,
                                    int explicitMsm,
                                    String percentMsm,
@@ -668,8 +733,10 @@ public class MultiColumnBM25FuzzTest extends SAITester
         sb.append(") BM25 OF '").append(queryText).append("' LIMIT ").append(limit);
 
         List<String> opts = new ArrayList<>();
-        if (crossFields)
-            opts.add("'type': 'cross_fields'");
+        if (type != BM25Options.Type.BEST_FIELDS_PER_WORD)
+            opts.add("'type': '" + type.cqlName + '\'');
+        if (tieBreaker > 0.0f)
+            opts.add("'tie_breaker': '" + tieBreaker + '\'');
         if (useOr)
             opts.add("'operator': 'OR'");
         if (explicitMsm > 0)
@@ -682,102 +749,157 @@ public class MultiColumnBM25FuzzTest extends SAITester
     }
 
     /**
-     * Brute-force reference scorer that scans every document with zero skipping or pruning.
+     * Scores every document with {@link TextScorer}, or with {@link #scorePerColumn} for what it doesn't support.
+     *
+     * @param texts of the documents
+     * @param indexed the texts that the statistics count, with those that later writes replaced
      */
-    private static List<ScoredDoc> bruteForceTopK(List<Doc> docs,
-                                                  long[] fieldDocCounts,
-                                                  long[] fieldTotalTerms,
-                                                  Map<String, Long>[] fieldDfs,
-                                                  int[] cols,
-                                                  float[] weights,
-                                                  LinkedHashMap<String, Integer> distinctWords,
-                                                  boolean crossFields,
-                                                  int minimumShouldMatch,
-                                                  int filterBucket,
-                                                  int limit)
+    private static List<ScoredDoc> expectedTopK(List<Doc> docs,
+                                                List<TextDocument> texts,
+                                                List<TextDocument> indexed,
+                                                long[] fieldDocCounts,
+                                                long[] fieldTotalTerms,
+                                                Map<String, Long>[] fieldDfs,
+                                                int[] cols,
+                                                float[] weights,
+                                                String queryText,
+                                                LinkedHashMap<String, Integer> distinctWords,
+                                                BM25Options.Type type,
+                                                float tieBreaker,
+                                                boolean isAnd,
+                                                int minimumShouldMatch,
+                                                int filterBucket,
+                                                int limit) throws Exception
     {
-        int colCount = cols.length;
-        int wordCount = distinctWords.size();
-        if (wordCount == 0 || minimumShouldMatch > wordCount)
+        if (minimumShouldMatch > distinctWords.size())
             return Collections.emptyList();
 
+        boolean isBestFields = type == BM25Options.Type.BEST_FIELDS;
+        boolean isMostFields = type == BM25Options.Type.MOST_FIELDS;
+        int minWords = isAnd ? 0 : minimumShouldMatch;
+        String distinctText = String.join(" ", distinctWords.keySet());
+        // A TextQuery counts each of the repeated words of a query, and minimum_should_match only one of them.
+        boolean isCountedOnce = minWords > 1 && !distinctText.equals(queryText);
+        TextScorer scorer = null;
+        TextScorer matcher = null;
+        if (isMostFields)
+        {
+            if (minWords == 1)
+                scorer = textScorer(indexed, fieldDocCounts, fieldTotalTerms, cols, weights, queryText, minWords, false, 1.0f, false);
+        }
+        else if (!isBestFields)
+        {
+            boolean isCrossFields = type == BM25Options.Type.CROSS_FIELDS;
+            scorer = textScorer(indexed, fieldDocCounts, fieldTotalTerms, cols, weights, queryText, isCountedOnce ? 2 : minWords, isCrossFields, tieBreaker, false);
+            if (isCountedOnce)
+                matcher = textScorer(indexed, fieldDocCounts, fieldTotalTerms, cols, weights, distinctText, minWords, isCrossFields, tieBreaker, false);
+        }
+        else if (tieBreaker == 0.0f && !isCountedOnce)
+        {
+            scorer = textScorer(indexed, fieldDocCounts, fieldTotalTerms, cols, weights, queryText, minWords, false, 0.0f, true);
+        }
+
+        int colCount = cols.length;
         float[][] lengthFactors = new float[colCount][];
-        long maxDocs = 0L;
+        float[][] wordWeights = new float[colCount][distinctWords.size()];
         for (int c = 0; c < colCount; c++)
         {
             int f = cols[c];
-            float avgLen = RankedText.averageLength(fieldDocCounts[f], fieldTotalTerms[f]);
-            lengthFactors[c] = RankedText.lengthFactors(avgLen);
-            if (fieldDocCounts[f] > maxDocs)
-                maxDocs = fieldDocCounts[f];
-        }
-
-        String[] words = new String[wordCount];
-        int[] mults = new int[wordCount];
-        int wi = 0;
-        for (Map.Entry<String, Integer> e : distinctWords.entrySet())
-        {
-            words[wi] = e.getKey();
-            mults[wi] = e.getValue();
-            wi++;
-        }
-
-        float[][] wordWeights = new float[wordCount][colCount];
-        for (int w = 0; w < wordCount; w++)
-        {
-            long crossDf = 0L;
-            long[] perColDf = new long[colCount];
-            for (int c = 0; c < colCount; c++)
-            {
-                long df = fieldDfs[cols[c]].getOrDefault(words[w], 0L);
-                perColDf[c] = df;
-                if (df > crossDf)
-                    crossDf = df;
-            }
-            for (int c = 0; c < colCount; c++)
-            {
-                long df = crossFields ? crossDf : perColDf[c];
-                long dc = crossFields ? maxDocs : fieldDocCounts[cols[c]];
-                wordWeights[w][c] = RankedText.wordWeight(df, dc, weights[c]);
-            }
+            lengthFactors[c] = RankedText.lengthFactors(RankedText.averageLength(fieldDocCounts[f], fieldTotalTerms[f]));
+            int w = 0;
+            for (String word : distinctWords.keySet())
+                wordWeights[c][w++] = RankedText.wordWeight(fieldDfs[f].getOrDefault(word, 0L), fieldDocCounts[f], weights[c]);
         }
 
         List<ScoredDoc> matches = new ArrayList<>();
-        for (Doc doc : docs)
+        for (int i = 0; i < docs.size(); i++)
         {
+            Doc doc = docs.get(i);
             if (filterBucket >= 0 && doc.bucket != filterBucket)
                 continue;
-            double sum = 0.0;
-            int matchedWords = 0;
-            for (int w = 0; w < wordCount; w++)
-            {
-                float best = Float.NaN;
-                for (int c = 0; c < colCount; c++)
-                {
-                    int f = cols[c];
-                    Map<String, Integer> tfMap = doc.tf[f];
-                    if (tfMap == null)
-                        continue;
-                    Integer tf = tfMap.get(words[w]);
-                    if (tf == null || tf <= 0)
-                        continue;
-                    byte norm = V10Bm25Impacts.encodeNorm(doc.length[f]);
-                    float lf = lengthFactors[c][norm & 0xFF];
-                    float part = RankedText.part(wordWeights[w][c], tf, lf);
-                    if (Float.isNaN(best) || part > best)
-                        best = part;
-                }
-                if (!Float.isNaN(best))
-                {
-                    matchedWords++;
-                    sum += (double) best * mults[w];
-                }
-            }
-            if (matchedWords >= minimumShouldMatch)
-                matches.add(new ScoredDoc(doc.key, doc.decoratedKey, (float) sum));
+            if (matcher != null && Float.isNaN(matcher.score(texts.get(i))))
+                continue;
+            float score = scorer != null
+                          ? scorer.score(texts.get(i))
+                          : scorePerColumn(doc, cols, lengthFactors, wordWeights, distinctWords, isMostFields, tieBreaker, minimumShouldMatch);
+            if (!Float.isNaN(score))
+                matches.add(new ScoredDoc(doc.key, doc.decoratedKey, score));
         }
-
         matches.sort(ScoredDoc.COMPARATOR);
         return matches.size() <= limit ? matches : matches.subList(0, limit);
+    }
+
+    /**
+     * @param minWords 0 for all words
+     */
+    private static TextScorer textScorer(List<TextDocument> indexed,
+                                         long[] fieldDocCounts,
+                                         long[] fieldTotalTerms,
+                                         int[] cols,
+                                         float[] weights,
+                                         String queryText,
+                                         int minWords,
+                                         boolean isCrossFields,
+                                         float shareOfOtherPaths,
+                                         boolean isOfOnePath) throws Exception
+    {
+        Map<String, Float> pathWeights = new LinkedHashMap<>();
+        for (int c = 0; c < cols.length; c++)
+            pathWeights.put(COLUMNS[cols[c]], weights[c]);
+        TextQuery.Options options = new TextQuery.Options(minWords == 0, minWords == 0 ? null : words -> minWords, 0, 1, false, false, null,
+                                                          isCrossFields, shareOfOtherPaths, isOfOnePath);
+        TextQuery query = PATHS.query(queryText, pathWeights, options);
+        // The lengths of long texts are rounded in a TextDocument, and exact in the statistics of the index.
+        Texts.CountedWords counted = new Texts.CountedWords(indexed)
+        {
+            @Override
+            public void addPath(TextStatistics statistics, int i, int path)
+            {
+                statistics.addPath(i, fieldDocCounts[path], fieldTotalTerms[path]);
+            }
+        };
+        TextStatistics statistics = TextStatistics.of(query, Collections.singletonList(counted), steps -> {});
+        return new TextScorer(RankedText.of(query, statistics, false));
+    }
+
+    private static float scorePerColumn(Doc doc,
+                                        int[] cols,
+                                        float[][] lengthFactors,
+                                        float[][] wordWeights,
+                                        LinkedHashMap<String, Integer> distinctWords,
+                                        boolean isMostFields,
+                                        float tieBreaker,
+                                        int minimumShouldMatch)
+    {
+        double best = 0.0;
+        double sum = 0.0;
+        for (int c = 0; c < cols.length; c++)
+        {
+            Map<String, Integer> frequencies = doc.tf[cols[c]];
+            if (frequencies == null)
+                continue;
+            float lengthFactor = lengthFactors[c][V10Bm25Impacts.encodeNorm(doc.length[cols[c]]) & 0xFF];
+            int found = 0;
+            int w = 0;
+            double ofColumn = 0.0;
+            for (Map.Entry<String, Integer> word : distinctWords.entrySet())
+            {
+                float weight = wordWeights[c][w++];
+                Integer frequency = frequencies.get(word.getKey());
+                if (frequency == null)
+                    continue;
+                found++;
+                float part = isMostFields ? RankedText.partWithShare(weight, frequency, lengthFactor) : RankedText.part(weight, frequency, lengthFactor);
+                ofColumn += (double) part * word.getValue();
+            }
+            if (found >= minimumShouldMatch)
+            {
+                best = Math.max(best, ofColumn);
+                sum += ofColumn;
+            }
+        }
+        if (sum == 0.0)
+            return Float.NaN;
+        return (float) (isMostFields ? sum : best + (double) tieBreaker * (sum - best));
     }
 }

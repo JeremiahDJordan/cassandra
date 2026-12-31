@@ -141,6 +141,8 @@ public class Orderer
         this.bm25Options = bm25Options;
         this.bm25Contexts = bm25Contexts;
         this.bm25Weights = bm25Weights;
+        if (operator == Operator.BM25)
+            bm25Options.validateForColumns(bm25Contexts != null);
         this.paged = paged;
         this.resumeKey = cursor == null ? null : context.keyFactory().create(cursor.partition, cursor.clustering);
         this.resumeValue = cursor == null ? null : context.sortKey(cursor.value);

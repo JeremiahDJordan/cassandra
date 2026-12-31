@@ -3042,11 +3042,47 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     private double estimateMultiColumnBM25Selectivity(Orderer orderer, long totalRows)
     {
         MultiColumnBM25Query query = orderer.getMultiColumnBM25Query();
-        int wordCount = query.wordCount();
-        int minimum = query.minimumShouldMatch();
-        if (wordCount == 0 || minimum > wordCount)
+        if (!query.hasAnyMatchableField())
             return 0.0;
 
+        if (query.isPerFieldMode())
+        {
+            double missAll = 1.0;
+            double fieldSum = 0.0;
+            for (int f = 0; f < query.fieldCount(); f++)
+            {
+                if (!query.isFieldMatchable(f))
+                    continue;
+                int wordCount = query.fieldWordCount(f);
+                int minimum = query.fieldMinimumShouldMatch(f);
+                boolean union = minimum < wordCount;
+                double fieldSel = 1.0;
+                double wordSum = 0.0;
+                for (int w = 0; w < wordCount; w++)
+                {
+                    List<ByteBuffer> terms = query.fieldWord(f, w).terms();
+                    double missWord = 1.0;
+                    double termSum = 0.0;
+                    for (int t = 0; t < terms.size(); t++)
+                    {
+                        Expression expr = new Expression(query.context(f)).add(Operator.ANALYZER_MATCHES, terms.get(t));
+                        double fraction = (double) estimateMatchingRowCount(expr, Plan.DataScope.ALL) / totalRows;
+                        missWord *= 1.0 - Math.min(1.0, fraction);
+                        termSum += fraction;
+                    }
+                    double wordSelectivity = Math.min(1.0 - missWord, Math.min(1.0, termSum));
+                    fieldSel *= union ? 1.0 - wordSelectivity : wordSelectivity;
+                    wordSum += wordSelectivity;
+                }
+                double effFieldSel = union ? Math.min(1.0 - fieldSel, wordSum / minimum) : Math.min(1.0, fieldSel);
+                missAll *= 1.0 - Math.min(1.0, effFieldSel);
+                fieldSum += effFieldSel;
+            }
+            return Math.min(1.0 - missAll, Math.min(1.0, fieldSum));
+        }
+
+        int wordCount = query.wordCount();
+        int minimum = query.minimumShouldMatch();
         boolean union = minimum < wordCount;
         double selectivity = 1.0;
         double sum = 0.0;
