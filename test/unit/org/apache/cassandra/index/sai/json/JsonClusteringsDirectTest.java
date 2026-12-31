@@ -362,8 +362,8 @@ public class JsonClusteringsDirectTest extends JsonClusteringsTester
         for (String condition : new String[]{ "\"title\": {\"$match\": {\"like\": \"%%base%%\"}}", "\"sizes\": {\"$elemMatch\": {\"$gte\": 5, \"$lt\": 9}}" })
         {
             String query = "SELECT c FROM %s WHERE k = 7 AND expr(" + index + ", '{\"filter\": {" + condition + '}';
-            assertRowsNet(executeNet(query + ", \"sort\": {\"n\": -1}}') LIMIT 3"), row(1807), row(1607), row(1407));
-            assertThat(executeNet(query + "}')").all()).hasSize(10);
+            assertRows(executeSearch(query + ", \"sort\": {\"n\": -1}}') LIMIT 3"), row(1807), row(1607), row(1407));
+            assertThat(executeSearch(query + "}')")).hasSize(10);
         }
     }
 

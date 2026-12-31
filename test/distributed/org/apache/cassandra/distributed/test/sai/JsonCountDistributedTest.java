@@ -127,7 +127,7 @@ public class JsonCountDistributedTest extends JsonIndexTestBase
 
     private String query()
     {
-        return "SELECT count(*) FROM " + table + " WHERE expr(" + index + ", '{\"filter\":{\"title\":{\"$match\":\"red\"}}}')";
+        return "SELECT count(*) FROM " + table + " WHERE expr(" + index + ", '{\"query\":{\"bool\":{\"filter\":{\"match\":{\"title\":\"red\"}}}}}')";
     }
 
     private long count(ConsistencyLevel level)

@@ -74,7 +74,7 @@ public class SortedReadsTest extends JsonIndexTester
     private enum Order
     {
         PATH("{\"sort\": {\"price\": 1}}", ""),
-        SCORE("{\"sort\": {\"$search\": {\"query\": \"shoe\", \"path\": \"title\"}}}", " LIMIT 100"),
+        SCORE("{\"query\":{\"match\":{\"title\":\"shoe\"}}}", " LIMIT 100"),
         VECTOR("{}", " ORDER BY embedding ANN OF [1, 0] LIMIT 100");
 
         private final String expression;
@@ -362,8 +362,8 @@ public class SortedReadsTest extends JsonIndexTester
             execute("INSERT INTO %s (id, doc, note) VALUES (?, ?, ?)", "r" + i, "{\"price\": 1, \"title\": \"shoe" + i + "\"}", "n".repeat(10_000));
             ids.add("\"r" + i + '"');
         }
-        String select = formatQuery("SELECT * FROM %s WHERE expr(" + index + ", '{\"filter\": {\"_id\": {\"$in\": " + ids + "}}, \"sort\": {\"$search\": {\"query\": \"shoe\", " +
-                                    "\"path\": \"title\", \"prefix\": true, \"maxExpansions\": 5}}}') LIMIT ");
+        String select = formatQuery("SELECT * FROM %s WHERE expr(" + index + ", '{\"query\":{\"bool\":{\"filter\":{\"ids\":{\"values\":" + ids + "}}, " +
+                                    "\"must\":{\"match_bool_prefix\":{\"title\":{\"query\":\"shoe\",\"max_expansions\":5}}}}}}') LIMIT ");
         boolean areEnabled = DatabaseDescriptor.getReadThresholdsEnabled();
         DataStorageSpec.LongBytesBound limit = DatabaseDescriptor.getLocalReadSizeFailThreshold();
         NarrowSearches.readRows();
@@ -426,10 +426,10 @@ public class SortedReadsTest extends JsonIndexTester
         {
             DatabaseDescriptor.setReadThresholdsEnabled(true);
             DatabaseDescriptor.setLocalReadSizeFailThreshold(new DataStorageSpec.LongBytesBound(50, DataStorageSpec.DataStorageUnit.KIBIBYTES));
-            for (String sort : new String[]{ "{\"price\": 1}", "{\"$search\": {\"query\": \"shoe\", \"path\": \"title\"}}" })
+            for (String sort : new String[]{ "doc.price", "doc.title BM25 OF 'shoe'" })
             {
-                String select = "SELECT * FROM %s WHERE expr(" + index + ", '{\"filter\": {\"code\": {\"$gte\": \"" + start + "7\", \"$lte\": \"" + start + "7\"}}, \"sort\": " + sort + "}') LIMIT 5";
-                assertThat(sessionNet().execute(formatQuery(select)).one().getString("id")).as(sort).isEqualTo("r7");
+                String select = "SELECT * FROM %s WHERE doc.code >= (text) ? AND doc.code <= (text) ? ORDER BY " + sort + " LIMIT 5";
+                assertThat(executeNet(select, start + "7", start + "7").one().getString("id")).as(sort).isEqualTo("r7");
             }
         }
         finally

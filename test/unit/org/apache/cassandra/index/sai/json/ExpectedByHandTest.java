@@ -25,6 +25,7 @@ import org.junit.Test;
 
 import com.datastax.driver.core.exceptions.InvalidQueryException;
 
+import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.RowUpdateBuilder;
 import org.apache.cassandra.index.json.JsonSAITester;
 
@@ -77,8 +78,8 @@ public class ExpectedByHandTest extends JsonSAITester
     private List<String> ids(String expression, int pageSize)
     {
         List<String> ids = new ArrayList<>();
-        for (com.datastax.driver.core.Row row : executeNetWithPaging("SELECT id FROM %s WHERE expr(" + index + ", '" + expression + "')", pageSize))
-            ids.add(row.getString(0));
+        for (UntypedResultSet.Row row : searchRows("SELECT id FROM %s WHERE expr(" + index + ", '" + expression + "')", pageSize))
+            ids.add(row.getString("id"));
         return ids;
     }
 
@@ -294,7 +295,7 @@ public class ExpectedByHandTest extends JsonSAITester
     {
         write(Place.ONE_SSTABLE, "{\"a\": 1, \"$vector\": {\"x\": 1}}");
         for (String path : new String[]{ "", "$vector", "$vector.x", "$lexical", "a.$b", "$b", "_id", "_id.a" })
-            assertThatThrownBy(() -> ids("{\"sort\": {\"" + path + "\": 1}}", 10)).as(path).isInstanceOf(InvalidQueryException.class);
+            assertThatThrownBy(() -> executeNet("SELECT id FROM %s WHERE expr(" + index + ", ?)", "{\"sort\": {\"" + path + "\": 1}}")).as(path).isInstanceOf(InvalidQueryException.class);
         // an empty name is one
         assertSorted("empty names", "a.", "a");
         assertSorted("empty names", ".a", "a");

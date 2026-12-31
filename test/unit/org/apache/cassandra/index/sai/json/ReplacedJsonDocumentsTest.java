@@ -38,9 +38,9 @@ import java.util.concurrent.atomic.AtomicReference;
 import org.junit.After;
 import org.junit.Test;
 
-import com.datastax.driver.core.exceptions.ReadTimeoutException;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DataRange;
 import org.apache.cassandra.db.compaction.OperationType;
@@ -49,6 +49,7 @@ import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.distributed.shared.WithProperties;
+import org.apache.cassandra.exceptions.ReadTimeoutException;
 import org.apache.cassandra.index.json.JsonSAITester;
 import org.apache.cassandra.index.json.JsonTableModel;
 import org.apache.cassandra.index.json.JsonTableModel.Query;
@@ -111,8 +112,8 @@ public class ReplacedJsonDocumentsTest extends JsonSAITester
     private List<Row> rows(String statement, int pageSize)
     {
         List<Row> rows = new ArrayList<>();
-        for (com.datastax.driver.core.Row row : executeNetWithPaging(statement, pageSize))
-            rows.add(new Row(row.getString("id"), row.getString("doc"), row.getString("note")));
+        for (UntypedResultSet.Row row : searchRows(statement, pageSize))
+            rows.add(new Row(row.getString("id"), row.has("doc") ? row.getString("doc") : null, row.has("note") ? row.getString("note") : null));
         return rows;
     }
 
@@ -131,7 +132,10 @@ public class ReplacedJsonDocumentsTest extends JsonSAITester
 
     private void assertSameAsScan(String message, Query query, int pageSize)
     {
-        List<Row> expected = JsonTableModel.select(rows("SELECT id, doc, note FROM %s", 5000), query);
+        List<Row> all = new ArrayList<>();
+        for (com.datastax.driver.core.Row row : executeNetWithPaging("SELECT id, doc, note FROM %s", 5000))
+            all.add(new Row(row.getString("id"), row.getString("doc"), row.getString("note")));
+        List<Row> expected = JsonTableModel.select(all, query);
         JsonTableModel.assertSameRows(message + ", pages of " + pageSize + ", " + query, expected, rows(query.cql(index), pageSize));
     }
 
@@ -912,8 +916,6 @@ public class ReplacedJsonDocumentsTest extends JsonSAITester
             execute("INSERT INTO %s (id, doc) VALUES (?, ?)", "k" + i, "{\"status\": \"done\", \"price\": " + i + '}');
         if (isFlushed)
             flush();
-        // to connect takes longer than the timeout
-        executeNet("SELECT key FROM system.local");
         int timeouts = 0;
         List<String> page = null;
         long end = System.nanoTime() + TimeUnit.MINUTES.toNanos(2);
@@ -1048,10 +1050,10 @@ public class ReplacedJsonDocumentsTest extends JsonSAITester
         assertThat(sameTimeKeys(hasClustering, "{\"sort\": {\"price\": -1}}")).as(where + ", sort desc").isEqualTo(reversed);
         assertThat(sameTimeDocs(hasClustering, "{\"filter\": {\"tag\": \"" + winningTag + "\"}, \"sort\": {\"price\": 1}}")).as(where + ", winner doc").containsExactly(winner);
 
-        assertThat(sameTimeKeys(hasClustering, "{\"sort\": {\"title\": \"" + winningWord + "\"}}")).as(where + ", winning word").containsExactly(target);
-        assertThat(sameTimeKeys(hasClustering, "{\"sort\": {\"title\": \"" + losingWord + "\"}}")).as(where + ", losing word").isEmpty();
-        assertThat(sameTimeKeys(hasClustering, "{\"sort\": {\"title\": \"" + winningColor + "\"}}")).as(where + ", winning color").containsExactlyInAnyOrder(target, middle);
-        assertThat(sameTimeKeys(hasClustering, "{\"sort\": {\"title\": \"" + losingColor + "\"}}")).as(where + ", losing color").containsExactly(middle);
+        assertThat(sameTimeKeys(hasClustering, "{\"query\":{\"match\":{\"title\":\"" + winningWord + "\"}}}")).as(where + ", winning word").containsExactly(target);
+        assertThat(sameTimeKeys(hasClustering, "{\"query\":{\"match\":{\"title\":\"" + losingWord + "\"}}}")).as(where + ", losing word").isEmpty();
+        assertThat(sameTimeKeys(hasClustering, "{\"query\":{\"match\":{\"title\":\"" + winningColor + "\"}}}")).as(where + ", winning color").containsExactlyInAnyOrder(target, middle);
+        assertThat(sameTimeKeys(hasClustering, "{\"query\":{\"match\":{\"title\":\"" + losingColor + "\"}}}")).as(where + ", losing color").containsExactly(middle);
     }
 
     private List<String> sameTimeKeys(boolean hasClustering, String expression)

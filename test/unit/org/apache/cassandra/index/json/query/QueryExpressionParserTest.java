@@ -41,7 +41,7 @@ public class QueryExpressionParserTest
         QueryExpression expression = parse("{}");
         assertThat(expression.filter().kind()).isEqualTo(Filter.Kind.EVERY_DOCUMENT);
 
-        expression = parse("\n{\"filter\": {\"a\": 1}, \"v\": 1}");
+        expression = parse("\n{\"filter\": {\"a\": 1}}");
         assertThat(FilterPrinter.print(expression.filter())).isEqualTo("{\"a\":{\"$eq\":1}}");
 
         assertInvalid("{\"filter\": []}", "Not an object with conditions, at path 'filter'");
@@ -52,19 +52,6 @@ public class QueryExpressionParserTest
         assertInvalid("{\"Filter\": {}}", "Unknown key, at path 'Filter'");
         assertInvalid("{\"a\": 1}", "Unknown key, at path 'a'");
         assertInvalid("{\"$and\": []}", "Unknown key, at path '$and'");
-    }
-
-    @Test
-    public void testVersion() throws Exception
-    {
-        for (String version : List.of("1", "1.0", "10e-1"))
-            assertThat(parse("{\"v\": " + version + '}')).isNotNull();
-        for (String version : List.of("0", "2", "1e1"))
-            assertInvalid("{\"v\": " + version + '}', "Unknown version, the only one is 1, at path 'v'");
-        for (String version : List.of("-1", "1.5", "\"1\"", "null", "true", "1e400", "[1]"))
-            assertInvalid("{\"v\": " + version + '}', "Not an integer of 0 or more, at path 'v'");
-        // another version can have other keys
-        assertInvalid("{\"x\": 1, \"v\": 2}", "Unknown version, the only one is 1, at path 'v'");
     }
 
     @Test
@@ -206,7 +193,7 @@ public class QueryExpressionParserTest
     @Test
     public void testDuplicateKeys()
     {
-        assertInvalid("{\"v\": 2, \"v\": 1}", "Duplicate member name, at path 'v'");
+        assertInvalid("{\"sort\": {}, \"sort\": {}}", "Duplicate member name, at path 'sort'");
         assertInvalidFilter("{\"a\": 1, \"a\": 1}", "Duplicate member name, at path 'filter.a'");
         assertInvalidFilter("{\"$or\": [{\"a\": {\"$gt\": 1, \"$gt\": 2}}]}",
                             "Duplicate member name, at path 'filter.$or.0.a.$gt'");

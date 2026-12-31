@@ -32,16 +32,16 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
 
-import com.datastax.driver.core.ResultSet;
-import com.datastax.driver.core.Row;
 import com.datastax.driver.core.exceptions.InvalidQueryException;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReadExecutionController;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.exceptions.QueryCancelledException;
+import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.json.JsonCQLTester;
 import org.apache.cassandra.index.json.search.SearchTooExpensiveException;
 import org.apache.cassandra.utils.JsonUtils;
@@ -91,10 +91,10 @@ public class PatternQueriesTest extends JsonCQLTester
 
     private List<String> ids(String expression, int pageSize)
     {
-        ResultSet result = executeNetWithPaging(select(expression), pageSize);
+        Iterable<UntypedResultSet.Row> result = searchRows(select(expression), pageSize);
         List<String> ids = new ArrayList<>();
-        for (Row row : result)
-            ids.add(row.getString(0));
+        for (UntypedResultSet.Row row : result)
+            ids.add(row.getString("id"));
         return ids;
     }
 
@@ -185,7 +185,7 @@ public class PatternQueriesTest extends JsonCQLTester
                 compact();
         }
         for (String filter : new String[]{ "{\"sku\":{\"$like\":\"%\"}}", "{\"sku\":{\"$like\":\"\"}}", "{\"sku\":{\"$like\":5}}", "{\"_id\":{\"$like\":\"A%\"}}" })
-            assertThatThrownBy(() -> ids("{\"filter\": " + filter + '}', 10)).as(filter).isInstanceOf(InvalidQueryException.class);
+            assertThatThrownBy(() -> ids("{\"filter\": " + filter + '}', 10)).as(filter).isInstanceOf(InvalidRequestException.class);
     }
 
     @Test
@@ -260,7 +260,7 @@ public class PatternQueriesTest extends JsonCQLTester
             {
                 Object[][] expected = getRows(execute("SELECT id FROM %s WHERE title REGEX ?", expression));
                 String filter = "{\"filter\":{\"title\":{\"$regexp\":" + JsonUtils.writeAsJsonString(expression) + "}}}";
-                assertRowsIgnoringOrder(execute("SELECT id FROM %s WHERE expr(" + index + ", ?)", filter), expected);
+                assertRowsIgnoringOrder(executeSearch("SELECT id FROM %s WHERE expr(" + index + ", ?)", filter), expected);
                 found += expected.length;
             }
             assertThat(found).isGreaterThan(600);
@@ -305,17 +305,18 @@ public class PatternQueriesTest extends JsonCQLTester
             // to compare all strings takes 31,000, and to read a row 5,000
             try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT, 25_000))
             {
-                assertThatThrownBy(() -> ids("{\"filter\":{\"code\":{\"$like\":\"%word%\"}}}", 100))
+                assertThatThrownBy(() -> executeNet("SELECT id FROM %s WHERE doc.code LIKE '%%word%%'"))
                 .isInstanceOf(InvalidQueryException.class)
-                .hasMessage("The search on index " + index + " is too expensive. The $like '%word%' at 'code' may have to be compared with too many strings. " +
+                .hasMessage("The search on index " + index + " is too expensive. The pattern '%word%' at 'code' may have to be compared with too many strings. " +
                             "Give it more letters in a row, best at its beginning. To have 'code' in the pattern_paths of the index helps. " +
                             "Another condition in the filter helps as well.");
                 assertThat(ids("{\"filter\":{\"n\":7}}", 100)).containsExactly("k7");
                 // each number of three digits is near, and their rows are read
-                String near = "{\"code\":{\"$fuzzy\":{\"near\":\"a long name with the number 100\"}}}";
-                assertThatThrownBy(() -> ids("{\"filter\":" + near + '}', 100)).isInstanceOf(InvalidQueryException.class).hasMessageContaining("$fuzzy 'a long name with the number 100' at 'code'")
-                                                                              .hasMessageContaining("Allow fewer edits. ");
-                assertThatThrownBy(() -> ids("{\"filter\":{\"$not\":" + near + "}}", 100)).isInstanceOf(InvalidQueryException.class).hasMessageContaining("$fuzzy 'a long name with the number 100' at 'code'");
+                String near = "doc.code FUZZY 'a long name with the number 100'";
+                assertThatThrownBy(() -> executeNet("SELECT id FROM %s WHERE " + near))
+                .isInstanceOf(InvalidQueryException.class).hasMessageContaining("fuzzy text 'a long name with the number 100' at 'code'").hasMessageContaining("Allow fewer edits. ");
+                assertThatThrownBy(() -> executeNet("SELECT id FROM %s WHERE NOT (" + near + ')'))
+                .isInstanceOf(InvalidQueryException.class).hasMessageContaining("fuzzy text 'a long name with the number 100' at 'code'");
             }
             assertThat(ids("{\"filter\":{\"code\":{\"$like\":\"%word%\"}}}", 100)).isEmpty();
             flush();
@@ -327,7 +328,7 @@ public class PatternQueriesTest extends JsonCQLTester
      */
     private void read(String select, int timeoutInSeconds)
     {
-        ReadCommand command = parseReadCommand(select);
+        ReadCommand command = searchCommand(select);
         command.setMonitoringTime(approxTime.now() - TimeUnit.SECONDS.toNanos(10), false, TimeUnit.SECONDS.toNanos(timeoutInSeconds), TimeUnit.SECONDS.toNanos(timeoutInSeconds));
         try (ReadExecutionController controller = command.executionController();
              UnfilteredPartitionIterator rows = command.executeLocally(controller))
@@ -482,11 +483,11 @@ public class PatternQueriesTest extends JsonCQLTester
         }
         for (String sort : new String[]{ "", ",\"sort\":{\"price\":1}" })
         {
-            ResultSet result = executeNetWithPaging(select("{\"filter\":{\"title\":{\"$like\":\"%ing % shoe%\"}}" + sort + '}'), 7);
+            Iterable<UntypedResultSet.Row> result = searchRows(select("{\"filter\":{\"title\":{\"$like\":\"%ing % shoe%\"}}" + sort + '}'), 7);
             List<String> found = new ArrayList<>();
-            for (Row row : result)
+            for (UntypedResultSet.Row row : result)
             {
-                found.add(row.getString(0));
+                found.add(row.getString("id"));
                 if (found.size() % 5 != 0)
                     continue;
                 int other = random.nextInt(200) * 2 + 1;

@@ -136,7 +136,7 @@ public class KeysOfDocumentsTest extends JsonSAITester
         for (int i = 0; i < 3; i++)
         {
             for (String word : new String[]{ "start", "\u4e00\u4e01" })
-                assertThat(execute("SELECT id FROM %s WHERE expr(" + index + ", '{\"sort\": {\"body\": \"" + word + "\"}}') LIMIT 5")).as(word).hasSize(1);
+                assertThat(execute("SELECT id FROM %s WHERE expr(" + index + ", '{\"query\":{\"match\":{\"body\":\"" + word + "\"}}}') LIMIT 5")).as(word).hasSize(1);
             if (i == 0)
                 flush();
             else if (i == 1)

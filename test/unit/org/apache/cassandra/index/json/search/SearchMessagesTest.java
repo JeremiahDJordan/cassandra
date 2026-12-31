@@ -81,7 +81,7 @@ public class SearchMessagesTest extends JsonCQLTester
         createTable("CREATE TABLE %s " + JsonTableModel.COLUMNS);
         String index = createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + ScanningJsonIndex.class.getName() + "' WITH OPTIONS = {'text_paths': 'title, brand'}");
         execute("INSERT INTO %s (id, doc) VALUES ('a', '{\"title\": \"red shoes\"}')");
-        PartitionRangeReadCommand command = (PartitionRangeReadCommand) parseReadCommand("SELECT * FROM %s WHERE expr(" + index + ", '{\"sort\": {\"title\": \"red\"}}')");
+        PartitionRangeReadCommand command = (PartitionRangeReadCommand) parseReadCommand("SELECT * FROM %s WHERE expr(" + index + ", '{\"query\":{\"match\":{\"title\":\"red\"}}}')");
         ReadResponse row;
         try (ReadExecutionController controller = command.executionController();
              UnfilteredPartitionIterator partitions = command.executeLocally(controller))

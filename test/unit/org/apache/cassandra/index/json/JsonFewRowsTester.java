@@ -35,6 +35,7 @@ import org.junit.BeforeClass;
 import org.junit.Test;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.Keyspace;
@@ -736,8 +737,9 @@ public abstract class JsonFewRowsTester extends JsonCQLTester
 
     private Set<String> select(String expression, @Nullable Version from, int pageSize)
     {
-        List<String> ids = executeNetWithPaging("SELECT id FROM %s WHERE expr(" + index + ", '" + expression.replace("%", "%%") + "')" + (from == null ? "" : " AND token(id) > token('" + from.id + "')") + " LIMIT " + MAX_ROWS, pageSize)
-                           .all().stream().map(row -> row.getString(0)).collect(Collectors.toList());
+        List<String> ids = new ArrayList<>();
+        for (UntypedResultSet.Row row : searchRows("SELECT id FROM %s WHERE expr(" + index + ", '" + expression.replace("%", "%%") + "')" + (from == null ? "" : " AND token(id) > token('" + from.id + "')") + " LIMIT " + MAX_ROWS, pageSize))
+            ids.add(row.getString("id"));
         Set<String> different = new HashSet<>(ids);
         assertThat(different).as(expression).hasSize(ids.size());
         return different;

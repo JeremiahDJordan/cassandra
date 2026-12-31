@@ -71,7 +71,7 @@ public class SlowRowsTest extends JsonCQLTester
     private List<String> ids(String expression, int limit)
     {
         List<String> ids = new ArrayList<>();
-        for (UntypedResultSet.Row row : execute("SELECT id FROM %s WHERE expr(" + index + ", '" + expression + "') LIMIT " + limit))
+        for (UntypedResultSet.Row row : executeSearch("SELECT id FROM %s WHERE expr(" + index + ", '" + expression + "') LIMIT " + limit))
             ids.add(row.getString("id"));
         return ids;
     }

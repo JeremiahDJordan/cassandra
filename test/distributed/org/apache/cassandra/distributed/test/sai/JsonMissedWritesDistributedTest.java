@@ -246,14 +246,14 @@ public class JsonMissedWritesDistributedTest extends SortedJsonQueryTester
         if (ids != null && query.sort == null)
             expected.sort(Comparator.comparing(row -> row.id));
         JsonTableModel.assertSameRows(message, expected, found);
-        Object[][] count = cluster.get(coordinator).coordinator().execute(cql.replace("id, doc, note", "COUNT(*)"), consistency);
+        Object[][] count = SortedJsonQueryTester.searchRows(cluster.get(coordinator), cql.replace("id, doc, note", "COUNT(*)"), consistency);
         assertThat(count[0][0]).as(message).isEqualTo((long) expected.size());
     }
 
     private static List<Row> select(int coordinator, String cql, ConsistencyLevel consistency, int pageSize)
     {
         List<Row> rows = new ArrayList<>();
-        cluster.get(coordinator).coordinator().executeWithPaging(cql, consistency, pageSize).forEachRemaining(row -> rows.add(new Row((String) row[0], (String) row[1], (String) row[2])));
+        SortedJsonQueryTester.searchRows(cluster.get(coordinator), cql, consistency, pageSize).forEachRemaining(row -> rows.add(new Row((String) row[0], (String) row[1], (String) row[2])));
         return rows;
     }
 
@@ -699,7 +699,7 @@ public class JsonMissedWritesDistributedTest extends SortedJsonQueryTester
             if (columns[4] != null && columns[5] != null && (!filtered || GRANTED.equals(row.doc)))
                 local.put(row.id, new Chunk(row.id, row.doc, (List<Float>) columns[5]));
         }
-        List<Row> found = Arrays.stream(cluster.get(coordinator).coordinator().execute(cql, level)).map(JsonMissedWritesDistributedTest::vectorRow).collect(Collectors.toList());
+        List<Row> found = Arrays.stream(SortedJsonQueryTester.searchRows(cluster.get(coordinator), cql, level)).map(JsonMissedWritesDistributedTest::vectorRow).collect(Collectors.toList());
         assertThat(found.stream().map(row -> row.id)).as(message).doesNotHaveDuplicates();
         List<Row> expected = local.values().stream().sorted(Comparator.comparingInt(chunk -> chunk.distance(vector))).map(chunk -> chunk.row).collect(Collectors.toList());
         assertThat(expected.stream().limit(11).map(row -> local.get(row.id).distance(vector))).as(message).doesNotHaveDuplicates();

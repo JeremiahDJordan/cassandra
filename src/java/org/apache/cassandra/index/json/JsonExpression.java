@@ -45,7 +45,6 @@ import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.gms.DataStaxFeatureSupport;
 import org.apache.cassandra.index.json.matcher.JsonMatcher;
 import org.apache.cassandra.index.json.matcher.MatchedDocument;
-import org.apache.cassandra.index.json.model.DocumentParser;
 import org.apache.cassandra.index.json.model.Encodings;
 import org.apache.cassandra.index.json.model.EscapedPaths;
 import org.apache.cassandra.index.json.model.JsonValue.ObjectValue;
@@ -392,7 +391,9 @@ public final class JsonExpression extends RowFilter.CustomExpression
     {
         if (!isOrdered())
             return this;
-        ByteBuffer filter = query().sort().search() == null ? DocumentParser.filterOfExpression(getValue()) : SearchWriter.withoutRank(getValue(), query().maxNumberLength());
+        ObjectValue raw = query().rawFilter();
+        ByteBuffer filter = query().sort().search() == null ? SearchWriter.expression(raw == null ? null : SearchWriter.value(raw), null)
+                                                           : SearchWriter.withoutRank(getValue(), query().maxNumberLength());
         return new JsonExpression(table, getTargetIndex(), filter, column, documents, idType, textPaths);
     }
 

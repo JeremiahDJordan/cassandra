@@ -157,8 +157,7 @@ public class SortedJsonQueryRangesTest extends SortedJsonQueryTester
                     int pageSize = PAGE_SIZES[random.nextInt(PAGE_SIZES.length)];
                     ConsistencyLevel consistency = levels[random.nextInt(levels.length)];
                     List<Row> rows = new ArrayList<>();
-                    cluster.get(coordinator).coordinator()
-                           .executeWithPaging(String.format(query.cql(table.substring(KEYSPACE.length() + 1) + "_idx"), table), consistency, pageSize)
+                    SortedJsonQueryTester.searchRows(cluster.get(coordinator), String.format(query.cql(table.substring(KEYSPACE.length() + 1) + "_idx"), table), consistency, pageSize)
                            .forEachRemaining(row -> rows.add(new Row((String) row[0], (String) row[1], (String) row[2])));
                     JsonTableModel.assertSameRows("seed " + seed + ", round " + round + ", node " + coordinator + ", " + consistency +
                                                   ", pages of " + pageSize + ", " + query, model.select(query), rows);

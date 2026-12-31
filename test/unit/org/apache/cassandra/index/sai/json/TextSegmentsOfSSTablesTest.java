@@ -49,7 +49,7 @@ public class TextSegmentsOfSSTablesTest extends SegmentsOfSSTablesTester
     @Override
     protected String filter()
     {
-        return "{\"text\": {\"$match\": {\"query\": \"kind3 kind1\", \"matchCriteria\": \"any\"}}}";
+        return "{\"match\":{\"text\":\"kind3 kind1\"}}";
     }
 
     /**
@@ -62,7 +62,7 @@ public class TextSegmentsOfSSTablesTest extends SegmentsOfSSTablesTester
         createTableWithSegments(2);
         String table = '/' + currentTable() + '-';
         // opens the words
-        assertThat(ids("{\"filter\": " + filter() + '}')).isNotEmpty();
+        assertThat(ids("{\"query\":{\"bool\":{\"filter\":" + filter() + "}}}")).isNotEmpty();
         assertThat(mappedFiles(table)).isNotEmpty().doesNotHaveDuplicates();
         compact();
         execute("DROP INDEX " + KEYSPACE + '.' + currentIndex());

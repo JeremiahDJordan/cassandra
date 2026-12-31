@@ -21,9 +21,8 @@ import java.util.Random;
 import java.util.function.IntSupplier;
 import java.util.stream.Collectors;
 
-import com.datastax.driver.core.ResultSet;
-import com.datastax.driver.core.SimpleStatement;
-
+import org.apache.cassandra.cql3.UntypedResultSet;
+import org.apache.cassandra.db.marshal.DecimalType;
 import org.apache.cassandra.index.json.JsonCQLTester;
 import org.apache.cassandra.index.json.JsonTableModel;
 import org.apache.cassandra.index.json.JsonTableModel.Row;
@@ -68,18 +67,9 @@ public abstract class JsonClusteringsTester extends JsonCQLTester
     protected List<Row> pages(String query, IntSupplier pageSize)
     {
         List<Row> rows = new ArrayList<>();
-        byte[] state = null;
-        do
-        {
-            ResultSet result = executeNet(new SimpleStatement(formatQuery(query)).setFetchSize(pageSize.getAsInt()).setPagingStateUnsafe(state));
-            for (int i = result.getAvailableWithoutFetching(); i > 0; i--)
-            {
-                com.datastax.driver.core.Row row = result.one();
-                rows.add(RandomTenantTable.row(row.getString(0), row.getInt(1), row.getString(2), row.getDecimal(3), row.getString(4), row.getString(5)));
-            }
-            state = result.getExecutionInfo().getPagingStateUnsafe();
-        }
-        while (state != null);
+        for (UntypedResultSet.Row row : searchRows(query, pageSize))
+            rows.add(RandomTenantTable.row(row.getString("tenant"), row.getInt("bucket"), row.getString("doc"),
+                                           DecimalType.instance.compose(row.getBytes("chunk")), row.has("body") ? row.getString("body") : null, row.has("note") ? row.getString("note") : null));
         return rows;
     }
 
@@ -134,7 +124,7 @@ public abstract class JsonClusteringsTester extends JsonCQLTester
             List<Row> expected = table.select(query);
             JsonTableModel.assertSameRows(message + ", " + query, expected, pages(query.cql(index), () -> PAGE_SIZES[random.nextInt(PAGE_SIZES.length)]));
             if (query.query.limit == 0)
-                assertThat(executeNet(query.cql(index).replace(docs.selected(), "COUNT(*)")).one().getLong(0)).as("%s", query).isEqualTo(expected.size());
+                assertThat(executeSearch(query.cql(index).replace(docs.selected(), "COUNT(*)")).one().getLong("count")).as("%s", query).isEqualTo(expected.size());
         }
     }
 }

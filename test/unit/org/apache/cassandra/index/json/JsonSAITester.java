@@ -26,7 +26,7 @@ import org.apache.cassandra.utils.StorageCompatibilityMode;
 /**
  * As {@link JsonCQLTester}, with the helpers of SAI's tests.
  */
-public abstract class JsonSAITester extends SAITester
+public abstract class JsonSAITester extends SAITester implements InternalSearch
 {
     @BeforeClass
     public static void setUpClass()

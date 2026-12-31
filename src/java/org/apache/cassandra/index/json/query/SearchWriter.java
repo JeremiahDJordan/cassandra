@@ -17,8 +17,11 @@
 package org.apache.cassandra.index.json.query;
 
 import java.nio.ByteBuffer;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
 import java.util.List;
+import java.util.function.BiConsumer;
 import javax.annotation.Nullable;
 
 import org.apache.cassandra.exceptions.InvalidRequestException;
@@ -28,12 +31,14 @@ import org.apache.cassandra.index.json.model.InvalidJsonException;
 import org.apache.cassandra.index.json.model.JsonValue;
 import org.apache.cassandra.index.json.model.JsonValue.ArrayValue;
 import org.apache.cassandra.index.json.model.JsonValue.BooleanValue;
+import org.apache.cassandra.index.json.model.JsonValue.ContainerValue;
 import org.apache.cassandra.index.json.model.JsonValue.DateValue;
 import org.apache.cassandra.index.json.model.JsonValue.NumberValue;
 import org.apache.cassandra.index.json.model.JsonValue.ObjectIdValue;
 import org.apache.cassandra.index.json.model.JsonValue.ObjectValue;
 import org.apache.cassandra.index.json.model.JsonValue.TextValue;
 import org.apache.cassandra.index.json.model.JsonValue.TypedValue;
+import org.apache.cassandra.index.json.model.ValuePath;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.Hex;
 import org.apache.cassandra.utils.JsonUtils;
@@ -107,6 +112,67 @@ public final class SearchWriter
 
     public static String value(JsonValue value)
     {
+        return value(value, null);
+    }
+
+    /** A literal can have as many levels as a document, too many for recursion. */
+    static String value(JsonValue value, @Nullable BiConsumer<ValuePath, JsonValue> check)
+    {
+        ValuePath path = ValuePath.ROOT;
+        if (check != null)
+            check.accept(path, value);
+        if (!value.isContainer())
+            return scalar(value);
+
+        StringBuilder text = new StringBuilder();
+        Deque<ContainerValue> parents = new ArrayDeque<>();
+        Deque<Integer> positions = new ArrayDeque<>();
+        ContainerValue container = (ContainerValue) value;
+        int i = 0;
+        while (true)
+        {
+            boolean object = container instanceof ObjectValue;
+            if (i == 0)
+                text.append(object ? '{' : '[');
+            if (i == container.size())
+            {
+                text.append(object ? '}' : ']');
+                if (parents.isEmpty())
+                    return text.toString();
+                container = parents.pop();
+                i = positions.pop();
+                path = path.parent();
+                continue;
+            }
+            if (i > 0)
+                text.append(',');
+            ValuePath child;
+            if (object)
+            {
+                String name = ((ObjectValue) container).name(i);
+                text.append(string(name)).append(':');
+                child = path.member(name);
+            }
+            else
+                child = path.element(i);
+            JsonValue next = container.value(i++);
+            if (check != null)
+                check.accept(child, next);
+            if (!next.isContainer())
+                text.append(scalar(next));
+            else
+            {
+                parents.push(container);
+                positions.push(i);
+                path = child;
+                container = (ContainerValue) next;
+                i = 0;
+            }
+        }
+    }
+
+    private static String scalar(JsonValue value)
+    {
         switch (value.kind())
         {
             case NULL:
@@ -125,19 +191,6 @@ public final class SearchWriter
                 return object("$binary", string(((TextValue) value).text()));
             case OBJECT_ID:
                 return object("$objectId", string(Hex.bytesToHex(((ObjectIdValue) value).bytes())));
-            case ARRAY:
-                List<String> elements = new ArrayList<>(value.size());
-                for (int i = 0; i < value.size(); i++)
-                    elements.add(value(((ArrayValue) value).element(i)));
-                return list(elements);
-            case OBJECT:
-                String[] members = new String[2 * value.size()];
-                for (int i = 0; i < value.size(); i++)
-                {
-                    members[2 * i] = ((ObjectValue) value).name(i);
-                    members[2 * i + 1] = value(((ObjectValue) value).value(i));
-                }
-                return object(members);
             default:
                 throw new IllegalArgumentException("Not a value of a document: " + value.kind());
         }

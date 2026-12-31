@@ -22,17 +22,21 @@ import java.util.List;
 import java.util.Random;
 import javax.annotation.Nullable;
 
-import com.datastax.driver.core.ResultSet;
-import com.datastax.driver.core.SimpleStatement;
 import org.junit.AfterClass;
 import org.junit.BeforeClass;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.cql3.PageSize;
+import org.apache.cassandra.cql3.ResultSet;
+import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.index.json.JsonTableModel.Row;
 import org.apache.cassandra.index.json.JsonTableModel.Write;
 import org.apache.cassandra.index.json.RandomTextTable.Query;
 import org.apache.cassandra.index.json.search.NarrowSearches;
+import org.apache.cassandra.service.ClientWarn;
+import org.apache.cassandra.service.pager.PagingState;
+import org.apache.cassandra.transport.ProtocolVersion;
 import org.apache.cassandra.utils.ByteBufferUtil;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -100,25 +104,39 @@ public abstract class JsonTextIndexTester extends JsonCQLTester
 
     protected List<Row> page(String query, int pageSize, @Nullable byte[] state)
     {
-        ResultSet result = executeNet(new SimpleStatement(formatQuery(query)).setFetchSize(pageSize).setPagingStateUnsafe(state));
-        List<Row> rows = new ArrayList<>();
-        for (int i = result.getAvailableWithoutFetching(); i > 0; i--)
+        ClientWarn.State saved = ClientWarn.instance.get();
+        ClientWarn.instance.captureWarnings();
+        try
         {
-            com.datastax.driver.core.Row row = result.one();
-            rows.add(new Row(row.getString(0), row.getString(1), row.getString(2)));
+            ResultSet result = searchPage(query, PageSize.inRows(pageSize), state);
+            List<Row> rows = new ArrayList<>();
+            for (UntypedResultSet.Row row : UntypedResultSet.create(result))
+                rows.add(new Row(row.getString("id"), row.has("doc") ? row.getString("doc") : null, row.has("note") ? row.getString("note") : null));
+            PagingState next = result.metadata.getPagingState();
+            lastState = next == null ? null : ByteBufferUtil.getArray(next.serialize(ProtocolVersion.CURRENT));
+            lastWarnings = ClientWarn.instance.getWarnings();
+            if (lastWarnings == null)
+                lastWarnings = List.of();
+            return rows;
         }
-        lastState = result.getExecutionInfo().getPagingStateUnsafe();
-        lastWarnings = result.getExecutionInfo().getWarnings();
-        return rows;
+        finally
+        {
+            ClientWarn.instance.set(saved);
+        }
     }
 
     protected List<String> ids(String expression, int limit)
+    {
+        return idsOfPages(select(expression, limit), 3);
+    }
+
+    protected List<String> idsOfPages(String query, int pageSize)
     {
         List<String> ids = new ArrayList<>();
         byte[] state = null;
         do
         {
-            for (Row row : page(select(expression, limit), 3, state))
+            for (Row row : page(query, pageSize, state))
                 ids.add(row.id);
             state = lastState;
         }

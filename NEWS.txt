@@ -944,235 +944,43 @@ New features
     - The new guardrail `facet_buckets_size_warn_threshold` and `facet_buckets_size_fail_threshold` limits the memory that
       the distinct values of the facets of a request take on the coordinator, which is 128 bytes and the size of the value
       for each of them, whether `TOP` returns it or not. The fail threshold is 1/1024 of the heap by default.
-    - JSON indexes find the documents of a text column by the values at their paths. After CREATE CUSTOM INDEX
-      books_by_doc ON books (doc) USING 'org.apache.cassandra.index.sai.json.JsonIndex', the query SELECT id FROM books
-      WHERE expr(books_by_doc, '{"filter": {"year": {"$gte": 2020}}, "sort": {"year": -1}}') LIMIT 10 returns the
-      latest ten books since 2020. An expression has a filter, a sort or both. A sort is by up to eight fields, by the
-      words of a text ("$search", for the paths in the index option text_paths) or by the similarity to a vector in
-      another column of the table ("$vector"). A sort by fields takes them in the order written, each ascending (1)
-      or descending (-1). For example, {"sort": {"year": -1, "title": 1}} puts the latest books first and those
-      of the same year in order of title. A field can be a path or a key column, as in {"sort": {"price": 1,
-      "$key.id": 1}}. On an index of rows, use the name of the column itself, without "$key.".
-      A key column sorts in the order of its CQL type. For a clustering column,
-      1 means ascending even when its storage order is descending. To sort first by a key column, name the partitions
-      with = or IN. Ties are in token and primary key order. To put missing values and null together, use
-      {"sort": {"price": {"order": "asc", "missing": "_last"}}}. The order is "asc" (the default) or "desc".
-      With "_first" or "_last", absent paths, null, objects and arrays sort together first or last in either direction.
-      Without "missing", absent paths come first in ascending order and last in descending order, with null a
-      separate value next to them. Elasticsearch defaults to last in both directions. For many rows with the same first value, a sort
-      by paths without a filter can walk the second path within that group. A write is refused if its document
-      has more than 1,000,000 different words and pieces of strings for patterns, or more than 32,000,000 bytes of
-      them, which an ngram analyzer can make of a text of a few hundred KB. With a custom analyzer a document of less
-      than 20,000 bytes isn't checked, or one of fewer bytes if paths have sources, as below.
-      The options index_analyzer and query_analyzer are for all text_paths. A path has its own ones with a dot and
-      the path after the name of the option, as in 'index_analyzer.tags': 'whitespace'. A path with its own
-      index_analyzer doesn't use the query_analyzer of the others. All text_paths can be sorted by and compared as
-      whole values, too, though conditions on whole values such as equality don't go through arrays of objects. A path
-      in text_paths or sources goes through arrays of objects for word searches, so that 'reviews.text' collects the
-      words from every object in an array at reviews without letting a phrase cross from one element to the next. A
-      search of several paths cuts its text with the analyzer of each path. For a search of all
-      words a document needs each word of the text at one of the paths, as the analyzer of that path has it. A word
-      that the analyzer of one of the paths leaves out, as a stop word, isn't needed then.
-      A sort by the words of several paths takes the best path of each word. A word counts more the fewer documents have it
-      at the path, so that a common word that is unusual in a title counts more there. The members of a path that ends with
-      a wildcard are one path for this. This is "type": "best_fields_per_word" in "$search", the default. With "cross_fields"
-      a word is equally rare at all paths, by the largest of its counts there. That suits paths that are parts of one thing,
-      such as first and last names.
-      With "tie_breaker", from 0 to 1, the other paths of a word add that part of what they would add as its best one. The
-      default is 0. "type": "most_fields" adds up all paths in full, for a text that is indexed in several ways, and takes
-      no "tie_breaker" and no search for all words.
-      With "best_fields" a document has the score of one path, the one where all words together add the most, and in a search
-      for all words this path has to have each of them. It takes no "tie_breaker", and a search for all or a minimum of
-      the words needs paths with the same query analyzer.
-      With "minimumShouldMatch" in place of "matchCriteria", in "$match" and "$search", a document needs at least so many of
-      the words, as in 3, or a share of them, rounded down, as in "75%". It always needs one, and never more than there are.
-      A word that is typed twice counts twice. One that the analyzer of a path leaves out doesn't count, unless no other word
-      is there. With "best_fields" one path has to have so many of them, and "most_fields" takes no more than 1.
-      A {"$date": ...}, a {"$uuid": "..."} and an {"$objectId": "..."} are types of their own, so a string with the same text
-      isn't equal to them, and "$like", "$fuzzy" and "$regexp" don't find them. A UUID that a client writes as a plain
-      string stays a string, and is found with a string. UUIDs, and object ids after them, are sorted between arrays and
-      booleans.
-      UUIDs have the order of the CQL type uuid, by version first and those of version 1 by their times. Object ids are
-      in the order of their bytes.
-      In a filter, "$not" and "$nor" (none of an array of filters) can also be around a "$match". They then find all
-      documents that it doesn't, also those without a text at the path.
-      The same goes for a range: {"$not": {"price": {"$lt": 20}}} also finds the documents without a price.
-      "$phrase" finds words that follow each other, at one of the text_paths before it:
-        {"body": {"$phrase": "red running shoes"}}
-        {"title, body": {"$phrase": {"query": "red running shoes", "slop": 2}}}
-      The slop, from 0 to 100, is how far the words can be moved: 1 lets one other word stand between two of them, and
-      two neighbours in the other order need 2. A stop word that the analyzer leaves out between two others stands for
-      any word. No phrase goes from one string of an array into the next. The index keeps the places of the words and
-      compares them, also under "$not", so that no document is read for a phrase. The places have a price. In a test with
-      forum posts and two text_paths, a write of a new document took about 11% more CPU with all flushes and compactions,
-      and the files of the index were about a third larger. The option phrase_paths names the text_paths that keep the
-      places, and an empty one none, for long texts in which nobody searches for phrases:
-        {'text_paths': 'title, body', 'phrase_paths': 'title'}
-      Without the option, all text_paths keep them but those that collect the texts of others, as below, since their words
-      would be there with their places twice. With the option only the paths that it names keep them, so for phrases at such
-      a path name it there together with the others. At a path without the places the index finds the documents with all
-      words, and these are read, so that a phrase of frequent words can be too expensive without another condition. With
-      "$not" all documents are read that the other conditions let through. A phrase whose words are 256 places apart or
-      more, together with its slop, is looked for in the documents too.
-      "$match" also takes a pattern for one word instead of a query, as in
-        {"body": {"$match": {"like": "%base%"}}}
-      which finds the texts with a word such as "database". % stands for any letters and _ for one, and "escape" names a
-      character that takes this meaning from the next one. The analyzer changes the letters of the pattern as those of
-      the words, such as to lower case, but doesn't take endings off. A pattern that begins with % is compared with all
-      words at the path. "%" alone finds the texts that have any word.
-      Or it takes a regular expression, with the syntax of REGEX in CQL and the same limits:
-        {"body": {"$match": {"regex": "err(or)?[0-9]{3}"}}}
-      It has to match one whole word, and not the text or a part of it, so an expression with a space finds nothing
-      where the analyzer cuts at spaces. The expression is used as it is written, on the words as the analyzer leaves
-      them. With the standard analyzer "err.*" finds "Error", and "Err.*" finds nothing. An expression that doesn't begin
-      with fixed letters is compared with all words at the path, and ".*" finds the texts that have any word.
-      {"body": {"$match": {"word": "River"}}} compares a word with those of the index as it is written, and
-      {"body": {"$match": {"like": "Riv%", "asWritten": true}}} a pattern. "word" also takes a list, of which one word is
-      enough, and "fuzzy" can be beside it. A word in "$search" ranks the texts that have it in this form.
-      {"body": {"$match": {"near": "River", "maxEdits": 1}}} finds what TOKEN_FUZZY of CQL does on a column, and
-      {"sku": {"$fuzzy": {"near": "MX-4410", "maxEdits": 1}}} what FUZZY does. "maxEdits" is from 0 to 2, and 2 without it. It
-      holds for short texts too, of which all letters can change.
-      With "fuzzy", and in "$fuzzy" without "near", a word below three letters has no typing errors, and one below six at
-      most one. With "exactEdits": true beside the edits short words have as many as long ones, which is "maxEdits" or 2,
-      but at least one letter of both words has to stay. "$fuzzy" can be under "$not" and "$nor".
-      "$regexp" in a filter finds a string, or an array with one, that matches a regular expression as a whole, with the
-      syntax and limits of REGEX in CQL:
-        {"sku": {"$regexp": "MX-[0-9]{4}(-B)?"}}
-      The expression is compared as it is written, so upper and lower case differ. ".*text.*" finds a part of a string,
-      and ".*" finds any string, also an empty one. A path in pattern_paths helps an expression with three fixed
-      characters in a row, as it helps "$like". "$regex" is refused, as it finds parts of strings in other databases.
-      A path in text_paths can end with a wildcard, as in 'attributes.*', and then has the words of all members of an
-      object, however many names these have. A search names one of them, as "attributes.color". The score of a text takes
-      the length of all of them together, unless the member is in text_paths by itself.
-      A word and the name of its member have at most 1,024 bytes together in the index, and a pattern or a search with
-      typing errors takes a name of up to 499 bytes.
-      A path in text_paths can collect the texts of others, as one field to search everything:
-        {'text_paths': 'title, all', 'sources.all': 'title, body, tags, attributes.*'}
-      Words of a search can then be in different sources, and the score is that of one text. No phrase goes from one
-      value into the next. The path takes "$match", "$phrase" and the order by score, with its own analyzer; a path with
-      one source gives that text a second one. Booleans and numbers are found as they are written, so that 1000 doesn't
-      find 1e3, times as in 2020-03-01T12:00:00Z, and UUIDs and object ids by their texts. The words are stored once more for each such path, and count again
-      towards the limit of a document. If a document has a member with the name of the path, it is compared by its value,
-      and its words can't be searched. Such a path can't be a source itself, be in typing_paths or end with a wildcard. A
-      wildcard in its sources can't cover another one of them or a path that collects texts.
-      In a table with clustering columns each regular row can have a document. A JSON index on a regular text column
-      allows static columns in the table. A query can select them, but it can't filter on them. A partition with
-      only a static row has no documents. A query goes over the whole table, a range of tokens or the partitions
-      that it names with = or IN. In such a table it can't have DISTINCT, GROUP BY, PER PARTITION LIMIT, a condition
-      on a clustering column or the path _id.
-    - Conditions and orders can be written on the paths of a document that has a JSON index, as in SELECT id FROM books
-      WHERE doc.tags = 'walk' AND doc.edition.year >= 2020 ORDER BY doc.price DESC LIMIT 10. The names after the column
-      keep their capital letters. A name with other characters is written as doc."a.b" or doc['a.b'], and a place in an
-      array as doc.tags[0].
-      The operators are =, !=, <, <=, >, >=, BETWEEN, IN, NOT IN, IS NULL, IS NOT NULL, IS MISSING, IS NOT MISSING,
-      CONTAINS, NOT CONTAINS, LIKE, NOT LIKE, REGEX, FUZZY, and at a path in text_paths : for words and "phrases",
-      TOKEN_LIKE, TOKEN_REGEX and TOKEN_FUZZY. collection_count(doc.tags) is the length of an array. "=" also finds an
-      array with an element that is equal, and CONTAINS only such an array. IS NULL finds null and a missing path,
-      and "= null" only null itself. != and NOT IN need a value that is another one, while NOT (...), NOT LIKE and
-      NOT CONTAINS find all documents that the condition doesn't find, also those without a value.
-      GEO_DISTANCE(doc.place, ?) < ?, GEO_WITHIN and GEO_WITHIN_BOX find places, {"lat": 52.4, "lon": 4.9} or a GeoJSON
-      point, and arrays with such a place. GEO_INTERSECTS, GEO_CONTAINS and ORDER BY GEO_DISTANCE can't be used on paths.
-      All polygons of a query together can have some 2,000 corners, as a search on documents is limited to 65,501 bytes.
-      A value has the type that it shows, and types aren't converted: doc.price = '12' doesn't find the number 12.
-      A marker needs a type, as in doc.price < (double) ?, except where the operator has only one.
-      ORDER BY puts documents without a value, or with an object or an array there, last in either direction, unless it has
-      NULLS FIRST. ORDER BY (doc.title^2, doc.summary) BM25 OF ? LIMIT 10 ranks by the words at paths. It takes the
-      bm25_options of a column, also those for typing errors and starts of words, with the rules of "$search" above.
-      Such conditions can be used together with expr(...), whose index answers them then, and with others on key columns.
-      ORDER BY a clustering column orders the rows of expr(...), too. In an OR or a NOT all conditions have to be on the
-      documents of one column. If several JSON indexes on the column would find
-      different words, the query has to name one of them in included_indexes.
-    - expr(...) on a JSON index also takes a search in OpenSearch's language, as in SELECT id FROM books WHERE
-      expr(books_by_doc, '{"query": {"bool": {"filter": [{"term": {"tags": "walk"}}, {"range": {"price": {"lt": 20}}}]}},
-      "sort": [{"price": "asc"}]}') LIMIT 10. "query" can have bool, match, match_phrase, match_bool_prefix, multi_match,
-      term, terms, range, exists, ids, prefix, wildcard, regexp, fuzzy, geo_distance, geo_bounding_box, geo_polygon, knn,
-      match_all and match_none. What isn't supported is refused with its place in the query. LIMIT, OFFSET, FACET and the
-      choice of columns stay in CQL, in place of size, from, aggs and _source.
-      The paths in text_paths are analyzed text, and title.keyword is the whole value of such a path. Strings at other
-      paths are keywords. A search has the score of one match, multi_match or term on a text path. To use others beside it,
-      put them into "filter". To use several without a rank, put all of them there or add a sort. Other clauses have no
-      score, so without such a text clause or a sort the rows are in no order of relevance. knn searches the vector column
-      of the table, and its k can't be smaller than LIMIT.
-      Some answers differ from OpenSearch's. Values aren't converted, so "20" doesn't find the number 20, and a date
-      that is stored as a string is compared as a string. 0.0 and -0.0 are equal. A path goes through arrays of
-      objects only for words, and never through arrays in arrays. [lon, lat] in a document isn't a point. A phrase needs a slop of 256 to go from one
-      string of an array to the next, not 100. An array has no value in a sort, only the first 256 bytes of a string
-      count in one, and ties are in the order of tokens and keys. max_expansions doesn't limit count(*), nor a search
-      that finds few rows.
-    - SELECT count(*) with an order by the score of a text counts the documents that the search finds, whatever LIMIT is.
-      The same goes for min, max and the other aggregates that don't depend on the order. A count with typing errors or
-      starts of words can be larger than the number of rows, as it isn't cut off by "maxExpansions".
-    - SELECT count(*) with only expr(...) can count from a JSON index at ONE and LOCAL_ONE. One replica counts
-      each token range. The index counts equality, ranges, $match (including prefixes and word patterns),
-      $phrase and combinations it can decide. Tables with clustering columns, data with TTLs, $like, $regexp, $fuzzy,
-      $phrase at a path without the places of its words or as wide as 256 places with its slop, $geoWithin and higher
-      consistency levels still need row reads. The first counts after writes or flushes can read rows while the index
-      compares versions in the memtables and SSTables.
-      One value with a TTL, in any column, makes a replica read the rows of all its matches, not only that row, as long as
-      the memtable or SSTable with it is there, also after it has expired.
-      The operator $fuzzy reads rows if it allows edits, while $match with "fuzzy" is counted from the index.
-      Set cassandra.index.json.count_from_lists to false to turn this off. It is on by default.
-      CountedFromLists and CountedByReading record the two paths. Tracing shows why a count read rows.
-    - $elemMatch in the filter of a query on a JSON index finds the documents with an array that has an element in a range,
-      such as {"sizes": {"$elemMatch": {"$gte": 38, "$lt": 41}}}. $gt and the others by themselves don't look at elements.
-      With one "$eq" or "$in" in it, it finds an element that is equal to a value. Unlike "$eq" by itself, it doesn't find
-      a value that isn't in an array.
-      "$size" also takes a range: {"tags": {"$size": {"$gte": 2, "$lt": 5}}}.
-      {"color": {"$null": true}} finds a null itself, but not an array with a null in it or a missing path.
-      {"color": {"$hasValue": true}} finds what has something other than null: "", 0 and [null, 1], but not {} or [null].
-    - $geoWithin in the filter of a query on a JSON index finds the documents with a point in a circle, a box or a
-      polygon, its edge included:
-        {"location": {"$geoWithin": {"circle": {"center": {"lat": 52.37, "lon": 4.9}, "radius": 2000}}}}
-        {"location": {"$geoWithin": {"box": {"southwest": {"lat": 52.3, "lon": 4.7},
-                                             "northeast": {"lat": 52.4, "lon": 5.0}}}}}
-        {"location": {"$geoWithin": {"polygon": {"type": "Polygon",
-                                                 "coordinates": [[[4.7, 52.3], [5.0, 52.3], [4.9, 52.4], [4.7, 52.3]]]}}}}
-      The radius is in meters on a sphere, which differs from the real distance by up to 0.6%. With "excludesEdge": true
-      in a circle, points at the exact radius are outside. Edges of polygons are
-      straight lines in longitude and latitude. A box whose west is greater than its east crosses the date line, and a
-      polygon can't cross it. A polygon can have holes, and about 4,000 corners at most. A point is written as
-      {"lat": 52.37, "lon": 4.9} or as GeoJSON, {"type": "Point", "coordinates": [4.9, 52.37]}, with the longitude first,
-      in documents and in queries. An array matches if one of its elements is a point in the area. A document with an
-      impossible point, such as one with the latitude 95, is stored, and that point never matches. Under "$not"
-      each document is read. Any JSON index serves it, without an option. A large area can be too expensive, as the index also
-      goes through the points at the same latitudes and longitudes. Documents with an array at the path are read for
-      any area, so with many of them another condition is needed.
-    - A vector search with a JSON filter uses the storage-attached index on a regular vector<float, n> column.
-      The query can give the vector in "sort" with "$vector", or in the statement, as in
-      SELECT id FROM books WHERE expr(books_by_doc, ?) ORDER BY embedding ANN OF ? LIMIT 10.
-      With ORDER BY the expression has only a filter, or is '{}' for all documents, and the usual ANN options
-      rerank_k and use_pruning apply. With "$vector", "candidates" sets rerank_k from the LIMIT to 1000.
-      Both forms need a LIMIT (at most 1000 by default) and return one page. Rows with equal scores can come
-      in any order. The query reads one replica per range or partition, without reconciliation. It rejects
-      SERIAL and LOCAL_SERIAL and warns when it lowers the consistency level to ONE or LOCAL_ONE.
-    - `score()` in the `SELECT` of a query on a JSON index returns the score by which a sort by the words of a text or by the
-      similarity to a vector orders each row. That of a text is the same on all pages of a query. If the rows with the best words for a
-      prefix or a word with typing errors are followed by rows with other words, these have scores and an order of their own.
-    - A page of a sorted query on a JSON index stops when its rows pass page_weight_fail_threshold, as in other queries,
-      and the next page goes on from there. A query without pages, with a LIMIT below the page size or by the similarity
-      to a vector returns fewer rows then.
-      Sorted paging needs the UNMASK permission if the sorted column or a primary key column is masked. Without it, a query
-      with a LIMIT of up to 1,000 returns its rows in one page, and one with a larger LIMIT that needs pages is refused.
-    - A search on a JSON index needs the SELECT_MASKED or UNMASK permission for each masked column that its filter or order
-      names, also for a key column in the order. On an index of rows, masked columns that it doesn't name need none.
-      score() needs UNMASK for each masked column that it is computed from.
-    - JSON indexes count together with storage-attached indexes for the thresholds sai_indexes_per_table and
-      sai_indexes_total. Words of text_paths that are longer than 1024 bytes aren't indexed, and a write with such a word
-      returns a warning. As with a storage-attached index, a write is refused if a tuple or user type in its clustering
-      has an empty value that sorts as null, and so is ALTER TYPE ... ADD for a type in the clustering. An import that
-      requires index components (nodetool import) checks those of JSON indexes, too.
-    - The virtual tables system_views.indexes, sai_column_indexes, sstable_indexes and sai_sstable_indexes have the
-      JSON indexes, too, with null in the columns that have no meaning for them. In indexes, "sstable_count" no longer
-      counts the results that a compaction opens early, as they have no index yet. sstable_indexes has a new column
-      "status" and a row for each SSTable that an index of either kind lacks: "ready" is an index that can be used,
-      "missing", "damaged" and "refused" are not.
-    - JSON indexes have the metrics DiskUsedBytes, SSTableCellCount, MemtableOnHeapIndexBytes and
-      MemtableOffHeapIndexBytes of storage-attached indexes. The new metric SSTablesWithoutIndex of both kinds is the
-      number of SSTables without a usable index. It can be above 0 for a moment after a flush or a compaction, so an
-      alert should only tell when it stays. The metrics QueryLatency, RowsFetched, RowsReturned, SSTableIndexesHit,
-      TotalRowsFetched, TotalRowsReturned, TotalQueriesCompleted and TotalQueryTimeouts of a JSON index tell what its
-      searches do on a node, and the slow query log has the rows of a sorted search. Vector searches with a JSON
-      filter count in the table's storage-attached index metrics.
+    - JSON indexes find documents in a text column by the values at their paths. After CREATE CUSTOM INDEX books_by_doc
+      ON books (doc) USING 'org.apache.cassandra.index.sai.json.JsonIndex', this query returns the ten cheapest books
+      with the tag walk: SELECT id FROM books WHERE doc.tags = 'walk' AND doc.price < 20 ORDER BY doc.price LIMIT 10.
+      The options of the index and all rules are on the page "JSON indexes" of the documentation.
+    - Conditions on the paths of a document can use the operators of columns, IS MISSING, collection_count() for the
+      length of an array, and AND, OR and NOT. A value has the type that it shows, so doc.price = '12' doesn't find the
+      number 12. A marker needs a type, as in doc.price < (double) ?. Conditions on a path go through arrays only at
+      its end, so a path such as doc.variants.color finds nothing if variants is an array of objects.
+    - The paths in the index option text_paths are split into words. The operator : finds words and "phrases" there, and
+      TOKEN_LIKE, TOKEN_REGEX and TOKEN_FUZZY find single words by a pattern. ORDER BY (doc.title^2, doc.summary)
+      BM25 OF ? LIMIT 10 ranks documents by the words at one or several paths, with the bm25_options of a column.
+      LIKE, REGEX and FUZZY compare whole strings at any path, and the option pattern_paths makes them faster.
+    - If several JSON indexes on a column could find different words, a search for words has to name one of them in
+      included_indexes. Other searches can use any of them.
+    - expr(books_by_doc, ?) takes a whole search as one JSON value, so that a program can put it together. It can be in
+      OpenSearch's language, as {"query": {"bool": {"filter": [{"term": {"tags": "walk"}}]}}, "sort": [{"price": "asc"}]},
+      or in the Data API's, as {"filter": {"tags": "walk"}, "sort": {"price": 1}}. What isn't supported is refused with its
+      place in the value. The documentation lists where the answers differ from those of OpenSearch and the Data API.
+      expr() can be combined by AND with conditions on paths. LIMIT, OFFSET and the choice of columns stay in CQL.
+    - A vector search can have a filter on documents, with conditions on paths or expr() beside ORDER BY embedding
+      ANN OF ? LIMIT 10. The vector can also be in expr(), as knn or $vector. It needs a storage-attached index on the
+      vector column and returns one page of at most 1,000 rows. It reads one replica, whatever the consistency level is.
+    - GEO_DISTANCE, GEO_WITHIN and GEO_WITHIN_BOX find documents by a point at a path, which is an object with "lat" and
+      "lon" or a GeoJSON point. No option is needed for that.
+    - SELECT count(*) with only conditions on documents can count from the lists of a JSON index at ONE and LOCAL_ONE,
+      without reading rows. The property cassandra.index.json.count_from_lists turns that off. SELECT FACET(...) counts
+      columns of the rows that a search finds.
+    - A sorted search can be paged and reads at the consistency level of the query. A search ranked by words needs a
+      LIMIT of at most 1,000. A query can have 64 conditions on documents and 65,501 bytes for them, and a document
+      4,000,000 bytes and 16 levels.
+    - A search that names a masked column needs the SELECT_MASKED or UNMASK permission for it, and its sorted pages and
+      score() need UNMASK.
+    - JSON indexes need the Murmur3Partitioner and storage_compatibility_mode UPGRADING or NONE. They count together with
+      storage-attached indexes for the thresholds sai_indexes_per_table and sai_indexes_total. Their files are components
+      of the SSTables, and the virtual tables system_views.indexes, sai_column_indexes, sstable_indexes and
+      sai_sstable_indexes have them, too. sstable_indexes has the new column "status" for indexes of both kinds, and the
+      new metric SSTablesWithoutIndex counts the SSTables that lack a usable index.
 
 Upgrading
 ---------

@@ -88,8 +88,7 @@ public class JsonPartitionsTest extends JsonPartitionsTester
             if (i == 150)
                 flush();
         }
-        TextModel.Search search = new TextModel.Search("shoe", Map.of("title", 1.0), false, 0, 0, true, 5);
-        String query = "SELECT id, doc, note FROM %s" + in(ids) + "expr(" + index + ", '{\"sort\": " + search.sort() + "}') LIMIT 500";
+        String query = "SELECT id, doc, note FROM %s" + in(ids) + "expr(" + index + ", '{\"query\":{\"match_bool_prefix\":{\"title\":{\"query\":\"shoe\",\"max_expansions\":5}}}}') LIMIT 500";
         assertThat(ids(query, 100)).containsExactlyInAnyOrderElementsOf(ids);
     }
 
@@ -124,9 +123,12 @@ public class JsonPartitionsTest extends JsonPartitionsTester
                                                    new TextModel.Search("zorbq red", Map.of("title", 1.0), true, 1, 0, false, 2)))
             {
                 TextModel model = new TextModel(search, TextModel.Counts.of(search, rows), true);
+                String kind = search.hasPrefix ? "match_bool_prefix" : "match";
+                String options = "\"operator\":\"" + (search.isAll ? "and" : "or") + "\",\"max_expansions\":2" + (search.hasPrefix ? "" : ",\"fuzziness\":1");
+                String expression = "{\"query\":{\"" + kind + "\":{\"title\":{\"query\":\"" + search.text + "\"," + options + "}}}}";
                 for (String where : new String[]{ " WHERE ", ids })
                 {
-                    String query = "SELECT id, doc, note FROM %s" + where + "expr(" + index + ", '{\"sort\": " + search.sort() + "}') LIMIT 100";
+                    String query = "SELECT id, doc, note FROM %s" + where + "expr(" + index + ", '" + expression + "') LIMIT 100";
                     warnings.clear();
                     List<Row> found = pages(query, () -> 5000);
                     model.assertPage(search.sort(), rows, null, 100, found);
@@ -150,9 +152,9 @@ public class JsonPartitionsTest extends JsonPartitionsTester
         {
             for (int state = 0; state < 2; state++)
             {
-                for (String words : new String[]{ "\"query\": \"zorb\", \"prefix\": true", "\"query\": \"zorbq\", \"fuzzy\": {}" })
+                for (String words : new String[]{ "\"match_bool_prefix\":{\"title\":{\"query\":\"zorb\"", "\"match\":{\"title\":{\"query\":\"zorbq\",\"fuzziness\":1" })
                 {
-                    String query = "SELECT id, doc, note FROM %s WHERE expr(" + index + ", '{\"sort\": {\"$search\": {" + words + ", \"path\": \"title\", \"maxExpansions\": 2}}}') LIMIT ";
+                    String query = "SELECT id, doc, note FROM %s WHERE expr(" + index + ", '{\"query\":{" + words + ",\"max_expansions\":2}}}}') LIMIT ";
                     int best = words.contains("zorbq") ? 5 : 8;
                     warnings.clear();
                     for (int pageSize : new int[]{ 1, best, 5000 })
@@ -173,7 +175,7 @@ public class JsonPartitionsTest extends JsonPartitionsTester
 
     private String startingWith(List<String> ids, String start)
     {
-        return "SELECT id, doc, note FROM %s" + in(ids) + "expr(" + index + ", '{\"sort\": {\"$search\": {\"query\": \"" + start + "\", \"path\": \"title\", \"prefix\": true}}}') LIMIT 50";
+        return "SELECT id, doc, note FROM %s" + in(ids) + "expr(" + index + ", '{\"query\":{\"match_bool_prefix\":{\"title\":\"" + start + "\"}}}') LIMIT 50";
     }
 
     /**
@@ -275,7 +277,7 @@ public class JsonPartitionsTest extends JsonPartitionsTester
             ids.add("k" + i);
             insert("k" + i, "{\"title\": \"" + title + "\"}");
         }
-        String all = "SELECT id, doc, note FROM %s WHERE expr(" + index + ", '{\"sort\": {\"$search\": {\"query\": \"zz\", \"path\": \"title\", \"prefix\": true}}}') LIMIT 10";
+        String all = "SELECT id, doc, note FROM %s WHERE expr(" + index + ", '{\"query\":{\"match_bool_prefix\":{\"title\":\"zz\"}}}') LIMIT 10";
         String named = all.replace(" WHERE ", in(ids));
         assertThat(page(named, 100, null)).hasSize(10);
         try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT, 1_000_000))
@@ -298,7 +300,7 @@ public class JsonPartitionsTest extends JsonPartitionsTester
         insert("usual", "{\"tenant\": \"small\", \"title\": \"shoe1\"}");
         // to judge it takes 1.5 million steps
         insert("rare", "{\"tenant\": \"small\", \"title\": \"shoehorn" + IntStream.range(0, 5000).mapToObj(i -> " w" + i).collect(Collectors.joining()) + "\"}");
-        String search = "{\"filter\": {\"tenant\": \"small\"}, \"sort\": {\"$search\": {\"query\": \"shoe\", \"path\": \"title\", \"prefix\": true, \"maxExpansions\": 3}}}";
+        String search = "{\"query\":{\"bool\":{\"filter\":{\"term\":{\"tenant\":\"small\"}},\"must\":{\"match_bool_prefix\":{\"title\":{\"query\":\"shoe\",\"max_expansions\":3}}}}}}";
         for (int i = 0; i < 2; i++)
         {
             for (List<String> named : Arrays.asList(null, List.of("k0", "k1", "k2", "k3", "k4", "k5", "k6", "k7", "usual", "rare")))
@@ -471,7 +473,7 @@ public class JsonPartitionsTest extends JsonPartitionsTester
             if (isFlushed)
                 flush();
 
-            String sort = "expr(" + index + ", '{\"sort\": {\"title\": \"red blue\"}}') LIMIT 10";
+            String sort = "expr(" + index + ", '{\"query\":{\"match\":{\"title\":\"red blue\"}}}') LIMIT 10";
             try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_STATISTICS_VALIDITY_IN_MS, 600_000))
             {
                 // p1 ("blue") is rarer than "red" in p0..p3

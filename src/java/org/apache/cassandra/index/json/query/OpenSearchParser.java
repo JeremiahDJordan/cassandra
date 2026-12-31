@@ -16,7 +16,6 @@
 
 package org.apache.cassandra.index.json.query;
 
-import java.math.BigDecimal;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -34,15 +33,11 @@ import javax.annotation.Nullable;
 import com.google.common.base.CharMatcher;
 
 import org.apache.cassandra.db.filter.DataLimits;
-import org.apache.cassandra.db.marshal.VectorType;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.json.JsonExpression;
-import org.apache.cassandra.index.json.model.DocumentLimits;
 import org.apache.cassandra.index.json.model.JsonValue;
 import org.apache.cassandra.index.json.model.JsonValue.ArrayValue;
-import org.apache.cassandra.index.json.model.JsonValue.BooleanValue;
 import org.apache.cassandra.index.json.model.JsonValue.Kind;
-import org.apache.cassandra.index.json.model.JsonValue.NumberValue;
 import org.apache.cassandra.index.json.model.JsonValue.ObjectValue;
 import org.apache.cassandra.index.json.model.JsonValue.TextValue;
 import org.apache.cassandra.index.json.pattern.StringPattern;
@@ -63,7 +58,7 @@ import static org.apache.cassandra.index.json.query.SearchWriter.string;
 import static org.apache.cassandra.index.json.query.SearchWriter.value;
 
 /** Writes the conditions and order of an OpenSearch search as one expression for the index. */
-public final class OpenSearchParser
+final class OpenSearchParser extends SearchParser
 {
     private static final String ALL = object();
     private static final String NONE = or(List.of());
@@ -77,11 +72,7 @@ public final class OpenSearchParser
 
     @Nullable
     private final TextPaths texts;
-    private final Supplier<ColumnMetadata> vectorColumn;
-    private final int limit;
-    private final boolean count;
     private final Set<String> warned = new HashSet<>();
-    private int clauses;
     @Nullable
     private String sort;
     private boolean byScore;
@@ -91,36 +82,15 @@ public final class OpenSearchParser
     private String alternatives;
     private boolean knn;
 
-    public OpenSearchParser(@Nullable TextPaths texts, Supplier<ColumnMetadata> vectorColumn, int limit, boolean count)
+    OpenSearchParser(@Nullable TextPaths texts, Supplier<ColumnMetadata> vectorColumn, int limit, boolean count)
     {
+        super(vectorColumn, limit, count);
         this.texts = texts;
-        this.vectorColumn = vectorColumn;
-        this.limit = limit;
-        this.count = count;
     }
 
-    /**
-     * @param conditions written for paths in the CQL statement
-     * @param conditionCount the number before grouping them
-     * @param order written for ORDER BY on paths
-     * @param hasOrdering whether another index orders the rows
-     * @return the expression for the index, or null for a client of the internal form
-     */
-    @Nullable
-    public ByteBuffer translate(ByteBuffer input, List<String> conditions, int conditionCount, @Nullable String order, boolean hasOrdering)
+    @Override
+    ByteBuffer translate(ObjectValue root, List<String> conditions, String order, boolean hasOrdering)
     {
-        ObjectValue root;
-        try
-        {
-            root = QueryExpressionParser.read(input, DocumentLimits.WRITE.maxNumberLength);
-        }
-        catch (InvalidExpressionException e)
-        {
-            throw new InvalidRequestException(e.getMessage());
-        }
-        if (root.get("query") == null && !isOpenSearchSort(root))
-            return null;
-
         for (int i = 0; i < root.size(); i++)
         {
             String key = root.name(i);
@@ -148,7 +118,6 @@ public final class OpenSearchParser
                     throw unsupported(key, key);
             }
         }
-        clauses = conditionCount;
         if (root.get("sort") != null)
         {
             sort = sort(root.get("sort"));
@@ -165,39 +134,15 @@ public final class OpenSearchParser
         }
         if (ranked && alternatives != null)
             throw error(alternatives, "Only one query can rank, and these add to its score. Move them to filter, or add a sort");
-        if (knn && conditionCount != 0)
+        if (knn && !conditions.isEmpty())
             throw error("query", "Put the conditions into knn.filter");
         return SearchWriter.expression(all.isEmpty() ? null : and(all), order == null ? sort : order);
     }
 
-    private static boolean isOpenSearchSort(ObjectValue root)
-    {
-        JsonValue sort = root.get("sort");
-        if (sort == null || root.get("filter") != null || root.get("v") != null)
-            return false;
-        if (sort.kind() != Kind.OBJECT)
-            return sort.kind() == Kind.STRING || sort.kind() == Kind.ARRAY;
-        ObjectValue fields = (ObjectValue) sort;
-        boolean hasOrder = false;
-        for (int i = 0; i < fields.size(); i++)
-        {
-            if (fields.name(i).startsWith("$"))
-                return false;
-            JsonValue field = fields.value(i);
-            if (field.kind() == Kind.NUMBER)
-                return false;
-            if (field.kind() == Kind.OBJECT || field.kind() == Kind.STRING && Set.of("asc", "desc").contains(((TextValue) field).text().toLowerCase(Locale.ROOT)))
-                hasOrder = true;
-        }
-        return hasOrder;
-    }
-
     private String clause(JsonValue query, String at, int depth, Score score)
     {
-        if (depth > FilterLimits.MAX_DEPTH)
-            throw error(at, "More than " + FilterLimits.MAX_DEPTH + " nested queries");
-        if (++clauses > FilterLimits.MAX_CLAUSES)
-            throw error(at, "More than " + FilterLimits.MAX_CLAUSES + " clauses");
+        checkDepth(depth, at);
+        countClause(at);
         ObjectValue clause = single(query, at);
         String kind = clause.name(0);
         at += '.' + kind;
@@ -360,11 +305,7 @@ public final class OpenSearchParser
 
     private String terms(Field field, JsonValue values, String at)
     {
-        if (!(values instanceof ArrayValue))
-            throw error(at, "Expected an array of values");
-        int max = field.text < 0 ? FilterLimits.DEFAULT.maxInValues : TextQuery.MAX_WORDS;
-        if (values.size() > max)
-            throw error(at, "More than " + max + " values");
+        checkList(values, at, field.text < 0 ? FilterLimits.DEFAULT.maxInValues : TextQuery.MAX_WORDS);
         List<String> parts = new ArrayList<>(values.size());
         for (int i = 0; i < values.size(); i++)
         {
@@ -868,28 +809,7 @@ public final class OpenSearchParser
         if (k < limit)
             throw error(at + ".k", "knn needs a k that isn't smaller than the LIMIT in CQL");
 
-        ColumnMetadata column;
-        try
-        {
-            column = vectorColumn.get();
-        }
-        catch (InvalidRequestException e)
-        {
-            throw error(at, "knn needs one vector column. Set vector_column on the index if the table has several");
-        }
-        if (!name.equals(column.name.toString()))
-            throw error(at, "knn needs the vector column " + column.name);
-        JsonValue vector = options.get("vector");
-        int dimension = ((VectorType<?>) column.type).dimension;
-        if (!(vector instanceof ArrayValue) || vector.size() != dimension)
-            throw error(at + ".vector", "Expected " + dimension + " numbers");
-        for (int i = 0; i < dimension; i++)
-        {
-            String place = at + ".vector[" + i + ']';
-            if (!Float.isFinite((float) finite(((ArrayValue) vector).element(i), place)))
-                throw error(place, "Not a finite float");
-        }
-        sort = object("$vector", value(vector));
+        sort = vector(options.get("vector"), name, at, at + ".vector");
         String filter = options.get("filter") == null ? ALL : clause(options.get("filter"), at + ".filter", depth + 1, Score.FILTER);
         knn = true;
         return filter;
@@ -1075,13 +995,6 @@ public final class OpenSearchParser
         return object;
     }
 
-    private static ObjectValue asObject(JsonValue value, String at)
-    {
-        if (!(value instanceof ObjectValue))
-            throw error(at, "Expected an object");
-        return (ObjectValue) value;
-    }
-
     private static String fieldName(ObjectValue body, String at, String... parameters)
     {
         List<String> names = Arrays.asList(parameters);
@@ -1133,13 +1046,6 @@ public final class OpenSearchParser
             throw error(position, "Only " + name + " of " + expected + " is supported");
     }
 
-    private static boolean bool(JsonValue value, String at)
-    {
-        if (!(value instanceof BooleanValue))
-            throw error(at, "Expected a boolean");
-        return ((BooleanValue) value).value();
-    }
-
     private static String option(ObjectValue body, String key, String at, String fallback)
     {
         return body.get(key) == null ? fallback : text(body.get(key), at + '.' + key).toLowerCase(Locale.ROOT);
@@ -1168,34 +1074,6 @@ public final class OpenSearchParser
         return value(value);
     }
 
-    private static Number number(JsonValue value, String at)
-    {
-        if (!(value instanceof NumberValue))
-            throw error(at, "Expected a number");
-        NumberValue number = (NumberValue) value;
-        Number canonical = number.canonical();
-        if (canonical == null)
-            throw error(at, "Number out of range");
-        try
-        {
-            if (new BigDecimal(number.text()).compareTo(new BigDecimal(canonical.toString())) != 0)
-                throw error(at, "More digits than a double can hold. Store such numbers as text");
-        }
-        catch (NumberFormatException e)
-        {
-            throw error(at, "Number out of range");
-        }
-        return canonical;
-    }
-
-    /** One that isn't compared with values of documents, so with any number of digits. */
-    private static double finite(JsonValue value, String at)
-    {
-        if (!(value instanceof NumberValue))
-            throw error(at, "Expected a number");
-        return decimal(((NumberValue) value).text(), at);
-    }
-
     private static int integer(ObjectValue body, String name, String at, int fallback, int min, int max)
     {
         JsonValue value = body.get(name);
@@ -1215,28 +1093,8 @@ public final class OpenSearchParser
         throw error(position, "Expected " + name + " from " + min + " to " + max);
     }
 
-    private static double decimal(String text, String at)
-    {
-        try
-        {
-            double value = new BigDecimal(text).doubleValue();
-            if (Double.isFinite(value))
-                return value;
-        }
-        catch (NumberFormatException e)
-        {
-            throw error(at, "Expected a number");
-        }
-        throw error(at, "Expected a finite number");
-    }
-
     private static InvalidRequestException unsupported(String at, String feature)
     {
         return error(at, feature + " is not supported yet");
-    }
-
-    private static InvalidRequestException error(String at, String message)
-    {
-        return new InvalidRequestException(message + " at " + at);
     }
 }

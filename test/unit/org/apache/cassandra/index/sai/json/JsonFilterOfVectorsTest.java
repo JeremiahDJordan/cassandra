@@ -35,7 +35,6 @@ import org.junit.Test;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.cql3.UntypedResultSet;
-import org.apache.cassandra.cql3.statements.SelectStatement;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.PartitionPosition;
@@ -199,7 +198,7 @@ public class JsonFilterOfVectorsTest extends JsonCQLTester
 
     private List<String> search(String filter, float[] query, int limit)
     {
-        return execute(select(limit), "{\"filter\": " + filter + '}', cqlVector(query)).stream().map(row -> row.getString("id")).collect(Collectors.toList());
+        return executeSearch(select(limit).replace("ANN OF ?", "ANN OF " + Arrays.toString(query)), "{\"filter\": " + filter + '}').stream().map(row -> row.getString("id")).collect(Collectors.toList());
     }
 
     private void assertFindsNearest(String filter, Predicate<Item> matches, double recall)
@@ -315,7 +314,7 @@ public class JsonFilterOfVectorsTest extends JsonCQLTester
         assertInvalidMessage("The query has two orders", select(5), text, cqlVector(randomVector()));
         assertInvalidMessage("LIMIT", "SELECT id FROM %s WHERE expr(" + index + ", ?)", text);
         assertInvalidMessage("LIMIT", "SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 1001", text);
-        assertInvalidMessage(SelectStatement.TOPK_AGGREGATION_ERROR, "SELECT count(*) FROM %s WHERE expr(" + index + ", ?) LIMIT 5", text);
+        assertInvalidMessage("count(*) is not supported with $vector", "SELECT count(*) FROM %s WHERE expr(" + index + ", ?) LIMIT 5", text);
     }
 
     /**
@@ -511,10 +510,10 @@ public class JsonFilterOfVectorsTest extends JsonCQLTester
         }
         try (WithProperties limited = new WithProperties().set(JSON_INDEX_SEARCH_STEP_LIMIT, 25_000))
         {
-            assertThatThrownBy(() -> sessionNet().execute(String.format("SELECT id FROM %s.%s WHERE expr(%s, '{\"filter\": {\"name\": {\"$like\": \"%%word%%\"}}}') ORDER BY embedding ANN OF %s LIMIT 10",
+            assertThatThrownBy(() -> sessionNet().execute(String.format("SELECT id FROM %s.%s WHERE expr(%s, '{\"query\":{\"bool\":{\"filter\":{\"wildcard\":{\"name.keyword\":\"*word*\"}}}}}') ORDER BY embedding ANN OF %s LIMIT 10",
                                                               KEYSPACE, currentTable(), index, java.util.Arrays.toString(query))))
                 .isInstanceOf(InvalidQueryException.class)
-                .hasMessageContaining("The $like '%word%' at 'name' may have to be compared with too many strings.");
+                .hasMessageContaining("The pattern '%word%' at 'name' may have to be compared with too many strings.");
         }
     }
 
@@ -602,10 +601,10 @@ public class JsonFilterOfVectorsTest extends JsonCQLTester
             }
             try (WithProperties limited = new WithProperties().set(JSON_INDEX_SEARCH_STEP_LIMIT, 100))
             {
-                assertThatThrownBy(() -> sessionNet().execute(String.format("SELECT id FROM %s.%s WHERE expr(%s, '{\"filter\": {\"name\": {\"$like\": \"%%word%%\"}}}') ORDER BY embedding ANN OF %s LIMIT 10",
+                assertThatThrownBy(() -> sessionNet().execute(String.format("SELECT id FROM %s.%s WHERE expr(%s, '{\"query\":{\"bool\":{\"filter\":{\"wildcard\":{\"name\":\"*word*\"}}}}}') ORDER BY embedding ANN OF %s LIMIT 10",
                                                                             KEYSPACE, currentTable(), index, Arrays.toString(query))))
                     .isInstanceOf(InvalidQueryException.class)
-                    .hasMessageContaining("The $like '%word%' at 'name' may have to be compared with too many strings.");
+                    .hasMessageContaining("The pattern '%word%' at 'name' may have to be compared with too many strings.");
             }
         }
         finally
@@ -674,7 +673,7 @@ public class JsonFilterOfVectorsTest extends JsonCQLTester
         createTableWithIndexes(JsonIndex.class);
         writeDocument("a", 1);
         writeVector("a", randomVector());
-        String query = "SELECT id FROM %%s WHERE expr(" + index + ", '{\"sort\": {\"$vector\": " + Arrays.toString(randomVector()) + "}, \"candidates\": %d}') LIMIT 5";
+        String query = "SELECT id FROM %%s WHERE expr(" + index + ", '{}') ORDER BY embedding ANN OF " + Arrays.toString(randomVector()) + " LIMIT 5 WITH ann_options = {'rerank_k': %d}";
         int warn = Guardrails.instance.getSaiAnnRerankKWarnThreshold();
         int fail = Guardrails.instance.getSaiAnnRerankKFailThreshold();
         Guardrails.instance.setSaiAnnRerankKThreshold(-1, 20);

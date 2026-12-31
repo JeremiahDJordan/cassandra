@@ -44,6 +44,7 @@ import com.datastax.driver.core.ResultSet;
 import org.junit.Test;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.cql3.PageSize;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.DataRange;
 import org.apache.cassandra.db.DecoratedKey;
@@ -213,6 +214,8 @@ public class JsonIndexVectorTest extends JsonCQLTester
 
     private String query(String columns, String filter, String vector, int limit)
     {
+        if (filter != null && filter.startsWith("doc."))
+            return query(columns, null, vector, limit).replace(" WHERE ", " WHERE " + filter + " AND ");
         return "SELECT " + columns + " FROM " + KEYSPACE + '.' + currentTable() + " WHERE expr(" + index + ", '{" + (filter == null ? "" : "\"filter\": " + filter.replace("%", "%%") + ", ") +
                "\"sort\": {\"$vector\": " + vector + "}}')" + (limit == 0 ? "" : " LIMIT " + limit);
     }
@@ -233,7 +236,8 @@ public class JsonIndexVectorTest extends JsonCQLTester
      */
     private List<String> search(String statement)
     {
-        List<String> found = ids(executeNet(statement));
+        List<String> found = statement.contains("\"candidates\"") ? executeSearch(statement).stream().map(row -> row.getString("id")).collect(Collectors.toList())
+                                                               : ids(executeNet(statement));
         assertThat(ids(executeNet(withOrderBy(statement, "embedding")))).as(statement).isEqualTo(found);
         return found;
     }
@@ -332,13 +336,13 @@ public class JsonIndexVectorTest extends JsonCQLTester
             }
             for (int i = 0; i < 2; i++)
             {
-                assertSameAsModel("{\"tenant\": \"t3\", \"text\": {\"$like\": \"%kind_ or%\"}}", chunk -> chunk.tenant == 3 && chunk.kind % 4 != 0);
-                assertSameAsModel("{\"text\": {\"$like\": \"%kind4 and%\"}}", chunk -> chunk.kind % 10 == 4 && chunk.kind % 4 == 0);
-                assertSameAsModel("{\"tenant\": {\"$fuzzy\": \"t33x\"}}", chunk -> chunk.tenant == 33);
+                assertSameAsModel("doc.tenant = 't3' AND doc.text LIKE '%%kind_ or%%'", chunk -> chunk.tenant == 3 && chunk.kind % 4 != 0);
+                assertSameAsModel("doc.text LIKE '%%kind4 and%%'", chunk -> chunk.kind % 10 == 4 && chunk.kind % 4 == 0);
+                assertSameAsModel("doc.tenant FUZZY 't33x'~1", chunk -> chunk.tenant == 33);
                 if (!options.isEmpty())
                 {
-                    assertSameAsModel("{\"text\": {\"$match\": \"leave kind4\"}}", chunk -> chunk.kind % 10 == 4 && chunk.kind % 4 == 0);
-                    assertSameAsModel("{\"tenant\": \"t7\", \"text\": {\"$match\": \"work\"}}", chunk -> chunk.tenant == 7 && chunk.kind % 4 != 0);
+                    assertSameAsModel("doc.text : 'leave kind4'", chunk -> chunk.kind % 10 == 4 && chunk.kind % 4 == 0);
+                    assertSameAsModel("doc.tenant = 't7' AND doc.text : 'work'", chunk -> chunk.tenant == 7 && chunk.kind % 4 != 0);
                 }
                 flush();
                 compact();
@@ -806,12 +810,13 @@ public class JsonIndexVectorTest extends JsonCQLTester
         createIndex("CREATE CUSTOM INDEX ON %s (embedding) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function': 'cosine'}");
         assertInvalidMessage("SAI based ORDER BY clause requires a LIMIT that is not greater than 1000. LIMIT was NO LIMIT", query("id", null, array, 0));
         assertInvalidMessage("SAI based ORDER BY clause requires a LIMIT that is not greater than 1000. LIMIT was 1001", query("id", null, array, 1001));
-        assertInvalidMessage("$vector has 3 numbers, but the vectors in column embedding have 16", query("id", null, "[1, 2, 3]", 5));
+        assertInvalidMessage("Expected 16 numbers at sort.$vector", query("id", null, "[1, 2, 3]", 5));
         assertInvalidMessage("near-zero vectors", query("id", null, '[' + String.join(", ", Collections.nCopies(DIMENSION, "0")) + ']', 5));
-        assertInvalidMessage("Not a number", query("id", null, "[1, \"a\"]", 5));
-        assertInvalidMessage("Neither an array of numbers", query("id", null, "1", 5));
-        assertInvalidMessage("Neither an array of numbers", query("id", null, "[]", 5));
-        assertInvalidMessage("Not a vector: 3 bytes", query("id", null, "{\"$binary\": \"AAAA\"}", 5));
+        assertInvalidMessage("Expected 16 numbers at sort.$vector", query("id", null, "[1, \"a\"]", 5));
+        assertInvalidMessage("Expected a number at sort.$vector[15]", query("id", null, '[' + "1, ".repeat(DIMENSION - 1) + "\"a\"]", 5));
+        assertInvalidMessage("Expected 16 numbers at sort.$vector", query("id", null, "1", 5));
+        assertInvalidMessage("Expected 16 numbers at sort.$vector", query("id", null, "[]", 5));
+        assertInvalidMessage("Expected 16 floats at sort.$vector", query("id", null, "{\"$binary\": \"AAAA\"}", 5));
         assertThat(search(query("id", null, array, 5))).isEmpty();
 
         execute("ALTER TABLE %s ADD other vector<float, 2>");
@@ -899,7 +904,7 @@ public class JsonIndexVectorTest extends JsonCQLTester
         execute("INSERT INTO %s (id, doc, note) VALUES ('missing', '{\"tenant\": \"t1\", \"kind\": 100}', 'n')");
         execute("UPDATE %s SET note = 'blue' WHERE id IN ('c0', 'c1', 'c3')");
         String select = "SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 1 FACET BY note";
-        String nearest = "{\"sort\": {\"$vector\": " + binary(vector) + "}, \"candidates\": 3, \"filter\": {\"tenant\": \"t1\"}}";
+        String nearest = "{\"sort\": {\"$vector\": " + binary(vector) + "}, \"filter\": {\"tenant\": \"t1\"}}";
         String byKind = "{\"filter\": {\"tenant\": \"t1\"}, \"sort\": {\"kind\": 1}}";
         beforeAndAfterFlush(() -> {
             for (String expression : List.of(nearest, byKind))
@@ -917,8 +922,8 @@ public class JsonIndexVectorTest extends JsonCQLTester
             .isEqualTo("{\"note\": [{\"value\": \"n\", \"count\": 8}, {\"value\": \"blue\", \"count\": 3}]}");
 
             String error = "Facets are not supported with a JSON sort by text score";
-            assertInvalidMessageNet(error, select, "{\"sort\": {\"text\": \"leave\"}}");
-            assertInvalidMessageNet(error, select, "{\"sort\": {\"$search\": {\"query\": \"leave\", \"path\": \"text\"}}}");
+            assertInvalidMessageNet(error, select, "{\"query\":{\"match\":{\"text\":\"leave\"}}}");
+            assertInvalidMessageNet(error, select, "{\"query\":{\"match_bool_prefix\":{\"text\":\"lea\"}}}");
         });
     }
 
@@ -942,7 +947,7 @@ public class JsonIndexVectorTest extends JsonCQLTester
 
         assertInvalidMessage("The query has two orders", select + 5, "{\"sort\": {\"kind\": 1}}", cqlVector(query));
         assertInvalidMessage("The query has two orders", select + 5, "{\"sort\": {\"$vector\": " + binary(query) + "}}", cqlVector(query));
-        assertInvalidMessage("Only a sort by $vector has candidates", select + 5, "{\"candidates\": 10}", cqlVector(query));
+        assertInvalidMessage("at candidates", select + 5, "{\"candidates\": 10}", cqlVector(query));
         assertInvalidMessage("Unsupported null value for column " + index, select + 5, null, cqlVector(query));
         assertInvalidMessage("Unsupported null value for column embedding", select + 5, filter, null);
         assertInvalidMessage("Unsupported unset value for column embedding", select + 5, filter, unset());
@@ -1388,7 +1393,7 @@ public class JsonIndexVectorTest extends JsonCQLTester
     {
         ColumnQueryMetrics.VectorIndexMetrics metrics = vectorMetrics();
         long before = comparisons(metrics);
-        assertThat(executeNet(statement).all()).hasSize(limit);
+        assertThat(executeSearch(statement)).hasSize(limit);
         return comparisons(metrics) - before;
     }
 
@@ -1409,7 +1414,7 @@ public class JsonIndexVectorTest extends JsonCQLTester
             // Only the filter in the index spends steps, whatever the length of the matching texts.
             try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT, 10_000))
             {
-                assertThat(search("{\"text\": {\"$match\": \"leave\"}}", randomVector(), 10)).hasSize(10);
+                assertThat(search("doc.text : 'leave'", randomVector(), 10)).hasSize(10);
             }
         }
     }
@@ -1496,13 +1501,13 @@ public class JsonIndexVectorTest extends JsonCQLTester
             insert("c" + i, 1, i, randomVector());
         float[] query = randomVector();
         String statement = query("id", null, binary(query), 40);
-        assertInvalidMessage("The query has a LIMIT of 40 and needs at least as many candidates, not 39", withCandidates(statement, 39));
-        assertThatThrownBy(() -> executeNetWithPaging(withCandidates(statement, 39), 5)).hasMessageContaining("needs at least as many candidates");
-        assertInvalidMessage("Not an integer from 1 to 1000", withCandidates(statement, 1001));
+        assertInvalidMessage("at candidates", withCandidates(statement, 39));
+        assertThatThrownBy(() -> executeSearch(withCandidates(statement, 39))).hasMessageContaining("needs at least as many candidates");
+        assertThatThrownBy(() -> executeSearch(withCandidates(statement, 1001))).hasMessageContaining("Not an integer from 1 to 1000");
 
-        ResultSet result = executeNetWithPaging(withCandidates(statement, 40), 5);
-        assertThat(result.getAvailableWithoutFetching()).isEqualTo(40);
-        assertThat(ids(result)).isEqualTo(nearest(chunk -> true, query, 40));
+        org.apache.cassandra.cql3.ResultSet result = searchPage(withCandidates(statement, 40), PageSize.inRows(5), null);
+        assertThat(result.rows).hasSize(40);
+        assertThat(UntypedResultSet.create(result)).extracting(row -> row.getString("id")).isEqualTo(nearest(chunk -> true, query, 40));
     }
 
     /**

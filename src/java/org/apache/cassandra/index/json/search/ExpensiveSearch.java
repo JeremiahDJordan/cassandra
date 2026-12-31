@@ -216,62 +216,62 @@ public final class ExpensiveSearch extends InvalidRequestException
                 String path = EscapedPaths.quote(phrase.path());
                 if (phrase.phrase().exact() != null)
                 {
-                    causes.add("$phrase", "The documents with all words of the $phrase at " + path + " may be too many, as the places of the words are compared in each. Use a rarer word");
+                    causes.add("a phrase", "The documents with all words of the phrase at " + path + " may be too many, as the places of the words are compared in each. Use a rarer word");
                     break;
                 }
-                causes.add("$phrase", phrase.isNegated() ? "To know that a document doesn't have the $phrase at " + path + ", it has to be read"
-                                                         : "The documents with all words of the $phrase at " + path + " may be too many, as each is read to " +
+                causes.add("a phrase", phrase.isNegated() ? "To know that a document doesn't have the phrase at " + path + ", it has to be read"
+                                                         : "The documents with all words of the phrase at " + path + " may be too many, as each is read to " +
                                                            "find the words in their order. Use a rarer word");
                 break;
             case CONDITION:
                 Filter.Condition condition = (Filter.Condition) filter;
                 if (condition.operator().isPattern())
-                    causes.add(patternOperator(condition), ofPattern(condition, index.hasPatternPath(condition.path())));
+                    causes.add("a " + kindOfPattern(condition), ofPattern(condition, index.hasPatternPath(condition.path())));
                 else if ((condition.operator() == Operator.SIZE || condition.operator() == Operator.NOT_SIZE) && !condition.ranges().isEmpty())
-                    causes.add("$size", String.format("The arrays with a length in the range of the $size at %s may be too many. Make the range narrower", EscapedPaths.quote(condition.path())));
+                    causes.add("a range of lengths", String.format("The arrays with a length in the range at %s may be too many. Make the range narrower", EscapedPaths.quote(condition.path())));
                 else if ((condition.operator() == Operator.ELEM_MATCH || condition.operator() == Operator.NOT_ELEM_MATCH) && !condition.ranges().isEmpty())
-                    causes.add("$elemMatch", String.format("The arrays with an element in the range of the $elemMatch at %s may be too many. Make the range narrower",
+                    causes.add("a range of elements", String.format("The arrays with an element in the range at %s may be too many. Make the range narrower",
                                                            EscapedPaths.quote(condition.path())));
                 else if (condition.operator() == Operator.GEO_WITHIN)
-                    causes.add("$geoWithin", String.format("The area of the $geoWithin at %s may be too wide, as the points at the same latitudes and longitudes " +
+                    causes.add("an area", String.format("The area at %s may be too wide, as the points at the same latitudes and longitudes " +
                                                            "count too. Make it smaller. A document with an array there is read for any area, " +
                                                            "unless another condition excludes it", EscapedPaths.quote(condition.path())));
                 else if (condition.operator() == Operator.NOT_GEO_WITHIN)
-                    causes.add("$geoWithin", "To know that a document has no point in the area of the $geoWithin at " + EscapedPaths.quote(condition.path()) + ", it has to be read");
+                    causes.add("an area", "To know that a document has no point in the area at " + EscapedPaths.quote(condition.path()) + ", it has to be read");
                 break;
             default:
         }
     }
 
-    private static String patternOperator(Filter.Condition condition)
+    private static String kindOfPattern(Filter.Condition condition)
     {
         switch (condition.operator())
         {
             case FUZZY:
             case NOT_FUZZY:
-                return "$fuzzy";
+                return "fuzzy text";
             case REGEXP:
             case NOT_REGEXP:
-                return "$regexp";
+                return "regular expression";
             default:
-                return "$like";
+                return "pattern";
         }
     }
 
     private static String ofPattern(Filter.Condition condition, boolean isPatternPath)
     {
-        String operator = patternOperator(condition);
+        String kind = kindOfPattern(condition);
         String path = EscapedPaths.quote(condition.path());
         JsonValue operand = condition.literals().get(0);
-        // the one of $fuzzy can have options beside the text
+        // the one of a fuzzy text can have options beside the text
         ObjectValue options = operand.kind() == JsonValue.Kind.OBJECT ? (ObjectValue) operand : null;
         boolean hasPrefixLength = options == null || options.get("value") != null;
         JsonValue wanted = options == null ? operand : options.get(hasPrefixLength ? "value" : "near");
         String text = EscapedPaths.quote(((TextValue) wanted).text());
         if (condition.operator() == Operator.NOT_LIKE || condition.operator() == Operator.NOT_FUZZY || condition.operator() == Operator.NOT_REGEXP)
-            return String.format("To know that a document doesn't match the %s %s at %s, it has to be read", operator, text, path);
-        String cause = String.format("The %s %s at %s may have to be compared with too many strings. ", operator, text, path);
-        cause += operator.equals("$fuzzy") ? "Allow fewer edits" + (hasPrefixLength ? ", or give it a longer prefixLength" : "") : "Give it more letters in a row, best at its beginning";
+            return String.format("To know that a document doesn't match the %s %s at %s, it has to be read", kind, text, path);
+        String cause = String.format("The %s %s at %s may have to be compared with too many strings. ", kind, text, path);
+        cause += kind.equals("fuzzy text") ? "Allow fewer edits" + (hasPrefixLength ? ", or give it a longer prefix_length" : "") : "Give it more letters in a row, best at its beginning";
         // a pattern with a fixed beginning is looked up by that, and the option helps only one that has parts of three characters
         if (!isPatternPath && condition.pattern().prefix().length == 0 && !condition.pattern().grams().isEmpty())
             cause += ". To have " + path + " in the " + AbstractJsonIndex.PATTERN_PATHS_OPTION + " of the index helps";
@@ -305,7 +305,7 @@ public final class ExpensiveSearch extends InvalidRequestException
             else if (word.pattern().isPrefix())
                 causes.add("the start of a word", "The words that begin with " + place + " may be too many. Give more letters");
             else
-                causes.add("a fuzzy word", "The words near to " + place + " may be too many. Allow fewer edits, or give a longer prefixLength");
+                causes.add("a fuzzy word", "The words near to " + place + " may be too many. Allow fewer edits, or give a longer prefix_length");
         }
         if (hasPattern || others.isEmpty())
             return;

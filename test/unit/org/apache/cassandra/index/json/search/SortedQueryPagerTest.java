@@ -524,7 +524,7 @@ public class SortedQueryPagerTest extends JsonCQLTester
         index = createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + ScanningJsonIndex.class.getName() + "' WITH OPTIONS = {'text_paths': 'title'}");
         for (int i = 0; i < 5; i++)
             execute("INSERT INTO %s (id, doc) VALUES (?, '{\"title\": \"red\", \"name\": \"abc\"}')", "k" + i);
-        PartitionRangeReadCommand ranked = (PartitionRangeReadCommand) parseReadCommand(select("*", "{\"sort\": {\"title\": \"red\"}}", " LIMIT 5"));
+        PartitionRangeReadCommand ranked = (PartitionRangeReadCommand) parseReadCommand(select("*", "{\"query\":{\"match\":{\"title\":\"red\"}}}", " LIMIT 5"));
         SortedQueryPager pager = new SortedQueryPager(ranked, null);
         List<String> first = page(pager, ranked);
         DecoratedKey last = ranked.metadata().partitioner.decorateKey(ByteBufferUtil.bytes(first.get(1)));
@@ -566,7 +566,7 @@ public class SortedQueryPagerTest extends JsonCQLTester
         for (String expression : new String[]{ "{\"sort\": {\"name\": 1}}",
                                                "{\"sort\": {\"$search\": {\"query\": \"red sho\", \"path\": [\"title\", \"brand\"], \"prefix\": true, \"maxExpansions\": 5}}}" })
         {
-            PartitionRangeReadCommand command = (PartitionRangeReadCommand) parseReadCommand(select("*", expression, " LIMIT 8"));
+            PartitionRangeReadCommand command = (PartitionRangeReadCommand) searchCommand(select("*", expression, " LIMIT 8"));
             SortedQueryPager pager = new SortedQueryPager(command, null);
             page(pager, command);
             byte[] state = ByteBufferUtil.getArray(pager.state().partitionKey);
@@ -600,7 +600,7 @@ public class SortedQueryPagerTest extends JsonCQLTester
         int accepted = 0;
         for (String expression : new String[]{ '{' + search + '}', "{\"filter\": {\"n\": {\"$gte\": 0}}, " + search + '}', ofOtherWords })
         {
-            PartitionRangeReadCommand command = (PartitionRangeReadCommand) parseReadCommand(select("*", expression, " LIMIT 8"));
+            PartitionRangeReadCommand command = (PartitionRangeReadCommand) searchCommand(select("*", expression, " LIMIT 8"));
             SortedQueryPager pager = new SortedQueryPager(command, null);
             List<String> first = page(pager, command);
             // the best words have two rows
@@ -645,7 +645,7 @@ public class SortedQueryPagerTest extends JsonCQLTester
         for (int i = 0; i < 9; i++)
             execute("INSERT INTO %s (id, doc) VALUES (?, ?)", "k" + i, "{\"title\": \"shoe" + (char) ('a' + i / 3) + "\"}");
         String expression = "{\"sort\": {\"$search\": {\"query\": \"sho\", \"path\": \"title\", \"prefix\": true, \"maxExpansions\": 1}}}";
-        PartitionRangeReadCommand command = (PartitionRangeReadCommand) parseReadCommand(select("*", expression, " LIMIT 9"));
+        PartitionRangeReadCommand command = (PartitionRangeReadCommand) searchCommand(select("*", expression, " LIMIT 9"));
         SortedQueryPager pager = new SortedQueryPager(command, null);
         int place = SortedQueryPager.STATE_HEADER_BYTES + 1;
         for (int page = 0; page < 2; page++)
@@ -738,7 +738,7 @@ public class SortedQueryPagerTest extends JsonCQLTester
         index = createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + ScanningJsonIndex.class.getName() + "' WITH OPTIONS = {'text_paths': 'title'}");
         for (int i = 0; i < 4; i++)
             execute("INSERT INTO %s (id, doc) VALUES (?, ?)", "x".repeat(40_000) + i, "{\"n\": " + i + ", \"title\": \"red\"}");
-        for (String expression : new String[]{ "{\"sort\": {\"n\": 1}}", "{\"sort\": {\"title\": \"red\"}}" })
+        for (String expression : new String[]{ "{\"sort\": {\"n\": 1}}", "{\"query\":{\"match\":{\"title\":\"red\"}}}" })
         {
             PartitionRangeReadCommand command = (PartitionRangeReadCommand) parseReadCommand(select("*", expression, " LIMIT 4"));
             SortedQueryPager pager = new SortedQueryPager(command, null);
@@ -799,7 +799,7 @@ public class SortedQueryPagerTest extends JsonCQLTester
         for (int i = 0; i < 9; i++)
             execute("INSERT INTO %s (id, doc) VALUES (?, ?)", "k" + i, "{\"n\": " + i % 2 + ", \"title\": \"shoe" + (char) ('a' + i) + "\"}");
         String expression = "{\"filter\": {\"n\": 0}, \"sort\": {\"$search\": {\"query\": \"sho\", \"path\": \"title\", \"prefix\": true, \"maxExpansions\": 2}}}";
-        PartitionRangeReadCommand command = (PartitionRangeReadCommand) parseReadCommand(select("*", expression, " LIMIT 8"));
+        PartitionRangeReadCommand command = (PartitionRangeReadCommand) searchCommand(select("*", expression, " LIMIT 8"));
         SortedQueryPager pager = new SortedQueryPager(command, null);
         List<String> first = page(pager, command);
         byte[] state = ByteBufferUtil.getArray(pager.state().partitionKey);
@@ -822,7 +822,7 @@ public class SortedQueryPagerTest extends JsonCQLTester
                 String title = IntStream.range(from, from + words).mapToObj(word -> "shoe" + Integer.toString(word + 100, 26)).collect(Collectors.joining(" "));
                 execute("INSERT INTO %s (id, doc) VALUES (?, ?)", "k" + i, "{\"n\": " + i % 2 + ", \"title\": \"" + title + "\"}");
             }
-            PartitionRangeReadCommand ofAllWords = (PartitionRangeReadCommand) parseReadCommand(select("*", allWords, " LIMIT 8"));
+            PartitionRangeReadCommand ofAllWords = (PartitionRangeReadCommand) searchCommand(select("*", allWords, " LIMIT 8"));
             SortedQueryPager other = new SortedQueryPager(ofAllWords, null);
             assertThat(page(other, ofAllWords)).hasSize(first.size());
             assertThat(ByteBufferUtil.getArray(other.state().partitionKey)[SortedQueryPager.STATE_HEADER_BYTES]).as(words + " words of each row").isEqualTo((byte) (words == 20 ? 0 : 6));
@@ -841,7 +841,7 @@ public class SortedQueryPagerTest extends JsonCQLTester
         for (int i = 0; i < 26; i++)
             execute("INSERT INTO %s (id, doc) VALUES (?, ?)", "k" + i, "{\"n\": 0, \"title\": \"shoe" + (char) ('a' + i) + "\"}");
         String expression = "{\"filter\": {\"n\": 0}, \"sort\": {\"$search\": {\"query\": \"sho\", \"path\": \"title\", \"prefix\": true, \"maxExpansions\": 2}}}";
-        PartitionRangeReadCommand command = (PartitionRangeReadCommand) parseReadCommand(select("*", expression, " LIMIT 1000"));
+        PartitionRangeReadCommand command = (PartitionRangeReadCommand) searchCommand(select("*", expression, " LIMIT 1000"));
         SortedQueryPager pager = new SortedQueryPager(command, null);
         page(pager, command);
         for (int i = 0; i < 12_000; i++)

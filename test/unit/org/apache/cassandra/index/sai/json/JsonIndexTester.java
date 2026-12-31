@@ -27,8 +27,7 @@ import java.util.Random;
 import java.util.TreeMap;
 import java.util.concurrent.TimeUnit;
 
-import com.datastax.driver.core.ResultSet;
-
+import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.index.json.JsonCQLTester;
 import org.apache.cassandra.index.json.JsonTableModel;
 import org.apache.cassandra.index.json.JsonTableModel.Query;
@@ -76,10 +75,9 @@ public abstract class JsonIndexTester extends JsonCQLTester
 
     protected List<Row> select(Query query, int pageSize)
     {
-        ResultSet result = executeNetWithPaging(query.cql(index), pageSize);
         List<Row> rows = new ArrayList<>();
-        for (com.datastax.driver.core.Row row : result)
-            rows.add(new Row(row.getString(0), row.getString(1), row.getString(2)));
+        for (UntypedResultSet.Row row : searchRows(query.cql(index), pageSize))
+            rows.add(new Row(row.getString("id"), row.has("doc") ? row.getString("doc") : null, row.has("note") ? row.getString("note") : null));
         return rows;
     }
 

@@ -40,9 +40,13 @@ import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
 import com.codahale.metrics.Histogram;
-import com.datastax.driver.core.exceptions.InvalidQueryException;
 import org.junit.Test;
 import org.slf4j.LoggerFactory;
+
+import com.datastax.driver.core.ResultSet;
+import com.datastax.driver.core.SimpleStatement;
+import com.datastax.driver.core.exceptions.InvalidQueryException;
+import com.datastax.driver.core.exceptions.ProtocolError;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.cql3.UntypedResultSet;
@@ -90,6 +94,7 @@ import org.apache.cassandra.index.transactions.IndexTransaction;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.service.ClientWarn;
+import org.apache.cassandra.transport.ProtocolException;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 
@@ -125,7 +130,7 @@ public class JsonTextIndexTest extends JsonTextIndexTester
             else
                 assertThat(warnings).isNull();
         }
-        assertThat(execute("SELECT id FROM %s WHERE expr(" + name + ", '{\"sort\": {\"title\": \"short\"}}') LIMIT 5")).hasSize(2);
+        assertThat(executeSearch("SELECT id FROM %s WHERE expr(" + name + ", '{\"sort\": {\"title\": \"short\"}}') LIMIT 5")).hasSize(2);
     }
 
     /**
@@ -152,7 +157,7 @@ public class JsonTextIndexTest extends JsonTextIndexTester
         }
         String descriptor = getCurrentColumnFamilyStore().getLiveSSTables().iterator().next().descriptor.toString();
         assertThat(appender.list.stream().map(ILoggingEvent::getFormattedMessage).filter(message -> message.contains(name) && message.contains(descriptor) && message.contains("max term size"))).hasSize(1);
-        assertThat(execute("SELECT id FROM %s WHERE expr(" + name + ", '{\"sort\": {\"title\": \"short\"}}') LIMIT 5")).hasSize(1);
+        assertThat(executeSearch("SELECT id FROM %s WHERE expr(" + name + ", '{\"sort\": {\"title\": \"short\"}}') LIMIT 5")).hasSize(1);
     }
 
     /**
@@ -395,7 +400,7 @@ public class JsonTextIndexTest extends JsonTextIndexTester
 
     private void assertRowCount(String expression, int expected)
     {
-        UntypedResultSet rows = execute("SELECT id FROM %s WHERE expr(words, '" + expression + "')");
+        UntypedResultSet rows = executeSearch("SELECT id FROM %s WHERE expr(words, '" + expression + "')");
         assertThat(rows.size()).as(expression).isEqualTo(expected);
     }
 
@@ -623,7 +628,7 @@ public class JsonTextIndexTest extends JsonTextIndexTester
                     List<String> expected = width < 256 ? List.of() : List.of("string");
                     assertThat(ids("{\"filter\": " + phrase + '}', 0)).as("%s", width).isEqualTo(expected);
                     assertThat(ids("{\"filter\": {\"$not\": " + phrase + "}}", 0)).as("%s", width).containsExactlyInAnyOrder(width < 256 ? new String[]{ "array", "string", "near" } : new String[]{ "array", "near" });
-                    assertThat(execute("SELECT count(*) FROM %s WHERE expr(" + index + ", ?)", "{\"filter\": " + phrase + '}').one().getLong("count")).isEqualTo(expected.size());
+                    assertThat(executeSearch(select("{\"filter\": " + phrase + '}', 0).replace("id, doc, note", "count(*)")).one().getLong("count")).isEqualTo(expected.size());
                 }
             });
         }
@@ -679,42 +684,42 @@ public class JsonTextIndexTest extends JsonTextIndexTester
         createTableWithIndex("{'text_paths': 'title', 'phrase_paths': ''}");
         for (int i = 0; i < 40; i++)
             execute("INSERT INTO %s (id, doc) VALUES (?, ?)", "k" + i, "{\"title\": \"shoes red\"}");
-        String phrase = "{\"title\": {\"$phrase\": \"red shoes\"}}";
-        String query = select("{\"filter\": " + phrase + '}', 0);
-        String negated = select("{\"filter\": {\"$not\": " + phrase + "}}", 0);
-        assertThat(page(query, 50, null)).isEmpty();
-        assertThat(page(negated, 50, null)).hasSize(40);
+        String phrase = "{\"match_phrase\":{\"title\":\"red shoes\"}}";
+        String query = select("{\"query\":{\"bool\":{\"filter\":" + phrase + "}}}", 0);
+        String negated = select("{\"query\":{\"bool\":{\"must_not\":" + phrase + "}}}", 0);
+        assertThat(executeNetWithPaging(query, 50).all()).isEmpty();
+        assertThat(executeNetWithPaging(negated, 50).all()).hasSize(40);
         try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT, 100_000))
         {
-            assertThatThrownBy(() -> page(query, 50, null)).isInstanceOf(InvalidQueryException.class).hasMessageContaining("too expensive").hasMessageContaining("all words of the $phrase");
-            assertThatThrownBy(() -> page(negated, 50, null)).isInstanceOf(InvalidQueryException.class).hasMessageContaining("too expensive").hasMessageContaining("doesn't have the $phrase");
+            assertThatThrownBy(() -> executeNetWithPaging(query, 50).all()).isInstanceOf(InvalidQueryException.class).hasMessageContaining("too expensive").hasMessageContaining("all words of the phrase");
+            assertThatThrownBy(() -> executeNetWithPaging(negated, 50).all()).isInstanceOf(InvalidQueryException.class).hasMessageContaining("too expensive").hasMessageContaining("doesn't have the phrase");
         }
 
         createTableWithIndex("{'text_paths': 'title'}");
         for (int i = 0; i < 40; i++)
             execute("INSERT INTO %s (id, doc) VALUES (?, ?)", "k" + i, "{\"title\": \"shoes red\"}");
-        String withPositions = select("{\"filter\": " + phrase + '}', 0);
+        String withPositions = select("{\"query\":{\"bool\":{\"filter\":" + phrase + "}}}", 0);
         try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT, 100_000))
         {
-            assertThat(page(withPositions, 50, null)).isEmpty();
+            assertThat(executeNetWithPaging(withPositions, 50).all()).isEmpty();
         }
         try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT, 100))
         {
-            assertThatThrownBy(() -> page(withPositions, 50, null)).isInstanceOf(InvalidQueryException.class).hasMessageContaining("too expensive").hasMessageContaining("places of the words");
+            assertThatThrownBy(() -> executeNetWithPaging(withPositions, 50).all()).isInstanceOf(InvalidQueryException.class).hasMessageContaining("too expensive").hasMessageContaining("places of the words");
         }
 
         // the positions of a word are gone through for each time that the phrase has it
         createTableWithIndex("{'text_paths': 'title'}");
         for (int i = 0; i < 4; i++)
             execute("INSERT INTO %s (id, doc) VALUES (?, ?)", "k" + i, "{\"title\": \"" + "x ".repeat(2000) + "z y\"}");
-        String once = select("{\"filter\": {\"title\": {\"$phrase\": \"x y\"}}}", 0);
-        String often = select("{\"filter\": {\"title\": {\"$phrase\": \"" + "x ".repeat(100) + "y\"}}}", 0);
+        String once = select("{\"query\":{\"bool\":{\"filter\":{\"match_phrase\":{\"title\":\"x y\"}}}}}", 0);
+        String often = select("{\"query\":{\"bool\":{\"filter\":{\"match_phrase\":{\"title\":\"" + "x ".repeat(100) + "y\"}}}}}", 0);
         beforeAndAfterFlush(() -> {
-            assertThat(page(often, 50, null)).isEmpty();
+            assertThat(executeNetWithPaging(often, 50).all()).isEmpty();
             try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT, 100_000))
             {
-                assertThat(page(once, 50, null)).isEmpty();
-                assertThatThrownBy(() -> page(often, 50, null)).isInstanceOf(InvalidQueryException.class).hasMessageContaining("too expensive");
+                assertThat(executeNetWithPaging(once, 50).all()).isEmpty();
+                assertThatThrownBy(() -> executeNetWithPaging(often, 50).all()).isInstanceOf(InvalidQueryException.class).hasMessageContaining("too expensive");
             }
         });
     }
@@ -725,8 +730,8 @@ public class JsonTextIndexTest extends JsonTextIndexTester
         for (int words : new int[]{ 0, 4096 })
         {
             createTableWithIndex("{'text_paths': 'title', 'phrase_paths': ''}");
-            String phrase = select("{\"filter\": {\"title\": {\"$phrase\": \"red shoes\"}}}", 0);
-            String match = select("{\"filter\": {\"title\": {\"$match\": \"red shoes\"}, \"$not\": {\"sku\": {\"$like\": \"_ld\"}}}}", 0);
+            String phrase = select("{\"query\":{\"bool\":{\"filter\":{\"match_phrase\":{\"title\":\"red shoes\"}}}}}", 0);
+            String match = select("{\"query\":{\"bool\":{\"filter\":{\"match\":{\"title\":{\"query\":\"red shoes\",\"operator\":\"and\"}}},\"must_not\":{\"wildcard\":{\"sku\":\"?ld\"}}}}}", 0);
             String document = "{\"title\": \"shoes red" + " x".repeat(words) + "\", \"sku\": \"new\"}";
             for (int i = 0; i < 16; i++)
                 execute("INSERT INTO %s (id, doc) VALUES (?, ?)", "k" + i, document);
@@ -734,13 +739,13 @@ public class JsonTextIndexTest extends JsonTextIndexTester
             {
                 if (words == 0)
                 {
-                    assertThat(page(phrase, 20, null)).isEmpty();
-                    assertThat(page(match, 20, null)).hasSize(16);
+                    assertThat(executeNetWithPaging(phrase, 20).all()).isEmpty();
+                    assertThat(executeNetWithPaging(match, 20).all()).hasSize(16);
                 }
                 else
                 {
                     for (String select : List.of(phrase, match))
-                        assertThatThrownBy(() -> page(select, 20, null)).isInstanceOf(InvalidQueryException.class).hasMessageContaining("too expensive");
+                        assertThatThrownBy(() -> executeNetWithPaging(select, 20).all()).isInstanceOf(InvalidQueryException.class).hasMessageContaining("too expensive");
                 }
             }
         }
@@ -1372,18 +1377,19 @@ public class JsonTextIndexTest extends JsonTextIndexTester
     }
 
     @Test
-    public void testSearchesThatAreRefused()
+    public void testSearchesThatAreRefused() throws Throwable
     {
         createProducts();
-        String search = "\"$search\": {\"query\": \"red\", \"path\": \"title\"}";
-        assertThat(ids("{\"sort\": {" + search + "}}", 1000)).hasSize(2);
-        assertRefused("{\"sort\": {" + search + "}}", 0, "LIMIT");
-        assertRefused("{\"sort\": {" + search + "}}", 1001, "LIMIT");
-        assertRefused("{\"sort\": {" + search + "}}", 0, "aggregate");
-        String count = select("{\"sort\": {" + search + "}}", 10).replace("id, doc, note", "count(*)");
+        String query = "{\"query\":{\"match\":{\"title\":\"red\"}}}";
+        assertThat(executeNet(select(query, 1000)).all()).hasSize(2);
+        assertInvalidMessageNet("LIMIT", select(query, 0));
+        assertInvalidMessageNet("LIMIT", select(query, 1001));
+        assertInvalidMessageNet("aggregate", select(query, 0));
+        String count = select(query, 10).replace("id, doc, note", "count(*)");
         assertThat(executeNet(count).one().getLong(0)).isEqualTo(2);
         // of all rows that the search finds, whatever the LIMIT is
-        assertThat(executeNet(count.replace("count(*)", "max(id)").replace("LIMIT 10", "LIMIT 1")).one().getString(0)).isEqualTo(Collections.max(ids("{\"sort\": {" + search + "}}", 10)));
+        assertThat(executeNet(count.replace("count(*)", "max(id)").replace("LIMIT 10", "LIMIT 1")).one().getString(0)).isEqualTo("P3");
+        String search = "\"$search\": {\"query\": \"red\", \"path\": \"title\"}";
         assertRefused("{\"sort\": {" + search + ", \"price\": 1}}", 10, "text score cannot have other fields");
         for (String value : new String[]{ "{\"sku\": \"red\"}", "{\"$search\": {\"query\": \"red\", \"path\": [\"title\", \"sku\"]}}" })
             assertRefused("{\"sort\": " + value + '}', 10, "sku");
@@ -1392,7 +1398,7 @@ public class JsonTextIndexTest extends JsonTextIndexTester
 
     private void assertRefused(String expression, int limit, String message)
     {
-        assertThatThrownBy(() -> executeNet(select(expression, limit))).as(expression).isInstanceOf(InvalidQueryException.class).hasMessageContaining(message);
+        assertThatThrownBy(() -> executeSearch(select(expression, limit))).as(expression).isInstanceOf(InvalidRequestException.class).hasMessageContaining(message);
     }
 
     /**
@@ -1416,7 +1422,7 @@ public class JsonTextIndexTest extends JsonTextIndexTester
         assertThat(ids(String.format(search, "zorbez ".repeat(60), all, "\"fuzzy\": {}"), 10)).containsExactly("found");
         for (String refused : new String[]{ String.format(search, "zorb", nine, "\"prefix\": true, \"maxExpansions\": 1000"),
                                             String.format(search, "zorbez ".repeat(11), all, "\"fuzzy\": {}, \"maxExpansions\": 50") })
-            assertThatThrownBy(() -> ids(refused, 10)).isInstanceOf(InvalidQueryException.class).hasMessageContaining("more than 8000");
+            assertThatThrownBy(() -> ids(refused, 10)).isInstanceOf(InvalidRequestException.class).hasMessageContaining("more than 8000");
         assertThat(ids("{\"filter\": {\"" + String.join(", ", paths) + "\": {\"$match\": {\"query\": \"" + "zorbez ".repeat(11) + "\", \"fuzzy\": {}}}}}", 10)).containsExactly("found");
     }
 
@@ -1534,7 +1540,7 @@ public class JsonTextIndexTest extends JsonTextIndexTester
         createProducts();
         for (String expression : new String[]{ "{\"sort\": {\"$search\": {\"query\": \"red\", \"path\": \"*\"}}}", "{\"sort\": {\"$search\": {\"query\": \"red\", \"path\": {\"title.*\": 2}}}}",
                                                "{\"filter\": {\"title, *\": {\"$match\": \"red\"}}}" })
-            assertThatThrownBy(() -> ids(expression, 10)).as(expression).isInstanceOf(InvalidQueryException.class).hasMessageContaining("wildcard");
+            assertThatThrownBy(() -> ids(expression, 10)).as(expression).isInstanceOf(InvalidRequestException.class).hasMessageContaining("wildcard");
         assertOptionsRefused("{'text_paths': 'a', 'typing_paths': 'a.*'}", "must be in");
         assertOptionsRefused("{'text_paths': 'a', 'phrase_paths': 'a, b'}", "must be in");
         assertOptionsRefused("{'phrase_paths': 'a'}", "must be in");
@@ -1549,16 +1555,16 @@ public class JsonTextIndexTest extends JsonTextIndexTester
     public void testPagingStates()
     {
         createProducts();
-        String query = select("{\"sort\": {\"$search\": {\"query\": \"red shoes\", \"path\": [\"title\", \"brand\"]}}}", 10);
-        assertThat(page(query, 1, null)).hasSize(1);
-        byte[] state = lastState;
-        assertThat(page(query, 1, state)).hasSize(1);
-        for (String other : new String[]{ "{\"sort\": {\"$search\": {\"query\": \"red shoe\", \"path\": [\"title\", \"brand\"]}}}", "{\"sort\": {\"price\": 1}}" })
+        String search = "{\"query\":{\"multi_match\":{\"query\":\"red shoes\",\"fields\":[\"title\",\"brand\"],\"type\":\"best_fields_per_word\"}}}";
+        String query = select(search, 10);
+        byte[] state = clientPage(query, null);
+        assertThat(state).isNotNull();
+        clientPage(query, state);
+        for (String other : new String[]{ search.replace("red shoes", "red shoe"), "{\"sort\":{\"price\":1}}" })
         {
-            page(select(other, 10), 1, null);
-            byte[] ofOther = lastState;
-            assertStateRefused(query, ofOther);
-            assertStateRefused(select(other, 10), state);
+            byte[] ofOther = clientPage(select(other, 10), null);
+            assertClientStateRefused(query, ofOther);
+            assertClientStateRefused(select(other, 10), state);
         }
         for (int i = 0; i < state.length; i++)
         {
@@ -1566,14 +1572,26 @@ public class JsonTextIndexTest extends JsonTextIndexTester
             changed[i] ^= 1;
             // the last two are what remains of the limit, which isn't more than that of the query
             if (i < state.length - 2)
-                assertStateRefused(query, changed);
+                assertClientStateRefused(query, changed);
         }
-        assertStateRefused(query, Arrays.copyOf(state, state.length / 2));
+        assertClientStateRefused(query, Arrays.copyOf(state, state.length / 2));
+    }
+
+    private byte[] clientPage(String query, byte[] state)
+    {
+        ResultSet page = executeNet(new SimpleStatement(formatQuery(query)).setFetchSize(1).setPagingStateUnsafe(state));
+        assertThat(page.getAvailableWithoutFetching()).isEqualTo(1);
+        return page.getExecutionInfo().getPagingStateUnsafe();
+    }
+
+    private void assertClientStateRefused(String query, byte[] state)
+    {
+        assertThatThrownBy(() -> clientPage(query, state)).isInstanceOfAny(InvalidQueryException.class, ProtocolError.class).hasMessageContaining("paging state");
     }
 
     private void assertStateRefused(String query, byte[] state)
     {
-        assertThatThrownBy(() -> page(query, 1, state)).isInstanceOf(com.datastax.driver.core.exceptions.DriverException.class).hasMessageContaining("paging state");
+        assertThatThrownBy(() -> page(query, 1, state)).isInstanceOfAny(InvalidRequestException.class, ProtocolException.class).hasMessageContaining("paging state");
     }
 
     /**
@@ -1738,7 +1756,7 @@ public class JsonTextIndexTest extends JsonTextIndexTester
                 assertThat(all(select(filter, 0))).as(filter).isEqualTo(expected);
                 String ranked = "{\"sort\": " + asked.sort() + '}';
                 assertThat(all(select(ranked, 1000))).as(ranked).isEqualTo(expected);
-                long count = execute(select(filter, 0).replace("id, doc, note", "count(*)")).one().getLong("count");
+                long count = executeSearch(select(filter, 0).replace("id, doc, note", "count(*)")).one().getLong("count");
                 assertThat(count).as(filter).isEqualTo(expected.size());
             }
         }
@@ -1826,7 +1844,7 @@ public class JsonTextIndexTest extends JsonTextIndexTester
                 assertThat(lastWarnings).isEmpty();
                 // the nearest words can be after those that were looked at
                 long refused = JsonSearchMetrics.endedByLimit.getCount();
-                assertThatThrownBy(() -> page(wide, 100, null)).isInstanceOf(InvalidQueryException.class).hasMessageContaining("is too expensive.")
+                assertThatThrownBy(() -> page(wide, 100, null)).isInstanceOf(InvalidRequestException.class).hasMessageContaining("is too expensive.")
                                                                .hasMessageContaining("The words near to 'zorbex' at 'title' may be too many")
                                                                .hasMessageContaining("Another condition in the filter helps as well");
                 assertThat(JsonSearchMetrics.endedByLimit.getCount()).isEqualTo(refused + 1);
@@ -1997,11 +2015,6 @@ public class JsonTextIndexTest extends JsonTextIndexTester
                 }
             }
         }
-    }
-
-    private List<String> idsOfPages(String query, int pageSize)
-    {
-        return executeNetWithPaging(query, pageSize).all().stream().map(row -> row.getString(0)).collect(Collectors.toList());
     }
 
     /**

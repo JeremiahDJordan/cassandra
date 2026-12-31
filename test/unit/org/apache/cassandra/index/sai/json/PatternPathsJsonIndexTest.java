@@ -66,7 +66,7 @@ public class PatternPathsJsonIndexTest extends JsonIndexTester
             createIndex("CREATE CUSTOM INDEX patterns ON %s (doc) USING '" + indexClass() + '\'' + option);
             for (String path : new String[]{ "sku", "title" })
             {
-                UntypedResultSet rows = execute("SELECT id FROM %s WHERE expr(patterns, '{\"filter\": {\"" + path + "\": {\"$like\": \"%%-7_-%%\"}}}')");
+                UntypedResultSet rows = executeSearch("SELECT id FROM %s WHERE expr(patterns, '{\"filter\": {\"" + path + "\": {\"$like\": \"%%-7_-%%\"}}}')");
                 assertThat(rows.size()).as(path + option).isEqualTo(10);
             }
             left.clear();

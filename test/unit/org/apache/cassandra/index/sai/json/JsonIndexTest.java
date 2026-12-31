@@ -48,6 +48,7 @@ import org.slf4j.LoggerFactory;
 import org.apache.cassandra.Util;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.StartupChecksOptions;
+import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DataRange;
 import org.apache.cassandra.db.ReadCommand;
@@ -200,7 +201,7 @@ public class JsonIndexTest extends JsonIndexTester
                 List<Integer> expected = IntStream.range(0, 50).filter(c -> c != 48 && (filter.isEmpty() || c % 2 == 0)).boxed().collect(Collectors.toList());
                 if (direction < 0)
                     Collections.reverse(expected);
-                assertThat(executeNetWithPaging(select, 7).all()).extracting(row -> row.getInt(0)).isEqualTo(expected);
+                assertThat(searchRows(select, 7)).extracting(row -> row.getInt("c")).isEqualTo(expected);
             }
         }
     }
@@ -224,7 +225,7 @@ public class JsonIndexTest extends JsonIndexTester
                 for (String filter : new String[]{ "", "\"filter\": {\"n\": {\"$gte\": 5}}, " })
                 {
                     String select = "SELECT id FROM %s WHERE expr(" + index + ", '{" + filter + "\"sort\": {" + first + ", " + second + "}}') LIMIT 6";
-                    assertThat(executeNetWithPaging(select, 2).all()).extracting(row -> row.getString(0))
+                    assertThat(searchRows(select, 2)).extracting(row -> row.getString("id"))
                                                                      .as(select).containsExactly("k2999", "k2997", "k2996", "k2995", "k2994", "k2993");
                 }
             }
@@ -727,7 +728,7 @@ public class JsonIndexTest extends JsonIndexTester
     private List<String> found(String index, String expression, String range)
     {
         List<String> ids = new ArrayList<>();
-        for (com.datastax.driver.core.Row row : executeNet("SELECT id FROM %s WHERE expr(" + index + ", '{" + expression + "}')" + range))
+        for (UntypedResultSet.Row row : executeSearch("SELECT id FROM %s WHERE expr(" + index + ", '{" + expression + "}')" + range))
             ids.add(row.getString("id"));
         return ids;
     }
@@ -898,9 +899,12 @@ public class JsonIndexTest extends JsonIndexTester
                 compact();
         }
         String first = "expr(" + index + ", '{\"sort\": {\"$key.id\": 1}}')";
-        assertRefused(first, "starts with a partition key column");
-        assertRefused(first.replace("$key.id", "$key.missing"), "Unknown key column");
-        assertRefused(first.replace("$key.id", "$key.note"), "Unknown key column");
+        assertRefused(first, "sort.$key.id");
+        assertThatThrownBy(() -> executeSearch("SELECT id FROM %s WHERE " + first)).hasMessageContaining("starts with a partition key column");
+        for (String unknown : new String[]{ "missing", "note" })
+            assertThatThrownBy(() -> executeSearch("SELECT id FROM %s WHERE " + first.replace("$key.id", "$key." + unknown))).hasMessageContaining("Unknown key column");
+        assertRefused(first.replace("$key.id", "$key.missing"), "sort.$key.missing");
+        assertRefused(first.replace("$key.id", "$key.note"), "sort.$key.note");
         assertRefused(first.replace("\"$key.id\": 1", "\"$key.id\": 1, \"$key.id\": -1"), "Duplicate member name");
     }
 
@@ -919,7 +923,7 @@ public class JsonIndexTest extends JsonIndexTester
         {
             String sort = "{\"sort\":{\"price\":1,\"$key.k\":" + direction + ",\"n\":1}}";
             String select = "SELECT id FROM %s WHERE expr(" + index + ", '" + sort + "')";
-            assertThat(executeNetWithPaging(select, 1).all()).extracting(row -> row.getInt(0)).containsExactly(0, 1);
+            assertThat(searchRows(select, 1)).extracting(row -> row.getInt("id")).containsExactly(0, 1);
         }
     }
 
@@ -944,7 +948,7 @@ public class JsonIndexTest extends JsonIndexTester
             }
             String sort = "{\"sort\":{\"price\":1,\"$key.k\":1,\"$key.tenant\":-1}}";
             String select = "SELECT id FROM %s WHERE expr(" + index + ", '" + sort + "')";
-            beforeAndAfterFlush(() -> assertThat(executeNetWithPaging(select, 1).all()).extracting(row -> row.getInt(0)).containsExactly(0, 2, 1, 3));
+            beforeAndAfterFlush(() -> assertThat(searchRows(select, 1)).extracting(row -> row.getInt("id")).containsExactly(0, 2, 1, 3));
         }
     }
 
@@ -1401,7 +1405,7 @@ public class JsonIndexTest extends JsonIndexTester
                             SortedSearch.testsOfWalk = tests;
                             try
                             {
-                                executeNetWithPaging(query, pageSize).forEach(row -> found.add(row.getString(0)));
+                                searchRows(query, pageSize).forEach(row -> found.add(row.getString("id")));
                             }
                             finally
                             {
@@ -1444,7 +1448,7 @@ public class JsonIndexTest extends JsonIndexTester
         {
             compact();
             SSTableReader compacted = Iterables.getOnlyElement(table.getLiveSSTables());
-            assertThatThrownBy(() -> ids("{\"price\": 7}", null)).isInstanceOf(ReadFailureException.class);
+            assertThatThrownBy(() -> executeNet("SELECT id FROM %s WHERE expr(" + index + ", '{\"filter\":{\"price\":7}}')")).isInstanceOf(ReadFailureException.class);
             assertThatThrownBy(() -> table.indexManager.rebuildIndexesBlocking(Collections.singleton(index)))
             .hasStackTraceContaining(compacted.descriptor + " can't have a segment").hasStackTraceContaining("more than 150 rows");
         }

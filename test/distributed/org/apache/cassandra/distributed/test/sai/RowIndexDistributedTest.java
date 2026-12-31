@@ -107,7 +107,7 @@ public class RowIndexDistributedTest extends JsonIndexTestBase
             cluster.get(2).runOnInstance(() -> Comparisons.isGoingOn = true);
             update(cluster, 1);
 
-            String[] sorted = { "{\"filter\": {\"title\": \"red\"}, \"sort\": {\"a\": 1}}", "{\"filter\": {\"a\": 1}, \"sort\": {\"$search\": {\"query\": \"red\", \"path\": \"title\"}}}" };
+            String[] sorted = { "{\"filter\": {\"title\": \"red\"}, \"sort\": {\"a\": 1}}", "{\"query\":{\"bool\":{\"filter\":{\"term\":{\"a\":1}},\"must\":{\"match\":{\"title\":\"red\"}}}}}" };
             for (String expression : sorted)
             {
                 for (int node = 1; node <= 3; node++)
@@ -176,7 +176,7 @@ public class RowIndexDistributedTest extends JsonIndexTestBase
 
             String isOne = "{\"filter\": {\"b\": 1}}";
             String[] sorted = { "{\"filter\": {\"b\": 1}, \"sort\": {\"a\": -1}}",
-                                "{\"filter\": {\"b\": 1}, \"sort\": {\"$search\": {\"query\": \"red\", \"path\": \"title\"}}}",
+                                "{\"query\":{\"bool\":{\"filter\":{\"term\":{\"b\":1}},\"must\":{\"match\":{\"title\":\"red\"}}}}}",
                                 "{\"filter\": {\"b\": 1}, \"sort\": {\"$vector\": [1, 1]}}" };
             for (ConsistencyLevel level : new ConsistencyLevel[]{ ConsistencyLevel.QUORUM, ConsistencyLevel.ALL, ConsistencyLevel.LOCAL_QUORUM })
             {

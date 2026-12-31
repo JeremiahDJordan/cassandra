@@ -114,7 +114,7 @@ public class JsonQueryMetricsTest extends SegmentsOfSSTablesTester
         createTableWithSegments(1);
         Map<String, Long> before = totals();
         String expression = "{\"filter\": {\"price\": {\"$lt\": 50}}, \"sort\": {\"$search\": {\"query\": \"word1\", \"prefix\": true, \"path\": \"text\", \"maxExpansions\": 2}}}";
-        int found = executeNet("SELECT id FROM %s WHERE expr(" + index + ", '" + expression + "') LIMIT 100").all().size();
+        int found = executeSearch("SELECT id FROM %s WHERE expr(" + index + ", '" + expression + "') LIMIT 100").size();
         long rows = total("TotalRowsFetched") - before.get("TotalRowsFetched");
         assertThat(found).isPositive();
         assertThat(total("TotalRowsReturned") - before.get("TotalRowsReturned")).isEqualTo(found);
@@ -129,9 +129,9 @@ public class JsonQueryMetricsTest extends SegmentsOfSSTablesTester
     {
         createTableWithSegments(1);
         List<String> expected = ids("{\"filter\": {\"price\": {\"$lt\": 50}, \"kind\": {\"$ne\": 1}}}");
-        String match = "{\"query\": \"kind1 kind1 kind1 kind1 kind1\", \"matchCriteria\": \"any\"}";
+        String match = "{\"match\":{\"text\":\"kind1 kind1 kind1 kind1 kind1\"}}";
         Map<String, Long> before = totals();
-        assertThat(ids("{\"filter\": {\"price\": {\"$lt\": 50}, \"$not\": {\"text\": {\"$match\": " + match + "}}}}")).containsExactlyInAnyOrderElementsOf(expected);
+        assertThat(ids("{\"query\":{\"bool\":{\"filter\":{\"range\":{\"price\":{\"lt\":50}}},\"must_not\":" + match + "}}}")).containsExactlyInAnyOrderElementsOf(expected);
         assertCounted(before, 1, expected.size(), expected.size());
     }
 
@@ -182,7 +182,7 @@ public class JsonQueryMetricsTest extends SegmentsOfSSTablesTester
             long queries = tableTotal("TotalQueriesCompleted");
             long returned = tableTotal("TotalRowsReturned");
             long fetched = tableTotal("TotalRowsFetched");
-            assertThat(executeNet("SELECT id FROM %s WHERE expr(" + index + ", '" + expression + "') ORDER BY v ANN OF [1, 1] LIMIT 5").all()).hasSize(5);
+            assertThat(executeSearch("SELECT id FROM %s WHERE expr(" + index + ", '" + expression + "') ORDER BY v ANN OF [1, 1] LIMIT 5")).hasSize(5);
             assertCounted(before, 0, 0, 0);
             assertThat(tableTotal("TotalQueriesCompleted") - queries).as(expression).isEqualTo(1);
             assertThat(tableTotal("TotalRowsReturned") - returned).as(expression).isEqualTo(5);

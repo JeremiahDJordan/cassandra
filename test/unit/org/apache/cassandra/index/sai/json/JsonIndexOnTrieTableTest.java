@@ -311,7 +311,7 @@ public class JsonIndexOnTrieTableTest extends JsonIndexTester
                     if (row.has("doc") && row.getString("doc").contains(title))
                         expected.add(row.getString("id") + (hasClusterings ? row.getInt("c") : ""));
                 });
-                execute("SELECT " + columns + " FROM %s" + (hasClusterings ? partition + " AND " : " WHERE ") + "expr(" + index + ", '{\"filter\":{\"title\":{\"$match\":\"" + title + "\"}}}')")
+                executeSearch("SELECT " + columns + " FROM %s" + (hasClusterings ? partition + " AND " : " WHERE ") + "expr(" + index + ", '{\"filter\":{\"title\":{\"$match\":\"" + title + "\"}}}')")
                     .forEach(row -> actual.add(row.getString("id") + (hasClusterings ? row.getInt("c") : "")));
             }
             Collections.sort(expected);

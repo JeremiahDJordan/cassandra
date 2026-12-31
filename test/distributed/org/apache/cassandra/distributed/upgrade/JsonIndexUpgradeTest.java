@@ -203,7 +203,7 @@ public class JsonIndexUpgradeTest extends UpgradeTestBase
         await().atMost(60, TimeUnit.SECONDS).ignoreExceptions()
                .untilAsserted(() -> assertRows(search(cluster, coordinator, "{\"sort\": {\"price\": 1}}", consistency), row("k3"), row("k2"), row("k1")));
         assertThat(ids(search(cluster, coordinator, "{\"filter\": {\"price\": {\"$lte\": 2}}}", consistency))).containsExactlyInAnyOrder("k3", "k2");
-        assertThat(ids(search(cluster, coordinator, "{\"sort\": {\"title\": \"red shoe\"}}", consistency))).containsExactlyInAnyOrder("k1", "k2", "k3");
+        assertThat(ids(search(cluster, coordinator, "{\"query\":{\"match\":{\"title\":\"red shoe\"}}}", consistency))).containsExactlyInAnyOrder("k1", "k2", "k3");
     }
 
     private static void assertFound(UpgradeableCluster cluster, int coordinator, ConsistencyLevel consistency)
@@ -212,7 +212,7 @@ public class JsonIndexUpgradeTest extends UpgradeTestBase
                .untilAsserted(() -> assertRows(search(cluster, coordinator, "{\"sort\": {\"price\": 1}}", consistency), row("k5"), row("k3"), row("k2"), row("k1"), row("k4")));
         assertThat(ids(search(cluster, coordinator, "{\"filter\": {\"price\": {\"$lte\": 2}}}", consistency))).containsExactlyInAnyOrder("k5", "k3", "k2");
         assertThat(ids(search(cluster, coordinator, "{\"filter\": {\"price\": 4}}", consistency))).containsExactly("k4");
-        assertThat(ids(search(cluster, coordinator, "{\"sort\": {\"title\": \"red shoe\"}}", consistency))).containsExactlyInAnyOrder("k1", "k2", "k3", "k5");
-        assertThat(ids(search(cluster, coordinator, "{\"sort\": {\"title\": \"coat\"}}", consistency))).containsExactlyInAnyOrder("k4", "k5");
+        assertThat(ids(search(cluster, coordinator, "{\"query\":{\"match\":{\"title\":\"red shoe\"}}}", consistency))).containsExactlyInAnyOrder("k1", "k2", "k3", "k5");
+        assertThat(ids(search(cluster, coordinator, "{\"query\":{\"match\":{\"title\":\"coat\"}}}", consistency))).containsExactlyInAnyOrder("k4", "k5");
     }
 }

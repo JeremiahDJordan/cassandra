@@ -115,7 +115,7 @@ abstract class SegmentsOfSSTablesTester extends JsonSAITester
      */
     protected String filter()
     {
-        return "{\"kind\": {\"$in\": [1, 3]}}";
+        return "{\"terms\":{\"kind\":[1,3]}}";
     }
 
     protected void createTableWithSegments(int sstables)
@@ -150,7 +150,12 @@ abstract class SegmentsOfSSTablesTester extends JsonSAITester
      */
     protected List<String> sorted()
     {
-        return ids("{\"filter\": " + filter() + ", \"sort\": {\"price\": 1}}");
+        return ids(sortedExpression());
+    }
+
+    protected String sortedExpression()
+    {
+        return "{\"query\":{\"bool\":{\"filter\":" + filter() + "}},\"sort\":{\"price\":\"asc\"}}";
     }
 
     protected static List<String> expected()

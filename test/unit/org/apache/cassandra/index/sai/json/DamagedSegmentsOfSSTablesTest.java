@@ -143,7 +143,7 @@ public class DamagedSegmentsOfSSTablesTest extends SegmentsOfSSTablesTester
     protected String filter()
     {
         if (mode == Mode.TEXT || mode == Mode.READ_TEXT)
-            return "{\"text\": {\"$match\": {\"query\": \"kind3 kind1\", \"matchCriteria\": \"any\"}}}";
+            return "{\"match\":{\"text\":\"kind3 kind1\"}}";
         return super.filter();
     }
 
@@ -237,7 +237,7 @@ public class DamagedSegmentsOfSSTablesTest extends SegmentsOfSSTablesTester
     @Test
     public void testSearchesOfFilesThatEndTooEarly() throws Exception
     {
-        List<String> searches = List.of("{\"filter\": " + filter() + ", \"sort\": {\"price\": 1}}", "{\"filter\": {\"kind\": {\"$in\": [1, 3]}}}",
+        List<String> searches = List.of(sortedExpression(), "{\"filter\": {\"kind\": {\"$in\": [1, 3]}}}",
                                         "{\"filter\": {\"text\": {\"$gte\": \"a\"}}, \"sort\": {\"text\": 1}}");
         for (String file : damagedFiles())
         {
@@ -344,7 +344,7 @@ public class DamagedSegmentsOfSSTablesTest extends SegmentsOfSSTablesTester
         for (int i = 0; i < 2500; i++)
             execute("INSERT INTO %s (id, doc) VALUES (?, ?)", "k" + i, "{\"text\": \"shoe" + i % 40 + "\"}");
         flush();
-        String search = "{\"sort\": {\"$search\": {\"query\": \"sho\", \"path\": \"text\", \"prefix\": true}}}";
+        String search = "{\"query\":{\"match_bool_prefix\":{\"text\":\"sho\"}}}";
         File file = files("TextStarts.db").get(0);
         byte[] bytes = Files.readAllBytes(file.toPath());
         bytes[bytes.length / 2] ^= 1;

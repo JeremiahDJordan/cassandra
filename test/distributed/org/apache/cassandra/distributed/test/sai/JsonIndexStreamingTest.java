@@ -194,7 +194,7 @@ public class JsonIndexStreamingTest extends JsonIndexTestBase
                     {
                         RandomTenantTable.Query query = tenants.query();
                         List<Row> rows = new ArrayList<>();
-                        cluster.coordinator(node).executeWithPaging(String.format(query.cql(name + "_idx"), KEYSPACE + '.' + name), ConsistencyLevel.ONE, 1 + i)
+                        SortedJsonQueryTester.searchRows(cluster.get(node), String.format(query.cql(name + "_idx"), KEYSPACE + '.' + name), ConsistencyLevel.ONE, 1 + i)
                                .forEachRemaining(row -> rows.add(RandomTenantTable.row(row)));
                         JsonTableModel.assertSameRows(name + ", round " + round + ", node " + node + ", " + query, tenants.select(query), rows);
                     }
@@ -250,8 +250,8 @@ public class JsonIndexStreamingTest extends JsonIndexTestBase
 
     private static void assertRowsThroughIndex(String table)
     {
-        for (String filter : new String[]{ "{\"price\": {\"$lt\": 1000}}", "{\"title\": {\"$match\": \"shoes\"}}" })
-            assertThat(receiver.executeInternal(withKeyspace("SELECT id FROM %s." + table + " WHERE expr(" + table + "_doc, '{\"filter\": " + filter + "}')"))).as(filter).hasDimensions(ROWS, 1);
+        for (String filter : new String[]{ "{\"filter\":{\"price\":{\"$lt\":1000}}}", "{\"query\":{\"bool\":{\"filter\":{\"match\":{\"title\":\"shoes\"}}}}}" })
+            assertThat(receiver.executeInternal(withKeyspace("SELECT id FROM %s." + table + " WHERE expr(" + table + "_doc, '" + filter + "')"))).as(filter).hasDimensions(ROWS, 1);
     }
 
     private static Path file(String table, String name)

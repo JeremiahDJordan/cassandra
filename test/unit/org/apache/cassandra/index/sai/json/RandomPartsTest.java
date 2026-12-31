@@ -33,6 +33,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 
 import com.datastax.driver.core.exceptions.InvalidQueryException;
+import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.Directories;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.PartitionPosition;
@@ -420,7 +421,7 @@ public class RandomPartsTest extends JsonIndexTester
         }
         if (filter != null && !isRanked && limit == MAX_LIMIT)
         {
-            assertThat(execute("SELECT count(*) FROM " + parts + " WHERE " + where + "expr(" + index + ", ?)", expression).one().getLong("count")).as(search).isEqualTo(expected.size());
+            assertThat(executeSearch("SELECT count(*) FROM " + parts + " WHERE " + where + "expr(" + index + ", ?)", expression).one().getLong("count")).as(search).isEqualTo(expected.size());
             if (where.isEmpty() && sort == null)
                 countInRanges(search, expression, expected.size());
         }
@@ -432,7 +433,7 @@ public class RandomPartsTest extends JsonIndexTester
     private void countInRanges(String search, String expression, int expected)
     {
         ColumnFamilyStore table = getCurrentColumnFamilyStore();
-        PartitionRangeReadCommand command = (PartitionRangeReadCommand) parseReadCommand("SELECT count(*) FROM %s WHERE expr(" + index + ", '" + expression.replace("'", "''").replace("%", "%%") + "')");
+        PartitionRangeReadCommand command = (PartitionRangeReadCommand) searchCommand("SELECT count(*) FROM %s WHERE expr(" + index + ", '" + expression.replace("'", "''").replace("%", "%%") + "')");
         Token least = table.getPartitioner().getMinimumToken();
         Token middle = new Murmur3Partitioner.LongToken(random.nextLong());
         long all = 0;
@@ -468,7 +469,7 @@ public class RandomPartsTest extends JsonIndexTester
     private List<Integer> ids(String table, String index, String where, String expression, int limit, int pageSize) throws Throwable
     {
         List<Integer> ids = new ArrayList<>();
-        for (com.datastax.driver.core.Row row : executeNetWithPaging("SELECT id FROM " + table + " WHERE " + where + "expr(" + index + ", ?) LIMIT " + limit, pageSize, expression))
+        for (UntypedResultSet.Row row : searchRows("SELECT id FROM " + table + " WHERE " + where + "expr(" + index + ", ?) LIMIT " + limit, pageSize, expression))
             ids.add(row.getInt("id"));
         return ids;
     }
@@ -700,7 +701,7 @@ public class RandomPartsTest extends JsonIndexTester
         members += criteria;
         members += anyOf("", "", ", \"prefix\": true", ", \"fuzzy\": {\"maxEdits\": 1}");
         if (isSort)
-            members += anyOf("", ", \"type\": \"best_fields\"", ", \"type\": \"cross_fields\"", criteria.contains("all") ? "" : ", \"type\": \"most_fields\"");
+            members += anyOf("", ", \"type\": \"best_fields\"", ", \"type\": \"cross_fields\"", criteria.isEmpty() || criteria.contains("any") ? ", \"type\": \"most_fields\"" : "");
         return '{' + members + '}';
     }
 
@@ -746,7 +747,7 @@ public class RandomPartsTest extends JsonIndexTester
             case 4:
                 return of(anyOf(TEXTS, true), "{\"" + anyOf("$eq", "$ne", "$lt", "$gte") + "\": " + json(anyOf(word(), word() + ' ' + word())) + '}');
             case 5:
-                return of(anyOf(anyOf(TEXTS, true), "lt", "wf"), anyOf("{\"$like\": \"%" + anyOf("re", "x", "blue") + "%\"}", "{\"$like\": \"" + anyOf("r", "blu") + "%\"}", "{\"$regexp\": \".*" + word() + ".*\"}", "{\"$fuzzy\": \"rad\"}"));
+                return of(anyOf(anyOf(TEXTS, true), "lt", "wf.k"), anyOf("{\"$like\": \"%" + anyOf("re", "x", "blue") + "%\"}", "{\"$like\": \"" + anyOf("r", "blu") + "%\"}", "{\"$regexp\": \".*" + word() + ".*\"}", "{\"$fuzzy\": \"rad\"}"));
             case 6:
                 return of(anyOf(INT_LISTS, true), anyOf("{\"$size\": " + (1 + random.nextInt(3)) + '}', "{\"$all\": [" + number() + ", " + number() + "]}", "{\"$elemMatch\": {\"$gt\": " + number() + ", \"$lt\": 3}}", number(),
                                                   "{\"$ne\": " + number() + '}', "{\"$gt\": " + number() + '}', "{\"$nin\": [" + number() + "]}"));
@@ -755,7 +756,9 @@ public class RandomPartsTest extends JsonIndexTester
             case 8:
                 return of(anyOf(OBJECTS, true), anyOf(map(), "{\"$ne\": " + map() + '}', "{\"$in\": [" + map() + ", " + map() + "]}").replace('\'', '"'));
             case 13:
-                return of(anyPath(), anyOf("null", "{\"$ne\": null}", "{\"$in\": [null, 1]}", "{\"$nin\": [null, \"red\"]}"));
+                String nullable = anyPath();
+                String value = OTHERS.containsKey(nullable) ? OTHERS.get(nullable)[1][0] : anyOf("1", "\"red\"");
+                return of(nullable, anyOf("null", "{\"$ne\": null}", "{\"$" + isNot + "in\": [null, " + value + "]}"));
             case 14:
             case 15:
             case 16:

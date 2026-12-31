@@ -164,7 +164,7 @@ public class JsonPartitionsDistributedTest extends SortedJsonQueryTester
     private List<Row> search(int coordinator, Collection<String> ids, TextModel.Search search, ConsistencyLevel consistency)
     {
         List<Row> rows = new ArrayList<>();
-        for (Object[] row : cluster.get(coordinator).coordinator().execute(query(ids, "{\"sort\": " + search.sort() + '}') + " LIMIT 1000", consistency))
+        for (Object[] row : SortedJsonQueryTester.searchRows(cluster.get(coordinator), query(ids, "{\"sort\": " + search.sort() + '}') + " LIMIT 1000", consistency))
             rows.add(new Row((String) row[0], (String) row[1], (String) row[2]));
         return rows;
     }
@@ -221,7 +221,7 @@ public class JsonPartitionsDistributedTest extends SortedJsonQueryTester
         createTextTable(indexClass());
         for (String id : ids("k", 40))
             insert(ConsistencyLevel.ALL, id, "{\"price\": 1, \"title\": \"red\"}");
-        String[] expressions = { BY_PRICE, "{\"filter\": {\"price\": 1}}", "{\"sort\": {\"title\": \"red\"}}" };
+        String[] expressions = { BY_PRICE, "{\"filter\": {\"price\": 1}}", "{\"query\":{\"match\":{\"title\":\"red\"}}}" };
         for (int i = 0; i < 40; i++)
         {
             String id = "k" + i;
@@ -270,7 +270,7 @@ public class JsonPartitionsDistributedTest extends SortedJsonQueryTester
                 cluster.get(node).coordinator().execute("DELETE FROM " + table + " WHERE id = ?", ConsistencyLevel.ALL, id);
             for (Verb verb : new Verb[]{ Verb.JSON_SEARCH_RSP, Verb.JSON_STATISTICS_RSP })
             {
-                String query = query(List.of(id), verb == Verb.JSON_SEARCH_RSP ? BY_PRICE : "{\"sort\": {\"title\": \"red\"}}") + " LIMIT 10";
+                String query = query(List.of(id), verb == Verb.JSON_SEARCH_RSP ? BY_PRICE : "{\"query\":{\"match\":{\"title\":\"red\"}}}") + " LIMIT 10";
                 int rows = cluster.get(node).coordinator().execute(query, ConsistencyLevel.ONE).length;
                 assertThat(rows).isEqualTo(id.equals("k") ? 1 : 0);
 
@@ -356,7 +356,7 @@ public class JsonPartitionsDistributedTest extends SortedJsonQueryTester
                     int pageSize = PAGE_SIZES[random.nextInt(PAGE_SIZES.length)];
                     ConsistencyLevel consistency = random.nextBoolean() ? ConsistencyLevel.QUORUM : ConsistencyLevel.ALL;
                     List<Row> rows = new ArrayList<>();
-                    cluster.get(coordinator).coordinator().executeWithPaging(String.format(query.cql(name + "_idx"), KEYSPACE + '.' + name), consistency, pageSize)
+                    SortedJsonQueryTester.searchRows(cluster.get(coordinator), String.format(query.cql(name + "_idx"), KEYSPACE + '.' + name), consistency, pageSize)
                            .forEachRemaining(row -> rows.add(RandomTenantTable.row(row)));
                     JsonTableModel.assertSameRows("seed " + seed + ", round " + round + ", node " + coordinator + ", " + consistency + ", pages of " + pageSize + ", " + query,
                                                   tenants.select(query), rows);
@@ -812,7 +812,7 @@ public class JsonPartitionsDistributedTest extends SortedJsonQueryTester
         for (int i = 0; i < ids.size(); i++)
             insert(ConsistencyLevel.ALL, ids.get(i), "{\"title\": \"zorb" + (char) ('a' + i % 26) + (char) ('a' + i / 26 % 26) + "\"}");
         TextModel.Search search = new TextModel.Search("zorb", Map.of("title", 1.0), false, 0, 0, true, 5);
-        String expression = "{\"sort\": " + search.sort() + '}';
+        String expression = "{\"query\":{\"match_bool_prefix\":{\"title\":{\"query\":\"zorb\",\"max_expansions\":5}}}}";
 
         // rows on one replica, which isn't the one that counts them
         int knowing = 5;

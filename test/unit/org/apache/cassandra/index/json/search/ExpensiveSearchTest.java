@@ -80,7 +80,8 @@ public class ExpensiveSearchTest extends JsonCQLTester
 
     private void assertRefused(String expression, String restriction, String kinds, String text)
     {
-        String select = String.format("SELECT id FROM %s.%s WHERE %sexpr(%s, '%s') LIMIT 10", KEYSPACE, currentTable(), restriction, index, expression);
+        String where = expression.startsWith("{") ? "expr(" + index + ", '" + expression + "')" : expression;
+        String select = String.format("SELECT id FROM %s.%s WHERE %s%s", KEYSPACE, currentTable(), restriction, where.contains(" LIMIT ") ? where : where + " LIMIT 10");
         String start = "The search on index " + index + " is too expensive.";
         AllRequestsMetrics metrics = ClientRequestsMetricsProvider.instance.metrics(KEYSPACE).allRequestsMetrics;
         try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT, LIMIT))
@@ -101,36 +102,54 @@ public class ExpensiveSearchTest extends JsonCQLTester
         assertThat(QueryProcessor.process(select, ConsistencyLevel.ONE).size()).isLessThanOrEqualTo(1);
     }
 
+    private void assertInternalRefused(String expression, String kinds, String text)
+    {
+        try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT, LIMIT))
+        {
+            ScanningJsonIndex.steps = 2 * LIMIT;
+            String start = "The search on index " + index + " is too expensive.";
+            assertThatThrownBy(() -> executeSearch("SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 10", expression))
+            .isInstanceOfSatisfying(ExpensiveSearch.class, refused -> {
+                assertThat(refused.getMessage()).isEqualTo(start + ' ' + text);
+                assertThat(refused.getRedactedMessage()).isEqualTo(start + " Possible causes: " + kinds);
+            });
+        }
+        finally
+        {
+            ScanningJsonIndex.steps = 0;
+        }
+    }
+
     @Test
     public void testPatternsOfTheFilter()
     {
         createTableWithIndex();
-        String like = "The $like '%s' at '%s' may have to be compared with too many strings. Give it more letters in a row, best at its beginning";
+        String like = "The pattern '%s' at '%s' may have to be compared with too many strings. Give it more letters in a row, best at its beginning";
         String negated = "To know that a document doesn't match the %s '%s' at '%s', it has to be read";
         String option = ". To have '%s' in the pattern_paths of the index helps";
-        assertRefused("{\"filter\": {\"sku\": {\"$like\": \"%4410%\"}}}", "$like", String.format(like, "%4410%", "sku") + String.format(option, "sku") + CONDITION);
-        assertRefused("{\"filter\": {\"tenant\": 1, \"$or\": [{\"$not\": {\"sku\": {\"$like\": \"%4410%\"}}}, {\"tenant\": 2}]}}", "$like", String.format(negated, "$like", "%4410%", "sku") + CONDITION);
-        assertRefused("{\"filter\": {\"code\": {\"$like\": \"%4410%\"}}}", "$like", String.format(like, "%4410%", "code") + CONDITION);
-        assertRefused("{\"filter\": {\"sku\": {\"$like\": \"4%\"}}}", "$like", String.format(like, "4%", "sku") + CONDITION);
-        assertRefused("{\"filter\": {\"sku\": {\"$like\": \"%44%\"}}}", "$like", String.format(like, "%44%", "sku") + CONDITION);
-        String fuzzy = "The $fuzzy 'shoos' at '%s' may have to be compared with too many strings. Allow fewer edits, or give it a longer prefixLength";
-        assertRefused("{\"filter\": {\"sku\": {\"$fuzzy\": \"shoos\"}}}", "$fuzzy", String.format(fuzzy, "sku") + CONDITION);
-        assertRefused("{\"filter\": {\"code\": {\"$fuzzy\": \"shoos\"}}}", "$fuzzy", String.format(fuzzy, "code") + CONDITION);
-        assertRefused("{\"filter\": {\"$not\": {\"code\": {\"$fuzzy\": {\"value\": \"shoos\", \"exactEdits\": true}}}}}", "$fuzzy", String.format(negated, "$fuzzy", "shoos", "code") + CONDITION);
-        String regexp = "The $regexp '%s' at '%s' may have to be compared with too many strings. Give it more letters in a row, best at its beginning";
-        assertRefused("{\"filter\": {\"sku\": {\"$regexp\": \".*4410.*\"}}}", "$regexp", String.format(regexp, ".*4410.*", "sku") + String.format(option, "sku") + CONDITION);
-        assertRefused("{\"filter\": {\"$not\": {\"sku\": {\"$regexp\": \".*4410.*\"}}}}", "$regexp", String.format(negated, "$regexp", ".*4410.*", "sku") + CONDITION);
+        assertRefused("doc.sku LIKE '%4410%'", "a pattern", String.format(like, "%4410%", "sku") + String.format(option, "sku") + CONDITION);
+        assertRefused("doc.tenant = 1 AND (NOT (doc.sku LIKE '%4410%') OR doc.tenant = 2)", "a pattern", String.format(negated, "pattern", "%4410%", "sku") + CONDITION);
+        assertRefused("doc.code LIKE '%4410%'", "a pattern", String.format(like, "%4410%", "code") + CONDITION);
+        assertRefused("doc.sku LIKE '4%'", "a pattern", String.format(like, "4%", "sku") + CONDITION);
+        assertRefused("doc.sku LIKE '%44%'", "a pattern", String.format(like, "%44%", "sku") + CONDITION);
+        String fuzzy = "The fuzzy text 'shoos' at '%s' may have to be compared with too many strings. Allow fewer edits";
+        assertRefused("doc.sku FUZZY 'shoos'", "a fuzzy text", String.format(fuzzy, "sku") + CONDITION);
+        assertRefused("doc.code FUZZY 'shoos'", "a fuzzy text", String.format(fuzzy, "code") + CONDITION);
+        assertRefused("NOT (doc.code FUZZY 'shoos'~1)", "a fuzzy text", String.format(negated, "fuzzy text", "shoos", "code") + CONDITION);
+        String regexp = "The regular expression '%s' at '%s' may have to be compared with too many strings. Give it more letters in a row, best at its beginning";
+        assertRefused("doc.sku REGEX '.*4410.*'", "a regular expression", String.format(regexp, ".*4410.*", "sku") + String.format(option, "sku") + CONDITION);
+        assertRefused("NOT (doc.sku REGEX '.*4410.*')", "a regular expression", String.format(negated, "regular expression", ".*4410.*", "sku") + CONDITION);
         // the beginning of a long value
-        assertRefused("{\"filter\": {\"code\": {\"$like\": \"" + "x".repeat(900) + "%\"}}}", "$like", String.format(like, "x".repeat(200) + "...", "code") + CONDITION);
+        assertRefused("doc.code LIKE '" + "x".repeat(900) + "%'", "a pattern", String.format(like, "x".repeat(200) + "...", "code") + CONDITION);
     }
 
     @Test
     public void testRangeOfElements()
     {
         createTableWithIndex();
-        String text = "The arrays with an element in the range of the $elemMatch at 'code' may be too many. Make the range narrower" + CONDITION;
-        assertRefused("{\"filter\": {\"code\": {\"$elemMatch\": {\"$gt\": 1}}}}", "$elemMatch", text);
-        assertRefused("{\"filter\": {\"$not\": {\"code\": {\"$elemMatch\": {\"$gt\": 1}}}}}", "$elemMatch", text);
+        String text = "The arrays with an element in the range at 'code' may be too many. Make the range narrower" + CONDITION;
+        assertRefused("doc.code CONTAINS > 1", "a range of elements", text);
+        assertRefused("NOT (doc.code CONTAINS > 1)", "a range of elements", text);
     }
 
     /**
@@ -140,10 +159,10 @@ public class ExpensiveSearchTest extends JsonCQLTester
     public void testOrderByAPath()
     {
         createTableWithIndex();
-        assertRefused("{\"filter\": {\"tenant\": 2}, \"sort\": {\"address.city\": -1}}", "order by a path",
+        assertRefused("doc.tenant = 2 ORDER BY doc.address.city DESC", "order by a path",
                       "The order by 'address.city' may go through many rows that the filter leaves out" + CONDITION);
-        assertRefused("{\"filter\": {\"code\": {\"$like\": \"%4410%\"}}, \"sort\": {\"price\": 1}}", "$like, order by a path",
-                      "The $like '%4410%' at 'code' may have to be compared with too many strings. Give it more letters in a row, best at its beginning. " +
+        assertRefused("doc.code LIKE '%4410%' ORDER BY doc.price", "a pattern, order by a path",
+                      "The pattern '%4410%' at 'code' may have to be compared with too many strings. Give it more letters in a row, best at its beginning. " +
                       "The order by 'price' may go through many rows that the filter leaves out" + CONDITION);
         assertRefused("{\"sort\": {\"price\": 1}}", "", CONDITION.substring(2));
     }
@@ -152,17 +171,17 @@ public class ExpensiveSearchTest extends JsonCQLTester
     public void testWordsOfTheFilter()
     {
         createTableWithIndex();
-        assertRefused("{\"filter\": {\"title, brand\": {\"$match\": {\"query\": \"red sho\", \"prefix\": true}}}}", "the start of a word",
-                      "The words that begin with 'sho' at 'title, brand' may be too many. Give more letters" + CONDITION);
-        assertRefused("{\"filter\": {\"title\": {\"$match\": {\"like\": \"%hoe%\"}}}}", "a pattern of a word",
+        assertRefused("{\"query\":{\"bool\":{\"filter\":{\"multi_match\":{\"query\":\"red sho\",\"fields\":[\"title\",\"brand\"],\"type\":\"best_fields_per_word\",\"prefix\":true}}}}}", "the start of a word",
+                      "The words that begin with 'sho' at 'title,brand' may be too many. Give more letters" + CONDITION);
+        assertRefused("doc.title TOKEN_LIKE '%hoe%'", "a pattern of a word",
                       "The words like '%hoe%' at 'title' may be too many. Give more letters, best at the beginning" + CONDITION);
-        assertRefused("{\"filter\": {\"title, attr.color\": {\"$match\": {\"like\": \"%\"}}}}", "any word", "The rows with a word at 'title, attr.color' may be too many" + CONDITION);
-        assertRefused("{\"sort\": {\"$search\": {\"query\": \"red\", \"path\": [\"attr.color\", \"attr.a&.b\"]}}}", "frequent words",
+        assertInternalRefused("{\"filter\": {\"title, attr.color\": {\"$match\": {\"like\": \"%\"}}}}", "any word", "The rows with a word at 'title, attr.color' may be too many" + CONDITION);
+        assertRefused("expr(" + index + ", '{}') ORDER BY (doc.attr.color, doc.attr.\"a.b\") BM25 OF 'red'", "frequent words",
                       "The search for 'red' at 'attr.color, attr.a&.b' may find too many rows. Add a rarer word.");
-        assertRefused("{\"filter\": {\"title\": {\"$match\": {\"like\": \"%\"}}}}", "any word", "The rows with a word at 'title' may be too many" + CONDITION);
-        assertRefused("{\"filter\": {\"title\": {\"$match\": {\"query\": \"shoos\", \"fuzzy\": {}}}}}", "a fuzzy word",
-                      "The words near to 'shoos' at 'title' may be too many. Allow fewer edits, or give a longer prefixLength" + CONDITION);
-        assertRefused("{\"filter\": {\"title\": {\"$match\": \"shoes red\"}}}", "frequent words", "The search for 'red', 'shoes' at 'title' may find too many rows. Add a rarer word" + CONDITION);
+        assertRefused("doc.title TOKEN_LIKE '%'", "any word", "The rows with a word at 'title' may be too many" + CONDITION);
+        assertRefused("{\"query\":{\"bool\":{\"filter\":{\"match\":{\"title\":{\"query\":\"shoos\",\"fuzziness\":1}}}}}}", "a fuzzy word",
+                      "The words near to 'shoos' at 'title' may be too many. Allow fewer edits, or give a longer prefix_length" + CONDITION);
+        assertRefused("doc.title : 'shoes red'", "frequent words", "The search for 'red', 'shoes' at 'title' may find too many rows. Add a rarer word" + CONDITION);
         assertRefused("{\"filter\": {\"tenant\": 1}}", "", "Another condition in the filter helps as well.");
     }
 
@@ -200,9 +219,9 @@ public class ExpensiveSearchTest extends JsonCQLTester
     public void testWordsOfTheSort()
     {
         createTableWithIndex();
-        String sort = "{\"filter\": {\"sku\": {\"$like\": \"%4410%\"}}, \"sort\": {\"$search\": {\"path\": {\"brand\": 1, \"title\": 2}, ";
-        assertRefused(sort + "\"query\": \"red sho\", \"prefix\": true}}}", "the start of a word", "The words that begin with 'sho' at 'brand, title' may be too many. Give more letters.");
-        assertRefused(sort + "\"query\": \"shoos\", \"fuzzy\": {}}}}", "a fuzzy word", "The words near to 'shoos' at 'brand, title' may be too many. Allow fewer edits, or give a longer prefixLength.");
-        assertRefused(sort + "\"query\": \"a1 b1 c1 d1\"}}}", "frequent words", "The search for 'a1', 'b1', 'c1' and other words at 'brand, title' may find too many rows. Add a rarer word.");
+        String sort = "doc.sku LIKE '%4410%' ORDER BY (doc.brand, doc.title^2) BM25 OF ";
+        assertRefused(sort + "'red sho' LIMIT 10 WITH bm25_options = {'prefix': 'true'}", "the start of a word", "The words that begin with 'sho' at 'brand, title' may be too many. Give more letters.");
+        assertRefused(sort + "'shoos' LIMIT 10 WITH bm25_options = {'fuzziness': 'AUTO'}", "a fuzzy word", "The words near to 'shoos' at 'brand, title' may be too many. Allow fewer edits, or give a longer prefix_length.");
+        assertRefused(sort + "'a1 b1 c1 d1'", "frequent words", "The search for 'a1', 'b1', 'c1' and other words at 'brand, title' may find too many rows. Add a rarer word.");
     }
 }

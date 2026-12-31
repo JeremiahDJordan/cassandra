@@ -63,6 +63,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public class JsonCountTest extends JsonSAITester
 {
+    private static final String RED_FILTER = "{\"query\":{\"bool\":{\"filter\":{\"match\":{\"title\":\"red\"}}}}}";
     private static final String RED = "{\"title\": {\"$match\": \"red\"}}";
     private static final String PREFIX = "{\"title\": {\"$match\": {\"query\": \"re\", \"prefix\": true}}}";
     private static final String WORD_PATTERN = "{\"title\": {\"$match\": {\"like\": \"r%d\"}}}";
@@ -119,7 +120,7 @@ public class JsonCountTest extends JsonSAITester
 
     private long count(String filter)
     {
-        return executeInternal("SELECT count(*) FROM %s WHERE expr(" + index + ", ?)", "{\"filter\": " + filter + '}').one().getLong("count");
+        return executeLocalSearch("SELECT count(*) FROM %s WHERE expr(" + index + ", ?)", "{\"filter\": " + filter + '}').one().getLong("count");
     }
 
     private void assertCount(String filter, long expected, int reads)
@@ -454,7 +455,7 @@ public class JsonCountTest extends JsonSAITester
         create("standard");
         write("a", 10, "{\"title\":\"red\"}");
         var count = sessionNet().prepare(formatQuery("SELECT count(*) FROM %s WHERE expr(" + index + ", ?)"))
-                                .bind("{\"filter\":" + RED + '}');
+                                .bind(RED_FILTER);
         assertThat(sessionNet().execute(count).one().getLong(0)).isOne();
         assertThat(metric("CountedFromLists")).isOne();
 
@@ -472,7 +473,7 @@ public class JsonCountTest extends JsonSAITester
         write("a", 10, "{\"title\": \"red\"}");
         flush();
         String query = "SELECT count(*) AS matches FROM %s WHERE expr(" + index + ", ?)";
-        String expression = "{\"filter\": " + RED + '}';
+        String expression = RED_FILTER;
         assertRows(executeWithCoordinator(query, expression), row(1L));
         assertRows(QueryProcessor.execute(formatQuery(query), ConsistencyLevel.LOCAL_ONE, expression), row(1L));
         assertThat(metric("CountedFromLists")).isEqualTo(2);
@@ -530,7 +531,7 @@ public class JsonCountTest extends JsonSAITester
     {
         create("standard");
         write("a", 10, "{\"title\": \"red\"}");
-        String from = " FROM %s WHERE expr(" + index + ", '{\"filter\": " + RED + "}')";
+        String from = " FROM %s WHERE expr(" + index + ", '" + RED_FILTER + "')";
         assertRows(executeInternal("SELECT count(1)" + from), row(1L));
         assertThat(metric("CountedFromLists")).isOne();
         settings.set(ENABLE_NODELOCAL_QUERIES, true);

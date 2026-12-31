@@ -293,8 +293,9 @@ public class RowIndexTest extends JsonIndexTester
             assertRows(search("{\"filter\": {\"$not\": {\"j\": {\"$elemMatch\": {\"$gte\": \"2021-01-01\", \"$lt\": 1700000000000}}}, \"i\": {\"$lt\": 0}}}"), row("1"));
         });
         for (String filter : new String[]{ "'u': 'no uuid'", "'n': '123e4567-e89b-42d3-a456-426614174000'", "'n': {'$uuid': '123e4567-e89b-42d3-a456-426614174000'}", "'e': 'example.com'", "'y': {'$lt': 'no date'}", "'w': 'now'", "'x': 'cafe'", "'x': '0x\u20ac0'", "'u': {'$in': ['123e4567-e89b-12d3-a456-426614174000', 'other']}",
-                                           "'y': 5", "'m': {'$gt': 5}", "'e': 1.5", "'u': 1", "'y': true", "'r': 5", "'y': '123e4567-e89b-12d3-a456-426614174000'", "'j': {'$elemMatch': {'$gt': 'no date'}}" })
+                                           "'y': 5", "'m': {'$gt': 5}", "'e': 1.5", "'u': 1", "'y': true", "'r': 5", "'y': '123e4567-e89b-12d3-a456-426614174000'" })
             assertInvalidMessage("Not a value of the type", "SELECT id FROM %s WHERE expr(" + index + ", ?)", "{\"filter\": {" + filter.replace('\'', '"') + "}}");
+        assertInvalidMessage("Not a value of the type", "SELECT id FROM %s WHERE expr(" + index + ", ?)", "{\"query\":{\"range\":{\"j\":{\"gt\":\"no date\"}}}}");
     }
 
     /**
@@ -445,12 +446,12 @@ public class RowIndexTest extends JsonIndexTester
         for (String[] column : new String[][]{ { "e", "inet" }, { "y", "date" }, { "m", "time" }, { "u", "uuid" }, { "i", "int" }, { "l", "date" }, { "l.0", "date" },
                                                { "p", "tuple<date, inet>" }, { "p.1", "inet" }, { "a", "map<text, date>" }, { "a.x", "date" }, { "b", "frozen<list<text>>" } })
         {
-            for (String operator : new String[]{ "{\"$like\": \"1%\"}", "{\"$fuzzy\": \"1\"}", "{\"$regexp\": \"1.*\"}" })
+            for (String operator : new String[]{ "\"wildcard\":{\"%s\":\"1*\"}", "\"fuzzy\":{\"%s\":\"1\"}", "\"regexp\":{\"%s\":\"1.*\"}" })
             {
-                String condition = "{\"" + column[0] + "\": " + operator + "}";
-                for (String filter : new String[]{ condition, "{\"$not\": " + condition + "}" })
+                String condition = "{" + String.format(operator, column[0]) + "}";
+                for (String group : List.of("filter", "must_not"))
                     assertInvalidMessage("The operator needs a text, not a value of the type " + column[1] + ". Use an equality or a range",
-                                         "SELECT id FROM %s WHERE expr(" + index + ", ?)", "{\"filter\": " + filter + "}");
+                                         "SELECT id FROM %s WHERE expr(" + index + ", ?)", "{\"query\":{\"bool\":{\"" + group + "\":" + condition + "}}}");
             }
         }
         execute("INSERT INTO %s (id, x, t, k, o) VALUES (1, 0xcafe, 'text', {'text'}, (5, 'text'))");
@@ -845,11 +846,11 @@ public class RowIndexTest extends JsonIndexTester
             for (int pageSize : PAGE_SIZES)
             {
                 String select = "SELECT \"_id\" FROM %s WHERE expr(" + index + ", '";
-                assertThat(executeNetWithPaging(select + "{\"filter\": {\"title\": {\"$match\": \"red\"}}}')", pageSize).all()).hasSize(10);
+                assertThat(executeNetWithPaging(select + "{\"query\":{\"bool\":{\"filter\":{\"match\":{\"title\":\"red\"}}}}}')", pageSize).all()).hasSize(10);
                 assertThat(executeNetWithPaging(select + "{\"sort\": {\"votes\": 1}}') LIMIT 20", pageSize).all()).extracting(row -> row.getInt(0)).startsWith(19, 18, 17).hasSize(20);
                 assertThat(executeNetWithPaging(select + "{\"filter\": {\"_id\": {\"$nin\": [1, 2]}}}')", pageSize).all()).hasSize(18);
             }
-            assertThat(execute("SELECT score() AS s FROM %s WHERE expr(" + index + ", '{\"sort\": {\"title\": \"red\"}}') LIMIT 1").one().getFloat("s")).isPositive();
+            assertThat(execute("SELECT score() AS s FROM %s WHERE expr(" + index + ", '{\"query\":{\"match\":{\"title\":\"red\"}}}') LIMIT 1").one().getFloat("s")).isPositive();
         });
     }
 
@@ -1057,7 +1058,7 @@ public class RowIndexTest extends JsonIndexTester
                 String second = column + (column.equals("l") || column.equals("t") ? ".1" : ".y");
                 String isMissing = "{\"filter\": {\"" + second + "\": " + (column.equals("t") ? "null" : "{\"$exists\": false}") + "}";
                 assertRows(search(isMissing + "}"), row(1));
-                assertRows(execute("SELECT count(*) FROM %s WHERE expr(" + index + ", ?)", isMissing + "}"), row(1L));
+                assertRows(executeLocalSearch("SELECT count(*) FROM %s WHERE expr(" + index + ", ?)", isMissing + "}"), row(1L));
                 assertRows(search(isMissing + ", \"sort\": {\"" + second + "\": 1}}"), row(1));
                 assertRows(search("{\"sort\": {\"" + second + "\": 1}}"), row(1), row(2));
                 assertRows(search("{\"sort\": {\"" + second + "\": -1}}"), row(2), row(1));
@@ -1272,7 +1273,7 @@ public class RowIndexTest extends JsonIndexTester
                 rows[i] = row(expected[i]);
             String filter = "{\"filter\": " + (isNegated ? "{\"$not\": " + phrase + '}' : phrase) + '}';
             assertRowsIgnoringOrder(search(filter), rows);
-            assertRows(execute("SELECT count(*) FROM %s WHERE expr(" + index + ", ?)", filter), row((long) expected.length));
+            assertRows(executeLocalSearch("SELECT count(*) FROM %s WHERE expr(" + index + ", ?)", filter), row((long) expected.length));
         }
     }
 
@@ -1284,7 +1285,7 @@ public class RowIndexTest extends JsonIndexTester
     private void assertCount(long expected, boolean isFromLists, String filter) throws Throwable
     {
         long before = countedFromLists();
-        assertRows(execute("SELECT count(*) FROM %s WHERE expr(" + index + ", ?)", "{\"filter\": " + filter + '}'), row(expected));
+        assertRows(executeLocalSearch("SELECT count(*) FROM %s WHERE expr(" + index + ", ?)", "{\"filter\": " + filter + '}'), row(expected));
         assertThat(countedFromLists() - before).as(filter).isEqualTo(isFromLists ? 1 : 0);
     }
 
@@ -1441,7 +1442,7 @@ public class RowIndexTest extends JsonIndexTester
                 for (Range<PartitionPosition> range : List.of(Range.makeRowRange(least, middle), Range.makeRowRange(middle, least)))
                 {
                     String expression = "{\"filter\": " + filter + '}';
-                    int expected = execute("SELECT id FROM %s WHERE token(id) " + (range.right.isMinimum() ? ">" : "<=") + " token(7) AND expr(" + index + ", ?)", expression).size();
+                    int expected = executeLocalSearch("SELECT id FROM %s WHERE token(id) " + (range.right.isMinimum() ? ">" : "<=") + " token(7) AND expr(" + index + ", ?)", expression).size();
                     assertThat(expected).isPositive();
                     assertThat(countIn(range, expression)).as(filter + range).hasValue(expected);
                     all += expected;
@@ -1453,7 +1454,7 @@ public class RowIndexTest extends JsonIndexTester
 
     private long count(String filter)
     {
-        return execute("SELECT count(*) FROM %s WHERE expr(" + index + ", ?)", "{\"filter\": " + filter + '}').one().getLong("count");
+        return executeLocalSearch("SELECT count(*) FROM %s WHERE expr(" + index + ", ?)", "{\"filter\": " + filter + '}').one().getLong("count");
     }
 
     private void createRowsToCount(boolean isInMemory)
@@ -1739,7 +1740,7 @@ public class RowIndexTest extends JsonIndexTester
                         continue;
                     long read = rowsRead();
                     String both = '{' + frequent + ", " + filter + '}';
-                    assertThat(execute("SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 100", "{\"filter\": " + both + '}').size()).as(both).isEqualTo(10);
+                    assertThat(executeSearch("SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 100", "{\"filter\": " + both + '}').size()).as(both).isEqualTo(10);
                     // some in vain if the index doesn't know how many match
                     assertThat(rowsRead() - read).as(both).isLessThanOrEqualTo(50);
                 }
@@ -1815,7 +1816,7 @@ public class RowIndexTest extends JsonIndexTester
         beforeAndAfterFlush(() -> {
             long read = rowsRead();
             // a 20th and a 30th of the rows match one member of an alternative
-            assertThat(execute("SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 100", "{\"filter\": {\"$or\": [{\"a\": 1, \"b\": 2}, {\"c\": 3, \"d\": 4}]}}").size()).isEqualTo(22);
+            assertThat(executeSearch("SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 100", "{\"filter\": {\"$or\": [{\"a\": 1, \"b\": 2}, {\"c\": 3, \"d\": 4}]}}").size()).isEqualTo(22);
             assertThat(rowsRead() - read).isEqualTo(22);
         });
     }
@@ -1840,7 +1841,7 @@ public class RowIndexTest extends JsonIndexTester
                                               "\"s\": {\"$like\": \"%common%\"}", "\"b\": {\"$in\": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]}" })
             {
                 long read = rowsRead();
-                assertThat(execute("SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 10", "{\"filter\": {\"x\": 1, " + other + "}}").size()).as(other).isEqualTo(10);
+                assertThat(executeSearch("SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 10", "{\"filter\": {\"x\": 1, " + other + "}}").size()).as(other).isEqualTo(10);
                 assertThat(rowsRead() - read).as(other).isLessThanOrEqualTo(12);
             }
         });
@@ -1891,7 +1892,7 @@ public class RowIndexTest extends JsonIndexTester
                 for (String filter : new String[]{ "{\"b\": {\"$gte\": 1000}, \"a\": {\"$lt\": 1005}}", "{\"a\": {\"$lt\": 1005}, \"b\": {\"$gte\": 1000}}" })
                 {
                     long read = rowsRead();
-                    assertThat(execute("SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 100", "{\"filter\": " + filter + '}').size()).isEqualTo(5);
+                    assertThat(executeSearch("SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 100", "{\"filter\": " + filter + '}').size()).isEqualTo(5);
                     assertThat(rowsRead() - read).as("%d MiB: %s", mebibytes, filter).isLessThan(200);
                 }
             }
@@ -2082,7 +2083,7 @@ public class RowIndexTest extends JsonIndexTester
         flush();
         try (WithProperties ignored = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT, 80000))
         {
-            assertRows(execute("SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 3", "{\"filter\": {\"a\": {\"$lte\": 50000}}, \"sort\": {\"a\": -1}}"), row(50000), row(49999), row(49998));
+            assertRows(executeSearch("SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 3", "{\"filter\": {\"a\": {\"$lte\": 50000}}, \"sort\": {\"a\": -1}}"), row(50000), row(49999), row(49998));
         }
     }
 
@@ -2315,13 +2316,13 @@ public class RowIndexTest extends JsonIndexTester
         {
             String expression = "{\"filter\": {\"a\": 1}, \"sort\": " + sort + '}';
             long before = countedFromLists();
-            assertRows(execute("SELECT count(*) FROM %s WHERE expr(" + index + ", ?)", expression), row(10L));
+            assertRows(executeLocalSearch("SELECT count(*) FROM %s WHERE expr(" + index + ", ?)", expression), row(10L));
             assertThat(countedFromLists() - before).isOne();
-            assertRows(execute("SELECT max(b), count(b) FROM %s WHERE expr(" + index + ", ?)", expression), row(19, 8L));
+            assertRows(executeLocalSearch("SELECT max(b), count(b) FROM %s WHERE expr(" + index + ", ?)", expression), row(19, 8L));
             // the value of the first row
-            assertRows(execute("SELECT b, count(*) FROM %s WHERE expr(" + index + ", ?)", expression), row(sort.contains("-1") ? 19 : null, 10L));
+            assertRows(executeLocalSearch("SELECT b, count(*) FROM %s WHERE expr(" + index + ", ?)", expression), row(sort.contains("-1") ? 19 : null, 10L));
             // a user's own aggregate sees the order
-            assertRows(execute("SELECT " + first + "(b) FROM %s WHERE expr(" + index + ", ?)", expression), row(sort.contains("-1") ? 19 : 5));
+            assertRows(executeLocalSearch("SELECT " + first + "(b) FROM %s WHERE expr(" + index + ", ?)", expression), row(sort.contains("-1") ? 19 : 5));
         }
     }
 
@@ -2384,7 +2385,7 @@ public class RowIndexTest extends JsonIndexTester
 
     private OptionalLong countIn(Range<PartitionPosition> range, String expression)
     {
-        PartitionRangeReadCommand command = (PartitionRangeReadCommand) parseReadCommand("SELECT count(*) FROM %s WHERE expr(" + index + ", '" + expression + "')");
+        PartitionRangeReadCommand command = (PartitionRangeReadCommand) searchCommand("SELECT count(*) FROM %s WHERE expr(" + index + ", '" + expression + "')");
         return ((JsonIndex) getCurrentColumnFamilyStore().indexManager.getIndexByName(index)).countRanges(command, List.of(range), PageLimit.ofSteps(command));
     }
 
@@ -2396,7 +2397,7 @@ public class RowIndexTest extends JsonIndexTester
         String words = "\"query\": \"red fox blue\", \"minimumShouldMatch\": " + least;
         String filter = "{\"filter\": {\"" + paths + "\": {\"$match\": {" + words + "}}}}";
         assertRowsIgnoringOrder(search(filter), rows);
-        assertRows(execute("SELECT count(*) FROM %s WHERE expr(" + index + ", ?)", filter), row((long) ids.length));
+        assertRows(executeLocalSearch("SELECT count(*) FROM %s WHERE expr(" + index + ", ?)", filter), row((long) ids.length));
         assertRowsIgnoringOrder(search("{\"sort\": {\"$search\": {" + words + ", \"path\": [\"" + paths.replace(", ", "\", \"") + "\"]}}}"), rows);
     }
 
@@ -2811,7 +2812,7 @@ public class RowIndexTest extends JsonIndexTester
         }
         beforeAndAfterFlush(() -> {
             for (String sort : new String[]{ "\"m.x\": 1", "\"m.x\": -1", "\"a\": 1, \"m.x\": 1", "\"a\": -1, \"m.x\": {\"order\": \"desc\", \"missing\": \"_last\"}" })
-                assertThat(execute("SELECT id FROM %s WHERE expr(" + index + ", ?)", "{\"sort\": {" + sort + "}}").size()).as(sort).isEqualTo(rows);
+                assertThat(executeLocalSearch("SELECT id FROM %s WHERE expr(" + index + ", ?)", "{\"sort\": {" + sort + "}}").size()).as(sort).isEqualTo(rows);
         });
     }
 
@@ -3104,7 +3105,7 @@ public class RowIndexTest extends JsonIndexTester
 
     private UntypedResultSet searchFew(String search) throws Throwable
     {
-        return execute("SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 3", search);
+        return executeLocalSearch("SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 3", search);
     }
 
     private boolean isAnswered(String search)
@@ -3175,7 +3176,7 @@ public class RowIndexTest extends JsonIndexTester
         Injections.inject(lookups);
         try
         {
-            assertThat(execute("SELECT id FROM %s WHERE expr(" + index + ", '{\"filter\": {\"a\": {\"$exists\": false}}, \"sort\": {\"title\": \"red\"}}') LIMIT 50").size()).isEqualTo(50);
+            assertThat(executeLocalSearch("SELECT id FROM %s WHERE expr(" + index + ", '{\"filter\": {\"a\": {\"$exists\": false}}, \"sort\": {\"title\": \"red\"}}') LIMIT 50").size()).isEqualTo(50);
             assertThat(lookups.get()).isLessThan(50);
         }
         finally
@@ -3503,7 +3504,7 @@ public class RowIndexTest extends JsonIndexTester
             assertRows(search("{\"filter\": {\"reviews.comment\": {\"$phrase\": \"nice blue\"}}}"));
             assertRowsIgnoringOrder(search("{\"filter\": {\"$not\": {\"reviews.comment\": {\"$match\": \"nice\"}}}}"), row(3), row(4));
             assertRows(search(rankNice), row(1), row(2));
-            assertRows(execute("SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 1", rankNice), row(1));
+            assertRows(executeSearch("SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 1", rankNice), row(1));
             assertRows(search("{\"filter\": {\"other.comment\": {\"$match\": \"red blue\"}}}"), row(2));
             assertRows(search("{\"filter\": {\"other.comment\": {\"$phrase\": \"red blue\"}}}"));
             assertRowsIgnoringOrder(search("{\"filter\": {\"orders.items.note\": {\"$match\": \"fast ship\"}}}"), row(1), row(2));
@@ -3511,7 +3512,7 @@ public class RowIndexTest extends JsonIndexTester
             assertRows(search("{\"filter\": {\"pair.comment\": {\"$match\": \"red\"}}}"), row(1));
             assertRows(search("{\"filter\": {\"attrs.comment\": {\"$match\": {\"query\": \"red blue\", \"matchCriteria\": \"all\"}}}}"), row(1));
             assertRows(search("{\"filter\": {\"attrs.comment\": {\"$phrase\": \"red blue\"}}}"));
-            assertRows(execute("SELECT count(*) FROM %s WHERE expr(" + index + ", '{\"filter\": {\"reviews.comment\": {\"$match\": \"nice\"}}}')"), row(2L));
+            assertRows(executeSearch("SELECT count(*) FROM %s WHERE expr(" + index + ", '{\"filter\": {\"reviews.comment\": {\"$match\": \"nice\"}}}')"), row(2L));
         });
 
         // multi-cell list append in a new sstable lengthens row 1 from 2 to 4 words (vs row 2's 3 words), reversing rank
@@ -3523,11 +3524,11 @@ public class RowIndexTest extends JsonIndexTester
             assertRows(search("{\"filter\": {\"reviews.comment\": {\"$phrase\": \"red warm\"}}}"));
             assertRows(search("{\"filter\": {\"reviews.comment\": {\"$match\": \"gone\"}}}"));
             assertRows(search(rankNice), row(2), row(1));
-            assertRows(execute("SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 1", rankNice), row(2));
+            assertRows(executeSearch("SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 1", rankNice), row(2));
             assertRows(search("{\"filter\": {\"pair.comment\": {\"$match\": \"red\"}}}"), row(1));
             assertRows(search("{\"filter\": {\"attrs.comment\": {\"$match\": {\"query\": \"red blue\", \"matchCriteria\": \"all\"}}}}"), row(1));
             assertRows(search("{\"filter\": {\"attrs.comment\": {\"$phrase\": \"red blue\"}}}"));
-            assertRows(execute("SELECT count(*) FROM %s WHERE expr(" + index + ", '{\"filter\": {\"reviews.comment\": {\"$match\": \"nice wool\"}}}')"), row(1L));
+            assertRows(executeSearch("SELECT count(*) FROM %s WHERE expr(" + index + ", '{\"filter\": {\"reviews.comment\": {\"$match\": \"nice wool\"}}}')"), row(1L));
         });
     }
 
@@ -3537,7 +3538,8 @@ public class RowIndexTest extends JsonIndexTester
         String create = "CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'";
         createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, c vector<float, 2>)");
         index = createIndex(create);
-        assertInvalidMessage("name the column itself", "SELECT * FROM %s WHERE expr(" + index + ", '{\"sort\": {\"a\": 1, \"$key.id\": 1}}')");
+        assertInvalidMessage("sort.$key.id", "SELECT * FROM %s WHERE expr(" + index + ", '{\"sort\": {\"a\": 1, \"$key.id\": 1}}')");
+        assertThatThrownBy(() -> executeSearch("SELECT * FROM %s WHERE expr(" + index + ", '{\"sort\": {\"a\": 1, \"$key.id\": 1}}')")).hasMessageContaining("name the column itself");
         assertInvalidMessage("The index has no column other", "SELECT * FROM %s WHERE expr(" + index + ", '{\"filter\": {\"other.a\": 1}}')");
         assertInvalidMessage("The index has no column c", "SELECT * FROM %s WHERE expr(" + index + ", '{\"sort\": {\"c\": 1}}')");
         CassandraRelevantProperties.JSON_INDEX_ROWS.setBoolean(false);
@@ -3569,7 +3571,7 @@ public class RowIndexTest extends JsonIndexTester
 
     private UntypedResultSet search(String expression) throws Throwable
     {
-        return execute("SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 10", expression);
+        return executeLocalSearch("SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 10", expression);
     }
 
     private void insertRow(String id, String title, String body, long created, int votes, String... tags) throws Throwable

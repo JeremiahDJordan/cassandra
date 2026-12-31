@@ -421,7 +421,7 @@ public class JsonIndexFilterTest extends JsonCQLTester
     private Set<String> select(String filter, String sort)
     {
         String expression = "{\"filter\": " + filter + sort + '}';
-        List<String> ids = execute("SELECT id FROM %s WHERE expr(" + index + ", '" + expression.replace("%", "%%") + "') LIMIT " + MAX_ROWS)
+        List<String> ids = executeSearch("SELECT id FROM %s WHERE expr(" + index + ", '" + expression.replace("%", "%%") + "') LIMIT " + MAX_ROWS)
                            .stream().map(row -> row.getString("id")).collect(Collectors.toList());
         assertThat(ids).doesNotHaveDuplicates();
         return new TreeSet<>(ids);

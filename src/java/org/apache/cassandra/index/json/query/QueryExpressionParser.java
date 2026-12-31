@@ -55,7 +55,6 @@ import org.apache.cassandra.serializers.MarshalException;
  */
 public final class QueryExpressionParser
 {
-    private static final int VERSION = 1;
     private static final int MAX_STATEMENT_BYTES = 65_501;
 
     private static final String AND = "$and";
@@ -210,9 +209,6 @@ public final class QueryExpressionParser
     private QueryExpression parse(ByteBuffer text) throws InvalidExpressionException
     {
         ObjectValue root = read(text, maxNumberLength);
-        // before the other keys, which depend on it
-        checkVersion(root.get("v"));
-
         Filter filter = Filter.EVERY_DOCUMENT;
         ObjectValue rawFilter = null;
         SortOrder sort = null;
@@ -224,8 +220,6 @@ public final class QueryExpressionParser
             ValuePath path = ValuePath.ROOT.member(key);
             switch (key)
             {
-                case "v":
-                    break;
                 case "filter":
                     filter = parseFilter(value, path);
                     rawFilter = (ObjectValue) value;
@@ -375,15 +369,6 @@ public final class QueryExpressionParser
         if (!(number instanceof Long) || (Long) number < 1 || (Long) number > SortOrder.MAX_CANDIDATES)
             throw InvalidExpressionException.at(position, "Not an integer from 1 to " + SortOrder.MAX_CANDIDATES);
         return number.intValue();
-    }
-
-    private static void checkVersion(@Nullable JsonValue version) throws InvalidExpressionException
-    {
-        if (version == null)
-            return;
-        ValuePath path = ValuePath.ROOT.member("v");
-        if (integerValue(version, path) != VERSION)
-            throw InvalidExpressionException.at(path, "Unknown version, the only one is " + VERSION);
     }
 
     static InvalidExpressionException unsupported(String feature, ValuePath path)

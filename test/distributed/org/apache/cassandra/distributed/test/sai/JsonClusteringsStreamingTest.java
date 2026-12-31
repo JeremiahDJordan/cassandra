@@ -69,7 +69,7 @@ public class JsonClusteringsStreamingTest extends JsonIndexTestBase
         {
             RandomTenantTable.Query query = tenants.query();
             List<Row> rows = new ArrayList<>();
-            cluster.coordinator(coordinator).executeWithPaging(String.format(query.cql(name + "_idx"), KEYSPACE + '.' + name), ConsistencyLevel.ONE, 1 + i)
+            SortedJsonQueryTester.searchRows(cluster.get(coordinator), String.format(query.cql(name + "_idx"), KEYSPACE + '.' + name), ConsistencyLevel.ONE, 1 + i)
                    .forEachRemaining(row -> rows.add(RandomTenantTable.row(row)));
             JsonTableModel.assertSameRows(when + ", node " + coordinator + ", " + query, tenants.select(query), rows);
         }

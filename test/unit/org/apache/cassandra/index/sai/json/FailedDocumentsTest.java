@@ -30,6 +30,7 @@ import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 
+import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DataRange;
 import org.apache.cassandra.db.marshal.UTF8Type;
@@ -175,8 +176,8 @@ public class FailedDocumentsTest extends JsonSAITester
     private List<String> ids(String expression)
     {
         List<String> ids = new ArrayList<>();
-        for (com.datastax.driver.core.Row row : executeNet("SELECT id FROM %s WHERE expr(" + index + ", '" + expression + "') LIMIT 1000"))
-            ids.add(row.getString(0));
+        for (UntypedResultSet.Row row : executeSearch("SELECT id FROM %s WHERE expr(" + index + ", '" + expression + "') LIMIT 1000"))
+            ids.add(row.getString("id"));
         return ids;
     }
 

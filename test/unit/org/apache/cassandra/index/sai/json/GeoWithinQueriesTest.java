@@ -26,12 +26,12 @@ import java.util.stream.DoubleStream;
 
 import org.junit.Test;
 
-import com.datastax.driver.core.ResultSet;
-import com.datastax.driver.core.Row;
 import com.datastax.driver.core.exceptions.InvalidQueryException;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.distributed.shared.WithProperties;
+import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.json.JsonCQLTester;
 import org.apache.cassandra.index.sai.geo.GeoUtils;
 
@@ -59,10 +59,10 @@ public class GeoWithinQueriesTest extends JsonCQLTester
 
     private List<String> ids(String expression, int pageSize)
     {
-        ResultSet result = executeNetWithPaging("SELECT id FROM %s WHERE expr(" + index + ", '" + expression + "')", pageSize);
+        Iterable<UntypedResultSet.Row> result = searchRows("SELECT id FROM %s WHERE expr(" + index + ", '" + expression + "')", pageSize);
         List<String> ids = new ArrayList<>();
-        for (Row row : result)
-            ids.add(row.getString(0));
+        for (UntypedResultSet.Row row : result)
+            ids.add(row.getString("id"));
         return ids;
     }
 
@@ -165,7 +165,7 @@ public class GeoWithinQueriesTest extends JsonCQLTester
                 compact();
         }
         for (String filter : List.of(within(circle(95, 0, 1)), "{\"_id\": {\"$geoWithin\": " + circle(5, 0, 1) + "}}"))
-            assertThatThrownBy(() -> ids("{\"filter\": " + filter + '}', 10)).as(filter).isInstanceOf(InvalidQueryException.class);
+            assertThatThrownBy(() -> ids("{\"filter\": " + filter + '}', 10)).as(filter).isInstanceOf(InvalidRequestException.class);
     }
 
     private static String ring(double south, double west, double north, double east)
@@ -305,8 +305,8 @@ public class GeoWithinQueriesTest extends JsonCQLTester
     private List<String> firstIds(String expression)
     {
         List<String> ids = new ArrayList<>();
-        for (Row row : executeNet("SELECT id FROM %s WHERE expr(" + index + ", '" + expression + "') LIMIT 10"))
-            ids.add(row.getString(0));
+        for (UntypedResultSet.Row row : executeSearch("SELECT id FROM %s WHERE expr(" + index + ", '" + expression + "') LIMIT 10"))
+            ids.add(row.getString("id"));
         return ids;
     }
 
@@ -324,9 +324,10 @@ public class GeoWithinQueriesTest extends JsonCQLTester
             assertWithin(circle(40, 30, 1000));
             try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT, 1))
             {
-                assertThatThrownBy(() -> ids("{\"filter\": " + within(box(0, 0, 40, 40)) + '}', 1000))
+                String box = "{\"query\":{\"geo_bounding_box\":{\"a\":{\"top_left\":[0,40],\"bottom_right\":[40,0]}}}}";
+                assertThatThrownBy(() -> executeNet("SELECT id FROM %s WHERE expr(" + index + ", ?)", box))
                 .isInstanceOf(InvalidQueryException.class)
-                .hasMessage("The search on index " + index + " is too expensive. The area of the $geoWithin at 'a' may be too wide, as the points at the same " +
+                .hasMessage("The search on index " + index + " is too expensive. The area at 'a' may be too wide, as the points at the same " +
                             "latitudes and longitudes count too. Make it smaller. A document with an array there is read for any area, unless another condition excludes it. " +
                             "Another condition in the filter helps as well.");
             }

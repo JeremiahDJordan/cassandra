@@ -128,9 +128,9 @@ public final class DocumentSearch extends CustomIndexExpression
         }
     }
 
-    private DocumentSearch(QualifiedName index, @Nullable Term.Raw expression, List<ExpressionElement> conditions, List<Ordering.Raw> orderings, boolean isFilterOfOrdering)
+    private DocumentSearch(QualifiedName index, @Nullable Term.Raw expression, List<ExpressionElement> conditions, List<Ordering.Raw> orderings, boolean isFilterOfOrdering, boolean internal)
     {
-        super(index, expression, isFilterOfOrdering);
+        super(index, expression, isFilterOfOrdering, internal);
         this.conditions = conditions;
         this.orderings = orderings;
     }
@@ -202,7 +202,7 @@ public final class DocumentSearch extends CustomIndexExpression
                                                    expressions.isEmpty() ? null : expressions.get(0).valueRaw,
                                                    conditions,
                                                    isOrderedByOther ? List.of() : List.copyOf(orderings),
-                                                   false);
+                                                   false, !expressions.isEmpty() && expressions.get(0).internal);
         others.add(new WhereClause.CustomIndexExpressionElement(search));
         return new Rest(WhereClause.ofAll(others), isOrderedByOther ? orderings : List.of());
     }
@@ -415,7 +415,7 @@ public final class DocumentSearch extends CustomIndexExpression
     @Override
     CustomIndexExpression copy(boolean isFilterOfOrdering)
     {
-        return new DocumentSearch(targetIndex, valueRaw, conditions, orderings, isFilterOfOrdering);
+        return new DocumentSearch(targetIndex, valueRaw, conditions, orderings, isFilterOfOrdering, internal);
     }
 
     @Override
@@ -884,7 +884,7 @@ public final class DocumentSearch extends CustomIndexExpression
         {
             ByteBuffer value = expression.bindAndGet(options);
             AbstractJsonIndex target = (AbstractJsonIndex) IndexRegistry.obtain(table).getIndex(index);
-            if (!addOpenSearch(filter, table, target, value, written, conditionCount, sort))
+            if (!addSearch(filter, table, target, value, written, conditionCount, sort))
                 filter.addCustomIndexExpression(table, index, join(table, target, value, written, sort));
         }
     }
@@ -948,13 +948,13 @@ public final class DocumentSearch extends CustomIndexExpression
     @Override
     public boolean equals(Object other)
     {
-        return other instanceof DocumentSearch && targetIndex.equals(((DocumentSearch) other).targetIndex) && toCQLString().equals(((DocumentSearch) other).toCQLString())
+        return other instanceof DocumentSearch && internal == ((DocumentSearch) other).internal && targetIndex.equals(((DocumentSearch) other).targetIndex) && toCQLString().equals(((DocumentSearch) other).toCQLString())
                && orderings.equals(((DocumentSearch) other).orderings);
     }
 
     @Override
     public int hashCode()
     {
-        return Objects.hash(targetIndex, toCQLString());
+        return Objects.hash(targetIndex, toCQLString(), internal);
     }
 }

@@ -43,7 +43,7 @@ import static org.assertj.core.api.Assertions.within;
 public class JsonScoreTest extends JsonTextIndexTester
 {
     private static final String NO_SCORE = "score() can only be selected in queries with ORDER BY ... BM25 OF or ORDER BY ... ANN OF, or with an expr() that orders the rows by a score";
-    private static final String RED_SHOE = "{\"sort\": {\"title\": \"red shoe\"}}";
+    private static final String RED_SHOE = "{\"query\":{\"match\":{\"title\":\"red shoe\"}}}";
 
     @Override
     protected String indexClass()
@@ -62,14 +62,14 @@ public class JsonScoreTest extends JsonTextIndexTester
     private Map<String, Float> scores(String query, int pageSize)
     {
         Map<String, Float> scores = new LinkedHashMap<>();
-        for (com.datastax.driver.core.Row row : executeNetWithPaging(withScore(query), pageSize))
+        for (UntypedResultSet.Row row : searchRows(withScore(query), pageSize))
             assertThat(scores.put(row.getString("id"), row.getFloat("score()"))).as("the row is there once").isNull();
         return scores;
     }
 
     private void assertScores(String query, TextModel model, Map<String, Row> rows)
     {
-        List<String> ids = executeNetWithPaging(query, 5000).all().stream().map(row -> row.getString("id")).collect(Collectors.toList());
+        List<String> ids = executeSearch(query).stream().map(row -> row.getString("id")).collect(Collectors.toList());
         Map<String, Float> scores = scores(query, 5000);
         assertThat(scores.keySet()).as(query).containsExactlyElementsOf(ids);
         scores.forEach((id, score) -> assertThat((double) score).as("%s, %s", query, id).isCloseTo(model.score(rows.get(id)), within(1e-4)));
@@ -218,7 +218,7 @@ public class JsonScoreTest extends JsonTextIndexTester
         assertRows(all, row("a", "{\"title\": \"red shoe\"}", null), row("b", "{\"title\": \"red red hat\"}", null));
         assertColumnNames(execute("SELECT id" + from, RED_SHOE), "id");
 
-        Map<String, Float> scores = scores(select(RED_SHOE, 10), 10);
+        Map<String, Float> scores = scores(select("{\"sort\":{\"title\":\"red shoe\"}}", 10), 10);
         assertRows(execute("SELECT score() AS relevance, id, score() + score()" + from, RED_SHOE),
                    row(scores.get("a"), "a", 2 * scores.get("a")), row(scores.get("b"), "b", 2 * scores.get("b")));
     }

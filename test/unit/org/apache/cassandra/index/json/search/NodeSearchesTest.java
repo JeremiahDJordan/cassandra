@@ -509,7 +509,7 @@ public class NodeSearchesTest extends JsonCQLTester
     private int places(String search, boolean isNarrow, int rows, long foundWords, boolean hasOtherWords) throws Exception
     {
         String expression = "{\"filter\": {\"n\": 1}, \"sort\": {\"$search\": {" + search + "}}}";
-        PartitionRangeReadCommand command = (PartitionRangeReadCommand) parseReadCommand("SELECT * FROM %s WHERE expr(" + index + ", '" + expression + "') LIMIT 10");
+        PartitionRangeReadCommand command = (PartitionRangeReadCommand) searchCommand("SELECT * FROM %s WHERE expr(" + index + ", '" + expression + "') LIMIT 10");
         TextQuery query = AbstractJsonIndex.expression(command).query().sort().search();
         AbstractJsonIndex json = (AbstractJsonIndex) getCurrentColumnFamilyStore().indexManager.getIndexByName(index);
         RankedText ranked = RankedText.of(query, json.statistics(query, null, steps -> {}), isNarrow);

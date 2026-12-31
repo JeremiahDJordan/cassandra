@@ -27,15 +27,13 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.stream.Collectors;
 
-import com.datastax.driver.core.Row;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
-import org.apache.cassandra.cql3.QueryProcessor;
+import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.ColumnFamilyStore;
-import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.DataRange;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.distributed.shared.WithProperties;
@@ -82,7 +80,7 @@ public class JsonIndexFilterMemoryTest extends JsonCQLTester
     protected int rows(String expression)
     {
         // as for a client, who gets another text than the node logs
-        return QueryProcessor.process(String.format("SELECT id FROM %s.%s WHERE expr(%s, '%s') LIMIT 1000", KEYSPACE, currentTable(), index, expression), ConsistencyLevel.ONE).size();
+        return executeSearch("SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 1000", expression).size();
     }
 
     protected static String match(String text, boolean isPrefix)
@@ -318,7 +316,7 @@ public class JsonIndexFilterMemoryTest extends JsonCQLTester
         assertThat(rows("{\"filter\": {\"sizes\": {\"$elemMatch\": {\"$gt\": 5000, \"$lt\": 5900}}}}")).isEqualTo(900);
         try (WithProperties properties = withMemory(1000))
         {
-            assertThatThrownBy(() -> rows("{\"filter\": {" + wide + "}}")).isInstanceOf(ExpensiveSearch.class).hasMessageContaining("$elemMatch at 'sizes'");
+            assertThatThrownBy(() -> rows("{\"filter\": {" + wide + "}}")).isInstanceOf(ExpensiveSearch.class).hasMessageContaining("range at 'sizes'");
             assertThat(rows("{\"filter\": {" + wide + ", \"sku\": 7}}")).isEqualTo(1);
             assertThat(rows("{\"filter\": {" + wide + ", \"sku\": -1}}")).isZero();
             assertThat(rows("{\"filter\": {\"$not\": {" + wide + "}, \"sku\": 7}}")).isZero();
@@ -378,9 +376,9 @@ public class JsonIndexFilterMemoryTest extends JsonCQLTester
         List<String> expected = matching.stream().sorted((isDescending ? byPrice.reversed() : byPrice).thenComparing(row -> key(table, row))).limit(FOUND).map(row -> "k" + row).collect(Collectors.toList());
         String query = "SELECT id FROM %s WHERE expr(" + index + ", '{\"filter\": " + filter + ", \"sort\": {\"price\": " + (isDescending ? -1 : 1) + "}}')";
         List<String> found = new ArrayList<>();
-        for (Row row : executeNetWithPaging(query, 1 + random.nextInt(60)))
+        for (UntypedResultSet.Row row : searchRows(query, 1 + random.nextInt(60)))
         {
-            found.add(row.getString(0));
+            found.add(row.getString("id"));
             if (found.size() == FOUND)
                 break;
         }

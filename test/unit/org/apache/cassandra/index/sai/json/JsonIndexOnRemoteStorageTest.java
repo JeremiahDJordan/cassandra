@@ -144,7 +144,7 @@ public class JsonIndexOnRemoteStorageTest
                 for (String expression : expressions)
                 {
                     StorageReads.Recording reads = NetworkStorageProvider.readsOf(() -> {
-                        UntypedResultSet found = execute("SELECT id FROM %s WHERE expr(" + index + ", '" + expression + "') LIMIT 100");
+                        UntypedResultSet found = executeLocalSearch("SELECT id FROM %s WHERE expr(" + index + ", '" + expression + "') LIMIT 100");
                         assertThat(found.size()).as(expression).isPositive();
                         return null;
                     });

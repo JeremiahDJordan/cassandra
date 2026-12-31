@@ -197,7 +197,7 @@ public final class PageLimit implements SearchLimit
     {
         long timeout = Math.min(DatabaseDescriptor.getRangeRpcTimeout(NANOSECONDS), DatabaseDescriptor.getReadRpcTimeout(NANOSECONDS));
         return new PageLimit(Long.MAX_VALUE, createdAtNanos < 0 ? Long.MAX_VALUE : lateAtNanos(createdAtNanos + timeoutNanos, startedAtNanos, timeoutNanos), 0, maxSteps(timeout), 1, 1, Integer.MAX_VALUE,
-                             ". A path with $like or $regexp can be added to pattern_paths, and more conditions help");
+                             ". A path with patterns can be added to pattern_paths, and more conditions help");
     }
 
     long remainingNanos()

@@ -28,8 +28,8 @@ import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 
-import com.datastax.driver.core.Row;
 import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DataRange;
 import org.apache.cassandra.distributed.shared.WithProperties;
@@ -261,7 +261,7 @@ public class ConditionChoiceTest extends JsonSAITester
     {
         List<String> ids = new ArrayList<>();
         // a % is one of a format otherwise
-        for (Row row : executeNetWithPaging("SELECT id FROM %s WHERE expr(" + index + ", '" + expression.replace("%", "%%") + "')", pageSize))
+        for (UntypedResultSet.Row row : searchRows("SELECT id FROM %s WHERE expr(" + index + ", '" + expression.replace("%", "%%") + "')", pageSize))
             ids.add(row.getString("id"));
         return ids;
     }

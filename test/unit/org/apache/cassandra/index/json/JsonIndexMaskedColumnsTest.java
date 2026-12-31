@@ -48,12 +48,11 @@ public class JsonIndexMaskedColumnsTest extends JsonCQLTester
     private static final String PASSWORD = "json_masked_password";
     private static final String MASK = "****";
     private static final String DOC = "{\"n\": 1, \"title\": \"red\"}";
-    private static final String[] WITHOUT_ID = { "{\"filter\": {\"n\": 1}}", "{\"sort\": {\"n\": 1}}", "{\"sort\": {\"title\": \"red\"}}", "{}",
-                                                  "{\"query\": {\"match\": {\"title\": \"red\"}}}",
-                                                  "{\"filter\": {\"$or\": [{\"n\": 1}, {\"a\": {\"$geoWithin\": {\"circle\": {\"center\": {\"lat\": 1, \"lon\": 2}, \"radius\": 3}}}}]}}" };
+    private static final String[] WITHOUT_ID = { "{\"filter\": {\"n\": 1}}", "{\"sort\": {\"n\": 1}}", "{\"query\": {\"match\": {\"title\": \"red\"}}}", "{}",
+                                                  "{\"query\": {\"bool\": {\"should\": [{\"term\": {\"n\": 1}}, {\"geo_distance\": {\"distance\": \"3m\", \"a\": [2, 1]}}]}}}" };
     private static final String[] WITH_ID = { "{\"filter\": {\"_id\": \"k\"}}", "{\"filter\": {\"$or\": [{\"n\": 5}, {\"_id\": {\"$gte\": \"a\"}}]}, \"sort\": {\"n\": 1}}",
                                                "{\"query\": {\"ids\": {\"values\": [\"k\"]}}}",
-                                               "{\"filter\": {\"$not\": {\"_id\": \"b\"}}, \"sort\": {\"title\": \"red\"}}" };
+                                               "{\"query\": {\"bool\": {\"must\": {\"match\": {\"title\": \"red\"}}, \"must_not\": {\"ids\": {\"values\": [\"b\"]}}}}}" };
 
     private String index;
 
@@ -195,7 +194,7 @@ public class JsonIndexMaskedColumnsTest extends JsonCQLTester
         String from = " FROM %s WHERE expr(" + index + ", ?)";
         String query = "SELECT score()" + from + " LIMIT 5";
         String ofStatement = "SELECT score()" + from + " ORDER BY embedding ANN OF [1, 2] LIMIT 5";
-        String byWords = "{\"sort\": {\"title\": \"red\"}}";
+        String byWords = "{\"query\": {\"match\": {\"title\": \"red\"}}}";
         String byVector = "{\"sort\": {\"$vector\": [1, 2]}}";
         String ofDocument = "cannot select the score of masked column doc";
         String ofEmbedding = "cannot select the score of masked column embedding";
@@ -295,11 +294,11 @@ public class JsonIndexMaskedColumnsTest extends JsonCQLTester
         for (int i = 0; i < 29; i++)
             executeNet("INSERT INTO %s (id, doc, note) VALUES (?, ?, 'x')", "k" + i, "{\"n\": " + i + ", \"title\": \"red\"}");
         executeNet(format("GRANT SELECT_MASKED ON ALL KEYSPACES TO %s", USER));
-        String[] sorts = { "{\"sort\": {\"n\": 1}}", "{\"filter\": {\"title\": \"red\"}, \"sort\": {\"n\": -1, \"title\": 1}}", "{\"sort\": {\"title\": \"red\"}}" };
+        String[] sorts = { "{\"sort\": {\"n\": 1}}", "{\"filter\": {\"title\": \"red\"}, \"sort\": {\"n\": -1, \"title\": 1}}", "{\"query\": {\"match\": {\"title\": \"red\"}}}" };
         assertPages("note", null, sorts);
         assertPages("doc", "Sorted paging on a masked column requires UNMASK", sorts);
         assertPages("id", "Sorted paging with a masked primary key requires UNMASK", sorts);
-        assertPages("id", "Sorted paging on a masked column requires UNMASK", "{\"sort\": {\"n\": 1, \"$key.id\": 1}}");
+        assertPages("id", "Sorted paging on a masked column requires UNMASK", "ORDER BY doc.n, id");
     }
 
     /**
@@ -310,7 +309,7 @@ public class JsonIndexMaskedColumnsTest extends JsonCQLTester
         alterTable("ALTER TABLE %s ALTER " + masked + " MASKED WITH DEFAULT");
         for (String expression : expressions)
         {
-            String query = "SELECT id FROM %s WHERE expr(" + index + ", '" + expression + "') LIMIT ";
+            String query = "SELECT id FROM %s " + (expression.startsWith("ORDER BY") ? expression : "WHERE expr(" + index + ", '" + expression + "')") + " LIMIT ";
             ResultSet pages = executeNetWithPaging(query + 30, 7);
             assertThat(pages.getAvailableWithoutFetching()).isEqualTo(7);
             PagingState state = pages.getExecutionInfo().getPagingState();
@@ -328,9 +327,10 @@ public class JsonIndexMaskedColumnsTest extends JsonCQLTester
             if (refusal != null)
             {
                 assertThatThrownBy(() -> sessionNet().execute(new SimpleStatement(formatQuery(query + 30)).setFetchSize(7).setPagingState(state))).hasMessageContaining(refusal);
-                String grouped = query.replace("id FROM", "DISTINCT id FROM").replace("LIMIT", "GROUP BY id LIMIT") + 30;
+                String before = query.contains("ORDER BY") ? "ORDER BY" : "LIMIT";
+                String grouped = query.replace("id FROM", "DISTINCT id FROM").replace(before, "GROUP BY id " + before) + 30;
                 assertThatThrownBy(() -> sessionNet().execute(new SimpleStatement(formatQuery(grouped)).setFetchSize(7).setPagingStateUnsafe(place))).hasMessageContaining(refusal);
-                if (!expression.endsWith("\"red\"}}"))
+                if (!expression.contains("\"match\""))
                 {
                     assertThatThrownBy(() -> executeNetWithPaging(query + 1001, 7)).hasMessageContaining(refusal);
                     assertThat(executeNetWithPaging(query + "10 OFFSET 1000", 7).all()).isEmpty();
@@ -355,10 +355,10 @@ public class JsonIndexMaskedColumnsTest extends JsonCQLTester
             assertRestricted("{\"filter\": {\"votes\": 5}}", "votes");
             assertRestricted("{\"filter\": {\"$not\": {\"votes\": {\"$gt\": 7}}}}", "votes");
             assertRestricted("{\"sort\": {\"title\": 1, \"votes\": 1}}", "title", "votes");
-            assertRestricted("{\"filter\": {\"title\": {\"$like\": \"r%\"}}}", "title");
-            assertRestricted("{\"filter\": {\"notes, title\": {\"$match\": \"red\"}}}", "title", "notes");
-            assertRestricted("{\"filter\": {\"title\": {\"$phrase\": \"red\"}}}", "title");
-            assertRestricted("{\"sort\": {\"$search\": {\"query\": \"red\", \"path\": [\"notes\", \"title\"]}}}", "title", "notes");
+            assertRestricted("{\"query\": {\"prefix\": {\"title.keyword\": \"r\"}}}", "title");
+            assertRestricted("{\"query\": {\"bool\": {\"filter\": {\"multi_match\": {\"query\": \"red\", \"fields\": [\"notes\", \"title\"]}}}}}", "title", "notes");
+            assertRestricted("{\"query\": {\"bool\": {\"filter\": {\"match_phrase\": {\"title\": \"red\"}}}}}", "title");
+            assertRestricted("{\"query\": {\"multi_match\": {\"query\": \"red\", \"fields\": [\"notes\", \"title\"]}}}", "title", "notes");
             assertRestricted("{\"filter\": {\"votes\": 5, \"tenant\": {\"$ne\": \"b\"}}}", "tenant", "votes");
             assertRestricted("{\"sort\": {\"tenant\": 1, \"votes\": 1}}", "tenant", "votes");
             assertRestricted("{\"filter\": {\"id\": {\"$gte\": 1}}}", "id");
@@ -410,8 +410,8 @@ public class JsonIndexMaskedColumnsTest extends JsonCQLTester
             String select = "SELECT score() FROM %s WHERE expr(" + index + ", ?) LIMIT 5";
             useUser(USER, PASSWORD);
             for (String paths : new String[]{ "\"title\", \"notes\"", "\"notes\", \"title\"" })
-                assertInvalidMessageNet("cannot select the score of masked column notes", select, "{\"sort\": {\"$search\": {\"query\": \"red\", \"path\": [" + paths + "]}}}");
-            assertThat(executeNet(select, "{\"sort\": {\"title\": \"red\"}}").one().getFloat(0)).isPositive();
+                assertInvalidMessageNet("cannot select the score of masked column notes", select, "{\"query\": {\"multi_match\": {\"query\": \"red\", \"fields\": [" + paths + "]}}}");
+            assertThat(executeNet(select, "{\"query\": {\"match\": {\"title\": \"red\"}}}").one().getFloat(0)).isPositive();
             useSuperUser();
         }
     }

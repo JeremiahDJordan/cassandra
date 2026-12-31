@@ -106,7 +106,7 @@ public class JsonIndexDistributedTest extends JsonIndexTestBase
 
     private static List<Row> select(IInvokableInstance coordinator, String table, Query query, ConsistencyLevel consistency, int pageSize)
     {
-        Iterator<Object[]> result = coordinator.coordinator().executeWithPaging(String.format(query.cql(table + "_idx"), KEYSPACE + '.' + table),
+        Iterator<Object[]> result = SortedJsonQueryTester.searchRows(coordinator, String.format(query.cql(table + "_idx"), KEYSPACE + '.' + table),
                                                                                 consistency, pageSize);
         List<Row> rows = new ArrayList<>();
         result.forEachRemaining(row -> rows.add(new Row((String) row[0], (String) row[1], (String) row[2])));

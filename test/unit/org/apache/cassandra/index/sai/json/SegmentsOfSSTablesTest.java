@@ -897,9 +897,9 @@ public class SegmentsOfSSTablesTest extends SegmentsOfSSTablesTester
             createTableWithSegments(2);
             ChunkCache.instance.clear();
             assertThat(sorted()).isEqualTo(expected());
-            assertThat(ids("{\"filter\": " + filter() + '}')).containsExactlyInAnyOrderElementsOf(expected());
+            assertThat(ids("{\"query\":{\"bool\":{\"filter\":" + filter() + "}}}")).containsExactlyInAnyOrderElementsOf(expected());
             assertThat(ids("{\"sort\": {\"price\": 1}}")).isEqualTo(byPrice(Set.of(0, 1, 2, 3, 4)));
-            assertThat(ids("{\"filter\": {\"name\": {\"$like\": \"%99%\"}}}")).hasSize(38);
+            assertThat(ids("{\"query\":{\"wildcard\":{\"name\":\"*99*\"}}}")).hasSize(38);
         });
     }
 

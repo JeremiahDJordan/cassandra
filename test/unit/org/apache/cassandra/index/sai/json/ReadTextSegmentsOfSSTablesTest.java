@@ -70,7 +70,7 @@ public class ReadTextSegmentsOfSSTablesTest extends SegmentsOfSSTablesTester
     @Override
     protected String filter()
     {
-        return "{\"text\": {\"$match\": {\"query\": \"kind3 kind1\", \"matchCriteria\": \"any\"}}}";
+        return "{\"match\":{\"text\":\"kind3 kind1\"}}";
     }
 
     @Test
@@ -78,7 +78,7 @@ public class ReadTextSegmentsOfSSTablesTest extends SegmentsOfSSTablesTester
     {
         createTableWithSegments(2);
         String table = '/' + currentTable() + '-';
-        assertThat(ids("{\"filter\": " + filter() + '}')).isNotEmpty();
+        assertThat(ids("{\"query\":{\"bool\":{\"filter\":" + filter() + "}}}")).isNotEmpty();
         assertThat(TextSegmentsOfSSTablesTest.mappedFiles(table)).isEmpty();
         assertThat(TextSegmentsOfSSTablesTest.openFiles(table)).isNotEmpty();
         compact();
@@ -109,7 +109,7 @@ public class ReadTextSegmentsOfSSTablesTest extends SegmentsOfSSTablesTester
                 waitForAssert(() -> assertThat(words).allMatch(file -> ChunkCache.instance.sizeOfFile(file) > 0));
                 assertThat(view.openTexts(steps -> {})).hasSize(4).doesNotContainNull();
             }
-            assertThat(ids("{\"filter\": " + filter() + '}')).isNotEmpty();
+            assertThat(ids("{\"query\":{\"bool\":{\"filter\":" + filter() + "}}}")).isNotEmpty();
         }
     }
 
@@ -194,7 +194,7 @@ public class ReadTextSegmentsOfSSTablesTest extends SegmentsOfSSTablesTester
                         expected++;
                 }
                 String expression = "{\"filter\": {\"" + path + "\": {\"$match\": {\"query\": \"a" + a + " b" + b + "\", \"matchCriteria\": \"all\"}}}}";
-                assertThat(execute("SELECT id FROM %s WHERE expr(again, '" + expression + "')").size()).as(path + ' ' + expression).isEqualTo(expected);
+                assertThat(executeSearch("SELECT id FROM %s WHERE expr(again, '" + expression + "')").size()).as(path + ' ' + expression).isEqualTo(expected);
             }
         }
     }

@@ -21,7 +21,10 @@ import java.net.InetSocketAddress;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Iterator;
 import java.util.List;
+
+import com.google.common.collect.AbstractIterator;
 
 import org.apache.cassandra.cql3.PageSize;
 import org.apache.cassandra.cql3.QueryOptions;
@@ -29,6 +32,9 @@ import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.Feature;
+import org.apache.cassandra.distributed.api.IInvokableInstance;
+import org.apache.cassandra.distributed.impl.RowUtil;
+import org.apache.cassandra.index.json.InternalSearch;
 import org.apache.cassandra.index.json.JsonTableModel;
 import org.apache.cassandra.index.json.JsonTableModel.Row;
 import org.apache.cassandra.index.json.ScanningJsonIndex;
@@ -174,26 +180,53 @@ public abstract class SortedJsonQueryTester extends JsonIndexTestBase
      */
     static Object[] pageRows(Cluster cluster, int coordinator, String cql, ConsistencyLevel consistency, int pageSize, byte[] state)
     {
-        Object[] raw = cluster.get(coordinator).callOnInstance(() -> {
+        Object[] raw = searchPage(cluster.get(coordinator), cql, consistency, pageSize, state);
+        List<Row> rows = new ArrayList<>();
+        for (Object[] values : (Object[][]) raw[0])
+            rows.add(new Row((String) values[0], (String) values[1], (String) values[2]));
+        return new Object[]{ rows, raw[1] };
+    }
+
+    static Iterator<Object[]> searchRows(IInvokableInstance node, String cql, ConsistencyLevel consistency, int pageSize)
+    {
+        return new AbstractIterator<>()
+        {
+            private Object[][] rows;
+            private int row;
+            private byte[] state;
+
+            protected Object[] computeNext()
+            {
+                while (rows == null || row == rows.length)
+                {
+                    if (rows != null && state == null)
+                        return endOfData();
+                    Object[] page = searchPage(node, cql, consistency, pageSize, state);
+                    rows = (Object[][]) page[0];
+                    state = (byte[]) page[1];
+                    row = 0;
+                }
+                return rows[row++];
+            }
+        };
+    }
+
+    static Object[][] searchRows(IInvokableInstance node, String cql, ConsistencyLevel consistency)
+    {
+        return (Object[][]) searchPage(node, cql, consistency, Integer.MAX_VALUE, null)[0];
+    }
+
+    static Object[] searchPage(IInvokableInstance node, String cql, ConsistencyLevel consistency, int pageSize, byte[] state)
+    {
+        return node.callOnInstance(() -> {
             ClientState client = ClientState.forExternalCalls(new InetSocketAddress(FBUtilities.getJustLocalAddress(), 9042));
-            QueryOptions options = QueryOptions.create(org.apache.cassandra.db.ConsistencyLevel.valueOf(consistency.name()), Collections.emptyList(), false, PageSize.inRows(pageSize),
+            QueryOptions options = QueryOptions.create(org.apache.cassandra.db.ConsistencyLevel.valueOf(consistency.name()), Collections.emptyList(), false,
+                                                       pageSize == Integer.MAX_VALUE ? PageSize.NONE : PageSize.inRows(pageSize),
                                                        state == null ? null : PagingState.deserialize(ByteBuffer.wrap(state), ProtocolVersion.CURRENT),
                                                        org.apache.cassandra.db.ConsistencyLevel.SERIAL, ProtocolVersion.CURRENT, null);
-            ResultMessage.Rows rows = (ResultMessage.Rows) QueryProcessor.getStatement(cql, client).execute(new QueryState(client), options, Dispatcher.RequestTime.forImmediateExecution());
-            List<String[]> found = new ArrayList<>();
-            for (List<ByteBuffer> row : rows.result.rows)
-            {
-                String[] values = new String[3];
-                for (int i = 0; i < 3; i++)
-                    values[i] = row.get(i) == null ? null : rows.result.metadata.names.get(i).type.getString(row.get(i));
-                found.add(values);
-            }
+            ResultMessage.Rows rows = (ResultMessage.Rows) InternalSearch.prepare(cql, client).execute(new QueryState(client), options, Dispatcher.RequestTime.forImmediateExecution());
             PagingState next = rows.result.metadata.getPagingState();
-            return new Object[]{ found, next == null ? null : ByteBufferUtil.getArray(next.serialize(ProtocolVersion.CURRENT)) };
+            return new Object[]{ RowUtil.toObjects(rows), next == null ? null : ByteBufferUtil.getArray(next.serialize(ProtocolVersion.CURRENT)) };
         });
-        List<Row> rows = new ArrayList<>();
-        for (String[] values : (List<String[]>) raw[0])
-            rows.add(new Row(values[0], values[1], values[2]));
-        return new Object[]{ rows, raw[1] };
     }
 }

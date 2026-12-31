@@ -54,6 +54,7 @@ import org.apache.cassandra.cache.ChunkCache;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.Config;
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.RowUpdateBuilder;
 import org.apache.cassandra.db.marshal.UTF8Type;
@@ -118,8 +119,8 @@ public class RankedTextTest extends JsonSAITester
     {
         List<String> ids = new ArrayList<>();
         // a % is one of a format otherwise
-        for (com.datastax.driver.core.Row row : executeNetWithPaging("SELECT id FROM %s WHERE expr(" + index + ", '" + expression.replace("%", "%%") + "')" + (expression.contains("$search") ? " LIMIT " + LIMIT : ""), pageSize))
-            ids.add(row.getString(0));
+        for (UntypedResultSet.Row row : searchRows("SELECT id FROM %s WHERE expr(" + index + ", '" + expression.replace("%", "%%") + "')" + (expression.contains("$search") ? " LIMIT " + LIMIT : ""), pageSize))
+            ids.add(row.getString("id"));
         return ids;
     }
 
@@ -486,7 +487,7 @@ public class RankedTextTest extends JsonSAITester
             String expression = "{\"filter\": " + filter + '}';
             try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT, 20_000))
             {
-                assertThatThrownBy(() -> ids(expression, 10)).as(filter).isInstanceOf(InvalidQueryException.class).hasMessageContaining("is too expensive.");
+                assertThatThrownBy(() -> executeNetWithPaging("SELECT id FROM %s WHERE expr(" + index + ", ?)", 10, expression)).as(filter).isInstanceOf(InvalidQueryException.class).hasMessageContaining("is too expensive.");
             }
             assertThat(ids(expression, 10)).isEmpty();
         }
@@ -626,8 +627,8 @@ public class RankedTextTest extends JsonSAITester
                                             .build();
         Injections.inject(keys);
         List<String> found = new ArrayList<>();
-        for (com.datastax.driver.core.Row row : executeNet("SELECT id FROM %s WHERE expr(" + index + ", '" + search("{}", "red", "\"title\"", "any") + "') LIMIT 10"))
-            found.add(row.getString(0));
+        for (UntypedResultSet.Row row : executeSearch("SELECT id FROM %s WHERE expr(" + index + ", '" + search("{}", "red", "\"title\"", "any") + "') LIMIT 10"))
+            found.add(row.getString("id"));
         assertThat(found).hasSize(10);
         assertThat(keys.get()).isBetween(10L, 20L);
     }
@@ -834,7 +835,8 @@ public class RankedTextTest extends JsonSAITester
             int sources = i == 0 ? MemoryText.partCount(AbstractShardedMemtable.getDefaultShardCount()) : 1;
             try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT, 12_000 + 3 * SearchSteps.LOOKUP * sources))
             {
-                assertThatThrownBy(() -> ids(dear[0], 10)).isInstanceOf(InvalidQueryException.class).hasMessageContaining("is too expensive.");
+                String select = "SELECT id FROM %s WHERE expr(" + index + ", '{}') ORDER BY (doc.title, doc.body) BM25 OF 'every document this' LIMIT " + LIMIT;
+                assertThatThrownBy(() -> executeNetWithPaging(select, 10)).isInstanceOf(InvalidQueryException.class).hasMessageContaining("is too expensive.");
                 assertThat(ids(cheap, 10)).containsExactly("d19999");
             }
             assertThat(ids(dear[0], 100)).hasSize(LIMIT);
@@ -860,8 +862,11 @@ public class RankedTextTest extends JsonSAITester
         // each filter reads 100,000 entries
         try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT, 90_000))
         {
-            for (String expression : dear)
-                assertThatThrownBy(() -> ids(expression, 10)).as(expression).isInstanceOf(InvalidQueryException.class).hasMessageContaining("is too expensive.");
+            String select = "SELECT id FROM %s WHERE expr(" + index + ", ?)";
+            for (String filter : new String[]{ all, none })
+                assertThatThrownBy(() -> executeNetWithPaging(select + " ORDER BY doc.title BM25 OF 'row7' LIMIT " + LIMIT, 10, "{\"filter\":" + filter + '}'))
+                .as(filter).isInstanceOf(InvalidQueryException.class).hasMessageContaining("is too expensive.");
+            assertThatThrownBy(() -> executeNetWithPaging(select, 10, dear[2])).isInstanceOf(InvalidQueryException.class).hasMessageContaining("is too expensive.");
             for (String expression : cheap)
                 assertThat(ids(expression, 10)).as(expression).containsExactly("d7");
         }
@@ -874,7 +879,7 @@ public class RankedTextTest extends JsonSAITester
         }
         try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT, 90_000))
         {
-            assertThatThrownBy(() -> ids(dear[2], 10)).isInstanceOf(InvalidQueryException.class).hasMessageContaining("is too expensive.");
+            assertThatThrownBy(() -> executeNetWithPaging("SELECT id FROM %s WHERE expr(" + index + ", ?)", 10, dear[2])).isInstanceOf(InvalidQueryException.class).hasMessageContaining("is too expensive.");
             for (String expression : cheap)
                 assertThat(ids(expression, 10)).as(expression).containsExactly("d7");
         }
@@ -1043,9 +1048,9 @@ public class RankedTextTest extends JsonSAITester
         assertThat(all).hasSize(LIMIT).doesNotHaveDuplicates();
 
         List<String> found = new ArrayList<>();
-        Iterator<com.datastax.driver.core.Row> rows = executeNetWithPaging("SELECT id FROM %s WHERE expr(" + index + ", '" + expression + "') LIMIT " + LIMIT, 50).iterator();
+        Iterator<UntypedResultSet.Row> rows = searchRows("SELECT id FROM %s WHERE expr(" + index + ", '" + expression + "') LIMIT " + LIMIT, 50).iterator();
         for (int i = 0; i < 50; i++)
-            found.add(rows.next().getString(0));
+            found.add(rows.next().getString("id"));
         Set<String> deleted = new HashSet<>();
         for (int i = 150; i < 600; i += 9)
         {
@@ -1061,7 +1066,7 @@ public class RankedTextTest extends JsonSAITester
         }
         flush();
         while (found.size() < 900)
-            found.add(rows.next().getString(0));
+            found.add(rows.next().getString("id"));
         assertThat(found).isEqualTo(all.stream().filter(id -> !deleted.contains(id)).limit(900).collect(Collectors.toList()));
     }
 
@@ -1137,9 +1142,9 @@ public class RankedTextTest extends JsonSAITester
     private List<String> pages(String expression, Runnable afterFirst)
     {
         List<String> found = new ArrayList<>();
-        for (com.datastax.driver.core.Row row : executeNetWithPaging("SELECT id FROM %s WHERE expr(" + index + ", '" + expression + "') LIMIT 100", 20))
+        for (UntypedResultSet.Row row : searchRows("SELECT id FROM %s WHERE expr(" + index + ", '" + expression + "') LIMIT 100", 20))
         {
-            found.add(row.getString(0));
+            found.add(row.getString("id"));
             if (found.size() == 20)
                 afterFirst.run();
         }

@@ -29,8 +29,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.junit.Test;
 
-import com.datastax.driver.core.ResultSet;
-
+import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.RowUpdateBuilder;
 import org.apache.cassandra.index.json.JsonSAITester;
 import org.apache.cassandra.index.json.JsonTableModel;
@@ -301,16 +300,13 @@ public class RandomPathsTest extends JsonSAITester
     private List<Row> select(String cql, int pageSize, Runnable betweenPages)
     {
         List<Row> rows = new ArrayList<>();
-        ResultSet result = executeNetWithPaging(cql, pageSize);
-        while (true)
-        {
-            if (result.getAvailableWithoutFetching() == 0 && !result.isFullyFetched())
+        for (UntypedResultSet.Row row : searchRows(cql, () -> {
+            if (!rows.isEmpty())
                 betweenPages.run();
-            com.datastax.driver.core.Row row = result.one();
-            if (row == null)
-                return rows;
-            rows.add(new Row(row.getString(0), row.getString(1), row.getString(2)));
-        }
+            return pageSize;
+        }))
+            rows.add(new Row(row.getString("id"), row.has("doc") ? row.getString("doc") : null, row.has("note") ? row.getString("note") : null));
+        return rows;
     }
 
     private String path()

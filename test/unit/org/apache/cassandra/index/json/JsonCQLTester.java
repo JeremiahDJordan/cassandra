@@ -28,8 +28,13 @@ import org.apache.cassandra.utils.StorageCompatibilityMode;
 /**
  * Tests of JSON indexes, which can't be created in the default storage_compatibility_mode of the tests.
  */
-public abstract class JsonCQLTester extends CQLTester
+public abstract class JsonCQLTester extends CQLTester implements InternalSearch
 {
+    static void startNetwork()
+    {
+        requireNetwork();
+    }
+
     @BeforeClass
     public static void setUpClass()
     {

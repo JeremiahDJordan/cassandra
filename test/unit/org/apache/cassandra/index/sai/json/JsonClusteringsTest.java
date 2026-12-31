@@ -70,6 +70,7 @@ import org.apache.cassandra.index.json.RandomTenantTable;
 import org.apache.cassandra.index.json.RandomTenantTable.Docs;
 import org.apache.cassandra.index.json.RowKey;
 import org.apache.cassandra.index.json.SortedPlace;
+import org.apache.cassandra.index.json.query.SearchParser;
 import org.apache.cassandra.index.json.search.NarrowSearches;
 import org.apache.cassandra.index.json.text.RankedText;
 import org.apache.cassandra.index.json.text.TextQuery;
@@ -135,8 +136,8 @@ public class JsonClusteringsTest extends JsonClusteringsTester
                     for (int page : new int[]{ 1, 10 })
                     {
                         List<Integer> found = new ArrayList<>();
-                        for (com.datastax.driver.core.Row row : executeNetWithPaging(query, page))
-                            found.add(row.getInt(0));
+                        for (UntypedResultSet.Row row : searchRows(query, page))
+                            found.add(row.getInt("c"));
                         assertThat(found).as(query).isEqualTo(expected);
                     }
                 }
@@ -159,7 +160,8 @@ public class JsonClusteringsTest extends JsonClusteringsTester
         }
         String byKey = "{\"sort\": {\"$key.c\": 1, \"$key.k\": -1}}";
         String query = "SELECT k, c FROM %s WHERE expr(" + index + ", '" + byKey + "')";
-        assertRefused(query, "needs named partitions");
+        assertRefused(query, "sort.$key.c");
+        assertThatThrownBy(() -> executeSearch(query)).hasMessageContaining("needs named partitions");
         for (int i = 0; i < 2; i++)
         {
             for (boolean descending : new boolean[]{ false, true })
@@ -170,8 +172,8 @@ public class JsonClusteringsTest extends JsonClusteringsTester
                 for (int c = -30; c <= 30; c++)
                     for (int k : new int[]{ 2, -1 })
                         expected.add(k + "/" + (descending ? -c : c));
-                for (com.datastax.driver.core.Row row : executeNetWithPaging(order + " AND k IN (-1, 2)", 3))
-                    found.add(row.getInt(0) + "/" + row.getInt(1));
+                for (UntypedResultSet.Row row : searchRows(order + " AND k IN (-1, 2)", 3))
+                    found.add(row.getInt("k") + "/" + row.getInt("c"));
                 assertThat(found).isEqualTo(expected);
             }
             if (i == 0)
@@ -569,7 +571,7 @@ public class JsonClusteringsTest extends JsonClusteringsTester
         rows.forEach((k, of) -> of.forEach(c -> all.add(k + "/" + c)));
         String table = '.' + currentTable() + '.';
         Counter fetched = CassandraMetricsRegistry.Metrics.getCounters((name, counter) -> name.contains(table) && name.contains(".TotalRowsFetched")).values().iterator().next();
-        String byWords = "{\"sort\": {\"$search\": {\"query\": \"red\", \"path\": \"title\"}}}";
+        String byWords = "{\"query\":{\"match\":{\"title\":\"red\"}}}";
         for (String expression : new String[]{ byWords, BY_PRICE })
         {
             boolean isRanked = expression.equals(byWords);
@@ -718,10 +720,10 @@ public class JsonClusteringsTest extends JsonClusteringsTester
             execute(insert, i, "{\"tenant\": \"big\", \"title\": \"" + title + "\"}", "big");
         execute(insert, 1200, "{\"tenant\": \"small\", \"title\": \"zzzz\"}", "last word");
         execute(insert, 1201, "{\"tenant\": \"small\", \"title\": \"zzaaqq other\"}", "first word");
-        String sort = "\"sort\": {\"$search\": {\"query\": \"zz\", \"path\": \"title\", \"prefix\": true}}}";
-        String narrow = select("k = 0", "{\"filter\": {\"tenant\": \"small\"}, " + sort) + " LIMIT 5";
+        String sort = "{\"match_bool_prefix\":{\"title\":\"zz\"}}";
+        String narrow = select("k = 0", "{\"query\":{\"bool\":{\"filter\":{\"term\":{\"tenant\":\"small\"}},\"must\":" + sort + "}}}") + " LIMIT 5";
         // each of these long texts takes 180,000 steps to judge
-        String wide = select("k = 0", '{' + sort) + " LIMIT 5";
+        String wide = select("k = 0", "{\"query\":" + sort + '}') + " LIMIT 5";
         for (int i = 0; i < 2; i++)
         {
             try (WithProperties limit = withStepLimit(800_000))
@@ -748,7 +750,7 @@ public class JsonClusteringsTest extends JsonClusteringsTester
         index = createIndex("CREATE CUSTOM INDEX ON %s (body) USING '" + indexClass() + "' WITH OPTIONS = {'text_paths': 'title'}");
         for (int i = 0; i < 1100; i++)
             execute("INSERT INTO %s (k, c, body, note) VALUES (0, ?, ?, ?)", i, "{\"title\": \"" + (i < 6 ? "zorba" : i < 30 ? "zorb" + (char) ('b' + i - 6) : "other") + "\"}", "n" + i);
-        String query = select("k = 0", "{\"sort\": {\"$search\": {\"query\": \"zorb\", \"path\": \"title\", \"prefix\": true, \"maxExpansions\": 1}}}") + " LIMIT 100";
+        String query = select("k = 0", "{\"query\":{\"match_bool_prefix\":{\"title\":{\"query\":\"zorb\",\"max_expansions\":1}}}}") + " LIMIT 100";
         for (int i = 0; i < 2; i++)
         {
             List<String> found = notes(executeNet(query));
@@ -957,7 +959,7 @@ public class JsonClusteringsTest extends JsonClusteringsTester
 
         // Higher prices have longer titles with a single occurrence of red.
         Arrays.sort(expected, (a, b) -> Integer.compare((int) a[1], (int) b[1]));
-        String byWords = "{\"sort\": {\"$search\": {\"query\": \"red\", \"path\": \"title\"}}}";
+        String byWords = "{\"query\":{\"match\":{\"title\":\"red\"}}}";
         for (String order : List.of(BY_PRICE, byWords))
         {
             for (String where : List.of("", "k IN (1, 2, 3, 4) AND "))
@@ -1155,7 +1157,7 @@ public class JsonClusteringsTest extends JsonClusteringsTester
             if (i == 1000)
                 flush();
         }
-        String query = selectAll("{\"filter\": {\"rare\": true}, \"sort\": {\"$search\": {\"query\": \"zz\", \"path\": \"title\", \"prefix\": true, \"maxExpansions\": 2}}}") + " LIMIT 10";
+        String query = selectAll("{\"query\":{\"bool\":{\"filter\":{\"term\":{\"rare\":true}},\"must\":{\"match_bool_prefix\":{\"title\":{\"query\":\"zz\",\"max_expansions\":2}}}}}}") + " LIMIT 10";
         assertThat(notesOfPages(query, 2)).containsExactlyInAnyOrder("n499", "n999", "n1499");
     }
 
@@ -1177,7 +1179,7 @@ public class JsonClusteringsTest extends JsonClusteringsTester
                 execute("INSERT INTO %s (k, c, body, note) VALUES (?, ?, ?, ?)", i < 50 ? 0 : i, i, "{\"title\": \"" + (i < 50 ? "often" : "seldom") + "\"}", "n" + i);
             flush();
             List<Object> found = new ArrayList<>();
-            for (com.datastax.driver.core.Row row : executeNet("SELECT note, score() FROM %s WHERE expr(" + index + ", '{\"sort\": {\"title\": \"often seldom\"}}') LIMIT 60"))
+            for (com.datastax.driver.core.Row row : executeNet("SELECT note, score() FROM %s WHERE expr(" + index + ", '{\"query\":{\"match\":{\"title\":\"often seldom\"}}}') LIMIT 60"))
                 found.add((Integer.parseInt(row.getString(0).substring(1)) < 50 ? "often " : "seldom ") + row.getFloat(1));
             assertThat(found.subList(0, 10)).allMatch(score -> ((String) score).startsWith("seldom"));
             scores.add(found);
@@ -1300,12 +1302,12 @@ public class JsonClusteringsTest extends JsonClusteringsTester
                 live.remove(i);
 
             String[] expressions = {
-                "{\"sort\": {\"$search\": {\"query\": \"common\", \"path\": \"title\"}}}",
-                "{\"sort\": {\"$search\": {\"query\": \"red\", \"path\": \"title\"}}}",
-                "{\"sort\": {\"$search\": {\"query\": \"common red\", \"path\": \"title\", \"matchCriteria\": \"all\"}}}",
-                "{\"sort\": {\"$search\": {\"query\": \"red blue\", \"path\": \"title\", \"matchCriteria\": \"any\"}}}",
-                "{\"sort\": {\"$search\": {\"query\": \"red blue\", \"path\": \"title\", \"matchCriteria\": \"all\"}}}",
-                "{\"sort\": {\"$search\": {\"query\": \"sho\", \"path\": \"title\", \"prefix\": true}}}"
+                "{\"query\":{\"match\":{\"title\":\"common\"}}}",
+                "{\"query\":{\"match\":{\"title\":\"red\"}}}",
+                "{\"query\":{\"match\":{\"title\":{\"query\":\"common red\",\"operator\":\"and\"}}}}",
+                "{\"query\":{\"match\":{\"title\":\"red blue\"}}}",
+                "{\"query\":{\"match\":{\"title\":{\"query\":\"red blue\",\"operator\":\"and\"}}}}",
+                "{\"query\":{\"match_bool_prefix\":{\"title\":\"sho\"}}}"
             };
 
             ColumnFamilyStore tableWithReplaced = getCurrentColumnFamilyStore();
@@ -1340,7 +1342,7 @@ public class JsonClusteringsTest extends JsonClusteringsTester
                     float score = entry.getValue();
                     assertThat(Float.isFinite(score) && score > 0f).as("%s over-counted doc %d score %s", expression, entry.getKey(), score).isTrue();
                 }
-                if (expression.contains("red blue") && expression.contains("any"))
+                if (expression.equals(expressions[3]))
                     preCompactionOrder = singlePage;
             }
             assertThat(preCompactionOrder).isNotNull().hasSizeGreaterThan(20);
@@ -1418,7 +1420,7 @@ public class JsonClusteringsTest extends JsonClusteringsTester
                 matches = body.contains("red");
             else if (expression.contains("\"common red\""))
                 matches = body.contains("common") && body.contains("red");
-            else if (expression.contains("\"red blue\"") && expression.contains("\"all\""))
+            else if (expression.contains("\"red blue\"") && expression.contains("\"and\""))
                 matches = body.contains("red") && body.contains("blue");
             else if (expression.contains("\"red blue\""))
                 matches = body.contains("red") || body.contains("blue");
@@ -1433,7 +1435,8 @@ public class JsonClusteringsTest extends JsonClusteringsTester
     private static Map<Integer, Float> partitionScores(ColumnFamilyStore table, String indexName, DecoratedKey key, String expression, boolean inflateTermCount) throws Exception
     {
         AbstractJsonIndex json = (AbstractJsonIndex) table.indexManager.getIndexByName(indexName);
-        JsonExpression search = json.customExpressionFor(table.metadata(), ByteBufferUtil.bytes(expression));
+        JsonExpression search = json.customExpressionFor(table.metadata(), SearchParser.translate(ByteBufferUtil.bytes(expression), json.textPaths(), () -> null,
+                                                                                                 1000, false, List.of(), 0, null, false));
         TextQuery query = search.query().sort().search();
         List<AbstractBounds<PartitionPosition>> partitions = List.of(new Bounds<>(key, key));
         TextStatistics stats = json.statistics(query, partitions, steps -> {});

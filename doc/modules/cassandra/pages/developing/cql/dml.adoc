@@ -310,20 +310,20 @@ SELECT * FROM embeddings ORDER BY vector ANN OF ? LIMIT ?
 WITH ann_options = {'rerank_k': ?, 'use_pruning': true};
 ----
 
-To filter a vector search by a JSON document, use `expr()` with the JSON index and specify the vector in either place.
+To filter a vector search by a JSON document, use conditions on the paths of a document that has a
+xref:cassandra:developing/cql/indexing/json-indexes.adoc[JSON index], or `expr()` with this index. The vector can be in `ORDER BY` or in `expr()`.
 
 [source,cql]
 ----
-SELECT id, score() FROM books WHERE expr(books_by_doc, '{"filter":{"year":2025}}')
+SELECT id, score() FROM books WHERE doc.year = 2025
 ORDER BY embedding ANN OF [1, 0] LIMIT 10 WITH ann_options = {'rerank_k': 50};
 
 SELECT id, score() FROM books WHERE expr(books_by_doc,
-    '{"filter":{"year":2025},"sort":{"$vector":[1,0]},"candidates":50}') LIMIT 10;
+    '{"filter":{"year":2025},"sort":{"$vector":[1,0]}}') LIMIT 10;
 ----
 
 Both queries use the storage-attached index on the vector column. `$vector` uses the regular `vector<float, n>`
 column named by the JSON index option `vector_column`, or the only such column in the table.
-With `$vector`, the optional `candidates` is an integer from the `LIMIT` to 1000 and sets `rerank_k`.
 A larger `rerank_k` finds more of the rows that are really the nearest, and costs more.
 Use `ORDER BY` to supply `ann_options`. A positive `rerank_k` must be at least the `LIMIT` and is subject to the
 configured guardrail. A nonpositive value disables reranking. The vector index applies the setting separately

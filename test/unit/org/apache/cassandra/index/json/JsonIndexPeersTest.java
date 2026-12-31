@@ -55,7 +55,7 @@ public class JsonIndexPeersTest extends JsonCQLTester
     /** Of Apache Cassandra, DS Converged Cassandra 4.0, earlier and later DataStax releases and DSE 6.8. */
     private static final int[] WITHOUT_JSON_INDEX = { MessagingService.VERSION_40, MessagingService.VERSION_50, MessagingService.VERSION_DS_12, MessagingService.VERSION_DS_20,
                                                       MessagingService.VERSION_DS_22, MessagingService.VERSION_DS_30, MessagingService.VERSION_DSE_68 };
-    private static final String[] SEARCHES = { "{\"filter\": {\"title\": {\"$match\": \"red\"}}}", "{\"sort\": {\"price\": 1}}", "{\"sort\": {\"title\": \"red\"}}" };
+    private static final String[] SEARCHES = { "{\"query\":{\"bool\":{\"filter\":{\"match\":{\"title\":\"red\"}}}}}", "{\"sort\": {\"price\": 1}}", "{\"query\":{\"match\":{\"title\":\"red\"}}}" };
 
     private String create()
     {

@@ -60,7 +60,7 @@ public class JsonExpressionTest extends JsonCQLTester
 
     private JsonExpression expression(String text)
     {
-        ReadCommand command = parseReadCommand("SELECT * FROM %s WHERE expr(" + index + ", '" + text + "')");
+        ReadCommand command = searchCommand("SELECT * FROM %s WHERE expr(" + index + ", '" + text + "')");
         assertThat(command).isInstanceOf(PartitionRangeReadCommand.class);
         return AbstractJsonIndex.expression(command);
     }
@@ -213,7 +213,7 @@ public class JsonExpressionTest extends JsonCQLTester
     public void testNameWithoutTheIndex()
     {
         createTableWithIndex();
-        ReadCommand command = parseReadCommand("SELECT * FROM %s WHERE expr(" + index + ", '{\"sort\": {\"price\": 1}}')");
+        ReadCommand command = searchCommand("SELECT * FROM %s WHERE expr(" + index + ", '{\"sort\": {\"price\": 1}}')");
         assertThat(command.name()).contains("expr(" + index);
         dropIndex("DROP INDEX %s." + index);
         assertThat(command.name()).contains("expr(" + index);

@@ -443,11 +443,11 @@ public class RandomRowIndexTest extends JsonIndexTester
             rows = rows();
             found = find(() -> {
                 List<String> ids = new ArrayList<>();
-                for (com.datastax.driver.core.Row row : executeNetWithPaging(query, pageSize))
+                for (UntypedResultSet.Row row : searchRows(query, pageSize))
                     ids.add(row.getString("id") + (hasClusterings ? "/" + row.getInt("c") : ""));
                 return ids;
             });
-            count = find(() -> execute("SELECT count(*)" + where).one().getLong("count"));
+            count = find(() -> executeSearch("SELECT count(*)" + where).one().getLong("count"));
         }
         // a value can expire in between
         while (!rows.equals(rows()));
@@ -486,7 +486,7 @@ public class RandomRowIndexTest extends JsonIndexTester
                        ") LIMIT 1000";
         List<Row> rows = rows();
         Set<String> found = new TreeSet<>();
-        for (UntypedResultSet.Row row : find(() -> execute(query)))
+        for (UntypedResultSet.Row row : find(() -> executeSearch(query)))
             found.add(row.getString("id") + (hasClusterings ? "/" + row.getInt("c") : ""));
         Predicate<Row> hasWords = row -> isInOneColumn ? words.isIn(row, "title") || words.isIn(row, "body") : words.isIn(row, "title", "body");
         assertThat(found).as(inCql(query) + "\nof the rows " + rows + '\n').isEqualTo(rows.stream().filter(condition.test.and(hasWords)).map(row -> row.key).collect(Collectors.toCollection(TreeSet::new)));

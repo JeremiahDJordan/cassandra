@@ -78,7 +78,7 @@ public class JsonRowsWithHitsTest extends SortedJsonQueryTester
                 requests.incrementAndGet();
                 return false;
             }).drop();
-            List<String> orders = List.of(BY_PRICE, "{\"sort\":{\"title\":\"red\"}}");
+            List<String> orders = List.of(BY_PRICE, "{\"query\":{\"match\":{\"title\":\"red\"}}}");
             List<Integer> counts = new ArrayList<>();
             for (String order : orders)
             {

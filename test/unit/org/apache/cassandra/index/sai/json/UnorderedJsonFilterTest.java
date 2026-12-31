@@ -56,7 +56,7 @@ public class UnorderedJsonFilterTest extends JsonIndexTester
 
     private List<String> matching(String filter) throws Exception
     {
-        ReadCommand command = parseReadCommand("SELECT id FROM %s WHERE expr(" + index + ", '{\"filter\": " + filter.replace("%", "%%") + "}')");
+        ReadCommand command = searchCommand("SELECT id FROM %s WHERE expr(" + index + ", '{\"filter\": " + filter.replace("%", "%%") + "}')");
         List<String> ids = new ArrayList<>();
         for (Partition partition : Util.getAllUnfiltered(command))
         {
@@ -100,7 +100,7 @@ public class UnorderedJsonFilterTest extends JsonIndexTester
         for (int i = 0; i < 200; i++)
             insert("k" + i, "{\"title\":\"red shoes\",\"price\":" + i + "}");
         String values = IntStream.range(0, 100).mapToObj(String::valueOf).collect(Collectors.joining(","));
-        String query = "SELECT id FROM %s WHERE id = ? AND expr(" + index + ", '{\"filter\":{\"title\":{\"$match\":\"red\"},\"price\":{\"$in\":[" + values + "]}}}')";
+        String query = "SELECT id FROM %s WHERE id = ? AND expr(" + index + ", '{\"query\":{\"bool\":{\"filter\":[{\"match\":{\"title\":\"red\"}},{\"terms\":{\"price\":[" + values + "]}}]}}}')";
         beforeAndAfterFlush(() -> {
             assertRows(execute(query, "k99"), row("k99"));
             assertEmpty(execute(query, "k100"));

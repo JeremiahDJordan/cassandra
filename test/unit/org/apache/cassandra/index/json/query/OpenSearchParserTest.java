@@ -43,9 +43,10 @@ public class OpenSearchParserTest
 
     private String translate(String body)
     {
-        OpenSearchParser parser = new OpenSearchParser(paths, () -> ColumnMetadata.regularColumn("ks", "t", "v", VectorType.getInstance(FloatType.instance, 2)), 2, false);
-        ByteBuffer expression = parser.translate(ByteBufferUtil.bytes(body.replace('\'', '"')), List.of(), 0, null, false);
-        return expression == null ? null : UTF8Type.instance.compose(expression);
+        ByteBuffer expression = SearchParser.translate(ByteBufferUtil.bytes(body.replace('\'', '"')), paths,
+                                                       () -> ColumnMetadata.regularColumn("ks", "t", "v", VectorType.getInstance(FloatType.instance, 2)),
+                                                       2, false, List.of(), 0, null, false);
+        return UTF8Type.instance.compose(expression);
     }
 
     private void check(String body, String expected)
@@ -113,8 +114,8 @@ public class OpenSearchParserTest
         clause("'geo_polygon':{'p':{'points':[[1,2],[1,3],[2,2]]}}",
                "'p':{'$geoWithin':{'polygon':{'type':'Polygon','coordinates':[[[1.0,2.0],[1.0,3.0],[2.0,2.0],[1.0,2.0]]]}}}");
         clause("'geo_distance':{'distance':'2km','p':{'lat':59.91386880000000123,'lon':1}}", "'p':{'$geoWithin':{'circle':{'center':{'lon':1.0,'lat':59.9138688},'radius':2000.0}}}");
-        check("{'query':{'knn':{'v':{'vector':[0.1234567890123456789,2],'k':2}}}}", "{'sort':{'$vector':[0.1234567890123456789,2]}}");
-        check("{'query':{'knn':{'v':{'vector':[1,2],'k':3,'filter':{'term':{'n':1}}}}}}", "{'filter':{'n':{'$eq':1}},'sort':{'$vector':[1,2]}}");
+        check("{'query':{'knn':{'v':{'vector':[0.1234567890123456789,2],'k':2}}}}", "{'sort':{'$vector':[0.12345679,2.0]}}");
+        check("{'query':{'knn':{'v':{'vector':[1,2],'k':3,'filter':{'term':{'n':1}}}}}}", "{'filter':{'n':{'$eq':1}},'sort':{'$vector':[1.0,2.0]}}");
     }
 
     @Test
@@ -137,10 +138,6 @@ public class OpenSearchParserTest
     @Test
     public void testRefusals()
     {
-        assertThat(translate("{'filter':{'n':1}}")).isNull();
-        assertThat(translate("{'sort':{'n':1}}")).isNull();
-        assertThat(translate("{'sort':{'n':{'order':'asc'},'$key.id':1}}")).isNull();
-        assertThat(translate("{'sort':{'n':{'order':'asc'},'m':-1}}")).isNull();
         check("{'query':{'match_all':{'_name':'all'}},'track_scores':false}", "{}");
         reject("{'query':{'match_all':{}},'_name':'all'}", "_name");
         reject("{'query':{'match_all':{'_name':1}}}", "at query.match_all._name");

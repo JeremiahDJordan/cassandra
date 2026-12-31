@@ -189,7 +189,7 @@ public class PlacesOfDividedRowsTest extends JsonIndexTester
             List<Integer> expected = rows.keySet().stream().filter(id -> filter.getValue().test(rows.get(id))).collect(Collectors.toList());
             String search = "FROM %s WHERE expr(" + index + ", '{\"filter\": " + filter.getKey();
             assertThat(ids("SELECT id " + search + "}')")).as(message + filter).containsExactlyElementsOf(expected);
-            assertThat(execute("SELECT count(*) " + search + "}')").one().getLong("count")).as(message + filter + " count").isEqualTo(expected.size());
+            assertThat(executeSearch("SELECT count(*) " + search + "}')").one().getLong("count")).as(message + filter + " count").isEqualTo(expected.size());
             for (String[] paths : new String[][]{ { "a" }, { "attr.x" }, { "nums.0" }, { "tags.0" }, { "a", "attr.x" } })
             {
                 for (int order : new int[]{ 1, -1 })
@@ -218,7 +218,7 @@ public class PlacesOfDividedRowsTest extends JsonIndexTester
     private List<Integer> ids(String select) throws Throwable
     {
         List<Integer> ids = new ArrayList<>();
-        for (UntypedResultSet.Row row : execute(select))
+        for (UntypedResultSet.Row row : executeSearch(select))
             ids.add(row.getInt("id"));
         return ids;
     }
@@ -236,7 +236,7 @@ public class PlacesOfDividedRowsTest extends JsonIndexTester
         List<Integer> expected = rows.keySet().stream().sorted(all).limit(limit).collect(Collectors.toList());
         List<Integer> found = new ArrayList<>();
         String select = "SELECT id FROM %s WHERE expr(" + index + ", '" + expression + "')" + (limit == Integer.MAX_VALUE ? "" : " LIMIT " + limit);
-        for (com.datastax.driver.core.Row row : executeNetWithPaging(select, pageSize))
+        for (UntypedResultSet.Row row : searchRows(select, pageSize))
         {
             found.add(row.getInt("id"));
             if (changes && found.size() == 20)
@@ -471,7 +471,7 @@ public class PlacesOfDividedRowsTest extends JsonIndexTester
     private void assertSame(String expression, List<Integer> expected, Map<Integer, Map<String, Object>> rows, boolean inAnyOrder) throws Throwable
     {
         List<Integer> found = new ArrayList<>();
-        for (UntypedResultSet.Row row : execute("SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 100", expression))
+        for (UntypedResultSet.Row row : executeSearch("SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 100", expression))
             found.add(row.getInt("id"));
         List<Integer> wanted = new ArrayList<>(expected);
         if (inAnyOrder)

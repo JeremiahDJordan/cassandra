@@ -163,7 +163,7 @@ public class RandomPatternsTest extends JsonIndexTester
         });
         String description = condition.json + ", seed " + seed;
         assertThat(ids("{\"filter\": " + condition.json + '}', "")).as(description).isEqualTo(expected);
-        long count = execute("SELECT count(*) FROM %s WHERE expr(" + index + ", ?)", "{\"filter\": " + condition.json + '}').one().getLong("count");
+        long count = executeSearch("SELECT count(*) FROM %s WHERE expr(" + index + ", ?)", "{\"filter\": " + condition.json + '}').one().getLong("count");
         assertThat(count).as(description).isEqualTo(expected.size());
 
         // a rank needs the word, and the filter tests its rows
@@ -176,7 +176,7 @@ public class RandomPatternsTest extends JsonIndexTester
     private List<Integer> ids(String expression, String limit)
     {
         TreeSet<Integer> ids = new TreeSet<>();
-        for (UntypedResultSet.Row row : execute("SELECT id FROM %s WHERE expr(" + index + ", ?)" + limit, expression))
+        for (UntypedResultSet.Row row : executeSearch("SELECT id FROM %s WHERE expr(" + index + ", ?)" + limit, expression))
             assertThat(ids.add(row.getInt("id"))).isTrue();
         return new ArrayList<>(ids);
     }

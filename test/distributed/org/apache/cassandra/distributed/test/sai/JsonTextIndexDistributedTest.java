@@ -85,8 +85,8 @@ import static org.awaitility.Awaitility.await;
 public class JsonTextIndexDistributedTest extends JsonIndexTestBase
 {
     private static final int[] PAGE_SIZES = { 1, 3, 7, 50 };
-    private static final String RED_SHOES = "{\"sort\": {\"title\": \"red shoes\"}}";
-    private static final String PREFIX = "{\"sort\": {\"$search\": {\"query\": \"re\", \"path\": \"title\", \"prefix\": true}}}";
+    private static final String RED_SHOES = "{\"query\":{\"match\":{\"title\":\"red shoes\"}}}";
+    private static final String PREFIX = "{\"query\":{\"match_bool_prefix\":{\"title\":\"re\"}}}";
     private static final String SEARCH = "SELECT id, doc, note FROM %s WHERE expr(%s_idx, '" + RED_SHOES + "') LIMIT 10";
     private static final TextModel.Search ZORB = new TextModel.Search("zorb", Map.of("title", 1.0), false, 0, 0, true, 5);
     private static final String BY_ZORB = "{\"sort\": " + ZORB.sort() + '}';
@@ -177,7 +177,16 @@ public class JsonTextIndexDistributedTest extends JsonIndexTestBase
 
     private Iterator<Row> select(int coordinator, String cql, ConsistencyLevel consistency, int pageSize)
     {
-        Iterator<Object[]> rows = cluster.get(coordinator).coordinator().executeWithPaging(String.format(cql, table), consistency, pageSize);
+        return rows(SortedJsonQueryTester.searchRows(cluster.get(coordinator), String.format(cql, table), consistency, pageSize));
+    }
+
+    private Iterator<Row> selectClient(int coordinator, String cql, ConsistencyLevel consistency, int pageSize)
+    {
+        return rows(cluster.coordinator(coordinator).executeWithPaging(String.format(cql, table), consistency, pageSize));
+    }
+
+    private static Iterator<Row> rows(Iterator<Object[]> rows)
+    {
         return new Iterator<>()
         {
             @Override
@@ -565,7 +574,7 @@ public class JsonTextIndexDistributedTest extends JsonIndexTestBase
 
             for (ConsistencyLevel consistency : List.of(ConsistencyLevel.QUORUM, ConsistencyLevel.ALL))
             {
-                Object[][] rows = cluster.coordinator(coordinator).execute("SELECT id, score() FROM " + table + " WHERE expr(" + index() + ", '{\"sort\": {\"title\": \"red\"}}') LIMIT 10", consistency);
+                Object[][] rows = cluster.coordinator(coordinator).execute("SELECT id, score() FROM " + table + " WHERE expr(" + index() + ", '{\"query\":{\"match\":{\"title\":\"red\"}}}') LIMIT 10", consistency);
                 assertThat(rows).hasNumberOfRows(2);
                 assertThat((Float) rows[0][1]).as("%s at node %s", consistency, coordinator).isPositive().isEqualTo(rows[1][1]);
             }
@@ -575,7 +584,7 @@ public class JsonTextIndexDistributedTest extends JsonIndexTestBase
             assertThat(cluster.get(3).executeInternal("SELECT doc FROM " + table + " WHERE id = 'changed'")[0][0]).isEqualTo("{\"title\": \"red red\"}");
 
             // the paging state has the weights, so another node goes on with the same scores
-            String cql = "SELECT JSON id, score() FROM " + table + " WHERE expr(" + index() + ", '{\"sort\": {\"title\": \"red\"}}') LIMIT 10";
+            String cql = "SELECT JSON id, score() FROM " + table + " WHERE expr(" + index() + ", '{\"query\":{\"match\":{\"title\":\"red\"}}}') LIMIT 10";
             List<String> rows = (List<String>) SortedJsonQueryTester.page(cluster, coordinator, cql, ConsistencyLevel.QUORUM, 10, null)[0];
             Object[] first = SortedJsonQueryTester.page(cluster, coordinator, cql, ConsistencyLevel.QUORUM, 1, null);
             Object[] second = SortedJsonQueryTester.page(cluster, 1 + coordinator % 3, cql, ConsistencyLevel.QUORUM, 1, (byte[]) first[1]);
@@ -669,7 +678,8 @@ public class JsonTextIndexDistributedTest extends JsonIndexTestBase
             }
         }
 
-        String cql = String.format(searchFor(filter), table).replace("LIMIT 50", "LIMIT 1000");
+        String request = "{\"query\":{\"bool\":{\"filter\":{\"term\":{\"tenant\":1}},\"must\":{\"match_bool_prefix\":{\"title\":{\"query\":\"zorb\",\"max_expansions\":2}}}}}}";
+        String cql = String.format(searchFor(request), table).replace("LIMIT 50", "LIMIT 1000");
         // Keep maxOtherWords below the 676 distinct words so a non-narrow search must warn.
         try (WithProperties limit = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT, 50_000_000))
         {
@@ -827,7 +837,7 @@ public class JsonTextIndexDistributedTest extends JsonIndexTestBase
     {
         String plain = createScanningRows();
         String prefix = plain.replace(RED_SHOES, PREFIX);
-        List<String> expected = ids(select(1, prefix, ConsistencyLevel.QUORUM, 100));
+        List<String> expected = ids(selectClient(1, prefix, ConsistencyLevel.QUORUM, 100));
         assertThat(expected).hasSize(6);
 
         List<Integer> asked = new CopyOnWriteArrayList<>();
@@ -855,13 +865,13 @@ public class JsonTextIndexDistributedTest extends JsonIndexTestBase
                         if (failing <= maxFailing)
                         {
                             if (isPrefix)
-                                assertThat(ids(select(node, query, ConsistencyLevel.QUORUM, 100))).isEqualTo(expected);
+                                assertThat(ids(selectClient(node, query, ConsistencyLevel.QUORUM, 100))).isEqualTo(expected);
                             else
-                                assertThat(size(select(node, query, ConsistencyLevel.QUORUM, 100))).isEqualTo(6);
+                                assertThat(size(selectClient(node, query, ConsistencyLevel.QUORUM, 100))).isEqualTo(6);
                         }
                         else
                         {
-                            assertThatThrownBy(() -> select(node, query, ConsistencyLevel.QUORUM, 100)).hasMessageContaining("Operation failed");
+                            assertThatThrownBy(() -> selectClient(node, query, ConsistencyLevel.QUORUM, 100)).hasMessageContaining("Operation failed");
                         }
                         cluster.forEach(other -> other.runOnInstance(() -> ScanningJsonIndex.failingStatistics.set(0)));
                     }
@@ -916,8 +926,9 @@ public class JsonTextIndexDistributedTest extends JsonIndexTestBase
         int pages = 0;
         do
         {
-            Object[] page = SortedJsonQueryTester.page(cluster, coordinators[pages++ % coordinators.length], cql, consistency, pageSize, state);
-            ids.addAll((List<String>) page[0]);
+            Object[] page = SortedJsonQueryTester.searchPage(cluster.get(coordinators[pages++ % coordinators.length]), cql, consistency, pageSize, state);
+            for (Object[] row : (Object[][]) page[0])
+                ids.add((String) row[0]);
             state = (byte[]) page[1];
             if (pages == 1)
                 afterFirstPage.run();
@@ -972,7 +983,7 @@ public class JsonTextIndexDistributedTest extends JsonIndexTestBase
         String tableName = KEYSPACE + '.' + lastTable();
         for (int i = 0; i < 26; i++)
             cluster.get(1).coordinator().execute("INSERT INTO " + tableName + " (id, doc) VALUES (?, ?)", ConsistencyLevel.ALL, "k" + i, "{\"title\": \"zorb" + (char) ('a' + i) + "\"}");
-        String cql = String.format(searchFor(BY_ZORB), tableName);
+        String cql = String.format(searchFor("{\"query\":{\"match_bool_prefix\":{\"title\":{\"query\":\"zorb\",\"max_expansions\":5}}}}"), tableName);
         try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT, 10_000_000))
         {
             for (int coordinator = 1; coordinator <= 3; coordinator++)
@@ -1193,7 +1204,7 @@ public class JsonTextIndexDistributedTest extends JsonIndexTestBase
                 for (String query : new String[]{ search, byPrice })
                 {
                     int node = coordinator;
-                    assertThatThrownBy(() -> select(node, query, ConsistencyLevel.QUORUM, 100)).hasMessageContaining("is too expensive.");
+                    assertThatThrownBy(() -> selectClient(node, query, ConsistencyLevel.QUORUM, 100)).hasMessageContaining("is too expensive.");
                     int ofQuery = searches();
                     assertThat(ofQuery).as(query).isLessThanOrEqualTo(2);
                     begun += ofQuery;
@@ -1206,13 +1217,13 @@ public class JsonTextIndexDistributedTest extends JsonIndexTestBase
             for (int coordinator = 1; coordinator <= 3; coordinator++)
             {
                 int node = coordinator;
-                assertThatThrownBy(() -> select(node, unsorted, ConsistencyLevel.QUORUM, 100)).hasMessageContaining("is too expensive.");
+                assertThatThrownBy(() -> selectClient(node, unsorted, ConsistencyLevel.QUORUM, 100)).hasMessageContaining("is too expensive.");
             }
             await().atMost(10, TimeUnit.SECONDS).until(() -> endedByLimit() >= before + refused + 3);
             for (int coordinator = 1; coordinator <= 3; coordinator++)
             {
                 int node = coordinator;
-                assertThatThrownBy(() -> select(node, unsorted, ConsistencyLevel.ONE, 100)).hasMessageContaining("is too expensive.");
+                assertThatThrownBy(() -> selectClient(node, unsorted, ConsistencyLevel.ONE, 100)).hasMessageContaining("is too expensive.");
             }
 
             // Only remote replicas exceed the limit, so the refusal must travel back to the coordinator.
@@ -1220,22 +1231,22 @@ public class JsonTextIndexDistributedTest extends JsonIndexTestBase
             setSteps(2, 2 * (int) limit);
             setSteps(3, 2 * (int) limit);
             for (String query : new String[]{ search, byPrice, unsorted })
-                assertThatThrownBy(() -> select(1, query, ConsistencyLevel.QUORUM, 100)).as(query).hasMessageContaining("is too expensive.");
+                assertThatThrownBy(() -> selectClient(1, query, ConsistencyLevel.QUORUM, 100)).as(query).hasMessageContaining("is too expensive.");
 
             // six rows are read, each once, as they come with their hits
             for (int node = 1; node <= 3; node++)
                 setSteps(node, (int) limit - 5 * SearchSteps.ROW_READ);
-            assertThatThrownBy(() -> select(1, byPrice, ConsistencyLevel.QUORUM, 100)).hasMessageContaining("is too expensive.");
+            assertThatThrownBy(() -> selectClient(1, byPrice, ConsistencyLevel.QUORUM, 100)).hasMessageContaining("is too expensive.");
             for (int node = 1; node <= 3; node++)
                 setSteps(node, (int) limit - 7 * SearchSteps.ROW_READ);
-            assertThat(size(select(1, byPrice, ConsistencyLevel.QUORUM, 100))).isEqualTo(6);
+            assertThat(size(selectClient(1, byPrice, ConsistencyLevel.QUORUM, 100))).isEqualTo(6);
         }
         finally
         {
             for (int node = 1; node <= 3; node++)
                 setSteps(node, 0);
         }
-        assertThat(size(select(1, search, ConsistencyLevel.QUORUM, 100))).isEqualTo(6);
+        assertThat(size(selectClient(1, search, ConsistencyLevel.QUORUM, 100))).isEqualTo(6);
     }
 
     /**
@@ -1255,7 +1266,7 @@ public class JsonTextIndexDistributedTest extends JsonIndexTestBase
         try
         {
             for (String query : new String[]{ search, byPrice })
-                assertThat(size(select(1, query, ConsistencyLevel.ALL, 100))).isEqualTo(6);
+                assertThat(size(selectClient(1, query, ConsistencyLevel.ALL, 100))).isEqualTo(6);
         }
         finally
         {
@@ -1291,7 +1302,7 @@ public class JsonTextIndexDistributedTest extends JsonIndexTestBase
         {
             setHeld(true);
             cluster.forEach(node -> node.runOnInstance(() -> DatabaseDescriptor.setRangeRpcTimeout(1000)));
-            assertThatThrownBy(() -> select(1, search, ConsistencyLevel.QUORUM, 100)).hasMessageContaining("timed out");
+            assertThatThrownBy(() -> selectClient(1, search, ConsistencyLevel.QUORUM, 100)).hasMessageContaining("timed out");
             String tableName = lastTable();
             await().atMost(10, TimeUnit.SECONDS).untilAsserted(() -> {
                 int found = 0;
@@ -1340,7 +1351,7 @@ public class JsonTextIndexDistributedTest extends JsonIndexTestBase
                 {
                     int node = coordinator;
                     long start = System.nanoTime();
-                    assertThatThrownBy(() -> select(node, search, ConsistencyLevel.ALL, 100)).hasMessageContaining("is too expensive.");
+                    assertThatThrownBy(() -> selectClient(node, search, ConsistencyLevel.ALL, 100)).hasMessageContaining("is too expensive.");
                     waitForHeldSearches(0);
                     assertThat(System.nanoTime() - start).isLessThan(TimeUnit.SECONDS.toNanos(5));
                 }
@@ -1355,7 +1366,7 @@ public class JsonTextIndexDistributedTest extends JsonIndexTestBase
                 setSteps(node, 0);
         }
         assertThat(stops.get()).isPositive();
-        assertThat(size(select(1, search, ConsistencyLevel.ALL, 100))).isEqualTo(6);
+        assertThat(size(selectClient(1, search, ConsistencyLevel.ALL, 100))).isEqualTo(6);
     }
 
     private static void waitForHeldSearches(int count)

@@ -63,7 +63,6 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLStatement;
 import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.cql3.ColumnSpecification;
-import org.apache.cassandra.cql3.Constants;
 import org.apache.cassandra.cql3.EncodedRows;
 import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.cql3.PageSize;
@@ -133,7 +132,6 @@ import org.apache.cassandra.db.marshal.CompositeType;
 import org.apache.cassandra.db.marshal.FloatType;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.Redaction;
-import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.partitions.PartitionIterator;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.RowIterator;
@@ -2740,7 +2738,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
          */
         public RawStatement withSearch(String index, ByteBuffer expression)
         {
-            CustomIndexExpression search = new CustomIndexExpression(new QualifiedName(null, index), Constants.Literal.string(UTF8Type.instance.compose(expression)));
+            CustomIndexExpression search = CustomIndexExpression.search(index, expression);
             List<WhereClause.ExpressionElement> elements = List.of(whereClause.root(), new WhereClause.CustomIndexExpressionElement(search));
             return with(WhereClause.ofAll(elements), parameters.orderings);
         }

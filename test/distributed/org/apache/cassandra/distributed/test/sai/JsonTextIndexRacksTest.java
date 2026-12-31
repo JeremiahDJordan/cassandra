@@ -131,7 +131,7 @@ public class JsonTextIndexRacksTest extends JsonIndexTestBase
                 cluster.get(node).runOnInstance(() -> ScanningJsonIndex.statistics.set(0));
         }
         List<Row> rows = new ArrayList<>();
-        for (Object[] row : cluster.get(coordinator).coordinator().execute("SELECT id, doc, note FROM " + TABLE + " WHERE expr(t_idx, '{\"sort\": " + search.sort() + "}') LIMIT 500",
+        for (Object[] row : SortedJsonQueryTester.searchRows(cluster.get(coordinator), "SELECT id, doc, note FROM " + TABLE + " WHERE expr(t_idx, '{\"sort\": " + search.sort() + "}') LIMIT 500",
                                                                            consistency))
             rows.add(new Row((String) row[0], (String) row[1], (String) row[2]));
         if (cluster.get(coordinator).callOnInstance(() -> ScanningJsonIndex.statistics.get()) > 0)
@@ -283,7 +283,7 @@ public class JsonTextIndexRacksTest extends JsonIndexTestBase
         });
         assertThat(keys).doesNotContain(-1);
         int busy = keys[2];
-        String query = "SELECT id FROM " + TABLE + " WHERE token(id) = token(?) AND expr(t_idx, '{\"sort\": {\"title\": \"red blue shoe wool coat\"}}') LIMIT 10";
+        String query = "SELECT id FROM " + TABLE + " WHERE token(id) = token(?) AND expr(t_idx, '{\"query\":{\"match\":{\"title\":\"red blue shoe wool coat\"}}}') LIMIT 10";
         ExecutorService executor = Executors.newFixedThreadPool(2);
         try
         {
@@ -414,7 +414,7 @@ public class JsonTextIndexRacksTest extends JsonIndexTestBase
                 ScanningJsonIndex.searches.set(0);
             });
         }
-        assertThat(cluster.get(coordinator).coordinator().execute("SELECT id FROM " + TABLE + " WHERE id IN (" + String.join(", ", ids) + ") AND expr(t_idx, '{\"sort\": " + search.sort() + "}') LIMIT 20",
+        assertThat(SortedJsonQueryTester.searchRows(cluster.get(coordinator), "SELECT id FROM " + TABLE + " WHERE id IN (" + String.join(", ", ids) + ") AND expr(t_idx, '{\"sort\": " + search.sort() + "}') LIMIT 20",
                                                                   ConsistencyLevel.LOCAL_QUORUM)).hasNumberOfRows(ids.size());
         int[] all = new int[4];
         Set<Integer> counting = new TreeSet<>();
@@ -526,9 +526,9 @@ public class JsonTextIndexRacksTest extends JsonIndexTestBase
         {
             for (boolean needsWords : new boolean[]{ true, false })
             {
-                TextModel.Search search = needsWords ? new TextModel.Search("zorb", Map.of("title", 1.0), false, 0, 0, true, 5)
-                                                     : new TextModel.Search("shoe", Map.of("title", 1.0), false, 0, 0, false);
-                String query = "SELECT id FROM " + TABLE + " WHERE expr(t_idx, '{\"sort\": " + search.sort() + "}') LIMIT 20";
+                String expression = needsWords ? "{\"query\":{\"match_bool_prefix\":{\"title\":{\"query\":\"zorb\",\"max_expansions\":5}}}}"
+                                               : "{\"query\":{\"match\":{\"title\":\"shoe\"}}}";
+                String query = "SELECT id FROM " + TABLE + " WHERE expr(t_idx, '" + expression + "') LIMIT 20";
                 ConsistencyLevel consistency = needsWords ? ConsistencyLevel.ONE : ConsistencyLevel.ALL;
                 Object[] first = SortedJsonQueryTester.page(threeRacks, 1, query, consistency, 1, null);
                 assertThat(first[1]).isNotNull();
@@ -560,7 +560,7 @@ public class JsonTextIndexRacksTest extends JsonIndexTestBase
     public void testWaitForReplacement() throws Exception
     {
         threeRacks.forEach(node -> node.runOnInstance(() -> DatabaseDescriptor.setDynamicBadnessThreshold(Double.MAX_VALUE)));
-        String query = "SELECT id FROM " + TABLE + " WHERE expr(t_idx, '{\"sort\": {\"title\": \"shoe\"}}') LIMIT 20";
+        String query = "SELECT id FROM " + TABLE + " WHERE expr(t_idx, '{\"query\":{\"match\":{\"title\":\"shoe\"}}}') LIMIT 20";
         Object[] first = SortedJsonQueryTester.page(threeRacks, 1, query, ConsistencyLevel.ONE, 1, null);
         assertThat(first[1]).isNotNull();
         ExecutorService executor = Executors.newFixedThreadPool(2);
@@ -677,7 +677,7 @@ public class JsonTextIndexRacksTest extends JsonIndexTestBase
     private static int count(Cluster cluster, int coordinator, String words, ConsistencyLevel consistency)
     {
         TextModel.Search search = new TextModel.Search(words, Map.of("title", 1.0), false, 0, 0, false);
-        return cluster.get(coordinator).coordinator().execute("SELECT id FROM " + TABLE + " WHERE expr(t_idx, '{\"sort\": " + search.sort() + "}') LIMIT 100", consistency).length;
+        return SortedJsonQueryTester.searchRows(cluster.get(coordinator), "SELECT id FROM " + TABLE + " WHERE expr(t_idx, '{\"sort\": " + search.sort() + "}') LIMIT 100", consistency).length;
     }
 
     private static int turnedAway(Cluster cluster)

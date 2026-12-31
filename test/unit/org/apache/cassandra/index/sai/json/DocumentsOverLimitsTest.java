@@ -95,8 +95,8 @@ public class DocumentsOverLimitsTest extends JsonSAITester
             for (int pageSize : new int[]{ 2, 100 })
             {
                 List<Row> rows = new ArrayList<>();
-                for (com.datastax.driver.core.Row row : executeNetWithPaging(query.cql(index), pageSize))
-                    rows.add(new Row(row.getString(0), row.getString(1), row.getString(2)));
+                for (UntypedResultSet.Row row : searchRows(query.cql(index), pageSize))
+                    rows.add(new Row(row.getString("id"), row.has("doc") ? row.getString("doc") : null, row.has("note") ? row.getString("note") : null));
                 JsonTableModel.assertSameRows(message + ", " + (query.expression().length() > 1000 ? "long name" : query), model.select(query), rows);
             }
         }
@@ -241,12 +241,12 @@ public class DocumentsOverLimitsTest extends JsonSAITester
         String select = "SELECT id FROM %s WHERE expr(" + index + ", ?)";
         String phrase = "{\"title\": {\"$phrase\": \"red shoes\"}}";
         beforeAndAfterFlush(() -> {
-            assertRows(execute(select, "{\"filter\": " + phrase + '}'), row("ordered"));
-            assertRowsIgnoringOrder(execute(select, "{\"filter\": {\"$not\": " + phrase + "}}"), row("reversed"), row("member"));
+            assertRows(executeSearch(select, "{\"filter\": " + phrase + '}'), row("ordered"));
+            assertRowsIgnoringOrder(executeSearch(select, "{\"filter\": {\"$not\": " + phrase + "}}"), row("reversed"), row("member"));
             // a path with the texts of others
-            assertRowsIgnoringOrder(execute(select, "{\"filter\": {\"all\": {\"$phrase\": \"red shoes\"}}}"), row("ordered"), row("member"));
-            assertRowsIgnoringOrder(execute(select, "{\"filter\": {\"all\": {\"$match\": \"red\"}}}"), row("ordered"), row("member"), row("reversed"));
-            assertRowsIgnoringOrder(execute(select + " LIMIT 10", "{\"sort\": {\"all\": \"red\"}}"), row("ordered"), row("member"), row("reversed"));
+            assertRowsIgnoringOrder(executeSearch(select, "{\"filter\": {\"all\": {\"$phrase\": \"red shoes\"}}}"), row("ordered"), row("member"));
+            assertRowsIgnoringOrder(executeSearch(select, "{\"filter\": {\"all\": {\"$match\": \"red\"}}}"), row("ordered"), row("member"), row("reversed"));
+            assertRowsIgnoringOrder(executeSearch(select + " LIMIT 10", "{\"sort\": {\"all\": \"red\"}}"), row("ordered"), row("member"), row("reversed"));
         });
     }
 
@@ -282,7 +282,7 @@ public class DocumentsOverLimitsTest extends JsonSAITester
                                                     "{\"sort\": {\"all\": \"" + word + "\"}}", "{\"filter\": {\"all\": {\"$phrase\": \"" + word + "\"}}}" })
             {
                 List<String> ids = new ArrayList<>();
-                for (UntypedResultSet.Row row : execute("SELECT id FROM %s WHERE expr(" + index + ", '" + expression + "') LIMIT 100"))
+                for (UntypedResultSet.Row row : executeSearch("SELECT id FROM %s WHERE expr(" + index + ", '" + expression + "') LIMIT 100"))
                     ids.add(row.getString("id"));
                 assertThat(ids).as(message + ", " + expression).hasSize(word.equals("red") ? 21 : 1).allMatch(id -> id.startsWith(word));
             }

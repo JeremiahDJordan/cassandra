@@ -31,6 +31,7 @@ import org.junit.AfterClass;
 import org.junit.BeforeClass;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.index.json.JsonCQLTester;
 import org.apache.cassandra.index.json.JsonTableModel;
@@ -102,6 +103,14 @@ public abstract class JsonPartitionsTester extends JsonCQLTester
         return rows;
     }
 
+    protected List<Row> modelRows(String query, IntSupplier pageSize)
+    {
+        List<Row> rows = new ArrayList<>();
+        for (UntypedResultSet.Row row : searchRows(query, pageSize))
+            rows.add(new Row(row.getString("id"), row.has("doc") ? row.getString("doc") : null, row.has("note") ? row.getString("note") : null));
+        return rows;
+    }
+
     protected List<Row> pages(String query, IntSupplier pageSize)
     {
         List<Row> rows = new ArrayList<>();
@@ -163,9 +172,9 @@ public abstract class JsonPartitionsTester extends JsonCQLTester
                         expected = expected.subList(0, query.limit);
                     String cql = query.cql(index).replaceFirst(" WHERE ", in(ids));
                     JsonTableModel.assertSameRows("seed " + seed + ", round " + round + ", " + ids + ", " + query, expected,
-                                                  pages(cql, () -> PAGE_SIZES[random.nextInt(PAGE_SIZES.length)]));
+                                                  modelRows(cql, () -> PAGE_SIZES[random.nextInt(PAGE_SIZES.length)]));
                     if (query.limit == 0)
-                        assertThat(executeNet(cql.replace("id, doc, note", "COUNT(*)")).one().getLong(0)).as(cql).isEqualTo(expected.size());
+                        assertThat(executeSearch(cql.replace("id, doc, note", "COUNT(*)")).one().getLong("count")).as(cql).isEqualTo(expected.size());
                 }
             }
         }
@@ -208,7 +217,7 @@ public abstract class JsonPartitionsTester extends JsonCQLTester
             List<String> ids = someIds(random, keys);
             List<Row> rows = table.rows().stream().filter(row -> ids.contains(row.id)).collect(Collectors.toList());
             String cql = query.cql(index).replaceFirst(" WHERE ", in(ids));
-            List<Row> found = pages(cql, () -> PAGE_SIZES[random.nextInt(PAGE_SIZES.length)]);
+            List<Row> found = modelRows(cql, () -> PAGE_SIZES[random.nextInt(PAGE_SIZES.length)]);
             String description = message + ", " + ids + ", " + query;
             if (isCompacted)
             {
@@ -218,7 +227,7 @@ public abstract class JsonPartitionsTester extends JsonCQLTester
             }
             List<Row> expected = query.filter(rows).stream().filter(row -> TextModel.matches(query.search, row)).collect(Collectors.toList());
             assertThat(found).as(description).doesNotHaveDuplicates().hasSize(Math.min(query.limit, expected.size())).isSubsetOf(expected);
-            assertThat(found).as(description + ", single page").isEqualTo(pages(cql, () -> 5000));
+            assertThat(found).as(description + ", single page").isEqualTo(modelRows(cql, () -> 5000));
         }
     }
 }

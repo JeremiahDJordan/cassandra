@@ -62,7 +62,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 public class SortedJsonReadsTest extends JsonIndexTestBase
 {
     private static final String[] EXPRESSIONS = { "{\"sort\": {\"price\": 1}}",
-                                                  "{\"sort\": {\"$search\": {\"query\": \"shoe\", \"path\": \"title\"}}}" };
+                                                  "{\"query\":{\"match\":{\"title\":\"shoe\"}}}" };
     /** With one replica of each row. */
     private static final String SPREAD = "spread";
 

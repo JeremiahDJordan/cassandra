@@ -398,10 +398,10 @@ public abstract class RowHistoriesTester extends JsonIndexTester
                     expected.add(row.id);
             }
 
-            compare("The filter " + name, expected, execute("SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 5000", expression));
+            compare("The filter " + name, expected, executeLocalSearch("SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 5000", expression));
             try
             {
-                UntypedResultSet inOrder = execute("SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 5000", "{\"filter\": " + json + ", \"sort\": {\"a\": 1}}");
+                UntypedResultSet inOrder = executeLocalSearch("SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 5000", "{\"filter\": " + json + ", \"sort\": {\"a\": 1}}");
                 compare("The sorted filter " + name, expected, inOrder);
                 sorted++;
             }
@@ -413,7 +413,7 @@ public abstract class RowHistoriesTester extends JsonIndexTester
             }
 
             long before = countedFromLists();
-            long count = execute("SELECT count(*) FROM %s WHERE expr(" + index + ", ?)", expression).one().getLong("count");
+            long count = executeLocalSearch("SELECT count(*) FROM %s WHERE expr(" + index + ", ?)", expression).one().getLong("count");
             boolean isFromLists = countedFromLists() > before;
             counts++;
             fromLists += isFromLists ? 1 : 0;
@@ -424,7 +424,7 @@ public abstract class RowHistoriesTester extends JsonIndexTester
             }
 
             // as a coordinator asks a node for some of its ranges
-            PartitionRangeReadCommand command = (PartitionRangeReadCommand) parseReadCommand("SELECT count(*) FROM %s WHERE expr(" + index + ", '" + expression + "')");
+            PartitionRangeReadCommand command = (PartitionRangeReadCommand) searchCommand("SELECT count(*) FROM %s WHERE expr(" + index + ", '" + expression + "')");
             int[] bounds = { 0, random.nextInt(idsByToken.length + 1), random.nextInt(idsByToken.length + 1), random.nextInt(idsByToken.length + 1), idsByToken.length };
             Arrays.sort(bounds);
             for (int i = 0; i + 1 < bounds.length; i++)
@@ -495,7 +495,7 @@ public abstract class RowHistoriesTester extends JsonIndexTester
     {
         if (most == 0)
             return 0;
-        PartitionRangeReadCommand command = (PartitionRangeReadCommand) parseReadCommand("SELECT count(*) FROM %s WHERE expr(" + index + ", '" + expression + "')");
+        PartitionRangeReadCommand command = (PartitionRangeReadCommand) searchCommand("SELECT count(*) FROM %s WHERE expr(" + index + ", '" + expression + "')");
         OptionalLong count = countIn(command, from, to);
         if (count.isEmpty() || count.getAsLong() == expectedIn(expected, from, to))
             return most;
