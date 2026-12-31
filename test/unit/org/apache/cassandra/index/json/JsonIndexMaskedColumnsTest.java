@@ -16,18 +16,28 @@
 
 package org.apache.cassandra.index.json;
 
+import java.util.List;
+
 import org.junit.After;
 import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
+import com.datastax.driver.core.PagingState;
+import com.datastax.driver.core.ResultSet;
+import com.datastax.driver.core.SimpleStatement;
+
+import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
+import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.index.StubIndex;
 import org.apache.cassandra.index.sai.json.JsonIndex;
+import org.apache.cassandra.schema.ColumnMetadata;
 
 import static java.lang.String.format;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * The permissions that a query with the expression of an index needs on a table with masked columns.
@@ -270,6 +280,137 @@ public class JsonIndexMaskedColumnsTest extends JsonCQLTester
             assertInvalidMessageNet("cannot query masked columns [id]",
                                     "SELECT id FROM %s WHERE (expr(" + other + ", 'x') AND note = 'a') OR (expr(" + index + ", " + quoted(expression) + ") AND note = 'b') ALLOW FILTERING");
         useSuperUser();
+    }
+
+    /**
+     * The paging state of a sorted query has the values that the rows are sorted by, and the key.
+     */
+    @Test
+    public void testPagesOfSortedQueries() throws Throwable
+    {
+        alterTable("ALTER TABLE %s ADD note text");
+        for (int i = 0; i < 29; i++)
+            executeNet("INSERT INTO %s (id, doc, note) VALUES (?, ?, 'x')", "k" + i, "{\"n\": " + i + ", \"title\": \"red\"}");
+        executeNet(format("GRANT SELECT_MASKED ON ALL KEYSPACES TO %s", USER));
+        String[] sorts = { "{\"sort\": {\"n\": 1}}", "{\"filter\": {\"title\": \"red\"}, \"sort\": {\"n\": -1, \"title\": 1}}", "{\"sort\": {\"title\": \"red\"}}" };
+        assertPages("note", null, sorts);
+        assertPages("doc", "Sorted paging on a masked column requires UNMASK", sorts);
+        assertPages("id", "Sorted paging with a masked primary key requires UNMASK", sorts);
+        assertPages("id", "Sorted paging on a masked column requires UNMASK", "{\"sort\": {\"n\": 1, \"$key.id\": 1}}");
+    }
+
+    /**
+     * @param refusal for a user without UNMASK, {@code null} if there is none
+     */
+    private void assertPages(String masked, String refusal, String... expressions) throws Throwable
+    {
+        alterTable("ALTER TABLE %s ALTER " + masked + " MASKED WITH DEFAULT");
+        for (String expression : expressions)
+        {
+            String query = "SELECT id FROM %s WHERE expr(" + index + ", '" + expression + "') LIMIT ";
+            ResultSet pages = executeNetWithPaging(query + 30, 7);
+            assertThat(pages.getAvailableWithoutFetching()).isEqualTo(7);
+            PagingState state = pages.getExecutionInfo().getPagingState();
+            byte[] place = pages.getExecutionInfo().getPagingStateUnsafe();
+            assertThat(pages.all()).hasSize(30);
+
+            useUser(USER, PASSWORD);
+            ResultSet page = executeNetWithPaging(query + 20, 7);
+            assertThat(page.getAvailableWithoutFetching()).isEqualTo(refusal == null ? 7 : 20);
+            assertThat(page.getExecutionInfo().getPagingState() == null).isEqualTo(refusal != null);
+            assertThat(page.all()).hasSize(20);
+            assertThat(executeNetWithPaging("SELECT id FROM %s WHERE expr(" + index + ", '{}')", 7).getAvailableWithoutFetching()).isEqualTo(7);
+            // the rows after an offset are in one page for everybody
+            assertThat(executeNetWithPaging(query + "10 OFFSET 15", 7).getAvailableWithoutFetching()).isEqualTo(10);
+            if (refusal != null)
+            {
+                assertThatThrownBy(() -> sessionNet().execute(new SimpleStatement(formatQuery(query + 30)).setFetchSize(7).setPagingState(state))).hasMessageContaining(refusal);
+                String grouped = query.replace("id FROM", "DISTINCT id FROM").replace("LIMIT", "GROUP BY id LIMIT") + 30;
+                assertThatThrownBy(() -> sessionNet().execute(new SimpleStatement(formatQuery(grouped)).setFetchSize(7).setPagingStateUnsafe(place))).hasMessageContaining(refusal);
+                if (!expression.endsWith("\"red\"}}"))
+                {
+                    assertThatThrownBy(() -> executeNetWithPaging(query + 1001, 7)).hasMessageContaining(refusal);
+                    assertThat(executeNetWithPaging(query + "10 OFFSET 1000", 7).all()).isEmpty();
+                }
+            }
+            useSuperUser();
+        }
+        alterTable("ALTER TABLE %s ALTER " + masked + " DROP MASKED");
+    }
+
+    /**
+     * A search in rows restricts the columns that it names.
+     */
+    @Test
+    public void testColumnsOfRows() throws Throwable
+    {
+        try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_ROWS, true))
+        {
+            createTable("CREATE TABLE %s (tenant text, id int, votes int, title text, notes text, PRIMARY KEY ((tenant, id)))");
+            index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "' WITH OPTIONS = {'text_paths': 'title, notes'}");
+            executeNet("INSERT INTO %s (tenant, id, votes, title, notes) VALUES ('a', 1, 5, 'red', 'fox')");
+            assertRestricted("{\"filter\": {\"votes\": 5}}", "votes");
+            assertRestricted("{\"filter\": {\"$not\": {\"votes\": {\"$gt\": 7}}}}", "votes");
+            assertRestricted("{\"sort\": {\"title\": 1, \"votes\": 1}}", "title", "votes");
+            assertRestricted("{\"filter\": {\"title\": {\"$like\": \"r%\"}}}", "title");
+            assertRestricted("{\"filter\": {\"notes, title\": {\"$match\": \"red\"}}}", "title", "notes");
+            assertRestricted("{\"filter\": {\"title\": {\"$phrase\": \"red\"}}}", "title");
+            assertRestricted("{\"sort\": {\"$search\": {\"query\": \"red\", \"path\": [\"notes\", \"title\"]}}}", "title", "notes");
+            assertRestricted("{\"filter\": {\"votes\": 5, \"tenant\": {\"$ne\": \"b\"}}}", "tenant", "votes");
+            assertRestricted("{\"sort\": {\"tenant\": 1, \"votes\": 1}}", "tenant", "votes");
+            assertRestricted("{\"filter\": {\"id\": {\"$gte\": 1}}}", "id");
+            assertRestricted("{\"sort\": {\"votes\": 1, \"id\": 1}}", "id", "votes");
+
+            // the only column of the key, whose conditions can name rows
+            createTable("CREATE TABLE %s (id int PRIMARY KEY, votes int, title text, notes text)");
+            index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "' WITH OPTIONS = {'text_paths': 'title, notes'}");
+            executeNet("INSERT INTO %s (id, votes, title, notes) VALUES (1, 5, 'red', 'fox')");
+            for (String expression : new String[]{ "{\"filter\": {\"id\": 1}}", "{\"filter\": {\"id\": {\"$ne\": 2}}}", "{\"filter\": {\"id\": {\"$lt\": 2}}}", "{\"sort\": {\"id\": 1}}" })
+                assertRestricted(expression, "id");
+        }
+    }
+
+    /**
+     * @param expression that finds the only row
+     * @param named the columns that need a permission if they are masked
+     */
+    private void assertRestricted(String expression, String... named) throws Throwable
+    {
+        String select = "SELECT votes FROM %s WHERE expr(" + index + ", ?) LIMIT 5";
+        for (ColumnMetadata column : currentTableMetadata().columns())
+        {
+            String masked = column.name.toString();
+            alterTable("ALTER TABLE %s ALTER " + masked + " MASKED WITH DEFAULT");
+            useUser(USER, PASSWORD);
+            if (List.of(named).contains(masked))
+                assertInvalidMessageNet("cannot query masked columns [" + masked + ']', select, expression);
+            else
+                assertThat(executeNet(select, expression).all()).as(expression + " with a mask on " + masked).hasSize(1);
+            useSuperUser();
+            alterTable("ALTER TABLE %s ALTER " + masked + " DROP MASKED");
+        }
+    }
+
+    /**
+     * Each column of a ranked search has a part in the score.
+     */
+    @Test
+    public void testScoreOfRows() throws Throwable
+    {
+        try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_ROWS, true))
+        {
+            createTable("CREATE TABLE %s (id int PRIMARY KEY, title text, notes text)");
+            index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "' WITH OPTIONS = {'text_paths': 'title, notes'}");
+            executeNet("INSERT INTO %s (id, title, notes) VALUES (1, 'red', 'fox')");
+            executeNet(format("GRANT SELECT_MASKED ON ALL KEYSPACES TO %s", USER));
+            alterTable("ALTER TABLE %s ALTER notes MASKED WITH DEFAULT");
+            String select = "SELECT score() FROM %s WHERE expr(" + index + ", ?) LIMIT 5";
+            useUser(USER, PASSWORD);
+            for (String paths : new String[]{ "\"title\", \"notes\"", "\"notes\", \"title\"" })
+                assertInvalidMessageNet("cannot select the score of masked column notes", select, "{\"sort\": {\"$search\": {\"query\": \"red\", \"path\": [" + paths + "]}}}");
+            assertThat(executeNet(select, "{\"sort\": {\"title\": \"red\"}}").one().getFloat(0)).isPositive();
+            useSuperUser();
+        }
     }
 
     @Test

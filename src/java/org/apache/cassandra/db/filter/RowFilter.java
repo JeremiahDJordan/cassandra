@@ -4221,7 +4221,7 @@ public class RowFilter
         }
 
         /**
-         * @return whether the result depends on the values of a column that isn't among those that its index depends on
+         * @return whether the result depends on the values of a column, unless its index depends on it for every expression
          */
         public boolean restricts(ColumnMetadata column)
         {
@@ -4239,6 +4239,14 @@ public class RowFilter
          * @return whether it gives the order of the rows, which only its index knows
          */
         public boolean isOrdered()
+        {
+            return false;
+        }
+
+        /**
+         * @return whether the order of the rows that it gives depends on the values of the column
+         */
+        public boolean isOrderedBy(ColumnMetadata column)
         {
             return false;
         }

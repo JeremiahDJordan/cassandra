@@ -1080,6 +1080,11 @@ New features
     - A page of a sorted query on a JSON index stops when its rows pass page_weight_fail_threshold, as in other queries,
       and the next page goes on from there. A query without pages, with a LIMIT below the page size or by the similarity
       to a vector returns fewer rows then.
+      Sorted paging needs the UNMASK permission if the sorted column or a primary key column is masked. Without it, a query
+      with a LIMIT of up to 1,000 returns its rows in one page, and one with a larger LIMIT that needs pages is refused.
+    - A search on a JSON index needs the SELECT_MASKED or UNMASK permission for each masked column that its filter or order
+      names, also for a key column in the order. On an index of rows, masked columns that it doesn't name need none.
+      score() needs UNMASK for each masked column that it is computed from.
     - JSON indexes count together with storage-attached indexes for the thresholds sai_indexes_per_table and
       sai_indexes_total. Words of text_paths that are longer than 1024 bytes aren't indexed, and a write with such a word
       returns a warning. As with a storage-attached index, a write is refused if a tuple or user type in its clustering

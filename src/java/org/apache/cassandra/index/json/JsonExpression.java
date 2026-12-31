@@ -295,10 +295,46 @@ public final class JsonExpression extends RowFilter.CustomExpression
     @Override
     public boolean restricts(ColumnMetadata column)
     {
-        if (column.isPartitionKey())
-            return query().usesId();
+        if (column.isPartitionKey() && query().usesId())
+            return true;
+        if (documents.areMerged() && parsed().matcher.members().contains(column.name.toString()))
+            return true;
+        return isOrderedBy(column);
+    }
+
+    @Override
+    public boolean isOrderedBy(ColumnMetadata other)
+    {
         SortOrder sort = query().sort();
-        return sort != null && sort.vector() != null && column.name.equals(orderColumn().name);
+        if (sort == null)
+            return false;
+        if (sort.vector() != null)
+            return other.name.equals(orderColumn().name);
+        String name = other.name.toString();
+        for (SortOrder.Field field : sort.fields())
+        {
+            if (field.keyColumn != null ? field.keyColumn.equals(name) : isIn(other, EscapedPaths.split(field.path)))
+                return true;
+        }
+        if (sort.search() == null)
+            return false;
+        for (int i = 0; i < sort.search().pathCount(); i++)
+        {
+            for (List<String> place : textPaths.places(sort.search().path(i)))
+            {
+                if (isIn(other, place))
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * @return whether the values at the path are in the column
+     */
+    private boolean isIn(ColumnMetadata other, List<String> path)
+    {
+        return column == null ? path.get(0).equals(other.name.toString()) : other.name.equals(column.name);
     }
 
     @Override

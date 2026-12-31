@@ -1322,7 +1322,8 @@ public class StatementRestrictions
         {
             for (ExternalRestriction restriction : filterRestrictions.getExternalExpressions())
             {
-                if (dependsOn(restriction, column))
+                Index index = targetIndex(restriction);
+                if (index != null && index.dependsOn(column) && !index.restrictsColumnsByValue())
                     return true;
             }
         }

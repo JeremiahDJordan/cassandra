@@ -495,6 +495,15 @@ public abstract class AbstractJsonIndex implements Index
         return new JsonExpression(table, metadata, value, column, documents, idType, textPaths);
     }
 
+    /**
+     * A row has all columns, but a search needs only those that it names.
+     */
+    @Override
+    public boolean restrictsColumnsByValue()
+    {
+        return documents.areMerged();
+    }
+
     @Override
     public boolean isFilterOfOrdering(Ordering.Expression ordering)
     {

@@ -35,6 +35,7 @@ import java.util.Set;
 import java.util.SortedSet;
 import java.util.TreeMap;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Predicate;
 import java.util.function.UnaryOperator;
 import java.util.stream.Collectors;
 import javax.annotation.Nullable;
@@ -615,6 +616,12 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                 pageSize.getUnit() == PageSize.PageUnit.ROWS && !pageSize.isCompleted(userLimits.count(), PageSize.PageUnit.ROWS));
     }
 
+    private boolean canSkipPaging(ReadQuery query, PageSize pageSize, int userOffset, @Nullable AggregationSpecification aggregationSpec, QueryOptions options, ClientState state)
+    {
+        return aggregationSpec == null && canSkipPaging(query.limits(), pageSize, options.getPagingState(), query.isTopK())
+               || needsSinglePage(query, userOffset, aggregationSpec, options, state);
+    }
+
     @Override
     public ResultMessage.Rows execute(QueryState state, QueryOptions options, Dispatcher.RequestTime requestTime)
     {
@@ -831,7 +838,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                                             boolean unmask,
                                             @Nullable Facets.Counts facetCounts)
     {
-        if (aggregationSpec == null && canSkipPaging(query.limits(), pageSize, options.getPagingState(), query.isTopK()))
+        if (canSkipPaging(query, pageSize, userOffset, aggregationSpec, options, state.getClientState()))
             return execute(query, options, state.getClientState(), selectors, nowInSec, userLimit, userOffset, null,
                            requestTime, unmask);
 
@@ -1247,6 +1254,11 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
         checkNotNull(column, Selectable.WithScore.NO_SCORE);
         // the index can have the column as it was before it got its mask
         authorizeScore(state, table.getColumn(column.name));
+        for (ColumnMetadata other : table.columns())
+        {
+            if (other.isMasked() && expression.isOrderedBy(other))
+                authorizeScore(state, other);
+        }
     }
 
     /**
@@ -1713,7 +1725,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
         // verb handlers (for internode messages), so RequestTracker.instance.get() always returns null here.
         try (ReadExecutionController executionController = query.executionController())
         {
-            if (aggregationSpec == null && canSkipPaging(query.limits(), pageSize, options.getPagingState(), query.isTopK()))
+            if (canSkipPaging(query, pageSize, userOffset, aggregationSpec, options, state.getClientState()))
             {
                 try (PartitionIterator data = limitPageWeight(query, query.executeInternal(executionController), state.getClientState()))
                 {
@@ -2084,16 +2096,48 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                                                                    MessagingService::supportsDataStax23Features).isEmpty())
             return "Sorted paging requires all participating nodes to support DS 23 in the 5.0 family";
 
-        // The paging state holds the values of the sort column and the primary key.
-        if (table.hasMaskedColumns() && !state.hasTablePermission(table, Permission.UNMASK))
-        {
-            if (ordering.column().isMasked())
+        return maskedPagingRefusal(state, ordering.column()::equals);
+    }
+
+    /**
+     * The paging state of a sorted query holds the values that it is sorted by and the primary key.
+     *
+     * @param sortedBy whether the order of the rows depends on a column
+     * @return why the user can't have a paging state, or {@code null} if they can
+     */
+    @Nullable
+    private String maskedPagingRefusal(ClientState state, Predicate<ColumnMetadata> sortedBy)
+    {
+        if (!table.hasMaskedColumns() || state.hasTablePermission(table, Permission.UNMASK))
+            return null;
+
+        for (ColumnMetadata column : table.columns())
+            if (column.isMasked() && sortedBy.test(column))
                 return "Sorted paging on a masked column requires UNMASK";
-            for (ColumnMetadata key : table.primaryKeyColumns())
-                if (key.isMasked())
-                    return "Sorted paging with a masked primary key requires UNMASK";
-        }
+        for (ColumnMetadata key : table.primaryKeyColumns())
+            if (key.isMasked())
+                return "Sorted paging with a masked primary key requires UNMASK";
         return null;
+    }
+
+    /**
+     * Whether a query that a custom expression sorts returns all its rows at once, as the user can't have its paging state.
+     */
+    private boolean needsSinglePage(ReadQuery query, int userOffset, @Nullable AggregationSpecification aggregationSpec, QueryOptions options, ClientState state)
+    {
+        RowFilter.CustomExpression expression = query.rowFilter().customExpression;
+        if (expression == null || !expression.isOrdered())
+            return false;
+
+        String refusal = maskedPagingRefusal(state, expression::isOrderedBy);
+        if (refusal == null)
+            return false;
+        checkTrue(options.getPagingState() == null, refusal);
+        // these are in one page anyway
+        if (userOffset != NO_OFFSET || aggregationSpec != null)
+            return false;
+        checkTrue(query.limits().count() <= MAX_TOP_K, refusal);
+        return true;
     }
 
     private DataLimits getDataLimits(ClientState clientState,

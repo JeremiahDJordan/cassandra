@@ -556,6 +556,15 @@ public interface Index
     }
 
     /**
+     * Returns whether a custom expression on this index only restricts some of the columns that the index depends on, which
+     * {@link RowFilter.CustomExpression#restricts} tells once its value is bound.
+     */
+    default boolean restrictsColumnsByValue()
+    {
+        return false;
+    }
+
+    /**
      * Returns whether a custom expression on this index can be a filter in the plan of a query that another index orders.
      *
      * @param ordering of the query, by a column that isn't a clustering one
