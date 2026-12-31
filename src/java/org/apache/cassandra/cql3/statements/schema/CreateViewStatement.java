@@ -32,6 +32,7 @@ import org.apache.cassandra.cql3.restrictions.StatementRestrictions;
 import org.apache.cassandra.cql3.selection.RawSelector;
 import org.apache.cassandra.cql3.selection.Selectable;
 import org.apache.cassandra.cql3.statements.StatementType;
+import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.guardrails.Guardrails;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.ReversedType;
@@ -333,6 +334,10 @@ public final class CreateViewStatement extends AlterSchemaStatement
 
         ViewMetadata view = new ViewMetadata(table.id, table.name, rawColumns.isEmpty(), whereClause, builder.build());
         view.metadata.validate();
+
+        // Each write to the base table builds this query to filter the view, and fails if the filter has, for example, an
+        // empty partition key or a null.
+        new View(view, Keyspace.openAndGetStore(table)).getReadQuery();
 
         return schema.withAddedOrUpdated(keyspace.withSwapped(keyspace.views.with(view)));
     }
