@@ -20,17 +20,13 @@ package org.apache.cassandra.db;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
-import com.google.common.base.Preconditions;
-
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
-import org.apache.cassandra.db.filter.TombstoneOverwhelmingException;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.exceptions.InvalidRequestException;
-import org.apache.cassandra.exceptions.QueryCancelledException;
 import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.net.DseCompat;
 import org.apache.cassandra.net.IVerbHandler;
@@ -134,44 +130,20 @@ public class ReadCommandVerbHandler implements IVerbHandler<ReadCommand>
 
         ReadResponse response;
         long readStartNanos = Clock.Global.nanoTime();
-        try (ReadExecutionController controller = command.executionController(message.trackRepairedData());
-             UnfilteredPartitionIterator iterator = command.executeLocally(controller))
+        MessageReadExecution execution = new MessageReadExecution(message);
+        try
         {
-            // DSE compatibility mode: the data for a pre-4.0 coordinator is built at its version
-            int version = DseCompat.enabled() && !command.isDigestQuery()
-                          ? MessagingService.instance().versions.get(message.from())
-                          : MessagingService.current_version;
-            response = version < MessagingService.VERSION_40
-                       ? command.createResponse(iterator, controller.getRepairedDataInfo(), version)
-                       : command.createResponse(iterator, controller.getRepairedDataInfo());
-        }
-        catch (RejectException e)
-        {
-            // TombstoneOverwhelmingException should always be propagated as a failure,
-            // even when tracking warnings, as it indicates a guardrail violation that
-            // must be reported to the client
-            if (!command.isTrackingWarnings() || e instanceof TombstoneOverwhelmingException)
-                throw e;
-
-            // make sure to log as the exception is swallowed
-            logger.error(e.getMessage());
-
-            response = command.createEmptyResponse();
-            Message<ReadResponse> reply = message.responseWith(response);
-            reply = MessageParams.addToMessage(reply);
-
-            MessagingService.instance().send(reply, message.from());
-            return;
+            response = execution.execute(command, message.trackRepairedData());
         }
         catch (AssertionError t)
         {
             throw new AssertionError(String.format("Caught an error while trying to process the command: %s", command.toRedactedCQLString()), t);
         }
-        catch (QueryCancelledException e)
+
+        if (execution.isRejected)
         {
-            logger.debug("Query cancelled (timeout)", e);
-            response = null;
-            Preconditions.checkState(!command.isCompleted(), "Read marked as completed despite being aborted by timeout to table %s", command.metadata());
+            MessagingService.instance().send(MessageParams.addToMessage(message.responseWith(response)), message.from());
+            return;
         }
 
         if (command.complete())
@@ -183,6 +155,37 @@ public class ReadCommandVerbHandler implements IVerbHandler<ReadCommand>
         {
             Tracing.trace("Discarding partial response to {} (timed out)", message.from());
             MessagingService.instance().metrics.recordDroppedMessage(message, message.elapsedSinceCreated(NANOSECONDS), NANOSECONDS);
+        }
+    }
+
+    private static final class MessageReadExecution implements ReadExecution
+    {
+        private final Message<ReadCommand> message;
+        private boolean isRejected;
+
+        private MessageReadExecution(Message<ReadCommand> message)
+        {
+            this.message = message;
+        }
+
+        @Override
+        public ReadResponse createResponse(ReadCommand command, UnfilteredPartitionIterator iterator, RepairedDataInfo repairedDataInfo)
+        {
+            // DSE compatibility mode: the data for a pre-4.0 coordinator is built at its version
+            int version = DseCompat.enabled() && !command.isDigestQuery()
+                          ? MessagingService.instance().versions.get(message.from())
+                          : MessagingService.current_version;
+            return version < MessagingService.VERSION_40
+                   ? command.createResponse(iterator, repairedDataInfo, version)
+                   : command.createResponse(iterator, repairedDataInfo);
+        }
+
+        @Override
+        public void onRejection(RejectException rejection)
+        {
+            // make sure to log as the exception is swallowed
+            logger.error(rejection.getMessage());
+            isRejected = true;
         }
     }
 
