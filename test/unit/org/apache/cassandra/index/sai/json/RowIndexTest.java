@@ -1625,6 +1625,115 @@ public class RowIndexTest extends JsonIndexTester
         return ((JsonIndexGroup) getCurrentColumnFamilyStore().indexManager.listIndexGroups().iterator().next()).queryMetrics.totalRowsFetched.getCount();
     }
 
+    private void assertFoundInPages(Set<Integer> expected, boolean isLookedUp, String filter) throws Throwable
+    {
+        Injections.Counter lookUps = Injections.newCounter("look_ups_" + UUID.randomUUID())
+                                               .add(InvokePointBuilder.newInvokePoint().onClass(DividedRows.class.getName()).onMethod("inAllSources").atEntry())
+                                               .build();
+        Injections.inject(lookUps);
+        for (int pageSize : new int[]{ 1, 3, 100 })
+        {
+            List<Integer> found = new ArrayList<>();
+            for (com.datastax.driver.core.Row row : executeNetWithPaging("SELECT id FROM %s WHERE expr(" + index + ", '{\"filter\": " + filter + "}') LIMIT 1000", pageSize))
+                found.add(row.getInt("id"));
+            // each once
+            assertThat(found).as("%s in pages of %d", filter, pageSize).containsExactlyInAnyOrderElementsOf(expected);
+        }
+        assertThat(lookUps.get() > 0).as(filter).isEqualTo(isLookedUp);
+    }
+
+    /**
+     * A search in no order finds rows with parts in several places by one condition, when it gets to them.
+     */
+    @Test
+    public void testDividedRowsThatAreReached() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int, c int, s set<int>)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        for (int id = 0; id < 300; id++)
+            execute("UPDATE %s SET a = 5, b = 1, s = {1} WHERE id = ?", id);
+        // these only have b, which is gone later in the last two
+        for (int id = 1000; id < 1010; id++)
+            execute("UPDATE %s SET b = 1 WHERE id = ?", id);
+        execute("UPDATE %s USING TTL 1 SET b = 1 WHERE id = 1010");
+        flush();
+        for (int id = 0; id < 300; id++)
+            execute("UPDATE %s SET c = 1, s = s + {2} WHERE id = ?", id);
+        // the value that matches is only in the older part, and was overwritten or deleted
+        for (int id = 0; id < 50; id++)
+            execute("UPDATE %s SET a = 6 WHERE id = ?", id);
+        execute("UPDATE %s SET a = null WHERE id = 50");
+        execute("DELETE FROM %s WHERE id = 51");
+        // only the newer part has it, and the older one the other value
+        for (int id = 1000; id < 1008; id++)
+            execute("UPDATE %s SET a = 5 WHERE id = ?", id);
+        for (int id : new int[]{ 1008, 1009 })
+        {
+            execute("DELETE FROM %s WHERE id = ?", id);
+            execute("UPDATE %s SET a = 5 WHERE id = ?", id);
+        }
+        execute("UPDATE %s SET a = 5 WHERE id = 1010");
+        Thread.sleep(2000);
+        Set<Integer> both = new HashSet<>();
+        for (int id = 52; id < 300; id++)
+            both.add(id);
+        Set<Integer> withSet = new HashSet<>(both);
+        for (int id = 1000; id < 1008; id++)
+            both.add(id);
+        Set<Integer> all = new HashSet<>(both);
+        all.addAll(List.of(1008, 1009, 1010));
+        beforeAndAfterFlush(() -> {
+            for (int minMatches : new int[]{ 1, 4096 })
+            {
+                DividedRows.minMatches = minMatches;
+                // another condition that few rows match saves reads
+                boolean isLookedUp = minMatches > 1;
+                assertFoundInPages(all, false, "{\"a\": 5}");
+                assertFoundInPages(both, isLookedUp, "{\"a\": 5, \"b\": 1}");
+                assertFoundInPages(both, isLookedUp, "{\"a\": {\"$gt\": 4, \"$lt\": 6}, \"b\": {\"$ne\": 2, \"$exists\": true}}");
+                assertFoundInPages(Set.of(1008, 1009), isLookedUp, "{\"a\": 5, \"id\": {\"$lt\": 1010}, \"b\": {\"$exists\": false}}");
+                // each member of the $and can be in another part
+                assertFoundInPages(both, false, "{\"$or\": [{\"a\": 5, \"b\": 1}, {\"a\": 7, \"c\": 1}]}");
+                // no part has the whole set
+                assertFoundInPages(withSet, false, "{\"a\": 5, \"s\": {\"$size\": 2}}");
+                assertFoundInPages(withSet, false, "{\"a\": 5, \"$or\": [{\"s\": {\"$size\": 2}}, {\"b\": 9}]}");
+            }
+        });
+    }
+
+    /**
+     * A page can end between them, and between two parts of one of them.
+     */
+    @Test
+    public void testDividedRowsWithOneToken() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id blob PRIMARY KEY, a int, b int)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        List<ByteBuffer> keys = new ArrayList<>();
+        for (int i = 0; i < 6; i++)
+            keys.add(Util.generateMurmurCollision(ByteBufferUtil.bytes("one_token"), (byte) i));
+        for (ByteBuffer key : keys)
+            execute("UPDATE %s SET a = 5, b = 1 WHERE id = ?", key);
+        flush();
+        for (ByteBuffer key : keys)
+            execute("UPDATE %s SET a = 5 WHERE id = ?", key);
+        beforeAndAfterFlush(() -> {
+            for (int minMatches : new int[]{ 1, 4096 })
+            {
+                DividedRows.minMatches = minMatches;
+                for (int pageSize = 1; pageSize < 5; pageSize++)
+                {
+                    List<ByteBuffer> found = new ArrayList<>();
+                    for (com.datastax.driver.core.Row row : executeNetWithPaging("SELECT id FROM %s WHERE expr(" + index + ", '{\"filter\": {\"a\": 5, \"b\": 1}}')", pageSize))
+                        found.add(row.getBytes("id"));
+                    assertThat(found).containsExactlyInAnyOrderElementsOf(keys);
+                }
+            }
+        });
+    }
+
     /**
      * Each of the two matches many rows, and both only few, which the search has to know before it leaves them to the read.
      */

@@ -180,7 +180,10 @@ final class FilterConditions
         if (conditions.isEmpty())
             return;
         SegmentCondition candidates = divided.asCondition();
-        conditions.replaceAll(condition -> place != null && condition.isAt(place) ? condition : SegmentCondition.union(List.of(condition, candidates)));
+        SegmentCondition leading = divided.leading();
+        conditions.replaceAll(condition -> condition == leading || place != null && condition.isAt(place) ? condition : SegmentCondition.union(List.of(condition, candidates)));
+        if (leading != null && !conditions.contains(leading))
+            conditions.add(0, leading);
         for (String path : missing)
             conditions.add(divided.withoutValue(path));
     }

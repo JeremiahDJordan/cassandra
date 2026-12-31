@@ -58,6 +58,7 @@ import org.apache.cassandra.index.sai.disk.json.ListedRows;
 import org.apache.cassandra.index.sai.disk.json.MemorySearch;
 import org.apache.cassandra.index.sai.disk.json.RowSearch;
 import org.apache.cassandra.index.sai.disk.json.RowSet;
+import org.apache.cassandra.index.sai.disk.json.RowTests;
 import org.apache.cassandra.index.sai.disk.json.SegmentCondition;
 import org.apache.cassandra.index.sai.disk.json.SegmentReader;
 import org.apache.cassandra.index.sai.disk.json.TableRows;
@@ -164,6 +165,9 @@ final class DividedRows
     /** For each source the rows that may match, ascending, or {@code null} for all that are divided. */
     @Nullable
     private int[][] candidates;
+    /** The condition by which a search finds the divided rows when it gets to them, in place of {@link #candidates} that are looked up before. */
+    @Nullable
+    private final SegmentCondition leading;
     /** Conditions that a candidate may not match. */
     private final List<SegmentCondition> leftOut = new ArrayList<>();
     /** How many were left out so far, as too many rows match them or no part can decide them. */
@@ -185,6 +189,14 @@ final class DividedRows
      */
     DividedRows(JsonIndexView view, List<SegmentCondition> conditions, SearchLimit work) throws IOException
     {
+        this(view, conditions, false, work);
+    }
+
+    /**
+     * @param isInNoOrder for a search that can find the divided rows when it gets to them, and doesn't need all their parts
+     */
+    DividedRows(JsonIndexView view, List<SegmentCondition> conditions, boolean isInNoOrder, SearchLimit work) throws IOException
+    {
         this.view = view;
         this.work = work;
         this.compared = view.dividedRows();
@@ -200,7 +212,8 @@ final class DividedRows
             hasRows |= hasRows(i);
         }
         isEmpty = !hasRows;
-        Matches matches = isEmpty ? null : matchAll(conditions, Long.MAX_VALUE, true, leftOut);
+        leading = isEmpty || !isInNoOrder ? null : findLeading(conditions);
+        Matches matches = isEmpty || leading != null ? null : matchAll(conditions, Long.MAX_VALUE, true, leftOut);
         candidates = matches == null ? null : inAllSources(matches);
         work.release(temporary);
         long rows = 0;
@@ -209,7 +222,66 @@ final class DividedRows
         // with the bounds of their runs
         work.hold(this, temporary, 3L * Integer.BYTES * rows);
         if (!isEmpty)
-            Tracing.trace("{} rows with columns in several SSTables or memtables can match", candidates == null ? "All" : rows);
+            Tracing.trace("{} rows with columns in several SSTables or memtables can match", leading != null ? "Only the reached" : candidates == null ? "All" : rows);
+    }
+
+    @Nullable
+    SegmentCondition leading()
+    {
+        return leading;
+    }
+
+    /**
+     * @return the condition that the fewest rows match, or {@code null} if another one keeps so few that the look-ups save reads. If none does, the same rows are read as with
+     * them
+     */
+    @Nullable
+    private SegmentCondition findLeading(List<SegmentCondition> conditions) throws IOException
+    {
+        Map<SegmentCondition, Double> shares = shares(conditions);
+        SegmentCondition first = null;
+        SegmentCondition fewest = null;
+        for (SegmentCondition condition : conditions)
+        {
+            SegmentCondition other = condition.leading(any -> share(any, shares));
+            if (other != null && (fewest == null || share(other, shares) < share(fewest, shares)))
+            {
+                first = condition;
+                fewest = other;
+            }
+        }
+        long rows = 0;
+        for (JsonIndexView.Source source : sources)
+            rows = Math.max(rows, source instanceof JsonIndexView.Segment ? ((JsonIndexView.Segment) source).rowCount() : ((JsonIndexView.Shard) source).end);
+        for (SegmentCondition condition : conditions)
+        {
+            SegmentCondition other = condition == first ? null : condition.leading(any -> share(any, shares));
+            if (other != null && share(other, shares) * rows <= limit(rows))
+                return null;
+        }
+        return fewest;
+    }
+
+    /**
+     * @return how many rows of a segment can match a condition that is looked up
+     */
+    private static long limit(long rows)
+    {
+        return Math.max(minMatches, rows / ROWS_FOR_A_MATCH);
+    }
+
+    /**
+     * @param shares of all but the unions that {@link SegmentCondition#leading} makes
+     */
+    private static double share(SegmentCondition condition, Map<SegmentCondition, Double> shares)
+    {
+        Double share = shares.get(condition);
+        if (share != null)
+            return share;
+        double shareOfOthers = 1;
+        for (SegmentCondition member : condition.members())
+            shareOfOthers *= 1 - share(member, shares);
+        return 1 - shareOfOthers;
     }
 
     /**
@@ -661,6 +733,47 @@ final class DividedRows
     }
 
     /**
+     * @return the share of the rows that match, in all segments and shards, 1 if it isn't known. A segment can have only some of the columns, so one of them isn't enough
+     */
+    private Map<SegmentCondition, Double> shares(List<SegmentCondition> conditions) throws IOException
+    {
+        Map<SegmentCondition, Double> shares = new IdentityHashMap<>();
+        for (SegmentCondition condition : conditions)
+            addShares(condition, shares);
+        return shares;
+    }
+
+    private void addShares(SegmentCondition condition, Map<SegmentCondition, Double> shares) throws IOException
+    {
+        if (!condition.isKnownFromParts())
+        {
+            shares.put(condition, 1.0);
+            return;
+        }
+        for (SegmentCondition member : condition.members())
+            addShares(member, shares);
+        double matches = 0;
+        long rows = 0;
+        for (JsonIndexView.Segment segment : view.segments())
+        {
+            if (segment.rowCount() == 0)
+                continue;
+            work.spend(SearchSteps.lookedUp(condition.lookups()));
+            rows += segment.rowCount();
+            matches += condition.isRange() ? RowTests.estimate(segment.reader, segment, List.of(condition), new int[]{ 0, segment.rowCount() }, work)
+                                           : segment.rowCount() * ConditionEstimate.of(segment.reader, condition).share;
+        }
+        for (int i = 0; i < view.shards().size(); i++)
+        {
+            MemorySearch.Shard shard = view.searchedShard(i);
+            work.spend(SearchSteps.lookedUp(condition.lookups()));
+            rows += shard.rowCount();
+            matches += shard.rowCount() * ConditionEstimate.of(shard, condition).share;
+        }
+        shares.put(condition, rows == 0 ? 1 : Math.min(1, matches / rows));
+    }
+
+    /**
      * @param hasLimit whether a condition is also left out that matches many rows of a segment, however many are worth it
      */
     @Nullable
@@ -726,7 +839,7 @@ final class DividedRows
         int[] ranges = segment.rowsIn(work);
         if (ranges.length == 0)
             return true;
-        long limit = hasLimit ? Math.min(most, Math.max(minMatches, segment.rowCount() / ROWS_FOR_A_MATCH)) : most;
+        long limit = hasLimit ? Math.min(most, limit(segment.rowCount())) : most;
         int[] batch = new int[rowsAtOnce];
         IntArrayList rows = new IntArrayList();
         try (ListedRows divided = listed(source); RowSearch search = search(segment, divided, condition, ranges))
@@ -901,7 +1014,7 @@ final class DividedRows
                 continue;
             if (!(sources.get(source) instanceof JsonIndexView.Segment))
             {
-                rows.put(view.searchedShard(source - view.segments().size()), candidates == null ? allOfShard(source) : candidates[source]);
+                rows.put(view.searchedShard(source - view.segments().size()), candidates != null ? candidates[source] : leading != null ? ofShard(source, leading) : allOfShard(source));
                 continue;
             }
             JsonIndexView.Segment segment = (JsonIndexView.Segment) sources.get(source);
@@ -909,6 +1022,25 @@ final class DividedRows
             lists.put(segment.reader, () -> known != null ? known : new AllOfSegment(source));
         }
         return isNegated ? SegmentCondition.notRows(lists, rows) : SegmentCondition.rows(lists, rows);
+    }
+
+    /**
+     * @return the divided rows of a shard that match a condition
+     */
+    private int[] ofShard(int source, SegmentCondition condition) throws IOException
+    {
+        IntArrayList rows = new IntArrayList();
+        RowIterator found = view.searchedShard(source - view.segments().size()).rows(List.of(condition), true, work).iterator();
+        try (Walk divided = new Walk(source))
+        {
+            for (int row = found.next(); row != RowIterator.END; row = found.next())
+            {
+                if (divided.contains(row))
+                    rows.add(row);
+            }
+        }
+        work.hold(this, sources.get(source), (long) Integer.BYTES * rows.size());
+        return rows.toArray();
     }
 
     private int[] allOfShard(int source) throws IOException

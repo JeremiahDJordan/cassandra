@@ -27,6 +27,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Supplier;
+import java.util.function.ToDoubleFunction;
 import javax.annotation.Nullable;
 
 import org.apache.cassandra.index.json.geo.PointArea;
@@ -206,6 +207,49 @@ public final class SegmentCondition
     public boolean isKnownFromParts()
     {
         return !needsWholeValue && kind != Kind.NOT;
+    }
+
+    /**
+     * If a divided row matches, one of its parts matches the leading condition by itself, whichever parts have the rest. An intersection leads by one of its members, as each
+     * can match in another part, and a union only by all of them.
+     *
+     * @param share of the rows that match
+     * @return {@code null} if no part can tell, as for {@link #isKnownFromParts}
+     */
+    @Nullable
+    public SegmentCondition leading(ToDoubleFunction<SegmentCondition> share)
+    {
+        if (!isKnownFromParts())
+            return null;
+        switch (kind)
+        {
+            case INTERSECTION:
+                SegmentCondition fewest = null;
+                for (SegmentCondition member : members)
+                {
+                    SegmentCondition leading = member.leading(share);
+                    if (leading != null && (fewest == null || share.applyAsDouble(leading) < share.applyAsDouble(fewest)))
+                        fewest = leading;
+                }
+                return fewest;
+            case UNION:
+                List<SegmentCondition> all = new ArrayList<>(members.size());
+                for (SegmentCondition member : members)
+                {
+                    SegmentCondition leading = member.leading(share);
+                    if (leading == null)
+                        return null;
+                    all.add(leading);
+                }
+                return all.equals(members) ? this : union(all);
+            default:
+                return this;
+        }
+    }
+
+    public boolean isRange()
+    {
+        return kind == Kind.RANGE;
     }
 
     /**
