@@ -94,6 +94,29 @@ public abstract class CASCommonTestCases extends CASTestBase
     }
 
     @Test
+    public void testBatchDeletingWrittenRows() throws Throwable
+    {
+        String fullTableName = KEYSPACE + "." + tableName();
+        getCluster().schemaChange("CREATE TABLE " + fullTableName + " (pk int, ck int, v int, PRIMARY KEY (pk, ck))");
+
+        assertBatchDeletingWrittenRow(fullTableName, 1, "");
+        assertBatchDeletingWrittenRow(fullTableName, 2, " AND ck >= 2", row(2, 1, 1));
+        assertBatchDeletingWrittenRow(fullTableName, 3, " AND ck = 2", row(3, 1, 1));
+    }
+
+    private void assertBatchDeletingWrittenRow(String fullTableName, int pk, String restrictions, Object[]... expected)
+    {
+        getCluster().coordinator(1).execute("INSERT INTO " + fullTableName + " (pk, ck, v) VALUES (?, 1, 1) IF NOT EXISTS", org.apache.cassandra.distributed.api.ConsistencyLevel.QUORUM, pk);
+        assertRows(getCluster().coordinator(1).execute("BEGIN BATCH " +
+                                                       "DELETE FROM " + fullTableName + " WHERE pk = ?" + restrictions + "; " +
+                                                       "INSERT INTO " + fullTableName + " (pk, ck, v) VALUES (?, 2, 2) IF NOT EXISTS; " +
+                                                       "APPLY BATCH", org.apache.cassandra.distributed.api.ConsistencyLevel.QUORUM, pk, pk),
+                   row(true));
+        assertRows(getCluster().coordinator(1).execute("SELECT * FROM " + fullTableName + " WHERE pk = ?", org.apache.cassandra.distributed.api.ConsistencyLevel.SERIAL, pk),
+                   expected);
+    }
+
+    @Test
     public void incompletePrepare() throws Throwable
     {
         String tableName = tableName();
