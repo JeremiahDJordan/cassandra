@@ -76,6 +76,12 @@ final class FilterPrinter
                 return print(condition, "$all", list(condition));
             case NOT_ALL:
                 return "{\"$not\":" + print(condition, "$all", list(condition)) + '}';
+            case NOT_GT:
+            case NOT_GTE:
+            case NOT_LT:
+            case NOT_LTE:
+                String range = '$' + condition.operator().negation().name().toLowerCase();
+                return "{\"$not\":" + print(condition, range, print(condition.literals().get(0))) + '}';
             case NOT_LIKE:
                 return "{\"$not\":" + print(condition, "$like", print(condition.literals().get(0))) + '}';
             case NOT_FUZZY:

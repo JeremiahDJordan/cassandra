@@ -98,7 +98,7 @@ public class JsonIndexTest extends JsonIndexTester
         SortOrder order = by("price", false);
         assertThat(ids("{\"n\": {\"$gt\": 10}}", order)).containsExactly("eleven");
         assertThat(ids("{\"n\": {\"$gte\": 10}}", order)).containsExactly("ten", "eleven");
-        assertThat(ids("{\"$not\": {\"n\": {\"$lt\": 10}}}", order)).containsExactly("ten", "eleven");
+        assertThat(ids("{\"$not\": {\"n\": {\"$lt\": 10}}}", order)).containsExactly("large", "ten", "eleven");
     }
 
     @Test

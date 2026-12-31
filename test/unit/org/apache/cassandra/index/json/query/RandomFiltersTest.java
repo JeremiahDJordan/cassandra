@@ -299,14 +299,6 @@ public class RandomFiltersTest
                     return "$ne";
                 case "$ne":
                     return "$eq";
-                case "$gt":
-                    return "$lte";
-                case "$gte":
-                    return "$lt";
-                case "$lt":
-                    return "$gte";
-                case "$lte":
-                    return "$gt";
                 case "$in":
                     return "$nin";
                 case "$nin":

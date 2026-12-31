@@ -17,13 +17,14 @@
 package org.apache.cassandra.index.json.query;
 
 /**
- * The operators of a {@link Filter.Condition}. A negation accepts every valid document that the operator does not, but
- * the opposite of a range is another range, which does not accept a missing path either.
+ * The operators of a {@link Filter.Condition}. A negation accepts every valid document that the operator does not.
  */
 public enum Operator
 {
     EQ, NE,
     GT, GTE, LT, LTE,
+    /** Unlike the opposite ranges also for a missing path and for values of other types. */
+    NOT_GT, NOT_GTE, NOT_LT, NOT_LTE,
     IN, NOT_IN,
     /** Every value of the list. */
     ALL,
@@ -54,13 +55,21 @@ public enum Operator
             case NE:
                 return EQ;
             case GT:
-                return LTE;
+                return NOT_GT;
             case GTE:
-                return LT;
+                return NOT_GTE;
             case LT:
-                return GTE;
+                return NOT_LT;
             case LTE:
+                return NOT_LTE;
+            case NOT_GT:
                 return GT;
+            case NOT_GTE:
+                return GTE;
+            case NOT_LT:
+                return LT;
+            case NOT_LTE:
+                return LTE;
             case IN:
                 return NOT_IN;
             case NOT_IN:
@@ -101,6 +110,11 @@ public enum Operator
     public boolean isRange()
     {
         return this == GT || this == GTE || this == LT || this == LTE;
+    }
+
+    public boolean isNegatedRange()
+    {
+        return this == NOT_GT || this == NOT_GTE || this == NOT_LT || this == NOT_LTE;
     }
 
     public boolean isLowerBound()

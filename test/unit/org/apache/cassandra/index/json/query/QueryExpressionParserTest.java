@@ -370,7 +370,7 @@ public class QueryExpressionParserTest
                      "{\"$and\":[{\"b\":{\"$eq\":1}},{\"a\":{\"$gt\":1}}," +
                      "{\"a\":{\"$lt\":5}},{\"a\":{\"$exists\":true}}]}");
         assertFilter("{\"$not\": {\"b\": 1, \"a\": {\"$gt\": 1, \"$lt\": 5}}}",
-                     "{\"$or\":[{\"b\":{\"$ne\":1}},{\"a\":{\"$lte\":1}},{\"a\":{\"$gte\":5}}]}");
+                     "{\"$or\":[{\"b\":{\"$ne\":1}},{\"$not\":{\"a\":{\"$gt\":1}}},{\"$not\":{\"a\":{\"$lt\":5}}}]}");
     }
 
     @Test
@@ -413,12 +413,12 @@ public class QueryExpressionParserTest
     {
         assertNegation("{\"a\":{\"$eq\":1}}", "{\"a\":{\"$ne\":1}}");
         assertNegation("{\"a\":{\"$in\":[1,2]}}", "{\"a\":{\"$nin\":[1,2]}}");
-        assertNegation("{\"a\":{\"$gt\":1}}", "{\"a\":{\"$lte\":1}}");
-        assertNegation("{\"a\":{\"$gte\":1}}", "{\"a\":{\"$lt\":1}}");
+        for (String range : List.of("$gt", "$gte", "$lt", "$lte"))
+            assertNegation("{\"a\":{\"" + range + "\":1}}", "{\"$not\":{\"a\":{\"" + range + "\":1}}}");
         assertNegation("{\"a\":{\"$exists\":true}}", "{\"a\":{\"$exists\":false}}");
         assertNegation("{\"$vector\":{\"$exists\":true}}", "{\"$vector\":{\"$exists\":false}}");
         assertNegation("{\"$and\":[{\"a\":{\"$eq\":1}},{\"b\":{\"$gt\":2}}]}",
-                       "{\"$or\":[{\"a\":{\"$ne\":1}},{\"b\":{\"$lte\":2}}]}");
+                       "{\"$or\":[{\"a\":{\"$ne\":1}},{\"$not\":{\"b\":{\"$gt\":2}}}]}");
         assertNegation("{}", "{\"$or\":[]}");
 
         Filter.Condition size = (Filter.Condition) filter("{\"$not\": {\"a\": {\"$size\": 2}}}");
@@ -735,7 +735,7 @@ public class QueryExpressionParserTest
         assertIdConditions("{\"_id\": {\"$gt\": 1, \"$in\": [2, 3], \"$nin\": [], \"$exists\": true}}", true,
                            "'_id' GT", "'_id' IN");
         assertIdConditions("{\"$not\": {\"$or\": [{\"_id\": {\"$ne\": 1}}, {\"_id\": {\"$lt\": 2}}]}}", true,
-                           "'_id' EQ", "'_id' GTE");
+                           "'_id' EQ", "'_id' NOT_LT");
         // also where they do not change the result
         assertIdConditions("{\"$or\": [{}, {\"_id\": {\"$date\": 1}}]}", true, "'_id' EQ");
         assertIdConditions("{\"$and\": [{\"$or\": []}, {\"_id\": 5}]}", true, "'_id' EQ");

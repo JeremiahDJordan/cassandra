@@ -119,9 +119,8 @@ public class JsonMatcherTest
             accepts("{\"a\":" + condition + '}', "{}", "{\"b\":null}");
         accepts("{\"$not\":{\"a\":{\"$all\":[1]}}}", "{}");
         accepts("{\"$not\":{\"a\":{\"$size\":0}}}", "{}");
-        // the opposite of a range is a range
-        rejects("{\"$not\":{\"a\":{\"$gt\":4}}}", "{}", "{\"a\":\"x\"}", "{\"a\":5}");
-        accepts("{\"$not\":{\"a\":{\"$gt\":4}}}", "{\"a\":3}", "{\"a\":4}");
+        rejects("{\"$not\":{\"a\":{\"$gt\":4}}}", "{\"a\":5}");
+        accepts("{\"$not\":{\"a\":{\"$gt\":4}}}", "{\"a\":3}", "{\"a\":4}", "{}", "{\"a\":\"x\"}", "{\"a\":null}", "{\"a\":[5]}");
     }
 
     @Test
@@ -351,7 +350,7 @@ public class JsonMatcherTest
         for (String range : List.of("$gt", "$gte", "$lt", "$lte"))
         {
             rejects("{\"a\":{\"" + range + "\":" + bound + "}}", "{\"a\":" + value + '}');
-            rejects("{\"$not\":{\"a\":{\"" + range + "\":" + bound + "}}}", "{\"a\":" + value + '}');
+            accepts("{\"$not\":{\"a\":{\"" + range + "\":" + bound + "}}}", "{\"a\":" + value + '}');
         }
     }
 
@@ -604,9 +603,9 @@ public class JsonMatcherTest
         // a scale without digits: an unrepresentable number
         ByteBuffer noDigits = ByteBuffer.wrap(new byte[]{ 0, 0, 0, 1 });
         DecimalType.instance.validate(noDigits);
-        assertKey(DecimalType.instance, noDigits, List.of("{\"_id\":{\"$ne\":0}}", "{\"_id\":{\"$nin\":[0,1]}}"),
-                  List.of("{\"_id\":{\"$gt\":0}}", "{\"_id\":{\"$lt\":0}}", "{\"_id\":0}",
-                          "{\"$not\":{\"_id\":{\"$gt\":0}}}", "{\"$not\":{\"_id\":{\"$lte\":0}}}"));
+        assertKey(DecimalType.instance, noDigits, List.of("{\"_id\":{\"$ne\":0}}", "{\"_id\":{\"$nin\":[0,1]}}",
+                                                          "{\"$not\":{\"_id\":{\"$gt\":0}}}", "{\"$not\":{\"_id\":{\"$lte\":0}}}"),
+                  List.of("{\"_id\":{\"$gt\":0}}", "{\"_id\":{\"$lt\":0}}", "{\"_id\":0}"));
     }
 
     private static void assertKey(AbstractType<?> type, ByteBuffer key, List<String> accepting, List<String> rejecting)

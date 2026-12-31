@@ -232,7 +232,7 @@ public final class JsonMatcher
                     paths.add(condition.segments());
                     return new PathTest(condition);
                 }
-                if (condition.operator().isRange())
+                if (condition.operator().isRange() || condition.operator().isNegatedRange())
                     return new KeyRangeTest(condition.operator(), idConditions.bound(condition), idType);
                 return new KeyTest(condition.operator(), idConditions.keys(condition));
             }
@@ -460,6 +460,7 @@ public final class JsonMatcher
     private static final class KeyRangeTest extends Test
     {
         private final Operator operator;
+        private final boolean isNegated;
         private final IdValue bound;
         private final IdType type;
 
@@ -469,7 +470,8 @@ public final class JsonMatcher
         private KeyRangeTest(Operator operator, IdValue bound, IdType type)
         {
             super(Cost.KEY);
-            this.operator = operator;
+            this.isNegated = operator.isNegatedRange();
+            this.operator = isNegated ? operator.negation() : operator;
             this.bound = bound;
             this.type = type;
         }
@@ -477,7 +479,11 @@ public final class JsonMatcher
         @Override
         boolean matches(Row row)
         {
-            IdValue id = row.id(type);
+            return isInRange(row.id(type)) != isNegated;
+        }
+
+        private boolean isInRange(IdValue id)
+        {
             switch (bound.kind())
             {
                 case STRING:

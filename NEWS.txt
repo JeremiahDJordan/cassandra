@@ -981,7 +981,7 @@ New features
       in the order of their bytes.
       In a filter, "$not" and "$nor" (none of an array of filters) can also be around a "$match". They then find all
       documents that it doesn't, also those without a text at the path.
-      A range under them needs a value of its type at the path, as under "$not" before.
+      The same goes for a range: {"$not": {"price": {"$lt": 20}}} also finds the documents without a price.
       "$phrase" finds words that follow each other, at one of the text_paths before it:
         {"body": {"$phrase": "red running shoes"}}
         {"title, body": {"$phrase": {"query": "red running shoes", "slop": 2}}}

@@ -75,7 +75,7 @@ public final class IdConditions
             {
                 Filter.Condition condition = conditions.get(i);
                 ValuePath path = expression.idConditionPath(i);
-                if (condition.operator().isRange())
+                if (condition.operator().isRange() || condition.operator().isNegatedRange())
                     bounds.put(condition, type.bound(condition.literals().get(0), path));
                 else
                     keys.put(condition, convert(condition, type, path));

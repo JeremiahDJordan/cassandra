@@ -389,6 +389,8 @@ public class JsonCountTest extends JsonSAITester
             assertCount("{\"s\": {\"$gt\": \"" + start + "a\"}}", 1, 2);
             assertCount("{\"s\": {\"$lt\": \"" + start + "b\"}}", 3, 2);
             assertCount("{\"s\": {\"$lte\": \"" + start + "b\"}}", 4, 2);
+            assertCount("{\"$not\": {\"s\": {\"$gt\": \"" + start + "a\"}}}", 4, 2);
+            assertCount("{\"$not\": {\"s\": {\"$gt\": \"" + start + "\"}}}", 3, 2);
             flush();
         }
     }

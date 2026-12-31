@@ -96,6 +96,11 @@ final class PathCondition
             case LT:
             case LTE:
                 return isInRange(value, operator, literals[0]);
+            case NOT_GT:
+            case NOT_GTE:
+            case NOT_LT:
+            case NOT_LTE:
+                return !isInRange(value, operator.negation(), literals[0]);
             case EQ:
             case IN:
                 return isIn(value);

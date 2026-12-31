@@ -585,10 +585,9 @@ public class RandomRowIndexTest extends JsonIndexTester
             Object bound = anyValue(path);
             boolean isLess = random.nextBoolean();
             boolean isInclusive = random.nextBoolean();
-            // the negation of a range has only rows with a value, too
             Predicate<Row> isInside = row -> row.has(path) && isInside(compareValues(row.get(path), bound), isLess, isInclusive);
             return new Condition("{\"" + path + "\": {\"" + (isLess ? "$lt" : "$gt") + (isInclusive ? "e" : "") + "\": " + json(bound) + "}}",
-                                 isInside, row -> row.has(path) && !isInside.test(row));
+                                 isInside, isInside.negate());
         }
         String path = anyOf("dept", "title", "price", "size", "sold", "ok", "tags", "attr.w");
         List<Object> values = new ArrayList<>();
@@ -766,7 +765,7 @@ public class RandomRowIndexTest extends JsonIndexTester
         }
     }
 
-    /** A filter, and which rows it and its negation find. Rows can be in neither. */
+    /** A filter, and which rows it and its negation find. */
     private static final class Condition
     {
         private final String filter;

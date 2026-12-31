@@ -219,7 +219,11 @@ public class JsonIndexFilterTest extends JsonCQLTester
             case GTE:
             case LT:
             case LTE:
-                return List.of("3", "\"blue shoes\"", "{\"$date\": 1700000000000}");
+            case NOT_GT:
+            case NOT_GTE:
+            case NOT_LT:
+            case NOT_LTE:
+                return List.of("3", "\"blue shoes\"", "{\"$date\": 1700000000000}", "\"" + "x".repeat(150) + "b\"");
             case IN:
             case NOT_IN:
                 return List.of("[3, \"red\"]", "[{\"x\": 1}, null]", "[]",
@@ -259,6 +263,10 @@ public class JsonIndexFilterTest extends JsonCQLTester
         {
             case NOT_IN:
                 return "$nin";
+            case NOT_GT:
+            case NOT_GTE:
+            case NOT_LT:
+            case NOT_LTE:
             case NOT_ALL:
             case NOT_EXISTS:
             case NOT_SIZE:

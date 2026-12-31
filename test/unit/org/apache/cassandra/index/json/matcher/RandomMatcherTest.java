@@ -881,13 +881,10 @@ public class RandomMatcherTest
                     }
                     return needsAll;
                 case "$gt":
-                    return isInRange(isNegated ? "$lte" : operator, document, key, maxLength);
                 case "$gte":
-                    return isInRange(isNegated ? "$lt" : operator, document, key, maxLength);
                 case "$lt":
-                    return isInRange(isNegated ? "$gte" : operator, document, key, maxLength);
                 case "$lte":
-                    return isInRange(isNegated ? "$gt" : operator, document, key, maxLength);
+                    return isInRange(operator, document, key, maxLength) != isNegated;
                 case "$ne":
                 case "$nin":
                     return isSatisfied(valueAt(document, key), maxLength) == isNegated;

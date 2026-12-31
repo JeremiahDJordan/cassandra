@@ -21,6 +21,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Set;
+import java.util.function.Function;
 import javax.annotation.Nullable;
 
 import org.apache.cassandra.index.json.model.JsonValue;
@@ -241,11 +242,17 @@ final class FilterConditions
                 if (literals.size() == 1 && literals.get(0).isContainer())
                     conditions.addAll(SegmentCondition.isContainer(path, literals.get(0)));
                 else
-                    conditions.add(anyOf(path, literals, work));
+                    conditions.add(anyOf(path, literals, work, cut));
                 break;
             case NE:
             case NOT_IN:
-                addNegation(anyOf(path, literals, work), conditions);
+                addNegation(doubtful -> anyOf(path, literals, work, doubtful), conditions);
+                break;
+            case NOT_GT:
+            case NOT_GTE:
+            case NOT_LT:
+            case NOT_LTE:
+                addNegation(doubtful -> range(path, condition.operator().negation(), literals.get(0), work, doubtful), conditions);
                 break;
             case ALL:
                 for (JsonValue literal : literals)
@@ -256,19 +263,19 @@ final class FilterConditions
                 conditions.add(SegmentCondition.exists(path));
                 break;
             case NOT_EXISTS:
-                addNegation(SegmentCondition.exists(path), conditions);
+                conditions.add(SegmentCondition.not(SegmentCondition.exists(path)));
                 break;
             case SIZE:
                 conditions.add(hasLength(condition));
                 break;
             case NOT_SIZE:
-                addNegation(hasLength(condition), conditions);
+                conditions.add(SegmentCondition.not(hasLength(condition)));
                 break;
             case ELEM_MATCH:
-                conditions.add(elementInRange(condition, work));
+                conditions.add(elementInRange(condition, work, cut));
                 break;
             case NOT_ELEM_MATCH:
-                addNegation(elementInRange(condition, work), conditions);
+                addNegation(doubtful -> elementInRange(condition, work, doubtful), conditions);
                 break;
             case LIKE:
             case FUZZY:
@@ -285,19 +292,33 @@ final class FilterConditions
                 isComplete = false;
                 break;
             default:
-                addRange(range(path, condition.operator(), literals.get(0), work), conditions);
+                addRange(range(path, condition.operator(), literals.get(0), work, cut), conditions);
         }
     }
 
-    private void addNegation(SegmentCondition condition, List<SegmentCondition> conditions)
+    /**
+     * @param negated makes the condition, and adds one for the rows about which the documents decide to a list
+     */
+    private void addNegation(Function<List<SegmentCondition>, SegmentCondition> negated, List<SegmentCondition> conditions)
     {
-        if (condition.isExact())
-            conditions.add(SegmentCondition.not(condition));
-        else
+        List<SegmentCondition> doubtful = cut == null ? new ArrayList<>() : cut;
+        SegmentCondition condition = negated.apply(doubtful);
+        if (!condition.isExact())
+        {
             isComplete = false;
+            return;
+        }
+        SegmentCondition negation = SegmentCondition.not(condition);
+        if (cut == null && !doubtful.isEmpty())
+        {
+            isComplete = false;
+            doubtful.add(negation);
+            negation = SegmentCondition.union(doubtful);
+        }
+        conditions.add(negation);
     }
 
-    private SegmentCondition anyOf(String path, List<JsonValue> literals, SearchLimit work)
+    private static SegmentCondition anyOf(String path, List<JsonValue> literals, SearchLimit work, @Nullable List<SegmentCondition> cut)
     {
         List<SegmentCondition> members = new ArrayList<>();
         List<JsonValue> values = new ArrayList<>(literals.size());
@@ -321,7 +342,7 @@ final class FilterConditions
         return SegmentCondition.hasLength(condition.path(), (int) Math.min(condition.size(), Integer.MAX_VALUE));
     }
 
-    private SegmentCondition elementInRange(Filter.Condition condition, SearchLimit work)
+    private static SegmentCondition elementInRange(Filter.Condition condition, SearchLimit work, @Nullable List<SegmentCondition> cut)
     {
         JsonValue from = null;
         JsonValue to = null;
@@ -344,7 +365,7 @@ final class FilterConditions
         return SegmentCondition.elementInRange(condition.path(), from, includesFrom, to, includesTo, work, cut);
     }
 
-    private SegmentCondition range(String path, Operator operator, JsonValue bound, SearchLimit work)
+    private static SegmentCondition range(String path, Operator operator, JsonValue bound, SearchLimit work, @Nullable List<SegmentCondition> cut)
     {
         switch (operator)
         {
