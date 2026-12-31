@@ -94,7 +94,6 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
     private final QueryController controller;
     private final QueryContext queryContext;
     private final TableQueryMetrics tableQueryMetrics;
-    private Plan plan;
 
     private static final FastThreadLocal<List<PrimaryKey>> nextKeys = new FastThreadLocal<>()
     {
@@ -146,7 +145,6 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
     }
 
     @Override
-    @SuppressWarnings("unchecked")
     public UnfilteredPartitionIterator search(ReadExecutionController executionController) throws RequestTimeoutException
     {
         int retries = 0;
@@ -157,7 +155,8 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
                 FilterTree filterTree = analyzeFilter();
                 maybeTriggerReferencedIndexesGuardrail(filterTree);
 
-                plan = controller.buildPlan();
+                Plan plan = controller.buildPlan();
+                long keyBudget = controller.sortThenFilterKeyBudget();
 
                 Iterator<? extends PrimaryKey> keysIterator = controller.buildIterator(plan);
                 plan = controller.optimizedPlan();
@@ -172,14 +171,20 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
                 }
                 else
                 {
-                    assert !(keysIterator instanceof KeyRangeIterator);
-                    var scoredKeysIterator = (CloseableIterator<PrimaryKeyWithSortKey>) keysIterator;
-                    var retriever = new ScoreOrderedResultRetriever(scoredKeysIterator, filterTree, controller,
-                                                                    executionController, queryContext,
-                                                                    command.nowInSec(),
-                                                                    command.limits().count(),
-                                                                    ordering.context.getDefinition());
-                    result = new TopKProcessor(command).filter(retriever);
+                    // Created once, because its constructor fails if the ordering index has been dropped since
+                    TopKProcessor processor = new TopKProcessor(command);
+                    ScoreOrderedResultRetriever retriever = scoreOrderedRetriever(keysIterator, filterTree, executionController, ordering, keyBudget);
+                    result = processor.filter(retriever);
+                    if (retriever.exceededKeyBudget)
+                    {
+                        // The rows found so far are among those that the filter-then-sort finds again
+                        result.close();
+                        Tracing.logAndTrace(logger, "SAI sort-then-filter found fewer than {} rows in {} keys, falling back to filter-then-sort",
+                                            command.limits().count(), keyBudget);
+                        keysIterator = controller.fallBackToFilterThenSort();
+                        retriever = scoreOrderedRetriever(keysIterator, filterTree, executionController, ordering, Long.MAX_VALUE);
+                        result = processor.filter(retriever);
+                    }
                 }
                 return CountReturnedTransformation.apply(result, queryContext, controller::finish);
             }
@@ -211,6 +216,22 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
         }
     }
 
+    @SuppressWarnings("unchecked")
+    private ScoreOrderedResultRetriever scoreOrderedRetriever(Iterator<? extends PrimaryKey> keysIterator,
+                                                              FilterTree filterTree,
+                                                              ReadExecutionController executionController,
+                                                              Orderer ordering,
+                                                              long keyBudget)
+    {
+        assert !(keysIterator instanceof KeyRangeIterator);
+        return new ScoreOrderedResultRetriever((CloseableIterator<PrimaryKeyWithSortKey>) keysIterator, filterTree, controller,
+                                               executionController, queryContext,
+                                               command.nowInSec(),
+                                               command.limits().count(),
+                                               ordering.context.getDefinition(),
+                                               keyBudget);
+    }
+
     private void maybeTriggerReferencedIndexesGuardrail(FilterTree filterTree)
     {
         if (!Guardrails.saiSSTableIndexesPerQuery.enabled())
@@ -239,7 +260,7 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
     public Supplier<Monitorable.ExecutionInfo> monitorableExecutionInfo()
     {
         return CassandraRelevantProperties.SAI_MONITORING_EXECUTION_INFO_ENABLED.getBoolean()
-               ? () -> QueryMonitorableExecutionInfo.create(queryContext, plan)
+               ? () -> QueryMonitorableExecutionInfo.create(queryContext, controller.optimizedPlan())
                : Monitorable.ExecutionInfo.EMPTY_SUPPLIER;
     }
 
@@ -604,6 +625,11 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
         private final int softLimit;
         private int returnedRowCount = 0;
 
+        // The iterator stops when it needs the row of another key after those of keyBudget selected keys
+        private final long keyBudget;
+        private long selectedKeys = 0;
+        private boolean exceededKeyBudget = false;
+
         private ScoreOrderedResultRetriever(CloseableIterator<PrimaryKeyWithSortKey> scoredPrimaryKeyIterator,
                                             FilterTree filterTree,
                                             QueryController controller,
@@ -611,7 +637,8 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
                                             QueryContext queryContext,
                                             long nowInSec,
                                             int limit,
-                                            ColumnMetadata orderedColumn)
+                                            ColumnMetadata orderedColumn,
+                                            long keyBudget)
         {
             IndexContext context = controller.getOrderer().context;
             this.view = controller.getQueryView(context).viewFragment;
@@ -628,6 +655,7 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
             this.processedKeys = new HashSet<>(limit);
             this.pendingRows = new ArrayDeque<>(limit);
             this.softLimit = limit;
+            this.keyBudget = keyBudget;
 
             // When +score is added on the coordinator side, it's represented as a PrecomputedColumnFilter
             // even in a 'SELECT *' because WCF is not capable of representing synthetic columns.
@@ -724,15 +752,18 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
         /**
          * Returns the next available key contained by one of the keyRanges and selected by the queryController.
          * If the next key falls out of the current key range, it skips to the next key range, and so on.
-         * If no more keys acceptd by the controller are available, returns null.
+         * If no more keys acceptd by the controller are available, or the key budget is used, returns null.
          */
         private @Nullable PrimaryKeyWithSortKey nextSelectedKeyInRange()
         {
-            while (scoredPrimaryKeyIterator.hasNext())
+            while (!exceededKeyBudget && scoredPrimaryKeyIterator.hasNext())
             {
                 var key = scoredPrimaryKeyIterator.next();
                 if (isInRange(key.partitionKey()) && controller.selects(key))
-                    return key;
+                {
+                    exceededKeyBudget = selectedKeys++ >= keyBudget;
+                    return exceededKeyBudget ? null : key;
+                }
                 // Skipped keys aren't read, so nothing else checks the timeout.
                 queryContext.checkpoint();
             }

@@ -369,6 +369,28 @@ public class PerQueryHybridVectorOptimizerOptionsTest extends VectorTester
                 row(0), row(1), row(2), row(3), row(4));
     }
 
+    /**
+     * {@code filter_then_sort} keeps the {@code intersection_clause_limit}: with a limit of 1, the forced
+     * filter-then-sort reads the keys of one of the two WHERE predicates.
+     */
+    @Test
+    public void testFilterThenSortKeepsIntersectionClauseLimit()
+    {
+        createTable("CREATE TABLE %s (k int, c int, s text, n int, m int, PRIMARY KEY(k, c))");
+        createIndex("CREATE CUSTOM INDEX ON %s(s) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(n) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(m) USING 'StorageAttachedIndex'");
+
+        for (int i = 0; i < 10; i++)
+            execute("INSERT INTO %s (k, c, s, n, m) VALUES (0, ?, ?, ?, ?)",
+                    i, String.valueOf((char) ('a' + i)), i < 2 ? 0 : 1, i < 5 ? 0 : 1);
+
+        String query = "SELECT c FROM %s WHERE n >= 0 AND m >= 0 ORDER BY s ASC LIMIT 5 " +
+                       "WITH optimizer_options = {'hybrid_sort_order': 'filter_then_sort', ";
+        assertThatPlanFor(query + "'intersection_clause_limit': '2'}", row(0), row(1), row(2), row(3), row(4)).uses(2);
+        assertThatPlanFor(query + "'intersection_clause_limit': '1'}", row(0), row(1), row(2), row(3), row(4)).uses(1);
+    }
+
     // -----------------------------------------------------------------------
     // hybrid_sort_order on non-hybrid queries must behave as if it were absent
     // -----------------------------------------------------------------------
