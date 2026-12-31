@@ -592,7 +592,7 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
         SSTableSegments.Snapshot snapshot = segments.takeSnapshot();
         try
         {
-            return segments.sharedRows.areCompared(snapshot.all());
+            return segments.sharedRows.areCompared(segments.needed(snapshot.all()));
         }
         finally
         {
@@ -608,7 +608,7 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
         SSTableSegments.Snapshot snapshot = segments.takeSnapshot();
         try
         {
-            return segments.sharedRows.isNothingMissing(snapshot.all());
+            return segments.sharedRows.isNothingMissing(segments.toCompare(snapshot.all(), false));
         }
         finally
         {
@@ -1269,7 +1269,7 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
         SSTableSegments.Snapshot snapshot = segments.takeSnapshot();
         try
         {
-            segments.sharedRows.compareAll(snapshot.all(), steps -> {
+            segments.sharedRows.compareAll(segments.toCompare(snapshot.all(), true), steps -> {
                 stop.spend(steps);
                 if (segments.isClosed())
                     throw new AbortedOperationException();
@@ -1311,12 +1311,11 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
      */
     private void compareMemtablesNow()
     {
-        List<AbstractBounds<PartitionPosition>> all = Collections.singletonList(DataRange.allData(cfs.getPartitioner()).keyRange());
         SearchLimit work = steps -> {
             if (segments.isClosed())
                 throw new AbortedOperationException();
         };
-        try (OpOrder.Group reading = cfs.readOrdering.start(); JsonIndexView view = view(all, sstable -> true, JsonIndexView.Mode.COMPARISON, work, Prefetches::new))
+        try (OpOrder.Group reading = cfs.readOrdering.start(); JsonIndexView view = view(allRanges(), sstable -> true, JsonIndexView.Mode.COMPARISON, work, Prefetches::new))
         {
             logger.trace("Compared {} shards of memtables with {} segments", view.shards().size(), view.segments().size());
         }
@@ -1474,7 +1473,7 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
 
     private void dropSkippedParts(Set<Descriptor> compacted)
     {
-        Set<String> keys = segments.keys(compacted);
+        Map<String, Set<String>> keys = segments.keys(compacted);
         if (keys == null)
         {
             withoutPlace.clear();
@@ -1534,7 +1533,10 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
             try (JsonIndexView view = viewOf(snapshot))
             {
                 SSTableSegment added = snapshot.get(descriptor).segment;
-                for (SSTableSegment segment : snapshot.all())
+                List<SSTableSegment> needed = segments.needed(snapshot.all());
+                if (!needed.contains(added))
+                    return;
+                for (SSTableSegment segment : needed)
                     view.add(snapshot.get(segment.descriptor), null, view.ranges());
                 if (added.keys.isEmpty() || !view.findSharedRows(JsonIndexView.Mode.SSTABLES_ONLY, work) || !view.findDividedRows(JsonIndexView.Mode.SSTABLES_ONLY, work))
                     return;
@@ -1724,6 +1726,8 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
     private boolean addSegments(JsonIndexView view, SSTableSegments.Snapshot snapshot, List<AbstractBounds<PartitionPosition>> ranges, Iterable<SSTableReader> sstables, Set<Descriptor> gone, JsonIndexView.Mode mode, SearchLimit work)
     {
         boolean isGood = true;
+        // what the background finds out counts for all of an sstable, so it looks into all of those that have something for this node
+        List<AbstractBounds<PartitionPosition>> rangesOfNode = mode.isOfSearch() ? null : segments.rangesOfNode();
         for (SSTableReader sstable : sstables)
         {
             List<AbstractBounds<PartitionPosition>> ofSSTable = rangesOf(view, sstable, ranges, work);
@@ -1732,6 +1736,8 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
             SSTableSegments.Snapshot.Entry entry = snapshot.get(sstable.descriptor);
             if (entry != null)
             {
+                if (rangesOfNode != null && !entry.segment.overlapsAny(rangesOfNode))
+                    continue;
                 view.add(entry, sstable, ofSSTable);
                 continue;
             }

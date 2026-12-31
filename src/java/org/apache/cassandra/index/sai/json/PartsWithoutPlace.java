@@ -21,7 +21,6 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -75,7 +74,7 @@ final class PartsWithoutPlace
             }
         };
 
-        private final List<Set<String>> goneMeanwhile = new ArrayList<>();
+        private final List<Map<String, Set<String>>> goneMeanwhile = new ArrayList<>();
 
         /**
          * @return without a place among those that are kept up, unless it has one or gets it with {@link PartsWithoutPlace#want}
@@ -155,20 +154,25 @@ final class PartsWithoutPlace
         }
 
         /**
-         * Drops the lists that don't know one of these sstables. To be called before the result of a compaction takes their place, as it may have purged what they have deleted, and
-         * when they are gone.
+         * Drops the lists that don't know one of these sstables, unless it has no rows of those that they know. To be called before the result of a compaction takes their place,
+         * as it may have purged what they have deleted, and when they are gone.
          *
-         * @param gone the segments of them, by their keys
+         * @param gone the segments of them, by their keys, each with the keys of those that it overlaps
          * @return how many kinds have lost their lists
          */
-        synchronized int drop(Set<String> gone)
+        synchronized int drop(Map<String, Set<String>> gone)
         {
             goneMeanwhile.add(gone);
             int dropped = 0;
             for (PartsWithoutPlace parts : bySort.values())
             {
-                if (parts.lists == null || parts.lists.knows(gone))
+                if (parts.lists == null || parts.lists.knows(gone.keySet()))
                     continue;
+                if (!parts.lists.areChangedBy(gone, null))
+                {
+                    parts.lists = parts.lists.withoutFound();
+                    continue;
+                }
                 parts.lists = null;
                 parts.isWanted = true;
                 dropped++;
@@ -185,17 +189,17 @@ final class PartsWithoutPlace
         {
             if (!bySort.containsValue(parts))
                 return;
-            for (Set<String> gone : goneMeanwhile)
+            boolean areAllKnown = true;
+            for (Map<String, Set<String>> gone : goneMeanwhile)
             {
-                Set<String> left = new HashSet<>(gone);
-                left.removeAll(lists.onDisk.keySet());
-                if (!left.isEmpty() && (before == null || !before.knows(left)))
+                if (lists.areChangedBy(gone, before))
                 {
                     parts.lists = null;
                     return;
                 }
+                areAllKnown &= lists.knows(gone.keySet()) || before != null && before.knows(gone.keySet());
             }
-            parts.lists = lists;
+            parts.lists = areAllKnown ? lists : lists.withoutFound();
         }
 
         synchronized long bytes()
@@ -457,6 +461,33 @@ final class PartsWithoutPlace
         boolean knows(Set<String> segments)
         {
             return onDisk.keySet().containsAll(segments);
+        }
+
+        /**
+         * @param gone as for {@link Cache#drop}
+         * @param before other lists that can know them
+         * @return whether one of them that isn't known can have had a part of a row in these
+         */
+        private boolean areChangedBy(Map<String, Set<String>> gone, @Nullable Lists before)
+        {
+            for (Map.Entry<String, Set<String>> segment : gone.entrySet())
+            {
+                if (onDisk.containsKey(segment.getKey()) || before != null && before.onDisk.containsKey(segment.getKey()))
+                    continue;
+                if (!Collections.disjoint(segment.getValue(), onDisk.keySet()))
+                    return true;
+            }
+            return false;
+        }
+
+        /**
+         * What searches have found can rest on a part in an sstable that the lists don't know, so it is wrong once a compaction has purged that.
+         *
+         * @return these without it
+         */
+        Lists withoutFound()
+        {
+            return new Lists(onDisk, new Found(), nanoTime());
         }
 
         /**

@@ -278,18 +278,23 @@ final class JsonIndexView implements Closeable
     boolean findSharedRows(Mode mode, SearchLimit work)
     {
         work.spend(0);
-        sharedRows = snapshot.shared(group.segments.sharedRows);
+        List<SSTableSegment> searched = new ArrayList<>(segments.size());
+        for (Segment segment : segments)
+            searched.add(segment.segment);
+        sharedRows = snapshot.shared(group.segments, searched);
+        if (sharedRows != null)
+            return true;
+        // those that this search needs can be compared already
+        sharedRows = ownSharedRows = group.segments.sharedRows.view(searched);
         if (sharedRows != null)
             return true;
         // it would take too much of a search, and be lost with it. What isn't a search is started by the end of the comparison
         if (mode.isOfSearch())
+        {
+            group.segments.want(searched);
             group.compareInBackground();
-        // those that this search needs can be compared already
-        List<SSTableSegment> searched = new ArrayList<>(segments.size());
-        for (Segment segment : segments)
-            searched.add(segment.segment);
-        sharedRows = ownSharedRows = group.segments.sharedRows.view(searched);
-        return sharedRows != null;
+        }
+        return false;
     }
 
     /**
