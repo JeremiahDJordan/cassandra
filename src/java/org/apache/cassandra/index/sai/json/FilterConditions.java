@@ -44,6 +44,11 @@ final class FilterConditions
     private boolean isComplete = true;
     @Nullable
     private DividedRows divided;
+    /** Without the divided rows. */
+    private List<SegmentCondition> ofParts = List.of();
+    @Nullable
+    private String place;
+    private List<String> missing = List.of();
     final List<SegmentCondition> conditions = new ArrayList<>();
 
     /**
@@ -179,6 +184,29 @@ final class FilterConditions
         isComplete = false;
         if (conditions.isEmpty())
             return;
+        this.ofParts = new ArrayList<>(conditions);
+        this.place = place;
+        this.missing = missing;
+        addCandidates();
+    }
+
+    /**
+     * Changes {@link #conditions} so that they rule out the divided rows that don't match, see {@link DividedRows#lookUpLeftOut}.
+     *
+     * @return whether they have changed
+     */
+    boolean lookUpLeftOut() throws IOException
+    {
+        if (!divided.lookUpLeftOut(ofParts))
+            return false;
+        conditions.clear();
+        conditions.addAll(ofParts);
+        addCandidates();
+        return true;
+    }
+
+    private void addCandidates() throws IOException
+    {
         SegmentCondition candidates = divided.asCondition();
         SegmentCondition leading = divided.leading();
         conditions.replaceAll(condition -> condition == leading || place != null && condition.isAt(place) ? condition : SegmentCondition.union(List.of(condition, candidates)));

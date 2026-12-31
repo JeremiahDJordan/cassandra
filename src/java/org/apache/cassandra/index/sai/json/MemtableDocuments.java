@@ -16,6 +16,7 @@
 
 package org.apache.cassandra.index.sai.json;
 
+import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
 import java.util.List;
@@ -48,14 +49,17 @@ import org.apache.cassandra.db.memtable.ShardBoundaries;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.index.json.DocumentSource;
 import org.apache.cassandra.index.json.RowKey;
+import org.apache.cassandra.index.json.text.SearchLimit;
 import org.apache.cassandra.index.json.text.TextDocument;
 import org.apache.cassandra.index.json.text.TextPaths;
+import org.apache.cassandra.index.json.text.TextQuery;
 import org.apache.cassandra.index.json.text.TextSource;
 import org.apache.cassandra.index.sai.disk.json.KeySource;
 import org.apache.cassandra.index.sai.disk.json.KeyedRows;
 import org.apache.cassandra.index.sai.disk.json.MemorySearch;
 import org.apache.cassandra.index.sai.disk.json.MemorySegment;
 import org.apache.cassandra.index.sai.disk.json.RowNumbers;
+import org.apache.cassandra.index.sai.disk.json.RowSet;
 import org.apache.cassandra.index.sai.disk.json.TableRows;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.concurrent.OpOrder;
@@ -729,7 +733,20 @@ final class MemtableDocuments
                     }
                     return kept;
                 }
-            }, searchedTexts == null ? null : (query, work) -> searchedTexts.rows(position, query, work));
+            }, searchedTexts == null ? null : new MemorySearch.Texts()
+            {
+                @Override
+                public RowSet rows(TextQuery query, SearchLimit work) throws IOException
+                {
+                    return searchedTexts.rows(position, query, work);
+                }
+
+                @Override
+                public double expectedRows(TextQuery query, SearchLimit work) throws IOException
+                {
+                    return searchedTexts.expectedRows(position, query, work);
+                }
+            });
         }
 
         /**

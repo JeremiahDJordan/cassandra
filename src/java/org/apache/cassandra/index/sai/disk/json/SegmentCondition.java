@@ -27,7 +27,6 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Supplier;
-import java.util.function.ToDoubleFunction;
 import javax.annotation.Nullable;
 
 import org.apache.cassandra.index.json.geo.PointArea;
@@ -108,7 +107,7 @@ public final class SegmentCondition
     @Nullable
     private Map<SegmentReader, Supplier<ListedRows>> listsBySegment;
     @Nullable
-    private Map<MemorySearch.Shard, int[]> rowsByShard;
+    private Map<MemorySearch.Shard, Supplier<int[]>> rowsByShard;
     /** Whether it is about the whole value at a path, of which a segment can have a part. */
     private boolean needsWholeValue;
     private boolean isExact = true;
@@ -137,9 +136,9 @@ public final class SegmentCondition
      * Some documents of each segment and shard.
      *
      * @param lists gives a list of the rows of each segment to each user of the condition
-     * @param rowsByShard ascending
+     * @param rowsByShard ascending, asked for by each user, too
      */
-    public static SegmentCondition rows(Map<SegmentReader, Supplier<ListedRows>> lists, Map<MemorySearch.Shard, int[]> rowsByShard)
+    public static SegmentCondition rows(Map<SegmentReader, Supplier<ListedRows>> lists, Map<MemorySearch.Shard, Supplier<int[]>> rowsByShard)
     {
         SegmentCondition condition = new SegmentCondition((ListedRows) null);
         condition.listsBySegment = lists;
@@ -153,7 +152,7 @@ public final class SegmentCondition
      *
      * @param lists as for {@link #rows}
      */
-    public static SegmentCondition notRows(Map<SegmentReader, Supplier<ListedRows>> lists, Map<MemorySearch.Shard, int[]> rowsByShard)
+    public static SegmentCondition notRows(Map<SegmentReader, Supplier<ListedRows>> lists, Map<MemorySearch.Shard, Supplier<int[]>> rowsByShard)
     {
         SegmentCondition rows = rows(lists, rowsByShard);
         rows.isExact = true;
@@ -198,7 +197,8 @@ public final class SegmentCondition
 
     RowSet in(MemorySearch.Shard shard)
     {
-        return RowSet.of(rowsByShard.getOrDefault(shard, new int[0]).clone());
+        Supplier<int[]> rows = rowsByShard.get(shard);
+        return RowSet.of(rows == null ? new int[0] : rows.get().clone());
     }
 
     /**
@@ -210,49 +210,6 @@ public final class SegmentCondition
     }
 
     /**
-     * If a divided row matches, one of its parts matches the leading condition by itself, whichever parts have the rest. An intersection leads by one of its members, as each
-     * can match in another part, and a union only by all of them.
-     *
-     * @param share of the rows that match
-     * @return {@code null} if no part can tell, as for {@link #isKnownFromParts}
-     */
-    @Nullable
-    public SegmentCondition leading(ToDoubleFunction<SegmentCondition> share)
-    {
-        if (!isKnownFromParts())
-            return null;
-        switch (kind)
-        {
-            case INTERSECTION:
-                SegmentCondition fewest = null;
-                for (SegmentCondition member : members)
-                {
-                    SegmentCondition leading = member.leading(share);
-                    if (leading != null && (fewest == null || share.applyAsDouble(leading) < share.applyAsDouble(fewest)))
-                        fewest = leading;
-                }
-                return fewest;
-            case UNION:
-                List<SegmentCondition> all = new ArrayList<>(members.size());
-                for (SegmentCondition member : members)
-                {
-                    SegmentCondition leading = member.leading(share);
-                    if (leading == null)
-                        return null;
-                    all.add(leading);
-                }
-                return all.equals(members) ? this : union(all);
-            default:
-                return this;
-        }
-    }
-
-    public boolean isRange()
-    {
-        return kind == Kind.RANGE;
-    }
-
-    /**
      * @return the condition, for a path at which each document of a divided row can have a part of the value
      */
     public SegmentCondition ofWholeValue()
@@ -261,6 +218,40 @@ public final class SegmentCondition
         for (SegmentCondition member : members)
             member.ofWholeValue();
         return this;
+    }
+
+    /**
+     * @return for a log, the paths of the condition
+     */
+    public String paths()
+    {
+        if (members.isEmpty())
+            return prefix == null ? "words" : SegmentKeys.path(prefix);
+        List<String> paths = new ArrayList<>();
+        for (SegmentCondition member : members)
+        {
+            if (!paths.contains(member.paths()))
+                paths.add(member.paths());
+        }
+        return String.join(", ", paths);
+    }
+
+    /**
+     * @return the same for a search that has this one, too, as the memory of a condition is counted once
+     */
+    public SegmentCondition copy()
+    {
+        List<SegmentCondition> copies = new ArrayList<>(members.size());
+        for (SegmentCondition member : members)
+            copies.add(member.copy());
+        SegmentCondition copy = kind == Kind.TEXT ? new SegmentCondition(text.copy(), work) : new SegmentCondition(kind, prefix, from, to, pattern, work, copies);
+        copy.keys.addAll(keys);
+        if (pattern != null)
+            copy.grams.addAll(grams);
+        copy.isLeftToDocuments = isLeftToDocuments;
+        copy.needsWholeValue = needsWholeValue;
+        copy.isExact = isExact;
+        return copy;
     }
 
     public boolean isUnion()

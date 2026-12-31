@@ -54,6 +54,11 @@ public final class MemorySearch
          * @return the rows of the shard that match, which mustn't be changed
          */
         RowSet rows(TextQuery query, SearchLimit work) throws IOException;
+
+        /**
+         * @return about how many rows of the shard match
+         */
+        double expectedRows(TextQuery query, SearchLimit work) throws IOException;
     }
 
     /**
@@ -115,6 +120,31 @@ public final class MemorySearch
         {
             MemoryRows value = segment.trie().get(key(key));
             return value == null ? 0 : value.count;
+        }
+
+        double expectedRows(TextQuery query, SearchLimit work) throws IOException
+        {
+            return texts == null ? rows : texts.expectedRows(query, work);
+        }
+
+        /**
+         * @return the number of rows in the range, more than {@code most} if there are more
+         */
+        long countInRange(SegmentCondition condition, long most, SearchLimit work)
+        {
+            if (Arrays.compareUnsigned(condition.from, condition.to) >= 0)
+                return 0;
+            StepCounter steps = new StepCounter(work);
+            steps.add(SearchSteps.LOOKUP_IN_MEMORY);
+            long count = 0;
+            Iterator<MemoryRows> values = segment.trie().slice(key(condition.from), true, key(condition.to), false).valueIterator();
+            while (count <= most && values.hasNext())
+            {
+                steps.add(SearchSteps.VALUE_IN_MEMORY);
+                count += values.next().count;
+            }
+            steps.finish();
+            return count;
         }
 
         /**

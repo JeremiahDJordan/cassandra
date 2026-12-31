@@ -196,6 +196,11 @@ final class JsonIndexSearcher implements Index.Searcher
         private final long started;
         /** Those that match. */
         private int found;
+        /** See {@link DividedRows#readsBeforeLookUps}. */
+        private final long readsBeforeLookUps;
+        /** Of the last hit. */
+        @Nullable
+        private RowKey last;
         private boolean isClosed;
 
         private Rows(JsonIndexView view, List<AbstractBounds<PartitionPosition>> ranges, SearchLimit work, ReadExecutionController executionController,
@@ -205,6 +210,8 @@ final class JsonIndexSearcher implements Index.Searcher
             this.view = view;
             filterConditions = group.index.conditions(filter, view, null, true, work);
             conditions = new ConditionChoice(view, filterConditions.conditions, command.limits().count(), ConditionChoice.Read.IN_NO_ORDER, work);
+            DividedRows divided = filterConditions.divided();
+            readsBeforeLookUps = divided == null ? 0 : divided.readsBeforeLookUps(command.limits().count());
             this.ranges = ranges;
             this.work = work;
             this.hits = hitsAfter(beforeFirst());
@@ -239,6 +246,15 @@ final class JsonIndexSearcher implements Index.Searcher
         protected Entry nextEntry() throws IOException
         {
             executionController.checkForCancellation();
+            DividedRows divided = filterConditions.divided();
+            if (last != null && divided != null && divided.isAnyLeftOut() && rowsReturned() - found > readsBeforeLookUps)
+            {
+                // the search holds memory for the same segments
+                hits.close();
+                if (filterConditions.lookUpLeftOut())
+                    conditions.lookUpAll();
+                hits = hitsAfter(last);
+            }
             FilterConditions checked = conditions.looksUpAll() ? filterConditions : null;
             Entry entry = hits.next(checked);
             // the index doesn't know the conditions on the key
@@ -246,6 +262,7 @@ final class JsonIndexSearcher implements Index.Searcher
                 entry = hits.next(checked);
             if (entry == null)
                 return null;
+            last = entry.key;
             if (conditions.read())
             {
                 // goes on with the other conditions behind the key

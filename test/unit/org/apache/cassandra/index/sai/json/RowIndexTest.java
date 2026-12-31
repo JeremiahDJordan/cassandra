@@ -1625,12 +1625,8 @@ public class RowIndexTest extends JsonIndexTester
         return ((JsonIndexGroup) getCurrentColumnFamilyStore().indexManager.listIndexGroups().iterator().next()).queryMetrics.totalRowsFetched.getCount();
     }
 
-    private void assertFoundInPages(Set<Integer> expected, boolean isLookedUp, String filter) throws Throwable
+    private void assertFoundInPages(Set<Integer> expected, String filter) throws Throwable
     {
-        Injections.Counter lookUps = Injections.newCounter("look_ups_" + UUID.randomUUID())
-                                               .add(InvokePointBuilder.newInvokePoint().onClass(DividedRows.class.getName()).onMethod("inAllSources").atEntry())
-                                               .build();
-        Injections.inject(lookUps);
         for (int pageSize : new int[]{ 1, 3, 100 })
         {
             List<Integer> found = new ArrayList<>();
@@ -1639,7 +1635,6 @@ public class RowIndexTest extends JsonIndexTester
             // each once
             assertThat(found).as("%s in pages of %d", filter, pageSize).containsExactlyInAnyOrderElementsOf(expected);
         }
-        assertThat(lookUps.get() > 0).as(filter).isEqualTo(isLookedUp);
     }
 
     /**
@@ -1683,21 +1678,271 @@ public class RowIndexTest extends JsonIndexTester
             both.add(id);
         Set<Integer> all = new HashSet<>(both);
         all.addAll(List.of(1008, 1009, 1010));
+        Set<Integer> bothOrSix = new HashSet<>(both);
+        for (int id = 0; id < 50; id++)
+            bothOrSix.add(id);
         beforeAndAfterFlush(() -> {
             for (int minMatches : new int[]{ 1, 4096 })
             {
                 DividedRows.minMatches = minMatches;
-                // another condition that few rows match saves reads
-                boolean isLookedUp = minMatches > 1;
-                assertFoundInPages(all, false, "{\"a\": 5}");
-                assertFoundInPages(both, isLookedUp, "{\"a\": 5, \"b\": 1}");
-                assertFoundInPages(both, isLookedUp, "{\"a\": {\"$gt\": 4, \"$lt\": 6}, \"b\": {\"$ne\": 2, \"$exists\": true}}");
-                assertFoundInPages(Set.of(1008, 1009), isLookedUp, "{\"a\": 5, \"id\": {\"$lt\": 1010}, \"b\": {\"$exists\": false}}");
+                assertFoundInPages(all, "{\"a\": 5}");
+                assertFoundInPages(both, "{\"a\": 5, \"b\": 1}");
+                assertFoundInPages(both, "{\"a\": {\"$gt\": 4, \"$lt\": 6}, \"b\": {\"$ne\": 2, \"$exists\": true}}");
+                assertFoundInPages(Set.of(1008, 1009), "{\"a\": 5, \"id\": {\"$lt\": 1010}, \"b\": {\"$exists\": false}}");
                 // each member of the $and can be in another part
-                assertFoundInPages(both, false, "{\"$or\": [{\"a\": 5, \"b\": 1}, {\"a\": 7, \"c\": 1}]}");
+                assertFoundInPages(bothOrSix, "{\"$or\": [{\"a\": 5, \"b\": 1}, {\"a\": 6, \"c\": 1}]}");
                 // no part has the whole set
-                assertFoundInPages(withSet, false, "{\"a\": 5, \"s\": {\"$size\": 2}}");
-                assertFoundInPages(withSet, false, "{\"a\": 5, \"$or\": [{\"s\": {\"$size\": 2}}, {\"b\": 9}]}");
+                assertFoundInPages(withSet, "{\"a\": 5, \"s\": {\"$size\": 2}}");
+                assertFoundInPages(withSet, "{\"a\": 5, \"$or\": [{\"s\": {\"$size\": 2}}, {\"b\": 9}]}");
+            }
+        });
+    }
+
+    /**
+     * Each of them has the frequent value and only ten have the rare one. To read those with the frequent value would be more than a hundred times as many.
+     */
+    @Test
+    public void testRareAndFrequentValueOfDividedRows() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, tag int, title text, name text, n int, m int, s set<int>, p map<text, double>, c int)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "' WITH OPTIONS = {'text_paths': 'title', 'pattern_paths': 'name'}");
+        for (int id = 0; id < 3000; id++)
+        {
+            boolean isRare = id < 10;
+            double degrees = isRare ? 5 : 50;
+            execute("INSERT INTO %s (id, tag, title, name, n, m, s, p) VALUES (?, 1, ?, ?, ?, ?, ?, ?)", id, isRare ? "rare red" : "red blue", isRare ? "xrarex" : "xredx", id, id,
+                    set(isRare ? 5 : 100 + id % 7), map("lat", degrees, "lon", degrees));
+        }
+        flush();
+        for (int id = 0; id < 3000; id++)
+            execute("UPDATE %s SET c = 1 WHERE id = ?", id);
+        String[] rare = { "\"n\": {\"$lt\": 10}",
+                          "\"title\": {\"$match\": \"rare\"}",
+                          "\"title\": {\"$phrase\": \"rare red\"}",
+                          "\"name\": {\"$like\": \"%rare%\"}",
+                          "\"name\": {\"$like\": \"xra%\"}",
+                          "\"s\": {\"$elemMatch\": {\"$gt\": 3, \"$lt\": 8}}",
+                          "\"s\": 5",
+                          "\"$or\": [{\"n\": {\"$lt\": 5}}, {\"m\": {\"$lt\": 10}}]",
+                          "\"$or\": [{\"n\": 1}, {\"m\": {\"$lt\": 10}}]",
+                          "\"$or\": [{\"tag\": 1, \"m\": {\"$lt\": 10}}, {\"n\": 1}]",
+                          "\"p\": {\"$geoWithin\": {\"box\": {\"southwest\": {\"lat\": 0, \"lon\": 0}, \"northeast\": {\"lat\": 10, \"lon\": 10}}}}" };
+        DividedRows.minMatches = 64;
+        beforeAndAfterFlush(() -> {
+            for (String filter : rare)
+            {
+                for (String frequent : new String[]{ "\"tag\": 1", "\"c\": 1", "\"id\": {\"$gte\": 0}", "\"title\": {\"$match\": \"red\"}" })
+                {
+                    // a filter has each path once
+                    if (filter.contains("title") && frequent.contains("title"))
+                        continue;
+                    long read = rowsRead();
+                    String both = '{' + frequent + ", " + filter + '}';
+                    assertThat(execute("SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 100", "{\"filter\": " + both + '}').size()).as(both).isEqualTo(10);
+                    // some in vain if the index doesn't know how many match
+                    assertThat(rowsRead() - read).as(both).isLessThanOrEqualTo(50);
+                }
+            }
+        });
+    }
+
+    /**
+     * A search that reads the rows with one of the values finds hardly any with the other, so it looks up which have both.
+     */
+    @Test
+    public void testFrequentValuesThatAreRarelyTogetherInDividedRows() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int, c int)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        Set<Integer> both = new HashSet<>();
+        for (int id = 0; id < 3000; id++)
+        {
+            if (id % 300 == 0)
+                both.add(id);
+            // some of them have the second value in another part only
+            execute("INSERT INTO %s (id, a, b) VALUES (?, ?, ?)", id, id % 300 == 0 || id % 2 == 0 ? 1 : 2, id % 600 == 300 || id % 2 == 1 ? 1 : 2);
+        }
+        flush();
+        for (int id = 0; id < 3000; id++)
+            execute("UPDATE %s SET c = 1" + (id % 600 == 0 ? ", b = 1" : "") + " WHERE id = ?", id);
+        DividedRows.minMatches = 64;
+        beforeAndAfterFlush(() -> {
+            long read = rowsRead();
+            assertFoundInPages(both, "{\"a\": 1, \"b\": 1}");
+            // each of the many small pages reads some in vain, instead of thousands
+            assertThat(rowsRead() - read).isLessThan(1000);
+            // the look-ups can need more memory than there is, and the search reads on
+            for (int mebibytes : new int[]{ 2, 4, 6, 8, 12, 16, 24, 32 })
+            {
+                try (WithProperties ignored = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_MAX_MEMORY_OF_FILTERS, mebibytes + "MiB"))
+                {
+                    read = rowsRead();
+                    assertThat(search("{\"filter\": {\"a\": 1, \"b\": 1}}").size()).as("%d MiB", mebibytes).isEqualTo(10);
+                    if (mebibytes >= 24)
+                        assertThat(rowsRead() - read).as("%d MiB", mebibytes).isLessThan(100);
+                }
+            }
+        });
+        // those that match the first condition are gone, except the ones that match both
+        for (int id = 0; id < 3000; id += 2)
+        {
+            if (id % 300 != 0)
+                execute("DELETE FROM %s WHERE id = ?", id);
+        }
+        beforeAndAfterFlush(() -> {
+            long read = rowsRead();
+            assertThat(execute("SELECT id FROM %s WHERE expr(" + index + ", '{\"filter\": {\"a\": 1, \"b\": 1}}') LIMIT 100").size()).isEqualTo(10);
+            assertThat(rowsRead() - read).isLessThan(100);
+        });
+    }
+
+    /**
+     * Few rows match each member of an $and, and hardly any both.
+     */
+    @Test
+    public void testAlternativesOfDividedRowsWithTwoRareValues() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int, c int, d int, e int)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        for (int id = 0; id < 6000; id++)
+            execute("INSERT INTO %s (id, a, b, c, d) VALUES (?, ?, ?, ?, ?)", id, id % 20, id / 20 % 20, id % 30, id / 30 % 30);
+        flush();
+        for (int id = 0; id < 6000; id++)
+            execute("UPDATE %s SET e = 1 WHERE id = ?", id);
+        beforeAndAfterFlush(() -> {
+            long read = rowsRead();
+            // a 20th and a 30th of the rows match one member of an alternative
+            assertThat(execute("SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 100", "{\"filter\": {\"$or\": [{\"a\": 1, \"b\": 2}, {\"c\": 3, \"d\": 4}]}}").size()).isEqualTo(22);
+            assertThat(rowsRead() - read).isEqualTo(22);
+        });
+    }
+
+    /**
+     * An alternative that no part can decide keeps the $or from telling which rows match, whatever its other alternatives match.
+     */
+    @Test
+    public void testAlternativesOfDividedRowsThatNoPartDecides() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, x int, a int, b int, c int, s text)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "' WITH OPTIONS = {'pattern_paths': 's'}");
+        for (int id = 0; id < 4000; id++)
+            execute("INSERT INTO %s (id, x, a, b, s) VALUES (?, ?, ?, ?, 'xcommonx')", id, id % 20, id / 400 == 0 ? 1 : 2, id % 400 < 100 ? 1 : id % 9);
+        flush();
+        for (int id = 0; id < 4000; id++)
+            execute("UPDATE %s SET c = 2 WHERE id = ?", id);
+        DividedRows.minMatches = 64;
+        beforeAndAfterFlush(() -> {
+            for (String other : new String[]{ "\"$or\": [{\"a\": 1, \"b\": 1}, {\"c\": {\"$ne\": 1}}]", "\"$or\": [{\"c\": {\"$ne\": 1}}, {\"a\": 1, \"b\": 1}]",
+                                              "\"s\": {\"$like\": \"%common%\"}", "\"b\": {\"$in\": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]}" })
+            {
+                long read = rowsRead();
+                assertThat(execute("SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 10", "{\"filter\": {\"x\": 1, " + other + "}}").size()).as(other).isEqualTo(10);
+                assertThat(rowsRead() - read).as(other).isLessThanOrEqualTo(12);
+            }
+        });
+    }
+
+    /**
+     * A condition with too many matches to look them up is tested on the rows that another one leaves. Its second alternative needs a value that no part can decide.
+     */
+    @Test
+    public void testCountWithAlternativeThatNoPartDecides() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, x int, a int, b int, s set<int>)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        for (int id = 0; id < 4000; id++)
+            execute("INSERT INTO %s (id, x, b, s) VALUES (?, ?, 1, {1})", id, id < 10 ? 1 : 2);
+        flush();
+        for (int id = 0; id < 4000; id++)
+            execute("UPDATE %s SET s = s + {2}, a = ? WHERE id = ?", id >= 5 ? 1 : 2, id);
+        execute("UPDATE %s SET s = s + {3} WHERE id = 9");
+        DividedRows.minMatches = 64;
+        beforeAndAfterFlush(() -> {
+            assertThat(count("{\"x\": 1, \"$or\": [{\"a\": 1}, {\"b\": 1, \"s\": {\"$size\": 2}}]}")).isEqualTo(10);
+            assertThat(count("{\"x\": 1, \"$or\": [{\"a\": 7}, {\"b\": 1, \"s\": {\"$size\": 2}}]}")).isEqualTo(9);
+        });
+    }
+
+    /**
+     * The first condition matches too many rows for the memory of the look-ups, and the second one few.
+     */
+    @Test
+    public void testLookUpsWithoutMemoryForOneCondition() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int, c int)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        for (int id = 0; id < 6000; id++)
+            execute("INSERT INTO %s (id, a, b) VALUES (?, ?, ?)", id, id, id);
+        flush();
+        for (int id = 0; id < 6000; id++)
+            execute("UPDATE %s SET c = 1 WHERE id = ?", id);
+        flush();
+        DividedRows.minMatches = 64;
+        for (int mebibytes : new int[]{ 24, 32, 48 })
+        {
+            try (WithProperties ignored = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_MAX_MEMORY_OF_FILTERS, mebibytes + "MiB"))
+            {
+                for (String filter : new String[]{ "{\"b\": {\"$gte\": 1000}, \"a\": {\"$lt\": 1005}}", "{\"a\": {\"$lt\": 1005}, \"b\": {\"$gte\": 1000}}" })
+                {
+                    long read = rowsRead();
+                    assertThat(execute("SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 100", "{\"filter\": " + filter + '}').size()).isEqualTo(5);
+                    assertThat(rowsRead() - read).as("%d MiB: %s", mebibytes, filter).isLessThan(200);
+                }
+            }
+        }
+    }
+
+    /**
+     * Many rows match each of the conditions, but few of the divided ones, which are a quarter of all.
+     */
+    @Test
+    public void testFrequentValuesWithFewDividedRows() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int, e int)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        for (int id = 0; id < 6000; id++)
+            execute("INSERT INTO %s (id, a, b) VALUES (?, ?, ?)", id, id % 40, id / 40 % 40);
+        flush();
+        for (int id = 0; id < 6000; id++)
+        {
+            if ((id * 31 + 7) % 11 < 3)
+                execute("UPDATE %s SET e = 1 WHERE id = ?", id);
+        }
+        DividedRows.minMatches = 64;
+        beforeAndAfterFlush(() -> {
+            long read = rowsRead();
+            assertThat(search("{\"filter\": {\"a\": 1, \"b\": 2}}").size()).isEqualTo(4);
+            assertThat(rowsRead() - read).isLessThan(25);
+        });
+    }
+
+    /**
+     * To look up the parts of all rows with a frequent value takes more steps than this search has, and a page needs only some of them.
+     */
+    @Test
+    public void testPageOfDividedRowsWithFrequentValue() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int, c int)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        for (int id = 0; id < 3000; id++)
+            execute("INSERT INTO %s (id, a, b) VALUES (?, 1, ?)", id, id);
+        flush();
+        for (int id = 0; id < 3000; id++)
+            execute("UPDATE %s SET c = 1 WHERE id = ?", id);
+        // compares the rows of the memtable, which counts as well
+        assertThat(count("{\"a\": 1}")).isEqualTo(3000);
+        beforeAndAfterFlush(() -> {
+            try (WithProperties ignored = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT, 300_000))
+            {
+                assertThat(execute("SELECT id FROM %s WHERE expr(" + index + ", '{\"filter\": {\"a\": 1}}') LIMIT 5").size()).isEqualTo(5);
             }
         });
     }

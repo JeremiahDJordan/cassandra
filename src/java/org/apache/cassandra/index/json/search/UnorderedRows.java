@@ -159,6 +159,14 @@ public abstract class UnorderedRows extends AbstractUnfilteredPartitionIterator
         return asked;
     }
 
+    /**
+     * @return how many rows were read and given to the query, also those that are gone. The query has tested them when it asks for the next one
+     */
+    protected int rowsReturned()
+    {
+        return returned;
+    }
+
     private ImmutableBTreePartition readRow(SinglePartitionReadCommand read)
     {
         if (Thread.currentThread() == thread)

@@ -19,6 +19,9 @@ package org.apache.cassandra.index.sai.disk.json;
 import java.io.IOException;
 import java.util.List;
 
+import org.apache.cassandra.index.json.text.SearchLimit;
+import org.apache.cassandra.index.json.text.SearchSteps;
+
 /**
  * The part of the documents that match a condition. To estimate it costs far less than to look the condition up.
  */
@@ -32,6 +35,8 @@ public final class ConditionEstimate
         AT_MOST,
         UNKNOWN
     }
+
+    public static final double UNKNOWN_ROWS = -1;
 
     public final double share;
     public final Kind kind;
@@ -62,6 +67,48 @@ public final class ConditionEstimate
     public static ConditionEstimate of(MemorySearch.Shard shard, SegmentCondition condition) throws IOException
     {
         return of(condition, (key, isFirst) -> shard.count(key), shard.rowCount());
+    }
+
+    /**
+     * @param condition not made of others
+     * @return about how many rows match, or {@link #UNKNOWN_ROWS} if only a look-up tells
+     */
+    public static double rows(SegmentReader segment, TableRows tableRows, SegmentCondition condition, SearchLimit work) throws IOException
+    {
+        switch (condition.kind)
+        {
+            case ANY_OF:
+            case EXISTS:
+                work.spend(SearchSteps.lookedUp(condition.lookups()));
+                return of(segment, condition).share * segment.documents();
+            case RANGE:
+                return RowTests.estimate(segment, tableRows, List.of(condition), new int[]{ 0, segment.rowCount() }, work);
+            case TEXT:
+                return condition.text.hasPatterns() ? UNKNOWN_ROWS : segment.readText(text -> text.expectedRows(condition.text, work));
+            default:
+                return UNKNOWN_ROWS;
+        }
+    }
+
+    /**
+     * @param most of a range, as each of its values is counted. With more all rows count as matches
+     */
+    public static double rows(MemorySearch.Shard shard, SegmentCondition condition, long most, SearchLimit work) throws IOException
+    {
+        switch (condition.kind)
+        {
+            case ANY_OF:
+            case EXISTS:
+                work.spend(SearchSteps.LOOKUP_IN_MEMORY * condition.lookups());
+                return of(shard, condition).share * shard.rowCount();
+            case RANGE:
+                long count = shard.countInRange(condition, most, work);
+                return count > most ? shard.rowCount() : count;
+            case TEXT:
+                return condition.text.hasPatterns() ? UNKNOWN_ROWS : shard.expectedRows(condition.text, work);
+            default:
+                return UNKNOWN_ROWS;
+        }
     }
 
     private static ConditionEstimate of(SegmentCondition condition, KeyCounts counts, int documents) throws IOException

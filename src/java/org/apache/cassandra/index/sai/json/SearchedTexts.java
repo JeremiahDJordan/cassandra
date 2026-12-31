@@ -113,6 +113,17 @@ final class SearchedTexts
     }
 
     /**
+     * @return about how many rows of a shard match, as if the words were spread evenly
+     */
+    double expectedRows(int position, TextQuery query, SearchLimit work) throws IOException
+    {
+        long all = 0;
+        for (MemorySearch.Shard shard : searched)
+            all += shard.rowCount();
+        return all == 0 ? 0 : (double) texts.text.expectedRows(query, work) * searched[position - firstShard].rowCount() / all;
+    }
+
+    /**
      * @return the rows of {@link #text} in the ranges, ascending
      */
     int[] rowsIn(List<AbstractBounds<PartitionPosition>> ranges, SearchLimit work) throws IOException

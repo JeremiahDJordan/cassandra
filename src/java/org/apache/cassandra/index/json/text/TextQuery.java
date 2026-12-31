@@ -660,6 +660,11 @@ public final class TextQuery
         return minWords;
     }
 
+    public TextQuery copy()
+    {
+        return new TextQuery(paths, weights, fields, words, isAll, minWords, maxExpansions, isCrossFields, shareOfOtherPaths, isOfOnePath, phrase);
+    }
+
     /**
      * @return a query that finds each text with one of the words, {@code null} if some of them stand for others
      */
@@ -904,6 +909,23 @@ public final class TextQuery
         for (Expansion expansion : word.expansions(sources, Integer.MAX_VALUE, new LimitedWords.Steps(held)))
             terms.add(expansion.word);
         return terms;
+    }
+
+    /**
+     * @param rows of the index
+     * @return at least the number of rows that match, from the counts of the words, unless any word matches
+     */
+    long expectedRows(TextIndex index, TextIndex.WordCounts counts, long rows, SearchLimit work) throws IOException
+    {
+        long expected = isAll() && !words.isEmpty() ? rows : 0;
+        for (int i = 0; i < words.size(); )
+        {
+            long ofWord = documentsIn(index, counts, words.get(i++), work);
+            for (; i < words.size() && words.get(i).isAlternative(); i++)
+                ofWord += documentsIn(index, counts, words.get(i), work);
+            expected = isAll() ? Math.min(expected, ofWord) : expected + ofWord;
+        }
+        return Math.min(rows, expected / minWords());
     }
 
     /**

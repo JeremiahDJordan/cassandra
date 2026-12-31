@@ -812,6 +812,14 @@ public final class MemoryText implements TextSource, RowText
         return lengths[path].sum;
     }
 
+    /**
+     * @return about how many rows match, from the counts of the words
+     */
+    public long expectedRows(TextQuery query, SearchLimit work) throws IOException
+    {
+        return query.isAnyWord() ? rows : query.expectedRows(this, wordCounts(), rows, work);
+    }
+
     @Override
     public long documents(int path, byte[] word)
     {

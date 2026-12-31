@@ -85,6 +85,14 @@ public final class SegmentKeys
         return prefix;
     }
 
+    /**
+     * @return the path of {@link #prefix}
+     */
+    static String path(byte[] prefix)
+    {
+        return new String(prefix, 1, prefix.length - 3, StandardCharsets.UTF_8);
+    }
+
     public static byte[] key(String path, byte kind, byte[] typedValue)
     {
         return key(prefix(path, kind), typedValue);
