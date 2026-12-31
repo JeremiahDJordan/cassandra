@@ -781,16 +781,6 @@ public final class RowKeysReader implements Closeable
             return true;
         }
 
-        public boolean advanceToDeletion() throws IOException
-        {
-            while (hasDeletions() && advance())
-            {
-                if (deletion() != NO_DELETION)
-                    return true;
-            }
-            return false;
-        }
-
         public long token()
         {
             return page.token(partition);

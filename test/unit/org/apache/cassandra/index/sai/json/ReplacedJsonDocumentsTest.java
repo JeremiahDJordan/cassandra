@@ -31,6 +31,7 @@ import java.util.Set;
 import java.util.SplittableRandom;
 import java.util.TreeSet;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
@@ -38,11 +39,13 @@ import java.util.concurrent.atomic.AtomicReference;
 import org.junit.After;
 import org.junit.Test;
 
+import org.apache.cassandra.Util;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DataRange;
+import org.apache.cassandra.db.compaction.CompactionManager;
 import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.compaction.writers.CompactionAwareWriter;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
@@ -68,7 +71,9 @@ import org.apache.cassandra.io.sstable.SSTableRewriter;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.lucene.util.SparseFixedBitSet;
 
+import static com.google.common.util.concurrent.Uninterruptibles.awaitUninterruptibly;
 import static com.google.common.util.concurrent.Uninterruptibles.sleepUninterruptibly;
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -80,7 +85,6 @@ public class ReplacedJsonDocumentsTest extends JsonSAITester
 {
     private static final Query BY_PRICE = new Query(null, new SortOrder("price", false), 0);
     private static final Query ALL = new Query(null, null, 0);
-    private static final long MAX_ROWS_IN_A_QUERY = SSTableSegment.maxRowsInAQuery;
     private static final long MAX_ROWS_WITH_UNKNOWN_PATH = SortedSearch.maxRowsWithUnknownPath;
 
     private String index;
@@ -158,7 +162,6 @@ public class ReplacedJsonDocumentsTest extends JsonSAITester
     @After
     public void restoreLimits()
     {
-        SSTableSegment.maxRowsInAQuery = MAX_ROWS_IN_A_QUERY;
         SortedSearch.maxRowsWithUnknownPath = MAX_ROWS_WITH_UNKNOWN_PATH;
         ConditionChoice.readsWithoutIndex = -1;
     }
@@ -400,7 +403,6 @@ public class ReplacedJsonDocumentsTest extends JsonSAITester
         for (int seed = 0; seed < 12; seed++)
         {
             createTableWithIndex(seed % 2 == 0 ? "" : " WITH gc_grace_seconds = 0");
-            SSTableSegment.maxRowsInAQuery = seed % 4 < 2 ? Long.MAX_VALUE : 0;
             SortedSearch.maxRowsWithUnknownPath = seed % 3 == 0 ? Long.MAX_VALUE : 0;
             ConditionChoice.readsWithoutIndex = new long[]{ -1, 0, 3, 40, Long.MAX_VALUE }[seed % 5];
             // the first numbers of a Random are alike for seeds in a row
@@ -421,7 +423,12 @@ public class ReplacedJsonDocumentsTest extends JsonSAITester
                 for (int i = 0; i < 2; i++)
                 {
                     for (int j = 0; j < 6; j++)
+                    {
                         assertSameAsScan("seed " + seed + ", round " + round, table.query(), 1 + random.nextInt(20));
+                        // the next one knows then what is replaced
+                        if (seed % 4 < 2)
+                            waitForComparisons();
+                    }
                     List<SSTableReader> sstables = new ArrayList<>(getCurrentColumnFamilyStore().getLiveSSTables());
                     if (i == 0 && !sstables.isEmpty() && random.nextInt(3) == 0)
                         lose(sstables.get(random.nextInt(sstables.size())));
@@ -510,12 +517,11 @@ public class ReplacedJsonDocumentsTest extends JsonSAITester
     }
 
     /**
-     * The finished ones are in an sstable of their own, and no query compares it with the other one itself.
+     * The finished ones are in an sstable of their own, which is compared with the other one while the queries time out.
      */
     @Test
     public void testSegmentsComparedInTheBackground()
     {
-        SSTableSegment.maxRowsInAQuery = 0;
         checkQueriesThatTimeOut(true);
     }
 
@@ -542,7 +548,10 @@ public class ReplacedJsonDocumentsTest extends JsonSAITester
         {
             // the first ones find the replaced documents, the later ones know them
             for (int i = 0; i < 4; i++)
+            {
                 assertSameAsScan("before the loss of " + lost.descriptor, pending, 7);
+                waitForComparisons();
+            }
             lose(lost);
             assertSameAsScan("after the loss of " + lost.descriptor, pending, 7);
         }
@@ -576,7 +585,6 @@ public class ReplacedJsonDocumentsTest extends JsonSAITester
     @Test
     public void testReplacedRowsArentRead()
     {
-        SSTableSegment.maxRowsInAQuery = 0;
         int items = 3000;
         for (SortOrder order : new SortOrder[]{ null, new SortOrder("price", false), new SortOrder("price", true) })
         {
@@ -626,6 +634,7 @@ public class ReplacedJsonDocumentsTest extends JsonSAITester
             SSTableSegment other = segment(view, newer.get(1));
             assertThat(segment.pairWith(slow).startComparison()).isTrue();
             assertThat(ids(pending)).containsExactly("k" + items);
+            waitForComparisons();
             // as many as there are rows of both
             assertThat(segment.pairWith(slow).cost()).isEqualTo(1501);
             assertThat(segment.foundReplacedBy(slow)).isNull();
@@ -633,7 +642,146 @@ public class ReplacedJsonDocumentsTest extends JsonSAITester
 
             segment.pairWith(slow).endComparison();
             assertThat(ids(pending)).containsExactly("k" + items);
+            waitForComparisons();
             assertThat(segment.foundReplacedBy(slow).cardinality()).isEqualTo(items / 2);
+        }
+    }
+
+    /**
+     * A search doesn't wait for a comparison, which can take longer than the search has.
+     */
+    @Test
+    public void testSearchesBeforeSegmentsAreCompared()
+    {
+        Query pending = createReplaced(3000);
+        try (JsonIndexView view = view())
+        {
+            try (BusyThreads busy = new BusyThreads())
+            {
+                for (int i = 0; i < 5; i++)
+                    assertThat(ids(pending)).hasSize(20).startsWith("k3000");
+                assertThat(replaced(view)).isNull();
+            }
+            waitForComparisons();
+            assertThat(replaced(view).cardinality()).isEqualTo(3000);
+            assertThat(ids(pending)).hasSize(20).startsWith("k3000");
+        }
+    }
+
+    /**
+     * An index build can take hours, and until a comparison is done each search looks for the replaced documents again.
+     */
+    @Test
+    public void testSegmentsAreComparedDuringIndexBuilds()
+    {
+        Query pending = createReplaced(3000);
+        CountDownLatch isOver = new CountDownLatch(1);
+        for (int i = 0; i < DatabaseDescriptor.getConcurrentIndexBuilders(); i++)
+            CompactionManager.instance.submitIndexBuild(new BackgroundIndexBuilder(getCurrentColumnFamilyStore().metadata(), 1, "", progress -> awaitUninterruptibly(isOver), () -> {}));
+        try (JsonIndexView view = view())
+        {
+            assertThat(ids(pending)).hasSize(20);
+            waitForComparisons();
+            assertThat(replaced(view).cardinality()).isEqualTo(3000);
+        }
+        finally
+        {
+            isOver.countDown();
+        }
+    }
+
+    @Test
+    public void testIndexIsDroppedBeforeSegmentsAreCompared()
+    {
+        Query pending = createReplaced(3000);
+        File directory = getCurrentColumnFamilyStore().getDirectories().getDirectoryForNewSSTables();
+        assertThat(filesOfIndexes(directory)).isNotEmpty();
+        try (BusyThreads busy = new BusyThreads())
+        {
+            assertThat(ids(pending)).hasSize(20);
+            assertThat(SharedRows.comparer.getPendingTaskCount()).isPositive();
+            dropIndex("DROP INDEX %s." + index);
+            waitForAssert(() -> assertThat(filesOfIndexes(directory)).isEmpty());
+        }
+        waitForComparisons();
+    }
+
+    private static List<String> filesOfIndexes(File directory)
+    {
+        List<String> files = new ArrayList<>();
+        for (File file : directory.tryList())
+        {
+            if (file.name().contains("SAI"))
+                files.add(file.name());
+        }
+        return files;
+    }
+
+    @Test
+    public void testStoppedComparisonBeginsAgain() throws Throwable
+    {
+        Query pending = createReplaced(3000);
+        Injections.Hold comparison = Injections.newHold("comparison")
+                                               .add(InvokePointBuilder.newInvokePoint().onClass(SSTableSegment.class).onMethod("compareWith"))
+                                               .build();
+        Injections.inject(comparison);
+        try (JsonIndexView view = view())
+        {
+            try
+            {
+                assertThat(ids(pending)).hasSize(20);
+                comparison.awaitHeld();
+                CompactionManager.instance.stopCompaction(OperationType.INDEX_BUILD.name());
+            }
+            finally
+            {
+                comparison.release();
+            }
+            waitForComparisons();
+            assertThat(replaced(view)).isNull();
+
+            assertThat(ids(pending)).hasSize(20).startsWith("k3000");
+            waitForComparisons();
+            assertThat(replaced(view).cardinality()).isEqualTo(3000);
+        }
+    }
+
+    /**
+     * @return the rows of the older one of two sstables that the other one is known to replace
+     */
+    private SparseFixedBitSet replaced(JsonIndexView view)
+    {
+        List<SSTableReader> sstables = new ArrayList<>(getCurrentColumnFamilyStore().getLiveSSTables());
+        assertThat(sstables).hasSize(2);
+        sstables.sort(SSTableReader.maxTimestampAscending);
+        return segment(view, sstables.get(0)).foundReplacedBy(segment(view, sstables.get(1)));
+    }
+
+    private static void waitForComparisons()
+    {
+        // one that begins in between is counted as active
+        Util.spinAssertEquals(0, () -> SharedRows.comparer.getPendingTaskCount() + SharedRows.comparer.getActiveTaskCount(), 60);
+    }
+
+    /**
+     * Has all threads that compare segments until it is closed.
+     */
+    private static class BusyThreads implements AutoCloseable
+    {
+        private final CountDownLatch isOver = new CountDownLatch(1);
+
+        private BusyThreads()
+        {
+            int threads = SharedRows.comparer.getMaximumPoolSize();
+            for (int i = 0; i < threads; i++)
+                SharedRows.comparer.execute(() -> awaitUninterruptibly(isOver));
+            Util.spinAssertEquals(threads, () -> SharedRows.comparer.getActiveTaskCount(), 10);
+        }
+
+        @Override
+        public void close()
+        {
+            isOver.countDown();
         }
     }
 
@@ -659,6 +807,7 @@ public class ReplacedJsonDocumentsTest extends JsonSAITester
             assertThat(older.foundReplacedBy(newer)).isNull();
             for (int i = 0; i < 2; i++)
                 assertThat(select(BY_PRICE)).hasSize(1000);
+            waitForComparisons();
             assertThat(older.foundReplacedBy(newer)).isSameAs(SSTableSegment.NO_ROWS);
         }
     }
@@ -708,29 +857,25 @@ public class ReplacedJsonDocumentsTest extends JsonSAITester
     public void testKeysOfAFilter() throws Exception
     {
         Random random = new Random(5);
-        for (long maxRows : new long[]{ 0, MAX_ROWS_IN_A_QUERY })
+        createTableWithIndex("");
+        Set<String> expected = new TreeSet<>();
+        for (int sstable = 0; sstable < 8; sstable++)
         {
-            SSTableSegment.maxRowsInAQuery = maxRows;
-            createTableWithIndex("");
-            Set<String> expected = new TreeSet<>();
-            for (int sstable = 0; sstable < 8; sstable++)
+            for (int i = 0; i < 300; i++)
             {
-                for (int i = 0; i < 300; i++)
-                {
-                    String id = "k" + random.nextInt(400);
-                    int status = random.nextInt(4);
-                    if (status == 0)
-                        execute("DELETE FROM %s WHERE id = ?", id);
-                    else
-                        execute("INSERT INTO %s (id, doc) VALUES (?, ?)", id, "{\"status\": " + status + '}');
-                    if (status == 1)
-                        expected.add(id);
-                    else
-                        expected.remove(id);
-                }
-                flush();
-                assertThat(filteredKeys("{\"filter\": {\"status\": 1}}")).as("with %d sstables, at most %d rows compared", sstable + 1, maxRows).containsExactlyInAnyOrderElementsOf(expected);
+                String id = "k" + random.nextInt(400);
+                int status = random.nextInt(4);
+                if (status == 0)
+                    execute("DELETE FROM %s WHERE id = ?", id);
+                else
+                    execute("INSERT INTO %s (id, doc) VALUES (?, ?)", id, "{\"status\": " + status + '}');
+                if (status == 1)
+                    expected.add(id);
+                else
+                    expected.remove(id);
             }
+            flush();
+            assertThat(filteredKeys("{\"filter\": {\"status\": 1}}")).as("with %d sstables", sstable + 1).containsExactlyInAnyOrderElementsOf(expected);
         }
     }
 
@@ -814,6 +959,7 @@ public class ReplacedJsonDocumentsTest extends JsonSAITester
         {
             assertThat(ids(pending)).isEqualTo(first);
             assertThat(rowsRead() - before).isLessThan(100);
+            waitForComparisons();
             openIndexAgain();
             before = rowsRead();
         }
@@ -853,6 +999,7 @@ public class ReplacedJsonDocumentsTest extends JsonSAITester
     {
         Query pending = createReplaced(3000);
         List<String> expected = ids(pending);
+        waitForComparisons();
         openIndexAgain();
         Injections.Hold reading = Injections.newHold("read_replaced_rows")
                                             .add(InvokePointBuilder.newInvokePoint().onClass(SavedDeadRows.class).onMethod("readPlaces"))
