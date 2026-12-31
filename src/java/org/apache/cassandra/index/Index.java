@@ -1271,9 +1271,11 @@ public interface Index
          * This works from the descriptor alone, without opening the SSTable or caching anything, as the SSTable isn't
          * part of the table yet.
          *
+         * @param validateChecksum whether to validate the checksums of the components, for a group that looks for damage here
+         *
          * @throws IllegalStateException if an index is incomplete
          */
-        default void checkCompleteForImport(Descriptor descriptor)
+        default void checkCompleteForImport(Descriptor descriptor, boolean validateChecksum)
         {
         }
 
