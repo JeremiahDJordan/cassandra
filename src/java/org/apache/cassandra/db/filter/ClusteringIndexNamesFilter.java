@@ -18,6 +18,7 @@
 package org.apache.cassandra.db.filter;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.util.*;
 
 import org.apache.cassandra.cql3.CqlBuilder;
@@ -202,10 +203,15 @@ public class ClusteringIndexNamesFilter extends AbstractClusteringIndexFilter
         // Remove index restrictions for the clustering columns of this clustering filter from the row filter,
         // so we don't print them twice. The row filter can contain expressions copying the clustering filter
         // restrictions, because indexed clustering key restrictions are added to the row filter at the CQL layer for
-        // easier consumption downstream. However, due to CQL validation the row filter won't contain additional
-        // expressions for columns that are included in the clustering filter, besided the aformentioned copies.
+        // easier consumption downstream. Other restrictions of these columns are there if a disjunction was simplified
+        // to the only branch that can match.
         for (i = 0; i < clusterings.first().size(); i++)
-            rowFilter = rowFilter.withoutFirstLevelExpression(metadata.clusteringColumns().get(i));
+        {
+            Set<ByteBuffer> values = new HashSet<>();
+            for (Clustering<?> clustering : clusterings)
+                values.add(clustering.bufferAt(i));
+            rowFilter = rowFilter.withoutFirstLevelExpressionsSatisfiedBy(metadata.clusteringColumns().get(i), values);
+        }
 
         builder.append(rowFilter, true, redaction);
         appendOrderByToCQLString(metadata, builder);

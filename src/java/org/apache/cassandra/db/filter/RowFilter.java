@@ -577,18 +577,6 @@ public class RowFilter
         return new RowFilter(root.filter(e -> !e.equals(expression)), needsReconciliation, indexHints, optimizerOptions);
     }
 
-    /**
-     * Returns a copy of this filter but without the provided expression. If this filter doesn't contain the specified
-     * expression this method will just return an identical copy of this filter.
-     */
-    public RowFilter without(ColumnMetadata column, Operator op, ByteBuffer value)
-    {
-        if (isEmpty())
-            return this;
-
-        return new RowFilter(root.filter(e -> !e.column().equals(column) || e.operator() != op || !e.value.equals(value)), needsReconciliation, indexHints, optimizerOptions);
-    }
-
     public boolean hasNonKeyExpression()
     {
         for (Expression e : expressions())
@@ -608,12 +596,91 @@ public class RowFilter
     }
 
     /**
-     * Returns a copy of this filter but without first level expressions with the provided column.
-     * If this filter doesn't contain the specified expressions this method will just return an identical copy of this filter.
+     * Returns a copy of this filter but without the first level expressions that follow from the provided bound of a
+     * column, such as the bound itself. The expressions of a disjunction are kept, because the filter would mean
+     * something else without one of them.
+     *
+     * @param operator the operator of the bound, which is one of {@code >}, {@code >=}, {@code <} and {@code <=}
      */
-    public RowFilter withoutFirstLevelExpression(ColumnMetadata column)
+    public RowFilter withoutFirstLevelExpressionsImpliedBy(ColumnMetadata column, Operator operator, ByteBuffer bound)
     {
-        return restrictFirstLevel(e -> !e.column.equals(column));
+        if (root.isDisjunction())
+            return this;
+
+        return restrictFirstLevel(e -> !e.column.equals(column) || !isImpliedBy(e, operator, bound));
+    }
+
+    private static boolean isImpliedBy(Expression expression, Operator operator, ByteBuffer bound)
+    {
+        boolean isLower = operator == Operator.GT || operator == Operator.GTE;
+        boolean isInclusive = operator == Operator.GTE || operator == Operator.LTE;
+        boolean canIncludeBound;
+        switch (expression.operator())
+        {
+            case GTE:
+            case LTE:
+                if (isLower != (expression.operator() == Operator.GTE))
+                    return false;
+                canIncludeBound = true;
+                break;
+            case GT:
+            case LT:
+                if (isLower != (expression.operator() == Operator.GT))
+                    return false;
+                canIncludeBound = !isInclusive;
+                break;
+            case NEQ:
+                canIncludeBound = !isInclusive;
+                break;
+            default:
+                return false;
+        }
+        if (expression.value == null)
+            return false;
+
+        int comparison = expression.column().type.compareForCQL(bound, expression.value);
+        return comparison == 0 ? canIncludeBound : isLower == comparison > 0;
+    }
+
+    /**
+     * Returns a copy of this filter but without the first level expressions that are satisfied by all the provided values
+     * of the provided column, such as an IN with these values. The expressions of a disjunction are kept, because the
+     * filter would mean something else without one of them.
+     */
+    public RowFilter withoutFirstLevelExpressionsSatisfiedBy(ColumnMetadata column, Set<ByteBuffer> values)
+    {
+        if (root.isDisjunction())
+            return this;
+
+        return restrictFirstLevel(e -> !e.column.equals(column) || !isSatisfiedByAll(e, values));
+    }
+
+    private static boolean isSatisfiedByAll(Expression expression, Set<ByteBuffer> values)
+    {
+        // the bounds of a slice can have a null
+        if (values.contains(null))
+            return false;
+
+        AbstractType<?> type = expression.column().type;
+        switch (expression.operator())
+        {
+            case IN:
+                Set<ByteBuffer> inValues = new HashSet<>();
+                ListType.getInstance(type.freeze(), false).getSerializer().forEach(expression.value, inValues::add);
+                return inValues.containsAll(values);
+            case EQ:
+            case NEQ:
+            case LT:
+            case LTE:
+            case GT:
+            case GTE:
+                for (ByteBuffer value : values)
+                    if (!expression.operator().isSatisfiedBy(type, value, expression.value))
+                        return false;
+                return true;
+            default:
+                return false;
+        }
     }
 
     /**
@@ -676,13 +743,14 @@ public class RowFilter
     }
 
     /**
-     * Returns a CQL representation of this row filter.
+     * Returns a CQL representation of this row filter, which can be joined with other restrictions with AND.
      *
      * @return a CQL representation of this row filter
      */
     public String toCQLString(Redaction redaction)
     {
-        return root.toCQLString(redaction);
+        String cql = root.toCQLString(redaction);
+        return root.isDisjunction() && root.expressions.size() + root.children.size() > 1 ? '(' + cql + ')' : cql;
     }
 
     public String toString(boolean cql)

@@ -23,6 +23,7 @@ import java.util.List;
 import org.junit.Test;
 
 import org.apache.cassandra.cql3.UntypedResultSet;
+import org.assertj.core.api.Assertions;
 
 import static java.util.Arrays.asList;
 import static org.junit.Assert.assertTrue;
@@ -115,6 +116,37 @@ public class SinglePartitionReadCommandCQLTest extends ReadCommandCQLTester<Sing
         assertToCQLString("SELECT * FROM %s WHERE k = 0 AND c = 0 AND v = 0 ",
                           "SELECT * FROM %s WHERE k = 0 AND c = 0 AND v = 0 ALLOW FILTERING",
                           "SELECT * FROM %s WHERE k = ? AND c = ? AND v = ? ALLOW FILTERING");
+
+        // test with disjunctions
+        assertToCQLString("SELECT * FROM %s WHERE k = 0 AND (v = 0 OR v = 1) ALLOW FILTERING",
+                          "SELECT * FROM %s WHERE k = 0 AND (v = 0 OR v = 1) ALLOW FILTERING",
+                          "SELECT * FROM %s WHERE k = ? AND (v = ? OR v = ?) ALLOW FILTERING");
+        assertToCQLString("SELECT * FROM %s WHERE k = 0 AND c = 0 AND (v = 0 OR v = 1) ALLOW FILTERING",
+                          "SELECT * FROM %s WHERE k = 0 AND c = 0 AND (v = 0 OR v = 1) ALLOW FILTERING",
+                          "SELECT * FROM %s WHERE k = ? AND c = ? AND (v = ? OR v = ?) ALLOW FILTERING");
+        assertToCQLString("SELECT * FROM %s WHERE k = 0 AND c > 0 AND (c = 5 OR c = 7) ALLOW FILTERING",
+                          "SELECT * FROM %s WHERE k = 0 AND c > 0 AND (c = 5 OR c = 7) ALLOW FILTERING",
+                          "SELECT * FROM %s WHERE k = ? AND c > ? AND (c = ? OR c = ?) ALLOW FILTERING");
+        assertToCQLString("SELECT * FROM %s WHERE k = 0 AND c IN (0, 1) AND (c = 1 OR c = 2) ALLOW FILTERING",
+                          "SELECT * FROM %s WHERE k = 0 AND c IN (0, 1) AND (c = 1 OR c = 2) ALLOW FILTERING",
+                          "SELECT * FROM %s WHERE k = ? AND c IN (?, ?) AND (c = ? OR c = ?) ALLOW FILTERING");
+        assertToCQLString("SELECT * FROM %s WHERE k = 0 AND c > 0 AND (c > 0 OR c = 5) ALLOW FILTERING",
+                          "SELECT * FROM %s WHERE k = 0 AND c > 0 AND (c > 0 OR c = 5) ALLOW FILTERING",
+                          "SELECT * FROM %s WHERE k = ? AND c > ? AND (c > ? OR c = ?) ALLOW FILTERING");
+        assertToCQLString("SELECT * FROM %s WHERE k = 0 AND c > 0 AND v = 0 AND (c > 0 OR c = 5) ALLOW FILTERING",
+                          "SELECT * FROM %s WHERE k = 0 AND c > 0 AND v = 0 AND (c > 0 OR c = 5) ALLOW FILTERING",
+                          "SELECT * FROM %s WHERE k = ? AND c > ? AND v = ? AND (c > ? OR c = ?) ALLOW FILTERING");
+        // the second branch can't match, so the first one is all that is left of the disjunction
+        assertToCQLString("SELECT * FROM %s WHERE k = 0 AND c > 0 AND ((c > 2 AND c < 5) OR (v > 3 AND v < 2)) ALLOW FILTERING",
+                          "SELECT * FROM %s WHERE k = 0 AND c > 0 AND c > 2 AND c < 5 ALLOW FILTERING",
+                          "SELECT * FROM %s WHERE k = ? AND c > ? AND c > ? AND c < ? ALLOW FILTERING",
+                          "More than one restriction was found for the start bound on c");
+        for (SinglePartitionReadCommand command : parseCommands("SELECT * FROM %s WHERE k = 0 AND c > null AND ((c > 2 AND c < 5) OR (v > 3 AND v < 2)) ALLOW FILTERING"))
+            Assertions.assertThat(command.toUnredactedCQLString()).contains("c > 2 AND c < 5");
+        assertToCQLString("SELECT * FROM %s WHERE k = 0 AND c = 3 AND ((c > 4 AND c < 9) OR (v > 3 AND v < 2)) ALLOW FILTERING",
+                          "SELECT * FROM %s WHERE k = 0 AND c = 3 AND c > 4 ALLOW FILTERING",
+                          "SELECT * FROM %s WHERE k = ? AND c = ? AND c > ? ALLOW FILTERING",
+                          "c cannot be restricted by more than one relation if it includes an Equal");
 
         // test clustering-based ORDER BY
         createTable("CREATE TABLE %s (k int, c1 int, c2 int, PRIMARY KEY (k, c1, c2))");
