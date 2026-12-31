@@ -61,6 +61,13 @@ public class PrimaryKeyWithScore extends PrimaryKeyWithSortKey
         this.isScoreApproximate = isScoreApproximate;
     }
 
+    protected PrimaryKeyWithScore(IndexContext context, PrimaryKey primaryKey, float indexScore)
+    {
+        super(context, primaryKey);
+        this.indexScore = indexScore;
+        this.isScoreApproximate = false;
+    }
+
     @Override
     public PrimaryKeyWithScore forStaticRow()
     {

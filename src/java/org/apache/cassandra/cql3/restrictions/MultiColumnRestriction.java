@@ -537,6 +537,8 @@ public abstract class MultiColumnRestriction implements SingleRestriction
         public void addFunctionsTo(List<Function> functions)
         {
             slice.addFunctionsTo(functions);
+            for (MarkerOrTerms values : skippedValues)
+                values.addFunctionsTo(functions);
         }
 
         @Override

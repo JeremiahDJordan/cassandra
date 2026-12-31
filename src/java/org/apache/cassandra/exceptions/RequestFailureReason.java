@@ -25,6 +25,10 @@ import org.apache.cassandra.db.filter.TombstoneOverwhelmingException;
 import org.apache.cassandra.index.IndexBuildInProgressException;
 import org.apache.cassandra.index.IndexNotAvailableException;
 import org.apache.cassandra.index.FeatureNeedsIndexRebuildException;
+import org.apache.cassandra.index.json.search.RowsNotComparedException;
+import org.apache.cassandra.index.json.search.SearchTooExpensiveException;
+import org.apache.cassandra.index.json.search.TooManySearchesException;
+import org.apache.cassandra.index.sai.plan.QueryReferencingTooManyIndexesException;
 import org.apache.cassandra.index.sai.utils.AbortedOperationException;
 import org.apache.cassandra.io.IVersionedSerializer;
 import org.apache.cassandra.io.util.DataInputPlus;
@@ -55,7 +59,10 @@ public enum RequestFailureReason
      * The problematic old index version can be being used by either the entire index or only some sstables.
      * Enabling the feature requires setting the right index version and running a sstable upgrade.
      */
-    FEATURE_NEEDS_INDEX_REBUILD(504);
+    FEATURE_NEEDS_INDEX_REBUILD(504),
+    INDEX_SEARCH_TOO_EXPENSIVE(505),
+    INDEX_TOO_MANY_SEARCHES(506),
+    INDEX_COMPARING_SSTABLES(507);
 
     public static final Serializer serializer = new Serializer();
 
@@ -87,6 +94,7 @@ public enum RequestFailureReason
         }
 
         exceptionToReasonMap.put(TombstoneOverwhelmingException.class, READ_TOO_MANY_TOMBSTONES);
+        exceptionToReasonMap.put(QueryReferencingTooManyIndexesException.class, READ_TOO_MANY_INDEXES);
         exceptionToReasonMap.put(IncompatibleSchemaException.class, INCOMPATIBLE_SCHEMA);
         exceptionToReasonMap.put(AbortedOperationException.class, TIMEOUT);
         exceptionToReasonMap.put(IndexNotAvailableException.class, INDEX_NOT_AVAILABLE);
@@ -94,8 +102,11 @@ public enum RequestFailureReason
         exceptionToReasonMap.put(UnknownTableException.class, UNKNOWN_TABLE);
         exceptionToReasonMap.put(IndexBuildInProgressException.class, INDEX_BUILD_IN_PROGRESS);
         exceptionToReasonMap.put(FeatureNeedsIndexRebuildException.class, FEATURE_NEEDS_INDEX_REBUILD);
+        exceptionToReasonMap.put(SearchTooExpensiveException.class, INDEX_SEARCH_TOO_EXPENSIVE);
+        exceptionToReasonMap.put(TooManySearchesException.class, INDEX_TOO_MANY_SEARCHES);
+        exceptionToReasonMap.put(RowsNotComparedException.class, INDEX_COMPARING_SSTABLES);
 
-        if (exceptionToReasonMap.size() != reasons.length-5)
+        if (exceptionToReasonMap.size() != reasons.length-4)
             throw new RuntimeException("A new RequestFailureReasons was probably added and you may need to update the exceptionToReasonMap");
     }
 

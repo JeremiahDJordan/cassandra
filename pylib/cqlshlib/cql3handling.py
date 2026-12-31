@@ -44,6 +44,7 @@ class Cql3ParsingRuleSet(CqlParsingRuleSet):
 
     columnfamily_layout_options = (
         ('allow_auto_snapshot', None),
+        ('allow_multi_column_bm25', None),
         ('bloom_filter_fp_chance', None),
         ('comment', None),
         ('gc_grace_seconds', None),
@@ -199,7 +200,7 @@ JUNK ::= /([ \t\r\f\v]+|(--|[/][/])[^\n\r]*([\n\r]|$)|[/][*].*?[*][/])/ ;
 <colon> ::=         ":" ;
 <star> ::=          "*" ;
 <endtoken> ::=      ";" ;
-<op> ::=            /[-+=%/,().]/ ;
+<op> ::=            /[-+=%/,().~^]/ ;
 <cmp> ::=           /[<>!]=?/ ;
 <brackets> ::=      /[][{}]/ ;
 
@@ -409,6 +410,7 @@ def prop_name_completer(ctxt, cass):
         return ks_prop_name_completer(ctxt, cass)
     elif 'MATERIALIZED' == ctxt.get_binding('wat', '').upper():
         props = cf_prop_name_completer(ctxt, cass)
+        props.remove('allow_multi_column_bm25')
         props.remove('default_time_to_live')
         props.remove('gc_grace_seconds')
         return props
@@ -539,6 +541,8 @@ def cf_prop_val_completer(ctxt, cass):
     if this_opt in ('read_repair'):
         return [Hint('<\'none\'|\'blocking\'>')]
     if this_opt == 'allow_auto_snapshot':
+        return [Hint('<boolean>')]
+    if this_opt == 'allow_multi_column_bm25':
         return [Hint('<boolean>')]
     if this_opt == 'incremental_backups':
         return [Hint('<boolean>')]
@@ -736,7 +740,7 @@ syntax_rules += r'''
                  ;
 <selectStatement> ::= "SELECT" ( "JSON" )? <selectClause>
                         "FROM" (cf=<columnFamilyName> | mv=<materializedViewName>)
-                          ( "WHERE" <whereClause> )?
+                          ( "WHERE" <selectRelation> ( "AND" <selectRelation> )* )?
                           ( "GROUP" "BY" <groupByClause> ( "," <groupByClause> )* )?
                           ( "ORDER" "BY" <orderByClause> ( "," <orderByClause> )* )?
                           ( "PER" "PARTITION" "LIMIT" perPartitionLimit=<wholenumber> )?
@@ -744,12 +748,22 @@ syntax_rules += r'''
                           ( "ALLOW" "FILTERING" )?
                           ( "WITH" <options> )?
                     ;
+<selectRelation> ::= <relation>
+                   | [rel_lhs]=<cident> <patternCondition>
+                   | [rel_lhs]=<cident> "NOT" "LIKE" <term> ( "ESCAPE" <stringLiteral> )?
+                   | "NOT" "(" [negated_lhs]=<cident> <patternCondition> ")"
+                   ;
+<patternCondition> ::= ( "LIKE" | "TOKEN_LIKE" ) <term> ( "ESCAPE" <stringLiteral> )?
+                     | ( "REGEX" | "RLIKE" | "TOKEN_REGEX" | "TOKEN_RLIKE" ) <term>
+                     | ( "FUZZY" | "TOKEN_FUZZY" ) <term> ( "~" <integer> )?
+                     ;
 <whereClause> ::= <relation> ( "AND" <relation> )*
                 ;
 <relation> ::= [rel_lhs]=<cident> ( "[" <term> "]" )? ( "=" | "<" | ">" | "<=" | ">=" | "CONTAINS" ( "KEY" )? ) <term>
              | token="TOKEN" "(" [rel_tokname]=<cident>
                                  ( "," [rel_tokname]=<cident> )*
                              ")" ("=" | "<" | ">" | "<=" | ">=") <tokenDefinition>
+             | [rel_lhs]=<cident> "BETWEEN" <term> "AND" <term>
              | [rel_lhs]=<cident> "IN" "(" <term> ( "," <term> )* ")"
              ;
 <selectClause> ::= "DISTINCT"? <selector> ("AS" <cident>)? ("," <selector> ("AS" <cident>)?)*
@@ -769,8 +783,12 @@ syntax_rules += r'''
              ;
 <selectionFunctionArguments> ::= "(" ( <selector> ( "," <selector> )* )? ")"
                           ;
-<orderByClause> ::= [ordercol]=<cident> ( "ANN" "OF" <vectorLiteral> )? ( "ASC" | "DESC" )?
+<orderByClause> ::= [ordercol]=<cident> ( "ANN" "OF" <vectorLiteral> | "BM25" "OF" <term> )? ( "ASC" | "DESC" )?
+                  | "(" <bm25WeightedColumn> ( "," <bm25WeightedColumn> )* ")" "BM25" "OF" <term> ( "ASC" )?
+                  | "GEO_DISTANCE" "(" [geocol]=<cident> "," <term> ")" ( "ASC" )?
                   ;
+<bm25WeightedColumn> ::= [ordercol]=<cident> ( "^" <term> )?
+                       ;
 <groupByClause> ::= [groupcol]=<cident>
                   | <functionName><groupByFunctionArguments>
                   ;
@@ -786,6 +804,7 @@ syntax_rules += r'''
 <options> ::= <option> ( "AND" <option> )*
                   ;
 <option> ::= "ann_options" "=" <mapLiteral>
+           | "bm25_options" "=" <mapLiteral>
            | "included_indexes" "=" <identifiers>
            | "excluded_indexes" "=" <identifiersOrStars>
            ;
@@ -854,6 +873,13 @@ completer_for('userAggregateName', 'dot')(cf_ks_dot_completer)
 completer_for('userAggregateName', 'udaname')(uda_name_completer)
 
 
+@completer_for('orderByClause', 'geocol')
+def select_order_point_completer(ctxt, cass):
+    layout = get_table_meta(ctxt, cass)
+    return [maybe_escape_name(col.name) for col in layout.columns.values()
+            if col.cql_type.strip("'").split('.')[-1] == 'PointType' and not col.is_static and col not in layout.primary_key]
+
+
 @completer_for('orderByClause', 'ordercol')
 def select_order_column_completer(ctxt, cass):
     prev_order_cols = ctxt.get_binding('ordercol', ())
@@ -890,7 +916,6 @@ def relation_token_subject_completer(ctxt, cass):
     return [key.name for key in layout.partition_key]
 
 
-@completer_for('relation', 'rel_lhs')
 def select_relation_lhs_completer(ctxt, cass):
     layout = get_table_meta(ctxt, cass)
     filterable = set()
@@ -908,6 +933,19 @@ def select_relation_lhs_completer(ctxt, cass):
     for idx in layout.indexes.values():
         filterable.add(idx.index_options["target"])
     return list(map(maybe_escape_name, filterable))
+
+
+completer_for('relation', 'rel_lhs')(select_relation_lhs_completer)
+completer_for('selectRelation', 'rel_lhs')(select_relation_lhs_completer)
+
+
+@completer_for('selectRelation', 'negated_lhs')
+def select_negated_lhs_completer(ctxt, cass):
+    if ctxt.get_binding('cfname') is None:
+        return ()
+    layout = get_table_meta(ctxt, cass)
+    return [maybe_escape_name(name) for name in regular_column_names(layout)
+            if layout.columns[name].cql_type in ('text', 'varchar', 'ascii')]
 
 
 explain_completion('selector', 'colname')

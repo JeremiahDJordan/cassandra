@@ -84,7 +84,7 @@ options {
             listeners.get(i).syntaxError(this, msg);
     }
 
-    public Map<String, String> convertPropertyMap(Maps.Literal map)
+    public Map<String, String> convertPropertyMap(Maps.Literal map, Map<String, AbstractMarker.Raw> markers)
     {
         if (map == null || map.entries == null || map.entries.isEmpty())
             return Collections.<String, String>emptyMap();
@@ -107,7 +107,8 @@ options {
                 addRecognitionError(msg);
                 break;
             }
-            if (!(entry.right instanceof Constants.Literal))
+            boolean isMarker = markers != null && entry.right instanceof AbstractMarker.Raw;
+            if (!isMarker && !(entry.right instanceof Constants.Literal))
             {
                 String msg = "Invalid property value: " + entry.right + " for property: " + entry.left;
                 if (entry.right instanceof AbstractMarker.Raw)
@@ -116,13 +117,28 @@ options {
                 break;
             }
 
-            if (res.put(((Constants.Literal)entry.left).getRawText(), ((Constants.Literal)entry.right).getRawText()) != null)
-            {
-                addRecognitionError(String.format("Multiple definition for property " + ((Constants.Literal)entry.left).getRawText()));
-            }
+            String name = ((Constants.Literal)entry.left).getRawText();
+            if (res.containsKey(name) || (markers != null && markers.containsKey(name)))
+                addRecognitionError("Multiple definition for property " + name);
+
+            if (isMarker)
+                markers.put(name, (AbstractMarker.Raw)entry.right);
+            else
+                res.put(name, ((Constants.Literal)entry.right).getRawText());
         }
 
         return res;
+    }
+
+    private void addMapProperty(PropertyDefinitions props, String name, Maps.Literal map)
+    {
+        if (props instanceof SelectOptions && SelectOptions.ANN_OPTIONS.equals(name))
+        {
+            Map<String, AbstractMarker.Raw> markers = new HashMap<>();
+            ((SelectOptions)props).addANNOptions(convertPropertyMap(map, markers), markers);
+        }
+        else
+            props.addProperty(name, convertPropertyMap(map, null));
     }
 
     public void addRawUpdate(List<Pair<ColumnIdentifier, Operation.RawUpdate>> operations, ColumnIdentifier key, Operation.RawUpdate update)
@@ -260,30 +276,81 @@ selectStatement returns [SelectStatement.RawStatement expr]
         Term.Raw offset = null;
         List<Ordering.Raw> orderings = new ArrayList<>();
         List<Selectable.Raw> groups = new ArrayList<>();
+        List<Facet.Raw> facets = new ArrayList<>();
+        List<Facet.Raw> rowFacets = new ArrayList<>();
         boolean allowFiltering = false;
         boolean isJson = false;
         SelectOptions options = new SelectOptions();
     }
     : K_SELECT
+        // facet is a valid function name. By consequence, FACET followed by a parenthesis is always the facets
+      ( (K_FACET '(')=> facetClause[facets] ( ',' facetClause[facets] )*
         // json is a valid column name. By consequence, we need to resolve the ambiguity for "json - json"
-      ( (K_JSON selectClause)=> K_JSON { isJson = true; } )? sclause=selectClause
+      | ( (K_JSON selectClause)=> K_JSON { isJson = true; } )? sclause=selectClause
+      )
       K_FROM cf=columnFamilyName
       ( K_WHERE wclause=whereClause )?
       ( K_GROUP K_BY groupByClause[groups] ( ',' groupByClause[groups] )* )?
       ( K_ORDER K_BY orderByClause[orderings] ( ',' orderByClause[orderings] )* )?
       ( K_PER K_PARTITION K_LIMIT rows=intValue { perPartitionLimit = rows; } )?
       ( K_LIMIT rows=intValue { limit = rows; } ( K_OFFSET rows=intValue { offset = rows; } )? )?
+      ( K_FACET K_BY facet[rowFacets] ( ',' facet[rowFacets] )* )?
       ( K_ALLOW K_FILTERING  { allowFiltering = true; } )?
       ( K_WITH properties[options] )?
       {
+          if (!facets.isEmpty() && !rowFacets.isEmpty())
+              addRecognitionError("FACET BY is not supported with SELECT FACET");
           SelectStatement.Parameters params = new SelectStatement.Parameters(orderings,
                                                                              groups,
                                                                              $sclause.isDistinct,
                                                                              allowFiltering,
                                                                              isJson);
           WhereClause where = wclause == null ? WhereClause.empty() : wclause.build();
-          $expr = new SelectStatement.RawStatement(cf, params, $sclause.selectors, where, limit, perPartitionLimit, offset, options);
+          $expr = new SelectStatement.RawStatement(cf, params, $sclause.selectors, where, limit, perPartitionLimit, offset, options, facets.isEmpty() ? rowFacets : facets);
       }
+    ;
+
+facetClause[List<Facet.Raw> facets]
+    : K_FACET '(' facet[facets] ( ',' facet[facets] )* ')'
+    ;
+
+/**
+ * column [TOP n] [AS name]
+ * column RANGES ( >= 10 AND < 20 [AS name], ... ) [AS name]
+ * QUERIES ( condition [AS name], ... ) [AS name]
+ */
+facet[List<Facet.Raw> facets]
+    @init {
+        Facet.Raw f = null;
+        Term.Raw top = null;
+        QueryFacet.Raw queries = new QueryFacet.Raw();
+        List<RangeFacet.RawRange> ranges = new ArrayList<>();
+    }
+    : ( (K_QUERIES '(')=> K_QUERIES '(' facetQuery[queries] ( ',' facetQuery[queries] )* ')' { f = queries; }
+      | c=cident
+        ( documentStep { addRecognitionError("FACET takes whole columns. Elements, fields and paths of them can only be used in WHERE and ORDER BY"); } )*
+        // optional, as a parser of its own for the statement can't tell all that may follow a column
+        ( K_RANGES '(' facetRange[ranges] ( ',' facetRange[ranges] )* ')' { f = new RangeFacet.Raw(c, ranges); }
+        | K_TOP n=intValue { top = n; }
+        )?
+        { if (f == null) f = new FieldFacet.Raw(c, top); }
+      )
+      ( K_AS a=noncol_ident { f.setAlias(a); } )?
+      { facets.add(f); }
+    ;
+
+facetRange[List<RangeFacet.RawRange> ranges]
+    @init { RangeFacet.RawRange range = new RangeFacet.RawRange(); }
+    : facetBound[range] ( K_AND facetBound[range] )? ( K_AS a=noncol_ident { range.setAlias(a); } )? { ranges.add(range); }
+    ;
+
+facetBound[RangeFacet.RawRange range]
+    : op=relationType t=term { range.add(op, t); }
+    ;
+
+facetQuery[QueryFacet.Raw queries]
+    @init { ColumnIdentifier alias = null; }
+    : condition=whereClause ( K_AS a=noncol_ident { alias = a; } )? { queries.add(condition.build(), alias); }
     ;
 
 selectClause returns [boolean isDistinct, List<RawSelector> selectors]
@@ -446,7 +513,10 @@ expression [WhereClause.Builder clause]
     ;
 
 primaryExpression [WhereClause.Builder clause]
-    : '(' {clause.startEnclosure(); } expression[$clause] ')' { clause.endEnclosure(); }
+    @init { WhereClause.Builder negated = new WhereClause.Builder(); }
+    : (K_NOT '(' startOfDocumentCondition)=> K_NOT '(' expression[negated] ')' { clause.addNegation(negated); }
+    | (startOfTuple)=> tupleRelation[$clause]
+    | '(' {clause.startEnclosure(); } expression[$clause] ')' { clause.endEnclosure(); }
     | relation[$clause]
     | customIndexExpression[$clause]
     ;
@@ -465,17 +535,55 @@ orderByClause[List<Ordering.Raw> orderings]
     @init {
         Ordering.Direction direction = Ordering.Direction.ASC;
         Ordering.Raw.Expression expr = null;
+        Ordering.NullPlacement nulls = Ordering.NullPlacement.DEFAULT;
+        boolean normalized = false;
+        List<DocumentPath> paths = new ArrayList<>();
+        List<Term.Raw> weights = new ArrayList<>();
     }
-    : c=cident
+    : ( K_NORMALIZED '(' c=cident ')' { normalized = true; }
+      | K_GEO_DISTANCE '('
+          ( (cident ('.' | '['))=> place=documentPath ',' term { expr = new Ordering.Raw.DocumentGeoDistance(place); }
+          | g=cident ',' p=term { expr = new Ordering.Raw.GeoDistance(g, p); }
+          )
+        ')'
+      | (cident ('.' | '['))=> d=documentPath
+        ( K_BM25 K_OF t=term { expr = new Ordering.Raw.DocumentWords(List.of(d), Collections.singletonList(null), t); } )?
+      | ('(' cident ('.' | '['))=> '(' weightedPath[paths, weights] (',' weightedPath[paths, weights])* ')' K_BM25 K_OF t=term
+        { expr = new Ordering.Raw.DocumentWords(paths, weights, t); }
+      | '(' cols=bm25WeightedColumns ')' K_BM25 K_OF t=term { expr = new Ordering.Raw.MultiColumnBm25(cols, t); }
+      | c=cident
         ( K_ANN K_OF t=term { expr = new Ordering.Raw.Ann(c, t); }
         | K_BM25 K_OF t=term { expr = new Ordering.Raw.Bm25(c, t); }
         )?
+      )
         (K_ASC | K_DESC { direction = Ordering.Direction.DESC; })?
+        (K_NULLS (K_FIRST { nulls = Ordering.NullPlacement.FIRST; }
+                 | K_LAST  { nulls = Ordering.NullPlacement.LAST; }))?
     {
-        if (expr == null)
-            expr = new Ordering.Raw.SingleColumn(c);
+        if (expr == null && d != null)
+            expr = new Ordering.Raw.DocumentField(d, nulls);
+        else if (expr == null)
+            expr = new Ordering.Raw.SingleColumn(c, normalized, nulls);
+        else if (nulls != Ordering.NullPlacement.DEFAULT)
+            addRecognitionError("NULLS FIRST and NULLS LAST require a scalar ordering");
         orderings.add(new Ordering.Raw(expr, direction));
     }
+    ;
+
+weightedPath[List<DocumentPath> paths, List<Term.Raw> weights]
+    @init { Term.Raw weight = null; }
+    : path=documentPath ( '^' w=term { weight = w; } )? { $paths.add(path); $weights.add(weight); }
+    ;
+
+bm25WeightedColumns returns [List<Ordering.Raw.WeightedColumn> cols]
+    @init { $cols = new ArrayList<>(); }
+    : c1=bm25WeightedColumn { $cols.add(c1); }
+      ( ',' cn=bm25WeightedColumn { $cols.add(cn); } )*
+    ;
+
+bm25WeightedColumn returns [Ordering.Raw.WeightedColumn col]
+    @init { Term.Raw weight = null; }
+    : c=cident ( '^' w=term { weight = w; } )? { $col = new Ordering.Raw.WeightedColumn(c, weight); }
     ;
 
 groupByClause[List<Selectable.Raw> groups]
@@ -1418,7 +1526,7 @@ roleOptions[RoleOptions opts, DCPermissions.Builder dcperms, CIDRPermissions.Bui
 roleOption[RoleOptions opts, DCPermissions.Builder dcperms, CIDRPermissions.Builder cidrperms]
     :  K_PASSWORD '=' v=STRING_LITERAL { opts.setOption(IRoleManager.Option.PASSWORD, $v.text); }
     |  K_HASHED K_PASSWORD '=' v=STRING_LITERAL { opts.setOption(IRoleManager.Option.HASHED_PASSWORD, $v.text); }
-    |  K_OPTIONS '=' m=fullMapLiteral { opts.setOption(IRoleManager.Option.OPTIONS, convertPropertyMap(m)); }
+    |  K_OPTIONS '=' m=fullMapLiteral { opts.setOption(IRoleManager.Option.OPTIONS, convertPropertyMap(m, null)); }
     |  K_SUPERUSER '=' b=BOOLEAN { opts.setOption(IRoleManager.Option.SUPERUSER, Boolean.valueOf($b.text)); }
     |  K_LOGIN '=' b=BOOLEAN { opts.setOption(IRoleManager.Option.LOGIN, Boolean.valueOf($b.text)); }
     |  K_ACCESS K_TO K_ALL K_DATACENTERS { dcperms.all(); }
@@ -1665,7 +1773,7 @@ allowedFunctionName returns [String s]
     | f=QUOTED_NAME                 { $s = $f.text; }
     | u=unreserved_function_keyword { $s = u; }
     | K_TOKEN                       { $s = "token"; }
-    | K_GEO_DISTANCE                { $s = "GEO_DISTANCE"; }
+    | K_GEO_DISTANCE                { $s = "geo_distance"; }
     | K_COUNT                       { $s = "count"; }
     ;
 
@@ -1804,7 +1912,7 @@ properties[PropertyDefinitions props]
 
 property[PropertyDefinitions props]
     : k=noncol_ident '=' simple=propertyValue { try { $props.addProperty(k.toString(), simple); } catch (SyntaxException e) { addRecognitionError(e.getMessage()); } }
-    | k=noncol_ident '=' map=fullMapLiteral { try { $props.addProperty(k.toString(), convertPropertyMap(map)); } catch (SyntaxException e) { addRecognitionError(e.getMessage()); } }
+    | k=noncol_ident '=' map=fullMapLiteral { try { addMapProperty($props, k.toString(), map); } catch (SyntaxException e) { addRecognitionError(e.getMessage()); } }
     | k=noncol_ident '=' names=indexNames { try { $props.addProperty(k.toString(), names); } catch (SyntaxException e) { addRecognitionError(e.getMessage()); } }
     ;
 
@@ -1823,14 +1931,54 @@ relationType returns [Operator op]
     | ':'  { $op = Operator.ANALYZER_MATCHES; }
     ;
 
+inequalityType returns [Operator op]
+    : '<'  { $op = Operator.LT; }
+    | '<=' { $op = Operator.LTE; }
+    | '>'  { $op = Operator.GT; }
+    | '>=' { $op = Operator.GTE; }
+    ;
+
+normalizedRelationType returns [Operator op]
+    : it=inequalityType { $op = it == null ? null : it.normalizedSlice(); }
+    ;
+
 relation[WhereClause.Builder clauses]
+    : (cident ('.' | '['))=> path=documentPath documentCondition[$clauses, path]
+    | (IDENT '(')=> f=IDENT '(' path=documentPath ')' type=relationType t=term
+        {
+            if (!$f.text.equalsIgnoreCase("collection_count"))
+                addRecognitionError("Only collection_count can be used on a document path in a condition");
+            $clauses.add(PathRelation.length(path, type, t));
+        }
+    | (geoFunction '(' cident ('.' | '['))=> g=documentGeoRelation { $clauses.add(g); }
+    | columnRelation[$clauses]
+    ;
+
+columnRelation[WhereClause.Builder clauses]
+    @init { boolean isKey = false; }
     : name=cident type=relationType t=term { $clauses.add(new SingleColumnRelation(name, type, t)); }
-    | name=cident K_LIKE t=term (K_ESCAPE e=likeEscape)? { $clauses.add(SingleColumnRelation.createLikeRelation(name, t, e)); }
+    | K_NORMALIZED '(' name=cident ')' nt=normalizedRelationType t=term { $clauses.add(new SingleColumnRelation(name, nt, t)); }
+    | name=cident K_BETWEEN lo=term K_AND hi=term
+        {
+            $clauses.add(SingleColumnRelation.createBetweenStart(name, lo));
+            $clauses.setCurrentOperator("AND");
+            $clauses.add(new SingleColumnRelation(name, Operator.LTE, hi));
+        }
+    | name=cident p=patternRelation[name] { if (p != null) $clauses.add(p); }
+    | name=cident K_NOT K_LIKE t=term (K_ESCAPE e=likeEscape)? { $clauses.add(SingleColumnRelation.createLikeRelation(name, t, e).negatedPattern()); }
+    | K_NOT '('
+        ( name=cident
+          ( ':' t=term { $clauses.add(new SingleColumnRelation(name, Operator.NOT_ANALYZER_MATCHES, t)); }
+          | p=patternRelation[name] { if (p != null) $clauses.add(p.negatedPattern()); }
+          )
+        | g=geoRelation { $clauses.add(g.negated()); }
+        )
+      ')'
+    | name=cident K_IS K_NULL { $clauses.add(new SingleColumnRelation(name, Operator.IS_NULL, Constants.NULL_LITERAL)); }
     | name=cident K_IS K_NOT K_NULL { $clauses.add(new SingleColumnRelation(name, Operator.IS_NOT, Constants.NULL_LITERAL)); }
     | K_TOKEN l=tupleOfIdentifiers type=relationType t=term
         { $clauses.add(new TokenRelation(l, type, t)); }
-    | K_GEO_DISTANCE '(' name=cident ',' point=term ')' type=relationType distance=term
-        { $clauses.add(new GeoDistanceRelation(name, point, type, distance)); }
+    | g=geoRelation { $clauses.add(g); }
     | name=cident K_IN marker=inMarker
         { $clauses.add(new SingleColumnRelation(name, Operator.IN, marker)); }
     | name=cident K_NOT K_IN marker=inMarker
@@ -1839,8 +1987,20 @@ relation[WhereClause.Builder clauses]
         { $clauses.add(SingleColumnRelation.createInRelation($name.id, inValues)); }
     | name=cident K_NOT K_IN inValues=singleColumnInValues
             { $clauses.add(SingleColumnRelation.createNotInRelation($name.id, inValues)); }
-    | name=cident rt=containsOperator t=term { $clauses.add(new SingleColumnRelation(name, rt, t)); }
-    | name=cident '[' key=term ']' type=relationType t=term { $clauses.add(new SingleColumnRelation(name, key, type, t)); }
+    | name=cident K_NOT K_CONTAINS (K_KEY { isKey = true; })? t=term
+        { $clauses.add(new SingleColumnRelation(name, isKey ? Operator.NOT_CONTAINS_KEY : Operator.NOT_CONTAINS, t)); }
+    | name=cident K_CONTAINS (K_KEY { isKey = true; })?
+        ( it=inequalityType t=term { $clauses.add(new SingleColumnRelation(name, Operator.containsElement(isKey, it), t)); }
+        // LIKE followed by a parenthesis or a dot is a call of a function, or the keyspace of one, of that name
+        | (K_LIKE ~('(' | '.'))=> K_LIKE t=term (K_ESCAPE e=likeEscape)? { $clauses.add(SingleColumnRelation.createContainsLikeRelation(name, isKey, t, e)); }
+        | t=term { $clauses.add(new SingleColumnRelation(name, isKey ? Operator.CONTAINS_KEY : Operator.CONTAINS, t)); }
+        )
+    ;
+
+tupleRelation[WhereClause.Builder clauses]
+    @init { List<DocumentPath> paths = new ArrayList<>(); }
+    : ('(' documentPath (',' documentPath)* ')' ':')=> '(' path=documentPath { paths.add(path); } (',' other=documentPath { paths.add(other); })* ')' ':' t=term
+        { $clauses.add(PathRelation.words(paths, t)); }
     | ids=tupleOfIdentifiers
       ( K_IN
           ( '(' ')'
@@ -1871,6 +2031,125 @@ relation[WhereClause.Builder clauses]
       | type=relationType tupleMarker=markerForTuple /* (a, b, c) >= ? */
           { $clauses.add(MultiColumnRelation.createNonInRelation(ids, type, tupleMarker)); }
       )
+    ;
+
+/** Columns or document paths in parentheses, and not a condition. */
+startOfTuple
+    : '(' cident (',' cident)* ')'
+    | '(' documentPath (',' documentPath)* ')' ':'
+    ;
+
+/**
+ * What a NOT ( .. ) on documents begins with. On columns it takes one relation, which has a negation of its own.
+ */
+startOfDocumentCondition
+    : '(' startOfDocumentCondition
+    | K_NOT '(' startOfDocumentCondition
+    | cident ('.' | '[')
+    | (IDENT | geoFunction) '(' cident ('.' | '[')
+    ;
+
+documentCondition[WhereClause.Builder clauses, DocumentPath path]
+    : type=relationType t=term { $clauses.add(new PathRelation(path, type, t)); }
+    | K_BETWEEN lo=term K_AND hi=term
+        {
+            $clauses.startEnclosure();
+            $clauses.add(new PathRelation(path, Operator.GTE, lo));
+            $clauses.setCurrentOperator("AND");
+            $clauses.add(new PathRelation(path, Operator.LTE, hi));
+            $clauses.endEnclosure();
+        }
+    | K_IS K_NULL { $clauses.add(new PathRelation(path, Operator.IS_NULL, Constants.NULL_LITERAL)); }
+    | K_IS K_NOT K_NULL { $clauses.add(new PathRelation(path, Operator.IS_NOT, Constants.NULL_LITERAL)); }
+    | K_IS K_MISSING { $clauses.add(PathRelation.missing(path, true)); }
+    | K_IS K_NOT K_MISSING { $clauses.add(PathRelation.missing(path, false)); }
+    | K_IN list=documentValues[path, Operator.IN] { $clauses.add(list); }
+    | K_NOT K_IN list=documentValues[path, Operator.NOT_IN] { $clauses.add(list); }
+    | K_CONTAINS
+        ( it=inequalityType t=term { $clauses.add(new PathRelation(path, Operator.containsElement(false, it), t)); }
+        | t=term { $clauses.add(new PathRelation(path, Operator.CONTAINS, t)); }
+        )
+    | K_NOT K_CONTAINS t=term { $clauses.add(new PathRelation(path, Operator.NOT_CONTAINS, t)); }
+    | K_LIKE t=term (K_ESCAPE e=likeEscape)? { $clauses.add(PathRelation.pattern(path, Operator.LIKE, t, e)); }
+    | K_NOT K_LIKE t=term (K_ESCAPE e=likeEscape)?
+        {
+            WhereClause.Builder negated = new WhereClause.Builder();
+            negated.add(PathRelation.pattern(path, Operator.LIKE, t, e));
+            $clauses.addNegation(negated);
+        }
+    | K_TOKEN_LIKE t=term (K_ESCAPE e=likeEscape)? { $clauses.add(PathRelation.pattern(path, Operator.TOKEN_LIKE, t, e)); }
+    | (K_REGEX | K_RLIKE) t=term { $clauses.add(PathRelation.pattern(path, Operator.REGEX, t, null)); }
+    | (K_TOKEN_REGEX | K_TOKEN_RLIKE) t=term { $clauses.add(PathRelation.pattern(path, Operator.TOKEN_REGEX, t, null)); }
+    | K_FUZZY t=term (TILDE edits=intValue)? { $clauses.add(PathRelation.pattern(path, Operator.FUZZY, t, edits)); }
+    | K_TOKEN_FUZZY t=term (TILDE edits=intValue)? { $clauses.add(PathRelation.pattern(path, Operator.TOKEN_FUZZY, t, edits)); }
+    ;
+
+documentValues[DocumentPath path, Operator operator] returns [PathRelation relation]
+    : ('(' comparatorType ')' (QMARK | ':'))=> '(' c=comparatorType ')' m=documentMarker { $relation = new PathRelation(path, operator, new TypeCast(c, m)); }
+    | values=singleColumnInValues { $relation = PathRelation.in(path, operator, values); }
+    | m=documentMarker { $relation = new PathRelation(path, operator, m); }
+    ;
+
+documentMarker returns [Term.Raw marker]
+    : ':' id=noncol_ident   { $marker = newBindVariables(id); }
+    | QMARK                 { $marker = newBindVariables(null); }
+    ;
+
+documentPath returns [DocumentPath path]
+    @init { List<DocumentPath.Step> steps = new ArrayList<>(); }
+    : c=cident (s=documentStep { steps.add(s); })+ { $path = new DocumentPath(c, steps); }
+    ;
+
+documentStep returns [DocumentPath.Step step]
+    : '.' m=documentMember { $step = m; }
+    | '[' ( t=term { $step = DocumentPath.Step.inBrackets(t); } | '\*' { $step = DocumentPath.Step.inBrackets(null); } ) ']'
+    ;
+
+documentMember returns [DocumentPath.Step step]
+    : t=( IDENT | QUOTED_NAME | BOOLEAN | K_SELECT | K_FROM | K_AS | K_WHERE | K_AND | K_KEY | K_KEYS | K_ENTRIES | K_FULL | K_INSERT | K_UPDATE | K_WITH | K_LIMIT | K_OFFSET | K_PER | K_PARTITION | K_USING | K_USE | K_DISTINCT | K_COUNT | K_SET | K_BEGIN | K_UNLOGGED | K_BATCH | K_APPLY | K_TRUNCATE | K_DELETE | K_IN | K_CREATE | K_SCHEMA | K_KEYSPACE | K_KEYSPACES | K_COLUMNFAMILY | K_TABLES | K_MATERIALIZED | K_VIEW | K_INDEX | K_CUSTOM | K_ON | K_TO | K_DROP | K_PRIMARY | K_INTO | K_VALUES | K_TIMESTAMP | K_TTL | K_CAST | K_ALTER | K_RENAME | K_ADD | K_TYPE | K_TYPES | K_COMPACT | K_STORAGE | K_ORDER | K_BY | K_ASC | K_DESC | K_ALLOW | K_FILTERING | K_IF | K_IS | K_CONTAINS | K_GROUP | K_CLUSTER | K_INTERNALS | K_ONLY | K_GRANT | K_ALL | K_PERMISSION | K_PERMISSIONS | K_OF | K_REVOKE | K_MODIFY | K_AUTHORIZE | K_DESCRIBE | K_EXECUTE | K_NORECURSIVE | K_MBEAN | K_MBEANS | K_USER | K_USERS | K_ROLE | K_ROLES | K_SUPERUSER | K_NOSUPERUSER | K_PASSWORD | K_HASHED | K_LOGIN | K_NOLOGIN | K_OPTIONS | K_ACCESS | K_DATACENTERS | K_CIDRS | K_IDENTITY | K_CLUSTERING | K_ASCII | K_BIGINT | K_BLOB | K_BOOLEAN | K_COUNTER | K_DECIMAL | K_DOUBLE | K_DURATION | K_FLOAT | K_INET | K_INT | K_SMALLINT | K_TINYINT | K_TEXT | K_UUID | K_VARCHAR | K_VARINT | K_TIMEUUID | K_TOKEN | K_WRITETIME | K_MAXWRITETIME | K_DATE | K_TIME | K_GEO_DISTANCE | K_GEO_WITHIN | K_GEO_WITHIN_BOX | K_GEO_INTERSECTS | K_GEO_CONTAINS | K_NULLS | K_FIRST | K_LAST | K_NULL | K_NOT | K_EXISTS | K_MAP | K_LIST | K_POSITIVE_NAN | K_NEGATIVE_NAN | K_POSITIVE_INFINITY | K_NEGATIVE_INFINITY | K_TUPLE | K_TRIGGER | K_STATIC | K_FROZEN | K_FUNCTION | K_FUNCTIONS | K_AGGREGATE | K_AGGREGATES | K_SFUNC | K_STYPE | K_FINALFUNC | K_INITCOND | K_RETURNS | K_CALLED | K_INPUT | K_LANGUAGE | K_OR | K_REPLACE | K_DETERMINISTIC | K_MONOTONIC | K_JSON | K_DEFAULT | K_UNSET | K_LIKE | K_TOKEN_LIKE | K_TOKEN_REGEX | K_TOKEN_RLIKE | K_TOKEN_FUZZY | K_NORMALIZED | K_BETWEEN | K_REGEX | K_RLIKE | K_FUZZY | K_ESCAPE | K_MASKED | K_UNMASK | K_SELECT_MASKED | K_VECTOR | K_EDGE | K_VERTEX | K_LABEL | K_DROPPED | K_COLUMN | K_RECORD | K_ANN | K_BM25 | K_FACET | K_RANGES | K_QUERIES | K_TOP | K_MISSING ) { $step = DocumentPath.Step.named($t.text, $t.type == QUOTED_NAME); }
+    ;
+
+geoFunction
+    : K_GEO_DISTANCE
+    | K_GEO_WITHIN
+    | K_GEO_WITHIN_BOX
+    | K_GEO_INTERSECTS
+    | K_GEO_CONTAINS
+    ;
+
+documentGeoRelation returns [PathRelation relation]
+    : K_GEO_DISTANCE '(' path=documentPath ',' point=term ')' type=relationType distance=term
+        { $relation = PathRelation.geoDistance(path, point, type, distance); }
+    | K_GEO_WITHIN '(' path=documentPath ',' polygon=term ')'
+        { $relation = PathRelation.geo(path, GeoRestriction.Kind.WITHIN_POLYGON, List.of(polygon)); }
+    | K_GEO_WITHIN_BOX '(' path=documentPath ',' southwest=term ',' northeast=term ')'
+        { $relation = PathRelation.geo(path, GeoRestriction.Kind.WITHIN_BOX, List.of(southwest, northeast)); }
+    | K_GEO_INTERSECTS '(' path=documentPath ',' polygon=term ')'
+        { $relation = PathRelation.geo(path, GeoRestriction.Kind.INTERSECTS, List.of(polygon)); }
+    | K_GEO_CONTAINS '(' path=documentPath ',' point=term ')'
+        { $relation = PathRelation.geo(path, GeoRestriction.Kind.CONTAINS, List.of(point)); }
+    ;
+
+geoRelation returns [GeoRelation relation]
+    : K_GEO_DISTANCE '(' name=cident ',' point=term ')' type=relationType distance=term
+        { $relation = new GeoDistanceRelation(name, point, type, distance); }
+    | K_GEO_WITHIN '(' name=cident ',' polygon=term ')'
+        { $relation = new GeoConditionRelation(name, GeoRestriction.Kind.WITHIN_POLYGON, List.of(polygon)); }
+    | K_GEO_WITHIN_BOX '(' name=cident ',' southwest=term ',' northeast=term ')'
+        { $relation = new GeoConditionRelation(name, GeoRestriction.Kind.WITHIN_BOX, List.of(southwest, northeast)); }
+    | K_GEO_INTERSECTS '(' name=cident ',' polygon=term ')'
+        { $relation = new GeoConditionRelation(name, GeoRestriction.Kind.INTERSECTS, List.of(polygon)); }
+    | K_GEO_CONTAINS '(' name=cident ',' point=term ')'
+        { $relation = new GeoConditionRelation(name, GeoRestriction.Kind.CONTAINS, List.of(point)); }
+    ;
+
+patternRelation[ColumnIdentifier name] returns [SingleColumnRelation r]
+    : K_LIKE t=term (K_ESCAPE e=likeEscape)? { $r = SingleColumnRelation.createLikeRelation(name, t, e); }
+    | K_TOKEN_LIKE t=term (K_ESCAPE e=likeEscape)? { $r = SingleColumnRelation.createTokenLikeRelation(name, t, e); }
+    | (K_REGEX | K_RLIKE) t=term { $r = new SingleColumnRelation(name, Operator.REGEX, t); }
+    | (K_TOKEN_REGEX | K_TOKEN_RLIKE) t=term { $r = new SingleColumnRelation(name, Operator.TOKEN_REGEX, t); }
+    | K_FUZZY t=term (TILDE edits=intValue)? { $r = SingleColumnRelation.createFuzzyRelation(name, t, edits); }
+    | K_TOKEN_FUZZY t=term (TILDE edits=intValue)? { $r = SingleColumnRelation.createTokenFuzzyRelation(name, t, edits); }
     ;
 
 containsOperator returns [Operator o]
@@ -2004,12 +2283,14 @@ vector_type returns [CQL3Type.Raw vt]
 
 username
     : IDENT
+    | name_keyword
     | STRING_LITERAL
     | QUOTED_NAME { addRecognitionError("Quoted strings are are not supported for user names and USER is deprecated, please use ROLE");}
     ;
 
 identity
     : IDENT
+    | name_keyword
     | STRING_LITERAL
     | QUOTED_NAME { addRecognitionError("Quoted strings are are not supported for identity");}
     ;
@@ -2117,4 +2398,32 @@ basic_unreserved_keyword returns [String str]
         | K_DETERMINISTIC
         | K_MONOTONIC
         ) { $str = $k.text; }
+    | n=name_keyword { $str = n; }
+    ;
+
+// Unreserved keywords that are also names of users and identities. They are in lowercase, as the names of functions keep
+// the case of the other keywords.
+name_keyword returns [String str]
+    : k=( K_MISSING
+        | K_FACET
+        | K_RANGES
+        | K_QUERIES
+        | K_TOP
+        | K_TOKEN_LIKE
+        | K_TOKEN_REGEX
+        | K_TOKEN_RLIKE
+        | K_TOKEN_FUZZY
+        | K_NORMALIZED
+        | K_NULLS
+        | K_FIRST
+        | K_LAST
+        | K_BETWEEN
+        | K_REGEX
+        | K_RLIKE
+        | K_FUZZY
+        | K_GEO_WITHIN
+        | K_GEO_WITHIN_BOX
+        | K_GEO_INTERSECTS
+        | K_GEO_CONTAINS
+        ) { $str = $k.text.toLowerCase(Locale.US); }
     ;

@@ -26,6 +26,7 @@ import org.slf4j.LoggerFactory;
 
 import net.openhft.chronicle.core.util.ThrowingConsumer;
 import org.apache.cassandra.db.filter.TombstoneOverwhelmingException;
+import org.apache.cassandra.exceptions.InternalRequestExecutionException;
 import org.apache.cassandra.exceptions.RequestFailureReason;
 import org.apache.cassandra.index.IndexBuildInProgressException;
 import org.apache.cassandra.index.IndexNotAvailableException;
@@ -105,6 +106,9 @@ public class InboundSink implements InboundMessageHandlers.MessageConsumer
 
             // The site throwing AbortedOperationException is responsible for logging it.
             if (t instanceof AbortedOperationException)
+                return;
+
+            if (t instanceof InternalRequestExecutionException && ((InternalRequestExecutionException) t).report())
                 return;
 
             if (t instanceof TombstoneOverwhelmingException || 

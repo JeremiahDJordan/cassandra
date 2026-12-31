@@ -20,7 +20,10 @@ package org.apache.cassandra.cql3;
 import java.util.ArrayList;
 import java.util.List;
 
+import javax.annotation.Nullable;
+
 import org.apache.cassandra.db.filter.IndexHints;
+import org.apache.cassandra.index.IndexRegistry;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.cql3.restrictions.Restriction;
 import org.apache.cassandra.cql3.statements.Bound;
@@ -140,7 +143,9 @@ public abstract class Relation
 
     public final boolean isLIKE()
     {
-        return relationType == Operator.LIKE_PREFIX
+        return relationType == Operator.REGEX
+                || relationType == Operator.FUZZY
+                || relationType == Operator.LIKE_PREFIX
                 || relationType == Operator.LIKE_SUFFIX
                 || relationType == Operator.LIKE_CONTAINS
                 || relationType == Operator.LIKE_MATCHES
@@ -149,7 +154,9 @@ public abstract class Relation
 
     public final boolean isNotLIKE()
     {
-        return relationType == Operator.NOT_LIKE_PREFIX
+        return relationType == Operator.NOT_REGEX
+               || relationType == Operator.NOT_FUZZY
+               || relationType == Operator.NOT_LIKE_PREFIX
                || relationType == Operator.NOT_LIKE_SUFFIX
                || relationType == Operator.NOT_LIKE_CONTAINS
                || relationType == Operator.NOT_LIKE_MATCHES
@@ -171,47 +178,84 @@ public abstract class Relation
     }
 
     /**
+     * Checks if the operator of this relation is a condition on the elements of a collection, or the keys of a map (see
+     * {@link Operator#isContainsElement()}).
+     */
+    public final boolean isContainsElement()
+    {
+        return relationType.isContainsElement();
+    }
+
+    /**
      * Converts this <code>Relation</code> into a <code>Restriction</code>.
      *
      * @param table the Column Family meta data
      * @param boundNames the variables specification where to collect the bind variables
+     * @param indexRegistry the indexes the statement can use, or {@code null} if it uses none, as a view's filter
      * @param indexHints the query index hints, that should be considered for relation operators producing different
      * restrictions depending on the supporting indexes, such as EQ on analyzed columns.
      * @return the <code>Restriction</code> corresponding to this <code>Relation</code>
      * @throws InvalidRequestException if this <code>Relation</code> is not valid
      */
-    public final Restriction toRestriction(TableMetadata table, VariableSpecifications boundNames, IndexHints indexHints)
+    public Restriction toRestriction(TableMetadata table,
+                                     VariableSpecifications boundNames,
+                                     @Nullable IndexRegistry indexRegistry,
+                                     IndexHints indexHints)
     {
-        switch (relationType)
+        switch (relationType.termOperator())
         {
             case EQ:
                 // EQ can be ambiguous between EQ and ANALYZER_MATCHES depending on the restriction and on indexes and
                 // their configuration (see equals_behaviour_when_analyzed for SAI)
-                return newEQRestriction(table, boundNames, indexHints);
+                return newEQRestriction(table, boundNames, indexRegistry, indexHints);
             case NEQ: return newNEQRestriction(table, boundNames);
             case LT: return newSliceRestriction(table, boundNames, Bound.END, false);
             case LTE: return newSliceRestriction(table, boundNames, Bound.END, true);
             case GTE: return newSliceRestriction(table, boundNames, Bound.START, true);
             case GT: return newSliceRestriction(table, boundNames, Bound.START, false);
-            case IN: return newINRestriction(table, boundNames);
+            case IN: return newINRestriction(table, boundNames, indexRegistry, indexHints);
             case NOT_IN: return newNotINRestriction(table, boundNames);
             case CONTAINS: return newContainsRestriction(table, boundNames, false);
             case CONTAINS_KEY: return newContainsRestriction(table, boundNames, true);
             case NOT_CONTAINS: return newNotContainsRestriction(table, boundNames, false);
             case NOT_CONTAINS_KEY: return newNotContainsRestriction(table, boundNames, true);
+            case CONTAINS_LIKE:
+            case CONTAINS_KEY_LIKE:
+            case CONTAINS_LT:
+            case CONTAINS_LTE:
+            case CONTAINS_GT:
+            case CONTAINS_GTE:
+            case CONTAINS_KEY_LT:
+            case CONTAINS_KEY_LTE:
+            case CONTAINS_KEY_GT:
+            case CONTAINS_KEY_GTE:
+                return newContainsElementRestriction(table, boundNames);
+            case IS_NULL:
             case IS_NOT: return newIsNotRestriction(table, boundNames);
+            case REGEX:
+            case FUZZY:
             case LIKE_PREFIX:
             case LIKE_SUFFIX:
             case LIKE_CONTAINS:
             case LIKE_MATCHES:
             case LIKE:
+            case NOT_TOKEN_LIKE:
+            case NOT_TOKEN_REGEX:
+            case NOT_TOKEN_FUZZY:
+            case NOT_REGEX:
+            case NOT_FUZZY:
+            case NOT_LIKE:
                 return newLikeRestriction(table, boundNames, relationType);
             case ANN:
                 return newAnnRestriction(table, boundNames);
             case BM25:
                 return newBm25Restriction(table, boundNames);
+            case NOT_ANALYZER_MATCHES:
             case ANALYZER_MATCHES:
                 return newAnalyzerMatchesRestriction(table, boundNames);
+            case GEO:
+            case NOT_GEO:
+                return newGeoRestriction(table, boundNames);
             default: throw invalidRequest("Unsupported \"!=\" relation: %s", this);
         }
     }
@@ -221,11 +265,15 @@ public abstract class Relation
      *
      * @param table the table metadata
      * @param boundNames the variables specification where to collect the bind variables
+     * @param indexRegistry the indexes the statement can use, or {@code null} if it uses none
      * @param indexHints the user-provided index hints, used to choose behaviour on analyzed columns
      * @return a new EQ restriction instance.
      * @throws InvalidRequestException if the relation cannot be converted into an EQ restriction.
      */
-    protected abstract Restriction newEQRestriction(TableMetadata table, VariableSpecifications boundNames, IndexHints indexHints);
+    protected abstract Restriction newEQRestriction(TableMetadata table,
+                                                    VariableSpecifications boundNames,
+                                                    @Nullable IndexRegistry indexRegistry,
+                                                    IndexHints indexHints);
 
     /**
      * Creates a new NEQ restriction instance.
@@ -243,10 +291,15 @@ public abstract class Relation
      *
      * @param table the table metadata
      * @param boundNames the variables specification where to collect the bind variables
+     * @param indexRegistry the indexes the statement can use, or {@code null} if it uses none
+     * @param indexHints the user-provided index hints, used to choose behaviour on analyzed columns
      * @return a new IN restriction instance
      * @throws InvalidRequestException if the relation cannot be converted into an IN restriction.
      */
-    protected abstract Restriction newINRestriction(TableMetadata table, VariableSpecifications boundNames);
+    protected abstract Restriction newINRestriction(TableMetadata table,
+                                                    VariableSpecifications boundNames,
+                                                    @Nullable IndexRegistry indexRegistry,
+                                                    IndexHints indexHints);
 
 
     /**
@@ -296,6 +349,12 @@ public abstract class Relation
      */
     protected abstract Restriction newNotContainsRestriction(TableMetadata table, VariableSpecifications boundNames, boolean isKey);
 
+    /**
+     * Creates a new restriction instance for a condition on the elements of a collection, or the keys of a map (see
+     * {@link Operator#isContainsElement()}).
+     */
+    protected abstract Restriction newContainsElementRestriction(TableMetadata table, VariableSpecifications boundNames);
+
     protected abstract Restriction newIsNotRestriction(TableMetadata table, VariableSpecifications boundNames);
 
     protected abstract Restriction newLikeRestriction(TableMetadata table, VariableSpecifications boundNames, Operator operator);
@@ -314,6 +373,11 @@ public abstract class Relation
      * Creates a new Analyzer Matches restriction instance.
      */
     protected abstract Restriction newAnalyzerMatchesRestriction(TableMetadata table, VariableSpecifications boundNames);
+
+    protected Restriction newGeoRestriction(TableMetadata table, VariableSpecifications boundNames)
+    {
+        throw invalidRequest("Unsupported relation: %s", this);
+    }
 
     /**
      * Converts the specified <code>Raw</code> into a <code>Term</code>.

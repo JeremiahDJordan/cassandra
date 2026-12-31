@@ -40,9 +40,13 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.common.base.Suppliers;
 
+import org.apache.cassandra.io.util.PageCheck;
+import org.apache.cassandra.io.util.SequentialWriter;
+import org.apache.cassandra.schema.TableMetadata;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.cache.ChunkCache;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.db.ClusteringComparator;
 import org.apache.cassandra.db.lifecycle.Tracker;
@@ -136,6 +140,20 @@ public class IndexDescriptor
         return created;
     }
 
+    /**
+     * Loads the descriptor of an SSTable that isn't open, such as one about to be imported; not cached. Prefer
+     * {@link #load(SSTableReader, Set)} when the SSTable is open.
+     */
+    public static IndexDescriptor load(Descriptor sstableDescriptor, TableMetadata metadata, Set<IndexContext> indices)
+    {
+        SSTableIndexComponentsState discovered = IndexComponentDiscovery.instance().discoverComponents(sstableDescriptor, metadata);
+        ComponentsBuildId perSSTableBuild = discovered.perSSTableBuild();
+        Version version = perSSTableBuild != null ? perSSTableBuild.version() : Version.current(metadata.keyspace);
+        IndexDescriptor descriptor = new IndexDescriptor(sstableDescriptor, metadata.comparator, version, () -> version);
+        descriptor.initialize(indices, discovered);
+        return descriptor;
+    }
+
     public static IndexDescriptor load(SSTableReader sstable, Set<IndexContext> indices)
     {
         return load(sstable, indices, () -> Version.current(sstable.getKeyspaceName()));
@@ -172,14 +190,14 @@ public class IndexDescriptor
             perIndexes.put(context, initializeGroup(context, discovered.perIndexBuild(context.getIndexName())));
     }
 
-    private Set<IndexComponentType> expectedComponentsForVersion(Version version, @Nullable IndexContext context)
+    private Set<IndexComponentType> expectedComponentsForVersion(Version version, @Nullable ComponentsContext context)
     {
         return context == null
                ? version.onDiskFormat().perSSTableComponentTypes(hasClustering)
-               : version.onDiskFormat().perIndexComponentTypes(context);
+               : context.perIndexComponentTypes(version);
     }
 
-    private IndexComponentsImpl initializeGroup(@Nullable IndexContext context, @Nullable ComponentsBuildId buildId)
+    private IndexComponentsImpl initializeGroup(@Nullable ComponentsContext context, @Nullable ComponentsBuildId buildId)
     {
         IndexComponentsImpl components;
         if (buildId == null)
@@ -211,7 +229,7 @@ public class IndexDescriptor
         return components;
     }
 
-    private IndexComponentsImpl createEmptyGroup(@Nullable IndexContext context)
+    private IndexComponentsImpl createEmptyGroup(@Nullable ComponentsContext context)
     {
         return new IndexComponentsImpl(context, emptyGroupMarker);
     }
@@ -234,17 +252,24 @@ public class IndexDescriptor
             components.add(customComponentFor(buildId, component, null));
 
         for (StorageAttachedIndex index : indices)
-            addPerIndexComponentsForNewlyFlushedSSTable(components, buildId, index.getIndexContext());
+            addPerIndexComponents(components, buildId, index.getIndexContext());
         return components;
     }
 
-    private static void addPerIndexComponentsForNewlyFlushedSSTable(Set<Component> addTo, ComponentsBuildId buildId, IndexContext context)
+    public static Set<Component> perIndexComponentsForBuild(ComponentsContext context, ComponentsBuildId buildId)
     {
-        for (IndexComponentType component : buildId.version().onDiskFormat().perIndexComponentTypes(context))
+        Set<Component> components = new HashSet<>();
+        addPerIndexComponents(components, buildId, context);
+        return components;
+    }
+
+    private static void addPerIndexComponents(Set<Component> addTo, ComponentsBuildId buildId, ComponentsContext context)
+    {
+        for (IndexComponentType component : context.perIndexComponentTypes(buildId.version()))
             addTo.add(customComponentFor(buildId, component, context));
     }
 
-    private static Component customComponentFor(ComponentsBuildId buildId, IndexComponentType componentType, @Nullable IndexContext context)
+    private static Component customComponentFor(ComponentsBuildId buildId, IndexComponentType componentType, @Nullable ComponentsContext context)
     {
         return new Component(SSTableFormat.Components.Types.CUSTOM, buildId.formatAsComponent(componentType, context));
     }
@@ -335,9 +360,35 @@ public class IndexDescriptor
         return newComponentsForWrite(context, perIndexes.get(context));
     }
 
-    private IndexComponents.ForWrite newComponentsForWrite(@Nullable IndexContext context, IndexComponentsImpl currentComponents)
+    /**
+     * The per-index components of the build of the index that exist on disk, among the types, whether or not this
+     * descriptor uses them (e.g. to delete them through
+     * {@link org.apache.cassandra.io.sstable.SSTableWatcher#onIndexDropped}).
+     */
+    public IndexComponents.ForWrite perIndexComponentsOfBuild(ComponentsContext context, ComponentsBuildId buildId, Set<IndexComponentType> types)
+    {
+        IndexComponentsImpl components = new IndexComponentsImpl(context, buildId);
+        for (IndexComponentType type : types)
+        {
+            components.addIfExists(type);
+        }
+        components.sealed = true;
+        return components;
+    }
+
+    /**
+     * @param buildId that no build of the index on this SSTable has had
+     */
+    public IndexComponents.ForWrite newPerIndexComponentsForWrite(ComponentsContext context, ComponentsBuildId buildId)
+    {
+        return new IndexComponentsImpl(context, buildId);
+    }
+
+    private IndexComponents.ForWrite newComponentsForWrite(@Nullable ComponentsContext context, IndexComponentsImpl currentComponents)
     {
         Version version = versionForNewComponents();
+        if (context != null && context.hasPositions() && !version.onOrAfter(Version.JA))
+            throw new IllegalStateException("SAI positions require format JA for index " + context.getIndexName());
         var currentBuildId = currentComponents == null ? null : currentComponents.buildId;
         return new IndexComponentsImpl(context, ComponentsBuildId.forNewBuild(descriptor.ksname, version, currentBuildId, candidateId -> {
             // This checks that there is no existing files on disk we would overwrite by using `candidateId` for our
@@ -407,7 +458,7 @@ public class IndexDescriptor
 
     private class IndexComponentsImpl implements IndexComponents.ForWrite
     {
-        private final @Nullable IndexContext context;
+        private final @Nullable ComponentsContext context;
         private final ComponentsBuildId buildId;
 
         private final Map<IndexComponentType, IndexComponentImpl> components = new EnumMap<>(IndexComponentType.class);
@@ -416,7 +467,7 @@ public class IndexDescriptor
         // This is just to catch errors where we'd try to add a component after the completion marker was written.
         private volatile boolean sealed;
 
-        private IndexComponentsImpl(@Nullable IndexContext context, ComponentsBuildId buildId)
+        private IndexComponentsImpl(@Nullable ComponentsContext context, ComponentsBuildId buildId)
         {
             this.context = context;
             this.buildId = buildId;
@@ -442,6 +493,13 @@ public class IndexDescriptor
         @Nullable
         @Override
         public IndexContext context()
+        {
+            return context instanceof IndexContext ? (IndexContext) context : null;
+        }
+
+        @Nullable
+        @Override
+        public ComponentsContext componentsContext()
         {
             return context;
         }
@@ -494,6 +552,8 @@ public class IndexDescriptor
                 var component = components.get(expected);
                 if (component == null)
                 {
+                    if (onDiskFormat().isOptionalComponent(this, expected))
+                        continue;
                     logger.warn(logMessage("Missing index component {} from SSTable {}"), expected, descriptor);
                     isValid = false;
                 }
@@ -516,10 +576,10 @@ public class IndexDescriptor
 
         private void updateParentLink(IndexComponentsImpl update)
         {
-            if (isPerIndexGroup())
-                perIndexes.put(context, update);
-            else
+            if (context == null)
                 perSSTable = update;
+            else if (context instanceof IndexContext)
+                perIndexes.put((IndexContext) context, update);
         }
 
         @Override
@@ -597,7 +657,7 @@ public class IndexDescriptor
         @Override
         public File tmpFileFor(String componentName)
         {
-            String name = context != null ? String.format("%s_%s_%s", buildId, context.getColumnName(), componentName)
+            String name = context != null ? String.format("%s_%s_%s", buildId, context.temporaryFileName(), componentName)
                                           :  String.format("%s_%s", buildId, componentName);
             return descriptor.tmpFileFor(new Component(SSTableFormat.Components.Types.CUSTOM, name));
         }
@@ -612,7 +672,12 @@ public class IndexDescriptor
         @Override
         public void markComplete() throws IOException
         {
-            addOrGet(completionMarkerComponent()).createEmpty();
+            addOrGet(completionMarkerComponent());
+            IndexComponentImpl marker = components.get(completionMarkerComponent());
+            if (context == null || context instanceof IndexContext)
+                marker.createEmpty();
+            else
+                marker.create(IndexDefinitionDigest.markerContent(context.getIndexMetadata(), context.isAnalyzedMapEntries()));
             sealed = true;
             // Until this call, the group is not attached to the parent. This create the link.
             updateParentLink(this);
@@ -672,7 +737,8 @@ public class IndexDescriptor
             @Override
             public ByteOrder byteOrder()
             {
-                return buildId.version().onDiskFormat().byteOrderFor(component, context);
+                return context == null ? buildId.version().onDiskFormat().byteOrderFor(component, null)
+                                       : context.byteOrderFor(component, buildId.version());
             }
 
             @Override
@@ -702,6 +768,12 @@ public class IndexDescriptor
             @Override
             public FileHandle createFileHandle()
             {
+                return createFileHandle(null);
+            }
+
+            @Override
+            public FileHandle createFileHandle(@Nullable PageCheck pageCheck)
+            {
                 FileHandle.Builder builder = StorageProvider.instance.fileHandleBuilderFor(this);
                 if (logger.isTraceEnabled())
                 {
@@ -709,6 +781,8 @@ public class IndexDescriptor
                                  file, FBUtilities.prettyPrintMemory(file.length()));
                 }
                 FileHandle.Builder b = builder.order(byteOrder());
+                if (pageCheck != null)
+                    b.comparePages(pageCheck);
                 return b.complete();
             }
 
@@ -753,7 +827,7 @@ public class IndexDescriptor
             @Override
             public IndexOutputWriter openOutput(boolean append) throws IOException
             {
-                File file = file();
+                File file = fileToWrite();
 
                 if (logger.isTraceEnabled())
                     logger.trace(this.parent().logMessage("Creating SSTable attached index output for component {} on file {}..."),
@@ -764,9 +838,43 @@ public class IndexDescriptor
             }
 
             @Override
+            public SequentialWriter openUnchecksummedOutput() throws IOException
+            {
+                File file = fileToWrite();
+
+                if (logger.isTraceEnabled())
+                    logger.trace(this.parent().logMessage("Creating unchecksummed SSTable attached index output for component {} on file {}..."),
+                                 component,
+                                 file);
+
+                return IndexFileUtils.instance().openUnchecksummedOutput(file);
+            }
+
+            @Override
+            public File fileToWrite()
+            {
+                File file = file();
+                // The name can have been used before, or the build has read what a previous segment wrote to the file
+                if (ChunkCache.instance != null)
+                    ChunkCache.instance.invalidateFile(file);
+                return file;
+            }
+
+            @Override
             public void createEmpty() throws IOException
             {
                 com.google.common.io.Files.touch(file().toJavaIOFile());
+            }
+
+            private void create(byte[] content) throws IOException
+            {
+                // a marker left on disk, such as one that discovery found unusable, may be longer
+                file().deleteIfExists();
+                // synced on close, as the other components are
+                try (IndexOutputWriter output = openOutput(false))
+                {
+                    output.writeBytes(content, content.length);
+                }
             }
 
             @Override
@@ -782,6 +890,8 @@ public class IndexDescriptor
                 {
                     logger.warn("Unable to delete storage attached index component file {} due to {}.", file, e.getMessage(), e);
                 }
+                // A later build can write a file of the same name
+                StorageProvider.instance.invalidateFileSystemCache(file);
             }
 
             @Override

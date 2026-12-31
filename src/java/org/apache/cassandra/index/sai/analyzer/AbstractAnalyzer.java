@@ -39,11 +39,13 @@ import org.slf4j.Logger;
 
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.marshal.AsciiType;
+import org.apache.cassandra.db.marshal.CompositeType;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.utils.Pair;
 import org.apache.lucene.analysis.Analyzer;
+import org.apache.lucene.util.UnicodeUtil;
 
 public abstract class AbstractAnalyzer implements Iterator<ByteBuffer>
 {
@@ -58,6 +60,35 @@ public abstract class AbstractAnalyzer implements Iterator<ByteBuffer>
      * @return true if index value is transformed, eg. normalized or lower-cased or tokenized.
      */
     public abstract boolean transformValue();
+
+    public int positionIncrement()
+    {
+        return 1;
+    }
+
+    public int startOffset()
+    {
+        return -1;
+    }
+
+    public int endOffset()
+    {
+        return -1;
+    }
+
+    /** Normalize a pattern literal without tokenizing it. */
+    public String normalize(String literal)
+    {
+        return literal;
+    }
+
+    /**
+     * As {@link #next()}, but without the changes of token filters that don't only normalize characters, such as stemming.
+     */
+    public ByteBuffer nextNormalized()
+    {
+        return next();
+    }
 
     /**
      * Call when tokenization is finished.  Used by the LuceneAnalyzer.
@@ -120,14 +151,70 @@ public abstract class AbstractAnalyzer implements Iterator<ByteBuffer>
             return false;
         }
 
+        /**
+         * @return an upper bound on the total size in bytes of the terms of a value of the given size, so also on the
+         * size of each of them, or -1 if this analyzer has no known bound
+         */
+        default long maxTermsSize(int valueSize)
+        {
+            return -1;
+        }
+
+        /**
+         * @return an upper bound on the size in bytes of each term of a value of the given size, at most
+         * {@link #maxTermsSize(int)}, or -1 if this analyzer has no known bound
+         */
+        default long maxTermSize(int valueSize)
+        {
+            return maxTermsSize(valueSize);
+        }
+
+        /**
+         * @return the factory of the analyzers of the values of map entries, if this one makes analyzers of map
+         * entries (see {@link MapEntryAnalyzer}), or this factory
+         */
+        default AnalyzerFactory forValues()
+        {
+            return this;
+        }
+
         @Override
         default void close()
         {
         }
     }
 
+    /**
+     * Whether the given type of an index is that of the entries of a map with values that can be analyzed.
+     */
+    public static boolean isAnalyzableMapEntry(AbstractType<?> type)
+    {
+        return type instanceof CompositeType && TypeUtil.isIn(type.subTypes().get(1), ANALYZABLE_TYPES);
+    }
+
+    /**
+     * Builds the analyzers of an index with the given options to check that they are valid.
+     *
+     * @return whether the index has an ngram analyzer that also analyzes the queried values
+     * @throws InvalidRequestException if they aren't valid
+     */
+    public static boolean validateOptions(String target, AbstractType<?> type, Map<String, String> options)
+    {
+        try (AnalyzerFactory analyzerFactory = fromOptions(target, type, options))
+        {
+            if (!hasQueryAnalyzer(options))
+                return analyzerFactory.isNGram();
+
+            fromOptionsQueryAnalyzer(type, options).close();
+            return false;
+        }
+    }
+
     public static AnalyzerFactory fromOptionsQueryAnalyzer(final AbstractType<?> type, final Map<String, String> options)
     {
+        if (isAnalyzableMapEntry(type))
+            return new MapEntryAnalyzer.Factory(fromOptionsQueryAnalyzer(type.subTypes().get(1), options));
+
         final String json = options.get(LuceneAnalyzer.QUERY_ANALYZER);
         return toAnalyzerFactory(json, type, options);
     }
@@ -145,6 +232,7 @@ public abstract class AbstractAnalyzer implements Iterator<ByteBuffer>
             Pair<Analyzer, LuceneCustomAnalyzerConfig> analyzerAndConfig = JSONAnalyzerParser.parse(json);
             final Analyzer analyzer = analyzerAndConfig.left;
             final boolean isNGram = analyzerAndConfig.right != null && analyzerAndConfig.right.isNGram();
+            final int maxTokenLength = LuceneAnalyzer.maxTokenLength(analyzer);
 
             return new AnalyzerFactory()
             {
@@ -170,6 +258,19 @@ public abstract class AbstractAnalyzer implements Iterator<ByteBuffer>
                 public boolean supportsEquals()
                 {
                     return AnalyzerEqOperatorSupport.supportsEqualsFromOptions(options);
+                }
+
+                // the tokens have at most as many chars as their bytes in the value, of at most 3 bytes each
+                @Override
+                public long maxTermsSize(int valueSize)
+                {
+                    return maxTokenLength < 0 ? -1 : (long) UnicodeUtil.MAX_UTF8_BYTES_PER_CHAR * valueSize;
+                }
+
+                @Override
+                public long maxTermSize(int valueSize)
+                {
+                    return maxTokenLength < 0 ? -1 : (long) UnicodeUtil.MAX_UTF8_BYTES_PER_CHAR * Math.min(valueSize, maxTokenLength);
                 }
             };
         }
@@ -209,6 +310,9 @@ public abstract class AbstractAnalyzer implements Iterator<ByteBuffer>
         if ((containsIndexAnalyzer || containsNonTokenizingOptions) && type.isCollection() && !type.isMultiCell())
             throw new InvalidRequestException("Cannot use an analyzer on " + target + " because it's a frozen collection.");
 
+        if ((containsIndexAnalyzer || containsNonTokenizingOptions) && isAnalyzableMapEntry(type))
+            return new MapEntryAnalyzer.Factory(fromOptions(target, type.subTypes().get(1), options));
+
         if (containsIndexAnalyzer)
         {
             String json = options.get(LuceneAnalyzer.INDEX_ANALYZER);
@@ -223,6 +327,7 @@ public abstract class AbstractAnalyzer implements Iterator<ByteBuffer>
                 NonTokenizingAnalyzer a = new NonTokenizingAnalyzer(type, options);
                 a.end();
                 Map<String, String> finalOptions = options;
+                int maxExpansion = a.maxExpansion();
 
                 return new AnalyzerFactory()
                 {
@@ -236,6 +341,12 @@ public abstract class AbstractAnalyzer implements Iterator<ByteBuffer>
                     public boolean supportsEquals()
                     {
                         return supportsEquals;
+                    }
+
+                    @Override
+                    public long maxTermsSize(int valueSize)
+                    {
+                        return (long) maxExpansion * valueSize;
                     }
                 };
             }

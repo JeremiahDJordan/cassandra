@@ -193,7 +193,8 @@ public class IndexHints
      * The order of preference to determine whether an index is better than another is:
      * <ol>
      *     <li>An index included by these hints is better than an index not included by these hints.</li>
-     *     <li>If it's a contains restriction, then a non-analyzed index is better. See CNDB-13925 for details.</li>
+     *     <li>If it's a contains restriction, then a non-analyzed index is better. See CNDB-13925 for
+     *     details.</li>
      *     <li>An index more selective according to {@link Index#getEstimatedResultRows()} is better. This is done
      *     accordingly to the {@link Index.QueryPlan#getEstimatedResultRows()} method. Please note that some index
      *     implementations (SAI) will always return -1 for that method to prioritize themselves. Third party
@@ -202,11 +203,11 @@ public class IndexHints
      *
      * @param indexes a collection of indexes
      * @param filter a filter to apply to the indexes
-     * @param isContains whether the operator of the calling expression is {@code [NOT] CONTAINS [KEY]}, in which case
-     * we prefer not-analyzed indexes (see CNDB-13925).
+     * @param preferUnanalyzed whether to prefer not-analyzed indexes, as contains operators do (see
+     * CNDB-13925)
      * @return the best of the specified indexes that satisfies these index hints and the specified filter
      */
-    public <T extends Index> Optional<T> getBestIndexFor(Collection<T> indexes, Predicate<T> filter, boolean isContains)
+    public <T extends Index> Optional<T> getBestIndexFor(Collection<T> indexes, Predicate<T> filter, boolean preferUnanalyzed)
     {
         // filter excluded and filtered indexes
         Collection<T> candidates = filter(indexes, index -> !excludes(index) && filter.test(index));
@@ -214,8 +215,8 @@ public class IndexHints
         // prefer included indexes
         candidates = prefer(candidates, this::includes);
 
-        // if we are using a contains operator, we prefer indexes without an analyzer (see CNDB-13925)
-        if (isContains)
+        // contains operators prefer indexes without an analyzer (see CNDB-13925)
+        if (preferUnanalyzed)
             candidates = prefer(candidates, index -> !index.isAnalyzed());
 
         // return the candidate with the best selectivity
@@ -332,16 +333,7 @@ public class IndexHints
 
         for (IndexMetadata indexMetadata : included)
         {
-            boolean found = false;
-            for (Index i : queryPlan.getIndexes())
-            {
-                if (i.getIndexMetadata().equals(indexMetadata))
-                {
-                    found = true;
-                    break;
-                }
-            }
-            if (!found)
+            if (!queryPlan.uses(indexMetadata))
                 throw new InvalidRequestException(NON_INCLUDABLE_INDEXES_ERROR);
         }
 
@@ -502,7 +494,18 @@ public class IndexHints
      */
     public Comparator<Index.QueryPlan> comparator()
     {
-        return Comparator.comparing(plan -> Sets.intersection(included, metadata(plan.getIndexes())).size());
+        return Comparator.comparingInt(this::countUsedIncludedIndexes);
+    }
+
+    private int countUsedIncludedIndexes(Index.QueryPlan plan)
+    {
+        int count = 0;
+        for (IndexMetadata index : included)
+        {
+            if (plan.uses(index))
+                count++;
+        }
+        return count;
     }
 
     @Override

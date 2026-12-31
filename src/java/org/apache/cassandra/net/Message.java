@@ -64,6 +64,7 @@ import static org.apache.cassandra.net.MessagingService.VERSION_DS_10;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_11;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_12;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_20;
+import static org.apache.cassandra.net.MessagingService.VERSION_DS_24;
 import static org.apache.cassandra.net.MessagingService.instance;
 import static org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort;
 import static org.apache.cassandra.utils.MonotonicClock.Global.approxTime;
@@ -1786,6 +1787,7 @@ public class Message<T>
     private int serializedSizeDS11;
     private int serializedSizeDS12;
     private int serializedSizeDS20;
+    private int serializedSizeDS24;
     private int serializedSizeDSE68;
 
     /**
@@ -1828,6 +1830,10 @@ public class Message<T>
                 if (serializedSizeDS20 == 0)
                     serializedSizeDS20 = (int) serializer.serializedSize(this, VERSION_DS_20);
                 return serializedSizeDS20;
+            case VERSION_DS_24:
+                if (serializedSizeDS24 == 0)
+                    serializedSizeDS24 = serializer.serializedSize(this, VERSION_DS_24);
+                return serializedSizeDS24;
             case VERSION_DSE_68:
                 if (serializedSizeDSE68 == 0)
                     serializedSizeDSE68 = serializer.serializedSize(this, VERSION_DSE_68);
@@ -1843,6 +1849,7 @@ public class Message<T>
     private int payloadSizeDS11 = -1;
     private int payloadSizeDS12 = -1;
     private int payloadSizeDS20 = -1;
+    private int payloadSizeDS24 = -1;
     private int payloadSizeDSE68 = -1;
 
     public int payloadSize(int version)
@@ -1882,6 +1889,10 @@ public class Message<T>
                 if (payloadSizeDS20 < 0)
                     payloadSizeDS20 = serializer.payloadSize(this, VERSION_DS_20);
                 return payloadSizeDS20;
+            case VERSION_DS_24:
+                if (payloadSizeDS24 < 0)
+                    payloadSizeDS24 = serializer.payloadSize(this, VERSION_DS_24);
+                return payloadSizeDS24;
             case VERSION_DSE_68:
                 if (payloadSizeDSE68 < 0)
                     payloadSizeDSE68 = serializer.payloadSize(this, VERSION_DSE_68);

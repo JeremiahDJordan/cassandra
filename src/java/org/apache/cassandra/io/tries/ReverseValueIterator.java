@@ -226,7 +226,7 @@ public class ReverseValueIterator<Concrete extends ReverseValueIterator<Concrete
             child = transition(childIdx);
             if (child != NONE)
             {
-                go(child);
+                goToChild(child);
 
                 stack.childIndex = childIdx;
 

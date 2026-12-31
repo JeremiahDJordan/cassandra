@@ -18,31 +18,40 @@
 
 package org.apache.cassandra.service.reads.range;
 
-import java.util.HashSet;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
+import javax.annotation.Nullable;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 
-import org.apache.cassandra.db.ConsistencyLevel;
+import org.apache.cassandra.concurrent.Stage;
 import org.apache.cassandra.db.EmptyIterators;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadCommand;
+import org.apache.cassandra.db.ReplicatedRanges;
 import org.apache.cassandra.db.partitions.PartitionIterator;
+import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.exceptions.RequestFailureReason;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.locator.EndpointsForRange;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.ReplicaPlan;
-import org.apache.cassandra.locator.ReplicaPlans;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.service.QueryInfoTracker;
+import org.apache.cassandra.service.StorageProxy;
 import org.apache.cassandra.service.reads.DataResolver;
 import org.apache.cassandra.service.reads.ReadCallback;
 import org.apache.cassandra.service.reads.repair.NoopReadRepair;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.utils.CloseableIterator;
+import org.apache.cassandra.utils.FBUtilities;
 
 /**
  * A custom {@link RangeCommandIterator} that queries all replicas required by consistency level at once with data range
@@ -53,9 +62,11 @@ import org.apache.cassandra.utils.CloseableIterator;
  */
 public class ScanAllRangesCommandIterator extends RangeCommandIterator
 {
-    private final Keyspace keyspace;
+    @Nullable
+    @VisibleForTesting
+    Callback handler;
 
-    ScanAllRangesCommandIterator(Keyspace keyspace, CloseableIterator<ReplicaPlan.ForRangeRead> replicaPlans,
+    ScanAllRangesCommandIterator(CloseableIterator<ReplicaPlan.ForRangeRead> replicaPlans,
                                  PartitionRangeReadCommand command,
                                  int totalRangeCount,
                                  Dispatcher.RequestTime requestTime,
@@ -63,49 +74,140 @@ public class ScanAllRangesCommandIterator extends RangeCommandIterator
     {
         super(replicaPlans, command, totalRangeCount, totalRangeCount, totalRangeCount, requestTime, readTracker);
         Preconditions.checkState(command.isTopK());
-
-        this.keyspace = keyspace;
     }
 
     @Override
     protected PartitionIterator sendNextRequests()
     {
-        // get all replicas to contact
-        Set<InetAddressAndPort> replicasToQuery = null;
-        ConsistencyLevel consistencyLevel = null;
+        List<ReplicaPlan.ForRangeRead> tokenRanges = new ArrayList<>(totalRangeCount);
         while (replicaPlans.hasNext())
-        {
-            if (replicasToQuery == null)
-                replicasToQuery = new HashSet<>();
+            tokenRanges.add(replicaPlans.next());
 
-            ReplicaPlan.ForRangeRead replicaPlan = replicaPlans.next();
-            replicasToQuery.addAll(replicaPlan.contacts().endpoints());
-            consistencyLevel = replicaPlan.consistencyLevel();
-        }
-
-        if (replicasToQuery == null || replicasToQuery.isEmpty())
+        if (tokenRanges.isEmpty())
             return EmptyIterators.partition();
 
-        ReplicaPlan.ForRangeRead plan = ReplicaPlans.forFullRangeRead(keyspace, consistencyLevel, command.dataRange().keyRange(), replicasToQuery, totalRangeCount);
-        ReplicaPlan.SharedForRangeRead sharedReplicaPlan = ReplicaPlan.shared(plan);
-        DataResolver<EndpointsForRange, ReplicaPlan.ForRangeRead> resolver = new DataResolver<>(command, sharedReplicaPlan, NoopReadRepair.instance, requestTime, false, readTracker);
-        ReadCallback<EndpointsForRange, ReplicaPlan.ForRangeRead> handler = new ReadCallback<>(resolver, command, sharedReplicaPlan, requestTime);
+        FullRangeReplicaPlan plan = new FullRangeReplicaPlan(tokenRanges, command.dataRange().keyRange(), totalRangeCount);
+        DataResolver<EndpointsForRange, ReplicaPlan.ForRangeRead> resolver = new DataResolver<>(command, plan, NoopReadRepair.instance, requestTime, false, readTracker);
+        handler = new Callback(resolver, plan);
 
-        int nodes = 0;
+        // get all replicas to contact
+        Set<InetAddressAndPort> replicasToQuery = plan.get().contacts().endpoints();
+        Map<InetAddressAndPort, ReplicatedRanges> replicatedRanges = plan.replicatedRanges(replicasToQuery);
+        replicatedRanges.forEach(command::validateReplicatedRanges);
+        InetAddressAndPort self = FBUtilities.getBroadcastAddressAndPort();
         for (InetAddressAndPort endpoint : replicasToQuery)
         {
-            Tracing.trace("Enqueuing request to {}", endpoint);
-            Message<ReadCommand> message = command.createMessage(false, requestTime);
-            MessagingService.instance().sendWithCallback(message, endpoint, handler);
-            nodes++;
+            if (!endpoint.equals(self))
+                handler.send(endpoint, replicatedRanges.get(endpoint));
         }
+        // the messages come first, as they are made from the same command
+        if (replicasToQuery.contains(self))
+            handler.send(self, replicatedRanges.get(self));
 
-        rangesQueried += plan.vnodeCount();
+        rangesQueried += plan.get().vnodeCount();
         batchesRequested++;
 
-        Tracing.trace("Submitted scanning all ranges requests to {} nodes", nodes);
+        Tracing.trace("Submitted scanning all ranges requests to {} nodes", replicasToQuery.size());
 
         // skip read-repair for top-k query because data mismatch may be caused by top-k algorithm instead of actual inconsistency.
         return new SingleRangeResponse(resolver, handler, NoopReadRepair.instance);
+    }
+
+    @Override
+    public void close()
+    {
+        if (handler != null)
+            batchesRequested += handler.plan.replacements();
+        super.close();
+    }
+
+    /**
+     * Waits for one response for each token range, and asks other replicas instead of those that fail.
+     */
+    class Callback extends ReadCallback<EndpointsForRange, ReplicaPlan.ForRangeRead>
+    {
+        private final FullRangeReplicaPlan plan;
+
+        private Callback(DataResolver<EndpointsForRange, ReplicaPlan.ForRangeRead> resolver, FullRangeReplicaPlan plan)
+        {
+            super(resolver, ScanAllRangesCommandIterator.this.command, plan, requestTime);
+            this.plan = plan;
+        }
+
+        private void send(InetAddressAndPort endpoint, @Nullable ReplicatedRanges ranges)
+        {
+            Tracing.trace("Enqueuing request to {}", endpoint);
+            PartitionRangeReadCommand command = ScanAllRangesCommandIterator.this.command;
+            // the handler of the message refuses a read of a table that isn't ready
+            if (endpoint.equals(FBUtilities.getBroadcastAddressAndPort()) && Keyspace.openAndGetStore(command.metadata()).isReadyToServeData())
+            {
+                // a copy, as a trie read that falls back to this one has executed the command
+                PartitionRangeReadCommand local = command.withReplicatedRanges(ranges);
+                Stage.READ.execute(new StorageProxy.LocalReadRunnable(local, this, requestTime));
+                return;
+            }
+
+            Message<ReadCommand> message = ranges == null
+                                           ? command.createMessage(false, requestTime)
+                                           : command.createMessage(requestTime, ranges);
+            MessagingService.instance().sendWithCallback(message, endpoint, this);
+        }
+
+        private void sendInstead(InetAddressAndPort endpoint, @Nullable ReplicatedRanges ranges)
+        {
+            try
+            {
+                if (ranges != null)
+                    ScanAllRangesCommandIterator.this.command.validateReplicatedRanges(endpoint, ranges);
+            }
+            catch (InvalidRequestException e)
+            {
+                Tracing.trace("Can't contact {}: {}", endpoint, e.getMessage());
+                onFailure(endpoint, RequestFailureReason.UNKNOWN);
+                return;
+            }
+            send(endpoint, ranges);
+        }
+
+        @Override
+        public int blockFor()
+        {
+            return plan.get().contacts().size();
+        }
+
+        @Override
+        public boolean await(long commandTimeout, TimeUnit unit)
+        {
+            try
+            {
+                return super.await(commandTimeout, unit);
+            }
+            finally
+            {
+                plan.end();
+            }
+        }
+
+        @Override
+        public void onFailure(InetAddressAndPort from, RequestFailureReason failureReason)
+        {
+            Set<InetAddressAndPort> others = plan.replace(from, failureReason);
+            if (others == null)
+            {
+                // a query that ends because of a timeout is reported as such
+                if (failureReason != RequestFailureReason.TIMEOUT)
+                    plan.failures().forEach(this::recordReason);
+                super.onFailure(from, failureReason);
+                return;
+            }
+            if (!others.isEmpty())
+            {
+                Tracing.trace("Request to {} failed with {}, contacting {} instead", from, failureReason, others);
+                Map<InetAddressAndPort, ReplicatedRanges> replicatedRanges = plan.replicatedRanges(others);
+                for (InetAddressAndPort other : others)
+                    sendInstead(other, replicatedRanges.get(other));
+            }
+            signalIfComplete();
+        }
     }
 }

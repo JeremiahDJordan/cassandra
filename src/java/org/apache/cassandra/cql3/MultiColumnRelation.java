@@ -23,7 +23,10 @@ import java.util.List;
 import java.util.Objects;
 import java.util.stream.Collectors;
 
+import com.google.common.collect.Iterables;
+
 import org.apache.cassandra.db.filter.IndexHints;
+import org.apache.cassandra.index.IndexRegistry;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.cql3.Term.MultiColumnRaw;
@@ -160,7 +163,7 @@ public class MultiColumnRelation extends Relation
     }
 
     @Override
-    protected Restriction newEQRestriction(TableMetadata table, VariableSpecifications boundNames, IndexHints indexHints)
+    protected Restriction newEQRestriction(TableMetadata table, VariableSpecifications boundNames, IndexRegistry indexRegistry, IndexHints indexHints)
     {
         List<ColumnMetadata> receivers = receivers(table);
         Term term = toTerm(receivers, getValue(), table.keyspace, boundNames);
@@ -177,10 +180,39 @@ public class MultiColumnRelation extends Relation
     }
 
     @Override
-    protected Restriction newINRestriction(TableMetadata table, VariableSpecifications boundNames)
+    protected Restriction newINRestriction(TableMetadata table, VariableSpecifications boundNames, IndexRegistry indexRegistry, IndexHints indexHints)
     {
         List<ColumnMetadata> receivers = receivers(table);
-        List<Term> terms = toTerms(receivers, inValues, table.keyspace, boundNames);
+        return newINRestriction(table, boundNames, receivers, receivers);
+    }
+
+    /** A top-level IN in a SELECT can also name the full partition key in declaration order. */
+    public Restriction newSelectINRestriction(TableMetadata table, VariableSpecifications boundNames)
+    {
+        List<ColumnMetadata> key = table.partitionKeyColumns();
+        if (key.size() == 1 || !Iterables.elementsEqual(entities, ColumnMetadata.toIdentifiers(key)))
+        {
+            List<ColumnMetadata> receivers = receivers(table);
+            return newINRestriction(table, boundNames, receivers, receivers);
+        }
+
+        if (inValues == null || inValues.size() == 1)
+            return newINRestriction(table, boundNames, key, key);
+
+        // The markers of several tuples may not form one of the selected keys, so they aren't reported as partition
+        // key bind indexes.
+        List<ColumnSpecification> termReceivers = new ArrayList<>(key.size());
+        for (ColumnMetadata column : key)
+            termReceivers.add(new ColumnSpecification(column.ksName, column.cfName, column.name, column.type));
+        return newINRestriction(table, boundNames, key, termReceivers);
+    }
+
+    private Restriction newINRestriction(TableMetadata table,
+                                         VariableSpecifications boundNames,
+                                         List<ColumnMetadata> receivers,
+                                         List<? extends ColumnSpecification> termReceivers)
+    {
+        List<Term> terms = toTerms(termReceivers, inValues, table.keyspace, boundNames);
         if (terms == null)
         {
             Term term = toTerm(receivers, getValue(), table.keyspace, boundNames);
@@ -228,6 +260,12 @@ public class MultiColumnRelation extends Relation
 
     @Override
     protected Restriction newNotContainsRestriction(TableMetadata table, VariableSpecifications boundNames, boolean isKey)
+    {
+        throw invalidRequest("%s cannot be used for multi-column relations", operator());
+    }
+
+    @Override
+    protected Restriction newContainsElementRestriction(TableMetadata table, VariableSpecifications boundNames)
     {
         throw invalidRequest("%s cannot be used for multi-column relations", operator());
     }
@@ -308,9 +346,11 @@ public class MultiColumnRelation extends Relation
     public String toCQLString()
     {
         StringBuilder builder = new StringBuilder(Tuples.tupleToString(entities, ColumnIdentifier::toCQLString));
-        if (isIN())
+        if (isIN() || relationType == Operator.NOT_IN)
         {
-            return builder.append(" IN ")
+            return builder.append(' ')
+                          .append(relationType)
+                          .append(' ')
                           .append(inMarker != null ? '?' : Tuples.tupleToString(inValues))
                           .toString();
         }

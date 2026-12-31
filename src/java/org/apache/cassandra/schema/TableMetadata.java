@@ -461,6 +461,16 @@ public class TableMetadata implements SchemaElement
         return !staticColumns().isEmpty();
     }
 
+    public boolean hasDroppedStaticColumns()
+    {
+        for (DroppedColumn dropped : droppedColumns.values())
+        {
+            if (dropped.column.isStatic())
+                return true;
+        }
+        return false;
+    }
+
     public boolean hasVectorType()
     {
         for (ColumnMetadata column : columns.values())
@@ -768,6 +778,7 @@ public class TableMetadata implements SchemaElement
             || params.defaultTimeToLive != updated.params.defaultTimeToLive
             || params.cdc != updated.params.cdc
             || params.gcGraceSeconds != updated.params.gcGraceSeconds
+            || params.allowMultiColumnBm25() != updated.params.allowMultiColumnBm25()
             || ( !Flag.isCQLTable(flags) && Flag.isCQLTable(updated.flags) );
     }
 

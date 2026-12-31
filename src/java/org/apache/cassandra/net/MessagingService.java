@@ -29,6 +29,7 @@ import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.IntPredicate;
 import java.util.stream.Collectors;
 
 import com.google.common.annotations.VisibleForTesting;
@@ -228,10 +229,11 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
         VERSION_DS_11(MessagingService.VERSION_DS_11, false),
         VERSION_DS_12(MessagingService.VERSION_DS_12, false), // adds index hints (CNDB-13129)
         VERSION_DS_20(MessagingService.VERSION_DS_20, true), // DS Converged Cassandra 5.0
+        VERSION_DS_24(MessagingService.VERSION_DS_24, true), // adds JSON indexes, LIKE semantics, REGEX, FUZZY and blob indexes
         VERSION_DSE_68(MessagingService.VERSION_DSE_68, false), // DSE 6.8
         ;
 
-        public static final Version CURRENT = VERSION_DS_20; // TODO - we should consider what should be there - also there is CASSANDRA-19126 which changes the logic here
+        public static final Version CURRENT = VERSION_DS_24; // TODO - we should consider what should be there - also there is CASSANDRA-19126 which changes the logic here
 
         public final int value;
         public final boolean supportsExtendedDeletionTime;
@@ -275,14 +277,17 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
     public static final int VERSION_DS_11 = 101; // adds ann_options (CNDB-12456)
     public static final int VERSION_DS_12 = 102; // adds index hints (CNDB-13129)
     public static final int VERSION_DS_20 = 110; // DS Converged Cassandra 5.0
+    public static final int VERSION_DS_24 = 114; // adds JSON indexes and the messages of their searches, LIKE semantics, REGEX, FUZZY and blob indexes
     public static final int minimum_version = VERSION_40;
-    public static final int maximum_version = VERSION_DS_20;
+    public static final int maximum_version = VERSION_DS_24;
     // we want to use a modified behavior for the tools and clients - that is, since they are not running a server, they
     // should not need to run in a compatibility mode. They should be able to connect to the server regardless whether
     // it uses messaving version 4 or 5
     public static final int current_version = currentVersion();
     // DSE 6.8 version for backward compatibility
     public static final int VERSION_DSE_68 = 168;
+    // DS Converged Cassandra 6.0, which this release doesn't speak but exchanges schema with
+    public static final int VERSION_DS_30 = 120;
     static AcceptVersions accept_messaging;
     static AcceptVersions accept_streaming;
     static
@@ -333,6 +338,15 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
         if (version >= VERSION_DS_10 && version < VERSION_DS_20)
             return false;
         return version != VERSION_DSE_68;
+    }
+
+    /**
+     * The messaging version whose serialization the given one uses for stored data: {@link #VERSION_DS_24} adds messages,
+     * operators and optional parts of the filter of a read, and stores data as {@link #VERSION_DS_20}.
+     */
+    public static int serializationVersion(int version)
+    {
+        return version == VERSION_DS_24 ? VERSION_DS_20 : version;
     }
 
     /**
@@ -842,6 +856,58 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
             OutboundConnection connection = connections.connectionFor(type);
             if (connection != null && connection.messagingVersion() < version)
                 return true;
+        }
+
+        return false;
+    }
+
+    /**
+     * Whether the nodes on the given messaging version have JSON indexes and know the messages of their searches. A node
+     * closes the connection when it gets a message that it doesn't know. DataStax 6.0 doesn't have them.
+     */
+    public static boolean supportsJsonIndex(int version)
+    {
+        return version >= VERSION_DS_24 && version < VERSION_DS_30;
+    }
+
+    /**
+     * Whether the given messaging version is {@link #VERSION_DS_24} or a later one of the 5.0 family, which excludes
+     * {@link #VERSION_DS_30} and {@link #VERSION_DSE_68}.
+     */
+    public static boolean supportsDataStax24Features(int version)
+    {
+        return version >= VERSION_DS_24 && version < VERSION_DS_30;
+    }
+
+    /**
+     * Whether any of our messaging connections to the given node uses a version the given predicate doesn't accept.
+     * A connection that isn't connected counts with the version we know the node announced, if we know it, capped to
+     * ours: it negotiates its version again when it connects, and until then keeps the one of its last connection, or
+     * the one known when it was created. A connection that is closed doesn't count.
+     *
+     * @param node a node
+     * @param accepted the accepted messaging versions
+     * @return {@code true} if a connection to {@code node} uses a version that isn't accepted
+     */
+    public boolean hasConnectionWithVersionNotMatching(InetAddressAndPort node, IntPredicate accepted)
+    {
+        OutboundConnections connections = getOutbound(node, false);
+
+        if (connections == null)
+            return false;
+
+        Integer announced = versions.getRawIfKnown(node);
+        for (ConnectionType type : ConnectionType.MESSAGING_TYPES)
+        {
+            OutboundConnection connection = connections.connectionFor(type);
+            if (connection != null && !connection.isClosed())
+            {
+                int version = connection.isConnected() || announced == null
+                              ? connection.messagingVersion()
+                              : Math.min(announced, current_version);
+                if (!accepted.test(version))
+                    return true;
+            }
         }
 
         return false;

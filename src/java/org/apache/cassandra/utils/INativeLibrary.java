@@ -18,6 +18,7 @@
 package org.apache.cassandra.utils;
 
 import java.io.FileDescriptor;
+import java.nio.ByteBuffer;
 import java.nio.MappedByteBuffer;
 import java.nio.channels.AsynchronousFileChannel;
 import java.nio.channels.FileChannel;
@@ -90,6 +91,15 @@ public interface INativeLibrary
     void adviseRandom(MappedByteBuffer buffer, long len, String s);
 
     /**
+     * Starts to read a part of a mapped file that isn't in memory yet, if the system can.
+     *
+     * @param buffer a mapped buffer; the offset is from its first byte, whatever its position is
+     */
+    default void adviseWillNeed(ByteBuffer buffer, long offset, long length, String filename)
+    {
+    }
+
+    /**
      * execute OS file control command
      */
     int tryFcntl(int fd, int command, int flags);
@@ -146,4 +156,12 @@ public interface INativeLibrary
      * @return the PID of the JVM or -1 if we failed to get the PID
      */
     long getProcessID();
+
+    /**
+     * @return how often the calling thread has given up its core by itself, or -1 if that isn't known
+     */
+    default long getVoluntarySwitches()
+    {
+        return -1;
+    }
 }

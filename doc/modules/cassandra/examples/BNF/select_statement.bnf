@@ -13,15 +13,28 @@ selector::== `column_name`
 	| CAST '(' `selector` AS `cql_type` ')' 
 	| `function_name` '(' [ `selector` ( ',' `selector` )_ ] ')'  
 	| COUNT '(' '_' ')' 
+	| SCORE '(' ')' 
 where_clause::= `relation` ( AND `relation` )*
 relation::= column_name operator term
+	column_name BETWEEN term AND term
+	column_name pattern
+	column_name NOT LIKE term [ ESCAPE ( `string` | `bind_marker` ) ]
+	NOT '(' column_name ( ':' term | pattern ) ')'
 	'(' column_name ( ',' column_name )* ')' operator tuple_literal 
 	TOKEN '(' column_name# ( ',' column_name )* ')' operator term 
+pattern::= ( LIKE | TOKEN_LIKE ) term [ ESCAPE ( `string` | `bind_marker` ) ]
+	| ( REGEX | RLIKE | TOKEN_REGEX | TOKEN_RLIKE ) term
+	| ( FUZZY | TOKEN_FUZZY ) term [ '~' ( `integer` | `bind_marker` ) ]
 operator::= '=' | '<' | '>' | '<=' | '>=' | '!=' | IN | CONTAINS | CONTAINS KEY 
 group_by_clause::= column_name ( ',' column_name )*
 ordering_clause::= column_name [ ASC | DESC ] ( ',' column_name [ ASC | DESC ] )*
+	| column_name ANN OF term
+	| column_name BM25 OF term
+	| '(' column_name [ '^' ( `float` | `bind_marker` ) ] ( ',' column_name [ '^' ( `float` | `bind_marker` ) ] )* ')' BM25 OF term
 select_options::= `select_option` ( AND `select_option` )*
-select_option::= ann_options '=' <map-literal>
+select_option::= ann_options '=' '{' [ `ann_option` ( ',' `ann_option` )* ] '}'
+	| bm25_options '=' <map-literal>
 	| included_indexes  '=' `index_names`
 	| excluded_indexes  '=' `index_names`
+ann_option::= `string` ':' ( `integer` | `boolean` | `string` | `bind_marker` )
 index_names::= '{' index_name ( ',' index_name )* '}'

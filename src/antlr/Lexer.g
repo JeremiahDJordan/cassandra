@@ -75,6 +75,7 @@ K_LIMIT:       L I M I T;
 K_OFFSET:      O F F S E T;
 K_PER:         P E R;
 K_PARTITION:   P A R T I T I O N;
+K_MISSING: M I S S I N G;
 K_USING:       U S I N G;
 K_USE:         U S E;
 K_DISTINCT:    D I S T I N C T;
@@ -185,7 +186,14 @@ K_MAXWRITETIME:M A X W R I T E T I M E;
 K_DATE:        D A T E;
 K_TIME:        T I M E;
 K_GEO_DISTANCE:G E O '_' D I S T A N C E;
+K_GEO_WITHIN:  G E O '_' W I T H I N;
+K_GEO_WITHIN_BOX: G E O '_' W I T H I N '_' B O X;
+K_GEO_INTERSECTS: G E O '_' I N T E R S E C T S;
+K_GEO_CONTAINS: G E O '_' C O N T A I N S;
 
+K_NULLS:       N U L L S;
+K_FIRST:       F I R S T;
+K_LAST:        L A S T;
 K_NULL:        N U L L;
 K_NOT:         N O T;
 K_EXISTS:      E X I S T S;
@@ -223,6 +231,15 @@ K_JSON:        J S O N;
 K_DEFAULT:     D E F A U L T;
 K_UNSET:       U N S E T;
 K_LIKE:        L I K E;
+K_TOKEN_LIKE:  T O K E N '_' L I K E;
+K_TOKEN_REGEX: T O K E N '_' R E G E X;
+K_TOKEN_RLIKE: T O K E N '_' R L I K E;
+K_TOKEN_FUZZY: T O K E N '_' F U Z Z Y;
+K_NORMALIZED:  N O R M A L I Z E D;
+K_BETWEEN:     B E T W E E N;
+K_REGEX:       R E G E X;
+K_RLIKE:       R L I K E;
+K_FUZZY:       F U Z Z Y;
 K_ESCAPE:      E S C A P E;
 
 K_MASKED:      M A S K E D;
@@ -239,6 +256,10 @@ K_COLUMN:      C O L U M N;
 K_RECORD:      R E C O R D;
 K_ANN:         A N N;
 K_BM25:        B M '2' '5';
+K_FACET:       F A C E T;
+K_RANGES:      R A N G E S;
+K_QUERIES:     Q U E R I E S;
+K_TOP:         T O P;
 
 // Case-insensitive alpha characters
 fragment A: ('a'|'A');
@@ -349,6 +370,10 @@ fragment DURATION_UNIT
 
 INTEGER
     : '-'? DIGIT+
+    ;
+
+TILDE
+    : '~'
     ;
 
 QMARK

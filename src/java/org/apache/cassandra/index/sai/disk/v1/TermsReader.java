@@ -176,6 +176,11 @@ public class TermsReader implements Closeable
      */
     public TermsIterator patternTerms(Expression filter, boolean ascending)
     {
+        return patternTerms(filter, ascending, null);
+    }
+
+    private TermsIterator patternTerms(Expression filter, boolean ascending, @Nullable ByteComparable resumeTerm)
+    {
         byte[] prefix;
         CompiledAutomaton automaton;
         if (filter.getOp() == Expression.Op.PREFIX)
@@ -192,6 +197,8 @@ public class TermsReader implements Closeable
         ByteComparable lower = bound(prefix);
         ByteComparable upper = prefixUpperBound(prefix);
         Predicate<byte[]> termFilter = patternFilter(prefix, automaton);
+        if (resumeTerm != null)
+            return resumeTerms(lower, upper, true, termFilter, resumeTerm, ascending);
         return ascending ? new TermsScanner(lower, upper, true, termFilter)
                          : new ReverseTermsScanner(lower, upper, true, termFilter);
     }
@@ -206,12 +213,82 @@ public class TermsReader implements Closeable
      */
     public TermsIterator rangeTerms(Expression range, boolean ascending)
     {
+        return rangeTerms(range, ascending, null);
+    }
+
+    private TermsIterator rangeTerms(Expression range, boolean ascending, @Nullable ByteComparable resumeTerm)
+    {
         Preconditions.checkArgument(range.isLiteralTermRange(), "Not a literal term range: %s", range);
         ByteComparable lower = range.getLiteralRangeScanStart(version);
         ByteComparable upper = range.getEncodedUpperBoundByteComparable(version);
         boolean upperInclusive = range.upper == null || range.upper.inclusive;
+        if (resumeTerm != null)
+            return resumeTerms(lower, upper, upperInclusive, null, resumeTerm, ascending);
         return ascending ? new TermsScanner(lower, upper, upperInclusive, null)
                          : new ReverseTermsScanner(lower, upper, upperInclusive, null);
+    }
+
+    /**
+     * Iterates, in the given order, the terms between the given terms as stored in the terms dictionary, both inclusive;
+     * a {@code null} bound is unbounded.
+     */
+    public TermsIterator rangeTerms(@Nullable ByteComparable lower, @Nullable ByteComparable upper, boolean ascending)
+    {
+        return ascending ? new TermsScanner(lower, upper, true, null)
+                         : new ReverseTermsScanner(lower, upper, true, null);
+    }
+
+    /**
+     * Iterates the terms of an ordering scan, restricted by the given expression as in {@link #patternTerms} and
+     * {@link #rangeTerms} if it is one of theirs, from the given term, included. Their postings can be skipped.
+     *
+     * @return the terms, or {@code null} if there are none
+     */
+    @Nullable
+    public TermsIterator resumeTerms(@Nullable Expression slice, byte[] term, boolean ascending)
+    {
+        ByteComparable resumeTerm = ByteComparable.preencoded(termDictionaryFileEncodingVersion, term);
+        if (slice != null && (slice.getOp() == Expression.Op.PREFIX || slice.getOp() == Expression.Op.AUTOMATON))
+            return patternTerms(slice, ascending, resumeTerm);
+        if (slice != null && slice.isLiteralTermRange())
+            return rangeTerms(slice, ascending, resumeTerm);
+        return resumeTerms(null, null, true, null, resumeTerm, ascending);
+    }
+
+    /**
+     * Same as {@link #resumeTerms(Expression, byte[], boolean)}, for the terms between the given ones that the filter
+     * accepts; a {@code null} bound is unbounded.
+     */
+    @Nullable
+    public TermsIterator resumeTerms(@Nullable ByteComparable lower, @Nullable ByteComparable upper, boolean upperInclusive,
+                                     @Nullable Predicate<byte[]> filter, ByteComparable resumeTerm, boolean ascending)
+    {
+        if (ascending && (lower == null || compare(resumeTerm, lower) > 0))
+        {
+            lower = resumeTerm;
+        }
+        else if (!ascending && (upper == null || compare(resumeTerm, upper) < 0))
+        {
+            upper = resumeTerm;
+            upperInclusive = true;
+        }
+
+        if (lower != null && upper != null)
+        {
+            int cmp = compare(lower, upper);
+            if (cmp > 0 || cmp == 0 && !upperInclusive)
+                return null;
+        }
+
+        AbstractTermsScanner<?> scanner = ascending ? new TermsScanner(lower, upper, upperInclusive, filter)
+                                                    : new ReverseTermsScanner(lower, upper, upperInclusive, filter);
+        scanner.seekable = true;
+        return scanner;
+    }
+
+    private int compare(ByteComparable left, ByteComparable right)
+    {
+        return ByteComparable.compare(left, right, termDictionaryFileEncodingVersion);
     }
 
     public PostingList exactMatch(ByteComparable term, QueryEventListener.TrieIndexEventListener perQueryEventListener, QueryContext context)
@@ -231,6 +308,16 @@ public class TermsReader implements Closeable
     {
         perQueryEventListener.onSegmentHit();
         Predicate<byte[]> termFilter = exp == null ? null : term -> exp.isSatisfiedBy(ByteBuffer.wrap(term));
+        return new RangeQuery(termFilter, lower, upper, true, perQueryEventListener, context, rows).execute();
+    }
+
+    /**
+     * Range query that keeps the terms of the range accepted by the provided filter, which is given the bytes of each
+     * term as stored in the terms dictionary. A {@code null} bound is unbounded.
+     */
+    public PostingList filteredRangeMatch(Predicate<byte[]> termFilter, ByteComparable lower, ByteComparable upper, QueryEventListener.TrieIndexEventListener perQueryEventListener, QueryContext context, LazyMergePostingList.Rows rows)
+    {
+        perQueryEventListener.onSegmentHit();
         return new RangeQuery(termFilter, lower, upper, true, perQueryEventListener, context, rows).execute();
     }
 
@@ -283,6 +370,8 @@ public class TermsReader implements Closeable
                                  LazyMergePostingList.Rows rows)
     {
         perQueryEventListener.onSegmentHit();
+        if (automaton.type == CompiledAutomaton.AUTOMATON_TYPE.NONE)
+            return PostingList.EMPTY;
         ByteComparable lower = commonPrefix.length == 0
                                ? null
                                : ByteComparable.preencoded(termDictionaryFileEncodingVersion, commonPrefix);
@@ -593,6 +682,7 @@ public class TermsReader implements Closeable
         private final IndexInput postingsSummaryInput;
         private Pair<ByteComparable, Long> entry;
         private Pair<ByteComparable, Long> pending;
+        private boolean seekable;
 
         AbstractTermsScanner(T terms, @Nullable Predicate<byte[]> filter)
         {
@@ -621,6 +711,9 @@ public class TermsReader implements Closeable
         {
             assert entry != null;
             var blockSummary = new PostingsReader.BlocksSummary(postingsSummaryInput, entry.right, PostingsReader.InputCloser.NOOP);
+            if (seekable)
+                return new PostingsReader(postingsInput, blockSummary, readFrequencies(), QueryEventListener.PostingListEventListener.NO_OP,
+                                          PostingsReader.InputCloser.NOOP);
             return new ScanningPostingsReader(postingsInput, blockSummary, readFrequencies());
         }
 
@@ -742,7 +835,7 @@ public class TermsReader implements Closeable
     {
         private ReverseTermsScanner()
         {
-            super(new ReverseTrieTermsDictionaryReader(termDictionaryFile.instantiateRebufferer(null, ReadPattern.SEQUENTIAL), termDictionaryRoot), null);
+            super(new ReverseTrieTermsDictionaryReader(termDictionaryFile.instantiateRebufferer(null, ReadPattern.SEQUENTIAL), termDictionaryRoot, termDictionaryFileEncodingVersion), null);
         }
 
         /**

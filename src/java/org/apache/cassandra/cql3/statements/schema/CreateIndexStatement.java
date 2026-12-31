@@ -48,6 +48,7 @@ import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.exceptions.ConfigurationException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.internal.CassandraIndex;
+import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.KeyspaceMetadata;
@@ -220,12 +221,14 @@ public final class CreateIndexStatement extends AlterSchemaStatement
 
         String name = null == indexName ? generateIndexName(keyspace, indexTargets) : indexName;
 
+        boolean isIgnored = INDEX_UNKNOWN_IGNORE.getBoolean() && isUnknownCustomIndexCreateStatement();
         Map<String, String> options = attrs.isCustom ? attrs.getOptions() : Collections.emptyMap();
+        Runnable validatePeers = attrs.isCustom && !isIgnored ? IndexMetadata.prepareIndexCreation(options, table) : null;
 
         IndexMetadata index = IndexMetadata.fromIndexTargets(indexTargets, name, kind, options);
 
         String className = index.getIndexClassName();
-        if (isUnknownCustomIndexCreateStatement() && INDEX_UNKNOWN_IGNORE.getBoolean())
+        if (isIgnored)
         {
             logger.error("Cannot find index type {}, but '{}' is true so ignoring index {} creation",
                          className, INDEX_UNKNOWN_IGNORE.getKey(), indexName);
@@ -238,7 +241,7 @@ public final class CreateIndexStatement extends AlterSchemaStatement
         // Guardrail to limit number of secondary indexes (per table)
         if (guardRails.hasPerTableThreshold())
         {
-            long indexesOnSameTable = table.indexes.stream().filter(other -> className.equals(other.getIndexClassName())).count();
+            long indexesOnSameTable = table.indexes.stream().filter(other -> guardRails.counts(className, other.getIndexClassName())).count();
             guardRails.perTableThreshold.guard(indexesOnSameTable + 1, indexDescription,false, state);
         }
 
@@ -248,7 +251,7 @@ public final class CreateIndexStatement extends AlterSchemaStatement
             long indexesOnAllTables = StreamSupport.stream(Keyspace.all().spliterator(), false).flatMap(ks -> ks.getColumnFamilyStores().stream())
                                                    .flatMap(ks -> ks.indexManager.listIndexes().stream())
                                                    .map(i -> i.getIndexMetadata().getIndexClassName())
-                                                   .filter(className::equals).count();
+                                                   .filter(other -> guardRails.counts(className, other)).count();
             guardRails.totalThreshold.guard(indexesOnAllTables + 1, indexDescription, false, state);
         }
 
@@ -267,6 +270,16 @@ public final class CreateIndexStatement extends AlterSchemaStatement
 
         TableMetadata newTable = table.withSwapped(table.indexes.with(index));
         newTable.validate(table);
+
+        // analyzed map entries, blob values and the compression option of SAI require cluster support
+        if (guardRails == IndexGuardrails.SAI)
+        {
+            StorageAttachedIndex.validateMapEntriesAnalyzer(table, index);
+            StorageAttachedIndex.validateSupportedByAllNodes(table, index);
+        }
+
+        if (validatePeers != null)
+            validatePeers.run();
 
         return schema.withAddedOrUpdated(keyspace.withSwapped(keyspace.tables.withSwapped(newTable)));
     }
@@ -342,7 +355,8 @@ public final class CreateIndexStatement extends AlterSchemaStatement
                 throw new InvalidRequestException(COMPACT_COLUMN_IN_COMPACT_STORAGE);
         }
 
-        if (column.isPartitionKey() && table.partitionKeyColumns().size() == 1)
+        if (column.isPartitionKey() && table.partitionKeyColumns().size() == 1
+            && (kind != IndexMetadata.Kind.CUSTOM || !StorageAttachedIndex.isStorageAttachedIndexClass(IndexMetadata.expandAliases(attrs.customClass))))
             throw ire(ONLY_PARTITION_KEY, column);
 
         if (baseType.isCollection() && !baseType.isMultiCell() && target.type != Type.FULL)
@@ -456,6 +470,8 @@ public final class CreateIndexStatement extends AlterSchemaStatement
     {
         LEGACY(Guardrails.secondaryIndexesPerTable, null),
         SAI(Guardrails.saiIndexesPerTable, Guardrails.saiIndexesTotal),
+        // counted together with those of SAI
+        JSON(Guardrails.saiIndexesPerTable, Guardrails.saiIndexesTotal),
         TRUSTED(Guardrails.trustedIndexesPerTable, null),
         UNKNOWN(null, null);
 
@@ -466,6 +482,15 @@ public final class CreateIndexStatement extends AlterSchemaStatement
         {
             this.perTableThreshold = perTableThreshold;
             this.totalThreshold = totalThreshold;
+        }
+
+        /**
+         * @param className of the index to create
+         * @return whether an index of the other class counts for the thresholds, too
+         */
+        boolean counts(String className, String otherClassName)
+        {
+            return className.equals(otherClassName) || (this == SAI || this == JSON) && forClassName(otherClassName).totalThreshold == totalThreshold;
         }
 
         boolean hasPerTableThreshold()
@@ -486,6 +511,8 @@ public final class CreateIndexStatement extends AlterSchemaStatement
                     return IndexGuardrails.LEGACY;
                 case "org.apache.cassandra.index.sai.StorageAttachedIndex":
                     return IndexGuardrails.SAI;
+                case "org.apache.cassandra.index.sai.json.JsonIndex":
+                    return IndexGuardrails.JSON;
                 default:
                     return IndexMetadata.isTrustedIndexImplementation(className) ? IndexGuardrails.TRUSTED : IndexGuardrails.UNKNOWN;
             }

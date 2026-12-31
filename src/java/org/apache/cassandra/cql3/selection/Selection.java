@@ -17,6 +17,7 @@
  */
 package org.apache.cassandra.cql3.selection;
 
+import javax.annotation.Nullable;
 import java.nio.ByteBuffer;
 import java.util.*;
 
@@ -27,6 +28,7 @@ import com.google.common.collect.Iterators;
 import com.google.common.collect.Lists;
 
 import org.apache.cassandra.cql3.*;
+import org.apache.cassandra.cql3.functions.AggregateFcts;
 import org.apache.cassandra.cql3.functions.Function;
 import org.apache.cassandra.cql3.selection.Selector.InputRow;
 import org.apache.cassandra.db.filter.ColumnFilter;
@@ -57,6 +59,9 @@ public abstract class Selection
     // maps ColumnSpecifications (columns, function calls, aliases) to the columns backing them
     private final SelectionColumnMapping columnMapping;
 
+    @Nullable
+    private final ColumnMetadata scoreColumn;
+
     // metadata matching the ColumnSpcifications
     protected final ResultSet.ResultMetadata metadata;
 
@@ -78,6 +83,7 @@ public abstract class Selection
         this.table = table;
         this.columns = selectedColumns;
         this.columnMapping = columnMapping;
+        this.scoreColumn = scoreColumn(columnMapping);
         this.metadata = new ResultSet.ResultMetadata(columnMapping.getColumnSpecifications());
         this.columnFilterFactory = columnFilterFactory;
         this.isJson = isJson;
@@ -316,6 +322,32 @@ public abstract class Selection
 
     public abstract boolean isAggregate();
 
+    /**
+     * Returns the synthetic column of the {@code score()} calls in this selection, or {@code null} if it has none.
+     */
+    @Nullable
+    public ColumnMetadata scoreColumn()
+    {
+        return scoreColumn;
+    }
+
+    @Nullable
+    private static ColumnMetadata scoreColumn(SelectionColumnMapping columnMapping)
+    {
+        for (ColumnMetadata column : columnMapping.getMappings().values())
+        {
+            if (column.isSynthetic())
+                return column;
+        }
+        return null;
+    }
+
+    /// Whether the result is the same in whatever order the rows come, as for `count(*)` and other native aggregates.
+    public boolean ignoresOrder()
+    {
+        return false;
+    }
+
     @Override
     public String toString()
     {
@@ -388,6 +420,11 @@ public abstract class Selection
          * @return {@code true} if one of the selectors perform some aggregations, {@code false} otherwise.
          */
         boolean isAggregate();
+
+        default boolean isCountStar()
+        {
+            return false;
+        }
 
         /**
          * Returns the number of fetched columns
@@ -599,11 +636,24 @@ public abstract class Selection
             return factories.doesAggregation();
         }
 
+        @Override
+        public boolean ignoresOrder()
+        {
+            return factories.ignoresOrder();
+        }
+
         public Selectors newSelectors(final QueryOptions options) throws InvalidRequestException
         {
             return new Selectors()
             {
                 private final List<Selector> selectors = factories.newInstances(options);
+
+                @Override
+                public boolean isCountStar()
+                {
+                    return !isJson && selectors.size() == 1 && selectors.get(0) instanceof AggregateFunctionSelector
+                           && ((AggregateFunctionSelector) selectors.get(0)).fun == AggregateFcts.countRowsFunction;
+                }
 
                 public void reset()
                 {

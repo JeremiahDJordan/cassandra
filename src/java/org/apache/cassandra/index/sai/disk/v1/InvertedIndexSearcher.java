@@ -24,8 +24,10 @@ import java.lang.invoke.MethodHandles;
 import java.nio.ByteBuffer;
 import java.util.HashMap;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import javax.annotation.Nullable;
 
 import com.google.common.base.MoreObjects;
 import org.apache.cassandra.index.sai.plan.QueryController;
@@ -33,20 +35,15 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.db.PartitionPosition;
-import org.apache.cassandra.db.Slice;
-import org.apache.cassandra.db.Slices;
 import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.db.rows.Cell;
-import org.apache.cassandra.db.rows.Row;
-import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.dht.AbstractBounds;
-import org.apache.cassandra.dht.Range;
-import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.FeatureNeedsIndexRebuildException;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.SSTableContext;
+import org.apache.cassandra.index.sai.analyzer.AbstractAnalyzer;
 import org.apache.cassandra.index.sai.disk.PostingList;
 import org.apache.cassandra.index.sai.disk.PrimaryKeyMap;
 import org.apache.cassandra.index.sai.disk.TermsIterator;
@@ -67,8 +64,8 @@ import org.apache.cassandra.index.sai.utils.PrimaryKeyWithSortKey;
 import org.apache.cassandra.index.sai.utils.RowIdWithByteComparable;
 import org.apache.cassandra.index.sai.utils.SAICodecUtils;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
-import org.apache.cassandra.io.sstable.SSTableReadsListener;
 import org.apache.cassandra.io.sstable.SSTableId;
+import org.apache.cassandra.io.sstable.format.CellReader;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.FileHandle;
 import org.apache.cassandra.io.util.FileUtils;
@@ -145,85 +142,6 @@ public class InvertedIndexSearcher extends IndexSearcher
         return toPrimaryKeyIterator(postingList, context);
     }
 
-    /**
-     * The rows of this segment that the key range can select, bounds of the rows that the iterator of a search reads:
-     * from the first row of the left token of the range to the last row of its right token. They are looked up in the
-     * primary key map once, when a merge of more than {@code max_lazy_posting_lists} lists asks for them.
-     */
-    private class SegmentRows implements LazyMergePostingList.Rows
-    {
-        private final AbstractBounds<PartitionPosition> keyRange;
-        private boolean found;
-        private int firstRow;
-        private int lastRow;
-
-        SegmentRows(AbstractBounds<PartitionPosition> keyRange)
-        {
-            this.keyRange = keyRange;
-        }
-
-        @Override
-        public int firstRow()
-        {
-            find();
-            return firstRow;
-        }
-
-        @Override
-        public int lastRow()
-        {
-            find();
-            return lastRow;
-        }
-
-        @Override
-        public int lastSegmentRow()
-        {
-            return (int) Math.min(metadata.maxSSTableRowId - metadata.segmentRowIdOffset, Integer.MAX_VALUE - 1);
-        }
-
-        private void find()
-        {
-            if (found)
-                return;
-            found = true;
-            firstRow = 0;
-            lastRow = lastSegmentRow();
-            if (keyRange == null || keyRange instanceof Range && ((Range<?>) keyRange).isTrulyWrapAround())
-                return;
-
-            // a right token at or after the last key of the segment, such as the largest token, ends past its rows
-            Token right = keyRange.right.getToken();
-            Token after = keyRange.right.isMinimum() || right.compareTo(metadata.maxKey.token()) >= 0
-                          ? null
-                          : right.nextValidToken();
-            if (keyRange.left.isMinimum() && after == null)
-                return;
-            try (PrimaryKeyMap primaryKeyMap = primaryKeyMapFactory.newPerSSTablePrimaryKeyMap())
-            {
-                if (!keyRange.left.isMinimum())
-                {
-                    long sstableRowId = primaryKeyMap.ceiling(indexContext.keyFactory().createTokenOnly(keyRange.left.getToken()));
-                    // no row of the segment is at or after the left token if there is none in the sstable
-                    firstRow = sstableRowId < 0
-                               ? lastSegmentRow() + 1
-                               : (int) Math.max(0, sstableRowId - metadata.segmentRowIdOffset);
-                }
-                if (after != null)
-                {
-                    // the rows of the right token end before the first row of the token after it
-                    long sstableRowId = primaryKeyMap.ceiling(indexContext.keyFactory().createTokenOnly(after));
-                    if (sstableRowId >= 0)
-                        lastRow = (int) Math.max(-1, Math.min(lastRow, sstableRowId - 1 - metadata.segmentRowIdOffset));
-                }
-            }
-            catch (IOException e)
-            {
-                throw new UncheckedIOException(e);
-            }
-        }
-    }
-
     private PostingList searchPosting(Expression exp, AbstractBounds<PartitionPosition> keyRange, QueryContext context)
     {
         if (logger.isTraceEnabled())
@@ -293,24 +211,9 @@ public class InvertedIndexSearcher extends IndexSearcher
         return reader.intersect(automaton, commonPrefix, listener, context, rows);
     }
 
-    private Cell<?> readColumn(SSTableReader sstable, PrimaryKey primaryKey)
+    private static Cell<?> readColumn(CellReader cells, PrimaryKey key)
     {
-        var dk = primaryKey.partitionKey();
-        var slices = Slices.with(indexContext.comparator(), Slice.make(primaryKey.clustering()));
-        try (var rowIterator = sstable.rowIterator(dk, slices, columnFilter, false, SSTableReadsListener.NOOP_LISTENER))
-        {
-            while (rowIterator.hasNext())
-            {
-                Unfiltered unfiltered = rowIterator.next();
-                // A range tombstone marker can precede the requested row, so skip non-row unfiltereds.
-                if (unfiltered.isRow())
-                {
-                    Row row = (Row) unfiltered;
-                    return row.getCell(indexContext.getDefinition());
-                }
-            }
-            return null;
-        }
+        return cells.read(key.partitionKey(), key.clustering());
     }
 
     @Override
@@ -320,44 +223,187 @@ public class InvertedIndexSearcher extends IndexSearcher
         {
             // A LIKE or literal range restriction on the ordering column only scans the terms it can match;
             // otherwise the whole terms dictionary is scanned, and the ordered rows are post-filtered by the query.
+            int resumeRow = resumeRow(orderer);
             TermsIterator terms;
-            if (slice != null && (slice.getOp() == Expression.Op.PREFIX || slice.getOp() == Expression.Op.AUTOMATON))
+            if (orderer.resumeTerm != null)
+                terms = reader.resumeTerms(slice, orderer.resumeTerm, orderer.isAscending());
+            else if (slice != null && (slice.getOp() == Expression.Op.PREFIX || slice.getOp() == Expression.Op.AUTOMATON))
                 terms = reader.patternTerms(slice, orderer.isAscending());
             else if (slice != null && slice.isLiteralTermRange())
                 terms = reader.rangeTerms(slice, orderer.isAscending());
             else
                 terms = reader.allTerms(orderer.isAscending());
-            var iter = new RowIdWithTermsIterator(terms);
-            return toMetaSortedIterator(iter, queryContext);
+            return toMetaSortedIterator(terms == null ? null : new RowIdWithTermsIterator(terms, orderer, resumeRow), queryContext);
         }
-        if (docLengthsMeta == null)
+        return orderByBM25(sstable,
+                           primaryKeyMapFactory,
+                           indexContext,
+                           metadata,
+                           docLengthsMeta,
+                           docLengths,
+                           perColumnEventListener,
+                           queryContext,
+                           orderer,
+                           (term, listener) -> {
+                               ByteComparable encodedTerm = version.onDiskFormat().encodeForTrie(term, indexContext.getValidator());
+                               return reader.exactMatch(encodedTerm, listener, queryContext);
+                           },
+                           false);
+    }
+
+    @FunctionalInterface
+    public interface TermLookup
+    {
+        @Nullable
+        PostingList lookup(ByteBuffer term, QueryEventListener.TrieIndexEventListener listener) throws IOException;
+    }
+
+    public static CloseableIterator<PrimaryKeyWithSortKey> orderByBM25(SSTableReader sstable,
+                                                                       PrimaryKeyMap.Factory primaryKeyMapFactory,
+                                                                       IndexContext indexContext,
+                                                                       SegmentMetadata metadata,
+                                                                       @Nullable SegmentMetadata.ComponentMetadata docLengthsMeta,
+                                                                       @Nullable FileHandle docLengths,
+                                                                       QueryEventListener.TrieIndexEventListener perColumnEventListener,
+                                                                       QueryContext queryContext,
+                                                                       Orderer orderer,
+                                                                       TermLookup termLookup,
+                                                                       boolean earlyExitOnMiss) throws IOException
+    {
+        if (docLengthsMeta == null || docLengths == null)
         {
             throw new FeatureNeedsIndexRebuildException(String.format(QueryController.INDEX_VERSION_DOES_NOT_SUPPORT_BM25,
                                                                       indexContext.getIndexName()));
         }
 
-        // find documents that match each term
-        var queryTerms = orderer.getQueryTerms();
-        var postingLists = new HashMap<ByteBuffer, PostingList>();
+        List<ByteBuffer> queryTerms = orderer.getQueryTerms();
+        if (queryTerms.isEmpty() || orderer.minimumShouldMatch() > queryTerms.size())
+            return CloseableIterator.emptyIterator();
+
+        QueryEventListener.TrieIndexEventListener listener = MulticastQueryEventListeners.of(queryContext, perColumnEventListener);
+        Map<ByteBuffer, PostingList> postingLists = new LinkedHashMap<>(queryTerms.size() * 2);
+        try
+        {
+            // find documents that match each term
+            for (int i = 0; i < queryTerms.size(); i++)
+            {
+                ByteBuffer term = queryTerms.get(i);
+                PostingList postings = termLookup.lookup(term, listener);
+                if (earlyExitOnMiss && orderer.minimumShouldMatch() == queryTerms.size() && (postings == null || postings.isEmpty()))
+                {
+                    FileUtils.closeQuietly(postings);
+                    return CloseableIterator.emptyIterator();
+                }
+                postingLists.put(term, postings == null ? PostingList.EMPTY : postings);
+            }
+
+            return scoreOpenedBM25Postings(sstable,
+                                           primaryKeyMapFactory,
+                                           indexContext,
+                                           metadata,
+                                           docLengthsMeta,
+                                           docLengths,
+                                           queryContext,
+                                           orderer,
+                                           queryTerms,
+                                           postingLists);
+        }
+        finally
+        {
+            FileUtils.closeQuietly(postingLists.values());
+        }
+    }
+
+    /**
+     * Scores already-opened BM25 posting lists, closing them before returning.
+     */
+    public static CloseableIterator<PrimaryKeyWithSortKey> scoreOpenedBM25Postings(SSTableReader sstable,
+                                                                                   PrimaryKeyMap.Factory primaryKeyMapFactory,
+                                                                                   IndexContext indexContext,
+                                                                                   SegmentMetadata metadata,
+                                                                                   SegmentMetadata.ComponentMetadata docLengthsMeta,
+                                                                                   FileHandle docLengths,
+                                                                                   QueryContext queryContext,
+                                                                                   Orderer orderer,
+                                                                                   List<ByteBuffer> queryTerms,
+                                                                                   PostingList[] openedPostings) throws IOException
+    {
+        Map<ByteBuffer, PostingList> postingLists = new LinkedHashMap<>(openedPostings.length * 2);
+        try
+        {
+            for (int i = 0; i < openedPostings.length; i++)
+                postingLists.put(queryTerms.get(i), openedPostings[i]);
+            return scoreOpenedBM25Postings(sstable,
+                                           primaryKeyMapFactory,
+                                           indexContext,
+                                           metadata,
+                                           docLengthsMeta,
+                                           docLengths,
+                                           queryContext,
+                                           orderer,
+                                           queryTerms,
+                                           postingLists);
+        }
+        finally
+        {
+            for (int i = 0; i < openedPostings.length; i++)
+                FileUtils.closeQuietly(openedPostings[i]);
+        }
+    }
+
+    private static CloseableIterator<PrimaryKeyWithSortKey> scoreOpenedBM25Postings(SSTableReader sstable,
+                                                                                    PrimaryKeyMap.Factory primaryKeyMapFactory,
+                                                                                    IndexContext indexContext,
+                                                                                    SegmentMetadata metadata,
+                                                                                    SegmentMetadata.ComponentMetadata docLengthsMeta,
+                                                                                    FileHandle docLengths,
+                                                                                    QueryContext queryContext,
+                                                                                    Orderer orderer,
+                                                                                    List<ByteBuffer> queryTerms,
+                                                                                    Map<ByteBuffer, PostingList> postingLists) throws IOException
+    {
         DocLengthsReader docLengthsReader = null;
         PrimaryKeyMap pkm = null;
         CloseableIterator<PrimaryKeyWithSortKey> result = null;
         try
         {
-            for (ByteBuffer term : queryTerms)
-            {
-                ByteComparable encodedTerm = version.onDiskFormat().encodeForTrie(term, indexContext.getValidator());
-                QueryEventListener.TrieIndexEventListener listener =
-                    MulticastQueryEventListeners.of(queryContext, perColumnEventListener);
-                PostingList postings = reader.exactMatch(encodedTerm, listener, queryContext);
-                postingLists.put(term, postings == null ? PostingList.EMPTY : postings);
-            }
-            IntersectingPostingList merged = IntersectingPostingList.intersect(postingLists, queryContext);
-            docLengthsReader = new DocLengthsReader(docLengths, docLengthsMeta, version);
+            docLengthsReader = new DocLengthsReader(docLengths, docLengthsMeta, metadata.version);
             pkm = primaryKeyMapFactory.newPerSSTablePrimaryKeyMap();
             boolean isOldFormat = metadata.totalTermCount == INVALID_TOTAL_TERM_COUNT
                                   || orderer.bm25stats.hasOldFormatIndex();
-            Iterator<BM25Utils.DocTF> documents = getDocumentsIterator(merged, pkm, docLengthsReader, queryContext);
+            long rowIdOffset = metadata.segmentRowIdOffset;
+
+            Iterator<BM25Utils.DocTF> documents;
+            int termCount = postingLists.size();
+            if (orderer.minimumShouldMatch() > termCount)
+                return CloseableIterator.emptyIterator();
+            if (termCount == 1)
+            {
+                Map.Entry<ByteBuffer, PostingList> single = postingLists.entrySet().iterator().next();
+                documents = singleTermDocumentsIterator(single.getKey(), single.getValue(), pkm, rowIdOffset, docLengthsReader, queryContext);
+            }
+            else
+            {
+                Map<ByteBuffer, Integer> termSlots = new HashMap<>(termCount * 2);
+                PostingList[] orderedLists = new PostingList[termCount];
+                int slot = 0;
+                for (Map.Entry<ByteBuffer, PostingList> entry : postingLists.entrySet())
+                {
+                    termSlots.put(entry.getKey(), Integer.valueOf(slot));
+                    orderedLists[slot++] = entry.getValue();
+                }
+                if (orderer.minimumShouldMatch() < termCount)
+                {
+                    documents = unionDocumentsIterator(orderer.minimumShouldMatch(), termSlots, orderedLists, pkm,
+                                                       rowIdOffset, docLengthsReader, queryContext);
+                }
+                else
+                {
+                    IntersectingPostingList merged = IntersectingPostingList.intersect(postingLists, queryContext);
+                    documents = multiTermDocumentsIterator(merged, termSlots, orderedLists, pkm, rowIdOffset, docLengthsReader, queryContext);
+                }
+            }
+
             CloseableIterator<PrimaryKeyWithSortKey> scores = BM25Utils.computeScores(queryContext,
                                                                                       documents,
                                                                                       queryTerms,
@@ -374,19 +420,110 @@ public class InvertedIndexSearcher extends IndexSearcher
         finally
         {
             // the documents have been read
-            FileUtils.closeQuietly(postingLists.values());
             FileUtils.closeQuietly(docLengthsReader);
             if (result == null)
                 FileUtils.closeQuietly(pkm);
         }
     }
 
-    private Iterator<BM25Utils.DocTF> getDocumentsIterator(IntersectingPostingList merged,
-                                                           PrimaryKeyMap pkm,
-                                                           DocLengthsReader docLengthsReader,
-                                                           QueryContext queryContext)
+    private static Iterator<BM25Utils.DocTF> singleTermDocumentsIterator(ByteBuffer term,
+                                                                         PostingList postings,
+                                                                         PrimaryKeyMap pkm,
+                                                                         long segmentRowIdOffset,
+                                                                         DocLengthsReader docLengthsReader,
+                                                                         QueryContext queryContext)
     {
-        return new AbstractIterator<>()
+        return new AbstractIterator<BM25Utils.DocTF>()
+        {
+            @Override
+            protected BM25Utils.DocTF computeNext()
+            {
+                queryContext.checkpoint();
+                try
+                {
+                    int rowId = postings.nextPosting();
+                    if (rowId == PostingList.END_OF_STREAM)
+                        return endOfData();
+                    int freq = postings.frequency();
+                    int docLength = docLengthsReader.get(rowId);
+                    return new SingleTermDocTF(pkm, segmentRowIdOffset + rowId, docLength, term, freq);
+                }
+                catch (IOException e)
+                {
+                    throw new UncheckedIOException(e);
+                }
+            }
+        };
+    }
+
+    private static Iterator<BM25Utils.DocTF> unionDocumentsIterator(int minimum,
+                                                                    Map<ByteBuffer, Integer> termSlots,
+                                                                    PostingList[] lists,
+                                                                    PrimaryKeyMap pkm,
+                                                                    long segmentRowIdOffset,
+                                                                    DocLengthsReader docLengthsReader,
+                                                                    QueryContext queryContext) throws IOException
+    {
+        int[] rows = new int[lists.length];
+        for (int i = 0; i < lists.length; i++)
+            rows[i] = lists[i].nextPosting();
+
+        return new AbstractIterator<BM25Utils.DocTF>()
+        {
+            @Override
+            protected BM25Utils.DocTF computeNext()
+            {
+                try
+                {
+                    while (true)
+                    {
+                        queryContext.checkpoint();
+                        int rowId = PostingList.END_OF_STREAM;
+                        int matches = 0;
+                        for (int row : rows)
+                        {
+                            if (row < rowId)
+                            {
+                                rowId = row;
+                                matches = 1;
+                            }
+                            else if (row == rowId)
+                                matches++;
+                        }
+                        if (rowId == PostingList.END_OF_STREAM)
+                            return endOfData();
+
+                        int[] frequencies = matches >= minimum ? new int[lists.length] : null;
+                        for (int i = 0; i < lists.length; i++)
+                        {
+                            if (rows[i] != rowId)
+                                continue;
+                            if (frequencies != null)
+                                frequencies[i] = lists[i].frequency();
+                            rows[i] = lists[i].nextPosting();
+                        }
+                        if (frequencies != null)
+                            return new IndexedDocTF(pkm, segmentRowIdOffset + rowId, docLengthsReader.get(rowId), termSlots, frequencies);
+                    }
+                }
+                catch (IOException e)
+                {
+                    throw new UncheckedIOException(e);
+                }
+            }
+        };
+    }
+
+    private static Iterator<BM25Utils.DocTF> multiTermDocumentsIterator(IntersectingPostingList merged,
+                                                                        Map<ByteBuffer, Integer> termSlots,
+                                                                        PostingList[] orderedLists,
+                                                                        PrimaryKeyMap pkm,
+                                                                        long segmentRowIdOffset,
+                                                                        DocLengthsReader docLengthsReader,
+                                                                        QueryContext queryContext)
+    {
+        final int termCount = orderedLists.length;
+        return new AbstractIterator<BM25Utils.DocTF>()
         {
             @Override
             protected BM25Utils.DocTF computeNext()
@@ -399,10 +536,13 @@ public class InvertedIndexSearcher extends IndexSearcher
                         return endOfData();
                     // Reads from disk.
                     int docLength = docLengthsReader.get(rowId); // segment-local rowid
+                    int[] freqs = new int[termCount];
+                    for (int i = 0; i < termCount; i++)
+                        freqs[i] = orderedLists[i].frequency();
                     // We defer creating the primary key because it reads the token from disk, which is only needed
                     // for the top rows just before they are materialized from disk, so we wait until after scoring
                     // and sorting to read the token.
-                    return new LazyDocTF(pkm, segmentRowIdOffset + rowId, docLength, merged.frequencies());
+                    return new IndexedDocTF(pkm, segmentRowIdOffset + rowId, docLength, termSlots, freqs);
                 }
                 catch (IOException e)
                 {
@@ -412,45 +552,61 @@ public class InvertedIndexSearcher extends IndexSearcher
         };
     }
 
-    @Override
-    public CloseableIterator<PrimaryKeyWithSortKey> orderResultsBy(SSTableReader reader, QueryContext queryContext, List<PrimaryKey> keys, Orderer orderer, int limit) throws IOException
+    public static CloseableIterator<PrimaryKeyWithSortKey> orderResultsByBM25(SSTableReader sstable,
+                                                                              IndexContext indexContext,
+                                                                              SegmentMetadata metadata,
+                                                                              @Nullable SegmentMetadata.ComponentMetadata docLengthsMeta,
+                                                                              QueryContext queryContext,
+                                                                              List<PrimaryKey> keys,
+                                                                              Orderer orderer) throws IOException
     {
-        if (!orderer.isBM25())
-            return super.orderResultsBy(reader, queryContext, keys, orderer, limit);
-        
         if (docLengthsMeta == null)
         {
             throw new InvalidRequestException(String.format(QueryController.INDEX_VERSION_DOES_NOT_SUPPORT_BM25,
                                                             indexContext.getIndexName()));
         }
 
-        var queryTerms = orderer.getQueryTerms();
-        var analyzer = indexContext.getAnalyzerFactory().create();
+        List<ByteBuffer> queryTerms = orderer.getQueryTerms();
+        int minimum = orderer.minimumShouldMatch();
+        AbstractAnalyzer analyzer = indexContext.getAnalyzerFactory().create();
         Iterator<PrimaryKey> keysIterator = keys.iterator();
-        Iterator<BM25Utils.DocTF> documents = new AbstractIterator<>()
+        try (CellReader cells = sstable.cellReader(indexContext.getDefinition()))
         {
-            @Override
-            protected BM25Utils.DocTF computeNext()
+            Iterator<BM25Utils.DocTF> documents = new AbstractIterator<BM25Utils.DocTF>()
             {
-                while (keysIterator.hasNext())
+                @Override
+                protected BM25Utils.DocTF computeNext()
                 {
-                    PrimaryKey key = keysIterator.next();
-                    queryContext.checkpoint();
-                    Cell<?> cell = readColumn(sstable, key);
-                    BM25Utils.DocTF document = EagerDocTF.createFromDocument(key, cell, analyzer, queryTerms);
-                    if (document != null)
-                        return document;
+                    while (keysIterator.hasNext())
+                    {
+                        PrimaryKey key = keysIterator.next();
+                        queryContext.checkpoint();
+                        Cell<?> cell = readColumn(cells, key);
+                        BM25Utils.DocTF document = EagerDocTF.createFromDocument(key, cell, analyzer, queryTerms, minimum);
+                        if (document != null)
+                            return document;
+                    }
+                    return endOfData();
                 }
-                return endOfData();
-            }
-        };
-        return BM25Utils.computeScores(queryContext,
-                                       documents,
-                                       queryTerms,
-                                       orderer.bm25stats,
-                                       indexContext,
-                                       sstable.descriptor.id,
-                                       metadata.totalTermCount == INVALID_TOTAL_TERM_COUNT || orderer.bm25stats.hasOldFormatIndex());
+            };
+            // This reads all the documents.
+            return BM25Utils.computeScores(queryContext,
+                                           documents,
+                                           queryTerms,
+                                           orderer.bm25stats,
+                                           indexContext,
+                                           sstable.descriptor.id,
+                                           metadata.totalTermCount == INVALID_TOTAL_TERM_COUNT || orderer.bm25stats.hasOldFormatIndex(),
+                                           metadata.version.onOrAfter(Version.JA));
+        }
+    }
+
+    @Override
+    public CloseableIterator<PrimaryKeyWithSortKey> orderResultsBy(SSTableReader reader, QueryContext queryContext, List<PrimaryKey> keys, Orderer orderer, int limit) throws IOException
+    {
+        if (!orderer.isBM25())
+            return super.orderResultsBy(reader, queryContext, keys, orderer, limit);
+        return orderResultsByBM25(sstable, indexContext, metadata, docLengthsMeta, queryContext, keys, orderer);
     }
 
     @Override
@@ -468,17 +624,30 @@ public class InvertedIndexSearcher extends IndexSearcher
     }
 
     /**
-     * An iterator that iterates over a source
+     * An iterator over the row ids of the postings of each term of a source, with their term.
      */
-    private static class RowIdWithTermsIterator extends AbstractIterator<RowIdWithByteComparable>
+    public static class RowIdWithTermsIterator extends AbstractIterator<RowIdWithByteComparable>
     {
         private final TermsIterator source;
+        private final Orderer orderer;
+        private final int resumeRow;
         private PostingList currentPostingList = PostingList.EMPTY;
         private ByteComparable currentTerm = null;
 
-        RowIdWithTermsIterator(TermsIterator source)
+        public RowIdWithTermsIterator(TermsIterator source)
+        {
+            this(source, null, 0);
+        }
+
+        /**
+         * @param resumeRow the first row to return of the term that a page resumes from, zero for all its rows; if it
+         *                  isn't zero, the postings of that term must support skipping
+         */
+        public RowIdWithTermsIterator(TermsIterator source, @Nullable Orderer orderer, int resumeRow)
         {
             this.source = source;
+            this.orderer = orderer;
+            this.resumeRow = resumeRow;
         }
 
         @Override
@@ -498,6 +667,14 @@ public class InvertedIndexSearcher extends IndexSearcher
                     currentTerm = source.next();
                     FileUtils.closeQuietly(currentPostingList);
                     currentPostingList = source.postings();
+                    if (resumeRow > 0 && orderer.isResumeTerm(currentTerm))
+                    {
+                        int row = currentPostingList.advance(resumeRow);
+                        if (row != END_OF_STREAM)
+                            return new RowIdWithByteComparable(row, currentTerm);
+                        FileUtils.closeQuietly(currentPostingList);
+                        currentPostingList = PostingList.EMPTY;
+                    }
                 }
             }
             catch (IOException e)
@@ -516,25 +693,77 @@ public class InvertedIndexSearcher extends IndexSearcher
     /**
      * A {@link BM25Utils.DocTF} that is lazy in that it does not create the {@link PrimaryKey} until it is required.
      */
-    private static class LazyDocTF implements BM25Utils.DocTF
+    private static final class SingleTermDocTF implements BM25Utils.DocTF
     {
         private final PrimaryKeyMap pkm;
         private final long sstableRowId;
         private final int docLength;
-        private final Map<ByteBuffer, Integer> frequencies;
+        private final ByteBuffer term;
+        private final int frequency;
 
-        LazyDocTF(PrimaryKeyMap pkm, long sstableRowId, int docLength, Map<ByteBuffer, Integer> frequencies)
+        SingleTermDocTF(PrimaryKeyMap pkm, long sstableRowId, int docLength, ByteBuffer term, int frequency)
         {
             this.pkm = pkm;
             this.sstableRowId = sstableRowId;
             this.docLength = docLength;
+            this.term = term;
+            this.frequency = frequency;
+        }
+
+        @Override
+        public int getTermFrequency(ByteBuffer queryTerm)
+        {
+            return term.equals(queryTerm) ? frequency : 0;
+        }
+
+        @Override
+        public int termCount()
+        {
+            return docLength;
+        }
+
+        @Override
+        public PrimaryKeyWithSortKey primaryKey(IndexContext context, Memtable source, float score)
+        {
+            // Only sstables use this class, so this should never be called
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public PrimaryKeyWithSortKey primaryKey(IndexContext context, SSTableId<?> source, float score)
+        {
+            // We can eagerly get the token now, even though it might not technically be required until we know
+            // we have the best score. (Perhaps this should be lazy too?)
+            // BM25 scores are exact.
+            return new PrimaryKeyWithScore(context, source, pkm.primaryKeyFromRowId(sstableRowId), score, false);
+        }
+    }
+
+    /**
+     * A {@link SingleTermDocTF} for several terms.
+     */
+    private static final class IndexedDocTF implements BM25Utils.DocTF
+    {
+        private final PrimaryKeyMap pkm;
+        private final long sstableRowId;
+        private final int docLength;
+        private final Map<ByteBuffer, Integer> termSlots;
+        private final int[] frequencies;
+
+        IndexedDocTF(PrimaryKeyMap pkm, long sstableRowId, int docLength, Map<ByteBuffer, Integer> termSlots, int[] frequencies)
+        {
+            this.pkm = pkm;
+            this.sstableRowId = sstableRowId;
+            this.docLength = docLength;
+            this.termSlots = termSlots;
             this.frequencies = frequencies;
         }
 
         @Override
-        public int getTermFrequency(ByteBuffer term)
+        public int getTermFrequency(ByteBuffer queryTerm)
         {
-            return frequencies.getOrDefault(term, 0);
+            Integer slot = termSlots.get(queryTerm);
+            return slot == null ? 0 : frequencies[slot.intValue()];
         }
 
         @Override

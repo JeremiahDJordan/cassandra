@@ -108,9 +108,16 @@ public interface IndexComponents
     /**
      * Context of the group.
      *
-     * @return the context of the index this is a group of, or {@code null} if the group is a per-sstable group.
+     * @return the context of the index this is a group of, or {@code null} if the group is a per-sstable group. Only for
+     * the components of a {@link org.apache.cassandra.index.sai.StorageAttachedIndex}.
      */
     @Nullable IndexContext context();
+
+    /**
+     * @return what the components need to know of the index this is a group of, or {@code null} if the group is a
+     * per-sstable group.
+     */
+    @Nullable ComponentsContext componentsContext();
 
     /**
      * The build id of the components of this group.
@@ -140,7 +147,7 @@ public interface IndexComponents
      */
     default boolean isPerIndexGroup()
     {
-        return context() != null;
+        return componentsContext() != null;
     }
 
     /**
@@ -188,7 +195,7 @@ public interface IndexComponents
     default Set<IndexComponentType> expectedComponentsForVersion()
     {
         return isPerIndexGroup()
-               ? onDiskFormat().perIndexComponentTypes(context())
+               ? componentsContext().perIndexComponentTypes(version())
                : onDiskFormat().perSSTableComponentTypes(hasClustering());
     }
 

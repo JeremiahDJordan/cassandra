@@ -19,7 +19,6 @@
 package org.apache.cassandra.index.sai.utils;
 
 import java.nio.ByteBuffer;
-import java.util.Arrays;
 
 import io.github.jbellis.jvector.util.RamUsageEstimator;
 import org.apache.cassandra.db.memtable.Memtable;
@@ -37,6 +36,13 @@ import org.apache.cassandra.utils.bytecomparable.ByteSourceInverse;
 public class PrimaryKeyWithByteComparable extends PrimaryKeyWithSortKey
 {
     private final ByteComparable byteComparable;
+
+    /** A null sort value belongs to the reconciled row, with no source cell. */
+    public PrimaryKeyWithByteComparable(IndexContext context, PrimaryKey primaryKey)
+    {
+        super(context, primaryKey);
+        this.byteComparable = null;
+    }
 
     public PrimaryKeyWithByteComparable(IndexContext context, Memtable sourceTable, PrimaryKey primaryKey, ByteComparable byteComparable)
     {
@@ -57,7 +63,8 @@ public class PrimaryKeyWithByteComparable extends PrimaryKeyWithSortKey
     @Override
     public PrimaryKeyWithByteComparable forStaticRow()
     {
-        return new PrimaryKeyWithByteComparable(context, sourceTable, primaryKey.forStaticRow(), byteComparable);
+        return byteComparable == null ? new PrimaryKeyWithByteComparable(context, primaryKey.forStaticRow())
+                                      : new PrimaryKeyWithByteComparable(context, sourceTable, primaryKey.forStaticRow(), byteComparable);
     }
 
     @Override
@@ -65,17 +72,21 @@ public class PrimaryKeyWithByteComparable extends PrimaryKeyWithSortKey
     {
         if (context.isLiteral())
         {
-            ByteSource byteSource = byteComparable.asComparableBytes(TypeUtil.BYTE_COMPARABLE_VERSION);
+            ByteSource byteSource = TypeUtil.termBytes(byteComparable);
             byte[] indexedValue = ByteSourceInverse.readBytes(byteSource);
-            byte[] liveValue = ByteBufferUtil.getArray(value);
-            return Arrays.compare(indexedValue, liveValue) == 0;
+            return ByteBufferUtil.compare(indexedValue, context.sortKey(value)) == 0;
         }
         else
         {
-            var peekableBytes = ByteSource.peekable(byteComparable.asComparableBytes(TypeUtil.BYTE_COMPARABLE_VERSION));
+            var peekableBytes = ByteSource.peekable(TypeUtil.termBytes(byteComparable));
             var bytes = context.getValidator().fromComparableBytes(peekableBytes, TypeUtil.BYTE_COMPARABLE_VERSION);
             return value.compareTo(bytes) == 0;
         }
+    }
+
+    public ByteComparable term()
+    {
+        return byteComparable;
     }
 
     @Override
@@ -84,7 +95,10 @@ public class PrimaryKeyWithByteComparable extends PrimaryKeyWithSortKey
         if (!(o instanceof PrimaryKeyWithByteComparable))
             throw new IllegalArgumentException("Cannot compare PrimaryKeyWithByteComparable with " + o.getClass().getSimpleName());
 
-        return ByteComparable.compare(byteComparable, ((PrimaryKeyWithByteComparable) o).byteComparable, TypeUtil.BYTE_COMPARABLE_VERSION);
+        ByteComparable other = ((PrimaryKeyWithByteComparable) o).byteComparable;
+        if (byteComparable == null || other == null)
+            return Boolean.compare(byteComparable == null, other == null);
+        return ByteSource.compare(TypeUtil.termBytes(byteComparable), TypeUtil.termBytes(other));
     }
 
     @Override

@@ -23,6 +23,7 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.NavigableSet;
 import java.util.Set;
 import java.util.TreeSet;
@@ -203,7 +204,8 @@ public abstract class RestrictionSet implements Restrictions
                     {
                         bitmap |= maskHasContains;
                         ContainsRestriction contains = (ContainsRestriction) singleRestriction;
-                        numberOfContains += (contains.numberOfValues() + contains.numberOfKeys() + contains.numberOfEntries());
+                        numberOfContains += (contains.numberOfValues() + contains.numberOfKeys() + contains.numberOfEntries()
+                                             + contains.numberOfElementConditions());
                     }
 
                     if (hasMultiColumnRestrictions)
@@ -244,8 +246,13 @@ public abstract class RestrictionSet implements Restrictions
                                    ANNOptions annOptions,
                                    IndexHints indexHints) throws InvalidRequestException
         {
-            for (SingleRestriction restriction : restrictionsMap.values())
+            for (Map.Entry<ColumnMetadata, SingleRestriction> entry : restrictionsMap.entries())
+            {
+                SingleRestriction restriction = entry.getValue();
+                if (restriction instanceof MultiColumnBm25Restriction && !entry.getKey().equals(restriction.getFirstColumn()))
+                    continue;
                 rowFilter.addAllAsConjunction(b -> restriction.addToRowFilter(b, indexRegistry, options, annOptions, indexHints));
+            }
         }
 
         @Override
@@ -416,7 +423,7 @@ public abstract class RestrictionSet implements Restrictions
         {
             List<ColumnMetadata> columnDefs = restriction.getColumnDefs();
 
-            if (isDisjunction)
+            if (isDisjunction || separateRestriction(restriction))
             {
                 // If this restriction is part of a disjunction query then we don't want
                 // to merge the restrictions, we just add the new restriction
@@ -427,22 +434,43 @@ public abstract class RestrictionSet implements Restrictions
                 // ANDed together restrictions against the same columns should be merged.
                 Set<SingleRestriction> existingRestrictions = getRestrictions(newRestrictions, columnDefs);
 
-                // merge the new restriction into an existing one.  note that there is only ever a single
-                // restriction (per column), UNLESS one is ORDER BY BM25 and the other is MATCH.
-                for (var existing : existingRestrictions)
+                // merge the new restriction into an existing one. note that there is only ever a single
+                // restriction (per column), UNLESS they are ORDER BY, BM25, MATCH, an IN of matches,
+                // TOKEN_LIKE, TOKEN_REGEX or TOKEN_FUZZY.
+                SingleRestriction ordering = null;
+                for (SingleRestriction existing : existingRestrictions)
                 {
-                    // shouldMerge exists for the BM25/MATCH case
-                    if (existing.shouldMerge(restriction))
+                    // shouldMerge exists for the ORDER BY/BM25/MATCH/IN and token pattern cases
+                    if (separateRestriction(existing) || !existing.shouldMerge(restriction))
+                        continue;
+                    if (existing instanceof SingleColumnRestriction.OrderRestriction)
                     {
-                        var merged = existing.mergeWith(restriction);
-                        addRestrictionForColumns(merged.getColumnDefs(), merged, Set.of(existing));
-                        return;
+                        ordering = existing;
+                        continue;
                     }
+                    SingleRestriction merged = existing.mergeWith(restriction);
+                    addRestrictionForColumns(merged.getColumnDefs(), merged, Set.of(existing));
+                    return;
+                }
+                if (ordering != null)
+                {
+                    SingleRestriction merged = ordering.mergeWith(restriction);
+                    addRestrictionForColumns(merged.getColumnDefs(), merged, Set.of(ordering));
+                    return;
                 }
 
                 // no existing restrictions that we should merge the new one with, add a new one
                 addRestrictionForColumns(columnDefs, restriction, null);
             }
+        }
+
+        private static boolean separateRestriction(SingleRestriction restriction)
+        {
+            return restriction instanceof SingleColumnRestriction.NullRestriction
+                   || (restriction instanceof SingleColumnRestriction.AnalyzerMatchesRestriction
+                       && ((SingleColumnRestriction.AnalyzerMatchesRestriction) restriction).isNegated())
+                   || (restriction instanceof SingleColumnRestriction.LikeRestriction
+                       && ((SingleColumnRestriction.LikeRestriction) restriction).isNegated());
         }
 
         private void addRestrictionForColumns(List<ColumnMetadata> columnDefs,

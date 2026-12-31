@@ -31,16 +31,22 @@ import com.google.common.collect.Iterables;
 import com.google.common.collect.ListMultimap;
 
 import org.apache.cassandra.cql3.Operator;
+import org.apache.cassandra.cql3.restrictions.SingleColumnRestriction;
+import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.TypeSizes;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.marshal.ByteBufferAccessor;
+import org.apache.cassandra.db.rows.Row;
+import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.analyzer.AbstractAnalyzer;
+import org.apache.cassandra.index.sai.analyzer.PhraseQuery;
 import org.apache.cassandra.index.sai.utils.TreeFormatter;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.serializers.ListSerializer;
+import org.apache.cassandra.utils.Pair;
 
 public class Operation
 {
@@ -85,6 +91,57 @@ public class Operation
             IndexContext indexContext = controller.getContext(e);
             List<Expression> perColumn = analyzed.get(e.column());
 
+            if (e.operator().isNullPredicate())
+            {
+                perColumn.add(new Expression(indexContext).add(e.operator(), e.getIndexValue()));
+                continue;
+            }
+            Operator termOperator = e.operator().termOperator();
+            if ((termOperator == Operator.ORDER_BY_ASC || termOperator == Operator.ORDER_BY_DESC)
+                && e.getIndexValue().hasRemaining())
+                continue;
+
+            // filtered as it is (see FilterTree), without the CompositeType terms of an entries index, with the
+            // analyzer of the = it negates for a != that no index serves, or with the function of a place
+            if ((e instanceof RowFilter.MapComparisonExpression && !controller.isIndexScanned(indexContext))
+                || e.operator().withoutNegation() == Operator.GEO
+                || (e.operator() == Operator.NEQ && e.analyzer() != null))
+            {
+                perColumn.add(Expression.unindexed(indexContext, e));
+                continue;
+            }
+
+            if (e.operator().isAnalyzerMatch() && PhraseQuery.isPhrase(indexContext, e.getIndexValue()))
+            {
+                PhraseQuery phrase = e.analyzer() instanceof PhraseQuery
+                                     ? (PhraseQuery) e.analyzer() : new PhraseQuery(indexContext, e.getIndexValue());
+                perColumn.add(Expression.phrase(indexContext, phrase, e.operator()));
+                columnIsMultiExpression.put(e.column(), true);
+                continue;
+            }
+
+            if (e.operator().isNormalized())
+            {
+                Expression previous = perColumn.isEmpty() ? null : Iterables.getLast(perColumn);
+                if (op != OperationType.AND || previous == null || !previous.context.equals(indexContext)
+                    || (!e.isOrderingExpression() && !previous.isLiteralTermRange()))
+                {
+                    previous = new Expression(indexContext);
+                    perColumn.add(previous);
+                }
+                previous.add(e.operator().termOperator(), e.analyzer().queriedTokens().get(0));
+                continue;
+            }
+
+            // The row filter has already prepared these patterns. Never tokenize them, nor the edit limit of a fuzzy term.
+            if (e.operator().isTokenPattern() || e.operator() == Operator.FUZZY || e.operator() == Operator.REGEX || e.operator().isNegatedPattern())
+            {
+                Expression pattern = patternExpression(indexContext, e);
+                perColumn.add(e.operator().isNegatedPattern() ? Expression.notMatching(pattern) : pattern);
+                columnIsMultiExpression.put(e.column(), Boolean.TRUE);
+                continue;
+            }
+
             AbstractAnalyzer.AnalyzerFactory analyzerFactory = indexContext.getQueryAnalyzerFactory();
             AbstractAnalyzer analyzer = analyzerFactory.create();
             try
@@ -98,7 +155,9 @@ public class Operation
                 // if there is no EQ operations and NOT_EQ is met or a single NOT_EQ expression present,
                 // in such case we know exactly that there would be no more EQ/RANGE expressions for given column
                 // since NOT_EQ has the lowest priority.
-                boolean isMultiExpression = columnIsMultiExpression.getOrDefault(e.column(), Boolean.FALSE);
+                // A slice on a map entry is always a range of its own, whose other bound is that of its key.
+                boolean isMapSlice = e instanceof RowFilter.MapComparisonExpression && e.operator().isSlice();
+                boolean isMultiExpression = !isMapSlice && columnIsMultiExpression.getOrDefault(e.column(), Boolean.FALSE);
                 switch (e.operator())
                 {
                     // case BM25: leave it at the default of `false`
@@ -120,6 +179,19 @@ public class Operation
                     case LIKE_CONTAINS:
                     case LIKE_MATCHES:
                     case ANALYZER_MATCHES:
+                    case NOT_ANALYZER_MATCHES:
+                    // Each condition on the elements of a collection can hold for a different one, so two bounds are
+                    // never combined into a range.
+                    case CONTAINS_LIKE:
+                    case CONTAINS_KEY_LIKE:
+                    case CONTAINS_LT:
+                    case CONTAINS_LTE:
+                    case CONTAINS_GT:
+                    case CONTAINS_GTE:
+                    case CONTAINS_KEY_LT:
+                    case CONTAINS_KEY_LTE:
+                    case CONTAINS_KEY_GT:
+                    case CONTAINS_KEY_GTE:
                         isMultiExpression = true;
                         break;
                     case NEQ:
@@ -128,13 +200,35 @@ public class Operation
                         isMultiExpression = isMultiExpression || perColumn.isEmpty();
                         break;
                 }
-                columnIsMultiExpression.put(e.column(), isMultiExpression);
+                if (isMultiExpression)
+                    columnIsMultiExpression.put(e.column(), Boolean.TRUE);
 
                 if (isMultiExpression)
                 {
                     if (!analyzer.hasNext())
                     {
-                        perColumn.add(new Expression(indexContext).add(e.operator(), ByteBuffer.allocate(0)));
+                        perColumn.add(Expression.withoutTerms(indexContext, e.operator()));
+                    }
+                    else if (e.operator() == Operator.NOT_CONTAINS || e.operator() == Operator.NOT_CONTAINS_KEY
+                             || e.operator() == Operator.NOT_ANALYZER_MATCHES)
+                    {
+                        // The negation of a value of several terms is one expression holding all of them, not one
+                        // per term: those would be ANDed, excluding the rows holding any of the terms
+                        List<ByteBuffer> terms = remainingTerms(analyzer);
+                        Expression negation = new Expression(indexContext).add(e.operator(), terms.get(0));
+                        perColumn.add(terms.size() == 1 ? negation : negation.addAllTerms(terms));
+                    }
+                    else if (e.operator() == Operator.CONTAINS || e.operator() == Operator.CONTAINS_KEY)
+                    {
+                        // One expression per term, so that the index intersects the rows of the terms (in a
+                        // disjunction too, see buildExpression), but each of them accepts only an element holding all
+                        // the terms: the rows holding the terms in different elements don't hold the value
+                        List<ByteBuffer> terms = remainingTerms(analyzer);
+                        for (ByteBuffer term : terms)
+                        {
+                            Expression expression = new Expression(indexContext).add(e.operator(), term);
+                            perColumn.add(terms.size() == 1 ? expression : expression.addAllTerms(terms));
+                        }
                     }
                     else
                     {
@@ -168,6 +262,7 @@ public class Operation
                     // index and the second one applied as a filter.
                     if (perColumn.size() == 0
                         || op != OperationType.AND
+                        || Iterables.getLast(perColumn).getOp().isNullPredicate()
                         || e instanceof RowFilter.MapComparisonExpression
                         || !Iterables.getLast(perColumn).context.equals(indexContext))
                     {
@@ -225,9 +320,52 @@ public class Operation
         return analyzed;
     }
 
+    /**
+     * Returns the expression of the pattern of the given restriction, without the negation if it has one.
+     */
+    private static Expression patternExpression(IndexContext indexContext, RowFilter.Expression e)
+    {
+        // The row filter has already normalized the pattern. Never tokenize it, nor the edit limit of a fuzzy term.
+        ByteBuffer pattern = e.analyzer() == null ? e.getIndexValue() : e.analyzer().queriedTokens().get(0);
+        Operator operator = e.operator().withoutNegation();
+        if (operator != Operator.TOKEN_LIKE)
+            return new Expression(indexContext).add(operator, pattern);
+
+        Pair<Operator, ByteBuffer> specific = SingleColumnRestriction.LikeRestriction.toIndexedPattern(pattern);
+        return new Expression(indexContext).add(specific.left, specific.right);
+    }
+
+    /**
+     * Returns the single token a non-tokenizing analyzer makes of a literal, {@code null} if none.
+     */
+    static ByteBuffer analyzeLiteral(AbstractAnalyzer.AnalyzerFactory analyzerFactory, ByteBuffer literal)
+    {
+        AbstractAnalyzer analyzer = analyzerFactory.create();
+        try
+        {
+            analyzer.reset(literal);
+            return analyzer.hasNext() ? analyzer.next() : null;
+        }
+        finally
+        {
+            analyzer.end();
+        }
+    }
+
+    private static List<ByteBuffer> remainingTerms(AbstractAnalyzer analyzer)
+    {
+        List<ByteBuffer> terms = new ArrayList<>();
+        do
+        {
+            terms.add(analyzer.next().duplicate());
+        }
+        while (analyzer.hasNext());
+        return terms;
+    }
+
     private static int getPriority(org.apache.cassandra.cql3.Operator op)
     {
-        switch (op)
+        switch (op.termOperator())
         {
             case EQ:
                 return 7;
@@ -240,6 +378,18 @@ public class Operation
             case LIKE_SUFFIX:
             case LIKE_CONTAINS:
             case LIKE_MATCHES:
+            case CONTAINS_LIKE:
+            case CONTAINS_KEY_LIKE:
+            case CONTAINS_LT:
+            case CONTAINS_LTE:
+            case CONTAINS_GT:
+            case CONTAINS_GTE:
+            case CONTAINS_KEY_LT:
+            case CONTAINS_KEY_LTE:
+            case CONTAINS_KEY_GT:
+            case CONTAINS_KEY_GTE:
+            case REGEX:
+            case FUZZY:
                 return 5;
 
             case GTE:
@@ -259,6 +409,18 @@ public class Operation
 
             default:
                 return 0;
+        }
+    }
+
+    /**
+     * An IN on a partition key column under OR, or the equality to one of its elements. It compares whole values, so an
+     * index with an analyzer doesn't serve it (see {@code StorageAttachedIndex#supportsExpression}).
+     */
+    public static class WholeKeyExpression extends RowFilter.SimpleExpression
+    {
+        private WholeKeyExpression(ColumnMetadata column, Operator operator, ByteBuffer value)
+        {
+            super(column, operator, value, null, null);
         }
     }
 
@@ -291,23 +453,57 @@ public class Operation
          */
         abstract void analyze(QueryController controller);
 
-        abstract FilterTree filterTree();
+        /**
+         * @param controller the controller of the query
+         */
+        abstract FilterTree filterTree(QueryController controller);
 
         abstract Plan.KeysIteration plan(QueryController controller);
 
-        static Node buildTree(QueryController controller, List<RowFilter.Expression> expressions, List<RowFilter.FilterElement> children, boolean isDisjunction)
+        /**
+         * Whether the plan searches the indexes of this node, by the rules the coordinator validates the query with
+         * (see {@code StorageAttachedIndexQueryPlan#searchesIndexes}): a conjunction with an index scanned expression,
+         * or a disjunction where every expression is index scanned and every nested operation uses the indexes.
+         */
+        boolean usesIndexes(QueryController controller)
         {
-            OperatorNode node = isDisjunction ? new OrNode() : new AndNode();
-            for (RowFilter.Expression expression : expressions)
-                node.add(buildExpression(controller, expression, isDisjunction));
-            for (RowFilter.FilterElement child : children)
-                node.add(buildTree(controller, child));
-            return node;
+            if (expressionMap != null)
+            {
+                for (Expression expression : expressionMap.values())
+                    if (controller.isIndexScanned(expression))
+                        return true;
+            }
+            for (Node child : children())
+                if (child.canFilter() && child.usesIndexes(controller))
+                    return true;
+            return false;
         }
 
         static Node buildTree(QueryController controller, RowFilter.FilterElement filterOperation)
         {
-            return buildTree(controller, filterOperation.expressions(), filterOperation.children(), filterOperation.isDisjunction());
+            return buildTree(controller, filterOperation, false);
+        }
+
+        private static Node buildTree(QueryController controller, RowFilter.FilterElement filterOperation, boolean isUnderOr)
+        {
+            boolean isDisjunction = filterOperation.isDisjunction();
+            isUnderOr |= isDisjunction;
+            OperatorNode node = isDisjunction ? new OrNode() : new AndNode();
+            for (RowFilter.Expression expression : filterOperation.expressions())
+                node.add(buildExpression(controller, comparingWholeKeys(expression, isUnderOr), isDisjunction));
+            for (RowFilter.FilterElement child : filterOperation.children())
+                node.add(buildTree(controller, child, isUnderOr));
+            return node;
+        }
+
+        /**
+         * Returns the given expression, as a {@link WholeKeyExpression} if it's an IN on a partition key column under OR.
+         */
+        static RowFilter.Expression comparingWholeKeys(RowFilter.Expression expression, boolean isUnderOr)
+        {
+            return isUnderOr && expression.operator() == Operator.IN && expression.column().isPartitionKey()
+                   ? new WholeKeyExpression(expression.column(), Operator.IN, expression.getIndexValue())
+                   : expression;
         }
 
         static Node buildExpression(QueryController controller, RowFilter.Expression expression, boolean isDisjunction)
@@ -319,14 +515,11 @@ public class Operation
                 int offset = ListSerializer.sizeOfCollectionSize();
                 for (int index = 0; index < size; index++)
                 {
-                    node.add(new ExpressionNode(new RowFilter.SimpleExpression(expression.column(),
-                                                                               Operator.EQ,
-                                                                               ListSerializer.readValue(expression.getIndexValue(),
-                                                                                                        ByteBufferAccessor.instance,
-                                                                                                        offset),
-                                                                               expression.analyzer(),
-                                                                               expression.annOptions())));
-                    offset += TypeSizes.INT_SIZE + ByteBufferAccessor.instance.getInt(expression.getIndexValue(), offset);
+                    // a null element (which a coordinator of another version can send) matches nothing
+                    int length = ByteBufferAccessor.instance.getInt(expression.getIndexValue(), offset);
+                    if (length >= 0)
+                        node.add(new ExpressionNode(inElement(expression, offset)));
+                    offset += TypeSizes.INT_SIZE + Math.max(0, length);
                 }
                 if (node.children().size() == 1)
                     return node.children().get(0);
@@ -335,17 +528,52 @@ public class Operation
                 return node;
             }
             else if (isDisjunction && (expression.operator() == Operator.ANALYZER_MATCHES ||
-                                       expression.operator() == Operator.EQ && controller.getContext(expression).isAnalyzed()))
+                                       (expression.operator() == Operator.EQ ||
+                                        expression.operator() == Operator.CONTAINS ||
+                                        expression.operator() == Operator.CONTAINS_KEY) && controller.getContext(expression).isAnalyzed()))
             {
                 // In case of having a tokenizing query_analyzer (such as NGram) with OR, we need to split the
-                // expression into multiple expressions and intersect them.
+                // expression into multiple expressions and intersect them (for CONTAINS, see analyzeGroup).
                 // The additional node in case of no tokenization will be taken care of in Plan.Factory#intersection()
                 OperatorNode node = new AndNode();
                 node.add(new ExpressionNode(expression));
                 return node;
             }
+            else if (expression.isCustom())
+                return new KeyFilterNode((RowFilter.CustomExpression) expression);
             else
                 return new ExpressionNode(expression);
+        }
+
+        /**
+         * Returns the equality to the first element of an IN restriction, which is searched like those to its other
+         * elements (see {@link #buildExpression}), or {@code null} if it has no element, as it then matches nothing.
+         */
+        static RowFilter.Expression firstInElement(RowFilter.Expression expression)
+        {
+            int size = ListSerializer.readCollectionSize(expression.getIndexValue(), ByteBufferAccessor.instance);
+            int offset = ListSerializer.sizeOfCollectionSize();
+            for (int index = 0; index < size; index++)
+            {
+                int length = ByteBufferAccessor.instance.getInt(expression.getIndexValue(), offset);
+                if (length >= 0)
+                    return inElement(expression, offset);
+                offset += TypeSizes.INT_SIZE;
+            }
+            return null;
+        }
+
+        private static RowFilter.Expression inElement(RowFilter.Expression expression, int offset)
+        {
+            ByteBuffer value = ListSerializer.readValue(expression.getIndexValue(), ByteBufferAccessor.instance, offset);
+            if (expression instanceof WholeKeyExpression)
+                return new WholeKeyExpression(expression.column(), Operator.EQ, value);
+
+            return new RowFilter.SimpleExpression(expression.column(),
+                                                  Operator.EQ,
+                                                  value,
+                                                  expression.analyzer(),
+                                                  expression.annOptions());
         }
 
         Node analyzeTree(QueryController controller)
@@ -358,7 +586,7 @@ public class Operation
         FilterTree buildFilter(QueryController controller)
         {
             analyze(controller);
-            return filterTree();
+            return filterTree(controller);
         }
 
         /**
@@ -407,13 +635,13 @@ public class Operation
         }
 
         @Override
-        FilterTree filterTree()
+        FilterTree filterTree(QueryController controller)
         {
             assert expressionMap != null;
-            var tree = new FilterTree(operationType(), expressionMap);
+            FilterTree tree = new FilterTree(operationType(), expressionMap, controller.command().nowInSec());
             for (Node child : children())
                 if (child.canFilter())
-                    tree.addChild(child.filterTree());
+                    tree.addChild(child.filterTree(controller));
             return tree;
         }
 
@@ -466,6 +694,33 @@ public class Operation
         }
 
         @Override
+        boolean usesIndexes(QueryController controller)
+        {
+            if (!canFilter())
+                return false;
+            if (expressionMap != null)
+            {
+                for (Expression expression : expressionMap.values())
+                    if (!controller.isIndexScanned(expression))
+                        return false;
+            }
+            for (Node child : children())
+                if (child.canFilter() && !child.usesIndexes(controller))
+                    return false;
+            return true;
+        }
+
+        @Override
+        Plan.KeysIteration plan(QueryController controller)
+        {
+            // the rows come from the other indexes of the query, and are filtered (without searching the indexes of
+            // this disjunction, whose expressions the coordinator doesn't validate for an index search)
+            if (!usesIndexes(controller))
+                return controller.planFactory.everything;
+            return super.plan(controller);
+        }
+
+        @Override
         public String toString()
         {
             return "OrNode";
@@ -483,10 +738,10 @@ public class Operation
         }
 
         @Override
-        FilterTree filterTree()
+        FilterTree filterTree(QueryController controller)
         {
             assert expressionMap != null;
-            return new FilterTree(OperationType.AND, expressionMap);
+            return new FilterTree(OperationType.AND, expressionMap, controller.command().nowInSec());
         }
 
         public ExpressionNode(RowFilter.Expression expression)
@@ -516,10 +771,17 @@ public class Operation
         }
     }
 
-    public static class EmptyNode extends Node
+    /**
+     * The custom expression of another index, see {@link KeyFilter}.
+     */
+    static class KeyFilterNode extends Node
     {
-        // A FilterTree that filters out all rows
-        private static final FilterTree EMPTY_TREE = new FilterTree(OperationType.OR, ArrayListMultimap.create());
+        private final RowFilter.CustomExpression expression;
+
+        KeyFilterNode(RowFilter.CustomExpression expression)
+        {
+            this.expression = expression;
+        }
 
         @Override
         boolean canFilter()
@@ -533,9 +795,64 @@ public class Operation
         }
 
         @Override
-        FilterTree filterTree()
+        FilterTree filterTree(QueryController controller)
+        {
+            return new FilterTree(OperationType.AND, ArrayListMultimap.create(), controller.command().nowInSec())
+            {
+                @Override
+                boolean isSatisfiedBy(DecoratedKey key, Unfiltered currentCluster, Row staticRow, boolean staticRowOnly)
+                {
+                    return currentCluster != null && currentCluster.isRow() && !staticRowOnly &&
+                           expression.isSatisfiedBy(controller.metadata(), key, (Row) currentCluster, controller.command().nowInSec());
+                }
+            };
+        }
+
+        @Override
+        boolean usesIndexes(QueryController controller)
+        {
+            return true;
+        }
+
+        @Override
+        Plan.KeysIteration plan(QueryController controller)
+        {
+            return controller.buildKeyFilterPlan(expression);
+        }
+
+        @Override
+        public String toString()
+        {
+            return "KeyFilterNode{expression=" + expression + '}';
+        }
+    }
+
+    public static class EmptyNode extends Node
+    {
+        // A FilterTree that filters out all rows
+        private static final FilterTree EMPTY_TREE = new FilterTree(OperationType.OR, ArrayListMultimap.create(), 0);
+
+        @Override
+        boolean canFilter()
+        {
+            return true;
+        }
+
+        @Override
+        void analyze(QueryController controller)
+        {
+        }
+
+        @Override
+        FilterTree filterTree(QueryController controller)
         {
             return EMPTY_TREE;
+        }
+
+        @Override
+        boolean usesIndexes(QueryController controller)
+        {
+            return true;
         }
 
         @Override

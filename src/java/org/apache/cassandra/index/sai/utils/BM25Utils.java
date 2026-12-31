@@ -33,14 +33,15 @@ import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.analyzer.AbstractAnalyzer;
+import org.apache.cassandra.index.sai.disk.v10.postings.V10Bm25Impacts;
 import org.apache.cassandra.io.sstable.SSTableId;
 import org.apache.cassandra.utils.AbstractIterator;
 import org.apache.cassandra.utils.CloseableIterator;
 
 public class BM25Utils
 {
-    private static final float K1 = 1.2f;  // BM25 term frequency saturation parameter
-    private static final float B = 0.75f;  // BM25 length normalization parameter
+    public static final float K1 = 1.2f;  // BM25 term frequency saturation parameter
+    public static final float B = 0.75f;  // BM25 length normalization parameter
 
     /**
      * Term frequencies within a single document.  All instances of a term are counted. Allows us to optimize for
@@ -96,7 +97,8 @@ public class BM25Utils
         public static DocTF createFromDocument(PrimaryKey pk,
                                                Cell<?> cell,
                                                AbstractAnalyzer docAnalyzer,
-                                               Collection<ByteBuffer> queryTerms)
+                                               Collection<ByteBuffer> queryTerms,
+                                               int minimumShouldMatch)
         {
             if (cell == null)
                 return null;
@@ -119,8 +121,7 @@ public class BM25Utils
                 docAnalyzer.end();
             }
 
-            // Every query term must be present in the document
-            if (queryTerms.size() > frequencies.size())
+            if (frequencies.size() < minimumShouldMatch)
                 return null;
 
             return new EagerDocTF(pk, count, frequencies);
@@ -135,6 +136,18 @@ public class BM25Utils
                                                                          Object source,
                                                                          boolean isOldFormat)
     {
+        return computeScores(queryContext, docIterator, queryTerms, docStats, indexContext, source, isOldFormat, false);
+    }
+
+    public static CloseableIterator<PrimaryKeyWithSortKey> computeScores(QueryContext queryContext,
+                                                                         Iterator<DocTF> docIterator,
+                                                                         List<ByteBuffer> queryTerms,
+                                                                         DocBm25Stats docStats,
+                                                                         IndexContext indexContext,
+                                                                         Object source,
+                                                                         boolean isOldFormat,
+                                                                         boolean quantizeDocLength)
+    {
         assert source instanceof Memtable || source instanceof SSTableId : "Invalid source " + source.getClass();
 
         // data structures for document stats and frequencies
@@ -144,10 +157,10 @@ public class BM25Utils
         // Compute TF within each document
         while (docIterator.hasNext())
         {
-            var tf = docIterator.next();
+            DocTF tf = docIterator.next();
             documents.add(tf);
             if (isOldFormat)
-                totalTermCount += tf.termCount();
+                totalTermCount += quantizeDocLength ? V10Bm25Impacts.quantizeDocLength(tf.termCount()) : tf.termCount();
         }
 
         // An index format before {@link Version#ED} doesn't store the total term count
@@ -161,9 +174,9 @@ public class BM25Utils
 
         // Calculate BM25 scores.
         // Uses a NodeQueue that avoids allocating an object for each document.
-        var nodeQueue = new NodeQueue(new BoundedLongHeap(documents.size()), NodeQueue.Order.MAX_HEAP);
+        NodeQueue nodeQueue = new NodeQueue(new BoundedLongHeap(documents.size()), NodeQueue.Order.MAX_HEAP);
         // Create an anonymous NodeScoreIterator that holds the logic for computing BM25
-        var iter = new NodeQueue.NodeScoreIterator() {
+        NodeQueue.NodeScoreIterator iter = new NodeQueue.NodeScoreIterator() {
             int current = 0;
 
             @Override
@@ -182,7 +195,7 @@ public class BM25Utils
                 // Compute BM25 for the current document
                 return scoreDoc(documents.get(current),
                                 docStats.getFrequencies(), docStats.getDocCount(), avgDocLength,
-                                queryTerms);
+                                queryTerms, quantizeDocLength);
             }
         };
         // pushMany is an O(n) operation where n is the final size of the queue. Iterative calls to push is O(n log n).
@@ -191,21 +204,37 @@ public class BM25Utils
         return new NodeQueueDocTFIterator(nodeQueue, documents, indexContext, source);
     }
 
-    private static float scoreDoc(DocTF doc, Map<ByteBuffer, Long> frequencies, long docCount, double avgDocLength, List<ByteBuffer> queryTerms)
+    public static double idf(long docCount, long df)
     {
+        // we shouldn't have more hits for a term than we counted total documents
+        assert df <= docCount : String.format("df=%d, totalDocs=%d", df, docCount);
+        return Math.log(1 + (docCount - df + 0.5) / (df + 0.5));
+    }
+
+    public static double termScore(int tf, int docLength, double avgDocLength, double idf)
+    {
+        double normalizedTf = tf / (tf + K1 * (1 - B + B * docLength / avgDocLength));
+        return normalizedTf * idf;
+    }
+
+    public static float scoreDoc(DocTF doc,
+                                 Map<ByteBuffer, Long> frequencies,
+                                 long docCount,
+                                 double avgDocLength,
+                                 List<ByteBuffer> queryTerms,
+                                 boolean quantizeDocLength)
+    {
+        int docLength = quantizeDocLength ? V10Bm25Impacts.quantizeDocLength(doc.termCount()) : doc.termCount();
         double score = 0.0;
-        for (var queryTerm : queryTerms)
+        for (int i = 0; i < queryTerms.size(); i++)
         {
+            ByteBuffer queryTerm = queryTerms.get(i);
             int tf = doc.getTermFrequency(queryTerm);
             Long df = frequencies.get(queryTerm);
-            // we shouldn't have more hits for a term than we counted total documents
-            assert df <= docCount : String.format("df=%d, totalDocs=%d", df, docCount);
-
-            double normalizedTf = tf / (tf + K1 * (1 - B + B * doc.termCount() / avgDocLength));
-            double idf = Math.log(1 + (docCount - df + 0.5) / (df + 0.5));
-            double deltaScore = normalizedTf * idf;
+            double idf = idf(docCount, df);
+            double deltaScore = termScore(tf, docLength, avgDocLength, idf);
             assert deltaScore >= 0 : String.format("BM25 score for tf=%d, df=%d, tc=%d, totalDocs=%d is %f",
-                                                   tf, df, doc.termCount(), docCount, deltaScore);
+                                                   tf, df, docLength, docCount, deltaScore);
             score += deltaScore;
         }
         return (float) score;

@@ -29,10 +29,10 @@ import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.cache.ChunkCache;
 import org.apache.cassandra.config.Config;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.Directories;
 import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.index.sai.disk.format.IndexComponent;
-import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
 import org.apache.cassandra.io.sstable.Component;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.util.File;
@@ -45,6 +45,7 @@ import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.INativeLibrary;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.CUSTOM_STORAGE_PROVIDER;
+import static org.apache.cassandra.config.CassandraRelevantProperties.JSON_INDEX_MAPPED;
 
 /**
  * The storage provider is used to support directory creation and remote/local conversion for remote storage.
@@ -201,6 +202,26 @@ public interface StorageProvider
      */
     FileHandle.Builder indexBuildTimeFileHandleBuilderFor(IndexComponent.ForRead component);
 
+    /**
+     * How much of a file is read at once when chunks are loaded into the chunk cache before they are needed. Such a
+     * read doesn't cross a multiple of this size.
+     *
+     * @return a power of 2
+     */
+    default int prefetchSize()
+    {
+        return 512 << 10;
+    }
+
+    /**
+     * @param threads that load chunks before they are needed, for all requests
+     * @return how many of these loads can run at the same time for one request
+     */
+    default int prefetchesPerRequest(int threads)
+    {
+        return Math.max(1, threads / 2);
+    }
+
     class DefaultProvider implements StorageProvider
     {
         @Override
@@ -287,11 +308,30 @@ public interface StorageProvider
             //     make it slower; no way to get cardinality at this point in the code
             //     (and we already have shortcut code for the common 1:1 vector case)
             //     so we leave it alone here
-            if (component.componentType() == IndexComponentType.TERMS_DATA
-                || component.componentType() == IndexComponentType.VECTOR
-                || component.componentType() == IndexComponentType.PRIMARY_KEY_TRIE)
+            // JSON_TEXT_*: lists of words are read piece after piece, with waits that reading ahead saves
+            // The files of a JSON index can also be read through the chunk cache.
+            switch (component.componentType())
             {
-                builder = builder.adviseRandom();
+                case TERMS_DATA:
+                case VECTOR:
+                case PRIMARY_KEY_TRIE:
+                    builder = builder.adviseRandom();
+                    break;
+                case JSON_KEYS:
+                case JSON_ROWS:
+                case JSON_RANKS:
+                case JSON_ROW_KEYS:
+                case JSON_META:
+                    if (!JSON_INDEX_MAPPED.getBoolean())
+                        return builder.withChunkCache(ChunkCache.instance);
+                    builder = builder.adviseRandom();
+                    break;
+                case JSON_TEXT_ROWS:
+                case JSON_TEXT_POSITIONS:
+                case JSON_TEXT_WORDS:
+                case JSON_TEXT_LENGTHS:
+                case JSON_TEXT_STARTS:
+                    return builder.mmapped(DatabaseDescriptor.getIndexAccessMode()).withChunkCache(ChunkCache.instance);
             }
             return builder.mmapped(true);
         }

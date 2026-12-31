@@ -17,7 +17,6 @@
  */
 package org.apache.cassandra.db;
 
-import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
 import org.slf4j.Logger;
@@ -34,14 +33,7 @@ import org.apache.cassandra.net.DseCompat;
 import org.apache.cassandra.net.IVerbHandler;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessagingService;
-import org.apache.cassandra.schema.TableMetadata;
-import org.apache.cassandra.sensors.RequestTracker;
 import org.apache.cassandra.service.StorageService;
-import org.apache.cassandra.sensors.Context;
-import org.apache.cassandra.sensors.RequestSensors;
-import org.apache.cassandra.sensors.SensorsCustomParams;
-import org.apache.cassandra.sensors.SensorsFactory;
-import org.apache.cassandra.sensors.Type;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.utils.Clock;
 import org.apache.cassandra.utils.NoSpamLogger;
@@ -58,22 +50,7 @@ public class ReadCommandVerbHandler implements IVerbHandler<ReadCommand>
 
     public void doVerb(Message<ReadCommand> message)
     {
-        TableMetadata metadata = message.payload.metadata();
-        if (metadata.isVirtual())
-        {
-            if (StorageService.instance.isBootstrapMode())
-            {
-                throw new RuntimeException("Cannot service reads while bootstrapping!");
-            }
-        }
-        else
-        {
-            ColumnFamilyStore cfs = Keyspace.openAndGetStore(metadata);
-            if (!cfs.isReadyToServeData())
-            {
-                throw new RuntimeException("Cannot service reads while bootstrapping!");
-            }
-        }
+        ReplicaRead.checkReadiness(message.payload.metadata());
 
         ReadCommand command = message.payload;
 
@@ -101,23 +78,16 @@ public class ReadCommandVerbHandler implements IVerbHandler<ReadCommand>
         }
 
         validateTransientStatus(message);
-        MessageParams.reset();
-
-        // Initialize the sensor and set ExecutorLocals
-        RequestSensors requestSensors = SensorsFactory.instance.createRequestSensors(Set.of(command.metadata().keyspace));
-        Context context = Context.from(command);
-        requestSensors.registerSensor(context, Type.READ_BYTES);
-        RequestTracker.instance.set(requestSensors);
-
-        // Initialize internode bytes with the inbound message size:
-        requestSensors.registerSensor(context, Type.INTERNODE_BYTES);
-        requestSensors.incrementSensor(context, Type.INTERNODE_BYTES, message.payloadSize(MessagingService.current_version));
+        ReplicaRead replicaRead = ReplicaRead.start(message, command.metadata());
 
         long timeout = message.expiresAtNanos() - message.createdAtNanos();
         command.setMonitoringTime(message.createdAtNanos(), message.isCrossNode(), timeout, DatabaseDescriptor.getSlowQueryTimeout(NANOSECONDS));
 
         if (message.trackWarnings())
             command.trackWarnings();
+
+        if (command.isTopK() && command instanceof PartitionRangeReadCommand)
+            ((PartitionRangeReadCommand) command).setReplicatedRanges(message.header.customParams());
 
         ReadResponse response;
         long readStartNanos = Clock.Global.nanoTime();
@@ -164,19 +134,7 @@ public class ReadCommandVerbHandler implements IVerbHandler<ReadCommand>
         if (command.complete())
         {
             long readElapsedNanos = Clock.Global.nanoTime() - readStartNanos;
-            requestSensors.registerSensor(context, Type.READ_EXECUTION_TIME);
-            requestSensors.incrementSensor(context, Type.READ_EXECUTION_TIME, readElapsedNanos);
-
-            Message.Builder<ReadResponse> replyBuilder = message.responseWithBuilder(response);
-            int size = replyBuilder.currentPayloadSize(MessagingService.current_version);
-            requestSensors.incrementSensor(context, Type.INTERNODE_BYTES, size);
-            requestSensors.syncAllSensors();
-            SensorsCustomParams.addSensorsToInternodeResponse(requestSensors, replyBuilder);
-
-            Tracing.trace("Enqueuing response to {}", message.from());
-            Message<ReadResponse> reply = replyBuilder.build();
-            reply = MessageParams.addToMessage(reply);
-            MessagingService.instance().send(reply, message.from());
+            replicaRead.respond(response, MessageParams.get(), readElapsedNanos);
         }
         else
         {

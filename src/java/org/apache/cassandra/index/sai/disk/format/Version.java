@@ -49,6 +49,7 @@ import org.apache.cassandra.index.sai.disk.v6.V6OnDiskFormat;
 import org.apache.cassandra.index.sai.disk.v7.V7OnDiskFormat;
 import org.apache.cassandra.index.sai.disk.v8.V8OnDiskFormat;
 import org.apache.cassandra.index.sai.disk.v9.V9OnDiskFormat;
+import org.apache.cassandra.index.sai.disk.v10.V10OnDiskFormat;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
 import org.apache.cassandra.schema.ColumnMetadata;
@@ -97,16 +98,21 @@ public class Version implements Comparable<Version>
     // Replaces primary key components with partition key and clustering key components and
     // uses key lookup store instead of sorted terms.
     public static final Version GA = new Version("ga", V9OnDiskFormat.instance, (c, i, g) -> stargazerFileNameFormat(c, i, g, "ga"));
+    // Unified page-aligned trie over self-framing two-section leaf blocks for strings and 1D numerics,
+    // with inline small postings, streaming PFOR-128 postings, out-of-line page CRC32Cs, and optional block compression.
+    public static final Version JA = new Version("ja", V10OnDiskFormat.instance, (c, i, g) -> stargazerFileNameFormat(c, i, g, "ja"));
 
     // These are in reverse-chronological order so that the latest version is first. Version matching tests
     // are more likely to match the latest version, so we want to test that one first.
-    public static final List<Version> ALL = Lists.newArrayList(GA, FB, FA, ED, EC, EB, DC, DB, CA, BA, AA);
+    public static final List<Version> ALL = Lists.newArrayList(JA, GA, FB, FA, ED, EC, EB, DC, DB, CA, BA, AA);
 
     public static final Version EARLIEST = AA;
     public static final Version VECTOR_EARLIEST = BA;
     public static final Version JVECTOR_EARLIEST = CA;
+    public static final Version GEO_EARLIEST = JA;
     public static final Version BM25_EARLIEST = EC;
-    public static final Version LATEST = ALL.get(0);
+    // GA stays the default and fallback version while JA is opt-in.
+    public static final Version LATEST = GA;
 
     // This is volatile rather than final so that tests may use reflection to change it and safely publish across threads,
     // but it should not be changed outside of tests.
@@ -148,13 +154,24 @@ public class Version implements Comparable<Version>
     }
 
     /**
+     * Whether the version of new components can be the given one or later. A custom selector decides it per keyspace.
+     * Callers use this rather than {@link Selector#DEFAULT_VERSION} because {@link #SELECTOR} stays null if
+     * {@link Selector} is initialized before this class.
+     */
+    public static boolean canSelect(Version version)
+    {
+        return !CassandraRelevantProperties.SAI_VERSION_SELECTOR_CLASS.getString().isEmpty()
+               || Selector.DEFAULT_VERSION.onOrAfter(version);
+    }
+
+    /**
      * @param table the table of the SSTables to write, assumed to belong to an existing keyspace.
      * @param indexes the indexes written, which the table's metadata may not list yet or any more.
      * @param existingVersions the versions of the complete SAI components of the SSTables of the table, only read if
      *                         this version can't write the indexes.
      * @return the version to use on new SSTables of the provided table when this version is selected for its keyspace:
      * this version if it can write every SAI index of the table, otherwise the newest of the existing versions if it can,
-     * otherwise {@link #LATEST}.
+     * otherwise {@link #LATEST} if it can, otherwise {@link #JA}.
      */
     public Version forTable(TableMetadata table, Collection<StorageAttachedIndex> indexes, Supplier<List<Version>> existingVersions)
     {
@@ -167,7 +184,9 @@ public class Version implements Comparable<Version>
             if (newest == null || existing.compareTo(newest) > 0)
                 newest = existing;
         }
-        return newest != null && newest.firstUnwritableIndex(table, indexes) == null ? newest : LATEST;
+        if (newest != null && newest.firstUnwritableIndex(table, indexes) == null)
+            return newest;
+        return LATEST.firstUnwritableIndex(table, indexes) == null ? LATEST : JA;
     }
 
     /**
@@ -183,13 +202,14 @@ public class Version implements Comparable<Version>
                 continue;
 
             Pair<ColumnMetadata, IndexTarget.Type> target = TargetParser.parse(table, index);
-            if (!canWrite(TypeUtil.cellValueType(target.left, target.right)))
-                return "vector index " + index.name;
+            AbstractType<?> type = TypeUtil.indexedType(target.left, target.right, index.options);
+            if (!canWrite(type))
+                return (type.isVector() ? "vector index " : "geo index ") + index.name;
         }
         for (StorageAttachedIndex index : indexes)
         {
             if (!canWrite(index.getIndexContext()))
-                return "vector index " + index.getIndexMetadata().name;
+                return (index.getIndexContext().isVector() ? "vector index " : "geo index ") + index.getIndexMetadata().name;
         }
         return null;
     }
@@ -207,7 +227,27 @@ public class Version implements Comparable<Version>
      */
     private boolean canWrite(AbstractType<?> indexedType)
     {
-        return !indexedType.isVector() || onOrAfter(JVECTOR_EARLIEST);
+        Version earliest = earliestFor(indexedType);
+        return earliest == null || onOrAfter(earliest);
+    }
+
+    /**
+     * @return the first version that can write an index of values of the provided type, or {@code null} if all can
+     */
+    @Nullable
+    public static Version earliestFor(AbstractType<?> indexedType)
+    {
+        if (indexedType.isVector())
+            return JVECTOR_EARLIEST;
+        return TypeUtil.isGeo(indexedType) ? GEO_EARLIEST : null;
+    }
+
+    /**
+     * @return {@link #LATEST}, or a later version if it can't write an index of values of the provided type
+     */
+    public static Version latestFor(AbstractType<?> indexedType)
+    {
+        return LATEST.canWrite(indexedType) ? LATEST : JA;
     }
 
     /**
@@ -333,9 +373,9 @@ public class Version implements Comparable<Version>
          * Format filename for given index component, context and generation.  Only the "component" part of the
          * filename is returned (so the suffix of the full filename), not a full path.
          */
-        default String format(IndexComponentType indexComponentType, IndexContext indexContext, int generation)
+        default String format(IndexComponentType indexComponentType, @Nullable ComponentsContext context, int generation)
         {
-            return format(indexComponentType, indexContext == null ? null : indexContext.getIndexName(), generation);
+            return format(indexComponentType, context == null ? null : context.getIndexName(), generation);
         }
 
         /**
@@ -533,6 +573,9 @@ public class Version implements Comparable<Version>
 
     public ByteComparable.Version byteComparableVersionFor(IndexComponentType component, org.apache.cassandra.io.sstable.format.Version sstableFormatVersion)
     {
+        // Format JA encodes its keys and terms in OSS50.
+        if (onOrAfter(JA))
+            return ByteComparable.Version.OSS50;
         return this == AA && component == IndexComponentType.TERMS_DATA
                ? sstableFormatVersion.getByteComparableVersion()
                : TypeUtil.BYTE_COMPARABLE_VERSION;

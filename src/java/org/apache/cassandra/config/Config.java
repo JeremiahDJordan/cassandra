@@ -942,6 +942,9 @@ public class Config
      */
     public volatile boolean force_optimized_index_status_format = false;
 
+    /** @see NewFeaturePeerVersionCheck */
+    public volatile NewFeaturePeerVersionCheck new_feature_peer_version_check = NewFeaturePeerVersionCheck.messaging;
+
     public volatile String default_secondary_index = CassandraIndex.NAME;
     public volatile boolean default_secondary_index_enabled = true;
 
@@ -962,6 +965,8 @@ public class Config
     public volatile DataStorageSpec.LongBytesBound column_value_size_fail_threshold = null;
     public volatile DataStorageSpec.LongBytesBound collection_size_warn_threshold = null;
     public volatile DataStorageSpec.LongBytesBound collection_size_fail_threshold = null;
+    public volatile DataStorageSpec.LongBytesBound facet_buckets_size_warn_threshold = null;
+    public volatile DataStorageSpec.LongBytesBound facet_buckets_size_fail_threshold = null;
     public volatile int items_per_collection_warn_threshold = -1;
     public volatile int items_per_collection_fail_threshold = -1;
     public volatile int fields_per_udt_warn_threshold = -1;
@@ -1242,6 +1247,23 @@ public class Config
     public enum InternodeCompression
     {
         all, none, dc
+    }
+
+    /**
+     * How the requests using a feature that older nodes don't support check the messaging versions of the other nodes
+     * (see {@code org.apache.cassandra.gms.DataStaxFeatureSupport}).
+     */
+    public enum NewFeaturePeerVersionCheck
+    {
+        /**
+         * Every node involved must speak a messaging version that supports the feature.
+         */
+        messaging,
+        /**
+         * Nothing is checked. Only for a deployment that guarantees that every node runs the same build and messaging
+         * version, such as one without gossip.
+         */
+        none
     }
 
     public enum DiskAccessMode

@@ -21,11 +21,11 @@ import javax.annotation.Nullable;
 import org.apache.cassandra.cql3.Operator;
 
 /**
- * Thrown when a {@code LIKE} pattern can't be compiled into an automaton (see
+ * Thrown when a {@code LIKE}, {@code REGEX} or {@code FUZZY} pattern can't be compiled into an automaton (see
  * {@link org.apache.cassandra.cql3.LikePatterns#forPatternOperator}): it is syntactically invalid or too complex to
  * determinize.
  * <p>
- * Coordinators compile the patterns of {@code LIKE} restrictions when the restriction is bound, so the client gets
+ * Coordinators compile the patterns of these restrictions when the restriction is bound, so the client gets
  * this {@link InvalidRequestException} before the query reaches the replicas. The operator evaluating the pattern
  * ({@link Operator#isSatisfiedBy}) doesn't know the restricted column, which its caller adds with
  * {@link #withColumn}.

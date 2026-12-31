@@ -1,4 +1,7 @@
 5.0.9
+ * Add cassandra.sai.sort_then_filter_fallback, on by default, to fall back to filter-then-sort when the ordered scan of
+   an SAI ORDER BY query reads many more rows than planned, and compare multi-condition filter-then-sort plans with
+   sort-then-filter (CNDB-XXX)
  * Stop the strong reference leak scan when its executor shuts down (CNDB-20901)
  * Merge a partition's static row before a deletion that opens at its start during cursor compaction (CNDB-20814)
  * Upgrade jackson-dataformat-msgpack (msgpack-core) to 0.9.13 for CVE-2026-90472 and CVE-2026-90473 (CNDB-20635)

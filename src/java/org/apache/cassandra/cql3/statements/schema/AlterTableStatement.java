@@ -53,6 +53,7 @@ import org.apache.cassandra.db.marshal.UserType;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.gms.ApplicationState;
 import org.apache.cassandra.gms.Gossiper;
+import org.apache.cassandra.index.sai.json.JsonIndex;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.ColumnMetadata;
@@ -343,6 +344,12 @@ public abstract class AlterTableStatement extends AlterSchemaStatement
                 }
             }
 
+            for (IndexMetadata index : table.indexes)
+            {
+                if (JsonIndex.isOfRows(index))
+                    JsonIndex.validateAddedColumn(name);
+            }
+
             ColumnMetadata droppedColumn = table.getDroppedColumn(name.bytes);
             if (null != droppedColumn)
             {
@@ -368,6 +375,14 @@ public abstract class AlterTableStatement extends AlterSchemaStatement
                 // Cannot re-add a dropped counter column. See #7831.
                 if (table.isCounter())
                     throw ire("Cannot re-add previously dropped counter column %s", name);
+
+                for (IndexMetadata index : table.indexes)
+                {
+                    if (JsonIndex.isOfRows(index))
+                        throw ire("Cannot re-add previously dropped column '%s' while the index %s exists, which can still have its old values. " +
+                                  "Drop the index, add the column and create the index again",
+                                  name, index.name);
+                }
             }
 
             if (isStatic)

@@ -102,6 +102,582 @@ Behaviour that differs from HCD 1.2:
 
 New features
 ------------
+
+PAGING SAI ORDER BY QUERIES
+===========================
+
+After all nodes run this release and use messaging version DS 23 in the 5.0 family, set
+-Dcassandra.sai.enable_deep_paging=true on all coordinators to page an SAI ORDER BY column
+or NORMALIZED(column) ASC or DESC past 1,000 rows. The default is false. Use native
+protocol v4 or later and a fetch size in rows. LIMIT is optional and applies to the whole
+result. Each page returns at most the fetch size or the configured top-K limit, whichever
+is smaller, and the page size guardrail applies to it. A query is paged if it has no
+LIMIT, or one above that size.
+
+Paged reads return equal values in token, partition key and clustering order in both
+directions; other reads ordered by one column return them in any order. Each page reads
+current data after the last value and primary key. Changing a row's sort value between
+pages can make it appear twice or move it behind the cursor and omit it. A query that filters on other columns can
+collect and sort all the matching keys for every page, up to
+cassandra.sai.max_filter_then_sort_keys when it reads the whole ring, as an unpaged one does.
+Paged reads leave out rows whose numeric sort value is empty, which the index doesn't hold.
+The index orders float and double NaN values other than the canonical one, and boolean values
+stored as a byte other than 0 or 1, by their bytes, as before. The coordinator treats all NaN
+values, and all nonzero booleans, as equal, so paging a column with such values can repeat or
+omit rows.
+
+Paging with a masked sort column or primary key requires UNMASK. Without it, with native
+protocol v3, with an ORDER BY on several columns, with NULLS FIRST or NULLS LAST, or while
+a node that the query may contact runs an earlier release, a query with LIMIT 1000 or less
+returns all its rows in one page as before, and one that needs paging is refused. Unpaged
+reads, byte paging, reads limited by the page_weight_fail_threshold guardrail, DISTINCT,
+PER PARTITION LIMIT, ANN OF, BM25 OF and ORDER BY GEO_DISTANCE keep the top-K limit. OFFSET
+remains unsupported.
+
+A query ordered by an SAI column that comes with a paging state is refused if it can't be
+paged, also with cassandra.sai.enable_deep_paging=false, where earlier releases ignored the
+paging state and returned the first rows again. Clients in the middle of a paged result when
+the property is turned off get this error for their next page and must run the query again.
+
+    - On SAI format JA, non-analyzed and non-tokenizing (case_sensitive, normalize, ascii, without positions) literal
+      indexes on text, varchar, and ascii columns index a UTF-8 prefix of up to cassandra.sai.literal_prefix_bytes
+      bytes (default 256, minimum 4) for values whose indexed term exceeds that limit instead of skipping or rejecting
+      them. Normalization runs before truncation. All equality, range, LIKE, TOKEN_LIKE, REGEX, FUZZY, negation,
+      ORDER BY, BM25, COUNT(*), and FACET queries preserve exact full-value semantics, with zero metadata or storage
+      overhead on segments that contain no truncated values. Segments that contain truncated rows disable COUNT(*)
+      pushdown and read cells for equal-prefix ORDER BY groups. Direct segment merge still applies when every
+      truncated source segment matches the configured cassandra.sai.literal_prefix_bytes, falling back to a row-by-row
+      rebuild only when a source segment was written with another cut length. On these format JA indexes,
+      the sai_string_term_size_warn_threshold and sai_string_term_size_fail_threshold guardrails apply to the indexed
+      prefix length rather than the full value length; they continue to apply unchanged to individual tokens of
+      index_analyzer indexes, position-enabled indexes, map entries, and formats before JA.
+    - On SAI format JA, the default limit on the cumulative size of analyzed tokens for a single value is raised
+      from 8 KiB to 1024 KiB (1 MiB) when cassandra.sai.max_analyzed_size_kb is not set. Setting
+      -Dcassandra.sai.max_analyzed_size_kb overrides this limit for all formats, and formats before JA keep the
+      8 KiB default.
+    - On SAI format JA, analyzed text indexes on regular text and ASCII columns without positions now use
+      a compact integer-row-ID memtable index that shares memory structures with the JSON text index and
+      maps live rows once per row on flush. Under concurrent writes this increases write throughput by
+      roughly 5x with no write timeouts at 512 writes in flight and shortens flushes and GC pauses.
+      Non-JA formats, collections, non-text types, non-index_analyzer indexes, and indexes with positions
+      continue to use the existing memtable index. Dense terms with a small LIMIT walk memtable keys in
+      order without decoding the full posting list, and two-clause intersections probe keys from the more
+      selective branch directly when all matching sources of the text predicate are in-memory.
+    - By default, a coordinator runs its own part of a grouped SAI range read on the read stage.
+      Set -Dcassandra.range_read_local_grouping_enabled=false to send the request through messaging
+      instead. This setting has no effect on requests to other replicas or on top-K searches.
+    - SAI can index the only partition key column, including on tables with clustering columns.
+      CREATE INDEX ON t (pk) USING 'sai' enables range and != queries, LIKE on plain strings,
+      : on text with an index analyzer and ORDER BY pk ANN OF on a vector. Equality and IN on a
+      complete key outside OR still read the named partitions directly, and an index on the key
+      alone isn't used to filter them. Scalar SAI ORDER BY and BM25 ordering still require a
+      regular column. Legacy secondary indexes and SASI still reject an index on the only partition
+      key column.
+    - A SELECT can restrict partition key columns under OR, as in WHERE pk = 1 OR status = 'open'.
+      SAI can combine the indexed branches. An unindexed branch requires ALLOW FILTERING. On a
+      key with an index analyzer, = under OR matches the analyzed terms, as : does, while = outside
+      OR on a complete key, and IN with several values, compare the whole value. The analyzed index
+      does not serve such an IN under OR, which requires ALLOW FILTERING. A token() restriction must
+      still be outside OR, and so must a partition key restriction in the definition of a
+      materialized view. Prepared SELECT statements with a partition key under OR do not report a
+      routing key to drivers. These queries are rejected with an InvalidRequestException while they
+      can contact a node on a messaging version below DS 23 or a DataStax 6.0 node, which may miss
+      rows, counted as for the DataStax-only SELECT features (see Upgrading).
+      new_feature_peer_version_check: none turns this check off too.
+    - A SELECT can combine IN on a complete partition key with SAI filters. For example,
+      WHERE pk IN (1, 2) AND status = 'open' filters each of the two partitions. For a composite
+      partition key, WHERE (a, b) IN ((1, 2), (3, 4)) selects those pairs in a top-level restriction
+      naming all the components in declaration order. If the statement has several tuples, it does
+      not report a routing key to drivers. ANN queries accept IN on the partition key, e.g.
+      WHERE pk IN (1, 2) ORDER BY v ANN OF [1, 1] LIMIT 10. Each partition is searched for up to
+      LIMIT rows, and the nearest rows of all of them are returned. Other index orderings and legacy
+      secondary indexes do not support IN on the complete partition key. A query is rejected if a
+      legacy index is chosen for it, because of included_indexes or of
+      sai_options.prioritize_over_legacy_index: false, even if SAI could serve it. Clustering
+      ORDER BY remains unavailable with a secondary index.
+
+    - SAI ORDER BY queries (ANN, BM25 and generic ORDER BY) without a restricted partition key ask another replica when
+      one fails, e.g. because its index isn't queryable. They fail only when a token range has no other replica, on a
+      timeout, or when a replica has reached one of its limits for reads.
+    - SELECT accepts bind markers for rerank_k (int) and use_pruning (boolean) in WITH ann_options.
+
+    - On a text, varchar or ascii column with an analyzed SAI index, WHERE body TOKEN_LIKE 'sho%' matches a row if
+      any indexed token begins with 'sho'. The pattern is matched against the terms stored in the index. The character
+      filters and the case and character folding of the index analyzer apply to the literal parts of the pattern, which
+      are not split, stemmed, removed as stop words or expanded with synonyms. With a stemming analyzer such as
+      'english', TOKEN_LIKE 'shoes' doesn't match the text 'shoes', which is stored as 'shoe'. As in LIKE, '%' matches
+      zero or more characters, '_' matches one character and ESCAPE quotes a wildcard or the escape character itself.
+      For example, body TOKEN_LIKE 's_oe' matches the token 'shoe'. A match cannot span tokens. Patterns that are empty
+      or made up only of '%', before or after normalization, are refused.
+    - SAI indexes that normalize each string as one term with case_sensitive set to false, normalize set to true
+      or ascii set to true support WHERE NORMALIZED(name) >= 'a' AND NORMALIZED(name) < 'm' and
+      ORDER BY NORMALIZED(name) ASC or DESC with LIMIT. The same normalization applies to bounds and values.
+      Results contain the original column values. These operations require an index without index_analyzer, and
+      ORDER BY NORMALIZED requires a regular column. Plain ranges, LIKE and ORDER BY keep their existing semantics.
+      Neither TOKEN_LIKE nor NORMALIZED works on primary key columns. Use them after all nodes have been upgraded.
+      Neither feature requires rebuilding indexes.
+    - SELECT supports IS NULL and IS NOT NULL on regular and static columns with SAI, or with ALLOW FILTERING.
+      A row matches IS NULL when the column has no live value, including after a deletion or TTL expiry. An empty
+      string or blob is a value. A non-frozen collection has a value if any element is live. The != operator still
+      excludes missing values. Use (dept != 'sport' OR dept IS NULL) to include them.
+    - SAI ordering by a regular scalar column, or by NORMALIZED of one, accepts NULLS FIRST or NULLS LAST, after ASC or
+      DESC if given. Both forms include rows without a live value and break ties between those rows in primary key
+      order. Omitting the clause keeps the existing behavior of returning only rows with a value. The empty value of a
+      type for which it has no meaning, such as int, is a value for IS NULL and IS NOT NULL, but SAI doesn't index it,
+      so no form of the ordering returns its row.
+    - SAI ordering accepts several scalar columns, as in ORDER BY dept, NORMALIZED(name) DESC NULLS LAST, price LIMIT 5.
+      The first column must be a regular column with an SAI index that can order by it. The others only order the rows
+      with the same value of the columns before them, and can be regular, static, clustering or partition key columns.
+      They are read from the rows, so they need an index only for NORMALIZED, which included_indexes can name. Their
+      types must be among those that SAI can order by, which excludes inet, decimal, varint, duration, counters,
+      vectors, collections, tuples and user-defined types. ANN OF and BM25 OF can't be combined with other columns.
+      Rows without a value for the first column are only returned with NULLS FIRST or NULLS LAST, as above. Rows without
+      a value for another column are always returned, last unless it has NULLS FIRST. There, an empty value that SAI
+      doesn't index, such as an empty int, counts as no value, and static columns accept NULLS FIRST and NULLS LAST too.
+      Rows equal in all the columns come in primary key order. The results can't be paged past the top-K limit with
+      cassandra.sai.enable_deep_paging. If one of the columns is masked, the query needs the UNMASK or SELECT_MASKED
+      permission.
+    - An SAI ordering by several columns can read many more rows than its LIMIT. Each replica reads all the rows with
+      the same value of the first column as the last row it needs, so a first column with few distinct values makes
+      these queries expensive. If the replica scans the index of the first column and filters the rows afterwards, it
+      also reads the rows with that value that don't match the WHERE clause. With a selective WHERE clause,
+      WITH optimizer_options = {'hybrid_sort_order': 'filter_then_sort'} only reads the rows that its indexes find.
+    - A column that appears more than once in ORDER BY, also as ORDER BY NORMALIZED(name), name, is refused with an
+      invalid request error. For clustering columns this was a server error.
+    - NOT (body : 'red car') on an analyzed SAI column matches rows missing at least one of the query terms,
+      including rows without a body. A query that produces no terms matches nothing, so its negation matches every
+      live row. On an index with positions, NOT (body : '"red shoe"') matches the rows without the phrase.
+    - IS NULL and IS NOT NULL in a SELECT, NULLS FIRST, NULLS LAST, NOT (column : term), TOKEN_LIKE, NORMALIZED and SAI
+      ordering by several columns need every node that the query can contact on DataStax 5.0 messaging version DS 23.
+      Until the nodes on DataStax 4.0 or an earlier 5.0 release are upgraded, such a query is rejected. DataStax 6.0
+      nodes don't support them. With new_feature_peer_version_check: none the coordinator doesn't check, and those nodes
+      fail the query, leave out rows or order them only by the first column. IS NOT NULL in CREATE MATERIALIZED VIEW is
+      unchanged.
+    - WHERE c BETWEEN low AND high is inclusive, equivalent to c >= low AND c <= high. It uses the same range
+      scans and filtering rules. Reversed bounds match no rows. BETWEEN rejects blobs, collections and
+      columns outside of the primary key whose only index is analyzed.
+    - WHERE c REGEX 'pattern' (also RLIKE) and WHERE c FUZZY 'term' match whole text, varchar and ascii values.
+      SAI serves both operators, and ALLOW FILTERING permits them without an index. Both require messaging
+      version DS 23 in the 5.0 family on all nodes the query can contact.
+      REGEX uses the standard operators of Lucene RegExp syntax: . ? * + {n,m} | ( ) [ ] [^ ], the classes \d \w
+      \s and their negations \D \W \S, \ to escape a character, and "..." for literal text. Its optional operators
+      are off, so @ # & ~ < > are literal characters. The pattern matches the entire value without anchors, and
+      ^ and $ are literal characters too. Use '.*abc.*' for a substring. Backreferences and the
+      PCRE groups that start with (?, such as (?:ab), (?i) and lookarounds, are rejected. There are no lazy or
+      possessive repetitions, so a+? is the same as (a+)?. Matching uses a deterministic automaton and takes linear
+      time in the value length. A pattern can have up to 1000 characters. Invalid or overly complex patterns are
+      rejected, such as those with repetitions of thousands of characters. REGEX requires an unanalyzed column or
+      index.
+      FUZZY defaults to two edits. Append ~0, ~1 or ~2 outside the quotes to set the limit, as in
+      c FUZZY 'teh'~1 or c FUZZY ?~?. Lucene's Damerau-Levenshtein distance counts insertion, deletion,
+      substitution and adjacent transposition of Unicode characters as one edit each, so 'teh' matches 'the'
+      at distance one. The term can have up to 255 characters, or 9999 with ~0. Like LIKE and REGEX, FUZZY
+      matches whole values only, rejects more than one positive restriction on the same column, and requires an
+      unanalyzed column or whole-value index. Columns whose only index is analyzed refuse FUZZY and point to
+      TOKEN_FUZZY.
+    - On a text, varchar or ascii column outside of the primary key with an analyzed SAI index,
+      WHERE body TOKEN_REGEX 'pattern' (also TOKEN_RLIKE) matches a row if at least one indexed token matches the whole
+      regular expression, using the same Lucene RegExp syntax and limits as REGEX. Unlike TOKEN_LIKE, no analyzer or
+      case folding is applied to the expression, which is matched as written against the stored tokens. With the
+      standard analyzer, TOKEN_REGEX 'err.*' matches 'Error' (indexed as 'error'), whereas TOKEN_REGEX 'Err.*' does
+      not. The empty string never counts as a token, so expressions such as '.*' or 'a?' never match missing, empty or
+      tokenless values.
+      WHERE body TOKEN_FUZZY 'term' (with optional ~0, ~1 or ~2, defaulting to 2) matches a row if at least one indexed
+      token is within the Damerau-Levenshtein edit distance of the single normalized term that the query analyzer makes
+      of 'term', without stemming. Several TOKEN_LIKE, TOKEN_REGEX, TOKEN_FUZZY and match (:) restrictions can restrict
+      the same column, also with ORDER BY BM25 OF, and can hold for different tokens. Both TOKEN_REGEX and TOKEN_FUZZY
+      require an analyzed SAI index and messaging version DS 23 in the 5.0 family on all nodes the query can contact.
+    - SELECT accepts the negation of a pattern, as in NOT (c LIKE 'ab%'), NOT (c TOKEN_LIKE 'ab%'),
+      NOT (c REGEX 'ab.*'), NOT (c RLIKE 'ab.*'), NOT (c TOKEN_REGEX 'ab.*'), NOT (c TOKEN_RLIKE 'ab.*'),
+      NOT (c FUZZY 'abc'~1) and NOT (c TOKEN_FUZZY 'abc'~1). ESCAPE is accepted after the pattern of
+      LIKE and TOKEN_LIKE, and c NOT LIKE 'ab%' is the same as NOT (c LIKE 'ab%').
+      The negation matches every live row that the pattern doesn't match. Unlike in SQL, that includes the rows
+      without a value for the column, as with NOT (c : 'term'). Add AND c IS NOT NULL to leave them out. For example,
+      NOT (body TOKEN_LIKE '_%') matches the rows whose stored body produces no tokens, because it is missing, empty
+      or only has characters that the analyzer drops, such as '!!!'. Values omitted from the index because they exceed
+      indexing size limits still produce tokens when reanalyzed during filtering, so they are not matched.
+      A negation needs the same column type and index as its pattern, or ALLOW FILTERING where the pattern accepts it.
+      It can be combined with AND, OR, ORDER BY and the QUERIES of a facet. It isn't supported on primary key columns,
+      even where the pattern is, nor on collections. Like REGEX and FUZZY, it requires messaging version DS 23 in the
+      5.0 family on all nodes the query can contact.
+    - Queries can filter a point column ('PointType') by place, with ALLOW FILTERING: GEO_DISTANCE(col, point) < meters,
+      GEO_WITHIN(col, polygon) and GEO_WITHIN_BOX(col, southwest, northeast), alone, together, or with other
+      restrictions. A place on an edge is inside. Distances are those on a sphere, which differ from the real ones by up
+      to 0.6%. Edges of polygons are straight lines in longitude and latitude. An edge can't span more than 180 degrees
+      of longitude, except for one from -180 to 180, so an area across the date line needs two polygons and OR, or a box
+      whose west is greater than its east. Longitudes 180 and -180 are the same place for a distance, but not for a
+      polygon or a box. The function geo_distance(point, point) returns the distance in meters, and
+      geo_point(longitude, latitude) makes a point. A polygon can have up to 65535 bytes, about 4000 corners
+      (cassandra.sai.geo.max_polygon_bytes). A user-defined function that was created with the unquoted name geo_distance
+      is named "GEO_DISTANCE" and needs these quotes now. A value of a point column that isn't a place on the earth
+      matches nothing. Materialized views can't use these functions. These queries need every node they can contact on
+      DataStax 5.0 messaging version DS 23. DataStax 6.0 nodes don't support them. With
+      new_feature_peer_version_check: none the coordinator doesn't check, and those nodes fail the query. GEO_DISTANCE on
+      vector<float, 2> columns is unchanged.
+    - SAI supports indexes on regular and static 'PointType' columns, for the geo functions above. They need the SAI
+      on-disk format version ja, so a table with such an index writes ja whatever cassandra.sai.latest.version is, for
+      its other indexes too. Creating one is refused while the table has SAI components of an older version (run nodetool
+      upgradesstables -a with ja selected first), while a node of the cluster isn't on DataStax 5.0 messaging version
+      DS 23, unless new_feature_peer_version_check is none, and in storage compatibility modes other than UPGRADING and
+      NONE. With the index, writes of a point whose longitude isn't between -180 and 180 or whose latitude isn't between
+      -90 and 90 are refused. Such points written before aren't indexed, as they match nothing. The index doesn't serve
+      =, IS NULL and IS NOT NULL on a point, which need ALLOW FILTERING.
+    - ORDER BY GEO_DISTANCE(col, point) LIMIT n returns the rows of a regular point column with an SAI index by their
+      distance, the nearest first, with a LIMIT of up to 1000. Like the other orderings by an index, it reads from one
+      replica of each row, and can be combined with restrictions that indexes serve. Rows whose distances differ by less
+      than 4 cm can take each other's place at the end of the LIMIT. Rows without a point aren't returned.
+    - Queries can filter columns of lines and polygons ('LineStringType' and 'PolygonType') with GEO_WITHIN and
+      GEO_WITHIN_BOX, with GEO_INTERSECTS(col, polygon) for those that have a point in common with the polygon, and
+      polygons with GEO_CONTAINS(col, point). SAI supports indexes on regular and static columns of these types, with the
+      same conditions as those on points. Without one, the queries need ALLOW FILTERING. Edges are straight lines in
+      longitude and latitude, and a shape on an edge is inside. No line or polygon crosses the date line, and longitudes
+      180 and -180 aren't the same place for them. Empty shapes, and those with a point that isn't on the earth, match
+      nothing. With an index, writes of the latter are refused.
+    - NOT around one of these geo conditions, as in NOT (GEO_DISTANCE(col, point) < 5000), returns the live rows that the
+      condition doesn't, those without a place included, as with the negation of a pattern. It isn't supported on
+      vector<float, 2> columns. SAI serves it with the indexes on geometric types, and reads all rows if no other
+      condition finds fewer. It needs the same nodes as the conditions.
+    - SAI can index places in a regular or static text, varchar or ascii column, with the latitude first: CREATE
+      CUSTOM INDEX ON shops(place) USING 'StorageAttachedIndex' WITH OPTIONS = {'geo_format': 'lat_lon'}. GEO_DISTANCE
+      and GEO_WITHIN_BOX, their negations, and ORDER BY GEO_DISTANCE then work on the column as on points. The points
+      in a query have the longitude first, as in GEO_DISTANCE(place, geo_point(4.9, 52.37)) < 2000. A place is two
+      decimal numbers with a comma between them, such as '52.37,4.9', in up to 100 characters. The numbers can have an
+      exponent, as in 5.237e1, and spaces before and after them, but no tabs. Any other text isn't a place, and
+      neither is one with a latitude over 90 or a longitude over 180, after the numbers are rounded to doubles.
+      Writing such a text doesn't fail, so a typing error goes unnoticed. It isn't indexed, matches no distance and no
+      box, and is returned by their negations. The same goes for the texts that are there when the index is created.
+      Without such an index the functions are refused on a text column. With AND they can't be combined with =, !=,
+      IN, LIKE and other conditions on the text of the same column, except for IS NOT NULL, IS NULL and patterns or
+      terms with NOT, such as NOT (place LIKE 'x%'), nor with ORDER BY on it. By themselves these need another index,
+      or the conditions ALLOW FILTERING, as before. The index has the same requirements as one on points.
+
+    - Storage-attached indexes (SAI) on the entries of a map with text, varchar or ascii values can analyze the values,
+      with the options of the indexes on text columns: index_analyzer, query_analyzer, case_sensitive, normalize, ascii
+      and equals_behaviour_when_analyzed. For example, with
+      CREATE INDEX ON products(ENTRIES(attrs)) USING 'sai' WITH OPTIONS = {'index_analyzer': 'standard'},
+      WHERE attrs['color'] : 'dark red' finds the rows whose value for the key 'color' has the terms dark and red. The
+      keys are compared as they are. As on an analyzed text column, attrs['color'] = 'dark red' does the same as : and
+      returns a warning, unless equals_behaviour_when_analyzed is unsupported. If the map also has an ENTRIES index
+      without an analyzer, such an = is refused as ambiguous, and included_indexes selects one of them. The index
+      doesn't serve !=, <, <=, > and >= on map entries, and BM25 ordering, phrases, TOKEN_LIKE and NOT (column : term)
+      are not available on them. Where = is a match, attrs['color'] != 'dark red' ALLOW FILTERING is its negation, and
+      also returns the rows without that key.
+      A term is indexed with its key, so the key counts for each term towards cassandra.sai.max_analyzed_size_kb.
+      Earlier versions ignored index_analyzer and query_analyzer on ENTRIES indexes, with a warning in the log. An
+      existing index on text values with these options is analyzed from now on, and each node builds it again when it
+      starts with this version. A node doesn't use the index until it has built it. The components that Apache
+      Cassandra wrote, or that were written in storage_compatibility_mode CASSANDRA_5 or a DSE 6 mode, don't tell how
+      they were built, so they aren't built again on their own. In those cases drop the index, or run nodetool
+      rebuild_index once the node has been upgraded.
+      During a rolling upgrade with such an index, = and != ... ALLOW FILTERING on map entries can fail, or return
+      rows that depend on the replicas that answer, until all nodes are upgraded. To keep comparing whole values, drop
+      the index before the upgrade and create it without the options. If the analyzer of an existing ENTRIES index is
+      not valid, a node logs an error and the index keeps holding whole values. Drop or replace such an index. On
+      values of other types, creating an ENTRIES index with index_analyzer is now refused. Existing ones keep ignoring
+      it.
+    - CONTAINS and CONTAINS KEY accept a LIKE pattern, or <, <=, > or >=, for the elements of sets and lists and the
+      values and keys of maps: tags CONTAINS LIKE 'shoe%', attrs CONTAINS KEY LIKE '%!_id' ESCAPE '!',
+      scores CONTAINS >= 10. A row matches if at least one element does. As with CONTAINS, each condition can hold for
+      a different element, so scores CONTAINS >= 10 AND scores CONTAINS <= 20 matches the list [5, 25], which has no
+      element between 10 and 20. LIKE patterns have the same semantics as on text columns, and need text, varchar or
+      ascii elements. SAI indexes without an analyzer on the elements, VALUES or KEYS serve LIKE on strings, and
+      ranges on the types they serve ranges of on a column. Other queries, such as those on frozen collections, need
+      ALLOW FILTERING, which gives the same results, except for empty elements of types such as int (blobAsInt(0x)).
+      As described under Upgrading, indexes on these types don't hold them, so CONTAINS < 5 finds them only when no
+      index serves it. Several conditions on a map that include one of these, or a match on a map entry, need ALLOW
+      FILTERING unless an index serves each of them. CONTAINS LIKE is refused if the only index on the elements has an
+      analyzer. These conditions can't be used in materialized views, UPDATE or DELETE.
+      LIKE followed by a parenthesis or a dot after CONTAINS is still part of the name of a function.
+    - Analyzed ENTRIES indexes, matches (:) on map entries, != on the map entries of an analyzed index and the new
+      CONTAINS conditions need every node on this version. They are refused while a node that the query or the schema
+      change can reach is on a messaging version below DS 23 or on DS 30 (DataStax 6.0), unless
+      new_feature_peer_version_check is none. Drop analyzed ENTRIES indexes before a downgrade.
+
+      `ONE` or `LOCAL_ONE`). `ORDER BY` queries over several partitions selected with `IN`, SAI `ORDER BY` queries on
+      several columns or with `NULLS FIRST` or `NULLS LAST` on the first one, those paged with
+      `cassandra.sai.enable_deep_paging`, and filtering queries read from several replicas or in the reverse of the
+      clustering order, keep using the existing path.
+
+      Clients that negotiate `TRIE_FORMAT=1` receive the results of the SAI `ORDER BY` queries on the trie read path as
+      `TRIE_ROWS`. Such a response is not paged and has a single segment with flag `0x08` set, followed after its trie
+      bytes by one unsigned vint per row giving the row order.
+    - SAI queries with ORDER BY body BM25 OF 'red running shoe' still require all distinct analyzed terms by
+      default (operator AND). After LIMIT, add WITH bm25_options = {'operator': 'OR'} to match any term, or
+      WITH bm25_options = {'minimum_should_match': '2'} to require at least two distinct terms. The minimum
+      implies OR and cannot be combined with explicit AND. An integer greater than the number of distinct
+      query terms matches no rows. For a percentage from 1% through 100%, multiply the distinct term count by
+      the percentage, round down and use at least one term (75% of three terms requires two). Repeated query
+      terms count once for matching and scoring. Disjunctive queries require messaging version DS 23 in the
+      5.0 family on every node the read can contact. FACET BY is refused with the operator OR or a
+      minimum_should_match, as facets only count the rows with all the terms.
+    - SAI queries support multi-column weighted BM25 ranking with
+      `ORDER BY (col1 ^ 2.0, col2) BM25 OF 'query' LIMIT k` on tables with `allow_multi_column_bm25 = true`
+      (default `false`), set on `CREATE TABLE` or `ALTER TABLE`. Enabling `allow_multi_column_bm25` on a table
+      with two or more analyzed text SAI indexes maintains row-overlap lists across SSTables in saved caches,
+      and disabling it removes those lists. Up to 16 distinct regular analyzed text columns
+      with SAI indexes can participate in one ordering clause, with optional per-column weights in `[0.01, 100.0]`
+      (default `1.0`). In `WITH bm25_options = {...}`, `'type'` selects `'best_fields_per_word'` (the default,
+      taking the highest-scoring column per aligned query word with per-column IDF), `'cross_fields'` (taking the
+      highest-scoring column per aligned query word with shared IDF across columns for the same term form),
+      `'best_fields'` (evaluating `operator` and `minimum_should_match` on each column independently and taking the
+      best matching column's score for the whole query), or `'most_fields'` (evaluating each column independently and
+      summing the BM25 scores of all matching columns). `'tie_breaker'` is a float in `[0.0, 1.0]` (default `0.0`)
+      that adds that fraction of non-best columns' scores in `'best_fields_per_word'`, `'cross_fields'`, and
+      `'best_fields'`, and is refused with `'most_fields'`. `'type'` and `'tie_breaker'` are rejected on single-column
+      BM25 queries, and `FACET BY` is refused on multi-column BM25 queries and on BM25 queries using `'fuzziness'` or
+      `'prefix'`. Single-column and multi-column BM25 queries also accept `'fuzziness'` (`'AUTO'`, `'0'`, `'1'`, or
+      `'2'`), `'prefix_length'` (from `0` to `20`, requiring non-zero `'fuzziness'`), `'prefix'` (`'true'` or
+      `'false'`, matching the last analyzed query term as a prefix), and `'max_expansions'` (`1` to `200` for
+      fuzzy-only queries, `1` to `1000` when `'prefix'` is `'true'`, requiring `'fuzziness'` or `'prefix'`).
+      These queries and multi-column BM25 queries can have at most 512 words. A query whose `'max_expansions'` allows
+      more than 8000 expanded terms, summed over its words and columns, is refused. Each replica chooses the expansions
+      and computes the BM25 statistics from its own data. With `'best_fields_per_word'` and `'cross_fields'`, a word that
+      only some of the columns' analyzers drop, such as a stop word, isn't counted under `AND` or a
+      `minimum_should_match` other than 1.
+      Multi-column BM25 queries require messaging version DS 24 in the 5.0 family on every node the read can contact
+      and SAI index version ED or later. Fuzzy and prefix BM25 queries require messaging version DS 24 across
+      contacted nodes and SAI index version JA or later on every participating index.
+    - `score()` in a `SELECT` returns the score by which a query with `ORDER BY ... BM25 OF` or `ORDER BY ... ANN OF`
+      orders each row, as in `SELECT id, score() AS relevance FROM docs ORDER BY body BM25 OF 'red shoe' LIMIT 10`.
+      It is a `float`, and higher is better. It can be used in other functions, in casts and in arithmetic, and together
+      with `FACET BY`. Only the coordinator has to be upgraded.
+        * With `ANN OF` the score is the similarity of the vectors for the `similarity_function` of the index. It is
+          always the exact similarity. With the ANN option `rerank_k` set to 0 only the choice of the rows is
+          approximate.
+        * With `BM25 OF` the scores are only meant to order the rows of one result. They are computed from the
+          statistics of the data that each replica reads, so the same row can have another score in another query, on
+          another replica, or after a flush or a compaction.
+        * `score()` is refused in queries that have no such score. These are the ones without an `ORDER BY`, ordered by
+          the values of one or more columns or of a path, or with an `expr()` that gives the rows no score. It is also refused
+          with aggregate functions, `GROUP BY` and `SELECT DISTINCT`, and outside of the selection. If an index orders
+          the rows but provides no score for one of them, the query fails instead of returning null.
+        * Selecting the score of a masked column needs the `UNMASK` permission.
+        * A user-defined function `score()` without arguments in the keyspace of the table hides the new one, which is
+          then available as `system.score()`. Statements that were prepared before the function was created keep
+          selecting the score while they are in the cache of prepared statements, also if a client prepares the same
+          text again. Columns named `score` aren't affected.
+    - An opt-in storage-attached index (SAI) on-disk format version (`ja`) is available for string (literal) and
+      1D numeric indexes by setting `-Dcassandra.sai.latest.version=ja`. The default write version remains `ga`, and
+      existing versions (`aa` through `ga`) continue to read and write unchanged. Enable
+      `-Dcassandra.sai.latest.version=ja` only after all cluster nodes have been upgraded to a release that supports
+      `ja`. Before downgrading to a release without `ja`, first unset `cassandra.sai.latest.version` (do not set it to
+      `ga` if rolling back to HCD 1.2 in `HCD_1`, because HCD 1.2 uses `ec`), second restart the node so the static
+      property takes effect, third drop and recreate any indexes using the `compression` option without it, and fourth
+      run `nodetool upgradesstables -a` to rewrite SSTable SAI components. When set explicitly,
+      `-Dcassandra.sai.latest.version=ja` overrides the storage compatibility mode default SAI version except in
+      `DSE_6_8`, `DSE_6_9`, and `CASSANDRA_5` (which writes Apache `aa` components). Format `ja` stores literal and 1D
+      numeric terms in a unified page-aligned trie and split-block Bloom filter over self-framing two-section leaf
+      blocks with inline small postings, streaming PFOR-128 posting lists, Pareto Block-Max WAND impacts for BM25
+      queries, an auxiliary postings pyramid for wide numeric ranges, and document-length components emitted only on
+      BM25-eligible analyzed literal indexes. Every 4 KiB page of `TERMS_DATA` and `POSTING_LISTS` carries an inline
+      page-index-bound CRC32C trailer verified on each chunk-cache and mmap load with no extra I/O. Optional key-only
+      block compression is available on non-vector SAI indexes via the `compression` index option (for example,
+      `WITH OPTIONS = {'compression': '{"class": "ZstdCompressor", "compression_level": 1}'}`), compressing key blocks
+      up to 32 KiB (4 KiB by default) when compression saves at least 12.5% while leaving postings uncompressed (only
+      format `ja` compresses blocks, while `ga` accepts the option in schema and ignores it). Creating an index with
+      the `compression` option requires all cluster nodes to support it (DataStax 5.0 messaging version DS 23,
+      excluding 6.0 / DS 30) and a `storage_compatibility_mode` of `UPGRADING` or `NONE`.
+    - To search for phrases on an analyzed `text` or `varchar` column, create its SAI index with
+      `WITH OPTIONS = {'index_analyzer': 'standard', 'positions': 'true'}`. Positions are off by default.
+      Creating an index with the `positions` option requires a `storage_compatibility_mode` of `UPGRADING` or `NONE`
+      and support for the option on all cluster nodes, and `'positions': 'true'` also requires that all of them write
+      format `ja`. If the table has SAI indexes in an older format, first rewrite their components with
+      `nodetool upgradesstables -a` and wait for it to finish on every node. Only the node that receives the
+      `CREATE INDEX` checks its own components. On a replica that still has older ones the index build fails, and the
+      replica doesn't serve queries of the index until its components are rewritten and the index is rebuilt with
+      `nodetool rebuild_index`. Drop indexes with the option before downgrading.
+      `WHERE body : '"red shoe"'` matches the analyzed terms in order at their relative token positions.
+      `WHERE body : '"red shoe"~2'` has a slop of 2, which works as in Lucene. The terms can be shifted from their
+      places in the phrase if no two shifts differ by more than 2 positions, so it matches `red leather shoe`. The
+      terms can also be in another order. Swapping two adjacent terms takes a slop of 2, so `'"shoe red"~2'` matches
+      `red shoe` and `'"shoe red"~1'` doesn't. A term repeated at distinct offsets in the phrase needs a distinct
+      position in the value for each offset, while duplicate terms emitted at the same offset by the analyzer share
+      one occurrence at every slop. Slop ranges from 0 to 65535. A stop word removed by the analyzer still occupies a
+      position, so `'"red of shoe"'` only matches `red shoe` with a slop of at least 1. Without double quotes,
+      `WHERE body : 'red shoe'` continues to match the terms in any order. On an index with positions, a value that
+      starts with a double quote is always a phrase, and is refused if it has no closing quote or has other text than
+      a slop after it. Where the index treats `=` as a match (see `equals_behaviour_when_analyzed`), this also applies
+      to `=`, `IN`, `!=` and `NOT IN`. On primary key columns those four never search for a phrase, and `:` is only
+      allowed on partition key columns, so clustering columns cannot perform phrase searches. On analyzed indexes
+      without positions, quotes keep being part of the value to analyze. `ORDER BY body BM25 OF` never searches for a
+      phrase, so `FACET BY` is refused with it if the value starts with a double quote and the index has positions.
+    - `-Dcassandra.sai.enable_count_pushdown=true` (default `false`) lets `SELECT COUNT(*)` with a restriction on a single
+      SAI index of format `ja` take the count from the index, without reading rows. The restriction is an equality on a
+      `text`, `ascii`, `blob` or numeric column, or a range of a numeric one, and not of a collection, `varint`,
+      `decimal` or an analyzed index. With the property a flush builds these indexes from the rows of the SSTable instead
+      of from the memtable's index. Indexes that were built without it have to be rebuilt to become eligible. The query
+      reads the rows as before when it has other restrictions, a `LIMIT`, `OFFSET`, `DISTINCT` or `GROUP BY`, when other
+      replicas have to be read, or when the data isn't exactly that of the index, which is the case with unflushed writes,
+      SSTables with overlapping partitions, deletions or TTLs, tables with static columns, and indexes of other formats or
+      with empty, too long or `NaN` values. The table metric `TotalCountPushdowns` counts the queries answered from the
+      index. Their request sensors have the execution time, but no read bytes.
+    - Compactions copy the terms of rows from the SAI indexes of the SSTables they read instead of analyzing the values
+      again. Compaction reads of segment dictionaries, postings, document lengths and presence bitmaps bypass the chunk
+      cache. This applies to indexes of format `ja` on regular `text`, `ascii`, `blob`, `boolean` and frozen columns, with
+      or without an analyzer. Indexes with positions, non-frozen collections, compactions where an input SSTable with the
+      column has the index in another format, and compactions that split data among so many SSTables that analyzing the
+      values is faster still build from the rows. A value that more than one input SSTable can have is analyzed as before.
+      If reading an input segment fails, the compaction logs a warning and rebuilds that index from the compacted SSTable's
+      rows. If a term size limit is changed, copied values keep the terms they have until the index is rebuilt, and only a
+      value without any is analyzed.
+    - BM25 scores in SAI format `ja` store document lengths in 256 quantized steps (1 byte per row), so scores can differ
+      slightly from older formats. When a table holds both older and format `ja` SSTables, the same row can score slightly
+      differently across formats until those SSTables are compacted.
+    - `SELECT FACET(...)` counts the rows that match the `WHERE` clause in buckets, for example
+      `SELECT FACET(brand TOP 10, price RANGES (< 10, >= 10 AND < 50, >= 50), QUERIES (stock > 0 AS available)) FROM products WHERE category = 'shoes'`.
+      A request can have several facets, which are counted in one read of the rows:
+        * `column [TOP n]` has a bucket for each distinct value of a column, or only for the `n` values with the most rows.
+          The values of a list or a set are its elements, and those of a map are the values of its entries. A row counts
+          once for each distinct value that it has.
+        * `column RANGES (range, ...)` has a bucket for each range. A range has a lower bound (`>` or `>=`), an upper bound
+          (`<` or `<=`), or both joined with `AND`. Ranges may overlap, and a value outside of all of them isn't counted.
+        * `QUERIES (condition, ...)` has a bucket for each condition, which is written as in a `WHERE` clause, also with
+          `OR`, and can use any column without `ALLOW FILTERING`. `token()` isn't supported.
+      `AS name` after a facet, a range or a condition names it. Otherwise a facet has the name of its column or `queries`,
+      and a range or condition its text. Two facets of a request can't have the same name.
+      The result has a row for each bucket, with the columns `facet text`, `value text` and `count bigint`. The text of a
+      value is the one that `SELECT JSON` returns, without quotes. The facets come in the order of the query, and their
+      buckets by descending count. Buckets with equal counts are in the order of the values, or as written for ranges and
+      conditions. The rows without a value for the column, or with an empty collection, are in a bucket with the value
+      null, which is last, whatever its count is, and isn't one of the `TOP n`. Ranges and conditions without rows have the
+      count 0. `LIMIT` limits the rows of the result, and the page size doesn't apply to it. `ORDER BY`, `GROUP BY`,
+      `PER PARTITION LIMIT` and `OFFSET` are refused. The guardrail `query_filters` counts the conditions of facets together
+      with the filters of the `WHERE` clause.
+    - `FACET BY facet, ...` after the `LIMIT` of a `SELECT`, and before `ALLOW FILTERING`, returns the rows of the query and
+      counts its facets, for example
+      `SELECT * FROM products WHERE category = 'shoes' ORDER BY price LIMIT 20 FACET BY brand TOP 10, price RANGES (< 50, >= 50)`.
+      The facets count all the rows that match the `WHERE` clause, before any `LIMIT`. An `ORDER BY` doesn't change them,
+      so rows without a value for the ordered column are counted, except that with `BM25 OF` only the rows with all of the
+      searched terms are. The facets are in the custom payload of the response, under the key `facets`, as a JSON object in
+      UTF-8 with an array of buckets for each facet, such as
+      `{"brand": [{"value": "acme", "count": 12}, {"value": null, "count": 3}], "price": [{"value": "< 50", "count": 15}]}`.
+      The names, values and their order are those of `SELECT FACET(...)`, and values are JSON as in `SELECT JSON`, so that
+      numbers aren't quoted. `NaN` and infinite numbers are strings. Only the first page of a result has the payload. The
+      counts are read after the rows, so that rows that are written in between can be in only one of the two. The native
+      protocol has to be v4 or later, and `SELECT DISTINCT` and `GROUP BY` are refused. Functions that aren't deterministic,
+      such as `currentTimestamp()`, and user-defined functions that aren't declared so, are refused in the `WHERE` clause and
+      in `BM25 OF`, as the two reads could get different values from them. They can still be used in the facets.
+    - An `IN` and matches with `:` on the same column with an analyzed SAI index can be combined with `AND`.
+    - Facets are exact at the consistency level of the request. The coordinator reads the columns of the facets of all the
+      rows that match, so the cost of a request is that of an aggregate such as `count(*)` with the same `WHERE` clause, and
+      it has the same timeout (`aggregation_request_timeout`). No node needs to be upgraded but the coordinator. Facets of
+      `counter` and `vector` columns, of non-frozen user-defined types, and ranges of collections and durations are refused.
+      Users need the `UNMASK` permission to count a masked column. Unlike other aggregates, facets don't raise the client
+      warning about queries without a partition key.
+    - The Java driver 3.x (3.12.1 and earlier) reads the custom payload of a response before its warnings, while the native
+      protocol has them in the opposite order, so it closes the connection on a response with both. Clients that use it
+      should avoid `FACET BY` in queries that raise client warnings, such as `ORDER BY ... ANN OF` or `BM25 OF` at a
+      consistency level above `ONE` or `LOCAL_ONE`, or `=` and `IN` on a column with an analyzed index, and get the counts
+      with `SELECT FACET(...)` instead, which has no payload.
+    - With `-Dcassandra.sai.enable_count_pushdown=true` facets are also taken from SAI indexes of format `ja` without
+      reading rows, in the same cases as `SELECT COUNT(*)` above. All the facets have to be of columns or ranges, and all
+      of their columns and those of the `WHERE` clause, which can be left out, need an index that can serve such a count.
+      Tables with dropped columns don't qualify. The table metric `TotalCountPushdowns` counts these queries too.
+    - The new guardrail `facet_buckets_size_warn_threshold` and `facet_buckets_size_fail_threshold` limits the memory that
+      the distinct values of the facets of a request take on the coordinator, which is 128 bytes and the size of the value
+      for each of them, whether `TOP` returns it or not. The fail threshold is 1/1024 of the heap by default.
+    - JSON indexes find documents in a text column by the values at their paths. After CREATE CUSTOM INDEX books_by_doc
+      ON books (doc) USING 'org.apache.cassandra.index.sai.json.JsonIndex', this query returns the ten cheapest books
+      with the tag walk: SELECT id FROM books WHERE doc.tags = 'walk' AND doc.price < 20 ORDER BY doc.price LIMIT 10.
+      The options of the index and all rules are on the page "JSON indexes" of the documentation.
+    - Conditions on the paths of a document can use the operators of columns, IS MISSING, collection_count() for the
+      length of an array, and AND, OR and NOT. A value has the type that it shows, so doc.price = '12' doesn't find the
+      number 12. A marker needs a type, as in doc.price < (double) ?. Conditions on a path go through arrays only at
+      its end, so a path such as doc.variants.color finds nothing if variants is an array of objects.
+    - The paths in the index option text_paths are split into words. The operator : finds words and "phrases" there, and
+      TOKEN_LIKE, TOKEN_REGEX and TOKEN_FUZZY find single words by a pattern. ORDER BY (doc.title^2, doc.summary)
+      BM25 OF ? LIMIT 10 ranks documents by the words at one or several paths, with the bm25_options of a column.
+      LIKE, REGEX and FUZZY compare whole strings at any path, and the option pattern_paths makes them faster.
+    - If several JSON indexes on a column could find different words, a search for words has to name one of them in
+      included_indexes. Other searches can use any of them.
+    - expr(books_by_doc, ?) takes a whole search as one JSON value, so that a program can put it together. It can be in
+      OpenSearch's language, as {"query": {"bool": {"filter": [{"term": {"tags": "walk"}}]}}, "sort": [{"price": "asc"}]},
+      or in the Data API's, as {"filter": {"tags": "walk"}, "sort": {"price": 1}}. What isn't supported is refused with its
+      place in the value. The documentation lists where the answers differ from those of OpenSearch and the Data API.
+      expr() can be combined by AND with conditions on paths. LIMIT, OFFSET and the choice of columns stay in CQL.
+    - A vector search can have a filter on documents, with conditions on paths or expr() beside ORDER BY embedding
+      ANN OF ? LIMIT 10. The vector can also be in expr(), as knn or $vector. It needs a storage-attached index on the
+      vector column and returns one page of at most 1,000 rows. It reads one replica, whatever the consistency level is.
+    - GEO_DISTANCE, GEO_WITHIN and GEO_WITHIN_BOX find documents by a point at a path, which is an object with "lat" and
+      "lon" or a GeoJSON point. No option is needed for that.
+    - SELECT count(*) with only conditions on documents can count from the lists of a JSON index at ONE and LOCAL_ONE,
+      without reading rows. The property cassandra.index.json.count_from_lists turns that off. SELECT FACET(...) counts
+      columns of the rows that a search finds.
+    - A sorted search can be paged and reads at the consistency level of the query. A search ranked by words needs a
+      LIMIT of at most 1,000. A query can have 64 conditions on documents and 65,501 bytes for them, and a document
+      4,000,000 bytes and 16 levels.
+    - A search that names a masked column needs the SELECT_MASKED or UNMASK permission for it, and its sorted pages and
+      score() need UNMASK.
+    - JSON indexes need the Murmur3Partitioner and storage_compatibility_mode UPGRADING or NONE. They count together with
+      storage-attached indexes for the thresholds sai_indexes_per_table and sai_indexes_total. Their files are components
+      of the SSTables, and the virtual tables system_views.indexes, sai_column_indexes, sstable_indexes and
+      sai_sstable_indexes have them, too. sstable_indexes has the new column "status" for indexes of both kinds, and the
+      new metric SSTablesWithoutIndex counts the SSTables that lack a usable index.
+
+    - `facet`, `ranges`, `queries` and `top` are keywords of CQL, which can still be used as names. In a `SELECT` that starts
+      with a call of a user-defined function named `facet`, quote the name or add its keyspace, as `SELECT facet(...)` counts
+      facets.
+    - User-defined functions need the `EXECUTE` permission in all restrictions. It wasn't checked for a `token()`
+      restriction together with other restrictions of the partition key in `SELECT`, `UPDATE` and `DELETE`, for `!=` and
+      `NOT IN` in `SELECT` and `DELETE`, and for the `expr()` of a custom index in `SELECT`.
+    - SELECT DISTINCT rejects restrictions under OR on columns other than partition key and static columns, as it does
+      outside OR. It accepted them before.
+
+    - This release speaks messaging version DS 24 (114), which tells the other nodes that it supports JSON, LIKE and
+      blob indexes, SAI block compression, trie sstables and trie reads, and serializes partition updates as DS 21 (111),
+      which can hold them in the trie encoding. It serializes everything as DS 20 (110) to the nodes of the earlier 5.0
+      releases. Upgrade from an earlier 5.0 release in two rolling restarts:
+
+        repairs work with the earlier releases, and a node can be rolled back. JSON, LIKE and blob indexes, SAI
+        block compression, trie reads and whole trie sstables in streams stay unavailable, as a node started with the option
+        counts as one that doesn't support them;
+
+    - The files of a JSON index are components of its SSTables, named as those of SAI's other indexes. Earlier releases
+      have no JSON indexes: a node of theirs doesn't start if the schema has one, and an SAI index with the same name
+      can take the files for its own and leave rows out. Before downgrading, drop the JSON indexes while every node is
+      up. Don't use their names for other indexes until the SSTables of that time have been compacted. A rebuild of a
+      JSON index keeps the files of the last build until searches use the new ones, so it needs the disk space of the
+      index twice.
+
+      to cassandra.sai.max_analyzed_size_kb (1024KiB by default on format JA and later, 8KiB on earlier formats) is
+      accepted unindexed. String, frozen and analyzed terms over 32766
+
+    - In the storage compatibility modes UPGRADING and NONE, the time that a transaction log has for an SSTable leaves out
+      its index files and its table of contents, as an index build can write them later. If a node stops in a compaction,
+      an earlier 5.0 release can refuse to start with the logs it finds. Before going back to one, stop the node and look
+      for files named *_txn_*.log in its data directories. If there are any, complete them with this release's
+      sstableutil --cleanup <keyspace> <table>, and check that they are gone. The other modes write the logs as before.
+    - SAI BM25 queries now break equal-score ties deterministically by primary key on replicas as well as coordinators.
+    - SAI queries on tables whose static columns were dropped now expand historical static partition-key entries and
+      skip historical static keys during regular-column full scans, preventing missed rows in filter-then-sort ORDER BY
+      and NOT CONTAINS queries across pre-drop and post-drop SSTables.
+
+      ANN in any key range, to BM25 on all non-single-partition reads, and to generic ordering only when the replica
+      reads the whole ring as a single range. Results can differ across the cap: ANN recall can change; other rows with
+      the same ordering value as the last row can be returned; BM25 on indexes before version ED averages document
+      lengths over different documents. By default the cap is an eighth of the heap at 1 KiB per key divided by
+      concurrent_reads (32768 keys for 8 GiB and 32 reads); 0 or a negative value turns the switch off.
+    - With the new system property cassandra.sai.sort_then_filter_fallback, on by default, an SAI ORDER BY query planned
+      as an ordered scan of the ordering index, post-filtered by the WHERE clause, falls back to filter-then-sort on a
+      replica if the matching rows sort late. It does so once it has read the rows of at least 1024 keys, 8 times as many
+      as planned, and as many as cost the same as the filter-then-sort. The query is then counted as filter-then-sort in
+      the metrics, and other rows with the same ordering value as the last row can be returned. There is no fallback for
+      ANN and BM25 ordering, with hybrid_sort_order: sort_then_filter, with an index hint that includes the ordering
+      index, if the filter-then-sort is expected to exceed cassandra.sai.max_filter_then_sort_keys, or for indexes whose
+      keys can stand for whole partitions: indexes on static columns, those on partition key columns of a table with
+      current or dropped static columns, regular-column full primary-key-map scans on a table with dropped static
+      columns, and all the indexes of a table with clustering columns while one of them has version aa.
+      With the property enabled, a query over several partitions with several indexed conditions can also be planned as an
+      ordered scan where it was planned as filter-then-sort, if the planner expects the ordered scan to cost less.
+
+    - ANN queries on SAI vector indexes with several segments can return more of the nearest rows, above all with
+      strongly compressed vectors, and compare more full vectors for it. The candidate cutoff that spares a segment
+      from comparing the others comes from more rows, the best of all segments with the same compression that were
+      searched before. It is still an approximation, which deleted, replaced or filtered rows can raise too far. The
+      system property cassandra.sai.rerank_floor=false turns it off. A query then compares up to rerank_k rows of each
+      segment at first, and more if it needs more rows. Segments with fused PQ graphs (index version fa, and fb or
+      later with cassandra.sai.vector.enable_fused=true) have no cutoff any more, so they compare that many in any case.
+
     - Storage-attached indexes (SAI) on string columns support LIKE restrictions with the '%' and '_' wildcards
       and optional escaping with ESCAPE, e.g. LIKE 'a!_%' ESCAPE '!'. Indexes with an analyzer ('index_analyzer',
       'case_sensitive': false, 'normalize': true or 'ascii': true) don't serve these restrictions. No index

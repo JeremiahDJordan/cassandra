@@ -123,7 +123,15 @@ public final class AtomicBTreePartition extends AbstractBTreePartition
                                         OpOrder.Group writeOp,
                                         UpdateTransaction indexer)
     {
-        return new Updater(allocator, cloner, writeOp, indexer).addAll(update);
+        Updater updater = new Updater(allocator, cloner, writeOp, indexer);
+        if (!indexer.requiresAtomicApply())
+            return updater.addAll(update);
+
+        // the other updates of the partition have the same indexers, so none of them wins a race with this one
+        synchronized (this)
+        {
+            return updater.addAll(update);
+        }
     }
 
     @VisibleForTesting

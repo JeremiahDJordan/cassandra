@@ -17,8 +17,6 @@
  */
 package org.apache.cassandra.index.sai.virtual;
 
-import org.apache.cassandra.db.ColumnFamilyStore;
-import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.marshal.BooleanType;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
@@ -27,12 +25,7 @@ import org.apache.cassandra.db.virtual.SimpleDataSet;
 import org.apache.cassandra.db.virtual.VirtualTable;
 import org.apache.cassandra.dht.LocalPartitioner;
 import org.apache.cassandra.exceptions.InvalidRequestException;
-import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.SecondaryIndexManager;
-import org.apache.cassandra.index.sai.IndexContext;
-import org.apache.cassandra.index.sai.StorageAttachedIndex;
-import org.apache.cassandra.index.sai.StorageAttachedIndexGroup;
-import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.TableMetadata;
 
 /**
@@ -79,35 +72,18 @@ public class ColumnIndexesSystemView extends AbstractVirtualTable
     {
         SimpleDataSet dataset = new SimpleDataSet(metadata());
 
-        for (String ks : Schema.instance.getUserKeyspaces())
-        {
-            Keyspace keyspace = Schema.instance.getKeyspaceInstance(ks);
-            if (keyspace == null)
-                throw new IllegalArgumentException("Unknown keyspace " + ks);
+        AttachedIndexes.forEach((cfs, index) -> {
+            SecondaryIndexManager manager = cfs.indexManager;
+            String indexName = index.getIndexMetadata().name;
 
-            for (ColumnFamilyStore cfs : keyspace.getColumnFamilyStores())
-            {
-                SecondaryIndexManager manager = cfs.indexManager;
-                StorageAttachedIndexGroup group = StorageAttachedIndexGroup.getIndexGroup(cfs);
-
-                if (group != null)
-                {
-                    for (Index index : group.getIndexes())
-                    {
-                        IndexContext context = ((StorageAttachedIndex) index).getIndexContext();
-                        String indexName = context.getIndexName();
-
-                        dataset.row(ks, indexName)
-                               .column(TABLE_NAME, cfs.name)
-                               .column(COLUMN_NAME, context.getColumnName())
-                               .column(IS_QUERYABLE, manager.isIndexQueryable(index))
-                               .column(IS_BUILDING, manager.isIndexBuilding(indexName))
-                               .column(IS_STRING, context.isLiteral())
-                               .column(ANALYZER, context.getAnalyzerFactory().toString());
-                    }
-                }
-            }
-        }
+            dataset.row(cfs.getKeyspaceName(), indexName)
+                   .column(TABLE_NAME, cfs.name)
+                   .column(COLUMN_NAME, index.columnName())
+                   .column(IS_QUERYABLE, manager.isIndexQueryable(index))
+                   .column(IS_BUILDING, manager.isIndexBuilding(indexName) || index.isBuildingInBackground())
+                   .column(IS_STRING, index.isString())
+                   .column(ANALYZER, index.analyzer());
+        });
 
         return dataset;
     }

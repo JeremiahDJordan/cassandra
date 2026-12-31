@@ -19,6 +19,7 @@ package org.apache.cassandra.index.sai.iterators;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.List;
 
@@ -138,6 +139,48 @@ public class KeyRangeUnionIterator extends KeyRangeIterator
             range.skipTo(nextKey);
     }
 
+    @Override
+    public boolean supportsContains()
+    {
+        if (ranges.isEmpty())
+            return false;
+        for (int i = 0; i < ranges.size(); i++)
+        {
+            if (!ranges.get(i).supportsContains())
+                return false;
+        }
+        return true;
+    }
+
+    @Override
+    public boolean canProbeKey(PrimaryKey key)
+    {
+        for (int i = 0; i < ranges.size(); i++)
+        {
+            if (!ranges.get(i).canProbeKey(key))
+                return false;
+        }
+        return !ranges.isEmpty();
+    }
+
+    @Override
+    public void containsKeys(PrimaryKey[] keys, int count, boolean[] matches)
+    {
+        Arrays.fill(matches, 0, count, false);
+        if (ranges.isEmpty() || count == 0)
+            return;
+        ranges.get(0).containsKeys(keys, count, matches);
+        if (ranges.size() == 1)
+            return;
+        boolean[] childMatches = new boolean[count];
+        for (int r = 1; r < ranges.size(); r++)
+        {
+            ranges.get(r).containsKeys(keys, count, childMatches);
+            for (int i = 0; i < count; i++)
+                matches[i] |= childMatches[i];
+        }
+    }
+
     public void close() throws IOException
     {
         // Due to lazy key fetching, we cannot close iterator immediately
@@ -223,7 +266,7 @@ public class KeyRangeUnionIterator extends KeyRangeIterator
                     return rangeIterators.get(0);
 
                 default:
-                    rangeIterators.sort((a, b) -> a.getMinimum().compareTo(b.getMinimum()));
+                    rangeIterators.sort(Builder::compareMinimums);
                     boolean isDisjoint = true;
                     for (int i = 0; i < rangeIterators.size() - 1; i++)
                     {
@@ -240,6 +283,16 @@ public class KeyRangeUnionIterator extends KeyRangeIterator
                     return isDisjoint ? new KeyRangeConcatIterator(statistics, rangeIterators)
                                       : new KeyRangeUnionIterator(statistics, rangeIterators);
             }
+        }
+
+        // A key without a clustering equals all rows of its partition, so without the second comparison the order isn't
+        // transitive
+        private static int compareMinimums(KeyRangeIterator a, KeyRangeIterator b)
+        {
+            PrimaryKey minA = a.getMinimum();
+            PrimaryKey minB = b.getMinimum();
+            int cmp = minA.compareTo(minB);
+            return cmp != 0 ? cmp : Integer.compare(specificity(minA), specificity(minB));
         }
     }
 }

@@ -17,6 +17,7 @@
  */
 package org.apache.cassandra.db.memtable;
 
+import javax.annotation.Nullable;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.ArrayList;
@@ -264,6 +265,8 @@ public class TrieMemtable extends AbstractShardedMemtable
     @Override
     public long put(PartitionUpdate update, UpdateTransaction indexer, OpOrder.Group opGroup)
     {
+        if (!hasExpiringData && update.stats().minTTL != EncodingStats.NO_STATS.minTTL)
+            hasExpiringData = true;
         DecoratedKey key = update.partitionKey();
         MemtableShard shard = shards[boundaries.getShardForKey(key)];
         long colUpdateTimeDelta = shard.put(update, indexer, opGroup);
@@ -505,6 +508,21 @@ public class TrieMemtable extends AbstractShardedMemtable
     @Override
     public Cell<?> getCellForKey(DecoratedKey partitionKey, Clustering<?> clustering, ColumnMetadata column)
     {
+        CellData<?, ?> cell = getCellData(partitionKey, clustering, column);
+        // The buffer can change after the opOrder is closed.
+        return cell == null ? null : cell.toCell(column, null).clone(HeapCloner.instance);
+    }
+
+    @Override
+    public long getCellTimestamp(DecoratedKey partitionKey, Clustering<?> clustering, ColumnMetadata column)
+    {
+        CellData<?, ?> cell = getCellData(partitionKey, clustering, column);
+        return cell == null ? Long.MIN_VALUE : cell.timestamp();
+    }
+
+    @Nullable
+    private CellData<?, ?> getCellData(DecoratedKey partitionKey, Clustering<?> clustering, ColumnMetadata column)
+    {
         TableMetadata metadata = metadata();
         ByteComparable key = v -> ByteSource.concat(
             partitionKey.asComparableBytes(v),
@@ -516,11 +534,7 @@ public class TrieMemtable extends AbstractShardedMemtable
         // Only one shard can hold the key; go to it directly to use the fast get of the in-memory trie instead of
         // walking a merge cursor over all shards.
         Object cell = shards[boundaries.getShardForKey(partitionKey)].data.get(key);
-        if (!(cell instanceof CellData))
-            return null;
-        return ((CellData<?, ?>) cell).toCell(column, null)
-                                      .clone(HeapCloner.instance); // copy to heap to guard against modifications to the
-                                                                   // buffer after the opOrder is closed
+        return cell instanceof CellData ? (CellData<?, ?>) cell : null;
     }
 
     @Override

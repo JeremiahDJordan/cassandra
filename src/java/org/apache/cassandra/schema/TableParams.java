@@ -18,10 +18,12 @@
 package org.apache.cassandra.schema;
 
 import java.nio.ByteBuffer;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Map.Entry;
 
 import com.google.common.annotations.VisibleForTesting;
+import org.apache.cassandra.db.marshal.BooleanType;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 import com.google.common.base.MoreObjects;
 import com.google.common.base.Objects;
@@ -37,7 +39,6 @@ import org.apache.cassandra.utils.BloomCalculations;
 import org.apache.cassandra.utils.ByteBufferUtil;
 
 import static java.lang.String.format;
-import static java.util.stream.Collectors.toMap;
 import static org.apache.cassandra.schema.TableParams.Option.*;
 
 public final class TableParams
@@ -45,6 +46,7 @@ public final class TableParams
     public enum Option
     {
         ALLOW_AUTO_SNAPSHOT,
+        ALLOW_MULTI_COLUMN_BM25,
         BLOOM_FILTER_FP_CHANCE,
         CACHING,
         COMMENT,
@@ -73,6 +75,11 @@ public final class TableParams
 
     @VisibleForTesting
     public static StorageCompatibilityMode storageCompatibilityModeOverride = null;
+
+    /**
+     * The key in {@link #extensions} of a boolean that enables multi-column BM25 queries and row-overlap tracking.
+     */
+    public static final String ALLOW_MULTI_COLUMN_BM25 = "allow_multi_column_bm25";
 
     public final String comment;
     public final boolean allowAutoSnapshot;
@@ -207,6 +214,26 @@ public final class TableParams
             fail("CDC cannot work if writes skip the commit log. Check your memtable configuration.");
     }
 
+    /**
+     * Checks the values of the extensions that this version knows. {@link #validate} doesn't, as the schema of nodes
+     * that don't know an extension accept any value for it.
+     */
+    public static void validateExtensions(Map<String, ByteBuffer> extensions)
+    {
+        ByteBuffer value = extensions.get(ALLOW_MULTI_COLUMN_BM25);
+        if (value != null && !value.equals(BooleanType.instance.decompose(true)) && !value.equals(BooleanType.instance.decompose(false)))
+            fail("extension %s must be 0x01 (true) or 0x00 (false) (got 0x%s)",
+                 ALLOW_MULTI_COLUMN_BM25,
+                 ByteBufferUtil.bytesToHex(value));
+    }
+
+    /** Whether multi-column BM25 queries and row-overlap tracking are enabled on this table. */
+    public boolean allowMultiColumnBm25()
+    {
+        ByteBuffer value = extensions.get(ALLOW_MULTI_COLUMN_BM25);
+        return value != null && value.equals(BooleanType.instance.decompose(true));
+    }
+
     private static void fail(String format, Object... args)
     {
         throw new ConfigurationException(format(format, args));
@@ -310,6 +337,11 @@ public final class TableParams
         {
             builder.append("AND allow_auto_snapshot = ").append(allowAutoSnapshot)
                    .newLine();
+            if (allowMultiColumnBm25())
+            {
+                builder.append("AND allow_multi_column_bm25 = true")
+                       .newLine();
+            }
         }
 
         builder.append("AND bloom_filter_fp_chance = ").append(bloomFilterFpChance)
@@ -341,11 +373,13 @@ public final class TableParams
                    .newLine();
         }
 
-        builder.append("AND extensions = ").append(extensions.entrySet()
-                                                             .stream()
-                                                             .collect(toMap(Entry::getKey,
-                                                                            e -> "0x" + ByteBufferUtil.bytesToHex(e.getValue()))),
-                                                   false)
+        Map<String, String> renderedExtensions = new LinkedHashMap<>();
+        for (Entry<String, ByteBuffer> entry : extensions.entrySet())
+        {
+            if (usePre50Schema || !ALLOW_MULTI_COLUMN_BM25.equals(entry.getKey()))
+                renderedExtensions.put(entry.getKey(), "0x" + ByteBufferUtil.bytesToHex(entry.getValue()));
+        }
+        builder.append("AND extensions = ").append(renderedExtensions, false)
                .newLine()
                .append("AND gc_grace_seconds = ").append(gcGraceSeconds)
                .newLine();
@@ -405,6 +439,31 @@ public final class TableParams
         {
             allowAutoSnapshot = val;
             return this;
+        }
+
+        public Builder allowMultiColumnBm25(boolean val)
+        {
+            if (val)
+            {
+                if (BooleanType.instance.decompose(true).equals(extensions.get(ALLOW_MULTI_COLUMN_BM25)))
+                    return this;
+                Map<String, ByteBuffer> updated = new LinkedHashMap<>(extensions);
+                updated.put(ALLOW_MULTI_COLUMN_BM25, BooleanType.instance.decompose(true));
+                extensions = ImmutableMap.copyOf(updated);
+            }
+            else if (extensions.containsKey(ALLOW_MULTI_COLUMN_BM25))
+            {
+                Map<String, ByteBuffer> updated = new LinkedHashMap<>(extensions);
+                updated.remove(ALLOW_MULTI_COLUMN_BM25);
+                extensions = ImmutableMap.copyOf(updated);
+            }
+            return this;
+        }
+
+        public boolean allowMultiColumnBm25()
+        {
+            ByteBuffer value = extensions.get(ALLOW_MULTI_COLUMN_BM25);
+            return value != null && value.equals(BooleanType.instance.decompose(true));
         }
 
         public Builder bloomFilterFpChance(double val)

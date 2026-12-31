@@ -1,11 +1,55 @@
-// LLP CHECK FOR C* 5.0
-ifeval::["{evalproduct}" == "dse"]
-* Numerics: `=`, `<`, `>`, `<=`, `>=`, `AND`
-* Strings: `=`, `CONTAINS`, `CONTAINS KEY`, `AND`
-endif::[]
-ifeval::["{evalproduct}" != "dse"]
-* Numerics: `=`, `<`, `>`, `<=`, `>=`, `AND`
-* Strings: `=`, `CONTAINS`, `CONTAINS KEY`, `AND`
-* Strings without an analyzer, booleans and UUIDs: `<`, `>`, `<=`, `>=`, `!=`, `NOT IN`
-* Strings without an analyzer: `LIKE`
-endif::[]
+* Numerics (`tinyint`, `smallint`, `int`, `bigint`, `varint`, `float`, `double`, `decimal`), `date`, `time`,
+`timestamp`, `timeuuid` and `inet`: `=`, `!=`, `<`, `>`, `<=`, `>=`, `IN`, `NOT IN`
+* Strings (`text`, `varchar`, `ascii`): `=`, `IN`, and, without an analyzer, `!=`, `NOT IN`, `<`, `>`, `<=`, `>=`
+in the order of their bytes
+* Strings with the `case_sensitive`, `normalize`, `ascii` or `index_analyzer` options: `:`, which matches any
+term the analyzer makes of a value, and `ORDER BY ... BM25 OF`
+* String pattern operators match either the whole value (on an unanalyzed index or with `ALLOW FILTERING`) or a single
+indexed word (on an analyzed index outside of the primary key):
++
+[cols="1,2,2"]
+|===
+| Match type | Whole value | Single word (analyzed index)
+
+| Wildcards (`%`, `_`, `ESCAPE`)
+| `LIKE` (for example `LIKE 'ab%'`, `LIKE '%bc'`, `LIKE '%b%'`)
+| `TOKEN_LIKE` (literal parts are normalized by the index analyzer without splitting, for example `TOKEN_LIKE 'sho%'`)
+
+| Typing errors (0 to 2 edits, default 2)
+| `FUZZY` (for example `FUZZY 'teh'~1`)
+| `TOKEN_FUZZY` (query term normalized as a single token without stemming, for example `TOKEN_FUZZY 'eror'~1`)
+
+| Regular expression (whole match)
+| `REGEX` / `RLIKE` (for example `REGEX 'item-[0-9]+'`)
+| `TOKEN_REGEX` / `TOKEN_RLIKE` (matched as written against stored tokens with no case folding; with the `standard` analyzer, `TOKEN_REGEX 'err.*'` matches `'Error'` while `TOKEN_REGEX 'Err.*'` does not; the empty string never counts as a token)
+|===
+* Strings outside of the primary key: `NOT (column LIKE 'ab%')`, also written `column NOT LIKE 'ab%'`, and `NOT (...)`
+with `TOKEN_LIKE`, `REGEX`, `RLIKE`, `TOKEN_REGEX`, `TOKEN_RLIKE`, `FUZZY`, `TOKEN_FUZZY` or `:`, each where the
+restriction without `NOT` is supported. They match the rows that it doesn't match, including those without a value for
+the column. `NOT (column TOKEN_LIKE '_%')` and `NOT (column TOKEN_REGEX '.*')` match the rows whose stored value
+produces no tokens (values omitted from the index because they exceed indexing size limits still produce tokens when
+reanalyzed during filtering, so they are not matched)
+* `boolean` and `uuid`: `=`, `!=`, `<`, `>`, `<=`, `>=`, `IN`, `NOT IN`
+* `blob`: `=`, `IN`
+* Frozen collections indexed with `FULL`: `=`
+* Frozen tuples and user-defined types: `=`, `!=`, `IN`, `NOT IN`
+* Every type above with `>=` and `<=`: `BETWEEN ... AND ...`, which includes both bounds
+* Lists and sets: `CONTAINS`, `NOT CONTAINS`
+* Maps: `CONTAINS KEY`, `NOT CONTAINS KEY` (`KEYS` index), `CONTAINS`, `NOT CONTAINS` (`VALUES` index), and
+`map[key] = value`, `!=`, `<`, `>`, `<=`, `>=` (`ENTRIES` index)
+* Vectors: `ORDER BY ... ANN OF`, and `GEO_DISTANCE(column, [latitude, longitude]) <` or `<=` with the
+`euclidean` similarity function
+* Points (`'PointType'`, longitude first): `GEO_DISTANCE(column, point) <` or `<=` with a distance in meters,
+`GEO_WITHIN(column, polygon)` and `GEO_WITHIN_BOX(column, southwest, northeast)`, and
+`ORDER BY GEO_DISTANCE(column, point)` with a `LIMIT`
+* Lines and polygons (`'LineStringType'` and `'PolygonType'`): `GEO_WITHIN(column, polygon)`,
+`GEO_WITHIN_BOX(column, southwest, northeast)` and `GEO_INTERSECTS(column, polygon)`, and for polygons
+`GEO_CONTAINS(column, point)`
+* `NOT (...)` around a geo condition on points, lines or polygons, which also finds the rows without one
+* Places in a text column, latitude first as in `'52.37,4.9'`, with the index option `'geo_format': 'lat_lon'`:
+`GEO_DISTANCE(column, point) <` or `<=`, `GEO_WITHIN_BOX(column, southwest, northeast)`, `NOT (...)` around them, and
+`ORDER BY GEO_DISTANCE(column, point)` with a `LIMIT`. A text that isn't a place can be written, so a typing error goes
+unnoticed, and is only found by `NOT (...)`
+* `ORDER BY ... ASC` and `DESC` on a regular column with a non-analyzed index, except `decimal`, `varint`, `inet`,
+geospatial types and collections
+* `AND`, `OR` and parentheses to combine these restrictions

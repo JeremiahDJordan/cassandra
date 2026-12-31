@@ -82,6 +82,7 @@ import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.Throwables;
 import org.apache.lucene.index.CorruptIndexException;
 
+import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_INDEX_READS_DISABLED;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_TABLE_STATE_METRICS_ENABLED;
 
 /**
@@ -103,6 +104,10 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
     private final ColumnFamilyStore baseCfs;
 
     private final SSTableContextManager contextManager;
+    private final Object sharedRowsLock = new Object();
+    @Nullable
+    private volatile SaiSharedRows sharedRows;
+    private boolean sharedRowsClosed;
 
     // The SAI version of the table, which new memtables and writers use (see currentVersion)
     private volatile Version version;
@@ -144,6 +149,102 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
     {
         assert index instanceof StorageAttachedIndex;
         indices.add((StorageAttachedIndex) index);
+        maybeInitSharedRows();
+    }
+
+    @Nullable
+    public SaiSharedRows getOrCreateSharedRows()
+    {
+        return maybeInitSharedRows();
+    }
+
+    @VisibleForTesting
+    public void reloadSharedRowsForTesting()
+    {
+        if (SAI_INDEX_READS_DISABLED.getBoolean())
+            return;
+        SaiSharedRows old;
+        synchronized (this)
+        {
+            synchronized (sharedRowsLock)
+            {
+                if (sharedRowsClosed || !shouldTrackSharedRows())
+                    return;
+                old = sharedRows;
+                sharedRows = new SaiSharedRows(baseCfs, contextManager);
+            }
+        }
+        if (old != null)
+            old.close();
+    }
+
+    @Override
+    public void onTableMetadataChanged()
+    {
+        if (shouldTrackSharedRows())
+        {
+            maybeInitSharedRows();
+            return;
+        }
+        SaiSharedRows toDelete = null;
+        synchronized (sharedRowsLock)
+        {
+            if (!shouldTrackSharedRows())
+            {
+                toDelete = sharedRows;
+                sharedRows = null;
+            }
+        }
+        if (toDelete != null)
+            toDelete.deleteFiles();
+    }
+
+    @Nullable
+    private SaiSharedRows maybeInitSharedRows()
+    {
+        if (!shouldTrackSharedRows())
+            return null;
+        SaiSharedRows current = sharedRows;
+        if (current != null)
+            return current;
+        SaiSharedRows created;
+        synchronized (this)
+        {
+            synchronized (sharedRowsLock)
+            {
+                if (sharedRowsClosed || !shouldTrackSharedRows())
+                    return null;
+                current = sharedRows;
+                if (current != null)
+                    return current;
+                created = new SaiSharedRows(baseCfs, contextManager);
+                sharedRows = created;
+            }
+        }
+        created.triggerBackgroundCompareIfNeeded();
+        return created;
+    }
+
+    private boolean shouldTrackSharedRows()
+    {
+        return !SAI_INDEX_READS_DISABLED.getBoolean()
+               && baseCfs.metadata().params.allowMultiColumnBm25()
+               && hasMultipleAnalyzedTextIndexes();
+    }
+
+    private boolean hasMultipleAnalyzedTextIndexes()
+    {
+        int analyzed = 0;
+        for (StorageAttachedIndex index : indices)
+        {
+            IndexContext ctx = index.getIndexContext();
+            if (ctx.isIndexed() && ctx.isLiteral() && ctx.isAnalyzed() && !ctx.isCollection())
+            {
+                if (++analyzed >= 2)
+                    return true;
+            }
+        }
+        return false;
     }
 
     @Override
@@ -152,6 +253,17 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
         assert index instanceof StorageAttachedIndex;
         boolean removed = indices.remove(index);
         assert removed : "Cannot remove non-existing index " + index;
+        SaiSharedRows toDelete = null;
+        synchronized (sharedRowsLock)
+        {
+            if (!shouldTrackSharedRows())
+            {
+                toDelete = sharedRows;
+                sharedRows = null;
+            }
+        }
+        if (toDelete != null)
+            toDelete.deleteFiles();
         /*
          * per index files are dropped via {@link StorageAttachedIndex#getInvalidateTask()}
          */
@@ -180,6 +292,15 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
     {
         // in case of dropping table, sstable contexts should already been removed by SSTableListChangedNotification.
         // in case of removing last index from group,  sstable contexts should already been removed by StorageAttachedIndexGroup#removeIndex
+        SaiSharedRows current;
+        synchronized (sharedRowsLock)
+        {
+            sharedRowsClosed = true;
+            current = sharedRows;
+            sharedRows = null;
+        }
+        if (current != null)
+            current.deleteFiles();
         queryMetrics.release();
         groupMetrics.release();
         stateMetrics.ifPresent(TableStateMetrics::release);
@@ -190,6 +311,16 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
     public void unload()
     {
         baseCfs.getTracker().unsubscribe(this);
+
+        SaiSharedRows current;
+        synchronized (sharedRowsLock)
+        {
+            sharedRowsClosed = true;
+            current = sharedRows;
+            sharedRows = null;
+        }
+        if (current != null)
+            current.close();
 
         contextManager.clear();
         queryMetrics.release();
@@ -242,6 +373,12 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
             public void updateRow(Row oldRow, Row newRow)
             {
                 forEach(indexer -> indexer.updateRow(oldRow, newRow));
+            }
+
+            @Override
+            public void removeRowData(Row oldRowData)
+            {
+                forEach(indexer -> indexer.removeRowData(oldRowData));
             }
 
             @Override
@@ -372,6 +509,9 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
             Memtable discarded = ((MemtableDiscardedNotification) notification).memtable;
             indices.forEach(index -> index.getIndexContext().discardMemtable(discarded));
             memtableVersions.remove(discarded);
+            SaiSharedRows current = sharedRows;
+            if (current != null)
+                current.onMemtableDiscarded(discarded);
         }
     }
 
@@ -404,6 +544,9 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
         {
             // This means at least one sstable had invalid per-sstable components, so mark all indexes non-queryable.
             indices.forEach(StorageAttachedIndex::makeIndexNonQueryable);
+            SaiSharedRows shared = sharedRows;
+            if (shared != null && !removed.isEmpty())
+                shared.onSSTableChanged(removed, Collections.emptyList());
             return indexes;
         }
 
@@ -420,6 +563,9 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
                 incomplete.add(index);
             }
         }
+        SaiSharedRows shared = sharedRows;
+        if (shared != null)
+            shared.onSSTableChanged(removed, added);
         return incomplete;
     }
 
@@ -484,6 +630,30 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
         }
 
         return complete;
+    }
+
+    @Override
+    public void checkCompleteForImport(Descriptor descriptor)
+    {
+        Set<IndexContext> contexts = new HashSet<>();
+        for (StorageAttachedIndex index : indices)
+            contexts.add(index.getIndexContext());
+
+        IndexDescriptor indexDescriptor = IndexDescriptor.load(descriptor, baseCfs.metadata(), contexts);
+        if (!indexDescriptor.perSSTableComponents().isComplete())
+            throw new IllegalStateException(String.format("Missing SAI index to import for SSTable %s on %s.%s",
+                                                          descriptor,
+                                                          baseCfs.getKeyspaceName(),
+                                                          baseCfs.getTableName()));
+
+        for (IndexContext context : contexts)
+        {
+            if (!indexDescriptor.perIndexComponents(context).isComplete())
+                throw new IllegalStateException(String.format("Missing SAI index to import for index %s on %s.%s",
+                                                              context.getIndexName(),
+                                                              baseCfs.getKeyspaceName(),
+                                                              baseCfs.getTableName()));
+        }
     }
 
     /**
@@ -663,7 +833,7 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
                     logger.info("Table {} now uses SAI on-disk format version {} instead of the configured {}, " +
                                 "which can't write its {}; {} is the newest version {}",
                                 table, decided, selected, selected.firstUnwritableIndex(table, indexes), decided,
-                                decided.equals(Version.LATEST) ? "this release writes" : "of its existing SAI components");
+                                decided.onOrAfter(Version.LATEST) ? "this release writes" : "of its existing SAI components");
                 version = decided;
             }
             return decided;

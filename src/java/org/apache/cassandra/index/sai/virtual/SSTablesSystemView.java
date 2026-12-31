@@ -17,8 +17,8 @@
  */
 package org.apache.cassandra.index.sai.virtual;
 
-import org.apache.cassandra.db.ColumnFamilyStore;
-import org.apache.cassandra.db.Keyspace;
+import java.util.Locale;
+
 import org.apache.cassandra.db.marshal.LongType;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.virtual.AbstractVirtualTable;
@@ -27,14 +27,8 @@ import org.apache.cassandra.db.virtual.VirtualTable;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.dht.LocalPartitioner;
 import org.apache.cassandra.dht.Token;
-import org.apache.cassandra.index.Index;
-import org.apache.cassandra.index.sai.IndexContext;
-import org.apache.cassandra.index.sai.SSTableIndex;
-import org.apache.cassandra.index.sai.StorageAttachedIndex;
-import org.apache.cassandra.index.sai.StorageAttachedIndexGroup;
-import org.apache.cassandra.io.sstable.Descriptor;
+import org.apache.cassandra.index.sai.AttachedIndex;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
-import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.TableMetadata;
 
 /**
@@ -49,6 +43,7 @@ public class SSTablesSystemView extends AbstractVirtualTable
     static final String SSTABLE_NAME = "sstable_name";
     static final String TABLE_NAME = "table_name";
     static final String COLUMN_NAME = "column_name";
+    static final String STATUS = "status";
     static final String FORMAT_VERSION = "format_version";
     static final String CELL_COUNT = "cell_count";
     static final String MIN_ROW_ID = "min_row_id";
@@ -69,6 +64,7 @@ public class SSTablesSystemView extends AbstractVirtualTable
                            .addClusteringColumn(SSTABLE_NAME, UTF8Type.instance)
                            .addRegularColumn(TABLE_NAME, UTF8Type.instance)
                            .addRegularColumn(COLUMN_NAME, UTF8Type.instance)
+                           .addRegularColumn(STATUS, UTF8Type.instance)
                            .addRegularColumn(FORMAT_VERSION, UTF8Type.instance)
                            .addRegularColumn(CELL_COUNT, LongType.instance)
                            .addRegularColumn(MIN_ROW_ID, LongType.instance)
@@ -85,52 +81,34 @@ public class SSTablesSystemView extends AbstractVirtualTable
     {
         SimpleDataSet dataset = new SimpleDataSet(metadata());
 
-        for (String ks : Schema.instance.getUserKeyspaces())
-        {
-            Keyspace keyspace = Schema.instance.getKeyspaceInstance(ks);
-            if (keyspace == null)
-                throw new IllegalArgumentException("Unknown keyspace " + ks);
+        AttachedIndexes.forEach((cfs, index) -> {
+            Token.TokenFactory tokenFactory = cfs.metadata().partitioner.getTokenFactory();
 
-            for (ColumnFamilyStore cfs : keyspace.getColumnFamilyStores())
+            for (AttachedIndex.SSTableState state : index.sstables())
             {
-                StorageAttachedIndexGroup group = StorageAttachedIndexGroup.getIndexGroup(cfs);
+                // Empty indexes were introduced to make negative searches
+                // (NOT_EQ, NOT_CONTAINS, NOT_CONTAINS_KEY) work, but they don't have any representation
+                // on disk, so for backwards compatibility we're not reporting them.
+                if (state.isEmpty())
+                    continue;
 
-                if (group != null)
-                {
-                    Token.TokenFactory tokenFactory = cfs.metadata().partitioner.getTokenFactory();
+                SSTableReader sstable = state.sstable;
+                AbstractBounds<Token> bounds = sstable.getBounds();
 
-                    for (Index index : group.getIndexes())
-                    {
-                        IndexContext indexContext = ((StorageAttachedIndex)index).getIndexContext();
-
-                        for (SSTableIndex sstableIndex : indexContext.getView())
-                        {
-                            // Empty indexes were introduced to make negative searches
-                            // (NOT_EQ, NOT_CONTAINS, NOT_CONTAINS_KEY) work, but they don't have any representation
-                            // on disk, so for backwards compatibility we're not reporting them.
-                            if (sstableIndex.isEmpty())
-                                continue;
-
-                            SSTableReader sstable = sstableIndex.getSSTable();
-                            Descriptor descriptor = sstable.descriptor;
-                            AbstractBounds<Token> bounds = sstable.getBounds();
-
-                            dataset.row(ks, indexContext.getIndexName(), sstable.getFilename())
-                                   .column(TABLE_NAME, descriptor.cfname)
-                                   .column(COLUMN_NAME, indexContext.getColumnName())
-                                   .column(FORMAT_VERSION, sstableIndex.getVersion().toString())
-                                   .column(CELL_COUNT, sstableIndex.getRowCount())
-                                   .column(MIN_ROW_ID, sstableIndex.minSSTableRowId())
-                                   .column(MAX_ROW_ID, sstableIndex.maxSSTableRowId())
-                                   .column(START_TOKEN, tokenFactory.toString(bounds.left))
-                                   .column(END_TOKEN, tokenFactory.toString(bounds.right))
-                                   .column(PER_TABLE_DISK_SIZE, sstableIndex.sizeOfPerSSTableComponents())
-                                   .column(PER_COLUMN_DISK_SIZE, sstableIndex.sizeOfPerColumnComponents());
-                        }
-                    }
-                }
+                dataset.row(cfs.getKeyspaceName(), index.getIndexMetadata().name, sstable.getFilename())
+                       .column(TABLE_NAME, sstable.descriptor.cfname)
+                       .column(COLUMN_NAME, index.columnName())
+                       .column(STATUS, state.status.name().toLowerCase(Locale.ROOT))
+                       .column(FORMAT_VERSION, state.version)
+                       .column(CELL_COUNT, state.cellCount)
+                       .column(MIN_ROW_ID, state.minRowId)
+                       .column(MAX_ROW_ID, state.maxRowId)
+                       .column(START_TOKEN, tokenFactory.toString(bounds.left))
+                       .column(END_TOKEN, tokenFactory.toString(bounds.right))
+                       .column(PER_TABLE_DISK_SIZE, state.sharedDiskSize())
+                       .column(PER_COLUMN_DISK_SIZE, state.diskSize());
             }
-        }
+        });
 
         return dataset;
     }

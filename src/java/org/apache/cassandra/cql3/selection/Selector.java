@@ -148,6 +148,14 @@ public abstract class Selector
         }
 
         /**
+         * @return whether the selectors give the same result in whatever order the rows come, unlike those of a column, which have the value of the first row
+         */
+        public boolean ignoresOrder()
+        {
+            return false;
+        }
+
+        /**
          * Checks if this factory creates <code>writetime</code> selectors instances.
          *
          * @return <code>true</code> if this factory creates <code>writetime</code> selectors instances,

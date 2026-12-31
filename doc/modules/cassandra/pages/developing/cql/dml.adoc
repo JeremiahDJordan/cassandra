@@ -92,6 +92,33 @@ is equivalent to `WRITETIME`. In the other cases, it returns the largest timesta
 The `WRITETIME` and `TTL` functions can be used on multi-cell columns such as non-frozen collections or non-frozen
 user-defined types. In that case, the functions will return the list of timestamps or TTLs for each selected cell.
 
+[[score-function]]
+==== `SCORE` function
+
+In queries with `ORDER BY ... BM25 OF` or `ORDER BY ... ANN OF`, or with an `expr()` on a JSON index that sorts by the words
+of a text or by the similarity to a vector, `SCORE()` selects the score that orders each row, as a `float`. Higher scores
+are better:
+
+[source,cql]
+----
+include::cassandra:example$CQL/query_with_score.cql[]
+----
+
+With `ANN OF` or `$vector`, the score is the similarity computed from the full vectors, even when `rerank_k` is 0.
+The calculation uses floating-point arithmetic. For example, in a dot product, adding very large terms of opposite
+signs can lose the contribution of smaller terms. Rows with equal scores can come in any order.
+With `BM25 OF`, scores are only meant to order the rows of one result, because each replica
+computes them from the statistics of its own data.
+
+In a ranked text search on a JSON index, a row has the same score on all pages of a query. If the rows with the best words for a prefix or a word
+with typing errors are followed by rows with other words, these have scores and an order of their own.
+
+`SCORE()` can't be used in other queries, which are the ones without an order, ordered by the values of a column or of a
+path, or with an `expr()` that gives the rows no score. Neither can it be used with aggregate functions, `GROUP BY` or
+`SELECT DISTINCT`, or outside of the selection. If the keyspace of the table has a user-defined function `score()` without
+arguments, use `system.score()`. Statements that were prepared before the function was created keep selecting the score
+while they are in the cache of prepared statements, also if a client prepares the same text again.
+
 [[where-clause]]
 === The `WHERE` clause
 
@@ -274,6 +301,89 @@ include::cassandra:example$CQL/query_nofail_allow_filtering.cql[]
 ----
 include::example$CQL/query_with_ann_options.cql[]
 ----
+
+In `ann_options`, you can mix literals with positional or named bind markers for `rerank_k` (`int`) and `use_pruning` (`boolean`).
+
+[source,cql]
+----
+SELECT * FROM embeddings ORDER BY vector ANN OF ? LIMIT ?
+WITH ann_options = {'rerank_k': ?, 'use_pruning': true};
+----
+
+To filter a vector search by a JSON document, use conditions on the paths of a document that has a
+xref:cassandra:developing/cql/indexing/json-indexes.adoc[JSON index], or `expr()` with this index. The vector can be in `ORDER BY` or in `expr()`.
+
+[source,cql]
+----
+SELECT id, score() FROM books WHERE doc.year = 2025
+ORDER BY embedding ANN OF [1, 0] LIMIT 10 WITH ann_options = {'rerank_k': 50};
+
+SELECT id, score() FROM books WHERE expr(books_by_doc,
+    '{"filter":{"year":2025},"sort":{"$vector":[1,0]}}') LIMIT 10;
+----
+
+Both queries use the storage-attached index on the vector column. `$vector` uses the regular `vector<float, n>`
+column named by the JSON index option `vector_column`, or the only such column in the table.
+A larger `rerank_k` finds more of the rows that are really the nearest, and costs more.
+Use `ORDER BY` to supply `ann_options`. A positive `rerank_k` must be at least the `LIMIT` and is subject to the
+configured guardrail. A nonpositive value disables reranking. The vector index applies the setting separately
+to each partition named by `IN` and can search multiple index segments for each partition.
+
+An ANN query needs a `LIMIT` (at most 1000 by default). With `$vector` the limit cannot exceed 1000.
+It returns one page regardless of the requested row count per page. A page weight threshold can shorten the result.
+The query reads one replica per range or partition without reconciling replicas. It rejects `SERIAL` and `LOCAL_SERIAL`.
+It warns when it lowers a requested consistency level such as `QUORUM` to `ONE` or `LOCAL_QUORUM` to `LOCAL_ONE`.
+
+[[bm25-options]]
+=== BM25 options
+
+By default, `SELECT` queries using `BM25` ordering only return the rows that contain all the distinct terms that the
+analyzer of the index makes of the query. A set of options can lower the number of terms that a row must contain:
+
+[source,cql]
+----
+include::example$CQL/query_with_bm25_options.cql[]
+----
+
+The options are:
+
+* `operator`: `AND`, the default, requires all the terms, and `OR` requires any of them.
+* `minimum_should_match`: the number of distinct terms that are required, as a positive integer or as a percentage of
+the terms of the query from `1%` to `100%`. A percentage is rounded down, but at least one term is required. If the
+number is greater than the number of terms of the query, no rows are returned. This option implies `OR`, and can't be
+combined with `AND`. With `best_fields_per_word` and `cross_fields`, a word that the analyzer of only some of the columns
+drops, such as a stop word, isn't counted under `AND` or a `minimum_should_match` other than `1`.
+* `type`: for multi-column BM25 queries (`ORDER BY (title ^ 2.0, body) BM25 OF 'query'`), selects
+`best_fields_per_word` (the default, per-column IDF with the best-scoring column per aligned word), `cross_fields`
+(shared IDF across participating columns for the same term form, with the best-scoring column per aligned word),
+`best_fields` (evaluates `operator` and `minimum_should_match` on each column independently and takes the highest
+matching column score for the whole query), or `most_fields` (evaluates `operator` and `minimum_should_match` on each
+column independently and sums the BM25 scores of all matching columns). Column weights must be in `[0.01, 100.0]`
+(default `1.0`). Multi-column BM25 requires the table option `allow_multi_column_bm25 = true` (default `false`), set on
+`CREATE TABLE` or `ALTER TABLE`. `type` is refused on single-column BM25 queries, and `FACET BY` is refused on
+multi-column BM25 queries. Multi-column BM25 requires messaging version `DS_24` across contacted nodes.
+* `tie_breaker`: for multi-column BM25 queries, a float in `[0.0, 1.0]` (default `0.0`) that adds that share of the
+other matching columns' scores alongside the best column. Allowed with `best_fields_per_word`, `cross_fields`, and
+`best_fields`, and refused with `most_fields` or on single-column BM25 queries.
+* `fuzziness`: for single-column and multi-column BM25 queries on SAI format `JA` indexes, allows Damerau-Levenshtein
+edit matching on analyzed query words (`0`, `1`, `2`, or `AUTO`, which allows 0 edits for 1-2 code points, 1 edit for
+3-5, and 2 edits for 6 or more). A word of more than 64 code points only matches exactly. Requires
+messaging version `DS_24` across contacted nodes.
+* `prefix_length`: number of leading code points that must match exactly for fuzzy matching, from `0` to `20` (default
+`0`). Requires a non-zero `fuzziness`.
+* `prefix`: `'true'` or `'false'` (default `'false'`). When `'true'`, matches the last analyzed query word as a prefix
+(taking precedence over `fuzziness` on that last word), also if it is a single letter. Requires SAI format `JA` indexes
+and messaging version `DS_24` across contacted nodes.
+* `max_expansions`: maximum number of expanded index terms per pattern word (`1` to `200` for fuzzy-only queries, `1` to
+`1000` when `prefix` is `'true'`; defaults are `50` for fuzzy and `200` for prefix). When `prefix` is `'true'`, the
+fuzzy words before the last one still have at most `200`. The expansions of all words, times the columns that are
+searched for them, can't be more than `8000`, and count twice if a `tie_breaker` or `most_fields` makes a search read
+them twice. A query that sets a larger `max_expansions` is refused, and the defaults are lowered to fit. Requires
+`fuzziness` or `prefix`. `FACET BY` is refused with `fuzziness` or `prefix`.
+
+A query on several columns, or with `fuzziness` or `prefix`, can have at most `512` words. Each replica chooses the
+expansions and counts the documents and terms for the scores from its own data, so the same row can have another score
+on another replica.
 
 [[index-hints]]
 === Index hints

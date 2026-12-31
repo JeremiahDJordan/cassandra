@@ -18,8 +18,10 @@
 package org.apache.cassandra.index.sai.disk;
 
 import java.nio.ByteBuffer;
+import java.util.BitSet;
 import java.util.Iterator;
 import java.util.List;
+import javax.annotation.Nullable;
 
 import com.google.common.base.Preconditions;
 
@@ -35,6 +37,8 @@ public class MemtableTermsIterator implements TermsIterator
     private final ByteBuffer minTerm;
     private final ByteBuffer maxTerm;
     private final Iterator<Pair<ByteComparable.Preencoded, List<RowMapping.RowIdWithFrequency>>> iterator;
+    @Nullable
+    private final BitSet rows;
 
     private Pair<ByteComparable.Preencoded, List<RowMapping.RowIdWithFrequency>> current;
 
@@ -45,10 +49,22 @@ public class MemtableTermsIterator implements TermsIterator
                                  ByteBuffer maxTerm,
                                  Iterator<Pair<ByteComparable.Preencoded, List<RowMapping.RowIdWithFrequency>>> iterator)
     {
+        this(minTerm, maxTerm, iterator, null);
+    }
+
+    /**
+     * @param rows where to add the ids of the rows of the postings, if not null
+     */
+    public MemtableTermsIterator(ByteBuffer minTerm,
+                                 ByteBuffer maxTerm,
+                                 Iterator<Pair<ByteComparable.Preencoded, List<RowMapping.RowIdWithFrequency>>> iterator,
+                                 @Nullable BitSet rows)
+    {
         Preconditions.checkArgument(iterator != null);
         this.minTerm = minTerm;
         this.maxTerm = maxTerm;
         this.iterator = iterator;
+        this.rows = rows;
     }
 
     @Override
@@ -81,11 +97,22 @@ public class MemtableTermsIterator implements TermsIterator
         minSSTableRowId = Math.min(minSSTableRowId, minSegmentRowID);
         maxSSTableRowId = Math.max(maxSSTableRowId, maxSegmentRowID);
 
+        if (rows != null)
+            for (RowMapping.RowIdWithFrequency posting : list)
+                rows.set(posting.rowId);
+
         var it = list.iterator();
 
         return new PostingList()
         {
             int frequency;
+            int[] positions;
+
+            @Override
+            public int[] positions()
+            {
+                return positions;
+            }
 
             @Override
             public int nextPosting()
@@ -97,6 +124,7 @@ public class MemtableTermsIterator implements TermsIterator
 
                 var rowIdWithFrequency = it.next();
                 frequency = rowIdWithFrequency.frequency;
+                positions = rowIdWithFrequency.positions;
                 return rowIdWithFrequency.rowId;
             }
 

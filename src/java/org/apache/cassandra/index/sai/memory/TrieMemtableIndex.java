@@ -21,6 +21,7 @@ package org.apache.cassandra.index.sai.memory;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.Iterator;
 import java.util.List;
@@ -36,30 +37,44 @@ import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.PartitionPosition;
+import org.apache.cassandra.db.RegularAndStaticColumns;
+import org.apache.cassandra.db.Slices;
+import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.db.memtable.AbstractShardedMemtable;
 import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.db.memtable.ShardBoundaries;
 import org.apache.cassandra.db.rows.Cell;
+import org.apache.cassandra.db.rows.Row;
+import org.apache.cassandra.db.rows.Unfiltered;
+import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.dht.AbstractBounds;
+import org.apache.cassandra.dht.Bounds;
+import org.apache.cassandra.index.json.pattern.Words;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.disk.format.Version;
+import org.apache.cassandra.index.sai.disk.v10.V10OnDiskFormat;
 import org.apache.cassandra.index.sai.analyzer.AbstractAnalyzer;
 import org.apache.cassandra.index.sai.disk.vector.AbstractMemtableIndex;
+import org.apache.cassandra.index.sai.geo.GeoOrder;
 import org.apache.cassandra.index.sai.iterators.KeyRangeConcatIterator;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIntersectionIterator;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
 import org.apache.cassandra.index.sai.iterators.KeyRangeLazyIterator;
+import org.apache.cassandra.index.sai.iterators.KeyRangeUnionIterator;
 import org.apache.cassandra.index.sai.memory.MemoryIndex.PkWithFrequency;
 import org.apache.cassandra.index.sai.plan.Expression;
 import org.apache.cassandra.index.sai.plan.Orderer;
 import org.apache.cassandra.index.sai.utils.BM25Utils;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithByteComparable;
+import org.apache.cassandra.index.sai.utils.PrimaryKeyWithDistance;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithSortKey;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
+import org.apache.cassandra.io.sstable.SSTableReadsListener;
 import org.apache.cassandra.io.util.FileUtils;
+import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.sensors.Context;
 import org.apache.cassandra.sensors.RequestSensors;
 import org.apache.cassandra.sensors.RequestTracker;
@@ -76,7 +91,7 @@ import org.apache.cassandra.utils.concurrent.OpOrder;
 public class TrieMemtableIndex extends AbstractMemtableIndex
 {
     private final ShardBoundaries boundaries;
-    private final MemoryIndex[] rangeIndexes;
+    private final TrieMemoryIndex[] rangeIndexes;
     private final IndexContext indexContext;
     private final AbstractType<?> validator;
     private final LongAdder writeCount = new LongAdder();
@@ -85,6 +100,11 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
 
     private final Context sensorContext;
     private final RequestTracker requestTracker;
+
+    // Whether some row had an empty value of a type whose empty values aren't indexed
+    private volatile boolean hasUnindexedValues;
+    // Whether some row had a value without exact order (e.g. empty value or NaN)
+    private volatile boolean hasNonExactOrderValues;
 
     public TrieMemtableIndex(IndexContext indexContext, Memtable memtable, Version version)
     {
@@ -101,7 +121,7 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
     {
         super(indexContext, memtable, version);
         this.boundaries = indexContext.columnFamilyStore().localRangeSplits(shardCount);
-        this.rangeIndexes = new MemoryIndex[boundaries.shardCount()];
+        this.rangeIndexes = new TrieMemoryIndex[boundaries.shardCount()];
         this.indexContext = indexContext;
         this.validator = indexContext.getValidator();
         for (int shard = 0; shard < boundaries.shardCount(); shard++)
@@ -149,6 +169,71 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
     public int shardCount()
     {
         return rangeIndexes.length;
+    }
+
+    /** Whether some rows may have a value that this index holds nothing for, not even a document length. */
+    public boolean hasUnindexedValues()
+    {
+        return hasUnindexedValues;
+    }
+
+    /**
+     * Whether every non-null value written to this index has exact order and no term was skipped
+     * (see {@link V10OnDiskFormat#EXACT_COUNT}).
+     */
+    public boolean hasExactCount()
+    {
+        if (hasUnindexedValues || hasNonExactOrderValues)
+            return false;
+        for (TrieMemoryIndex memoryIndex : rangeIndexes)
+        {
+            if (memoryIndex.hasSkippedTerms() || memoryIndex.hasTruncatedTerms())
+                return false;
+        }
+        return true;
+    }
+
+    public boolean hasTruncatedTerms()
+    {
+        for (TrieMemoryIndex memoryIndex : rangeIndexes)
+        {
+            if (memoryIndex.hasTruncatedTerms())
+                return true;
+        }
+        return false;
+    }
+
+    public boolean hasSkippedTerms()
+    {
+        for (TrieMemoryIndex memoryIndex : rangeIndexes)
+        {
+            if (memoryIndex.hasSkippedTerms())
+                return true;
+        }
+        return false;
+    }
+
+    public boolean hasSkippedRemovals()
+    {
+        for (TrieMemoryIndex memoryIndex : rangeIndexes)
+        {
+            if (memoryIndex.hasSkippedRemovals())
+                return true;
+        }
+        return false;
+    }
+
+    private boolean indexesValue(@Nullable ByteBuffer value)
+    {
+        boolean indexed = TypeUtil.indexesValue(value, validator);
+        if (value != null)
+        {
+            if (!indexed && !hasUnindexedValues)
+                hasUnindexedValues = true;
+            if (!hasNonExactOrderValues && !V10OnDiskFormat.hasExactOrder(validator, value))
+                hasNonExactOrderValues = true;
+        }
+        return indexed;
     }
 
     @Override
@@ -212,7 +297,13 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
     @Override
     public void index(DecoratedKey key, Clustering clustering, ByteBuffer value, Memtable memtable, OpOrder.Group opGroup)
     {
-        if (value == null || (value.remaining() == 0 && TypeUtil.skipsEmptyValue(validator)))
+        index(key, clustering, value, memtable, opGroup, null);
+    }
+
+    @Override
+    public void index(DecoratedKey key, Clustering clustering, ByteBuffer value, Memtable memtable, OpOrder.Group opGroup, @Nullable Row row)
+    {
+        if (!indexesValue(value))
             return;
 
         RequestSensors sensors = requestTracker.get();
@@ -222,15 +313,16 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
                                                          allocatedBytes -> {
                                                              memtable.markExtraOnHeapUsed(allocatedBytes, opGroup);
                                                              estimatedOnHeapMemoryUsed.add(allocatedBytes);
-                                                             if (sensors != null)
+                                                             if (sensors != null && allocatedBytes > 0)
                                                                  sensors.incrementSensor(sensorContext, Type.INDEX_WRITE_BYTES, allocatedBytes);
                                                          },
                                                          allocatedBytes -> {
                                                              memtable.markExtraOffHeapUsed(allocatedBytes, opGroup);
                                                              estimatedOffHeapMemoryUsed.add(allocatedBytes);
-                                                             if (sensors != null)
+                                                             if (sensors != null && allocatedBytes > 0)
                                                                  sensors.incrementSensor(sensorContext, Type.INDEX_WRITE_BYTES, allocatedBytes);
-                                                         });
+                                                         },
+                                                         row);
         writeCount.increment();
         onIndexUpdated();
     }
@@ -238,12 +330,31 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
     @Override
     public void update(DecoratedKey key, Clustering clustering, ByteBuffer oldValue, ByteBuffer newValue, Memtable memtable, OpOrder.Group opGroup)
     {
-        int oldRemaining = oldValue == null ? 0 : oldValue.remaining();
-        int newRemaining = newValue == null ? 0 : newValue.remaining();
-        if (oldRemaining == 0 && newRemaining == 0)
+        update(key, clustering, oldValue, newValue, memtable, opGroup, null, true);
+    }
+
+    @Override
+    public void update(DecoratedKey key, Clustering clustering, ByteBuffer oldValue, ByteBuffer newValue, Memtable memtable, OpOrder.Group opGroup, @Nullable Row newRow)
+    {
+        update(key, clustering, oldValue, newValue, memtable, opGroup, newRow, true);
+    }
+
+    @Override
+    public void remove(DecoratedKey key, Clustering clustering, ByteBuffer oldValue, Memtable memtable, OpOrder.Group opGroup)
+    {
+        update(key, clustering, oldValue, null, memtable, opGroup, null, false);
+    }
+
+    private void update(DecoratedKey key, Clustering clustering, ByteBuffer oldValue, ByteBuffer newValue, Memtable memtable, OpOrder.Group opGroup, @Nullable Row newRow, boolean countWrite)
+    {
+        // Ignore the values the index doesn't hold, such as the empty values of the types that skip them, but not the
+        // empty values of those that index them: an update from or to an empty value changes the index
+        boolean indexesOld = TypeUtil.indexesValue(oldValue, validator);
+        boolean indexesNew = indexesValue(newValue);
+        if (!indexesOld && !indexesNew)
             return;
 
-        if (oldRemaining == newRemaining && validator.compare(oldValue, newValue) == 0)
+        if (indexesOld && indexesNew && oldValue.remaining() == newValue.remaining() && validator.compare(oldValue, newValue) == 0)
             return;
 
         RequestSensors sensors = requestTracker.get();
@@ -257,21 +368,40 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
                                                             allocatedBytes -> {
                                                                 memtable.markExtraOnHeapUsed(allocatedBytes, opGroup);
                                                                 estimatedOnHeapMemoryUsed.add(allocatedBytes);
-                                                                if (sensors != null)
+                                                                if (sensors != null && allocatedBytes > 0)
                                                                     sensors.incrementSensor(sensorContext, Type.INDEX_WRITE_BYTES, allocatedBytes);
-                                                                },
+                                                            },
                                                             allocatedBytes -> {
                                                                 memtable.markExtraOffHeapUsed(allocatedBytes, opGroup);
                                                                 estimatedOffHeapMemoryUsed.add(allocatedBytes);
-                                                                if (sensors != null)
+                                                                if (sensors != null && allocatedBytes > 0)
                                                                     sensors.incrementSensor(sensorContext, Type.INDEX_WRITE_BYTES, allocatedBytes);
-                                                            });
-        writeCount.increment();
+                                                            },
+                                                            newRow);
+        if (countWrite)
+            writeCount.increment();
         onIndexUpdated();
     }
 
     @Override
     public void update(DecoratedKey key, Clustering clustering, Iterator<ByteBuffer> oldValues, Iterator<ByteBuffer> newValues, Memtable memtable, OpOrder.Group opGroup)
+    {
+        update(key, clustering, oldValues, newValues, memtable, opGroup, null, true);
+    }
+
+    @Override
+    public void update(DecoratedKey key, Clustering clustering, Iterator<ByteBuffer> oldValues, Iterator<ByteBuffer> newValues, Memtable memtable, OpOrder.Group opGroup, @Nullable Row newRow)
+    {
+        update(key, clustering, oldValues, newValues, memtable, opGroup, newRow, true);
+    }
+
+    @Override
+    public void remove(DecoratedKey key, Clustering clustering, Iterator<ByteBuffer> oldValues, Memtable memtable, OpOrder.Group opGroup)
+    {
+        update(key, clustering, oldValues, Collections.emptyIterator(), memtable, opGroup, null, false);
+    }
+
+    private void update(DecoratedKey key, Clustering clustering, Iterator<ByteBuffer> oldValues, Iterator<ByteBuffer> newValues, Memtable memtable, OpOrder.Group opGroup, @Nullable Row newRow, boolean countWrite)
     {
         RequestSensors sensors = requestTracker.get();
 
@@ -285,16 +415,18 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
                                                             allocatedBytes -> {
                                                                 memtable.markExtraOnHeapUsed(allocatedBytes, opGroup);
                                                                 estimatedOnHeapMemoryUsed.add(allocatedBytes);
-                                                                if (sensors != null)
+                                                                if (sensors != null && allocatedBytes > 0)
                                                                     sensors.incrementSensor(sensorContext, Type.INDEX_WRITE_BYTES, allocatedBytes);
                                                             },
                                                             allocatedBytes -> {
                                                                 memtable.markExtraOffHeapUsed(allocatedBytes, opGroup);
                                                                 estimatedOffHeapMemoryUsed.add(allocatedBytes);
-                                                                if (sensors != null)
+                                                                if (sensors != null && allocatedBytes > 0)
                                                                     sensors.incrementSensor(sensorContext, Type.INDEX_WRITE_BYTES, allocatedBytes);
-                                                            });
-        writeCount.increment();
+                                                            },
+                                                            newRow);
+        if (countWrite)
+            writeCount.increment();
     }
 
     public KeyRangeIterator search(QueryContext queryContext, Expression expression, AbstractBounds<PartitionPosition> keyRange)
@@ -309,7 +441,7 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
         // result iterator. Therefore, the first shard search is special - we run the search eagerly,
         // but the rest of the iterators are create lazily in the loop below.
         assert rangeIndexes[startShard] != null;
-        KeyRangeIterator firstIterator = rangeIndexes[startShard].search(expression, keyRange);
+        KeyRangeIterator firstIterator = rangeIndexes[startShard].search(queryContext, expression, keyRange);
         // Assume all shards are the same size, but we must not pass 0 because of some checks in KeyRangeIterator
         // that assume 0 means empty iterator and could fail.
         var keyCount = Math.max(1, firstIterator.getMaxKeys());
@@ -324,7 +456,7 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
             var shardRange = boundaries.getBounds(shard);
             var minKey = keyFactory.createTokenOnly(shardRange.left.getToken());
             var maxKey = keyFactory.createTokenOnly(shardRange.right.getToken());
-            builder.add(new KeyRangeLazyIterator(() -> index.search(expression, keyRange), minKey, maxKey, keyCount));
+            builder.add(new KeyRangeLazyIterator(() -> index.search(queryContext, expression, keyRange), minKey, maxKey, keyCount));
         }
 
         return builder.build();
@@ -356,7 +488,6 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
 
         if (orderer.isBM25())
         {
-            // Intersect iterators to find documents containing all terms
             List<ByteBuffer> queryTerms = orderer.getQueryTerms();
             List<KeyRangeIterator> termIterators = new ArrayList<>(queryTerms.size());
             for (ByteBuffer term : queryTerms)
@@ -365,48 +496,114 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
                 KeyRangeIterator iterator = eagerSearch(expr, keyRange);
                 termIterators.add(iterator);
             }
-            KeyRangeIterator intersectedIterator = KeyRangeIntersectionIterator.builder(termIterators)
-                                                                               .withTimeoutChecks(queryContext)
-                                                                               .build();
+            // The cell read checks the timeout and counts distinct terms even for stale postings.
+            KeyRangeIterator candidates = orderer.minimumShouldMatch() < queryTerms.size()
+                                          ? KeyRangeUnionIterator.build(termIterators)
+                                          : KeyRangeIntersectionIterator.builder(termIterators).withTimeoutChecks(queryContext).build();
             try
             {
                 // the scores hold the keys, not the iterator
-                return List.of(orderByBM25(queryContext, intersectedIterator, orderer));
+                return List.of(orderByBM25(queryContext, candidates, orderer));
             }
             finally
             {
-                FileUtils.closeQuietly(intersectedIterator);
+                FileUtils.closeQuietly(candidates);
             }
         }
         else
         {
-            var iterators = new ArrayList<CloseableIterator<PrimaryKeyWithSortKey>>(endShard - startShard + 1);
+            if (orderer.isGeo() && keyRange instanceof Bounds && keyRange.left instanceof DecoratedKey && keyRange.left.equals(keyRange.right))
+            {
+                // The index walks past the places of other partitions, about limit * indexed rows / rows of the partition
+                double maxRows = Math.sqrt((double) limit * rangeIndexes[startShard].indexedRows());
+                CloseableIterator<PrimaryKeyWithSortKey> rows = orderPartitionByDistance(queryContext, orderer.geoOrder(), (DecoratedKey) keyRange.left, maxRows);
+                if (rows != null)
+                    return List.of(rows);
+            }
+
+            List<CloseableIterator<PrimaryKeyWithSortKey>> iterators = new ArrayList<>(endShard - startShard + 1);
+            ColumnMetadata column = indexContext.getDefinition();
             for (int shard = startShard; shard <= endShard; ++shard)
             {
                 assert rangeIndexes[shard] != null;
-                iterators.add(rangeIndexes[shard].orderBy(orderer, slice));
+                if (orderer.isGeo())
+                    iterators.add(rangeIndexes[shard].nearest(orderer.geoOrder(), slice == null ? null : slice.getGeoPredicate(), queryContext));
+                else if (rangeIndexes[shard].hasTruncatedTerms())
+                    iterators.add(rangeIndexes[shard].orderBy(orderer, slice, keyRange, queryContext, limit,
+                                                              pk -> readFullMemtableValue(queryContext, pk, column)));
+                else
+                    iterators.add(rangeIndexes[shard].orderBy(orderer, slice));
             }
             return iterators;
         }
     }
 
+    @Nullable
+    private ByteBuffer readFullMemtableValue(QueryContext queryContext, PrimaryKey pk, ColumnMetadata column)
+    {
+        if (column.isPrimaryKeyColumn())
+            return indexContext.primaryKeyValue(pk);
+        Cell<?> cell = getCellForKey(queryContext, pk);
+        return cell == null || cell.isTombstone() ? null : cell.buffer();
+    }
+
     /**
      * Estimates the number of rows matching the given query predicate.
      * <p>
-     * This method provides a fast approximation by calculating the matching row count from a subset of shards.
-     * The number of shards taken for the computation is determined dynamically depending on the number of indexed
-     * and matching rows – the more rows found in the shard, the fewer shards are needed to get a reliable estimate.
+     * An exact predicate counts the rows of its term in every shard, and a negation subtracts them from the row count
+     * of the memtable.
      * <p>
-     * This approach assumes that data is uniformly distributed across shards, which may not
+     * A range, prefix or pattern provides a fast approximation by calculating the matching row count from a subset of
+     * shards. The number of shards taken for the computation is determined dynamically depending on the number of
+     * indexed and matching rows – the more rows found in the shard, the fewer shards are needed to get a reliable
+     * estimate.
+     * <p>
+     * This approach assumes that the shards match the same fraction of their indexed rows, which may not
      * always be accurate but provides a quick estimate with minimal computational overhead.
      * The estimate is particularly useful for query planning and optimization decisions where
      * speed is more important than precision.</p>
      *
      * @param expression the search expression/predicate to match against indexed terms
-     * @return an estimated number of matching rows extrapolated from the first few shards;
+     * @return an estimated number of matching rows
      */
     @Override
     public long estimateMatchingRowsCount(Expression expression)
+    {
+        switch (expression.getOp())
+        {
+            case MATCH:
+            case EQ:
+            case CONTAINS_KEY:
+            case CONTAINS_VALUE:
+                return estimateNumRowsMatchingExact(expression);
+            case NOT_EQ:
+            case NOT_CONTAINS_KEY:
+            case NOT_CONTAINS_VALUE:
+                // The search returns all the rows when it can't subtract the matches of the negated expression
+                if (TypeUtil.supportsRounding(expression.validator) || !IndexContext.canSubtractMatches(expression) || hasTruncatedTerms())
+                    return Memtable.estimateRowCount(memtable);
+                else
+                    // need to clamp at 0, because row count is imprecise
+                    return Math.max(0, Memtable.estimateRowCount(memtable) - estimateNumRowsMatchingExact(expression));
+            case RANGE:
+            case PREFIX:
+            case AUTOMATON:
+            case GEO:
+                return estimateNumRowsMatchingRange(expression);
+            default:
+                throw new IllegalArgumentException("Unsupported expression: " + expression);
+        }
+    }
+
+    private long estimateNumRowsMatchingExact(Expression expression)
+    {
+        long matchingRows = 0;
+        for (TrieMemoryIndex memoryIndex : rangeIndexes)
+            matchingRows += memoryIndex.estimateNumRowsMatchingExact(expression);
+        return matchingRows;
+    }
+
+    private long estimateNumRowsMatchingRange(Expression expression)
     {
         // Control how many shards are taken for estimating the number of keys matching the query expression.
         // Shards are taken until we reach at least MIN_MATCHING_ROWS matching rows
@@ -438,7 +635,11 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
         }
 
         assert processedShards >= 1 : "Must process at least one shard for estimating matching rows count";
-        return Math.round(matchingRows * (double) (shardCount()) / processedShards);
+        if (processedShards == shardCount())
+            return matchingRows;
+        // the shards don't hold the same number of rows; concurrent deletions can leave the processed shards with
+        // fewer indexed rows than matching rows
+        return Math.round(matchingRows * (double) getRowCount() / Math.max(indexedRows, matchingRows));
     }
 
     @Override
@@ -455,17 +656,55 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
                 keys,
                 key ->
                 {
-                    Cell<?> cell = getCellForKey(queryContext, key);
-                    if (cell == null)
+                    ByteBuffer sortKey = indexContext.sortKey(getCellForKey(queryContext, key));
+                    if (sortKey == null)
                         return null;
+                    if (orderer.isGeo())
+                        return PrimaryKeyWithDistance.create(indexContext, memtable, key, orderer.geoOrder(), sortKey);
 
                     // We do two kinds of encoding... it'd be great to make this more straight forward, but this is what
                     // we have for now. I leave it to the reader to inspect the two methods to see the nuanced differences.
-                    var encoding = encode(TypeUtil.asIndexBytes(cell.buffer(), validator));
+                    ByteComparable encoding = encode(TypeUtil.asIndexBytes(sortKey, validator));
                     return new PrimaryKeyWithByteComparable(indexContext, memtable, key, encoding);
                 },
                 Runnables.doNothing()
             );
+    }
+
+    /**
+     * Orders the rows of a partition without the index, or returns null if it has more than the given number of rows.
+     */
+    @Nullable
+    private CloseableIterator<PrimaryKeyWithSortKey> orderPartitionByDistance(QueryContext queryContext, GeoOrder order, DecoratedKey partitionKey, double maxRows)
+    {
+        ColumnMetadata column = indexContext.getDefinition();
+        List<PrimaryKeyWithSortKey> keys = new ArrayList<>();
+        try (UnfilteredRowIterator rows = memtable.rowIterator(partitionKey, Slices.ALL, ColumnFilter.selection(RegularAndStaticColumns.of(column)), false, SSTableReadsListener.NOOP_LISTENER))
+        {
+            // null if the memtable doesn't have the partition
+            for (int count = 0; rows != null && rows.hasNext(); count++)
+            {
+                if (count > maxRows)
+                    return null;
+                queryContext.checkpointPeriodically(count);
+                Unfiltered unfiltered = rows.next();
+                if (!unfiltered.isRow())
+                    continue;
+                Row row = (Row) unfiltered;
+                Cell<?> cell = row.getCell(column);
+                if (cell == null)
+                    continue;
+                ByteBuffer point = indexContext.indexedValue(cell.buffer());
+                if (point == null)
+                    continue;
+                PrimaryKey primaryKey = indexContext.keyFactory().create(partitionKey, row.clustering());
+                PrimaryKeyWithSortKey key = PrimaryKeyWithDistance.create(indexContext, memtable, primaryKey, order, point);
+                if (key != null)
+                    keys.add(key);
+            }
+        }
+        keys.sort(Comparator.naturalOrder());
+        return CloseableIterator.wrap(keys.iterator());
     }
 
     private CloseableIterator<PrimaryKeyWithSortKey> orderByBM25(QueryContext queryContext,
@@ -474,6 +713,7 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
     {
         assert orderer.isBM25();
         List<ByteBuffer> queryTerms = orderer.getQueryTerms();
+        int minimum = orderer.minimumShouldMatch();
         AbstractAnalyzer analyzer = indexContext.getAnalyzerFactory().create();
         Iterator<BM25Utils.DocTF> it = new AbstractIterator<>()
         {
@@ -484,7 +724,7 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
                 {
                     PrimaryKey pk = keys.next();
                     Cell<?> cell = getCellForKey(queryContext, pk);
-                    BM25Utils.DocTF doc = BM25Utils.EagerDocTF.createFromDocument(pk, cell, analyzer, queryTerms);
+                    BM25Utils.DocTF doc = BM25Utils.EagerDocTF.createFromDocument(pk, cell, analyzer, queryTerms, minimum);
                     if (doc != null)
                         return doc;
                 }
@@ -497,7 +737,8 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
                                        orderer.bm25stats,
                                        indexContext,
                                        memtable,
-                                       orderer.bm25stats.hasOldFormatIndex());
+                                       orderer.bm25stats.hasOldFormatIndex(),
+                                       version.onOrAfter(Version.JA));
     }
 
 
@@ -518,6 +759,16 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
         PartitionPosition position = bounds.right;
         return position.isMinimum() ? boundaries.shardCount() - 1
                                     : boundaries.getShardForToken(position.getToken());
+    }
+
+    public void addWordLists(List<Words> out, @Nullable QueryContext queryContext)
+    {
+        for (int i = 0; i < rangeIndexes.length; i++)
+        {
+            Words words = rangeIndexes[i].wordList(queryContext);
+            if (words != null)
+                out.add(words);
+        }
     }
 
     /**

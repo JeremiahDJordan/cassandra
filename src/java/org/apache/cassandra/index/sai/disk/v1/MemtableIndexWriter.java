@@ -19,9 +19,13 @@ package org.apache.cassandra.index.sai.disk.v1;
 
 import java.io.IOException;
 import java.lang.invoke.MethodHandles;
-import java.util.Arrays;
+import java.util.BitSet;
 import java.util.Collections;
+import java.util.Map;
+import java.util.NavigableSet;
 import java.util.concurrent.TimeUnit;
+import java.util.function.LongSupplier;
+import javax.annotation.Nullable;
 
 import com.google.common.base.Stopwatch;
 import org.slf4j.Logger;
@@ -30,22 +34,35 @@ import org.slf4j.LoggerFactory;
 import org.agrona.collections.Int2IntHashMap;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.marshal.AbstractType;
+import org.apache.cassandra.db.memtable.TrieMemtable;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.disk.MemtableTermsIterator;
 import org.apache.cassandra.index.sai.disk.PerIndexWriter;
+import org.apache.cassandra.index.sai.disk.TermsIterator;
+import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
 import org.apache.cassandra.index.sai.disk.format.IndexComponents;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.v1.kdtree.ImmutableOneDimPointValues;
 import org.apache.cassandra.index.sai.disk.v1.kdtree.NumericIndexWriter;
 import org.apache.cassandra.index.sai.disk.v1.trie.InvertedIndexWriter;
+import org.apache.cassandra.index.sai.disk.v10.V10IndexOutputs;
+import org.apache.cassandra.index.sai.disk.v10.V10LiteralIndexWriter;
+import org.apache.cassandra.index.sai.disk.v10.V10NumericIndexWriter;
+import org.apache.cassandra.index.sai.disk.v10.V10OnDiskFormat;
+import org.apache.cassandra.index.sai.disk.v10.V10PresentRows;
+import org.apache.cassandra.index.sai.disk.v10.postings.V10Bm25Impacts;
+import org.apache.cassandra.index.sai.disk.v10.postings.V10PostingsWriter;
 import org.apache.cassandra.index.sai.disk.vector.VectorMemtableIndex;
+import org.apache.cassandra.index.sai.memory.CompactTextMemtableIndex;
+import org.apache.cassandra.index.sai.memory.MemoryIndex;
 import org.apache.cassandra.index.sai.memory.MemtableIndex;
 import org.apache.cassandra.index.sai.memory.RowMapping;
 import org.apache.cassandra.index.sai.memory.TrieMemoryIndex;
 import org.apache.cassandra.index.sai.memory.TrieMemtableIndex;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
+import org.apache.cassandra.schema.CompressionParams;
 import org.apache.cassandra.utils.ByteBufferUtil;
 
 /**
@@ -131,12 +148,41 @@ public class MemtableIndexWriter implements PerIndexWriter
             {
                 flushVectorIndex(minKey, maxKey, start, stopwatch);
             }
+            else if (memtableIndex instanceof CompactTextMemtableIndex)
+            {
+                CompactTextMemtableIndex compactIndex = (CompactTextMemtableIndex) memtableIndex;
+                BitSet presentRows = V10PresentRows.builder(perIndexComponents);
+                Int2IntHashMap docLengths = new Int2IntHashMap(Integer.MIN_VALUE);
+                try (CompactTextMemtableIndex.CompactTermsIterator terms = compactIndex.prepareFlush(
+                        rowMapping, presentRows, docLengths, perIndexComponents.byteComparableVersionFor(IndexComponentType.TERMS_DATA)))
+                {
+                    long cellCount = flush(minKey,
+                                           maxKey,
+                                           indexContext().getValidator(),
+                                           terms,
+                                           terms::getMinSSTableRowId,
+                                           terms::getMaxSSTableRowId,
+                                           rowMapping.maxSegmentRowId,
+                                           presentRows,
+                                           docLengths);
+                    completeIndexFlush(cellCount, start, stopwatch);
+                }
+            }
             else
             {
                 var iterator = rowMapping.merge(memtableIndex);
-                try (MemtableTermsIterator terms = new MemtableTermsIterator(memtableIndex.getMinTerm(), memtableIndex.getMaxTerm(), iterator))
+                BitSet presentRows = ((TrieMemtableIndex) memtableIndex).hasUnindexedValues() ? null : V10PresentRows.builder(perIndexComponents);
+                try (MemtableTermsIterator terms = new MemtableTermsIterator(memtableIndex.getMinTerm(), memtableIndex.getMaxTerm(), iterator, presentRows))
                 {
-                    long cellCount = flush(minKey, maxKey, indexContext().getValidator(), terms, rowMapping.maxSegmentRowId);
+                    long cellCount = flush(minKey,
+                                           maxKey,
+                                           indexContext().getValidator(),
+                                           terms,
+                                           terms::getMinSSTableRowId,
+                                           terms::getMaxSSTableRowId,
+                                           rowMapping.maxSegmentRowId,
+                                           presentRows,
+                                           null);
 
                     completeIndexFlush(cellCount, start, stopwatch);
                 }
@@ -151,74 +197,239 @@ public class MemtableIndexWriter implements PerIndexWriter
         }
     }
 
-    private long flush(DecoratedKey minKey, DecoratedKey maxKey, AbstractType<?> termComparator, MemtableTermsIterator terms, int maxSegmentRowId) throws IOException
+    private long flush(DecoratedKey minKey,
+                       DecoratedKey maxKey,
+                       AbstractType<?> termComparator,
+                       TermsIterator terms,
+                       LongSupplier minSSTableRowId,
+                       LongSupplier maxSSTableRowId,
+                       int maxSegmentRowId,
+                       @Nullable BitSet presentRows,
+                       @Nullable Int2IntHashMap prebuiltDocLengths) throws IOException
     {
         long numPostings;
         long numRows;
         long totalTermCount;
         SegmentMetadataBuilder metadataBuilder = new SegmentMetadataBuilder(0, perIndexComponents);
         SegmentMetadata.ComponentMetadataMap indexMetas;
-        if (TypeUtil.isLiteral(termComparator))
+        boolean isJA = perIndexComponents.version().onOrAfter(Version.JA);
+        V10IndexOutputs v10Outputs = isJA ? new V10IndexOutputs(perIndexComponents) : null;
+        try
         {
-            try (InvertedIndexWriter writer = new InvertedIndexWriter(perIndexComponents, writeFrequencies()))
+            if (TypeUtil.isLiteral(termComparator))
             {
-                // Convert PrimaryKey->length map to rowId->length using RowMapping
-                var docLengths = new Int2IntHashMap(Integer.MIN_VALUE);
-                Arrays.stream(((TrieMemtableIndex) memtableIndex).getRangeIndexes())
-                      .map(TrieMemoryIndex.class::cast)
-                      .forEach(trieMemoryIndex ->
-                          trieMemoryIndex.getDocLengths().forEach((pk, length) -> {
-                              int rowId = rowMapping.get(pk);
-                              if (rowId >= 0)
-                                  docLengths.put(rowId, (int) length);
-                          })
-                      );
+                boolean writeBM25 = isJA && V10OnDiskFormat.supportsBM25(indexContext());
+                byte[] encodedDocLengths = null;
+                int maxDocRowId = -1;
+                Int2IntHashMap docLengths;
+                BitSet truncatedRows = null;
+                int truncatedPrefixBytes = 0;
+                long termSum = 0L;
+                long rowCount = 0L;
+                if (prebuiltDocLengths != null)
+                {
+                    docLengths = prebuiltDocLengths;
+                }
+                else
+                {
+                    MemoryIndex[] rangeIndexes = ((TrieMemtableIndex) memtableIndex).getRangeIndexes();
+                    boolean useDenseEncoded = writeBM25 && maxSegmentRowId >= 0 && maxSegmentRowId < V10PostingsWriter.MAX_DENSE_NORM_ROWS;
+                    boolean needDocLengthsMap = !useDenseEncoded && (!isJA || writeBM25);
+                    encodedDocLengths = useDenseEncoded ? new byte[maxSegmentRowId + 1] : null;
+                    docLengths = needDocLengthsMap ? new Int2IntHashMap(Integer.MIN_VALUE) : null;
+                    // Convert PrimaryKey->length map to rowId->length using RowMapping
+                    for (int i = 0; i < rangeIndexes.length; i++)
+                    {
+                        TrieMemoryIndex trieMemoryIndex = (TrieMemoryIndex) rangeIndexes[i];
+                        if (isJA && trieMemoryIndex.hasTruncatedTerms())
+                        {
+                            NavigableSet<PrimaryKey> truncKeys = trieMemoryIndex.truncatedKeys();
+                            if (truncKeys != null)
+                            {
+                                for (PrimaryKey pk : truncKeys)
+                                {
+                                    int rowId = rowMapping.get(pk);
+                                    if (rowId >= 0)
+                                    {
+                                        if (truncatedRows == null)
+                                        {
+                                            truncatedRows = new BitSet();
+                                            truncatedPrefixBytes = trieMemoryIndex.literalPrefixBytes();
+                                        }
+                                        truncatedRows.set(rowId);
+                                    }
+                                }
+                            }
+                        }
+                        for (Map.Entry<PrimaryKey, Integer> entry : trieMemoryIndex.getDocLengths().entrySet())
+                        {
+                            int rowId = rowMapping.get(entry.getKey());
+                            if (rowId >= 0)
+                            {
+                                // a value that gives no terms has a length but no postings
+                                if (presentRows != null)
+                                    presentRows.set(rowId);
+                                int len = entry.getValue().intValue();
+                                if (encodedDocLengths != null)
+                                {
+                                    encodedDocLengths[rowId] = V10Bm25Impacts.encodeNorm(len);
+                                    if (rowId > maxDocRowId)
+                                        maxDocRowId = rowId;
+                                    termSum += len;
+                                    rowCount++;
+                                }
+                                else if (docLengths != null)
+                                {
+                                    docLengths.put(rowId, len);
+                                }
+                                else
+                                {
+                                    termSum += len;
+                                    rowCount++;
+                                }
+                            }
+                        }
+                    }
+                }
 
-                indexMetas = writer.writeAll(metadataBuilder.intercept(terms), docLengths);
-                numPostings = writer.getPostingsCount();
-                totalTermCount = docLengths.values().stream().mapToInt(i -> i).sum();
-                numRows = docLengths.size();
+                if (isJA)
+                {
+                    CompressionParams compression = indexContext().getIndexWriterConfig().compressionFor(indexContext().getKeyspace(), true);
+                    long expectedTerms = memtableIndex.getApproximateTermCount();
+                    try (V10LiteralIndexWriter writer = new V10LiteralIndexWriter(v10Outputs, writeBM25, compression, expectedTerms))
+                    {
+                        writer.setPresentRows(presentRows);
+                        writer.setTruncatedRows(truncatedRows, truncatedPrefixBytes);
+                        if (encodedDocLengths != null)
+                            indexMetas = writer.writeAll(metadataBuilder.intercept(terms), encodedDocLengths, maxDocRowId + 1);
+                        else
+                            indexMetas = writer.writeAll(metadataBuilder.intercept(terms), docLengths);
+                        numPostings = writer.getPostingsCount();
+                    }
+                }
+                else
+                {
+                    try (InvertedIndexWriter writer = new InvertedIndexWriter(perIndexComponents, writeFrequencies()))
+                    {
+                        indexMetas = writer.writeAll(metadataBuilder.intercept(terms), docLengths);
+                        numPostings = writer.getPostingsCount();
+                    }
+                }
+
+                if (docLengths != null)
+                {
+                    for (Int2IntHashMap.ValueIterator it = docLengths.values().iterator(); it.hasNext(); )
+                        termSum += it.nextValue();
+                    rowCount = docLengths.size();
+                }
+                totalTermCount = termSum;
+                numRows = rowCount;
+            }
+            else if (isJA)
+            {
+                CompressionParams compression = indexContext().getIndexWriterConfig().compressionFor(indexContext().getKeyspace(), true);
+                long expectedDistinct = indexContext().isNonFrozenCollection() ? -1L : rowMapping.size();
+                try (V10NumericIndexWriter writer = new V10NumericIndexWriter(v10Outputs,
+                                                                              TypeUtil.fixedSizeOf(termComparator),
+                                                                              indexContext().getIndexWriterConfig(),
+                                                                              compression,
+                                                                              expectedDistinct))
+                {
+                    writer.setPresentRows(presentRows);
+                    indexMetas = writer.writeAll(metadataBuilder.intercept(terms));
+                    numPostings = writer.getPointCount();
+                    // a line or polygon has several terms
+                    numRows = TypeUtil.isLineOrPolygon(termComparator) ? countRows() : numPostings;
+                    totalTermCount = numPostings;
+                }
+            }
+            else
+            {
+                try (NumericIndexWriter writer = new NumericIndexWriter(perIndexComponents,
+                                                                        TypeUtil.fixedSizeOf(termComparator),
+                                                                        maxSegmentRowId,
+                                                                        // The number of postings is unknown. Also, there are stale entries in IndexMemtable.
+                                                                        Integer.MAX_VALUE,
+                                                                        indexContext().getIndexWriterConfig()))
+                {
+                    ImmutableOneDimPointValues values = ImmutableOneDimPointValues.fromTermEnum(terms, termComparator);
+                    indexMetas = writer.writeAll(metadataBuilder.intercept(values));
+                    numPostings = writer.getPointCount();
+                    numRows = numPostings;
+                    totalTermCount = numPostings;
+                }
+            }
+
+            // If no rows were written we need to delete any created column index components
+            // so that the index is correctly identified as being empty (only having a completion marker)
+            if (numPostings == 0)
+            {
+                if (v10Outputs != null)
+                    v10Outputs.abort();
+                perIndexComponents.forceDeleteAllComponents();
+                return 0;
+            }
+
+            if (v10Outputs != null)
+                v10Outputs.finish();
+
+            if (perIndexComponents.version() == Version.JA
+                && V10OnDiskFormat.supportsCount(indexContext())
+                && memtableIndex instanceof TrieMemtableIndex
+                && ((TrieMemtableIndex) memtableIndex).hasExactCount())
+            {
+                indexMetas.get(IndexComponentType.TERMS_DATA).attributes.put(V10OnDiskFormat.EXACT_COUNT, "1");
+            }
+
+            if (perIndexComponents.version() == Version.JA
+                && !indexContext().isVector()
+                && indexContext().getDefinition().isRegular()
+                && !indexContext().isNonFrozenCollection()
+                && (memtableIndex.getMemtable() instanceof TrieMemtable || !memtableIndex.hasCoveringDeletions()))
+            {
+                indexMetas.get(IndexComponentType.TERMS_DATA).attributes.put(V10OnDiskFormat.NO_SHADOWED_ROWS, "1");
+            }
+
+            long minRowId = presentRows != null ? presentRows.nextSetBit(0) : minSSTableRowId.getAsLong();
+            long maxRowId = presentRows != null ? presentRows.length() - 1 : maxSSTableRowId.getAsLong();
+
+            metadataBuilder.setNumRows(numRows);
+            metadataBuilder.setTotalTermCount(totalTermCount);
+            metadataBuilder.setKeyRange(pkFactory.createPartitionKeyOnly(minKey), pkFactory.createPartitionKeyOnly(maxKey));
+            metadataBuilder.setRowIdRange(minRowId, maxRowId);
+            metadataBuilder.setTermRange(terms.getMinTerm(), terms.getMaxTerm());
+            metadataBuilder.setComponentsMetadata(indexMetas);
+            SegmentMetadata metadata = metadataBuilder.build();
+
+            try (MetadataWriter writer = new MetadataWriter(perIndexComponents))
+            {
+                SegmentMetadata.write(writer, Collections.singletonList(metadata));
+                if (v10Outputs != null)
+                    v10Outputs.writeMetadata(writer);
+            }
+
+            return numPostings;
+        }
+        catch (Throwable t)
+        {
+            if (v10Outputs != null)
+                v10Outputs.abort();
+            throw t;
+        }
+    }
+
+    private long countRows()
+    {
+        long rows = 0;
+        for (MemoryIndex rangeIndex : ((TrieMemtableIndex) memtableIndex).getRangeIndexes())
+        {
+            for (PrimaryKey key : ((TrieMemoryIndex) rangeIndex).getDocLengths().keySet())
+            {
+                if (rowMapping.get(key) >= 0)
+                    rows++;
             }
         }
-        else
-        {
-            try (NumericIndexWriter writer = new NumericIndexWriter(perIndexComponents,
-                                                                    TypeUtil.fixedSizeOf(termComparator),
-                                                                    maxSegmentRowId,
-                                                                    // The number of postings is unknown. Also, there are stale entries in IndexMemtable.
-                                                                    Integer.MAX_VALUE,
-                                                                    indexContext().getIndexWriterConfig()))
-            {
-                ImmutableOneDimPointValues values = ImmutableOneDimPointValues.fromTermEnum(terms, termComparator);
-                indexMetas = writer.writeAll(metadataBuilder.intercept(values));
-                numPostings = writer.getPointCount();
-                numRows = numPostings;
-                totalTermCount = numPostings;
-            }
-        }
-
-        // If no rows were written we need to delete any created column index components
-        // so that the index is correctly identified as being empty (only having a completion marker)
-        if (numPostings == 0)
-        {
-            perIndexComponents.forceDeleteAllComponents();
-            return 0;
-        }
-
-        metadataBuilder.setNumRows(numRows);
-        metadataBuilder.setTotalTermCount(totalTermCount);
-        metadataBuilder.setKeyRange(pkFactory.createPartitionKeyOnly(minKey), pkFactory.createPartitionKeyOnly(maxKey));
-        metadataBuilder.setRowIdRange(terms.getMinSSTableRowId(), terms.getMaxSSTableRowId());
-        metadataBuilder.setTermRange(terms.getMinTerm(), terms.getMaxTerm());
-        metadataBuilder.setComponentsMetadata(indexMetas);
-        SegmentMetadata metadata = metadataBuilder.build();
-
-        try (MetadataWriter writer = new MetadataWriter(perIndexComponents))
-        {
-            SegmentMetadata.write(writer, Collections.singletonList(metadata));
-        }
-
-        return numPostings;
+        return rows;
     }
 
     private boolean writeFrequencies()

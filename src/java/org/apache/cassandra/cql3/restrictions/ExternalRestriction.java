@@ -17,7 +17,10 @@
  */
 package org.apache.cassandra.cql3.restrictions;
 
+import java.util.List;
+
 import org.apache.cassandra.cql3.QueryOptions;
+import org.apache.cassandra.cql3.functions.Function;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.schema.TableMetadata;
@@ -25,6 +28,15 @@ import org.apache.cassandra.schema.TableMetadata;
 public interface ExternalRestriction
 {
     public void addToRowFilter(RowFilter.Builder filter, TableMetadata table, QueryOptions options);
+
+    /**
+     * Adds all functions (native and user-defined) used by any component of the restriction to the specified list.
+     *
+     * @param functions the list to add to
+     */
+    default void addFunctionsTo(List<Function> functions)
+    {
+    }
 
     /**
      * Returns whether this restriction would need filtering if the specified index group were used.

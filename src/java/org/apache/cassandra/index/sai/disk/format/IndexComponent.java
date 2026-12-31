@@ -20,12 +20,15 @@ package org.apache.cassandra.index.sai.disk.format;
 
 import java.io.IOException;
 import java.nio.ByteOrder;
+import javax.annotation.Nullable;
 
 import org.apache.cassandra.index.sai.disk.io.IndexInput;
 import org.apache.cassandra.index.sai.disk.io.IndexOutputWriter;
 import org.apache.cassandra.io.sstable.Component;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileHandle;
+import org.apache.cassandra.io.util.PageCheck;
+import org.apache.cassandra.io.util.SequentialWriter;
 import org.apache.lucene.store.ChecksumIndexInput;
 
 public interface IndexComponent
@@ -51,6 +54,8 @@ public interface IndexComponent
         IndexComponents.ForRead parent();
 
         FileHandle createFileHandle();
+
+        FileHandle createFileHandle(@Nullable PageCheck pageCheck);
 
         /**
          * Opens a file handle for the provided index component similarly to {@link #createFileHandle()},
@@ -78,6 +83,13 @@ public interface IndexComponent
         }
 
         IndexOutputWriter openOutput(boolean append) throws IOException;
+
+        /**
+         * Returns the {@link #file()} for a writer that opens it by itself. Readers that open it later don't get old chunks.
+         */
+        File fileToWrite();
+
+        SequentialWriter openUnchecksummedOutput() throws IOException;
 
         void createEmpty() throws IOException;
 

@@ -34,9 +34,13 @@ import org.apache.cassandra.audit.AuditLogEntryType;
 import org.apache.cassandra.auth.Permission;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.ColumnIdentifier;
+import org.apache.cassandra.cql3.GeoRelation;
 import org.apache.cassandra.cql3.QualifiedName;
+import org.apache.cassandra.cql3.Relation;
 import org.apache.cassandra.cql3.VariableSpecifications;
 import org.apache.cassandra.cql3.WhereClause;
+import org.apache.cassandra.cql3.functions.Function;
+import org.apache.cassandra.cql3.functions.GeoFcts;
 import org.apache.cassandra.cql3.restrictions.StatementRestrictions;
 import org.apache.cassandra.cql3.selection.RawSelector;
 import org.apache.cassandra.cql3.selection.Selectable;
@@ -336,6 +340,11 @@ public final class CreateViewStatement extends AlterSchemaStatement
                                                                           true,
                                                                           true);
 
+        List<Function> functions = new ArrayList<>();
+        restrictions.addFunctionsTo(functions);
+        if (GeoFcts.isAnyIn(functions) || hasRestrictedGeometry(whereClause.root(), table))
+            throw ire("WHERE clause for materialized view '%s' cannot contain geo functions of places or shapes", viewName);
+
         List<ColumnIdentifier> nonRestrictedPrimaryKeyColumns =
             Lists.newArrayList(filter(primaryKeyColumns, name -> !restrictions.isRestricted(table.getColumn(name))));
 
@@ -354,6 +363,21 @@ public final class CreateViewStatement extends AlterSchemaStatement
         }
     }
 
+    private static boolean hasRestrictedGeometry(WhereClause.ExpressionElement expression, TableMetadata table)
+    {
+        for (Relation relation : expression.relations())
+        {
+            if (relation instanceof GeoRelation && ((GeoRelation) relation).isOnGeometry(table))
+                return true;
+        }
+        for (WhereClause.ExpressionElement child : expression.operations())
+        {
+            if (hasRestrictedGeometry(child, table))
+                return true;
+        }
+        return false;
+    }
+
     /*
      * Validate WITH params
      */
@@ -368,6 +392,9 @@ public final class CreateViewStatement extends AlterSchemaStatement
                       "Data in a materialized view always expire at the same time than " +
                       "the corresponding data in the parent table.");
         }
+
+        if (attrs.asNewTableParams(keyspaceName).allowMultiColumnBm25())
+            throw ire("Cannot set allow_multi_column_bm25 on a materialized view");
     }
 
     /*

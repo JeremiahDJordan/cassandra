@@ -495,6 +495,7 @@ public class CompactionIterator implements UnfilteredPartitionIterator
         Unfiltered tombNext;
         Unfiltered dataNext;
         Unfiltered next = null;
+        private boolean tombSourceClosed;
 
         /**
          * Construct an iterator that filters out data shadowed by the provided "tombstone source".
@@ -522,8 +523,20 @@ public class CompactionIterator implements UnfilteredPartitionIterator
             Row dataStaticRow = garbageFilterRow(dataSource.staticRow(), tombSource.staticRow());
             this.staticRow = dataStaticRow != null ? dataStaticRow : Rows.EMPTY_STATIC_ROW;
 
-            tombNext = advance(tombSource);
             dataNext = advance(dataSource);
+            if (dataNext != null)
+                tombNext = advance(tombSource);
+            else
+                closeTombSource();
+        }
+
+        private void closeTombSource()
+        {
+            if (!tombSourceClosed)
+            {
+                tombSourceClosed = true;
+                tombSource.close();
+            }
         }
 
         @Override
@@ -545,8 +558,13 @@ public class CompactionIterator implements UnfilteredPartitionIterator
 
         public void close()
         {
-            wrapped.close();
-            tombSource.close();
+            Throwable err = Throwables.close(null, wrapped);
+            if (!tombSourceClosed)
+            {
+                tombSourceClosed = true;
+                err = Throwables.close(err, tombSource);
+            }
+            Throwables.maybeFail(err);
         }
 
         @Override
@@ -608,7 +626,9 @@ public class CompactionIterator implements UnfilteredPartitionIterator
 
                 if (cmp <= 0)
                     dataNext = advance(wrapped);
-                if (cmp >= 0)
+                if (dataNext == null)
+                    closeTombSource();
+                else if (cmp >= 0)
                     tombNext = advance(tombSource);
             }
             return next != null;
@@ -693,17 +713,40 @@ public class CompactionIterator implements UnfilteredPartitionIterator
             if (sources == null)
                 return partition;
             List<UnfilteredRowIterator> iters = new ArrayList<>();
-            for (UnfilteredRowIterator iter : sources)
+            UnfilteredRowIterator tombSource = null;
+            try
             {
-                if (!iter.isEmpty())
-                    iters.add(iter);
-                else
-                    iter.close();
-            }
-            if (iters.isEmpty())
-                return partition;
+                for (UnfilteredRowIterator iter : sources)
+                {
+                    boolean keep;
+                    try
+                    {
+                        keep = !iter.isEmpty();
+                    }
+                    catch (Throwable t)
+                    {
+                        Throwables.close(t, iter);
+                        throw t;
+                    }
+                    if (keep)
+                        iters.add(iter);
+                    else
+                        iter.close();
+                }
+                if (iters.isEmpty())
+                    return partition;
 
-            return new GarbageSkippingUnfilteredRowIterator(partition, UnfilteredRowIterators.merge(iters), cellLevelGC);
+                tombSource = UnfilteredRowIterators.merge(iters);
+                return new GarbageSkippingUnfilteredRowIterator(partition, tombSource, cellLevelGC);
+            }
+            catch (Throwable t)
+            {
+                if (tombSource != null)
+                    Throwables.close(t, tombSource);
+                else
+                    Throwables.close(t, iters);
+                throw t;
+            }
         }
     }
 

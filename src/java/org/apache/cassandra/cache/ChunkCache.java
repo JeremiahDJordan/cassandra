@@ -22,7 +22,11 @@ package org.apache.cassandra.cache;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture; // checkstyle: permit this import
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
@@ -47,6 +51,8 @@ import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import com.github.benmanes.caffeine.cache.RemovalCause;
 import com.github.benmanes.caffeine.cache.RemovalListener;
+import io.netty.buffer.ByteBuf;
+import io.netty.buffer.PooledByteBufAllocator;
 import org.apache.cassandra.concurrent.ParkedExecutor;
 import org.apache.cassandra.concurrent.ShutdownableExecutor;
 import org.apache.cassandra.config.CassandraRelevantProperties;
@@ -57,6 +63,7 @@ import org.apache.cassandra.io.util.ChannelProxy;
 import org.apache.cassandra.io.util.ChunkReader;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.PageAware;
+import org.apache.cassandra.io.util.PageCheck;
 import org.apache.cassandra.io.util.Rebufferer;
 import org.apache.cassandra.io.util.RebuffererFactory;
 import org.apache.cassandra.metrics.ChunkCacheMetrics;
@@ -295,6 +302,15 @@ public class ChunkCache
     }
 
     /**
+     * @return the files that the cache knows by their names
+     */
+    @VisibleForTesting
+    public Set<File> files()
+    {
+        return fileIdMap.keySet();
+    }
+
+    /**
      * Invalidate all buffers for the given file, including handles that are already opened. This is a very costly
      * operation and is only intended to be used by tests.
      */
@@ -421,6 +437,11 @@ public class ChunkCache
         abstract void read(ChunkReader file);
 
         /**
+         * Does the same with data that was read already, from the given start to its limit.
+         */
+        abstract void fill(ByteBuffer data, int start);
+
+        /**
          * Return the correct buffer depending on the position requested by the client. The returned buffer cannot be
          * null, but may be empty and must contain the given position
          * (i.e. buf.offset <= position <= buf.offset + buf.buffer.limit where the latter can only be == if at the end
@@ -474,26 +495,32 @@ public class ChunkCache
             try
             {
                 file.readChunk(offset, scratchBuffer);
-                int limit = scratchBuffer.limit();
-                int idx = 0;
-                int pageStart;
-                for (pageStart = 0; pageStart + PageAware.PAGE_SIZE <= limit; pageStart += PageAware.PAGE_SIZE)
-                    FastByteOperations.copy(scratchBuffer, pageStart, buffers[idx++], 0, PageAware.PAGE_SIZE);
-
-                if (pageStart < limit)   // if the limit is not a multiple of the page size
-                {
-                    int length = limit - pageStart;
-                    ByteBuffer buf = buffers[idx++];
-                    FastByteOperations.copy(scratchBuffer, pageStart, buf, 0, length);
-                    buf.limit(length);
-                }
-                while (idx < buffers.length)
-                    buffers[idx++].limit(0);
+                fill(scratchBuffer, 0);
             }
             finally
             {
                 BufferPools.forNetworking().put(scratchBuffer);
             }
+        }
+
+        @Override
+        void fill(ByteBuffer data, int start)
+        {
+            int limit = data.limit();
+            int idx = 0;
+            int pageStart;
+            for (pageStart = start; pageStart + PageAware.PAGE_SIZE <= limit; pageStart += PageAware.PAGE_SIZE)
+                FastByteOperations.copy(data, pageStart, buffers[idx++], 0, PageAware.PAGE_SIZE);
+
+            if (pageStart < limit)   // if the limit is not a multiple of the page size
+            {
+                int length = limit - pageStart;
+                ByteBuffer buf = buffers[idx++];
+                FastByteOperations.copy(data, pageStart, buf, 0, length);
+                buf.limit(length);
+            }
+            while (idx < buffers.length)
+                buffers[idx++].limit(0);
         }
 
         @Nullable
@@ -587,6 +614,13 @@ public class ChunkCache
             file.readChunk(offset, buffer);
         }
 
+        @Override
+        void fill(ByteBuffer data, int start)
+        {
+            FastByteOperations.copy(data, start, buffer, 0, data.limit() - start);
+            buffer.limit(data.limit() - start);
+        }
+
         @Nullable
         Rebufferer.BufferHolder getBuffer(long position)
         {
@@ -639,6 +673,19 @@ public class ChunkCache
     }
 
     /**
+     * The entry of a chunk that is loaded before a reader needs it.
+     */
+    private static class PrefetchedChunk extends CompletableFuture<Chunk>
+    {
+        final Key key;
+
+        PrefetchedChunk(Key key)
+        {
+            this.key = key;
+        }
+    }
+
+    /**
      * Rebufferer providing cached chunks where data is obtained from the specified ChunkReader.
      * Thread-safe. One instance per SegmentedFile, created by ChunkCache.maybeWrap if the cache is enabled.
      */
@@ -672,40 +719,42 @@ public class ChunkCache
                 //so we spin loop while waiting for the cache to re-populate
                 while (buf == null)
                 {
-                    Chunk chunk;
                     // Using cache.get(k, compute) results in lots of allocation, rather risk the unlikely race...
                     CompletableFuture<Chunk> cachedValue = cache.getIfPresent(chunkKey);
-                    if (cachedValue == null)
+                    Chunk chunk;
+                    try
                     {
-                        CompletableFuture<Chunk> entry = new CompletableFuture<>();
-                        CompletableFuture<Chunk> existing = cacheAsMap.putIfAbsent(chunkKey, entry);
-                        if (existing == null)
+                        if (cachedValue == null)
                         {
-                            try
+                            CompletableFuture<Chunk> entry = new CompletableFuture<>();
+                            cachedValue = cacheAsMap.putIfAbsent(chunkKey, entry);
+                            if (cachedValue == null)
                             {
-                                chunk = load(source, pageAlignedPos);
+                                try
+                                {
+                                    chunk = load(source, pageAlignedPos);
+                                }
+                                catch (Throwable t)
+                                {
+                                    entry.completeExceptionally(t);
+                                    throw t;
+                                }
+                                entry.complete(chunk);
                             }
-                            catch (Throwable t)
-                            {
-                                // please note that we don't need to remove the entry from the cache here
-                                // because Caffeine automatically removes entries that complete exceptionally
-
-                                // also signal other waiting readers
-                                entry.completeExceptionally(t);
-                                throw t;
-                            }
-                            entry.complete(chunk);
+                            else
+                                chunk = cachedValue.get(CHUNK_CACHE_REBUFFER_WAIT_TIMEOUT_MS, TimeUnit.MILLISECONDS);
                         }
                         else
-                        {
-                            chunk = existing.get(CHUNK_CACHE_REBUFFER_WAIT_TIMEOUT_MS, TimeUnit.MILLISECONDS);
-                        }
+                            chunk = cachedValue.get(CHUNK_CACHE_REBUFFER_WAIT_TIMEOUT_MS, TimeUnit.MILLISECONDS);
                     }
-                    else
+                    catch (CancellationException e)
                     {
-                        chunk = cachedValue.get(CHUNK_CACHE_REBUFFER_WAIT_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+                        if (!(cachedValue instanceof PrefetchedChunk))
+                            throw e;
+                        // A failed prefetch can still be in the cache. Retry the read on demand.
+                        cacheAsMap.remove(chunkKey, cachedValue);
+                        continue;
                     }
-
                     buf = chunk.getReferencedBuffer(position);
 
                     if (buf == null && ++spin == 1000)
@@ -730,6 +779,128 @@ public class ChunkCache
         }
 
         @Override
+        @Nullable
+        public BufferHolder rebufferIfLoaded(long position)
+        {
+            CompletableFuture<Chunk> chunk = cache.getIfPresent(new Key(readerId, position & alignmentMask));
+            return chunk == null || !chunk.isDone() || chunk.isCompletedExceptionally() ? null : chunk.join().getReferencedBuffer(position);
+        }
+
+        @Override
+        public PageCheck pageCheck()
+        {
+            return source.pageCheck();
+        }
+
+        @Override
+        public boolean usesChunkCache()
+        {
+            return true;
+        }
+
+        @Override
+        public boolean isLoaded(long position)
+        {
+            return synchronousCache.policy().getIfPresentQuietly(new Key(readerId, position & alignmentMask)) != null;
+        }
+
+        @Override
+        public long firstMissingChunk(long from, long to)
+        {
+            if (from >= to)
+                return to;
+            for (long position = from & alignmentMask; position < to; position += source.chunkSize())
+            {
+                if (!cacheAsMap.containsKey(new Key(readerId, position)))
+                    return position;
+            }
+            return to;
+        }
+
+        @Override
+        public int prefetchSize()
+        {
+            return source.prefetchSize();
+        }
+
+        @Override
+        public void prefetch(long[] positions)
+        {
+            List<PrefetchedChunk> entries = new ArrayList<>(positions.length);
+            for (long position : positions)
+            {
+                PrefetchedChunk entry = new PrefetchedChunk(new Key(readerId, position));
+                if (cacheAsMap.putIfAbsent(entry.key, entry) == null)
+                    entries.add(entry);
+            }
+            if (entries.isEmpty())
+                return;
+
+            Chunk[] chunks;
+            try
+            {
+                chunks = entries.size() == 1 ? new Chunk[]{ load(source, entries.get(0).key.position) } : loadTogether(entries);
+            }
+            catch (Throwable t)
+            {
+                // Caffeine removes the entries, and readers that wait for the chunks load them themselves. It would log
+                // each entry with an exception.
+                for (PrefetchedChunk entry : entries)
+                    entry.cancel(false);
+                if (t instanceof VirtualMachineError)
+                    throw t;
+                logger.warn("Failed to load {} chunks from {} of {} before they are needed", entries.size(), entries.get(0).key.position, source.channel().filePath(), t);
+                return;
+            }
+
+            for (int i = 0; i < chunks.length; i++)
+                entries.get(i).complete(chunks[i]);
+        }
+
+        /**
+         * A read can span more than the largest buffer in the networking pool. If something between the chunks is damaged,
+         * none of them is loaded.
+         */
+        private Chunk[] loadTogether(List<PrefetchedChunk> entries)
+        {
+            int chunkSize = source.chunkSize();
+            long first = entries.get(0).key.position;
+            int length = Math.toIntExact(entries.get(entries.size() - 1).key.position + chunkSize - first);
+            Chunk[] chunks = new Chunk[entries.size()];
+            ByteBuf buffer = source.preferredBufferType() == BufferType.OFF_HEAP
+                             ? PooledByteBufAllocator.DEFAULT.directBuffer(length)
+                             : PooledByteBufAllocator.DEFAULT.heapBuffer(length);
+            try
+            {
+                ByteBuffer data = buffer.nioBuffer(0, length);
+                source.readChunk(first, data);
+                length = data.limit();
+                for (int i = 0; i < chunks.length; i++)
+                {
+                    long position = entries.get(i).key.position;
+                    int start = (int) (position - first);
+                    data.limit(Math.min(length, start + chunkSize));
+                    chunks[i] = newChunk(chunkSize, position);
+                    chunks[i].fill(data, Math.min(length, start));
+                }
+                return chunks;
+            }
+            catch (Throwable t)
+            {
+                for (Chunk chunk : chunks)
+                {
+                    if (chunk != null)
+                        chunk.release();
+                }
+                throw t;
+            }
+            finally
+            {
+                buffer.release();
+            }
+        }
+
+        @Override
         public void invalidateIfCached(long position)
         {
             long pageAlignedPos = position & alignmentMask;
@@ -747,6 +918,18 @@ public class ChunkCache
         {
             // Bypass the cache for scans, so they don't evict hot data with chunks that may never be revisited.
             return isScan ? source.instantiateRebufferer(isScan) : this;
+        }
+
+        @Override
+        public Rebufferer instantiateUncachedRebufferer()
+        {
+            return source.instantiateRebufferer(false);
+        }
+
+        @Override
+        public RebuffererFactory verifying()
+        {
+            return source.verifying();
         }
 
         @Override

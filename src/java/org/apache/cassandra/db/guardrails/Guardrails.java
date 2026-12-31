@@ -451,6 +451,19 @@ public final class Guardrails implements GuardrailsMBean
                             what, value, isWarning ? "warning" : "failure", threshold));
 
     /**
+     * Guardrail on the memory that the buckets of the facets of a query take.
+     */
+    public static final MaxThreshold facetBucketsSize =
+    new MaxThreshold("facet_buckets_size",
+                     null,
+                     state -> sizeToBytes(CONFIG_PROVIDER.getOrCreate(state).getFacetBucketsSizeWarnThreshold()),
+                     state -> sizeToBytes(CONFIG_PROVIDER.getOrCreate(state).getFacetBucketsSizeFailThreshold()),
+                     (isWarning, what, value, threshold) ->
+                     format("The facet buckets of a query on table %s take %s bytes, this exceeds the %s threshold of %s bytes. " +
+                            "Restrict the query to rows with fewer distinct values.",
+                            what, value, isWarning ? "warning" : "failure", threshold));
+
+    /**
      * Guardrail on the number of items of a collection.
      */
     public static final MaxThreshold itemsPerCollection =
@@ -1210,6 +1223,26 @@ public final class Guardrails implements GuardrailsMBean
     public void setCollectionSizeThreshold(@Nullable String warnSize, @Nullable String failSize)
     {
         DEFAULT_CONFIG.setCollectionSizeThreshold(sizeFromString(warnSize), sizeFromString(failSize));
+    }
+
+    @Override
+    @Nullable
+    public String getFacetBucketsSizeWarnThreshold()
+    {
+        return sizeToString(DEFAULT_CONFIG.getFacetBucketsSizeWarnThreshold());
+    }
+
+    @Override
+    @Nullable
+    public String getFacetBucketsSizeFailThreshold()
+    {
+        return sizeToString(DEFAULT_CONFIG.getFacetBucketsSizeFailThreshold());
+    }
+
+    @Override
+    public void setFacetBucketsSizeThreshold(@Nullable String warnSize, @Nullable String failSize)
+    {
+        DEFAULT_CONFIG.setFacetBucketsSizeThreshold(sizeFromString(warnSize), sizeFromString(failSize));
     }
 
     @Override

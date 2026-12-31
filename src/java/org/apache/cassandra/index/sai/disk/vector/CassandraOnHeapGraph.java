@@ -553,7 +553,7 @@ public class CassandraOnHeapGraph<T> implements Accountable
             deletedOrdinals.stream().parallel().forEach(builder::markNodeDeleted);
             deletedOrdinals.clear();
             builder.cleanup();
-            remappedPostings = V5VectorPostingsWriter.remapForMemtable(postingsMap, perIndexComponents.version());
+            remappedPostings = V5VectorPostingsWriter.remapForMemtable(postingsMap, vectorValues.size(), perIndexComponents.version());
         }
         else
         {
@@ -566,7 +566,7 @@ public class CassandraOnHeapGraph<T> implements Accountable
         OrdinalMapper ordinalMapper = remappedPostings.ordinalMapper;
 
         IndexComponent.ForWrite termsDataComponent = perIndexComponents.addOrGet(IndexComponentType.TERMS_DATA);
-        var indexFile = termsDataComponent.file();
+        var indexFile = termsDataComponent.fileToWrite();
         long termsOffset = SAICodecUtils.headerSize();
         if (indexFile.exists())
             termsOffset += indexFile.length();
@@ -590,8 +590,8 @@ public class CassandraOnHeapGraph<T> implements Accountable
             if (V5OnDiskFormat.writeV5VectorPostings(perIndexComponents.version()))
             {
                 assert deletedOrdinals.isEmpty(); // V5 format does not support recording deleted ordinals
-                postingsPosition = new V5VectorPostingsWriter<T>(remappedPostings)
-                                   .writePostings(postingsOutput.asSequentialWriter(), vectorValues, postingsMap);
+                postingsPosition = new V5VectorPostingsWriter<T>(remappedPostings, perIndexComponents.version())
+                                   .writePostings(postingsOutput.asSequentialWriter(), postingsByOrdinal::get);
             }
             else
             {
@@ -641,13 +641,12 @@ public class CassandraOnHeapGraph<T> implements Accountable
         // As in CompactionGraph, JVector gets the local file: the parallel writer opens an AsynchronousFileChannel on
         // this path, which a non-local file system provider may not support for writes.
         var path = indexFile.toJavaIOFile().toPath();
-        int parallelThreads = forSearching ? parallelFlushThreads() : CompactionGraph.PARALLEL_ENCODING_WRITING_NUM_THREADS;
+        int parallelThreads = forSearching ? parallelFlushThreads() : CompactionGraph.parallelEncodingWritingNumThreads();
         boolean parallelDirectBuffers = forSearching ? parallelFlushDirectBuffers() : CompactionGraph.PARALLEL_ENCODING_WRITING_USE_DIRECT_BUFFERS;
         var indexWriterBuilder = (useParallelWriter(forSearching)
                                   ? new OnDiskParallelGraphIndexWriter.Builder(builder.getGraph(), path)
                                     .withStartOffset(termsOffset)
-                                    .withParallelWorkerThreads(parallelThreads)
-                                    .withExecutor(forSearching ? parallelFlushWriterPool() : null)
+                                    .withExecutor(forSearching ? parallelFlushWriterPool() : CompactionGraph.parallelWriterPool())
                                     .withParallelDirectBuffers(parallelDirectBuffers)
                                   : new OnDiskGraphIndexWriter.Builder(builder.getGraph(), path).withStartOffset(termsOffset))
             .withVersion(version.onDiskFormat().jvectorFileFormatVersion())
@@ -721,13 +720,33 @@ public class CassandraOnHeapGraph<T> implements Accountable
         return metadataMap;
     }
 
+    /**
+     * Encodes {@code vector} for the graph. NVQ divides by the range of the numbers in each sub-vector, which is zero if
+     * they are all the same after the mean is taken off. JVector then loses that number, so store it as the minimum of a
+     * range that isn't empty. With its midpoint on that number JVector decodes it without a rounding error.
+     */
+    static NVQuantization.QuantizedVector encodeNvq(NVQuantization nvq, VectorFloat<?> vector)
+    {
+        NVQuantization.QuantizedVector encoded = nvq.encode(vector);
+        for (NVQuantization.QuantizedSubVector subVector : encoded.subVectors)
+        {
+            if (subVector.minValue != subVector.maxValue)
+                continue;
+            subVector.maxValue = subVector.minValue + Math.max(Math.abs(subVector.minValue), Float.MIN_NORMAL);
+            subVector.growthRate = 1;
+            subVector.midpoint = subVector.minValue / (subVector.maxValue - subVector.minValue);
+            subVector.bytes.zero();
+        }
+        return encoded;
+    }
+
     private EnumMap<FeatureId, IntFunction<Feature.State>> suppliers(ImmutableGraphIndex.View view, VectorCompressor<?> compressor, NVQuantization nvq, boolean writeFusedPQ)
     {
         var features = new EnumMap<FeatureId, IntFunction<Feature.State>>(FeatureId.class);
 
         // We either write NVQ or inline (full precision) vectors in the graph. nvq is null when it is not enabled.
         if (nvq != null)
-            features.put(FeatureId.NVQ_VECTORS, nodeId -> new NVQ.State(nvq.encode(vectorValues.getVector(nodeId))));
+            features.put(FeatureId.NVQ_VECTORS, nodeId -> new NVQ.State(encodeNvq(nvq, vectorValues.getVector(nodeId))));
         else
             features.put(FeatureId.INLINE_VECTORS, nodeId -> new InlineVectors.State(vectorValues.getVector(nodeId)));
 

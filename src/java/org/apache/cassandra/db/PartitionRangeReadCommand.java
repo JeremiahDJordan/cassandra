@@ -18,12 +18,17 @@
 package org.apache.cassandra.db;
 
 import java.io.IOException;
+import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
+
+import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
 
 import org.apache.cassandra.cql3.CqlBuilder;
+import org.apache.cassandra.cql3.PageSize;
 import org.apache.cassandra.db.marshal.Redaction;
 import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.net.Verb;
@@ -46,17 +51,24 @@ import org.apache.cassandra.db.virtual.VirtualKeyspaceRegistry;
 import org.apache.cassandra.db.virtual.VirtualTable;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.dht.Bounds;
+import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.exceptions.RequestExecutionException;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.io.sstable.SSTableReadsListener;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
+import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.metrics.TableMetrics;
+import org.apache.cassandra.net.Message;
+import org.apache.cassandra.net.OutboundConnections;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.StorageProxy;
+import org.apache.cassandra.service.pager.PagingState;
+import org.apache.cassandra.service.pager.QueryPager;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.transport.Dispatcher;
+import org.apache.cassandra.transport.ProtocolVersion;
 
 /**
  * A read command that selects a (part of a) range of partitions.
@@ -65,7 +77,17 @@ public class PartitionRangeReadCommand extends ReadCommand implements PartitionR
 {
     protected static final SelectionDeserializer selectionDeserializer = new Deserializer();
 
+    /**
+     * The key of the custom message parameter with the ranges for {@link #replicatedRanges()}. Nodes that don't know it
+     * ignore it.
+     */
+    private static final String REPLICATED_RANGES_PARAM = "sai.topk.token_ranges";
+
     protected final Slices requestedSlices;
+
+    /** Not serialized with the command, see {@link #createMessage(Dispatcher.RequestTime, ReplicatedRanges)}. */
+    @Nullable
+    private ReplicatedRanges replicatedRanges;
 
     @VisibleForTesting
     protected PartitionRangeReadCommand(boolean isDigest,
@@ -330,8 +352,31 @@ public class PartitionRangeReadCommand extends ReadCommand implements PartitionR
     }
 
     @Override
+    public QueryPager getPager(PagingState pagingState, ProtocolVersion protocolVersion)
+    {
+        QueryPager pager = indexPager(pagingState);
+        return pager == null ? PartitionRangeReadQuery.super.getPager(pagingState, protocolVersion) : pager;
+    }
+
+    @Nullable
+    private QueryPager indexPager(@Nullable PagingState pagingState)
+    {
+        return indexQueryPlan() == null ? null : indexQueryPlan().pagerFor(this, pagingState);
+    }
+
+    @Override
+    public PartitionIterator executeInternal(ReadExecutionController controller)
+    {
+        QueryPager pager = indexPager(null);
+        return pager == null ? super.executeInternal(controller) : pager.fetchPageInternal(PageSize.NONE, controller);
+    }
+
+    @Override
     public PartitionIterator execute(ConsistencyLevel consistency, ClientState state, Dispatcher.RequestTime requestTime) throws RequestExecutionException
     {
+        QueryPager pager = indexPager(null);
+        if (pager != null)
+            return pager.fetchPage(PageSize.NONE, consistency, state, requestTime);
         return StorageProxy.getRangeSlice(this, consistency, requestTime, state);
     }
 
@@ -441,6 +486,10 @@ public class PartitionRangeReadCommand extends ReadCommand implements PartitionR
 
     private UnfilteredPartitionIterator checkCacheFilter(UnfilteredPartitionIterator iter, final ColumnFamilyStore cfs)
     {
+        // The purge takes its bound from the scanned sources, which a partition cached later may not match
+        if (cfs.onlyPurgeRepairedTombstones())
+            return iter;
+
         class CacheFilter extends Transformation<BaseRowIterator<?>>
         {
             @Override
@@ -476,6 +525,61 @@ public class PartitionRangeReadCommand extends ReadCommand implements PartitionR
     public Verb verb()
     {
         return Verb.RANGE_REQ;
+    }
+
+    /**
+     * Creates a message for this command to a node that replicates only the given ranges of those it selects.
+     */
+    public Message<ReadCommand> createMessage(Dispatcher.RequestTime requestTime, ReplicatedRanges ranges)
+    {
+        return withCustomParam(createMessage(false, requestTime), Collections.singletonMap(REPLICATED_RANGES_PARAM, ranges.serialize(metadata().partitioner)));
+    }
+
+    /**
+     * @throws InvalidRequestException if a message to a node that replicates only the given ranges would be too large
+     */
+    public void validateReplicatedRanges(InetAddressAndPort node, ReplicatedRanges ranges)
+    {
+        int size = ranges.serializedSize(metadata().partitioner);
+        if (size > OutboundConnections.MAX_CUSTOM_PARAM_SIZE)
+            throw new InvalidRequestException(String.format("Node %s replicates too many separate token ranges for a query that is ordered by an index. " +
+                                                            "They take %d bytes, and at most %d can be sent", node, size, OutboundConnections.MAX_CUSTOM_PARAM_SIZE));
+    }
+
+    /**
+     * Returns a copy of this command for a node that replicates only the given ranges of those it selects.
+     */
+    public PartitionRangeReadCommand withReplicatedRanges(@Nullable ReplicatedRanges ranges)
+    {
+        PartitionRangeReadCommand copy = copy();
+        copy.replicatedRanges = ranges;
+        return copy;
+    }
+
+    /**
+     * Adds {@link #replicatedRanges()} to a message with this command, if there are any.
+     */
+    public <T> Message<T> addReplicatedRanges(Message<T> message)
+    {
+        return replicatedRanges == null
+               ? message
+               : withCustomParam(message, Collections.singletonMap(REPLICATED_RANGES_PARAM, replicatedRanges.serialize(metadata().partitioner)));
+    }
+
+    /**
+     * The ranges that this node replicates according to the coordinator of a top-K query, or null if it didn't send any.
+     * The node gets such a query once, for all ranges, so it must leave out what it still has of the others.
+     */
+    @Nullable
+    public ReplicatedRanges replicatedRanges()
+    {
+        return replicatedRanges;
+    }
+
+    public void setReplicatedRanges(@Nullable Map<String, byte[]> customParams)
+    {
+        byte[] ranges = customParams == null ? null : customParams.get(REPLICATED_RANGES_PARAM);
+        replicatedRanges = ranges == null ? null : ReplicatedRanges.deserialize(ranges, metadata().partitioner);
     }
 
     @Override

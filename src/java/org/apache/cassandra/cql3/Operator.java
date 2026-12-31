@@ -24,10 +24,13 @@ import java.nio.ByteBuffer;
 import java.util.Iterator;
 import java.util.List;
 
+import org.apache.cassandra.cql3.statements.schema.IndexTarget;
 import org.apache.cassandra.serializers.ListSerializer;
 
 import org.apache.cassandra.db.marshal.*;
+import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.lucene.util.automaton.CompiledAutomaton;
 
 public enum Operator
 {
@@ -166,6 +169,12 @@ public enum Operator
             return type.compareForCQL(leftOperand, rightOperand) != 0;
 
         }
+
+        @Override
+        public boolean isSatisfiedByAnalyzed(AbstractType<?> type, List<ByteBuffer> leftTokens, List<ByteBuffer> rightTokens)
+        {
+            return !EQ.isSatisfiedByAnalyzed(type, leftTokens, rightTokens);
+        }
     },
     IS_NOT(9)
     {
@@ -178,7 +187,7 @@ public enum Operator
         @Override
         public boolean isSatisfiedBy(AbstractType<?> type, ByteBuffer leftOperand, ByteBuffer rightOperand)
         {
-            throw new UnsupportedOperationException();
+            return leftOperand != null;
         }
     },
     LIKE_PREFIX(10)
@@ -473,6 +482,40 @@ public enum Operator
             throw new UnsupportedOperationException();
         }
     },
+    IS_NULL(105)
+    {
+        @Override
+        public String toString()
+        {
+            return "IS";
+        }
+
+        @Override
+        public boolean isSatisfiedBy(AbstractType<?> type, ByteBuffer leftOperand, ByteBuffer rightOperand)
+        {
+            return leftOperand == null;
+        }
+    },
+    NOT_ANALYZER_MATCHES(106)
+    {
+        @Override
+        public String toString()
+        {
+            return "NOT :";
+        }
+
+        @Override
+        public boolean isSatisfiedBy(AbstractType<?> type, ByteBuffer leftOperand, ByteBuffer rightOperand)
+        {
+            throw new UnsupportedOperationException("NOT (column : term) requires an analyzed index");
+        }
+
+        @Override
+        public boolean isSatisfiedByAnalyzed(AbstractType<?> type, List<ByteBuffer> leftTokens, List<ByteBuffer> rightTokens)
+        {
+            return !ANALYZER_MATCHES.isSatisfiedByAnalyzed(type, leftTokens, rightTokens);
+        }
+    },
     BM25(104)
     {
         @Override
@@ -486,11 +529,179 @@ public enum Operator
         {
             throw new UnsupportedOperationException();
         }
+    },
+    TOKEN_LIKE(107, LIKE_MATCHES),
+    NORMALIZED_LT(108, LT),
+    NORMALIZED_LTE(109, LTE),
+    NORMALIZED_GT(110, GT),
+    NORMALIZED_GTE(111, GTE),
+    NORMALIZED_ASC(112, ORDER_BY_ASC),
+    NORMALIZED_DESC(113, ORDER_BY_DESC),
+    /**
+     * A function of a place, such as GEO_WITHIN.
+     */
+    GEO(114)
+    {
+        @Override
+        public String toString()
+        {
+            return "GEO";
+        }
+
+        @Override
+        public boolean isSatisfiedBy(AbstractType<?> type, ByteBuffer leftOperand, ByteBuffer rightOperand)
+        {
+            throw new UnsupportedOperationException();
+        }
+    },
+
+    /**
+     * An ORDER BY of the distance to a place.
+     */
+    GEO_ORDER(115)
+    {
+        @Override
+        public String toString()
+        {
+            return "GEO_DISTANCE";
+        }
+
+        @Override
+        public boolean isSatisfiedBy(AbstractType<?> type, ByteBuffer leftOperand, ByteBuffer rightOperand)
+        {
+            throw new UnsupportedOperationException();
+        }
+    },
+
+    // Whether an element of a collection, or a key of a map, matches a LIKE pattern, in the internal form of
+    // LikePatterns#ESCAPE once the restriction is bound, or is in a range
+    CONTAINS_LIKE(116, CONTAINS, LIKE_MATCHES),
+    CONTAINS_KEY_LIKE(117, CONTAINS_KEY, LIKE_MATCHES),
+    CONTAINS_LT(118, CONTAINS, LT),
+    CONTAINS_LTE(119, CONTAINS, LTE),
+    CONTAINS_GT(120, CONTAINS, GT),
+    CONTAINS_GTE(121, CONTAINS, GTE),
+    CONTAINS_KEY_LT(122, CONTAINS_KEY, LT),
+    CONTAINS_KEY_LTE(123, CONTAINS_KEY, LTE),
+    CONTAINS_KEY_GT(124, CONTAINS_KEY, GT),
+    CONTAINS_KEY_GTE(125, CONTAINS_KEY, GTE),
+
+    REGEX(126)
+    {
+        @Override
+        public boolean isSatisfiedBy(AbstractType<?> type, ByteBuffer leftOperand, ByteBuffer rightOperand)
+        {
+            return LikePatterns.accepts(LikePatterns.forPatternOperator(this, rightOperand, null), leftOperand);
+        }
+    },
+    FUZZY(127)
+    {
+        @Override
+        public boolean isSatisfiedBy(AbstractType<?> type, ByteBuffer leftOperand, ByteBuffer rightOperand)
+        {
+            return LikePatterns.accepts(LikePatterns.forPatternOperator(this, rightOperand, null), leftOperand);
+        }
+    },
+    NOT_TOKEN_LIKE(128)
+    {
+        @Override
+        public String toString()
+        {
+            return "NOT TOKEN_LIKE";
+        }
+
+        @Override
+        public boolean isSatisfiedByAnalyzed(AbstractType<?> type, List<ByteBuffer> leftTokens, List<ByteBuffer> rightTokens)
+        {
+            return !TOKEN_LIKE.isSatisfiedByAnalyzed(type, leftTokens, rightTokens);
+        }
+    },
+    NOT_REGEX(129)
+    {
+        @Override
+        public String toString()
+        {
+            return "NOT REGEX";
+        }
+
+        @Override
+        public boolean isSatisfiedBy(AbstractType<?> type, ByteBuffer leftOperand, ByteBuffer rightOperand)
+        {
+            return !REGEX.isSatisfiedBy(type, leftOperand, rightOperand);
+        }
+    },
+    NOT_FUZZY(130)
+    {
+        @Override
+        public String toString()
+        {
+            return "NOT FUZZY";
+        }
+
+        @Override
+        public boolean isSatisfiedBy(AbstractType<?> type, ByteBuffer leftOperand, ByteBuffer rightOperand)
+        {
+            return !FUZZY.isSatisfiedBy(type, leftOperand, rightOperand);
+        }
+    },
+
+    /**
+     * The negation of a function of a place.
+     */
+    NOT_GEO(131)
+    {
+        @Override
+        public String toString()
+        {
+            return "NOT GEO";
+        }
+
+        @Override
+        public boolean isSatisfiedBy(AbstractType<?> type, ByteBuffer leftOperand, ByteBuffer rightOperand)
+        {
+            throw new UnsupportedOperationException();
+        }
+    },
+    TOKEN_REGEX(132, REGEX),
+    TOKEN_FUZZY(133, FUZZY),
+    NOT_TOKEN_REGEX(134)
+    {
+        @Override
+        public String toString()
+        {
+            return "NOT TOKEN_REGEX";
+        }
+
+        @Override
+        public boolean isSatisfiedByAnalyzed(AbstractType<?> type, List<ByteBuffer> leftTokens, List<ByteBuffer> rightTokens)
+        {
+            return !TOKEN_REGEX.isSatisfiedByAnalyzed(type, leftTokens, rightTokens);
+        }
+    },
+    NOT_TOKEN_FUZZY(135)
+    {
+        @Override
+        public String toString()
+        {
+            return "NOT TOKEN_FUZZY";
+        }
+
+        @Override
+        public boolean isSatisfiedByAnalyzed(AbstractType<?> type, List<ByteBuffer> leftTokens, List<ByteBuffer> rightTokens)
+        {
+            return !TOKEN_FUZZY.isSatisfiedByAnalyzed(type, leftTokens, rightTokens);
+        }
     };
+
     /**
      * The binary representation of this <code>Enum</code> value.
      */
     private final int b;
+    private final Operator termOperator;
+
+    // CONTAINS or CONTAINS_KEY, and the operator applied to each element or key, null for the other operators
+    private final Operator containsOperator;
+    private final Operator elementOperator;
 
     /**
      * Creates a new <code>Operator</code> with the specified binary representation.
@@ -498,7 +709,105 @@ public enum Operator
      */
     Operator(int b)
     {
+        this(b, null, null, null);
+    }
+
+    Operator(int b, Operator termOperator)
+    {
+        this(b, termOperator, null, null);
+    }
+
+    Operator(int b, Operator containsOperator, Operator elementOperator)
+    {
+        this(b, null, containsOperator, elementOperator);
+    }
+
+    Operator(int b, Operator termOperator, Operator containsOperator, Operator elementOperator)
+    {
         this.b = b;
+        this.termOperator = termOperator;
+        this.containsOperator = containsOperator;
+        this.elementOperator = elementOperator;
+    }
+
+    /** The operator applied to index terms after normalization. */
+    public Operator termOperator()
+    {
+        return termOperator == null ? this : termOperator;
+    }
+
+    public boolean isTokenPattern()
+    {
+        return this == TOKEN_LIKE || this == TOKEN_REGEX || this == TOKEN_FUZZY;
+    }
+
+    public boolean isNormalized()
+    {
+        return termOperator != null && !isTokenPattern();
+    }
+
+    public Operator normalizedSlice()
+    {
+        switch (this)
+        {
+            case LT: return NORMALIZED_LT;
+            case LTE: return NORMALIZED_LTE;
+            case GT: return NORMALIZED_GT;
+            case GTE: return NORMALIZED_GTE;
+            default: throw new IllegalArgumentException("Expected a slice, got " + this);
+        }
+    }
+
+    /**
+     * Returns the operator that this one negates if it is the negation of a pattern or of a function of a place, or this one otherwise.
+     */
+    public Operator withoutNegation()
+    {
+        switch (this)
+        {
+            case NOT_LIKE: return LIKE;
+            case NOT_LIKE_PREFIX: return LIKE_PREFIX;
+            case NOT_LIKE_SUFFIX: return LIKE_SUFFIX;
+            case NOT_LIKE_CONTAINS: return LIKE_CONTAINS;
+            case NOT_LIKE_MATCHES: return LIKE_MATCHES;
+            case NOT_TOKEN_LIKE: return TOKEN_LIKE;
+            case NOT_TOKEN_REGEX: return TOKEN_REGEX;
+            case NOT_TOKEN_FUZZY: return TOKEN_FUZZY;
+            case NOT_REGEX: return REGEX;
+            case NOT_FUZZY: return FUZZY;
+            case NOT_GEO: return GEO;
+            default: return this;
+        }
+    }
+
+    /**
+     * Returns the negation of this pattern operator.
+     */
+    public Operator negatedPattern()
+    {
+        switch (this)
+        {
+            case LIKE: return NOT_LIKE;
+            case LIKE_PREFIX: return NOT_LIKE_PREFIX;
+            case LIKE_SUFFIX: return NOT_LIKE_SUFFIX;
+            case LIKE_CONTAINS: return NOT_LIKE_CONTAINS;
+            case LIKE_MATCHES: return NOT_LIKE_MATCHES;
+            case TOKEN_LIKE: return NOT_TOKEN_LIKE;
+            case TOKEN_REGEX: return NOT_TOKEN_REGEX;
+            case TOKEN_FUZZY: return NOT_TOKEN_FUZZY;
+            case REGEX: return NOT_REGEX;
+            case FUZZY: return NOT_FUZZY;
+            default: throw new IllegalArgumentException("Expected a pattern operator, got " + this);
+        }
+    }
+
+    /**
+     * Whether this operator is the negation of {@code LIKE}, {@code TOKEN_LIKE}, {@code REGEX}, {@code TOKEN_REGEX},
+     * {@code FUZZY}, {@code TOKEN_FUZZY} or a function of a place.
+     */
+    public boolean isNegatedPattern()
+    {
+        return withoutNegation() != this;
     }
 
     /**
@@ -541,7 +850,25 @@ public enum Operator
      * @param leftOperand the left operand of the comparison.
      * @param rightOperand the right operand of the comparison.
      */
-    public abstract boolean isSatisfiedBy(AbstractType<?> type, ByteBuffer leftOperand, ByteBuffer rightOperand);
+    public boolean isSatisfiedBy(AbstractType<?> type, ByteBuffer leftOperand, ByteBuffer rightOperand)
+    {
+        if (!isContainsElement())
+            throw new UnsupportedOperationException(this + " requires an index with an analyzer");
+
+        CollectionType<?> collectionType = (CollectionType<?>) type.unwrap();
+        AbstractType<?> elementType = isContainsKeyElement() || collectionType.kind == CollectionType.Kind.SET
+                                      ? collectionType.nameComparator()
+                                      : collectionType.valueComparator();
+        Iterator<ByteBuffer> elements = TypeUtil.frozenCollectionIterator(collectionType, leftOperand,
+                                                                          isContainsKeyElement() ? IndexTarget.Type.KEYS
+                                                                                                 : IndexTarget.Type.VALUES);
+        while (elements.hasNext())
+        {
+            if (elementOperator.isSatisfiedBy(elementType, elements.next(), rightOperand))
+                return true;
+        }
+        return false;
+    }
 
     /**
      * Whether 2 index-analyzed values satisfy this operator (given the type they should be compared with).
@@ -552,6 +879,24 @@ public enum Operator
      */
     public boolean isSatisfiedByAnalyzed(AbstractType<?> type, List<ByteBuffer> leftTokens, List<ByteBuffer> rightTokens)
     {
+        if (this == TOKEN_REGEX || this == TOKEN_FUZZY)
+        {
+            if (rightTokens.isEmpty())
+                return false;
+
+            CompiledAutomaton automaton = LikePatterns.forPatternOperator(this, rightTokens.get(0), null);
+            for (ByteBuffer token : leftTokens)
+                if (LikePatterns.accepts(automaton, token))
+                    return true;
+            return false;
+        }
+        if (termOperator != null && !isOrderBy())
+        {
+            for (ByteBuffer term : leftTokens)
+                if (termOperator.isSatisfiedBy(type, term, rightTokens.get(0)))
+                    return true;
+            return false;
+        }
         throw new UnsupportedOperationException(this + " operation does not support analyzers");
     }
 
@@ -588,6 +933,53 @@ public enum Operator
         return this == CONTAINS || this == CONTAINS_KEY || this == NOT_CONTAINS || this == NOT_CONTAINS_KEY;
     }
 
+    public boolean prefersUnanalyzedIndex()
+    {
+        return isAnyContains();
+    }
+
+    /**
+     * Checks if this operator applies {@link #elementOperator()} to the elements of a collection, or the keys of a map:
+     * {@code CONTAINS [KEY] LIKE} and {@code CONTAINS [KEY]} with {@code <}, {@code <=}, {@code >} or {@code >=}. Such
+     * a condition holds if one of them satisfies it, so two conditions on a collection can hold for different ones.
+     */
+    public boolean isContainsElement()
+    {
+        return elementOperator != null;
+    }
+
+    /**
+     * Checks if this operator is a {@link #isContainsElement()} on the keys of a map.
+     */
+    public boolean isContainsKeyElement()
+    {
+        return containsOperator == CONTAINS_KEY;
+    }
+
+    /**
+     * @return the operator that a {@link #isContainsElement()} applies to each element or key, {@code null} for others
+     */
+    public Operator elementOperator()
+    {
+        return elementOperator;
+    }
+
+    /**
+     * Returns the {@code CONTAINS [KEY]} operator that applies the given one, {@link #LIKE} or a slice, to each element.
+     */
+    public static Operator containsElement(boolean isKey, Operator operator)
+    {
+        switch (operator)
+        {
+            case LIKE: return isKey ? CONTAINS_KEY_LIKE : CONTAINS_LIKE;
+            case LT: return isKey ? CONTAINS_KEY_LT : CONTAINS_LT;
+            case LTE: return isKey ? CONTAINS_KEY_LTE : CONTAINS_LTE;
+            case GT: return isKey ? CONTAINS_KEY_GT : CONTAINS_GT;
+            case GTE: return isKey ? CONTAINS_KEY_GTE : CONTAINS_GTE;
+            default: throw new IllegalArgumentException("Not an operator on the elements of a collection: " + operator);
+        }
+    }
+
     /**
      * Checks if this operator is any of the variations of ORDER BY, such as ANN, BM25 and generic ORDER BY.
      *
@@ -595,13 +987,16 @@ public enum Operator
      */
     public boolean isOrderBy()
     {
-        return this == ANN || this == BM25 || this == ORDER_BY_ASC || this == ORDER_BY_DESC;
+        return this == ANN || this == BM25 || this == GEO_ORDER || termOperator() == ORDER_BY_ASC || termOperator() == ORDER_BY_DESC;
     }
 
     @Override
     public String toString()
     {
-         return this.name();
+        if (isContainsElement())
+            return containsOperator + " " + (elementOperator.isLike() ? "LIKE" : elementOperator);
+
+        return this.name();
     }
 
     /**
@@ -630,5 +1025,36 @@ public enum Operator
     public boolean isContainsKey()
     {
         return this == CONTAINS_KEY;
+    }
+
+    /**
+     * Checks if only an index can evaluate this operator: ANN, BM25, ORDER BY and the analyzer match operator, whose
+     * {@link #isSatisfiedBy} throws.
+     * @return {@code true} if a filter with this operator can't be applied without an index, {@code false} otherwise.
+     */
+    public boolean requiresIndex()
+    {
+        return isOrderBy() || isAnalyzerMatch() || withoutNegation().isTokenPattern() || isNormalized();
+    }
+
+    public boolean isNullPredicate()
+    {
+        return this == IS_NOT || this == IS_NULL;
+    }
+
+    /**
+     * Whether a restriction with this operator selects rows without a value for its column.
+     */
+    public boolean selectsNulls()
+    {
+        return this == IS_NULL || this == NOT_ANALYZER_MATCHES || isNegatedPattern();
+    }
+
+    /**
+     * Whether this operator is a match of the terms of an analyzed column, or the negation of one.
+     */
+    public boolean isAnalyzerMatch()
+    {
+        return this == ANALYZER_MATCHES || this == NOT_ANALYZER_MATCHES;
     }
 }

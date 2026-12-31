@@ -115,6 +115,15 @@ public interface PartitionUpdate extends Partition
     @Override
     EncodingStats stats();
 
+    /**
+     * Whether something live was left out when this update was built, because the deletion of a range or the partition in
+     * the same update isn't older.
+     */
+    default boolean hasDroppedLiveData()
+    {
+        return false;
+    }
+
     Row staticRow();
 
     int rowCount();

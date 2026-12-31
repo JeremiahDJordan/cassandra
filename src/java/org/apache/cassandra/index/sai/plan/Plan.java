@@ -18,6 +18,7 @@
 
 package org.apache.cassandra.index.sai.plan;
 
+import java.nio.ByteBuffer;
 import java.util.*;
 import java.util.function.Consumer;
 import java.util.function.DoubleSupplier;
@@ -34,6 +35,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.cache.ChunkCache;
+import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.db.filter.IndexHints;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.marshal.Redaction;
@@ -42,6 +44,7 @@ import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIntersectionIterator;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
 import org.apache.cassandra.index.sai.iterators.KeyRangeUnionIterator;
+import org.apache.cassandra.index.sai.utils.MultiColumnBM25Query;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.index.sai.utils.TreeFormatter;
 import org.apache.cassandra.io.util.FileUtils;
@@ -111,8 +114,22 @@ abstract public class Plan
 {
     private static final Logger logger = LoggerFactory.getLogger(Plan.class);
 
+    /**
+     * The subset of the indexed data an {@link IndexScan} searches, by repaired status (see
+     * {@link QueryController#usesStrictFiltering()}).
+     */
+    public enum DataScope
+    {
+        /** All the indexed data: Memtable indexes and the indexes of all SSTables. */
+        ALL,
+        /** Only the indexes of repaired SSTables. */
+        REPAIRED,
+        /** Only Memtable indexes and the indexes of unrepaired SSTables. */
+        UNREPAIRED
+    }
+
     @VisibleForTesting
-    static DoubleSupplier hitRateSupplier = () -> {
+    public static DoubleSupplier hitRateSupplier = () -> {
         // cache hit rate with reasonable defaults if we have no data
         double hitRate = ChunkCache.instance == null ? 1.0 : ChunkCache.instance.metrics.hitRate();
         return Double.isFinite(hitRate) ? hitRate : 1.0;
@@ -414,13 +431,76 @@ abstract public class Plan
             if (logger.isTraceEnabled())
                 logger.trace("Candidate query plan:\n{}", candidate.toStringRecursive(Redaction.REDACT));
 
-            if (candidate.fullCost() <= bestPlanSoFar.fullCost())
+            boolean bestOverCap = bestPlanSoFar.exceedsFilterThenSortCap();
+            boolean candidateOverCap = candidate.exceedsFilterThenSortCap();
+            if (!candidateOverCap
+                && (bestOverCap
+                    || (!bestPlanSoFar.dropsIncompleteOrderKeysSort(candidate)
+                        && candidate.fullCost() <= bestPlanSoFar.fullCost())))
                 bestPlanSoFar = candidate;
         }
+
+        bestPlanSoFar = bestPlanSoFar.preferCheaperFormatJABm25Scan();
+        bestPlanSoFar = bestPlanSoFar.replaceOverCapKeysSort();
 
         if (logger.isTraceEnabled())
             logger.trace("Optimized plan:\n{}", bestPlanSoFar.toStringRecursive(Redaction.REDACT));
         return bestPlanSoFar;
+    }
+
+    private boolean dropsIncompleteOrderKeysSort(Plan candidate)
+    {
+        for (KeysSort ks : nodesOfType(KeysSort.class))
+        {
+            if (!factory.costEstimator.hasCompleteOrderIndex(ks.ordering)
+                && !candidate.contains(node -> node instanceof KeysSort))
+                return true;
+        }
+        return false;
+    }
+
+    /**
+     * Replaces any format JA BM25 {@link KeysSort} without a pinned source index by a
+     * {@link Bm25IndexScan} when the ordered scan is no more expensive.
+     */
+    protected Plan preferCheaperFormatJABm25Scan()
+    {
+        Plan result = this;
+        for (KeysSort ks : result.nodesOfType(KeysSort.class))
+        {
+            if (ks.ordering.isBM25()
+                && !ks.usesIncludedIndex()
+                && factory.costEstimator.v10Bm25SSTables(ks.ordering).v10Filtered > 0)
+            {
+                Plan sortThenFilter = result.replaceNode(ks.id, ks.getSortThenFilterScan(null));
+                if (sortThenFilter.fullCost() <= result.fullCost())
+                    result = sortThenFilter;
+            }
+        }
+        return result;
+    }
+
+    /**
+     * Replaces any over-cap {@link KeysSort} without a pinned source index by an ordered scan
+     * preserving any range restriction on the ordering column.
+     */
+    protected Plan replaceOverCapKeysSort()
+    {
+        Plan result = this;
+        for (KeysSort ks : result.nodesOfType(KeysSort.class))
+        {
+            if (ks.exceedsFilterThenSortCap() && !ks.usesIncludedIndex())
+            {
+                IndexScan restriction = ks.getOrderingRestriction();
+                result = result.replaceNode(ks.id, ks.getSortThenFilterScan(restriction));
+            }
+        }
+        return result;
+    }
+
+    private boolean exceedsFilterThenSortCap()
+    {
+        return contains(node -> node instanceof KeysSort && ((KeysSort) node).exceedsFilterThenSortCap());
     }
 
     /**
@@ -767,6 +847,12 @@ abstract public class Plan
             return (KeysIteration) super.limitIntersectedClauses(clauseLimit);
         }
 
+        @Override
+        public final KeysIteration replaceOverCapKeysSort()
+        {
+            return (KeysIteration) super.replaceOverCapKeysSort();
+        }
+
         protected abstract boolean usesIncludedIndex();
     }
 
@@ -915,6 +1001,68 @@ abstract public class Plan
     {
     }
 
+    /**
+     * Gives the keys of a {@link KeyFilter}.
+     */
+    static final class KeyFilterScan extends Leaf implements AnyIndexScan
+    {
+        private final KeyFilter filter;
+        private final String indexName;
+        private final long matchingKeysCount;
+
+        private KeyFilterScan(Factory factory, int id, KeyFilter filter, String indexName, long matchingKeysCount, Access access)
+        {
+            super(factory, id, access);
+            this.filter = filter;
+            this.indexName = indexName;
+            this.matchingKeysCount = matchingKeysCount;
+        }
+
+        @Override
+        protected KeysIterationCost estimateCost()
+        {
+            double expectedKeys = access.expectedAccessCount(matchingKeysCount);
+            return new KeysIterationCost(expectedKeys, hrs(SAI_OPEN_COST) * factory.tableMetrics.sstables, expectedKeys * SAI_KEY_COST);
+        }
+
+        @Override
+        protected double estimateSelectivity()
+        {
+            return factory.tableMetrics.rows > 0 ? (double) matchingKeysCount / factory.tableMetrics.rows : 0.0;
+        }
+
+        @Override
+        protected boolean usesIncludedIndex()
+        {
+            return factory.hints.includes(indexName);
+        }
+
+        @Nullable
+        @Override
+        protected Orderer ordering()
+        {
+            return null;
+        }
+
+        @Override
+        protected Iterator<? extends PrimaryKey> execute(Executor executor)
+        {
+            return filter.keys();
+        }
+
+        @Override
+        protected KeysIteration withAccess(Access access)
+        {
+            return Objects.equals(access, this.access) ? this : new KeyFilterScan(factory, id, filter, indexName, matchingKeysCount, access);
+        }
+
+        @Override
+        protected String title(Redaction redaction)
+        {
+            return String.format("of %s (sel: %.9f, step: %.1f)", indexName, selectivity(), access.meanDistance());
+        }
+    }
+
     abstract static class IndexScan extends Leaf implements AnyIndexScan
     {
         @Nullable
@@ -924,7 +1072,15 @@ abstract public class Plan
 
         protected final long matchingKeysCount;
 
+        /** The subset of the indexed data searched by this scan */
+        protected final DataScope scope;
+
         public IndexScan(Factory factory, int id, Expression predicate, long matchingKeysCount, Access access, Orderer ordering)
+        {
+            this(factory, id, predicate, matchingKeysCount, access, ordering, DataScope.ALL);
+        }
+
+        public IndexScan(Factory factory, int id, Expression predicate, long matchingKeysCount, Access access, Orderer ordering, DataScope scope)
         {
             super(factory, id, access);
             Preconditions.checkArgument(predicate != null || ordering != null,
@@ -933,17 +1089,27 @@ abstract public class Plan
                                         || ordering == null
                                         || predicate.getIndexName().equals(ordering.getIndexName()),
                                         "Ordering must use the same index as the predicate");
+            Preconditions.checkArgument(ordering == null || scope == DataScope.ALL,
+                                        "Ordered scans must search all the indexed data");
             this.predicate = predicate;
-            // If we match by equality, ordering makes no sense because all term values would be the same.
-            this.ordering = (predicate == null || predicate.getOp() != Expression.Op.EQ) ? ordering : null;
+            // If we match by equality, ordering makes no sense because all term values would be the same, unless the
+            // order of the rows that have the same term matters.
+            boolean isOrdered = predicate == null
+                                || predicate.getOp() != Expression.Op.EQ
+                                || (ordering != null && ordering.ordersEqualValues());
+            this.ordering = isOrdered ? ordering : null;
             this.matchingKeysCount = matchingKeysCount;
+            this.scope = scope;
         }
 
         @Override
         protected final String title(Redaction redaction)
         {
-            return String.format("of %s (sel: %.9f, step: %.1f)",
-                                 getIndexName(), selectivity(), access.meanDistance());
+            return scope == DataScope.ALL
+                   ? String.format("of %s (sel: %.9f, step: %.1f)",
+                                   getIndexName(), selectivity(), access.meanDistance())
+                   : String.format("of %s (sel: %.9f, step: %.1f, scope: %s)",
+                                   getIndexName(), selectivity(), access.meanDistance(), scope);
         }
 
         @Override
@@ -980,6 +1146,23 @@ abstract public class Plan
             // we hit-rate-scale the open cost, but not the per-key cost, under the assumption that
             // readahead against the postings file will mostly amortize the penalty when hitting disk per key
             double initCost = hrs(SAI_OPEN_COST) * factory.tableMetrics.sstables;
+            if (ordering == null && predicate != null && predicate.getOp() == Expression.Op.AUTOMATON)
+            {
+                Operator patternOp = predicate.getPatternOperator();
+                byte[] commonPrefix = patternOp == Operator.LIKE_CONTAINS || patternOp == Operator.LIKE_SUFFIX
+                                      ? null
+                                      : predicate.getAutomatonCommonPrefix();
+                boolean prefixless = patternOp == Operator.LIKE_CONTAINS
+                                     || patternOp == Operator.LIKE_SUFFIX
+                                     || (commonPrefix != null && commonPrefix.length == 0);
+                if (prefixless)
+                {
+                    long dictBytes = factory.costEstimator.estimateDictionaryBytes(predicate, scope);
+                    initCost += dictBytes > 0L
+                                ? dictBytes * (hrs(AUTOMATON_FULL_SCAN_IO_BYTE_COST) + AUTOMATON_FULL_SCAN_CPU_BYTE_COST)
+                                : factory.tableMetrics.rows * AUTOMATON_FULL_SCAN_ROW_COST;
+                }
+            }
             double iterCost = expectedKeys * costPerKey;
             return new KeysIterationCost(expectedKeys, initCost, iterCost);
         }
@@ -1011,10 +1194,10 @@ abstract public class Plan
             // In the future we probably will need to take more index metrics into account
             // (e.g. number of distinct values).
 
-            // there are no sstables when all the data is in memtables, avoid dividing by zero and getting NaN costs
-            double keysPerSSTable = factory.tableMetrics.sstables == 0
-                                    ? 0.0
-                                    : (double) matchingKeysCount / factory.tableMetrics.sstables;
+            // Even when sstables == 0, data lives in at least one memtable index whose skipTo still
+            // traverses its in-memory structure and is not free.
+            int indexUnits = max(1, factory.tableMetrics.sstables);
+            double keysPerUnit = (double) matchingKeysCount / indexUnits;
 
             double skipCostFactor;
             double postingsCountFactor;
@@ -1024,9 +1207,10 @@ abstract public class Plan
             if (predicate == null
                 || predicate.getOp() == Expression.Op.RANGE
                 || predicate.getOp() == Expression.Op.PREFIX
-                || predicate.getOp() == Expression.Op.AUTOMATON)
+                || predicate.getOp() == Expression.Op.AUTOMATON
+                || predicate.getOp() == Expression.Op.GEO)
             {
-                // prefix and pattern (automaton) predicates scan a range of terms and merge their posting lists,
+                // prefix, pattern (automaton) and geo predicates scan ranges of terms and merge their posting lists,
                 // like range predicates
                 skipCostFactor = RANGE_SCAN_SKIP_COST;
                 postingsCountFactor = RANGE_SCAN_SKIP_COST_POSTINGS_COUNT_FACTOR;
@@ -1045,7 +1229,7 @@ abstract public class Plan
 
             // divide by exponent so the derivative at 1.0 equals postingsCountFactor
             double dKeys = postingsCountFactor / postingsCountExponent;
-            double postingsCountPenalty = dKeys * Math.pow(keysPerSSTable, postingsCountExponent);
+            double postingsCountPenalty = dKeys * Math.pow(keysPerUnit, postingsCountExponent);
 
             // divide by exponent so the derivative at 1.0 equals skipDistanceFactor
             double dPostings = skipDistanceFactor / skipDistanceExponent;
@@ -1054,7 +1238,7 @@ abstract public class Plan
             return skipCostFactor
                    * (1.0 + distancePenalty)
                    * (1.0 + postingsCountPenalty)
-                   * factory.tableMetrics.sstables;
+                   * indexUnits;
         }
 
         @Override
@@ -1062,7 +1246,7 @@ abstract public class Plan
         {
             return (ordering != null)
                 ? executor.getTopKRows(predicate, max(1, round((float) access.expectedAccessCount(factory.tableMetrics.rows))))
-                : executor.getKeysFromIndex(predicate);
+                : executor.getKeysFromIndex(predicate, scope);
         }
 
         public String getIndexName()
@@ -1075,7 +1259,12 @@ abstract public class Plan
         final protected void visitIndexes(Consumer<IndexContext> consumer)
         {
             assert predicate != null || ordering != null;
-            consumer.accept(predicate != null ? predicate.context : ordering.context);
+            if (predicate != null)
+                consumer.accept(predicate.context);
+            else if (ordering.isMultiColumnBM25())
+                ordering.bm25Contexts().forEach(consumer);
+            else
+                consumer.accept(ordering.context);
         }
     }
     /**
@@ -1086,7 +1275,12 @@ abstract public class Plan
     {
         public NumericIndexScan(Factory factory, int id, Expression predicate, long matchingKeysCount, Access access, Orderer ordering)
         {
-            super(factory, id, predicate, matchingKeysCount, access, ordering);
+            this(factory, id, predicate, matchingKeysCount, access, ordering, DataScope.ALL);
+        }
+
+        public NumericIndexScan(Factory factory, int id, Expression predicate, long matchingKeysCount, Access access, Orderer ordering, DataScope scope)
+        {
+            super(factory, id, predicate, matchingKeysCount, access, ordering, scope);
         }
 
         @Override
@@ -1094,7 +1288,7 @@ abstract public class Plan
         {
             return Objects.equals(this.access, access)
                    ? this
-                   : new NumericIndexScan(factory, id, predicate, matchingKeysCount, access, ordering);
+                   : new NumericIndexScan(factory, id, predicate, matchingKeysCount, access, ordering, scope);
         }
     }
 
@@ -1106,7 +1300,12 @@ abstract public class Plan
     {
         public LiteralIndexScan(Factory factory, int id, Expression predicate, long matchingKeysCount, Access access, Orderer ordering)
         {
-            super(factory, id, predicate, matchingKeysCount, access, ordering);
+            this(factory, id, predicate, matchingKeysCount, access, ordering, DataScope.ALL);
+        }
+
+        public LiteralIndexScan(Factory factory, int id, Expression predicate, long matchingKeysCount, Access access, Orderer ordering, DataScope scope)
+        {
+            super(factory, id, predicate, matchingKeysCount, access, ordering, scope);
         }
 
         @Override
@@ -1114,7 +1313,7 @@ abstract public class Plan
         {
             return Objects.equals(this.access, access)
                    ? this
-                   : new LiteralIndexScan(factory, id, predicate, matchingKeysCount, this.access, ordering);
+                   : new LiteralIndexScan(factory, id, predicate, matchingKeysCount, access, ordering, scope);
         }
     }
 
@@ -1245,21 +1444,15 @@ abstract public class Plan
             return subplansSupplier.get().get(0).ordering();
         }
 
+        List<KeysIteration> subplansList()
+        {
+            return subplansSupplier.get();
+        }
+
         @Override
         protected KeyRangeIterator execute(Executor executor)
         {
-            KeyRangeIterator.Builder builder = KeyRangeUnionIterator.builder();
-            try
-            {
-                for (KeysIteration plan : subplansSupplier.get())
-                    builder.add((KeyRangeIterator) plan.execute(executor));
-                return builder.build();
-            }
-            catch (Throwable t)
-            {
-                FileUtils.closeQuietly(builder.ranges());
-                throw t;
-            }
+            return executor.executeUnion(subplansSupplier.get());
         }
 
         @Override
@@ -1478,7 +1671,122 @@ abstract public class Plan
         @Override
         protected double estimateSelectivity()
         {
+            if (ordering.isBM25())
+            {
+                if (ordering.usesMultiColumnBM25Engine() || ordering.minimumShouldMatch() < ordering.queryTermCount())
+                {
+                    double bm25Selectivity = factory.costEstimator.estimateBM25Selectivity(ordering);
+                    if (sourceMatchesQueryTerm())
+                        return min(source.selectivity(), bm25Selectivity);
+                    return min(source.selectivity() * bm25Selectivity, bm25Selectivity);
+                }
+                CostEstimator.OrderedSSTables tables = factory.costEstimator.v10Bm25SSTables(ordering);
+                if (tables.v10Filtered > 0 || factory.tableMetrics.sstables == 0)
+                    return conjunctiveBm25Selectivity(factory.costEstimator.estimateBM25Selectivity(ordering));
+            }
             return source.selectivity();
+        }
+
+        private double conjunctiveBm25Selectivity(double bm25Selectivity)
+        {
+            return min(selectivityGivenConjunctiveBm25(source) * bm25Selectivity, bm25Selectivity);
+        }
+
+        private double selectivityGivenConjunctiveBm25(KeysIteration node)
+        {
+            if (isSingleColumnBm25QueryTermScan(node))
+                return 1.0;
+            if (node instanceof Intersection)
+            {
+                double product = 1.0;
+                List<KeysIteration> subplans = ((Intersection) node).subplansSupplier.orig;
+                for (int i = 0; i < subplans.size(); i++)
+                    product *= selectivityGivenConjunctiveBm25(subplans.get(i));
+                return product;
+            }
+            if (node instanceof Union)
+            {
+                Union union = (Union) node;
+                List<KeysIteration> subplans = union.subplansSupplier.orig;
+                if (union.disjoint)
+                {
+                    double sum = 0.0;
+                    for (int i = 0; i < subplans.size(); i++)
+                        sum += selectivityGivenConjunctiveBm25(subplans.get(i));
+                    return min(1.0, sum);
+                }
+                double inverse = 1.0;
+                for (int i = 0; i < subplans.size(); i++)
+                    inverse *= (1.0 - selectivityGivenConjunctiveBm25(subplans.get(i)));
+                return 1.0 - inverse;
+            }
+            return node.selectivity();
+        }
+
+        private boolean isSingleColumnBm25QueryTermScan(Plan node)
+        {
+            if (ordering.usesMultiColumnBM25Engine() || !(node instanceof IndexScan))
+                return false;
+            IndexScan scan = (IndexScan) node;
+            String indexName = ordering.getIndexName();
+            if (indexName == null
+                || !indexName.equals(scan.getIndexName())
+                || scan.predicate == null
+                || scan.predicate.phrase() != null
+                || scan.predicate.lower == null
+                || scan.predicate.lower.value == null)
+                return false;
+            Expression.Op op = scan.predicate.getOp();
+            if (op != Expression.Op.MATCH && op != Expression.Op.EQ)
+                return false;
+            List<ByteBuffer> queryTerms = ordering.getQueryTerms();
+            return !queryTerms.isEmpty()
+                   && (queryTerms.contains(scan.predicate.lower.value.raw)
+                       || queryTerms.contains(scan.predicate.lower.value.encoded));
+        }
+
+        private boolean isMultiColumnBm25QueryTermScan(Plan node, MultiColumnBM25Query query)
+        {
+            if (!(node instanceof IndexScan))
+                return false;
+            IndexScan scan = (IndexScan) node;
+            String scanIndex = scan.getIndexName();
+            if (scanIndex == null
+                || scan.predicate == null
+                || scan.predicate.phrase() != null
+                || scan.predicate.lower == null
+                || scan.predicate.lower.value == null)
+                return false;
+            Expression.Op op = scan.predicate.getOp();
+            if (op != Expression.Op.MATCH && op != Expression.Op.EQ)
+                return false;
+            ByteBuffer raw = scan.predicate.lower.value.raw;
+            ByteBuffer encoded = scan.predicate.lower.value.encoded;
+            int fieldCount = query.fieldCount();
+            for (int f = 0; f < fieldCount; f++)
+            {
+                if (!scanIndex.equals(query.context(f).getIndexName()))
+                    continue;
+                if (query.containsFieldTerm(f, raw) || query.containsFieldTerm(f, encoded))
+                    return true;
+            }
+            return false;
+        }
+
+        private boolean sourceMatchesQueryTerm()
+        {
+            if (ordering.isPatternBM25())
+                return false;
+            if (ordering.isMultiColumnBM25())
+            {
+                MultiColumnBM25Query query = ordering.getMultiColumnBM25Query();
+                if (!query.hasAnyMatchableField())
+                    return false;
+                return source.contains(node -> isMultiColumnBm25QueryTermScan(node, query));
+            }
+            if (ordering.getIndexName() == null || ordering.getQueryTerms().isEmpty())
+                return false;
+            return source.contains(this::isSingleColumnBm25QueryTermScan);
         }
 
         @Override
@@ -1488,6 +1796,8 @@ abstract public class Plan
                 return estimateAnnSortCost();
             else if (ordering.isBM25())
                 return estimateBm25SortCost();
+            else if (ordering.isGeo())
+                return estimateGeoSortCost();
             else
                 return estimateGlobalSortCost();
         }
@@ -1508,25 +1818,91 @@ abstract public class Plan
 
         private KeysIterationCost estimateBm25SortCost()
         {
-            double expectedKeys = access.expectedAccessCount(source.expectedKeys());
+            double keys = source.expectedKeys();
+            double expectedKeys = access.expectedAccessCount(factory.tableMetrics.rows * selectivity());
+            int termCount = ordering.queryTermCount();
 
-            int termCount = ordering.getQueryTerms().size();
+            CostEstimator.OrderedSSTables tables = factory.costEstimator.v10Bm25SSTables(ordering);
+            int totalTables = tables.total;
+            int jaTables = totalTables > 0 ? min(totalTables, max(0, tables.v10Filtered)) : 0;
+            if (jaTables > 0)
+            {
+                double jaFraction = (double) jaTables / totalTables;
+                double jaKeys = keys * jaFraction;
+                double nonJaKeys = keys - jaKeys;
+                double jaScoreCost = v10Bm25FilterSortCost(keys, jaKeys, termCount, jaTables);
+                double nonJaScoreCost = nonJaKeys > 0.0
+                                        ? orderedReadCost(nonJaKeys) + nonJaKeys * max(1, termCount) * BM25_SCORE_COST
+                                        : 0.0;
+                double initCost = source.fullCost() + jaScoreCost + nonJaScoreCost;
+                return new KeysIterationCost(expectedKeys, initCost, expectedKeys * SAI_KEY_COST);
+            }
             // all of the cost for BM25 is up front since the index doesn't give us the information we need
             // to return results in order, in isolation.  The big cost is reading the indexed cells out of
             // the sstables.
             // VSTODO if we had stats on cell size _per column_ we could usefully include ROW_BYTE_COST
             double initCost = source.fullCost()
-                              + source.expectedKeys() * (hrs(ROW_CELL_COST) + ROW_CELL_COST)
+                              + keys * (hrs(ROW_CELL_COST) + ROW_CELL_COST)
                               + termCount * BM25_SCORE_COST;
             return new KeysIterationCost(expectedKeys, initCost, 0);
         }
 
+        /**
+         * The index walks from place to place until enough are of the rows of the source, without reading them, or reads
+         * the places of all the rows if that is cheaper (see V10NumericIndexSearcher#orderResultsBy).
+         */
+        private KeysIterationCost estimateGeoSortCost()
+        {
+            double keys = source.expectedKeys();
+            double walkCost = geoWalkCost(keys, access.expectedAccessCount(keys), factory.tableMetrics.rows);
+            double expectedKeys = access.expectedAccessCount(keys);
+            return new KeysIterationCost(expectedKeys,
+                                         source.fullCost() + min(walkCost, geoReadCost(keys)),
+                                         expectedKeys * SAI_KEY_COST);
+        }
+
+        boolean exceedsFilterThenSortCap()
+        {
+            if (ordering.isANN() || ordering.isGeo())
+                return false;
+            int maxKeys = factory.costEstimator.maxFilterThenSortKeys();
+            if (maxKeys <= 0 || maxKeys == Integer.MAX_VALUE)
+                return false;
+            double keys = source.expectedKeys();
+            return keys > maxKeys && Math.round(keys) > maxKeys;
+        }
+
         private KeysIterationCost estimateGlobalSortCost()
         {
-            return new KeysIterationCost(source.expectedKeys(),
-                                         source.fullCost() + source.expectedKeys() * hrs(ROW_COST),
-                                         source.expectedKeys() * SAI_KEY_COST);
+            double keys = source.expectedKeys();
+            CostEstimator.OrderedSSTables tables = factory.costEstimator.v10FilteredOrderSSTables(ordering);
+            int totalTables = tables.total;
+            int jaTables = totalTables > 0 ? min(totalTables, max(0, tables.v10Filtered)) : 0;
+            if (jaTables > 0)
+            {
+                double expectedKeys = access.expectedAccessCount(keys);
+                double jaFraction = (double) jaTables / totalTables;
+                double jaKeys = keys * jaFraction;
+                double nonJaReadCost = orderedReadCost(keys - jaKeys);
+                double jaWalkCost = v10OrderedWalkCost(jaKeys, expectedKeys, factory.tableMetrics.rows * jaFraction, jaTables);
+                double sortCost = nonJaReadCost + min(jaWalkCost, orderedReadCost(jaKeys));
+                return new KeysIterationCost(expectedKeys,
+                                             source.fullCost() + sortCost,
+                                             expectedKeys * SAI_KEY_COST);
+            }
+            return new KeysIterationCost(keys,
+                                         source.fullCost() + orderedReadCost(keys),
+                                         keys * SAI_KEY_COST);
+        }
 
+        double sourceExpectedKeys()
+        {
+            return source.expectedKeys();
+        }
+
+        void visitSourceIndexes(Consumer<IndexContext> consumer)
+        {
+            source.visitIndexesRecursive(consumer);
         }
 
         @Nullable
@@ -1584,11 +1960,12 @@ abstract public class Plan
         }
 
         /**
-         * Returns the index scan of the WHERE clause that is a range predicate on the ordering column, or null if
+         * Returns the index scan of the WHERE clause that is a range or geo predicate on the ordering column, or null if
          * there is none. The ordered scan that replaces this node after a switch uses that range to read only the
          * matching part of the ordering index, as when {@link Factory#sort} merges the sort into the index scan.
          * <p>
-         * Only a range predicate is returned. Other predicates on the ordering column, such as LIKE, are checked by
+         * Only a range or a place predicate is returned, or an equality if the order of the rows with its value matters,
+         * which is then scanned as a range. Other predicates on the ordering column, such as LIKE, are checked by
          * the post-filter: if the ordered scan applied them, it would skip the index terms they don't match without
          * checking the query timeout.
          * <p>
@@ -1608,7 +1985,9 @@ abstract public class Plan
                 {
                     IndexScan scan = (IndexScan) restriction;
                     if (scan.predicate != null
-                        && scan.predicate.getOp() == Expression.Op.RANGE
+                        && (scan.predicate.getOp() == Expression.Op.RANGE
+                            || scan.predicate.getOp() == Expression.Op.GEO
+                            || (scan.predicate.getOp() == Expression.Op.EQ && ordering.ordersEqualValues()))
                         && scan.getIndexName().equals(ordering.getIndexName()))
                         return scan;
                 }
@@ -1628,6 +2007,13 @@ abstract public class Plan
         protected boolean usesIncludedIndex()
         {
             return source.usesIncludedIndex();
+        }
+
+        @Override
+        protected void visitIndexes(Consumer<IndexContext> consumer)
+        {
+            if (ordering.usesMultiColumnBM25Engine())
+                ordering.bm25Contexts().forEach(consumer);
         }
 
         @Override
@@ -1718,7 +2104,10 @@ abstract public class Plan
         @Override
         protected void visitIndexes(Consumer<IndexContext> consumer)
         {
-            consumer.accept(ordering.context);
+            if (ordering.isMultiColumnBM25())
+                ordering.bm25Contexts().forEach(consumer);
+            else
+                consumer.accept(ordering.context);
         }
 
         @Override
@@ -1750,10 +2139,32 @@ abstract public class Plan
         @Override
         protected KeysIterationCost estimateCost()
         {
-            double expectedKeys = access.expectedAccessCount(factory.tableMetrics.rows * selectivity());
-            int expectedKeysInt = Math.max(1, (int) Math.ceil(expectedKeys));
+            double bm25Rows = factory.tableMetrics.rows * selectivity();
+            double expectedKeys = access.expectedAccessCount(bm25Rows);
+            int termCount = ordering.queryTermCount();
 
-            int termCount = ordering.getQueryTerms().size();
+            CostEstimator.OrderedSSTables tables = factory.costEstimator.v10Bm25SSTables(ordering);
+            int totalTables = tables.total;
+            int jaTables = totalTables > 0 ? min(totalTables, max(0, tables.v10Filtered)) : 0;
+            if (jaTables > 0)
+            {
+                double rangeFraction = boundedSelectivity(factory.costEstimator.queryRangeFraction());
+                double rawExpectedKeys = expectedKeys / rangeFraction;
+                double rawBm25Rows = bm25Rows / rangeFraction;
+                double jaFraction = (double) jaTables / totalTables;
+                double jaScanCost = v10Bm25WandScanCost(rawBm25Rows * jaFraction,
+                                                        rawExpectedKeys * jaFraction,
+                                                        termCount,
+                                                        jaTables);
+                double nonJaRows = rawBm25Rows * (1.0 - jaFraction);
+                double nonJaScanCost = nonJaRows > 0.0
+                                       ? hrs(SAI_OPEN_COST) * (totalTables - jaTables)
+                                         + nonJaRows * (hrs(ROW_CELL_COST) + max(1, termCount) * BM25_SCORE_COST)
+                                       : 0.0;
+                return new KeysIterationCost(expectedKeys, jaScanCost + nonJaScanCost, expectedKeys * SAI_KEY_COST);
+            }
+
+            int expectedKeysInt = Math.max(1, (int) Math.ceil(expectedKeys));
             double initCost = expectedKeysInt * (hrs(ROW_CELL_COST) + ROW_CELL_COST)
                               + termCount * BM25_SCORE_COST;
 
@@ -1771,7 +2182,10 @@ abstract public class Plan
         @Override
         protected void visitIndexes(Consumer<IndexContext> consumer)
         {
-            consumer.accept(ordering.context);
+            if (ordering.isMultiColumnBM25())
+                ordering.bm25Contexts().forEach(consumer);
+            else
+                consumer.accept(ordering.context);
         }
 
         @Override
@@ -1823,6 +2237,31 @@ abstract public class Plan
         public final RowsIteration limitIntersectedClauses(int clauseLimit)
         {
             return (RowsIteration) super.limitIntersectedClauses(clauseLimit);
+        }
+
+        @Override
+        public final RowsIteration preferCheaperFormatJABm25Scan()
+        {
+            return (RowsIteration) super.preferCheaperFormatJABm25Scan();
+        }
+
+        @Override
+        public final RowsIteration replaceOverCapKeysSort()
+        {
+            return (RowsIteration) super.replaceOverCapKeysSort();
+        }
+
+        /**
+         * Returns this plan with its {@link KeysSort} replaced by the ordered scan, or null if it has none or if that
+         * would skip an index that a hint includes.
+         */
+        @Nullable
+        final RowsIteration withSortThenFilter()
+        {
+            KeysSort sort = firstNodeOfType(KeysSort.class);
+            if (sort == null || sort.usesIncludedIndex())
+                return null;
+            return (RowsIteration) replaceNode(sort.id, sort.getSortThenFilterScan(sort.getOrderingRestriction()));
         }
     }
 
@@ -2100,12 +2539,31 @@ abstract public class Plan
          */
         public KeysIteration indexScan(@Nullable Expression predicate, long matchingKeysCount)
         {
+            return indexScan(predicate, matchingKeysCount, DataScope.ALL);
+        }
+
+        /**
+         * Constructs a plan node representing a direct scan of a subset of the indexed data.
+         *
+         * @param predicate         the expression matching the rows that we want to search in the index;
+         *                          this is needed for identifying this node, it doesn't affect the cost
+         * @param matchingKeysCount the number of row keys expected to be returned by the index scan,
+         *                          i.e. keys of rows that match the search predicate
+         * @param scope             the subset of the indexed data to search
+         */
+        public KeysIteration indexScan(@Nullable Expression predicate, long matchingKeysCount, DataScope scope)
+        {
             Preconditions.checkArgument(matchingKeysCount >= 0, "matchingKeyCount must not be negative");
             Preconditions.checkArgument(matchingKeysCount <= tableMetrics.rows, "matchingKeyCount must not exceed totalKeyCount");
-            return indexScan(predicate, matchingKeysCount, null, nextId++);
+            return indexScan(predicate, matchingKeysCount, null, nextId++, scope);
         }
 
         private KeysIteration indexScan(Expression predicate, long matchingKeysCount, Orderer ordering, int id)
+        {
+            return indexScan(predicate, matchingKeysCount, ordering, id, DataScope.ALL);
+        }
+
+        private KeysIteration indexScan(Expression predicate, long matchingKeysCount, Orderer ordering, int id, DataScope scope)
         {
             if (predicate == null && ordering == null)
             {
@@ -2127,15 +2585,29 @@ abstract public class Plan
             Preconditions.checkArgument(matchingKeysCount >= 0, "matchingKeyCount must not be negative");
             Preconditions.checkArgument(matchingKeysCount <= tableMetrics.rows, "matchingKeyCount must not exceed totalKeyCount");
             return predicate.isLiteral()
-                   ? new LiteralIndexScan(this, id, predicate, matchingKeysCount, defaultAccess, null)
-                   : new NumericIndexScan(this, id, predicate, matchingKeysCount, defaultAccess, null);
+                   ? new LiteralIndexScan(this, id, predicate, matchingKeysCount, defaultAccess, null, scope)
+                   : new NumericIndexScan(this, id, predicate, matchingKeysCount, defaultAccess, null, scope);
+        }
+
+        /**
+         * @param indexName of the index of the filter
+         * @param matchingKeysCount as for {@link #indexScan}
+         */
+        KeysIteration keyFilterScan(KeyFilter filter, String indexName, long matchingKeysCount)
+        {
+            return new KeyFilterScan(this, nextId++, filter, indexName, Math.min(matchingKeysCount, tableMetrics.rows), defaultAccess);
         }
 
         public KeysIteration fullIndexScan(IndexContext context)
         {
+            return fullIndexScan(context, DataScope.ALL);
+        }
+
+        public KeysIteration fullIndexScan(IndexContext context, DataScope scope)
+        {
             Expression everythingExpression = new Expression(context);
             everythingExpression.operation = Expression.Op.RANGE;
-            return indexScan(everythingExpression, tableMetrics.rows);
+            return indexScan(everythingExpression, tableMetrics.rows, scope);
         }
 
         /**
@@ -2254,13 +2726,32 @@ abstract public class Plan
                 // then we collapse sorting with filtering in a single plan node as the index
                 // is already sorted.
                 IndexScan indexScan = (IndexScan) source;
-                if (indexScan.getIndexName().equals(ordering.getIndexName()))
+                if (indexScan.scope == DataScope.ALL
+                    && indexScan.getIndexName().equals(ordering.getIndexName())
+                    && (!ordering.isBM25() || matchesSingleBm25QueryTerm(indexScan, ordering)))
                     return indexScan(indexScan.predicate, indexScan.matchingKeysCount, ordering, id);
             }
 
             return (source instanceof Everything)
                    ? indexScan(null, tableMetrics.rows, ordering, id)
                    : new KeysSort(this, id, source, defaultAccess, ordering);
+        }
+
+        private static boolean matchesSingleBm25QueryTerm(IndexScan indexScan, Orderer ordering)
+        {
+            if (ordering.usesMultiColumnBM25Engine() || indexScan.predicate == null || indexScan.predicate.phrase() != null)
+                return false;
+            Expression.Op op = indexScan.predicate.getOp();
+            if ((op != Expression.Op.MATCH && op != Expression.Op.EQ)
+                || indexScan.predicate.lower == null
+                || indexScan.predicate.lower.value == null)
+                return false;
+            List<ByteBuffer> queryTerms = ordering.getQueryTerms();
+            if (queryTerms.size() != 1)
+                return false;
+            ByteBuffer term = queryTerms.get(0);
+            return term.equals(indexScan.predicate.lower.value.raw)
+                   || term.equals(indexScan.predicate.lower.value.encoded);
         }
 
         /**
@@ -2339,8 +2830,33 @@ abstract public class Plan
     public interface Executor
     {
         Iterator<? extends PrimaryKey> getKeysFromIndex(Expression predicate);
+
+        /**
+         * Returns the keys of the rows matching the predicate within the given subset of the indexed data.
+         */
+        default Iterator<? extends PrimaryKey> getKeysFromIndex(Expression predicate, DataScope scope)
+        {
+            Preconditions.checkArgument(scope == DataScope.ALL, "This executor can only search all the indexed data");
+            return getKeysFromIndex(predicate);
+        }
         Iterator<? extends PrimaryKey> getTopKRows(Expression predicate, int softLimit);
         Iterator<? extends PrimaryKey> getTopKRows(KeyRangeIterator keys, int softLimit);
+
+        default KeyRangeIterator executeUnion(List<KeysIteration> subplans)
+        {
+            KeyRangeIterator.Builder builder = KeyRangeUnionIterator.builder();
+            try
+            {
+                for (KeysIteration plan : subplans)
+                    builder.add((KeyRangeIterator) plan.execute(this));
+                return builder.build();
+            }
+            catch (Throwable t)
+            {
+                FileUtils.closeQuietly(builder.ranges());
+                throw t;
+            }
+        }
     }
 
     /**
@@ -2361,13 +2877,85 @@ abstract public class Plan
 
         /**
          * Returns the estimated selectivity of a BM25 ordering clause, i.e. the estimated fraction of rows in the
-         * table that contain all query terms. BM25 uses intersection semantics: only rows containing every query
-         * term are returned. The estimate assumes independence of term occurrences across rows.
+         * table that match the query. The estimate assumes independence of term occurrences across rows.
          *
          * @param ordering the BM25 orderer whose query terms are used for the estimate
          * @return a value in [0.0, 1.0] representing the estimated fraction of matching rows
          */
         double estimateBM25Selectivity(Orderer ordering);
+
+        /**
+         * Ordering-index SSTable counts in the query view, pairing how many SSTables support
+         * filtered format JA ordered walks with the total SSTables in that view.
+         */
+        final class OrderedSSTables
+        {
+            public static final OrderedSSTables NONE = new OrderedSSTables(0, 0);
+
+            public final int v10Filtered;
+            public final int total;
+
+            public OrderedSSTables(int v10Filtered, int total)
+            {
+                this.v10Filtered = v10Filtered;
+                this.total = total;
+            }
+        }
+
+        /**
+         * Returns the ordering-index SSTable counts in the query view for filtered format JA
+         * ordered walks and total ordering-index SSTables.
+         */
+        default OrderedSSTables v10FilteredOrderSSTables(Orderer ordering)
+        {
+            return OrderedSSTables.NONE;
+        }
+
+        /**
+         * Returns the BM25-index SSTable counts in the query view for format JA block-max
+         * scoring and total BM25-index SSTables.
+         */
+        default OrderedSSTables v10Bm25SSTables(Orderer ordering)
+        {
+            return OrderedSSTables.NONE;
+        }
+
+        /**
+         * Returns whether the ordering index contains every non-null value of its column, so
+         * automatic leaf removal may replace a {@link KeysSort} with an ordered scan without
+         * missing rows whose values were omitted from the index.
+         */
+        default boolean hasCompleteOrderIndex(Orderer ordering)
+        {
+            return true;
+        }
+
+        /**
+         * Returns the fraction of rows in the intersecting SSTables covered by the query ranges,
+         * in {@code (0.0, 1.0]}.
+         */
+        default double queryRangeFraction()
+        {
+            return 1.0;
+        }
+
+        /**
+         * Returns the maximum number of keys that filter-then-sort may materialize before switching to
+         * sort-then-filter, or a non-positive value or {@link Integer#MAX_VALUE} when uncapped.
+         */
+        default int maxFilterThenSortKeys()
+        {
+            return Integer.MAX_VALUE;
+        }
+
+        /**
+         * Returns the estimated on-disk dictionary byte size scanned by an unordered prefixless automaton predicate
+         * within the given scope, or {@code -1} if unavailable.
+         */
+        default long estimateDictionaryBytes(Expression predicate, DataScope scope)
+        {
+            return -1L;
+        }
     }
 
     /**
@@ -2400,6 +2988,15 @@ abstract public class Plan
         /** Cost to advance the index iterator to the next key and load the key. Common for literal and numeric indexes. */
         public final static double SAI_KEY_COST = 0.1;
 
+        /** Hit-rate-scaled I/O cost per dictionary byte for an unordered prefixless automaton scan. */
+        public final static double AUTOMATON_FULL_SCAN_IO_BYTE_COST = 0.002;
+
+        /** CPU cost per dictionary byte for an unordered prefixless automaton scan. */
+        public final static double AUTOMATON_FULL_SCAN_CPU_BYTE_COST = 0.006;
+
+        /** Fallback init cost per table row for an unordered prefixless automaton scan when dictionary size is unknown. */
+        public final static double AUTOMATON_FULL_SCAN_ROW_COST = 0.2;
+
         /** Cost to get a scored key from DiskANN (~rerank cost). Affected by cache hit rate */
         public final static double ANN_SCORED_KEY_COST = 15;
 
@@ -2408,6 +3005,55 @@ abstract public class Plan
 
         /** Cost to load the neighbor list for a DiskANN node. Affected by cache hit rate */
         public final static double ANN_EDGELIST_COST = 20.0;
+
+        /** Cost to look up the row of a key in the index of an sstable, to order the rows of a filter by distance */
+        public final static double GEO_SORT_KEY_COST = 0.5;
+
+        /** Cost to look at one place of a geo index when ordering by distance */
+        public final static double GEO_PLACE_COST = 0.5;
+
+        /**
+         * Cost to look up the rows of the given keys in an index, and to walk from place to place until so many of them
+         * are found.
+         */
+        public static double geoWalkCost(double keys, double limit, double allRows)
+        {
+            return keys * GEO_SORT_KEY_COST + min(allRows, limit * allRows / max(1, keys)) * GEO_PLACE_COST;
+        }
+
+        /**
+         * Cost to read the places of so many rows.
+         */
+        public static double geoReadCost(double rows)
+        {
+            return orderedReadCost(rows);
+        }
+
+        /** Cost to map a candidate key to a segment row ID for filtered format JA ordering. */
+        public static final double ORDERED_SORT_KEY_COST = 2.0;
+
+        /** Cost to check one posting in a format JA dictionary during a filtered ordered scan. */
+        public static final double ORDERED_POSTING_COST = 0.5;
+
+        /**
+         * Cost to map candidate keys to segment rows and walk format JA dictionaries in sort order
+         * until each participating SSTable primes its merge head and {@code limit} matching rows are found.
+         */
+        public static double v10OrderedWalkCost(double keys, double limit, double allPostings, int sstables)
+        {
+            int tables = max(1, sstables);
+            double matchesToFind = (tables - 1) + max(1.0, limit);
+            double walked = min(allPostings, matchesToFind * allPostings / max(1.0, keys));
+            return hrs(SAI_OPEN_COST) * tables
+                   + keys * ORDERED_SORT_KEY_COST * tables
+                   + walked * ORDERED_POSTING_COST;
+        }
+
+        /** Cost to read the ordered column cell of each candidate row directly from storage. */
+        public static double orderedReadCost(double rows)
+        {
+            return rows * hrs(ROW_COST);
+        }
 
         /** Cost to fetch one row from storage. Affected by cache hit rate */
         public final static double ROW_COST = 100.0;
@@ -2420,6 +3066,36 @@ abstract public class Plan
 
         /** Cost to perform BM25 scoring, per query term */
         public final static double BM25_SCORE_COST = 0.5;
+
+        /**
+         * Cost to map candidate keys to segment rows and score them using format JA BM25 postings
+         * and document lengths without reading base-table cells.
+         */
+        public static double v10Bm25FilterSortCost(double candidateKeys, double jaKeys, int termCount, int sstables)
+        {
+            if (candidateKeys <= 0.0)
+                return 0.0;
+            int tables = max(1, sstables);
+            int terms = max(1, termCount);
+            return hrs(SAI_OPEN_COST) * tables
+                   + candidateKeys * ORDERED_SORT_KEY_COST * tables
+                   + jaKeys * (hrs(ROW_CELL_COST) + terms * BM25_SCORE_COST);
+        }
+
+        /**
+         * Cost to score top-K candidates in format JA using MaxScore and block-max skipping.
+         */
+        public static double v10Bm25WandScanCost(double matchingRows, double expectedKeys, int termCount, int sstables)
+        {
+            int tables = max(1, sstables);
+            int terms = max(1, termCount);
+            double evaluated = matchingRows <= 0.0
+                               ? 0.0
+                               : min(matchingRows, max(expectedKeys, Math.sqrt(matchingRows * max(1.0, expectedKeys))));
+            return hrs(SAI_OPEN_COST) * tables
+                   + evaluated * (ORDERED_POSTING_COST + terms * BM25_SCORE_COST)
+                   + expectedKeys * hrs(ROW_CELL_COST);
+        }
 
         /** Cost to begin processing PKs into index ordinals for estimateAnnSortCost */
         // DC introduced the one-to-many ordinal mapping optimization
@@ -2678,13 +3354,13 @@ abstract public class Plan
             if (this == o) return true;
             if (o == null || getClass() != o.getClass()) return false;
             Access that = (Access) o;
-            return Arrays.equals(counts, that.counts) && Arrays.equals(distances, that.distances);
+            return forceSkip == that.forceSkip && Arrays.equals(counts, that.counts) && Arrays.equals(distances, that.distances);
         }
 
         @Override
         public int hashCode()
         {
-            return Objects.hash(Arrays.hashCode(counts), Arrays.hashCode(distances));
+            return Objects.hash(forceSkip, Arrays.hashCode(counts), Arrays.hashCode(distances));
         }
     }
 

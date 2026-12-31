@@ -34,7 +34,9 @@ import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.SSTableContext;
 import org.apache.cassandra.index.sai.disk.SearchableIndex;
+import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
 import org.apache.cassandra.index.sai.disk.format.IndexComponents;
+import org.apache.cassandra.index.sai.disk.v10.V10PresentRows;
 import org.apache.cassandra.index.sai.iterators.KeyRangeConcatIterator;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
 import org.apache.cassandra.index.sai.plan.Expression;
@@ -83,11 +85,10 @@ public class V1SearchableIndex implements SearchableIndex
         this.indexContext = perIndexComponents.context();
         try
         {
-            this.indexFiles = new PerIndexFiles(perIndexComponents);
+            final MetadataSource source = MetadataSource.loadMetadata(perIndexComponents);
+            this.indexFiles = new PerIndexFiles(perIndexComponents, source);
 
             ImmutableList.Builder<Segment> segmentsBuilder = ImmutableList.builder();
-
-            final MetadataSource source = MetadataSource.loadMetadata(perIndexComponents);
 
             metadatas = SegmentMetadata.load(source, indexContext, sstableContext);
 
@@ -211,6 +212,20 @@ public class V1SearchableIndex implements SearchableIndex
     }
 
     @Override
+    public long getMatchingRowsCount(Expression expression,
+                                     AbstractBounds<PartitionPosition> keyRange,
+                                     QueryContext context) throws IOException
+    {
+        long count = 0L;
+        for (Segment segment : segments)
+        {
+            if (segment.intersects(keyRange))
+                count += segment.getMatchingRowsCount(expression, keyRange, context);
+        }
+        return count;
+    }
+
+    @Override
     public List<CloseableIterator<PrimaryKeyWithSortKey>> orderBy(Orderer orderer, Expression slice,
                                                                   AbstractBounds<PartitionPosition> keyRange,
                                                                   QueryContext context,
@@ -265,6 +280,19 @@ public class V1SearchableIndex implements SearchableIndex
         }
     }
 
+    public V10PresentRows presentRows(boolean present, QueryContext context)
+    {
+        return presentRows(present, false, context);
+    }
+
+    public V10PresentRows presentRows(boolean present, boolean forScan, QueryContext context)
+    {
+        for (SegmentMetadata segment : metadatas)
+            if (segment.componentMetadatas.get(IndexComponentType.POSTING_LISTS).root == V10PresentRows.UNKNOWN)
+                return null;
+        return new V10PresentRows(metadatas, indexFiles.postingLists(), present, forScan, context);
+    }
+
     @Override
     public List<Segment> getSegments()
     {
@@ -278,8 +306,9 @@ public class V1SearchableIndex implements SearchableIndex
 
         for (SegmentMetadata metadata : metadatas)
         {
-            String minTerm = indexContext.isVector() ? "N/A" : indexContext.getValidator().getSerializer().deserialize(metadata.minTerm).toString();
-            String maxTerm = indexContext.isVector() ? "N/A" : indexContext.getValidator().getSerializer().deserialize(metadata.maxTerm).toString();
+            boolean hasReadableTerms = !indexContext.isVector() && !TypeUtil.isGeo(indexContext.getValidator());
+            String minTerm = hasReadableTerms ? indexContext.getValidator().getSerializer().deserialize(metadata.minTerm).toString() : "N/A";
+            String maxTerm = hasReadableTerms ? indexContext.getValidator().getSerializer().deserialize(metadata.maxTerm).toString() : "N/A";
 
             dataset.row(sstable.metadata().keyspace, indexContext.getIndexName(), sstable.getFilename(), metadata.segmentRowIdOffset)
                    .column(TABLE_NAME, sstable.descriptor.cfname)

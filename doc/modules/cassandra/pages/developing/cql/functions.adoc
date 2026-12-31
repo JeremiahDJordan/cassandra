@@ -274,6 +274,42 @@ A number of functions are provided to operate on collection columns.
 | `collection_avg` | numeric `set` or `list` | Computes the average of the elements in the collection argument. The average of an empty collection returns zero. The returned value is of the same type as the input collection elements, which might include rounding and truncations. For example `collection_avg([1, 2])` returns `1` instead of `1.5`.
 |===
 
+==== Geo functions
+
+These functions use the types `'PointType'`, `'LineStringType'` and `'PolygonType'`, with the longitude first. Coordinates
+are in degrees.
+
+[cols=",",options="header",]
+|===
+|Function name |Description
+
+| `geo_distance(point, point)` | The great-circle distance in meters on a sphere, or null if one of the points isn't a place on the earth
+| `geo_point(longitude, latitude)` | The point with the given coordinates. Coordinates out of range are refused
+|===
+
+For example, this query returns the places within 2 km, with their distance:
+
+[source,cql]
+----
+SELECT name, geo_distance(loc, geo_point(4.9, 52.37)) FROM places
+WHERE GEO_DISTANCE(loc, geo_point(4.9, 52.37)) < 2000;
+----
+
+With a storage-attached index on the column, this query returns the 10 nearest ones, the nearest first:
+
+[source,cql]
+----
+SELECT name, geo_distance(loc, geo_point(4.9, 52.37)) FROM places
+ORDER BY GEO_DISTANCE(loc, geo_point(4.9, 52.37)) LIMIT 10;
+----
+
+And this one returns the delivery areas that a point is in, from a column of type `'PolygonType'`:
+
+[source,cql]
+----
+SELECT name FROM areas WHERE GEO_CONTAINS(area, geo_point(4.9, 52.37));
+----
+
 [[data-masking-functions]]
 ==== Data masking functions
 

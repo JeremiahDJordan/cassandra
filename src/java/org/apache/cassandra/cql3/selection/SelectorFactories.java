@@ -161,6 +161,19 @@ final class SelectorFactories implements Iterable<Selector.Factory>
     }
 
     /**
+     * @return whether all selectors give the same result in whatever order the rows come
+     */
+    public boolean ignoresOrder()
+    {
+        for (Factory factory : factories)
+        {
+            if (!factory.ignoresOrder())
+                return false;
+        }
+        return true;
+    }
+
+    /**
      * Checks if this <code>SelectorFactories</code> contains at least one factory for writetime selectors.
      *
      * @return <code>true</code> if this <code>SelectorFactories</code> contains at least one factory for writetime

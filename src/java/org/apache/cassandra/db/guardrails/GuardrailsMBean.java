@@ -651,6 +651,32 @@ public interface GuardrailsMBean
     void setCollectionSizeThreshold(@Nullable String warnSize, @Nullable String failSize);
 
     /**
+     * @return The threshold to warn when the buckets of the facets of a query take more memory than threshold, as a
+     * string formatted as in, for example, {@code 10GiB}, {@code 20MiB}, {@code 30KiB} or {@code 40B}. A {@code null}
+     * value means that the threshold is disabled.
+     */
+    @Nullable
+    String getFacetBucketsSizeWarnThreshold();
+
+    /**
+     * @return The threshold to fail queries whose facet buckets take more memory than threshold, as a string formatted
+     * as in, for example, {@code 10GiB}, {@code 20MiB}, {@code 30KiB} or {@code 40B}. A {@code null} value means that
+     * the threshold is disabled.
+     */
+    @Nullable
+    String getFacetBucketsSizeFailThreshold();
+
+    /**
+     * @param warnSize The threshold to warn when the buckets of the facets of a query take more memory than threshold,
+     *                 as a string formatted as in, for example, {@code 10GiB}, {@code 20MiB}, {@code 30KiB} or
+     *                 {@code 40B}. A {@code null} value means disabled.
+     * @param failSize The threshold to fail queries whose facet buckets take more memory than threshold, as a string
+     *                 formatted as in, for example, {@code 10GiB}, {@code 20MiB}, {@code 30KiB} or {@code 40B}. A
+     *                 {@code null} value means disabled.
+     */
+    void setFacetBucketsSizeThreshold(@Nullable String warnSize, @Nullable String failSize);
+
+    /**
      * @return The threshold to warn when encountering more elements in a collection than threshold.
      */
     int getItemsPerCollectionWarnThreshold();

@@ -97,6 +97,9 @@ public final class AlterViewStatement extends AlterSchemaStatement
                       "must be set to zero, see CASSANDRA-12868 for more information");
         }
 
+        if (params.allowMultiColumnBm25())
+            throw ire("Cannot set allow_multi_column_bm25 on a materialized view");
+
         ViewMetadata newView = view.copy(view.metadata.withSwapped(params));
         return schema.withAddedOrUpdated(keyspace.withSwapped(keyspace.views.withSwapped(newView)));
     }

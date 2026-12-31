@@ -86,6 +86,20 @@ public interface UpdateTransaction extends IndexTransaction
     void onCellUpdate(@Nullable Cell<?> original, @Nullable Cell<?> merged);
     void onComplexColumnDeletion(ColumnMetadata column, DeletionTime deletionTime);
 
+    /// Whether the memtable must apply this update without a race with another update of the partition, and call
+    /// [#commit] before it applies the next one. The trie memtables do that for every update.
+    default boolean requiresAtomicApply()
+    {
+        return false;
+    }
+
+    /// Called by the table once [Memtable#put][org.apache.cassandra.db.memtable.Memtable#put] has returned or failed,
+    /// outside every lock the memtable applied the update under and before the write returns (see
+    /// `Index.Indexer#afterPut`). A failure fails the write, after the update was applied if it was.
+    default void afterPut()
+    {
+    }
+
     UpdateTransaction NO_OP = new UpdateTransaction()
     {
         public void start(){}

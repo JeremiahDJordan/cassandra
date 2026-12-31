@@ -21,17 +21,21 @@
 
 package org.apache.cassandra.index.sai;
 
+import java.io.IOException;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.SortedMap;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
+import java.util.function.LongConsumer;
 import java.util.stream.Collectors;
 
 import com.google.common.collect.Maps;
 
 import org.apache.cassandra.io.sstable.KeyReader;
+import org.apache.cassandra.io.sstable.SSTableFlushObserver;
 import org.apache.cassandra.utils.Clock;
 import org.apache.cassandra.utils.TimeUUID;
 import org.slf4j.Logger;
@@ -168,46 +172,20 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
 
             indexWriter.begin();
 
-            long previousBytesRead = 0;
-
-            // The key reader already knows the data position of each partition. Looking it up with
-            // sstable#getPosition would read the key of partitions without a row index entry (BTI) from the
-            // data file through the chunk cache, which a scan must not populate.
-            try (KeyReader keys = sstable.keyReader())
-            {
-                while (!keys.isExhausted())
+            long[] previousBytesRead = new long[1];
+            scanPartitions(sstable, dataFile, indexWriter, true, 0, () -> {
+                if (isStopRequested())
                 {
-                    if (isStopRequested())
-                    {
-                        logger.debug(indexDescriptor.logMessage("Index build has been stopped. Reason: {}"), trigger());
-                        throw new CompactionInterruptedException(getProgress(), trigger());
-                    }
-
-                    DecoratedKey key = sstable.decorateKey(keys.key());
-                    long position = keys.dataPosition();
-
-                    indexWriter.startPartition(key, position, position);
-
-                    dataFile.seek(position);
-                    ByteBufferUtil.readWithShortLength(dataFile); // key
-
-                    try (SSTableIdentityIterator partition = SSTableIdentityIterator.create(sstable, dataFile, key))
-                    {
-                        // if the row has statics attached, it has to be indexed separately
-                        if (metadata.hasStaticColumns())
-                            indexWriter.nextUnfilteredCluster(partition.staticRow());
-
-                        while (partition.hasNext())
-                            indexWriter.nextUnfilteredCluster(partition.next());
-                    }
-                    bytesProcessed += position - previousBytesRead;
-                    previousBytesRead = position;
-
-                    keys.advance();
+                    logger.debug(indexDescriptor.logMessage("Index build has been stopped. Reason: {}"), trigger());
+                    throw new CompactionInterruptedException(getProgress(), trigger());
                 }
+                return true;
+            }, bytesRead -> {
+                bytesProcessed += bytesRead - previousBytesRead[0];
+                previousBytesRead[0] = bytesRead;
+            });
 
-                completeSSTable(txn, indexWriter, indexDescriptor, sstable, indexes, perSSTableFileLock, replacedComponents);
-            }
+            completeSSTable(txn, indexWriter, indexDescriptor, sstable, indexes, perSSTableFileLock, replacedComponents);
             long timeTaken = Clock.Global.nanoTime() - startTimeNanos;
             group.table().metric.updateStorageAttachedIndexBuildTime(timeTaken);
             logger.trace("Completed indexing sstable {} in {} seconds", sstable.descriptor, TimeUnit.NANOSECONDS.toSeconds(timeTaken));
@@ -261,6 +239,72 @@ public class StorageAttachedIndexBuilder extends SecondaryIndexBuilder
                 perSSTableFileLock.decrement();
             }
         }
+    }
+
+    /**
+     * Scans the partitions of {@code sstable} from {@code dataFile} into {@code writer}.
+     *
+     * @param rowsBetweenChecks if positive, re-checks {@code shouldContinue} and reports progress every so many rows
+     * @return {@code false} if {@code shouldContinue} returned {@code false}
+     */
+    public static boolean scanPartitions(SSTableReader sstable,
+                                         RandomAccessReader dataFile,
+                                         SSTableFlushObserver writer,
+                                         boolean numberEmptyStaticRows,
+                                         int rowsBetweenChecks,
+                                         BooleanSupplier shouldContinue,
+                                         LongConsumer onBytesRead) throws IOException
+    {
+        boolean hasStaticColumns = sstable.metadata().hasStaticColumns();
+        int rows = 0;
+        // The key reader already knows the data position of each partition. Looking it up with sstable#getPosition would
+        // read the key of partitions without a row index entry (BTI) from the data file through the chunk cache, which a
+        // scan must not populate.
+        try (KeyReader keys = sstable.keyReader())
+        {
+            while (!keys.isExhausted())
+            {
+                if (!shouldContinue.getAsBoolean())
+                    return false;
+
+                DecoratedKey key = sstable.decorateKey(keys.key());
+                long position = keys.dataPosition();
+
+                writer.startPartition(key, position, position);
+
+                dataFile.seek(position);
+                ByteBufferUtil.skipShortLength(dataFile);
+
+                try (SSTableIdentityIterator partition = SSTableIdentityIterator.create(sstable, dataFile, key))
+                {
+                    if (!partition.partitionLevelDeletion().isLive())
+                        writer.partitionLevelDeletion(partition.partitionLevelDeletion());
+
+                    if (hasStaticColumns)
+                    {
+                        if (numberEmptyStaticRows)
+                            writer.nextUnfilteredCluster(partition.staticRow());
+                        else
+                            writer.staticRow(partition.staticRow());
+                    }
+
+                    while (partition.hasNext())
+                    {
+                        writer.nextUnfilteredCluster(partition.next());
+                        if (rowsBetweenChecks > 0 && ++rows % rowsBetweenChecks == 0)
+                        {
+                            onBytesRead.accept(dataFile.getFilePointer());
+                            if (!shouldContinue.getAsBoolean())
+                                return false;
+                        }
+                    }
+                }
+
+                long bytesRead = keys.advance() ? keys.dataPosition() : sstable.uncompressedLength();
+                onBytesRead.accept(bytesRead);
+            }
+        }
+        return true;
     }
 
     @Override

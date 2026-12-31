@@ -33,6 +33,7 @@ import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.SSTableIndex;
 import org.apache.cassandra.index.sai.plan.Expression;
+import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.utils.Interval;
 import org.apache.cassandra.utils.IntervalTree;
@@ -67,7 +68,7 @@ public class View implements Iterable<SSTableIndex>
         for (SSTableIndex sstableIndex : indexes)
         {
             this.view.put(sstableIndex.getSSTable().descriptor, sstableIndex);
-            if (!sstableIndex.getIndexContext().isVector())
+            if (!sstableIndex.getIndexContext().isVector() && !TypeUtil.isGeo(sstableIndex.getIndexContext().getValidator()))
                 termTreeBuilder.add(sstableIndex);
 
             keyIntervals.add(Interval.create(new Key(sstableIndex.minKey()),
@@ -88,7 +89,7 @@ public class View implements Iterable<SSTableIndex>
     {
         if (expression.getOp() == Expression.Op.ORDER_BY)
             throw new IllegalArgumentException("ORDER BY expression is not supported");
-        if (expression.getOp() == Expression.Op.BOUNDED_ANN || expression.getOp().isNonEquality())
+        if (expression.getOp() == Expression.Op.BOUNDED_ANN || expression.getOp() == Expression.Op.GEO || expression.getOp().isNonEquality() || expression.getOp().isNullPredicate())
             return new HashSet<>(getIndexes());
         return termTree.search(expression);
     }

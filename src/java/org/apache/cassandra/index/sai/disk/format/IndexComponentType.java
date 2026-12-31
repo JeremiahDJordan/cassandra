@@ -62,6 +62,20 @@ public enum IndexComponentType
      */
     POSTING_LISTS("PostingLists"),
     /**
+     * Stores optional LEB128 delta-encoded token positions for format JA external and multi-occurrence inline lists.
+     * <p>
+     * V10
+     */
+    POSTING_POSITIONS("PostingPositions"),
+    /**
+     * Stores per-4-KiB-page CRC32C checksums for format JA {@code TERMS_DATA}, {@code POSTING_LISTS},
+     * and optional {@code POSTING_POSITIONS}.
+     * <p>
+     * V10
+     */
+    PAGE_CHECKSUMS("PageChecksums"),
+
+    /**
      * If present indicates that the column index build completed successfully
      *
      * V1
@@ -140,6 +154,20 @@ public enum IndexComponentType
     PARTITION_TO_SIZE("PartitionToSize"),
 
     /**
+     * An on-disk block packed index mapping partitionIds to token values.
+     * <p>
+     * V10
+     */
+    PARTITION_TO_TOKEN("PartitionToToken"),
+
+    /**
+     * An on-disk monotonic block packed index mapping partitionIds to their first rowId.
+     * <p>
+     * V10
+     */
+    PARTITION_TO_START_ROW("PartitionToStartRow"),
+
+    /**
      * Prefix-compressed blocks of partition keys used for rowId to partition key lookups
      * <p>
      * V9
@@ -162,7 +190,40 @@ public enum IndexComponentType
      * <p>
      * V9
      */
-    CLUSTERING_KEY_BLOCK_OFFSETS("CKBlockOffsets");
+    CLUSTERING_KEY_BLOCK_OFFSETS("CKBlockOffsets"),
+
+    // per-index components of a JSON index, which also has COLUMN_COMPLETION_MARKER
+    /**
+     * Blocks of keys with their rows, or where these are.
+     */
+    JSON_KEYS("Keys"),
+    /**
+     * The longer lists of rows.
+     */
+    JSON_ROWS("Rows"),
+    /**
+     * For each path in most rows the rank of the value of each row, and for others where their values are.
+     */
+    JSON_RANKS("Ranks"),
+    /**
+     * The primary key of each row.
+     */
+    JSON_ROW_KEYS("RowKeys"),
+    /**
+     * Of the words of the analyzed paths: their rows.
+     */
+    JSON_TEXT_ROWS("TextRows"),
+    /**
+     * The positions of the words in the texts, if an analyzed path keeps them.
+     */
+    JSON_TEXT_POSITIONS("TextPositions"),
+    JSON_TEXT_WORDS("TextWords"),
+    JSON_TEXT_LENGTHS("TextLengths"),
+    JSON_TEXT_STARTS("TextStarts"),
+    /**
+     * What each search needs of the others, with a trie that is read here and there.
+     */
+    JSON_META("JsonMeta");
 
     public final String representation;
 

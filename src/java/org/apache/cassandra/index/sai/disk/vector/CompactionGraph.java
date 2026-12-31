@@ -70,6 +70,7 @@ import net.openhft.chronicle.hash.serialization.SizeMarshaller;
 import net.openhft.chronicle.map.ChronicleMap;
 import net.openhft.chronicle.map.ChronicleMapBuilder;
 import org.apache.cassandra.concurrent.ExecutorFactory;
+import org.apache.cassandra.concurrent.ExecutorPlus;
 import org.agrona.collections.Int2ObjectHashMap;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.db.Keyspace;
@@ -91,7 +92,9 @@ import org.apache.cassandra.index.sai.utils.SAICodecUtils;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.service.StorageService;
+import org.apache.cassandra.utils.FBUtilities;
 
+import static org.apache.cassandra.concurrent.ExecutorFactory.Global.executorFactory;
 import static org.apache.cassandra.utils.Clock.Global.nanoTime;
 
 import static java.lang.Math.max;
@@ -118,7 +121,6 @@ public class CompactionGraph implements Closeable, Accountable
 
     // Read by CassandraOnHeapGraph too, for graphs it builds from sstables; tests set it directly.
     public static boolean PARALLEL_ENCODING_WRITING = parallelEncodingWritingEnabled();
-    static int PARALLEL_ENCODING_WRITING_NUM_THREADS = parallelEncodingWritingNumThreads();
     static boolean PARALLEL_ENCODING_WRITING_USE_DIRECT_BUFFERS = parallelEncodingWritingDirectBuffers();
 
     private final VectorType.VectorSerializer serializer;
@@ -242,11 +244,17 @@ public class CompactionGraph implements Closeable, Accountable
                .getBoolean(CassandraRelevantProperties.SAI_ENCODE_AND_WRITE_VECTOR_GRAPH_IN_PARALLEL_ENABLED.getBoolean());
     }
 
+    /**
+     * The number of threads shared by the parallel writes of all graphs built from sstables: by default half the available
+     * processors, and 0 for all of them; at least 1.
+     */
     @VisibleForTesting
     static int parallelEncodingWritingNumThreads()
     {
-        return CassandraRelevantProperties.SAI_VECTOR_COMPACTION_ENCODE_AND_WRITE_GRAPH_IN_PARALLEL_NUM_THREADS
-               .getInt(CassandraRelevantProperties.SAI_ENCODE_AND_WRITE_VECTOR_GRAPH_IN_PARALLEL_NUM_THREADS.getInt());
+        int threads = CassandraRelevantProperties.SAI_VECTOR_COMPACTION_ENCODE_AND_WRITE_GRAPH_IN_PARALLEL_NUM_THREADS
+                      .getInt(CassandraRelevantProperties.SAI_ENCODE_AND_WRITE_VECTOR_GRAPH_IN_PARALLEL_NUM_THREADS
+                              .getInt(FBUtilities.getAvailableProcessors() / 2));
+        return threads == 0 ? FBUtilities.getAvailableProcessors() : max(1, threads);
     }
 
     @VisibleForTesting
@@ -254,6 +262,23 @@ public class CompactionGraph implements Closeable, Accountable
     {
         return CassandraRelevantProperties.SAI_VECTOR_COMPACTION_ENCODE_AND_WRITE_GRAPH_IN_PARALLEL_USE_DIRECT_BUFFERS
                .getBoolean(CassandraRelevantProperties.SAI_ENCODE_AND_WRITE_VECTOR_GRAPH_IN_PARALLEL_USE_DIRECT_BUFFERS.getBoolean());
+    }
+
+    /**
+     * The pool that runs the parallel writes of all graphs built from sstables, created on first use. It isn't the pool
+     * of the memtable flushes, which would then wait for the graphs of compactions. The writers do not shut it down.
+     */
+    @VisibleForTesting
+    public static ExecutorPlus parallelWriterPool()
+    {
+        return ParallelWriterPool.INSTANCE;
+    }
+
+    private static class ParallelWriterPool
+    {
+        private static final ExecutorPlus INSTANCE = executorFactory().configurePooled("VectorCompactionGraphWriter", parallelEncodingWritingNumThreads())
+                                                                      .withThreadPriority(Thread.MIN_PRIORITY)
+                                                                      .build();
     }
 
     private RandomAccessOnDiskGraphIndexWriter createTermsWriter(File termsFile, long termsOffset,
@@ -267,7 +292,7 @@ public class CompactionGraph implements Closeable, Accountable
         var writerBuilder = PARALLEL_ENCODING_WRITING
                             ? new OnDiskParallelGraphIndexWriter.Builder(graph, path)
                               .withStartOffset(termsOffset)
-                              .withParallelWorkerThreads(PARALLEL_ENCODING_WRITING_NUM_THREADS)
+                              .withExecutor(parallelWriterPool())
                               .withParallelDirectBuffers(PARALLEL_ENCODING_WRITING_USE_DIRECT_BUFFERS)
                             : new OnDiskGraphIndexWriter.Builder(graph, path).withStartOffset(termsOffset);
 
@@ -277,7 +302,7 @@ public class CompactionGraph implements Closeable, Accountable
         if (JVectorVersionUtil.shouldWriteFused(version))
             writerBuilder.with(new FusedPQ(context.getIndexWriterConfig().getAnnMaxDegree(), compressor));
         var writer = writerBuilder.build();
-        CassandraOnHeapGraph.recordGraphWriter(writer, PARALLEL_ENCODING_WRITING_NUM_THREADS, PARALLEL_ENCODING_WRITING_USE_DIRECT_BUFFERS);
+        CassandraOnHeapGraph.recordGraphWriter(writer, parallelEncodingWritingNumThreads(), PARALLEL_ENCODING_WRITING_USE_DIRECT_BUFFERS);
         return writer;
     }
 
@@ -546,7 +571,7 @@ public class CompactionGraph implements Closeable, Accountable
             // Null if we not using nvq
             NVQuantization nvq = createNVQ();
             // registered only now, so that an index whose vectors are all invalid has no graph component
-            File termsFile = perIndexComponents.addOrGet(IndexComponentType.TERMS_DATA).file();
+            File termsFile = perIndexComponents.addOrGet(IndexComponentType.TERMS_DATA).fileToWrite();
             long termsOffset = (termsFile.exists() ? termsFile.length() : 0) + SAICodecUtils.headerSize();
             long termsLength;
             try(var writer = createTermsWriter(termsFile, termsOffset, ordinalMapper.get(), nvq))
@@ -560,7 +585,7 @@ public class CompactionGraph implements Closeable, Accountable
                     if (nvq != null)
                     {
                         supplier = Feature.singleStateFactory(FeatureId.NVQ_VECTORS, ordinal -> {
-                            return new NVQ.State(nvq.encode(vectorValues.getVector(ordinal)));
+                            return new NVQ.State(CassandraOnHeapGraph.encodeNvq(nvq, vectorValues.getVector(ordinal)));
                         });
                     }
                     else
@@ -610,8 +635,9 @@ public class CompactionGraph implements Closeable, Accountable
         // If we don't have a global mean, we are not using NVQ
         if (globalMean == null)
             return null;
-        // Scale in place then create the NVQ
-        VectorUtil.scale(globalMean, 1.0f / compressedVectors.count());
+        // Scale in place then create the NVQ. The sum has each distinct vector once; compressedVectors also counts the
+        // ordinals of rows without a vector of their own.
+        VectorUtil.scale(globalMean, 1.0f / postingsMap.size());
         return NVQuantization.create(globalMean, JVectorVersionUtil.NUM_SUB_VECTORS);
     }
 
@@ -620,7 +646,8 @@ public class CompactionGraph implements Closeable, Accountable
     {
         if (V5OnDiskFormat.writeV5VectorPostings(version))
         {
-            return new V5VectorPostingsWriter<Integer>(rp).writePostings(postingsOutput.asSequentialWriter(), vectorValues, postingsMap);
+            return new V5VectorPostingsWriter<Integer>(rp, version)
+                   .writePostings(postingsOutput.asSequentialWriter(), ordinal -> postingsMap.get(vectorValues.getVector(ordinal)));
         }
         else
         {

@@ -144,12 +144,21 @@ public class SegmentMetadataBuilder
      * @param term the term value
      * @param rowCount the number of rows with this term value in the segment
      */
-    void add(ByteComparable term, int rowCount)
+    public void add(ByteComparable term, int rowCount)
     {
         if (built)
             throw new IllegalStateException("Segment metadata already built, no more additions allowed");
 
         termsDistributionBuilder.add(term, rowCount);
+    }
+
+    public void addFixedTerm(byte[] termBytes, int len, int rowCount, boolean isLast)
+    {
+        if (built)
+            throw new IllegalStateException("Segment metadata already built, no more additions allowed");
+
+        if (termsDistributionBuilder != null)
+            termsDistributionBuilder.addFixedTerm(termBytes, len, rowCount, isLast);
     }
 
     public @Nonnull SegmentMetadata build()

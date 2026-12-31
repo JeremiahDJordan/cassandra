@@ -97,6 +97,22 @@ public class VariableSpecifications
         specs.set(bindIndex, spec);
     }
 
+    /**
+     * Returns a view of these specifications for terms whose markers are never reported as partition key columns.
+     */
+    public VariableSpecifications withoutTargetColumns()
+    {
+        VariableSpecifications specifications = this;
+        return new VariableSpecifications(variableNames)
+        {
+            @Override
+            public void add(int bindIndex, ColumnSpecification spec)
+            {
+                specifications.add(bindIndex, new ColumnSpecification(spec.ksName, spec.cfName, spec.name, spec.type));
+            }
+        };
+    }
+
     @Override
     public String toString()
     {

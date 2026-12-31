@@ -32,6 +32,11 @@ public class RowIdWithByteComparable extends RowIdWithMeta
         this.byteComparable = byteComparable;
     }
 
+    public ByteComparable term()
+    {
+        return byteComparable;
+    }
+
     @Override
     protected PrimaryKeyWithSortKey wrapPrimaryKey(IndexContext context, SSTableId<?> sstableId, PrimaryKey primaryKey)
     {

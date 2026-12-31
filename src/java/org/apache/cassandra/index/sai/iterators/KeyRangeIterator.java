@@ -28,7 +28,7 @@ import org.apache.cassandra.index.sai.utils.PrimaryKey;
 
 /**
  * Range iterators contain primary keys, in sorted order, with no duplicates.  They also
- * know their minimum and maximum keys, and an upper bound on the number of keys they contain.
+ * know their minimum and maximum keys, and an estimate of the number of keys they contain.
  */
 public abstract class KeyRangeIterator extends AbstractGuavaIterator<PrimaryKey> implements Closeable
 {
@@ -71,7 +71,8 @@ public abstract class KeyRangeIterator extends AbstractGuavaIterator<PrimaryKey>
     }
 
     /**
-     * @return an upper bound on the number of keys that can be returned by this iterator.
+     * @return an estimate of the number of keys of this iterator, which can be lower than the actual number. A zero
+     * estimate means the iterator is empty. The estimate is positive whenever the iterator can return keys.
      */
     public final long getMaxKeys()
     {
@@ -120,6 +121,31 @@ public abstract class KeyRangeIterator extends AbstractGuavaIterator<PrimaryKey>
     protected abstract void performSkipTo(PrimaryKey nextKey);
 
     /**
+     * Whether this iterator supports point-membership probing via {@link #containsKeys} without materializing
+     * its full key stream.
+     */
+    public boolean supportsContains()
+    {
+        return false;
+    }
+
+    /**
+     * Whether {@code key} can be probed with {@link #containsKeys}.
+     */
+    public boolean canProbeKey(PrimaryKey key)
+    {
+        return false;
+    }
+
+    /**
+     * Tests membership of sorted {@code keys[0..count)} and writes results into {@code matches[0..count)}.
+     */
+    public void containsKeys(PrimaryKey[] keys, int count, boolean[] matches)
+    {
+        throw new UnsupportedOperationException();
+    }
+
+    /**
      * Whether a skip to the given key goes past the target of a previous skip. A key without clustering (e.g. a static
      * key) compares equal to every key of its partition, and a token only key to every key with its token: of two such
      * equal keys, the more specific one is past the other.
@@ -130,7 +156,7 @@ public abstract class KeyRangeIterator extends AbstractGuavaIterator<PrimaryKey>
         return cmp > 0 || (cmp == 0 && specificity(key) > specificity(previousTarget));
     }
 
-    private static int specificity(PrimaryKey key)
+    protected static int specificity(PrimaryKey key)
     {
         return key.isTokenOnly() ? 0 : key.hasClustering() ? 2 : 1;
     }
@@ -336,8 +362,7 @@ public abstract class KeyRangeIterator extends AbstractGuavaIterator<PrimaryKey>
                b.hasNext() && min.compareTo(b.getMaximum()) <= 0 && b.peek().compareTo(max) <= 0;
     }
 
-    @SuppressWarnings("unchecked")
-    private static <T extends Comparable> T nullSafeMin(T a, T b)
+    public static PrimaryKey nullSafeMin(PrimaryKey a, PrimaryKey b)
     {
         if (a == null) return b;
         if (b == null) return a;
@@ -345,8 +370,7 @@ public abstract class KeyRangeIterator extends AbstractGuavaIterator<PrimaryKey>
         return a.compareTo(b) > 0 ? b : a;
     }
 
-    @SuppressWarnings("unchecked")
-    private static <T extends Comparable> T nullSafeMax(T a, T b)
+    public static PrimaryKey nullSafeMax(PrimaryKey a, PrimaryKey b)
     {
         if (a == null) return b;
         if (b == null) return a;

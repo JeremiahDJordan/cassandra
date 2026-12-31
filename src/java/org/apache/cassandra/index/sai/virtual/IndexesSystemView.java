@@ -17,8 +17,8 @@
  */
 package org.apache.cassandra.index.sai.virtual;
 
-import org.apache.cassandra.db.ColumnFamilyStore;
-import org.apache.cassandra.db.Keyspace;
+import java.util.List;
+
 import org.apache.cassandra.db.marshal.BooleanType;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.LongType;
@@ -29,13 +29,8 @@ import org.apache.cassandra.db.virtual.SimpleDataSet;
 import org.apache.cassandra.db.virtual.VirtualTable;
 import org.apache.cassandra.dht.LocalPartitioner;
 import org.apache.cassandra.exceptions.InvalidRequestException;
-import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.SecondaryIndexManager;
-import org.apache.cassandra.index.sai.IndexContext;
-import org.apache.cassandra.index.sai.StorageAttachedIndex;
-import org.apache.cassandra.index.sai.StorageAttachedIndexGroup;
-import org.apache.cassandra.index.sai.view.View;
-import org.apache.cassandra.schema.Schema;
+import org.apache.cassandra.index.sai.AttachedIndex;
 import org.apache.cassandra.schema.TableMetadata;
 
 /**
@@ -93,42 +88,37 @@ public class IndexesSystemView extends AbstractVirtualTable
     {
         SimpleDataSet dataset = new SimpleDataSet(metadata());
 
-        for (String ks : Schema.instance.getUserKeyspaces())
-        {
-            Keyspace keyspace = Schema.instance.getKeyspaceInstance(ks);
-            if (keyspace == null)
-                throw new IllegalArgumentException("Unknown keyspace " + ks);
+        AttachedIndexes.forEach((cfs, index) -> {
+            SecondaryIndexManager manager = cfs.indexManager;
+            String indexName = index.getIndexMetadata().name;
 
-            for (ColumnFamilyStore cfs : keyspace.getColumnFamilyStores())
+            // both counts of the sstables are of one moment
+            List<AttachedIndex.SSTableState> sstables = index.sstables();
+            int indexed = 0;
+            long cells = 0;
+            long diskSize = 0;
+            for (AttachedIndex.SSTableState state : sstables)
             {
-                SecondaryIndexManager manager = cfs.indexManager;
-                StorageAttachedIndexGroup group = StorageAttachedIndexGroup.getIndexGroup(cfs);
-
-                int sstables = cfs.getLiveSSTables().size();
-                if (group != null)
-                {
-                    for (Index index : group.getIndexes())
-                    {
-                        IndexContext context = ((StorageAttachedIndex)index).getIndexContext();
-                        String indexName = context.getIndexName();
-                        View view = context.getView();
-
-                        dataset.row(ks, indexName)
-                               .column(TABLE_NAME, cfs.name)
-                               .column(COLUMN_NAME, context.getColumnName())
-                               .column(IS_QUERYABLE, manager.isIndexQueryable(index))
-                               .column(IS_BUILDING, manager.isIndexBuilding(indexName))
-                               .column(IS_STRING, context.isLiteral())
-                               .column(ANALYZER, context.getAnalyzerFactory().toString())
-                               .column(INDEXED_SSTABLE_COUNT, view.size())
-                               .column(SSTABLE_COUNT, sstables)
-                               .column(CELL_COUNT, context.getCellCount())
-                               .column(PER_TABLE_DISK_SIZE, group.diskUsage())
-                               .column(PER_COLUMN_DISK_SIZE, context.diskUsage());
-                    }
-                }
+                if (state.status != AttachedIndex.SSTableStatus.READY)
+                    continue;
+                indexed++;
+                cells += state.cellCount;
+                diskSize += state.diskSize();
             }
-        }
+
+            dataset.row(cfs.getKeyspaceName(), indexName)
+                   .column(TABLE_NAME, cfs.name)
+                   .column(COLUMN_NAME, index.columnName())
+                   .column(IS_QUERYABLE, manager.isIndexQueryable(index))
+                   .column(IS_BUILDING, manager.isIndexBuilding(indexName) || index.isBuildingInBackground())
+                   .column(IS_STRING, index.isString())
+                   .column(ANALYZER, index.analyzer())
+                   .column(INDEXED_SSTABLE_COUNT, indexed)
+                   .column(SSTABLE_COUNT, sstables.size())
+                   .column(CELL_COUNT, cells)
+                   .column(PER_TABLE_DISK_SIZE, index.sharedDiskSize())
+                   .column(PER_COLUMN_DISK_SIZE, diskSize);
+        });
 
         return dataset;
     }

@@ -88,6 +88,11 @@ public class MetadataSource
         return get(component.fileNamePart());
     }
 
+    public boolean has(String name)
+    {
+        return components.containsKey(name);
+    }
+
     public IndexInput get(String name)
     {
         var supplier = components.get(name);

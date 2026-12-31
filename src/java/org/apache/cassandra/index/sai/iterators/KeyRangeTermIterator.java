@@ -65,18 +65,35 @@ public class KeyRangeTermIterator extends KeyRangeIterator
     }
 
 
-    @SuppressWarnings("resource")
     public static KeyRangeTermIterator build(final Expression e, QueryView view, AbstractBounds<PartitionPosition> keyRange, QueryContext queryContext, boolean defer)
     {
-        KeyRangeIterator rangeIterator = buildRangeIterator(e, view, keyRange, queryContext, defer);
+        return build(e, view, keyRange, queryContext, defer, true);
+    }
+
+    /**
+     * @param allowSubtraction whether a negative expression may get its keys by subtracting the keys of the rows that
+     *                         match the negated expression from all the keys (see
+     *                         {@link org.apache.cassandra.index.sai.IndexContext#canSubtractMatches})
+     */
+    @SuppressWarnings("resource")
+    public static KeyRangeTermIterator build(final Expression e, QueryView view, AbstractBounds<PartitionPosition> keyRange, QueryContext queryContext, boolean defer, boolean allowSubtraction)
+    {
+        KeyRangeIterator rangeIterator = buildRangeIterator(e, view, keyRange, queryContext, defer, allowSubtraction);
         return new KeyRangeTermIterator(rangeIterator, view.sstableIndexes, queryContext);
     }
 
-    private static KeyRangeIterator buildRangeIterator(final Expression e, QueryView view, AbstractBounds<PartitionPosition> keyRange, QueryContext queryContext, boolean defer)
+    private static KeyRangeIterator buildRangeIterator(final Expression e, QueryView view, AbstractBounds<PartitionPosition> keyRange, QueryContext queryContext, boolean defer, boolean allowSubtraction)
     {
         final List<KeyRangeIterator> tokens = new ArrayList<>(1 + view.sstableIndexes.size());
 
-        KeyRangeIterator memtableIterator = e.context.searchMemtable(queryContext, view.memtableIndexes, e, keyRange);
+        // A negation subtracts, per source, the keys matching the negated expression; a row that doesn't match is
+        // still found through a source holding a fragment of it that doesn't match.
+        boolean subtractMatches = allowSubtraction && e.getOp().isNonEquality();
+        if (subtractMatches && (e.getOp() == Expression.Op.IS_NULL || e.getOp() == Expression.Op.NOT_MATCH)
+            && view.mayHaveDeletions())
+            subtractMatches = false;
+
+        KeyRangeIterator memtableIterator = e.context.searchMemtable(queryContext, view.memtableIndexes, e, keyRange, subtractMatches);
         if (memtableIterator != null)
             tokens.add(memtableIterator);
 
@@ -89,7 +106,7 @@ public class KeyRangeTermIterator extends KeyRangeIterator
                 queryContext.addSstablesHit(1);
                 assert !index.isReleased();
 
-                keyIterator = index.search(e, keyRange, queryContext, defer);
+                keyIterator = index.search(e, keyRange, queryContext, defer, subtractMatches);
 
                 if (keyIterator == null || !keyIterator.hasNext())
                 {
@@ -132,6 +149,31 @@ public class KeyRangeTermIterator extends KeyRangeIterator
         try
         {
             union.skipTo(nextKey);
+        }
+        finally
+        {
+            context.checkpoint();
+        }
+    }
+
+    @Override
+    public boolean supportsContains()
+    {
+        return union.supportsContains();
+    }
+
+    @Override
+    public boolean canProbeKey(PrimaryKey key)
+    {
+        return union.canProbeKey(key);
+    }
+
+    @Override
+    public void containsKeys(PrimaryKey[] keys, int count, boolean[] matches)
+    {
+        try
+        {
+            union.containsKeys(keys, count, matches);
         }
         finally
         {

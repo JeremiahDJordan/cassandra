@@ -8,7 +8,7 @@ You can create multiple secondary indexes on the same database table, with each 
 All column date types except the following are supported for SAI indexes:
 
 * `counter`
-* geospatial types: `PointType`, `LineStringType`, `PolygonType`
+* geospatial types (`PointType`, `LineStringType`, `PolygonType`) in a primary key or a collection
 * non-frozen user-defined type (UDT)
 
 .One exception 

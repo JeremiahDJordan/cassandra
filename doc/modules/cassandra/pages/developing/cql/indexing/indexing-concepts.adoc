@@ -22,6 +22,9 @@ a| xref:developing/cql/ddl.adoc#primary-key[Primary indexing]
 a| xref:developing/cql/indexing/sai/sai-overview.adoc[Storage-attached indexing (SAI)]
 | 5.0
 
+a| xref:developing/cql/indexing/json-indexes.adoc[JSON indexes]
+| 5.0
+
 a| xref:developing/cql/indexing/2i/2i-overview.adoc[Secondary indexing (2i)]
 | All
 |===

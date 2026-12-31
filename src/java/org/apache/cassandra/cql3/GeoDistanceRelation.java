@@ -22,47 +22,55 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 
+import org.apache.cassandra.cql3.restrictions.GeoRestriction;
 import org.apache.cassandra.cql3.restrictions.Restriction;
 import org.apache.cassandra.cql3.restrictions.SingleColumnRestriction;
 import org.apache.cassandra.cql3.statements.Bound;
-import org.apache.cassandra.db.filter.IndexHints;
 import org.apache.cassandra.db.marshal.FloatType;
+import org.apache.cassandra.db.marshal.PointType;
 import org.apache.cassandra.db.marshal.VectorType;
-import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.index.sai.geo.GeoPredicate;
+import org.apache.cassandra.index.sai.geo.GeoText;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 
 import static org.apache.cassandra.cql3.statements.RequestValidations.invalidRequest;
 
 /**
- * A relation using a GEO_DISTANCE function to get vectors of kind lat, lon within a given distance.
+ * A relation using a GEO_DISTANCE function to get places within a given distance: vectors of kind lat, lon, or points.
  * Examples:
  * <ul>
  * <li>SELECT ... WHERE GEO_DISTANCE(geopoint, :querypoint) &lt; :distance</li>
  * </ul>
  */
-public class GeoDistanceRelation extends Relation
+public class GeoDistanceRelation extends GeoRelation
 {
-    private final ColumnIdentifier entity;
     private final Term.Raw point;
     private final Term.Raw distance;
 
     public GeoDistanceRelation(ColumnIdentifier entity, Term.Raw point, Operator type, Term.Raw distance)
     {
-        this.entity = entity;
+        this(entity, point, type, distance, false);
+    }
+
+    private GeoDistanceRelation(ColumnIdentifier entity, Term.Raw point, Operator type, Term.Raw distance, boolean isNegated)
+    {
+        super(entity, isNegated);
         this.point = point;
         this.relationType = type;
         this.distance = distance;
     }
 
-    public Term.Raw getValue()
+    @Override
+    public GeoRelation negated()
     {
-        throw invalidRequest("%s cannot be used with the GEO_DISTANCE function", operator());
+        return new GeoDistanceRelation(entity, point, operator(), distance, true);
     }
 
-    public List<? extends Term.Raw> getInValues()
+    @Override
+    public String function()
     {
-        return null;
+        return GeoPredicate.GEO_DISTANCE;
     }
 
     @Override
@@ -74,8 +82,15 @@ public class GeoDistanceRelation extends Relation
         ColumnMetadata columnDef = table.getExistingColumn(entity);
         if (bound == Bound.START)
             throw invalidRequest("%s cannot be used with the GEO_DISTANCE function", operator());
+        if (columnDef.type.unwrap() instanceof PointType || GeoText.isText(columnDef.type.unwrap()))
+            return newGeoRestriction(table, boundNames,
+                                     inclusive ? GeoRestriction.Kind.DISTANCE_LTE : GeoRestriction.Kind.DISTANCE_LT,
+                                     List.of(point, distance));
         if (!(columnDef.type instanceof VectorType) || ((VectorType<?>) columnDef.type).dimension != 2)
-            throw invalidRequest("GEO_DISTANCE is only supported against vector<float, 2> columns");
+            throw invalidRequest("GEO_DISTANCE is only supported against vector<float, 2> and 'PointType' columns");
+
+        if (isNegated)
+            throw invalidRequest("NOT is not supported with GEO_DISTANCE on vector columns");
 
         Term pointTerm = toTerm(Collections.singletonList(columnDef), point, table.keyspace, boundNames);
 
@@ -86,102 +101,24 @@ public class GeoDistanceRelation extends Relation
     }
 
     @Override
-    protected Restriction newEQRestriction(TableMetadata table, VariableSpecifications boundNames, IndexHints indexHints)
-    {
-        throw invalidRequest("%s cannot be used with the GEO_DISTANCE function", operator());
-
-    }
-
-    @Override
-    protected Restriction newNEQRestriction(TableMetadata table, VariableSpecifications boundNames)
-    {
-        throw invalidRequest("%s cannot be used with the GEO_DISTANCE function", operator());
-    }
-
-    @Override
-    protected Restriction newContainsRestriction(TableMetadata table, VariableSpecifications boundNames, boolean isKey)
-    {
-        throw invalidRequest("%s cannot be used with the GEO_DISTANCE function", operator());
-    }
-
-    @Override
-    protected Restriction newNotContainsRestriction(TableMetadata table, VariableSpecifications boundNames, boolean isKey)
-    {
-        throw invalidRequest("%s cannot be used with the GEO_DISTANCE function", operator());
-    }
-
-    @Override
-    protected Restriction newINRestriction(TableMetadata table, VariableSpecifications boundNames)
-    {
-        throw invalidRequest("%s cannot be used with the GEO_DISTANCE function", operator());
-    }
-
-    @Override
-    protected Restriction newNotINRestriction(TableMetadata table, VariableSpecifications boundNames)
-    {
-        throw invalidRequest("%s cannot be used with the GEO_DISTANCE function", operator());
-    }
-
-    @Override
-    protected Restriction newIsNotRestriction(TableMetadata table, VariableSpecifications boundNames)
-    {
-        throw invalidRequest("%s cannot be used with the GEO_DISTANCE function", operator());
-    }
-
-    @Override
-    protected Restriction newLikeRestriction(TableMetadata table, VariableSpecifications boundNames, Operator operator)
-    {
-        throw invalidRequest("%s cannot be used with the GEO_DISTANCE function", operator());
-    }
-
-    @Override
-    protected Restriction newAnnRestriction(TableMetadata table, VariableSpecifications boundNames)
-    {
-        throw invalidRequest("%s cannot be used with the GEO_DISTANCE function", operator());
-    }
-
-    @Override
-    protected Restriction newBm25Restriction(TableMetadata table, VariableSpecifications boundNames)
-    {
-        throw invalidRequest("%s cannot be used with the GEO_DISTANCE function", operator());
-    }
-
-    @Override
-    protected Restriction newAnalyzerMatchesRestriction(TableMetadata table, VariableSpecifications boundNames)
-    {
-        throw invalidRequest("%s cannot be used with the GEO_DISTANCE function", operator());
-    }
-
-    @Override
-    protected Term toTerm(List<? extends ColumnSpecification> receivers,
-                          Term.Raw raw,
-                          String keyspace,
-                          VariableSpecifications boundNames) throws InvalidRequestException
-    {
-        Term term = raw.prepare(keyspace, receivers.get(0));
-        term.collectMarkerSpecification(boundNames);
-        return term;
-    }
-
-    @Override
     public Relation renameIdentifier(ColumnIdentifier from, ColumnIdentifier to)
     {
         if (!entity.equals(from))
             return this;
 
-        return new GeoDistanceRelation(to, point, operator(), distance);
+        return new GeoDistanceRelation(to, point, operator(), distance, isNegated);
     }
 
     @Override
     public String toCQLString()
     {
-        return String.format("GEO_DISTANCE(%s, %s) %s %s", entity.toCQLString(), point, relationType, distance);
+        return toCQLString(String.format("GEO_DISTANCE(%s, %s) %s %s", entity.toCQLString(), point, relationType, distance));
     }
 
     @Override
     public int hashCode()
     {
-        return Objects.hash(relationType, entity, point, distance);
+        return Objects.hash(relationType, entity, point, distance, isNegated);
     }
 
     @Override
@@ -195,6 +132,7 @@ public class GeoDistanceRelation extends Relation
 
         GeoDistanceRelation geoDistanceRelation = (GeoDistanceRelation) o;
         return relationType == geoDistanceRelation.relationType
+               && isNegated == geoDistanceRelation.isNegated
                && entity.equals(geoDistanceRelation.entity)
                && point.equals(geoDistanceRelation.point)
                && distance.equals(geoDistanceRelation.distance);

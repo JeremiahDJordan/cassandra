@@ -1819,6 +1819,7 @@ transparent_data_encryption_options:
   ## indexes take precedence to maintain continuity during migration. 
   # prioritize_over_legacy_index: false
 
+
 #####################
 # SAFETY THRESHOLDS #
 #####################
@@ -2194,6 +2195,15 @@ drop_compact_storage_enabled: false
 # Min unit: B
 # collection_size_fail_threshold:
 #
+# Guardrail to warn or fail when the buckets that the facets of a SELECT count take more memory on the coordinator than
+# threshold. A facet has a bucket per distinct value of its column, of 128 bytes and the size of the value.
+# The warn threshold defaults to null to disable. The fail threshold defaults to 1/1024 of the heap; set it to null to
+# disable it.
+# Min unit: B
+# facet_buckets_size_warn_threshold:
+# Min unit: B
+# facet_buckets_size_fail_threshold:
+#
 # Guardrail to warn or fail when encountering more elements in collection than threshold.
 # At query time this guardrail is applied only to the collection fragment that is being writen, even though in the case
 # of non-frozen collections there could be unaccounted parts of the collection on the sstables. This is done this way to
@@ -2391,3 +2401,11 @@ storage_compatibility_mode: HCD_1
 
 # Changes defaults considered production safest for HCD users
 # hcd_guardrail_defaults: false
+
+# How queries that use a feature that older nodes don't support check the messaging versions of the nodes they can
+# contact. The searches that need DS 24, such as TOKEN_LIKE, NORMALIZED, REGEX, FUZZY, IS NULL and those of JSON indexes,
+# are rejected while such a node is below DS 24, and so is CREATE INDEX of an index that such a node can't build.
+# - messaging: the messaging versions of the nodes are checked.
+# - none: nothing is checked. Only use it in a deployment that guarantees that every node runs the same build and
+#   messaging version, such as one without gossip.
+# new_feature_peer_version_check: messaging

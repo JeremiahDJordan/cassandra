@@ -28,23 +28,29 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
+import java.util.function.ToLongFunction;
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
 
 import org.apache.cassandra.cql3.Operator;
+import org.apache.cassandra.cql3.Ordering;
 import org.apache.cassandra.db.CassandraWriteContext;
 import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.DeletionTime;
+import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.RangeTombstone;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReadExecutionController;
 import org.apache.cassandra.db.RegularAndStaticColumns;
+import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.db.WriteContext;
 import org.apache.cassandra.db.WriteOptions;
 import org.apache.cassandra.db.WriteOrigin;
@@ -57,7 +63,9 @@ import org.apache.cassandra.db.partitions.PartitionIterator;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.db.rows.Row;
+import org.apache.cassandra.exceptions.CassandraException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.exceptions.ReadFailureException;
 import org.apache.cassandra.index.internal.CollatedViewIndexBuilder;
 import org.apache.cassandra.index.transactions.IndexTransaction;
 import org.apache.cassandra.io.sstable.Component;
@@ -70,6 +78,9 @@ import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.ClientState;
+import org.apache.cassandra.service.pager.PagingState;
+import org.apache.cassandra.service.pager.QueryPager;
+import org.apache.cassandra.transport.Dispatcher;
 
 /**
  * Consisting of a top level Index interface and two sub-interfaces which handle read and write operations,
@@ -535,6 +546,25 @@ public interface Index
     }
 
     /**
+     * Returns whether a custom expression on this index only restricts some of the columns that the index depends on, which
+     * {@link RowFilter.CustomExpression#restricts} tells once its value is bound.
+     */
+    default boolean restrictsColumnsByValue()
+    {
+        return false;
+    }
+
+    /**
+     * Returns whether a custom expression on this index can be a filter in the plan of a query that another index orders.
+     *
+     * @param ordering of the query, by a column that isn't a clustering one
+     */
+    default boolean isFilterOfOrdering(Ordering.Expression ordering)
+    {
+        return false;
+    }
+
+    /**
      * Returns whether this index transforms the indexed column values.
      *
      * @return {@code true} if this index transforms the indexed column values, {@code false} otherwise
@@ -545,9 +575,24 @@ public interface Index
     }
 
     /**
+     * Returns the {@link Analyzer} for this index and a restriction with the given operator, if any. An index can read
+     * the queried value of a match differently from that of other operators. By default the operator is ignored.
+     *
+     * @param operator the operator of the restriction, {@link Operator#ANALYZER_MATCHES} for one evaluated as a match
+     * @param queriedValue the value of the restriction
+     * @return the transforming column value analyzer for the index, if any
+     * @see #getAnalyzer(ByteBuffer)
+     */
+    default Optional<Analyzer> getAnalyzer(Operator operator, ByteBuffer queriedValue)
+    {
+        return getAnalyzer(queriedValue);
+    }
+
+    /**
      * Returns the {@link Analyzer} for this index, if any. If the index doesn't transform the column values,
      * this method will return an empty optional.
      *
+     * @param queriedValue the value of the restriction
      * @return the transforming column value analyzer for the index, if any
      */
     default Optional<Analyzer> getAnalyzer(ByteBuffer queriedValue)
@@ -567,6 +612,11 @@ public interface Index
         List<ByteBuffer> indexedTokens(ByteBuffer indexedValue);
 
         List<ByteBuffer> queriedTokens();
+
+        default boolean isSatisfiedBy(Operator operator, AbstractType<?> type, ByteBuffer value)
+        {
+            return operator.isSatisfiedByAnalyzed(type, indexedTokens(value), queriedTokens());
+        }
     }
 
     /**
@@ -784,6 +834,17 @@ public interface Index
     interface Indexer
     {
         /**
+         * Whether this Indexer must only be told about the updates the memtable applied, once each, in the order it
+         * applied them to the partition. It gets the events when the memtable has the update. The others get them while
+         * the update is applied, and a skip-list memtable can repeat those of a merge that loses a race with another
+         * write of the partition.
+         */
+        default boolean requiresAtomicUpdates()
+        {
+            return false;
+        }
+
+        /**
          * Notification of the start of a partition update.
          * This event always occurs before any other during the update.
          */
@@ -851,10 +912,26 @@ public interface Index
         default void removeRow(Row row) {}
 
         /**
+         * Notification that an update removed data of a row from the base table's Memtable and wrote nothing in its
+         * place. The row may still exist, in the Memtable or in SSTables, and an insertRow or updateRow for the same row
+         * can follow. An Indexer that delegates must forward this call.
+         *
+         * @param oldRowData data that was present in the row and that the update removed from the Memtable
+         */
+        default void removeRowData(Row oldRowData) {}
+
+        /**
          * Notification of the end of the partition update.
          * This event always occurs after all others for the particular update.
          */
         default void finish() {}
+
+        /**
+         * Notification that the Memtable is done with the update, after {@link #finish}: its put returned or failed,
+         * and it holds none of the locks it applied the update under. The write has not returned yet. A failure fails
+         * the write, after the update was applied if it was. An Indexer that delegates must forward this call.
+         */
+        default void afterPut() {}
     }
 
     /*
@@ -1043,6 +1120,21 @@ public interface Index
                            Memtable memtable);
 
         /**
+         * Creates a new {@code Indexer} object for a partition update on the regular write path. By default, the one
+         * {@link #indexerFor(Predicate, DecoratedKey, RegularAndStaticColumns, long, WriteContext, IndexTransaction.Type, Memtable)}
+         * creates for the key and columns of the update; a group may use the update to tell that it needs none.
+         */
+        default Indexer indexerFor(Predicate<Index> indexSelector,
+                                   PartitionUpdate update,
+                                   long nowInSec,
+                                   WriteContext ctx,
+                                   IndexTransaction.Type transactionType,
+                                   Memtable memtable)
+        {
+            return indexerFor(indexSelector, update.partitionKey(), update.columns(), nowInSec, ctx, transactionType, memtable);
+        }
+
+        /**
          * Returns a new {@link QueryPlan} for the specified {@link RowFilter}, or {@code null} if none of the indexes in
          * this group supports the expression in the row filter.
          *
@@ -1085,6 +1177,11 @@ public interface Index
         default void unload() { }
 
         /**
+         * Called when the metadata of the table associated with this group has changed.
+         */
+        default void onTableMetadataChanged() { }
+
+        /**
          * Returns the set of sstable-attached components that this group will create for a newly flushed sstable.
          * </p>
          * Note that the result of this method is only valid for newly flushed/written sstables as the components
@@ -1124,6 +1221,18 @@ public interface Index
         }
 
         /**
+         * Checks that an SSTable to import has the complete components of every SSTable-attached index of this group.
+         * <p>
+         * This works from the descriptor alone, without opening the SSTable or caching anything, as the SSTable isn't
+         * part of the table yet.
+         *
+         * @throws IllegalStateException if an index is incomplete
+         */
+        default void checkCompleteForImport(Descriptor descriptor)
+        {
+        }
+
+        /**
          * Validates all indexes in the group against the specified SSTables.
          *
          * @param sstables SSTables for which indexes in the group should be built
@@ -1151,6 +1260,14 @@ public interface Index
         }
     }
 
+    interface CountingQueryPlan extends QueryPlan
+    {
+        /** An empty result leaves the count to the pager. A null consistency denotes an internal read. */
+        OptionalLong tryCount(PartitionRangeReadCommand command, @Nullable ReadExecutionController local,
+                              @Nullable ConsistencyLevel consistency, Dispatcher.RequestTime requestTime,
+                              ToLongFunction<PartitionRangeReadCommand> read);
+    }
+
     /**
      * Specifies a set of compatible indexes to be used with a query according to its {@link RowFilter}, ignoring data
      * ranges, limits, etc. All the indexes in it should belong to the same {@link Group}.
@@ -1171,6 +1288,23 @@ public interface Index
         Set<Index> getIndexes();
 
         /**
+         * Whether the read uses the given index, so that index hints can include it. This can be an index that this plan
+         * doesn't select, because it is only needed to evaluate the rows, not to search them.
+         *
+         * @param index the metadata of an index
+         * @return {@code true} if the read uses the index, {@code false} otherwise
+         */
+        default boolean uses(IndexMetadata index)
+        {
+            for (Index selected : getIndexes())
+            {
+                if (selected.getIndexMetadata().equals(index))
+                    return true;
+            }
+            return false;
+        }
+
+        /**
          * Returns the first index in this plan.
          *
          * @return the first index
@@ -1179,6 +1313,34 @@ public interface Index
         default Index getFirst()
         {
             return getIndexes().iterator().next();
+        }
+
+        /**
+         * Whether this plan can serve a read of the partitions of an IN on the partition key, or refuses it with an
+         * error of its own.
+         */
+        default boolean supportsPartitionKeyIN()
+        {
+            return false;
+        }
+
+        /** A pager for a plan that orders its rows, or null for the usual read in token order. */
+        @Nullable
+        default QueryPager pagerFor(PartitionRangeReadCommand command, @Nullable PagingState state)
+        {
+            return null;
+        }
+
+        @Nullable
+        default QueryPager pagerFor(SinglePartitionReadCommand.Group group, @Nullable PagingState state)
+        {
+            return null;
+        }
+
+        /** The error for the client if a partition read fails before returning any rows. */
+        default CassandraException explainFailure(ReadFailureException failure, ReadCommand command)
+        {
+            return failure;
         }
 
         /**

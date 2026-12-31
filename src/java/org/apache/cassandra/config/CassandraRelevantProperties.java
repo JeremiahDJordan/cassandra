@@ -460,7 +460,7 @@ public enum CassandraRelevantProperties
      * @deprecated remove when cndb no longer supports bdp/6.8-cndb
      */
     @Deprecated(since = "5.0")
-    DS_CURRENT_MESSAGING_VERSION("ds.current_messaging_version", Integer.toString(MessagingService.VERSION_DS_20)),
+    DS_CURRENT_MESSAGING_VERSION("ds.current_messaging_version", Integer.toString(MessagingService.VERSION_DS_24)),
     DTEST_API_LOG_TOPOLOGY("cassandra.dtest.api.log.topology"),
     /** This property indicates if the code is running under the in-jvm dtest framework */
     DTEST_IS_IN_JVM_DTEST("org.apache.cassandra.dtest.is_in_jvm_dtest"),
@@ -611,6 +611,47 @@ public enum CassandraRelevantProperties
     /** Java Virtual Machine implementation name */
     JAVA_VM_NAME("java.vm.name"),
     JOIN_RING("cassandra.join_ring", "true"),
+    /**
+     * The threads that read rows for the searches on JSON indexes of a node at the same time when the storage is slow, beside
+     * those that search. By default as many as concurrent_reads. With 0 each search reads its rows one after the other.
+     */
+    JSON_INDEX_CONCURRENT_ROW_READS("cassandra.index.json.concurrent_row_reads"),
+    /** Whether to count matching JSON documents from the lists of the index where they give the exact count. */
+    JSON_INDEX_COUNT_FROM_LISTS("cassandra.index.json.count_from_lists", "true"),
+    /**
+     * Whether searches map the files of JSON indexes into memory. Otherwise they read them through the chunk cache. The files with the words follow disk_access_mode instead.
+     * Only the default storage provider goes by this, another one decides itself how it opens the files.
+     */
+    JSON_INDEX_MAPPED("cassandra.index.json.mapped", "true"),
+    /**
+     * What the filters of all queries on JSON indexes can hold on a node, such as 2GiB, by default an eighth of the heap. The terms
+     * and open lists for the words of a $match count, the rows that a filter collects for a range or for words, and in memtables
+     * the sets of rows that match a condition. A query can use an equal part of it for each thread that reads and each place of a
+     * ranked search.
+     */
+    JSON_INDEX_MAX_MEMORY_OF_FILTERS("cassandra.index.json.max_memory_of_filters"),
+    /**
+     * The places for ranked searches on JSON indexes that a node runs at the same time, by default as many as it has cores.
+     * A search takes one for each 1,000 lists that it opens.
+     */
+    JSON_INDEX_MAX_RANKED_SEARCHES("cassandra.index.json.max_ranked_searches"),
+    /**
+     * The reads by key that a page of a sorted query on a JSON index can make in one token range for rows that only a
+     * part of the replicas has found, before it reads the range from another replica, and then fails.
+     */
+    JSON_INDEX_MAX_READS_OF_DIFFERENCES("cassandra.index.json.max_reads_of_differences", "1000"),
+    /** Whether a JSON index can have the whole rows of a table, whose searches can miss rows of which some cells have expired. */
+    JSON_INDEX_ROWS("cassandra.index.json.rows", "false"),
+    /**
+     * The steps that one page of a query on a JSON index can use on a node: an entry of a list of rows is one, a
+     * row that is read and judged 5,000. By default those of 80% of the range request timeout, 2.7 billion at 10 s,
+     * and without an order those of 80% of the read request timeout if that is shorter. A page that has used a fiftieth
+     * of them when 80% of its time are over is refused, too, unless it has waited for so long that it has run for less than
+     * half of it.
+     */
+    JSON_INDEX_SEARCH_STEP_LIMIT("cassandra.index.json.search_step_limit"),
+    /** How long a coordinator uses the counts of the words of a ranked search again for equal searches. */
+    JSON_INDEX_STATISTICS_VALIDITY_IN_MS("cassandra.index.json.statistics_validity_in_ms", "10000"),
     /** startup checks properties */
     LIBJEMALLOC("cassandra.libjemalloc"),
     /** Line separator ("\n" on UNIX). */
@@ -743,6 +784,8 @@ public enum CassandraRelevantProperties
      * Whether to enable the use of {@link EndpointGroupingRangeCommandIterator}
      */
     RANGE_READ_ENDPOINT_GROUPING_ENABLED("cassandra.range_read_endpoint_grouping_enabled", "true"),
+    /** Execute the local replica's grouped ranges on the read stage without sending them through messaging. */
+    RANGE_READ_LOCAL_GROUPING_ENABLED("cassandra.range_read_local_grouping_enabled", "true"),
     READS_THRESHOLDS_COORDINATOR_DEFENSIVE_CHECKS_ENABLED("cassandra.reads.thresholds.coordinator.defensive_checks_enabled"),
     /**
      * For reads that use prefetching (sequential ones), how much data is prefetced in kilobytes. If the value set is <= 0, then
@@ -755,7 +798,8 @@ public enum CassandraRelevantProperties
     READ_PREFETCHING_SIZE_KB("cassandra.read_prefetching_size_kb", "-1"),
     /**
      * Number of threads used for read prefetching (when enabled). If unsed, a default based on the number of processors
-     * is used.
+     * is used. Also the number of threads that load chunks into the chunk cache before they are needed, for which the
+     * default is concurrent_reads.
      */
     READ_PREFETCHING_THREADS("cassandra.read_prefetching_threads"),
     /**
@@ -822,6 +866,10 @@ public enum CassandraRelevantProperties
     SAI_CURRENT_VERSION("cassandra.sai.latest.version", "ga"),
 
     SAI_CUSTOM_COMPONENTS_DISCOVERY_CLASS("cassandra.sai.custom_components_discovery_class"),
+    /** Build scalar JA indexes from SSTable rows at flush and allow local COUNT(*) from their dictionaries. */
+    SAI_ENABLE_COUNT_PUSHDOWN("cassandra.sai.enable_count_pushdown", "false"),
+    /** Page SAI queries ordered by a column, which can then return more rows than the top-K limit. */
+    SAI_ENABLE_DEEP_PAGING("cassandra.sai.enable_deep_paging", "false"),
     SAI_ENABLE_EDGES_CACHE("cassandra.sai.enable_edges_cache", "false"),
     SAI_ENABLE_GENERAL_ORDER_BY("cassandra.sai.general_order_by", "true"),
     SAI_ENABLE_JVECTOR_DELETES("cassandra.sai.enable_jvector_deletes", "true"),
@@ -836,12 +884,14 @@ public enum CassandraRelevantProperties
      * @deprecated Use {@link #SAI_VECTOR_COMPACTION_ENCODE_AND_WRITE_GRAPH_IN_PARALLEL_NUM_THREADS}, which falls back to this.
      */
     @Deprecated(since = "5.0.7")
-    SAI_ENCODE_AND_WRITE_VECTOR_GRAPH_IN_PARALLEL_NUM_THREADS("cassandra.sai.vector.encode_and_write_graph_in_parallel.num_threads", "0"),
+    SAI_ENCODE_AND_WRITE_VECTOR_GRAPH_IN_PARALLEL_NUM_THREADS("cassandra.sai.vector.encode_and_write_graph_in_parallel.num_threads"),
     /**
      * @deprecated Use {@link #SAI_VECTOR_COMPACTION_ENCODE_AND_WRITE_GRAPH_IN_PARALLEL_USE_DIRECT_BUFFERS}, which falls back to this.
      */
     @Deprecated(since = "5.0.7")
     SAI_ENCODE_AND_WRITE_VECTOR_GRAPH_IN_PARALLEL_USE_DIRECT_BUFFERS("cassandra.sai.vector.encode_and_write_graph_in_parallel.use_direct_buffers", "false"),
+    /** The largest polygon of a GEO_WITHIN or GEO_INTERSECTS query, in bytes: 16 per corner. */
+    SAI_GEO_MAX_POLYGON_BYTES("cassandra.sai.geo.max_polygon_bytes", "65535"),
 
     /**
      * Whether to enable SAI histogram metrics added after May 2025 release, including
@@ -895,6 +945,17 @@ public enum CassandraRelevantProperties
     /** Latest version to be used for SAI index writing */
     SAI_LATEST_VERSION("cassandra.sai.latest_version", "dc"),
 
+    /**
+     * Maximum byte length of indexed prefixes for long non-analyzed and non-tokenizing normalized (without positions)
+     * text and ASCII literals on format JA and later. Values whose indexed term exceeds this limit are truncated at a
+     * UTF-8 codepoint boundary after normalization instead of being skipped. Must be at least 4.
+     */
+    SAI_LITERAL_PREFIX_BYTES("cassandra.sai.literal_prefix_bytes", "256"),
+
+    /**
+     * Maximum cumulative size in KiB of analyzed tokens indexed for a single value.
+     * Defaults to 8 KiB on formats before JA and 1024 KiB on format JA when unset.
+     */
     SAI_MAX_ANALYZED_SIZE("cassandra.sai.max_analyzed_size_kb", "8"),
     /**
      * Maximum number of primary keys that a replica collects for an SAI ORDER BY query executed as filter-then-sort.
@@ -903,8 +964,8 @@ public enum CassandraRelevantProperties
      * replica switches to sort-then-filter: it reads the ordering index in order and filters the rows with the WHERE
      * clause. The switch also happens when the query sets {@code hybrid_sort_order: filter_then_sort}.
      * <p>
-     * The cap applies to ANN ordering in any key range, and to other orderings only when the replica reads the whole
-     * ring as a single range.
+     * The cap applies to ANN ordering in any key range, to BM25 ordering on all non-single-partition reads, and to
+     * other orderings only when the replica reads the whole ring as a single range.
      * <p>
      * Default: an eighth of the maximum heap size, divided by 1 KiB per key and by {@code concurrent_reads}.
      * Zero or a negative value disables the switch.
@@ -983,6 +1044,19 @@ public enum CassandraRelevantProperties
     SAI_REDUCE_TOPK_ACROSS_SSTABLES("cassandra.sai.reduce_topk_across_sstables", "true"),
 
     /**
+     * Whether format JA combines OR and IN posting lists within each SSTable segment on row IDs before materializing
+     * primary keys, using batched sorted-term dictionary lookups and exact counts.
+     */
+    SAI_SEGMENT_LOCAL_FILTER_COMBINATION("cassandra.sai.segment_local_filter_combination", "true"),
+
+    /**
+     * Whether an ORDER BY query planned as an ordered scan of the ordering index falls back to filter-then-sort when it
+     * reads many more rows than planned. The planner then also chooses the ordered scan for more queries with several
+     * indexed conditions. ANN and BM25 ordering never fall back.
+     */
+    SAI_SORT_THEN_FILTER_FALLBACK("cassandra.sai.sort_then_filter_fallback", "true"),
+
+    /**
      * Whether to enable SAI table state metrics such as disk usage, queryable index count, and index build progress.
      * These metrics include gauges for table-level SAI state information.
      */
@@ -1002,10 +1076,11 @@ public enum CassandraRelevantProperties
     // parallel and subsequently use async io for writes. Defaults to false. When not set, the deprecated
     // cassandra.sai.vector.encode_and_write_graph_in_parallel.enabled is used.
     SAI_VECTOR_COMPACTION_ENCODE_AND_WRITE_GRAPH_IN_PARALLEL_ENABLED("cassandra.sai.vector.compaction.encode_and_write_graph_in_parallel.enabled", "false"),
-    // When parallel graph encoding is enabled, the number of threads to use for encoding. Defaults to 0, meaning
-    // use all available processors as reported by the JVM. When not set, the deprecated
-    // cassandra.sai.vector.encode_and_write_graph_in_parallel.num_threads is used.
-    SAI_VECTOR_COMPACTION_ENCODE_AND_WRITE_GRAPH_IN_PARALLEL_NUM_THREADS("cassandra.sai.vector.compaction.encode_and_write_graph_in_parallel.num_threads", "0"),
+    // The number of threads in the pool that runs the parallel writes of all graphs built from sstables, at least 1. 0
+    // means all the available processors. When not set, the deprecated
+    // cassandra.sai.vector.encode_and_write_graph_in_parallel.num_threads is used, and without that half the available
+    // processors.
+    SAI_VECTOR_COMPACTION_ENCODE_AND_WRITE_GRAPH_IN_PARALLEL_NUM_THREADS("cassandra.sai.vector.compaction.encode_and_write_graph_in_parallel.num_threads"),
     // When parallel graph encoding is enabled, whether to use direct buffers. Defaults to false, meaning heap
     // buffers are used. A buffer will be allocated per encoding thread. The size of each buffer is the size
     // of the encoded graph node at layer 0, which varies based on graph feature settings. When not set, the deprecated
@@ -1034,7 +1109,7 @@ public enum CassandraRelevantProperties
     // compaction setting so that each can be turned off on its own. Defaults to false.
     SAI_VECTOR_FLUSH_ENCODE_AND_WRITE_GRAPH_IN_PARALLEL_ENABLED("cassandra.sai.vector.flush.encode_and_write_graph_in_parallel.enabled", "false"),
     // The number of threads in the pool that runs the parallel graph writes of all memtable flushes, at least 1. 0 means
-    // all the available processors, as for compaction. When not set, half the available processors.
+    // all the available processors. When not set, half the available processors.
     SAI_VECTOR_FLUSH_ENCODE_AND_WRITE_GRAPH_IN_PARALLEL_NUM_THREADS("cassandra.sai.vector.flush.encode_and_write_graph_in_parallel.num_threads"),
     // Whether the parallel graph writer uses direct buffers at memtable flush. When not set, the compaction setting
     // is used.
@@ -1044,6 +1119,9 @@ public enum CassandraRelevantProperties
     SAI_VECTOR_FLUSH_PERIOD_IN_MILLIS("cassandra.sai.vector_flush_period_in_millis", "-1"),
     // Use non-positive value to disable it. When num of rows in SAI vector memtable index reaches the threshold, it triggers flush
     SAI_VECTOR_FLUSH_THRESHOLD_MAX_ROWS("cassandra.sai.vector_flush_threshold_max_rows", "-1"),
+
+    // Number of likely next nodes to read together on a disk graph. One leaves the search to read each node on demand.
+    SAI_VECTOR_GRAPH_READ_AHEAD("cassandra.sai.vector.graph_read_ahead", "1"),
 
     // NVQ number of subvectors. This isn't really expected to change much so we're only exposing
     // it as a global variable in case it's needed.
@@ -1207,6 +1285,8 @@ public enum CassandraRelevantProperties
     TEST_COMPRESSION_ALGO("cassandra.test.compression.algo", "lz4"),
     /** Directory with the DataStax 4.0 dtest jar that upgrade tests run their 4.0 nodes from. */
     TEST_DATASTAX_40_DTEST_JAR_DIR("cassandra.test.datastax_40_dtest_jar_dir"),
+    /** Directory with the dtest jar of an earlier DataStax 5.0 release that upgrade tests run their old nodes from. */
+    TEST_DATASTAX_50_DTEST_JAR_DIR("cassandra.test.datastax_50_dtest_jar_dir"),
     TEST_DEBUG_REF_COUNT("cassandra.debugrefcount"),
     TEST_DRIVER_CONNECTION_TIMEOUT_MS("cassandra.test.driver.connection_timeout_ms", "5000"),
     TEST_DRIVER_READ_TIMEOUT_MS("cassandra.test.driver.read_timeout_ms", "12000"),

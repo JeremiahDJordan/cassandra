@@ -244,7 +244,12 @@ public class CQL3CasRequest implements CASRequest
             upd.applyUpdates(current, updateBuilder, clientState);
 
         PartitionUpdate partitionUpdate = updateBuilder.build();
-        IndexRegistry.obtain(metadata).validate(partitionUpdate, clientState);
+        if (!metadata.indexes.isEmpty())
+        {
+            // the timestamps are those of the ballot, with which the deletions come before the rows of the same request
+            PartitionUpdate withTimestamps = partitionUpdate.deletionInfo().isLive() ? partitionUpdate : partitionUpdate.withUpdatedTimestamps(ballot.unixMicros());
+            IndexRegistry.obtain(metadata).validate(withTimestamps, clientState);
+        }
 
         return partitionUpdate;
     }
@@ -259,6 +264,16 @@ public class CQL3CasRequest implements CASRequest
             super(metadata, updatedColumns, state, options, timestamp, nowInSec, ttl, prefetchedRows);
             this.timeUuidMsb = timeUuidMsb;
             this.timeUuidNanos = timeUuidNanos;
+        }
+
+        /**
+         * Of the partition. It comes before the rows of the same request, as with the timestamps of the ballot.
+         */
+        @Override
+        public DeletionTime deletionTime()
+        {
+            DeletionTime deletion = super.deletionTime();
+            return DeletionTime.build(deletion.markedForDeleteAt() - 1, deletion.localDeletionTime());
         }
 
         public byte[] nextTimeUUIDAsBytes()
@@ -327,7 +342,7 @@ public class CQL3CasRequest implements CASRequest
                                      updateBuilder.columns(),
                                      state,
                                      options,
-                                     timestamp,
+                                     timestamp - 1, // before the rows of the same request, as with the timestamps of the ballot
                                      nowInSeconds,
                                      stmt.getTimeToLive(options),
                                      map);

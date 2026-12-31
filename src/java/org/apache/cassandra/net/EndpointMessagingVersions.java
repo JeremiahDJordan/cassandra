@@ -18,7 +18,6 @@
 package org.apache.cassandra.net;
 
 import java.net.UnknownHostException;
-import java.util.Collections;
 import java.util.Set;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.TimeUnit;
@@ -50,17 +49,18 @@ public class EndpointMessagingVersions
     private EndpointMessagingVersions(EndpointMessagingVersions versions)
     {
         this.versions.putAll(versions.versions);
+        this.minClusterVersion = versions.minClusterVersion;
     }
 
     /**
      * @return the last version associated with address, or @param version if this is the first such version
      */
-    public int set(InetAddressAndPort endpoint, int version)
+    public synchronized int set(InetAddressAndPort endpoint, int version)
     {
         logger.trace("Setting version {} for {}", version, endpoint);
 
         Integer v = versions.put(endpoint, version);
-        minClusterVersion = Collections.min(versions.values());
+        recomputeMinClusterVersion();
         return v == null ? version : v;
     }
 
@@ -69,11 +69,11 @@ public class EndpointMessagingVersions
      * concurrently, by a handshake for example, is never lowered. When the higher version is kept, the cluster minimum
      * is left to the update that set it, so a minimum computed here cannot overwrite a newer one.
      */
-    public void setUnlessHigher(InetAddressAndPort endpoint, int version)
+    public synchronized void setUnlessHigher(InetAddressAndPort endpoint, int version)
     {
         logger.trace("Setting version {} for {} unless a higher one is known", version, endpoint);
         if (versions.merge(endpoint, version, Math::max) == version)
-            minClusterVersion = Collections.min(versions.values());
+            recomputeMinClusterVersion();
     }
 
     /**
@@ -81,21 +81,31 @@ public class EndpointMessagingVersions
      * DSE 6 mode, the dialect of a peer stored with a DSE 6 release ({@code DseDialectVersions}).
      * @return true when the version was set, false when one was known already
      */
-    public boolean assume(InetAddressAndPort endpoint, int version)
+    public synchronized boolean assume(InetAddressAndPort endpoint, int version)
     {
         logger.trace("Assuming version {} for {}", version, endpoint);
         if (versions.putIfAbsent(endpoint, version) != null)
             return false;
-        minClusterVersion = Collections.min(versions.values());
+        recomputeMinClusterVersion();
         return true;
     }
 
-    public void reset(InetAddressAndPort endpoint)
+    public synchronized void reset(InetAddressAndPort endpoint)
     {
         logger.trace("Resetting version for {}", endpoint);
         versions.remove(endpoint);
-        if (!versions.values().isEmpty())
-            minClusterVersion = Collections.min(versions.values());
+        recomputeMinClusterVersion();
+    }
+
+    private void recomputeMinClusterVersion()
+    {
+        int min = Integer.MAX_VALUE;
+        for (Integer version : versions.values())
+        {
+            if (version < min)
+                min = version;
+        }
+        minClusterVersion = min == Integer.MAX_VALUE ? MessagingService.current_version : min;
     }
 
     /**
@@ -132,7 +142,7 @@ public class EndpointMessagingVersions
     }
 
     /** The raw version for {@code endpoint}, or null when none is known. */
-    Integer getRawIfKnown(InetAddressAndPort endpoint)
+    public Integer getRawIfKnown(InetAddressAndPort endpoint)
     {
         return versions.get(endpoint);
     }
@@ -148,7 +158,7 @@ public class EndpointMessagingVersions
         return versions.containsKey(endpoint);
     }
 
-    public EndpointMessagingVersions copy()
+    public synchronized EndpointMessagingVersions copy()
     {
         return new EndpointMessagingVersions(this);
     }

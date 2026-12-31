@@ -74,9 +74,22 @@ public class MemtableKeyRangeIterator extends KeyRangeIterator
                                     AbstractBounds<PartitionPosition> keyRange,
                                     boolean staticKeys)
     {
-        super(minKey(memtable, pkFactory),
-              maxKey(memtable, pkFactory),
-              memtable.operationCount());
+        this(memtable, pkFactory, keyRange, staticKeys, memtable.isClean());
+    }
+
+    // Keys can be written to the memtable while it is read, so the bounds are those of the queried range and not the
+    // first and last key of the memtable. Rows with only deletions of whole multi-cell columns, such as collections,
+    // aren't in the operation count of a trie memtable, which can be 0 for a memtable with data, but KeyRangeIterator
+    // takes a count of 0 for an empty range.
+    private MemtableKeyRangeIterator(Memtable memtable,
+                                     PrimaryKey.Factory pkFactory,
+                                     AbstractBounds<PartitionPosition> keyRange,
+                                     boolean staticKeys,
+                                     boolean isEmpty)
+    {
+        super(isEmpty ? null : minKey(pkFactory, keyRange),
+              isEmpty ? null : maxKey(pkFactory, keyRange),
+              isEmpty ? 0 : Math.max(1L, Math.max(memtable.operationCount(), memtable.partitionCount())));
 
         TableMetadata metadata = memtable.metadata();
         this.memtable = memtable;
@@ -99,16 +112,16 @@ public class MemtableKeyRangeIterator extends KeyRangeIterator
                               : pkFactory.createTokenOnly(keyRange.left.getToken());
     }
 
-    private static PrimaryKey minKey(Memtable memtable, PrimaryKey.Factory factory)
+    private static PrimaryKey minKey(PrimaryKey.Factory factory, AbstractBounds<PartitionPosition> keyRange)
     {
-        DecoratedKey pk = memtable.minPartitionKey();
-        return pk != null ? factory.createPartitionKeyOnly(pk) : null;
+        return factory.createTokenOnly(keyRange.left.getToken());
     }
 
-    private static PrimaryKey maxKey(Memtable memtable, PrimaryKey.Factory factory)
+    private static PrimaryKey maxKey(PrimaryKey.Factory factory, AbstractBounds<PartitionPosition> keyRange)
     {
-        DecoratedKey pk = memtable.maxPartitionKey();
-        return pk != null ? factory.createPartitionKeyOnly(pk) : null;
+        return factory.createTokenOnly(keyRange.right.isMinimum()
+                                       ? keyRange.right.getPartitioner().getMaximumToken()
+                                       : keyRange.right.getToken());
     }
 
     @Override

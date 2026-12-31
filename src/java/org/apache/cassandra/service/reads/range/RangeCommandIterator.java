@@ -22,6 +22,7 @@ import java.util.Collections;
 import java.util.concurrent.TimeUnit;
 
 import com.google.common.annotations.VisibleForTesting;
+import org.apache.cassandra.db.ColumnFamilyStore;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -34,6 +35,7 @@ import org.apache.cassandra.db.rows.RowIterator;
 import org.apache.cassandra.exceptions.ReadAbortException;
 import org.apache.cassandra.exceptions.ReadFailureException;
 import org.apache.cassandra.exceptions.ReadTimeoutException;
+import org.apache.cassandra.exceptions.RequestExecutionException;
 import org.apache.cassandra.exceptions.UnavailableException;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.locator.ReplicaPlan;
@@ -148,28 +150,45 @@ public abstract class RangeCommandIterator extends AbstractIterator<RowIterator>
 
             return sentQueryIterator.next();
         }
-        catch (UnavailableException e)
+        catch (UnavailableException | ReadTimeoutException | ReadFailureException e)
+        {
+            recordFailure(rangeMetrics, command, e);
+            throw e;
+        }
+    }
+
+    public static void recordFailure(ClientRangeRequestMetrics rangeMetrics, PartitionRangeReadCommand command, RequestExecutionException e)
+    {
+        if (e instanceof UnavailableException)
         {
             rangeMetrics.unavailables.mark();
             StorageProxy.logRequestException(e, Collections.singleton(command));
-            throw e;
         }
-        catch (ReadTimeoutException e)
+        else if (e instanceof ReadTimeoutException)
         {
             rangeMetrics.timeouts.mark();
             StorageProxy.logRequestException(e, Collections.singleton(command));
-            throw e;
         }
-        catch (ReadAbortException e)
+        else if (e instanceof ReadAbortException)
         {
             rangeMetrics.markAbort(e);
-            throw e;
         }
-        catch (ReadFailureException e)
+        else
         {
             rangeMetrics.failures.mark();
-            throw e;
         }
+    }
+
+    public static void recordLatency(ClientRangeRequestMetrics rangeMetrics, PartitionRangeReadCommand command, Dispatcher.RequestTime requestTime)
+    {
+        // We track latency based on request processing time, since the amount of time that request spends in the queue
+        // is not a representative metric of replica performance.
+        long latency = nanoTime() - requestTime.startedAtNanos();
+        rangeMetrics.executionTimeMetrics.addNano(latency);
+        rangeMetrics.serviceTimeMetrics.addNano(latency);
+        ColumnFamilyStore cfs = Keyspace.getStoreIfLoaded(command.metadata());
+        if (cfs != null)
+            cfs.metric.coordinatorScanLatency.update(latency, TimeUnit.NANOSECONDS);
     }
 
     private void updateConcurrencyFactor()
@@ -232,12 +251,7 @@ public abstract class RangeCommandIterator extends AbstractIterator<RowIterator>
         finally
         {
             rangeMetrics.roundTrips.update(batchesRequested);
-            // We track latency based on request processing time, since the amount of time that request spends in the queue
-            // is not a representative metric of replica performance.
-            long latency = nanoTime() - requestTime.startedAtNanos();
-            rangeMetrics.executionTimeMetrics.addNano(latency);
-            rangeMetrics.serviceTimeMetrics.addNano(latency);
-            Keyspace.openAndGetStore(command.metadata()).metric.coordinatorScanLatency.update(latency, TimeUnit.NANOSECONDS);
+            recordLatency(rangeMetrics, command, requestTime);
         }
     }
 

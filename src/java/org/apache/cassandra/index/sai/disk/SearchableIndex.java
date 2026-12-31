@@ -71,6 +71,10 @@ public interface SearchableIndex extends Closeable
                                    QueryContext context,
                                    boolean defer) throws IOException;
 
+    long getMatchingRowsCount(Expression expression,
+                              AbstractBounds<PartitionPosition> keyRange,
+                              QueryContext context) throws IOException;
+
     List<CloseableIterator<PrimaryKeyWithSortKey>> orderBy(Orderer orderer,
                                                                   Expression slice,
                                                                   AbstractBounds<PartitionPosition> keyRange,

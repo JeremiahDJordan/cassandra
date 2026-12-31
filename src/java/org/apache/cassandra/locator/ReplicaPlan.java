@@ -181,7 +181,13 @@ public interface ReplicaPlan<E extends Endpoints<E>, P extends ReplicaPlan<E, P>
         @Override
         public int readQuorum()
         {
-            return candidates.size();
+            return contacts().size();
+        }
+
+        @Override
+        public ForRangeRead withContacts(EndpointsForRange newContact)
+        {
+            return new ForFullRangeRead(keyspace, replicationStrategy, consistencyLevel, range, readCandidates(), newContact, vnodeCount);
         }
     }
 

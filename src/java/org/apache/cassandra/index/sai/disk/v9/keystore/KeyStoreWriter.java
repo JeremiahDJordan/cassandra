@@ -20,6 +20,8 @@ package org.apache.cassandra.index.sai.disk.v9.keystore;
 
 import java.io.Closeable;
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.util.Arrays;
 
 import javax.annotation.Nonnull;
 import javax.annotation.concurrent.NotThreadSafe;
@@ -29,14 +31,12 @@ import org.apache.cassandra.index.sai.disk.io.IndexOutput;
 import org.apache.cassandra.index.sai.disk.v1.MetadataWriter;
 import org.apache.cassandra.index.sai.disk.v1.bitpack.NumericValuesWriter;
 import org.apache.cassandra.index.sai.utils.SAICodecUtils;
-import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.io.util.FileUtils;
-import org.apache.cassandra.utils.FastByteOperations;
+import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.bytecomparable.ByteSource;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.BytesRefBuilder;
-import org.apache.lucene.util.StringHelper;
 
 /**
  * Writes a sequence of partition keys or clustering keys for use with {@link KeyLookup}.
@@ -62,6 +62,7 @@ public class KeyStoreWriter implements Closeable
     private final int blockShift;
     private final int blockMask;
     private final boolean clustering;
+    private final ByteComparable.Version byteComparableVersion;
     private final IndexOutput keysOutput;
     private final NumericValuesWriter offsetsWriter;
     private final String componentName;
@@ -96,6 +97,7 @@ public class KeyStoreWriter implements Closeable
         this.blockShift = blockShift;
         this.blockMask = (1 << this.blockShift) - 1;
         this.clustering = clustering;
+        this.byteComparableVersion = keysDataComponent.parent().byteComparableVersionFor(keysDataComponent.componentType());
         this.keysOutput = keysDataComponent.openOutput();
         SAICodecUtils.writeHeader(this.keysOutput);
         this.keysOutput.writeVInt(blockShift);
@@ -126,45 +128,103 @@ public class KeyStoreWriter implements Closeable
     {
         tempKey.clear();
         copyBytes(key, tempKey);
+        writePreparedKey(tempKey.get());
+    }
 
-        BytesRef keyRef = tempKey.get();
+    /**
+     * Appends raw bytes at the end of the sequence without byte-comparable escaping.
+     *
+     * @throws IOException              if write to disk fails
+     * @throws IllegalArgumentException if the key is empty or not greater than the previous added key
+     */
+    public void addRaw(final @Nonnull ByteBuffer key) throws IOException
+    {
+        int length = key.remaining();
+        if (length == 0)
+            throw new IllegalArgumentException("Keys must not be empty");
+        if (key.hasArray())
+        {
+            tempKey.copyBytes(key.array(), key.arrayOffset() + key.position(), length);
+        }
+        else
+        {
+            tempKey.clear();
+            tempKey.grow(length);
+            ByteBufferUtil.copyBytes(key, key.position(), tempKey.bytes(), 0, length);
+            tempKey.setLength(length);
+        }
+        writePreparedKey(tempKey.get());
+    }
 
+    /**
+     * Appends raw bytes from a slice of an array at the end of the sequence without byte-comparable escaping.
+     *
+     * @throws IOException              if write to disk fails
+     * @throws IllegalArgumentException if the key is empty or not greater than the previous added key
+     */
+    public void addRaw(final @Nonnull byte[] bytes, int offset, int length) throws IOException
+    {
+        if (length == 0)
+            throw new IllegalArgumentException("Keys must not be empty");
+        tempKey.copyBytes(bytes, offset, length);
+        writePreparedKey(tempKey.get());
+    }
+
+    private void writePreparedKey(BytesRef keyRef) throws IOException
+    {
         // An empty key would be written as a repeat of the previous key
         if (keyRef.length == 0)
             throw new IllegalArgumentException("Keys must not be empty");
 
-        if (clustering && inPartition && compareKeys(keyRef, prevKey.get()) <= 0)
-                throw new IllegalArgumentException("Clustering keys must be in ascending lexicographical order");
+        boolean isBlockStart = (pointId & blockMask) == 0;
+        boolean needOrderCheck = clustering && inPartition;
+        int mismatch = -1;
+
+        if (needOrderCheck || !isBlockStart)
+        {
+            BytesRef prev = prevKey.get();
+            mismatch = Arrays.mismatch(prev.bytes, prev.offset, prev.offset + prev.length,
+                                       keyRef.bytes, keyRef.offset, keyRef.offset + keyRef.length);
+            if (needOrderCheck)
+            {
+                boolean greater;
+                if (mismatch < 0 || mismatch == keyRef.length)
+                    greater = false;
+                else if (mismatch == prev.length)
+                    greater = true;
+                else
+                    greater = Byte.toUnsignedInt(keyRef.bytes[keyRef.offset + mismatch]) > Byte.toUnsignedInt(prev.bytes[prev.offset + mismatch]);
+
+                if (!greater)
+                    throw new IllegalArgumentException("Clustering keys must be in ascending lexicographical order");
+            }
+        }
 
         inPartition = true;
 
-        writeKey(keyRef);
-
-        swapTempWithPrevious();
-        maxKeyLength = Math.max(maxKeyLength, keyRef.length);
-        pointId++;
-    }
-
-    private void writeKey(BytesRef key) throws IOException
-    {
-        if ((pointId & blockMask) == 0)
+        if (isBlockStart)
         {
             offsetsWriter.add(keysOutput.getFilePointer() - bytesStartFP);
 
-            keysOutput.writeVInt(key.length);
-            keysOutput.writeBytes(key.bytes, key.offset, key.length);
+            keysOutput.writeVInt(keyRef.length);
+            keysOutput.writeBytes(keyRef.bytes, keyRef.offset, keyRef.length);
         }
         else
         {
-            int prefixLength = 0;
-            int suffixLength = 0;
+            int prefixLength;
+            int suffixLength;
 
             // If the key is the same as the previous key, then we use prefix and suffix lengths of 0.
             // This means that we store a byte of 0 and don't write any data for the key.
-            if (compareKeys(prevKey.get(), key) != 0)
+            if (mismatch < 0)
             {
-                prefixLength = StringHelper.bytesDifference(prevKey.get(), key);
-                suffixLength = key.length - prefixLength;
+                prefixLength = 0;
+                suffixLength = 0;
+            }
+            else
+            {
+                prefixLength = mismatch;
+                suffixLength = keyRef.length - prefixLength;
             }
             // The prefix and suffix lengths are written as a byte followed by up to 2 vints. An attempt is
             // made to compress the lengths into the byte (if prefix length < 15 and/or suffix length < 15).
@@ -178,9 +238,13 @@ public class KeyStoreWriter implements Closeable
                 if (suffixLength >= 15)
                     keysOutput.writeVInt(suffixLength - 15);
 
-                keysOutput.writeBytes(key.bytes, key.offset + prefixLength, key.length - prefixLength);
+                keysOutput.writeBytes(keyRef.bytes, keyRef.offset + prefixLength, suffixLength);
             }
         }
+
+        swapTempWithPrevious();
+        maxKeyLength = Math.max(maxKeyLength, keyRef.length);
+        pointId++;
     }
 
     /**
@@ -202,18 +266,12 @@ public class KeyStoreWriter implements Closeable
         }
     }
 
-    private int compareKeys(BytesRef left, BytesRef right)
-    {
-        return FastByteOperations.compareUnsigned(left.bytes, left.offset, left.offset + left.length,
-                                                  right.bytes, right.offset, right.offset + right.length);
-    }
-
     /**
      * Copies bytes from source to dest.
      */
     private void copyBytes(ByteComparable source, BytesRefBuilder dest)
     {
-        ByteSource byteSource = source.asComparableBytes(TypeUtil.BYTE_COMPARABLE_VERSION);
+        ByteSource byteSource = source.asComparableBytes(byteComparableVersion);
         int val;
         while ((val = byteSource.next()) != ByteSource.END_OF_STREAM)
             dest.append((byte) val);

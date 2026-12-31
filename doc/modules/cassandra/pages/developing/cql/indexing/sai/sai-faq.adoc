@@ -55,8 +55,8 @@ You can create a table that is most natural for you, write to just that table, a
 
 SAI makes it possible to define multiple indexes on the same database table.
 Each SAI index can be based on any column in the table.
-Exception: there is no need to define an SAI index based on the partition key when it's comprised of only one column;
-in this case, SAI issues an `invalid query` message.
+Queries that restrict a partition key comprised of only one column with `=` or `IN` outside `OR` read the partitions directly, so an SAI index on it is only needed for other queries, such as ranges.
+Under `OR`, `=` and `IN` on the partition key don't select partitions: SAI combines the indexes of the branches, or the query filters with `ALLOW FILTERING`.
 You can also define an SAI index using a single column in the table's composite partition key.
 A composite partition key means that the partition is based on two or more columns.
 In this case with an SAI index, you would specify just one of the columns that comprises the composite partition key.
@@ -108,8 +108,8 @@ See xref:developing/cql/indexing/sai/operations/monitoring.adoc[Monitor SAI inde
 == On which column in a database table can I base an SAI index?
 
 Define each SAI index on any table column.
-Exception: there is no need to define an SAI index based on the partition key when it's comprised of only one column;
-in this case, SAI issues an `invalid query` message.
+Queries that restrict a partition key comprised of only one column with `=` or `IN` outside `OR` read the partitions directly, so an SAI index on it is only needed for other queries, such as ranges.
+Under `OR`, `=` and `IN` on the partition key don't select partitions: SAI combines the indexes of the branches, or the query filters with `ALLOW FILTERING`.
 
 You can also define an SAI index using a single column in the table's composite partition key.
 A composite partition key means that the partition is based on two or more columns.
@@ -342,7 +342,8 @@ See xref:reference/cql-commands/create-custom-index.adoc[CREATE CUSTOM INDEX].
 
 SAI indexes on string columns without an analyzer, that is without `index_analyzer`, `case_sensitive: false`, `normalize: true` or `ascii: true`, also serve the range operators `<`, `>`, `<=` and `>=`, and the inequalities `!=` and `NOT IN`.
 The values are ordered by their bytes, that is by Unicode code point, without locale-specific collation: `'Z'` sorts before `'a'`.
-An index without an analyzer doesn't index the string values longer than `cassandra.sai.max_string_term_size_kb` (8 KiB by default), with a rate-limited warning: a scan of the index, for ranges, inequalities and `LIKE` included, doesn't find the rows that hold them.
+An index without an analyzer on an SAI format before JA doesn't index the string values longer than `cassandra.sai.max_string_term_size_kb` (8 KiB by default), with a rate-limited warning: a scan of the index, for ranges, inequalities and `LIKE` included, doesn't find the rows that hold them.
+On SAI format JA and later, non-analyzed and non-tokenizing (`case_sensitive`, `normalize`, `ascii`, without `positions: true`) string indexes truncate values longer than `cassandra.sai.literal_prefix_bytes` (256 bytes by default) to a UTF-8 codepoint boundary after normalization, and all queries find the rows with longer values.
 `boolean` and `uuid` columns support the range operators and the inequalities as well.
 The index doesn't hold the empty values of the non-literal types, such as `uuid`, that is the zero-length values such as `blobAsUuid(0x)`, which are not null: the queries that it serves, ranges and inequalities included, don't return them. It refuses `=`, `IN`, `<=`, `CONTAINS` and `CONTAINS KEY` on an empty value, or an empty element or key of a collection, which select the rows holding it: once all nodes are upgraded, add `ALLOW FILTERING WITH excluded_indexes = {<index>}` to filter the rows without the index (index hints are refused while a node that doesn't support them, such as an HCD 1.2.6 node, is in the cluster).
 

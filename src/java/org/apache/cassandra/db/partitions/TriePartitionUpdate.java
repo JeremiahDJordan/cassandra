@@ -81,6 +81,8 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
         EnumSet.of(TrieTombstoneMarker.Kind.ROW, TrieTombstoneMarker.Kind.RANGE, TrieTombstoneMarker.Kind.PARTITION);
 
     final int dataSize;
+    /// Set by [Builder#build] only.
+    private boolean hasDroppedLiveData;
 
     private TriePartitionUpdate(TableMetadata metadata,
                                 DecoratedKey key,
@@ -96,6 +98,12 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
     }
 
     /// This is extremely inefficient and is to be used by tests only.
+    @Override
+    public boolean hasDroppedLiveData()
+    {
+        return hasDroppedLiveData;
+    }
+
     @Override
     public boolean equals(Object obj)
     {
@@ -487,6 +495,7 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
         private long dataSize;
 
         private boolean isBuilt;
+        private boolean hasDroppedLiveData;
 
         public Builder(TableMetadata metadata,
                        DecoratedKey key,
@@ -558,14 +567,16 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
         {
             assertNotBuilt();
             isBuilt = true;
-            return new TriePartitionUpdate(metadata,
-                                           partitionKey(),
-                                           columns,
-                                           statsCollector.get(),
-                                           rowCountIncludingStatic,
-                                           tombstoneCount,
-                                           Ints.saturatedCast(dataSize),
-                                           trie);
+            TriePartitionUpdate update = new TriePartitionUpdate(metadata,
+                                                                 partitionKey(),
+                                                                 columns,
+                                                                 statsCollector.get(),
+                                                                 rowCountIncludingStatic,
+                                                                 tombstoneCount,
+                                                                 Ints.saturatedCast(dataSize),
+                                                                 trie);
+            update.hasDroppedLiveData = hasDroppedLiveData;
+            return update;
         }
 
         /** Merge in live data from the update trie. This can be various markers, liveness info or cells. */
@@ -640,15 +651,18 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
 
         private Object applyTombstone(TrieTombstoneMarker marker, Object o, boolean updateDataSize)
         {
-            DeletionTime deletion = marker.applicableToPointForward();
+            TrieTombstoneMarker.Covering deletion = marker.applicableToPointForward();
             if (deletion == null)
                 return o;
+
+            boolean isOfRows = deletion.deletionKind() == TrieTombstoneMarker.Kind.PARTITION || deletion.deletionKind() == TrieTombstoneMarker.Kind.RANGE;
 
             if (o instanceof Cell)
             {
                 Cell<?> cell = (Cell<?>) o;
                 if (!deletion.deletes(cell))
                     return o;
+                hasDroppedLiveData |= isOfRows && !cell.isTombstone();
                 if (updateDataSize)
                     dataSize -= cell.dataSizeWithoutPath();
                 return null;
@@ -663,6 +677,7 @@ public class TriePartitionUpdate extends TrieBackedPartition implements Partitio
                 if (!deletion.deletes(info))
                     return o;
 
+                hasDroppedLiveData |= isOfRows && !info.isEmpty();
                 if (updateDataSize)
                     dataSize -= info.dataSize();
                 return LivenessInfo.EMPTY;

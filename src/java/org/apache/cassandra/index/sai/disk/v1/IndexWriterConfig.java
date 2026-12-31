@@ -21,6 +21,7 @@ import java.util.Arrays;
 import java.util.Locale;
 import java.util.Map;
 import java.util.stream.Collectors;
+import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
 
@@ -31,6 +32,7 @@ import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.sai.disk.vector.VectorCompression;
 import org.apache.cassandra.index.sai.disk.vector.VectorSourceModel;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
+import org.apache.cassandra.schema.CompressionParams;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_VECTOR_SEARCH_MAX_TOP_K;
 
@@ -55,6 +57,8 @@ public class IndexWriterConfig
     public static final String SIMILARITY_FUNCTION = "similarity_function";
     public static final String SOURCE_MODEL = "source_model";
     public static final String OPTIMIZE_FOR = "optimize_for"; // unused, retained for compatibility w/ old schemas
+    public static final String POSITIONS = "positions";
+    public static final String COMPRESSION = IndexCompressionOptions.OPTION;
 
     public static final int MAXIMUM_MAXIMUM_NODE_CONNECTIONS = 512;
     public static final int MAXIMUM_CONSTRUCTION_BEAM_WIDTH = 3200;
@@ -105,6 +109,9 @@ public class IndexWriterConfig
     private final boolean enableHierarchy; // defaults to false
     private final Quantization quantizationType; // defaults to PQ
     private final Integer quantizedBytes; // PQ code bytes; see getPreferredCompression
+    @Nullable
+    private final CompressionParams compression;
+    public final boolean positions;
 
     /** How an index quantizes its vectors on disk, set with the {@code quantization} index option. */
     public enum Quantization
@@ -167,6 +174,44 @@ public class IndexWriterConfig
                              Quantization quantization,
                              Integer quantizedBytes)
     {
+        this(indexName, bkdPostingsSkip, bkdPostingsMinLeaves, maximumNodeConnections, constructionBeamWidth,
+             similarityFunction, sourceModel, neighborhoodOverflow, alpha, enableHierarchy, quantization, quantizedBytes, null);
+    }
+
+    public IndexWriterConfig(String indexName,
+                             int bkdPostingsSkip,
+                             int bkdPostingsMinLeaves,
+                             int maximumNodeConnections,
+                             int constructionBeamWidth,
+                             VectorSimilarityFunction similarityFunction,
+                             VectorSourceModel sourceModel,
+                             Float neighborhoodOverflow,
+                             Float alpha,
+                             boolean enableHierarchy,
+                             Quantization quantization,
+                             Integer quantizedBytes,
+                             @Nullable CompressionParams compression)
+    {
+        this(indexName, bkdPostingsSkip, bkdPostingsMinLeaves, maximumNodeConnections, constructionBeamWidth,
+             similarityFunction, sourceModel, neighborhoodOverflow, alpha, enableHierarchy, quantization, quantizedBytes,
+             compression, false);
+    }
+
+    private IndexWriterConfig(String indexName,
+                              int bkdPostingsSkip,
+                              int bkdPostingsMinLeaves,
+                              int maximumNodeConnections,
+                              int constructionBeamWidth,
+                              VectorSimilarityFunction similarityFunction,
+                              VectorSourceModel sourceModel,
+                              Float neighborhoodOverflow,
+                              Float alpha,
+                              boolean enableHierarchy,
+                              Quantization quantization,
+                              Integer quantizedBytes,
+                              @Nullable CompressionParams compression,
+                              boolean positions)
+    {
         this.indexName = indexName;
         this.bkdPostingsSkip = bkdPostingsSkip;
         this.bkdPostingsMinLeaves = bkdPostingsMinLeaves;
@@ -179,6 +224,8 @@ public class IndexWriterConfig
         this.enableHierarchy = enableHierarchy;
         this.quantizationType = quantization;
         this.quantizedBytes = quantizedBytes;
+        this.compression = compression;
+        this.positions = positions;
     }
 
     public String getIndexName()
@@ -248,6 +295,15 @@ public class IndexWriterConfig
     }
 
     /**
+     * Returns the compression parameters for a flush or compaction segment, or {@code null} when compression is disabled.
+     */
+    @Nullable
+    public CompressionParams compressionFor(String keyspace, boolean isFlush)
+    {
+        return IndexCompressionOptions.forOperation(compression, keyspace, isFlush);
+    }
+
+    /**
      * The PQ compression of vectors of {@code dimension} dimensions: {@code quantized_bytes} code bytes if set, else
      * the source model's size.
      */
@@ -284,6 +340,10 @@ public class IndexWriterConfig
         boolean enableHierarchy = DEFAULT_ENABLE_HIERARCHY;
         Quantization quantization = DEFAULT_QUANTIZATION;
         Integer quantizedBytes = null;
+        String positions = options.getOrDefault(POSITIONS, "false");
+        if (!"false".equalsIgnoreCase(positions) && !"true".equalsIgnoreCase(positions))
+            throw new InvalidRequestException("The positions option must be true or false" + forIndex(indexName));
+        CompressionParams compression = parseCompression(options, type, indexName);
 
         // the BKD options below skip the vector option checks
         if (!type.isVector() && (options.get(QUANTIZATION) != null || options.get(QUANTIZED_BYTES) != null))
@@ -448,7 +508,21 @@ public class IndexWriterConfig
             quantizedBytes = quantizationOption(options, QUANTIZED_BYTES, Quantization.PQ, quantization, 1, ((VectorType<?>) type).dimension, indexName);
         }
 
-        return new IndexWriterConfig(indexName, skip, minLeaves, maximumNodeConnections, queueSize, similarityFunction, sourceModel, neighborhoodOverflow, alpha, enableHierarchy, quantization, quantizedBytes);
+        return new IndexWriterConfig(indexName, skip, minLeaves, maximumNodeConnections, queueSize, similarityFunction,
+                                     sourceModel, neighborhoodOverflow, alpha, enableHierarchy, quantization,
+                                     quantizedBytes, compression, Boolean.parseBoolean(positions));
+    }
+
+    @Nullable
+    private static CompressionParams parseCompression(Map<String, String> options, AbstractType<?> type, String indexName)
+    {
+        String option = options.get(COMPRESSION);
+        if (option == null)
+            return null;
+        if (type.isVector())
+            throw new InvalidRequestException(String.format("CQL type %s cannot have compression options%s",
+                                                            type.asCQL3Type(), forIndex(indexName)));
+        return IndexCompressionOptions.parse(option);
     }
 
     /**
@@ -523,7 +597,7 @@ public class IndexWriterConfig
     @Override
     public String toString()
     {
-        return String.format("IndexWriterConfig{%s=%d, %s=%d, %s=%d, %s=%d, %s=%s, %s=%s, %s=%f, %s=%f, %s=%b, %s=%s, %s=%s}",
+        return String.format("IndexWriterConfig{%s=%d, %s=%d, %s=%d, %s=%d, %s=%s, %s=%s, %s=%f, %s=%f, %s=%b, %s=%s, %s=%s, %s=%s}",
                              POSTING_LIST_LVL_SKIP_OPTION, bkdPostingsSkip,
                              POSTING_LIST_LVL_MIN_LEAVES, bkdPostingsMinLeaves,
                              MAXIMUM_NODE_CONNECTIONS, maximumNodeConnections,
@@ -534,6 +608,7 @@ public class IndexWriterConfig
                              ALPHA, alpha,
                              ENABLE_HIERARCHY, enableHierarchy,
                              QUANTIZATION, quantizationType,
-                             QUANTIZED_BYTES, quantizedBytes);
+                             QUANTIZED_BYTES, quantizedBytes,
+                             COMPRESSION, compression);
     }
 }
