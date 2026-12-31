@@ -285,6 +285,14 @@ public abstract class ReadCommand extends AbstractReadQuery
         return limits().rows();
     }
 
+    /**
+     * @return whether the coordinator has ended this read, as it doesn't need the answer any more
+     */
+    public boolean isStopped()
+    {
+        return false;
+    }
+
     public static ReadCommand getCommand()
     {
         return COMMAND.get();

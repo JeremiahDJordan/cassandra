@@ -55,6 +55,7 @@ import org.apache.cassandra.dht.Bounds;
 import org.apache.cassandra.exceptions.IncompatibleMessagingVersionException;
 import org.apache.cassandra.exceptions.QueryCancelledException;
 import org.apache.cassandra.index.Index;
+import org.apache.cassandra.index.sai.utils.AbortedOperationException;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.CheckedInput;
 import org.apache.cassandra.io.util.DataInputPlus;
@@ -130,6 +131,7 @@ public final class SortedReadCommand extends ReadCommand implements MultiPartiti
     private final long maxRowBytes;
     /** By which the coordinator knows the page that this is for. */
     private final long page;
+    private volatile boolean isStopped;
 
     private SortedReadCommand(Form form,
                               int digestVersion,
@@ -255,6 +257,32 @@ public final class SortedReadCommand extends ReadCommand implements MultiPartiti
     public long page()
     {
         return page;
+    }
+
+    /**
+     * Ends the read soon, as the coordinator doesn't need it any more. Can be called by any thread.
+     */
+    public void stop()
+    {
+        isStopped = true;
+    }
+
+    @Override
+    public boolean isStopped()
+    {
+        return isStopped;
+    }
+
+    @Override
+    public boolean isAborted()
+    {
+        return isStopped || super.isAborted();
+    }
+
+    @Override
+    public boolean complete()
+    {
+        return !isStopped && super.complete();
     }
 
     private DecoratedKey partition(int number)
@@ -626,6 +654,9 @@ public final class SortedReadCommand extends ReadCommand implements MultiPartiti
 
         private void checkAborted()
         {
+            // as an index does it, nothing is logged for a read that was stopped
+            if (isStopped)
+                throw new AbortedOperationException();
             if (isAborted())
                 throw new QueryCancelledException(SortedReadCommand.this);
         }

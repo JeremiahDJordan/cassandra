@@ -42,6 +42,7 @@ import org.apache.cassandra.service.ClientWarn;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.NoSpamLogger;
+import org.apache.cassandra.utils.Throwables;
 
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
 import static java.util.concurrent.TimeUnit.SECONDS;
@@ -95,6 +96,8 @@ public final class LocalRead implements RunnableDebuggableTask, ReadExecution
         }
         catch (Throwable t)
         {
+            if (command.isStopped() && Throwables.isCausedBy(t, AbortedOperationException.class))
+                return;
             callback.onFailure(FBUtilities.getBroadcastAddressAndPort(), RequestFailureReason.forException(t));
             if (t instanceof TombstoneOverwhelmingException ||
                 t instanceof IndexNotAvailableException ||
@@ -111,6 +114,9 @@ public final class LocalRead implements RunnableDebuggableTask, ReadExecution
             respond(response);
             return;
         }
+
+        if (command.isStopped())
+            return;
 
         if (response == null || !command.complete())
         {

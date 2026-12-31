@@ -144,7 +144,7 @@ public class ReadCommandVerbHandler implements IVerbHandler<ReadCommand>
             long readElapsedNanos = Clock.Global.nanoTime() - readStartNanos;
             replicaRead.respond(response, MessageParams.get(), readElapsedNanos);
         }
-        else
+        else if (!command.isStopped())
         {
             Tracing.trace("Discarding partial response to {} (timed out)", message.from());
             MessagingService.instance().metrics.recordDroppedMessage(message, message.elapsedSinceCreated(NANOSECONDS), NANOSECONDS);
