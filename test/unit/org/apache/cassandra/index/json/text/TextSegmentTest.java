@@ -1934,7 +1934,7 @@ public class TextSegmentTest
                     if (Arrays.stream(texts[row]).anyMatch(word -> expression.matcher(word).matches()))
                         expected.add(row);
                 }
-                TextQuery query = paths.wordLike(pattern, null, List.of("a"));
+                TextQuery query = paths.wordLike(pattern, null, false, List.of("a"));
                 for (TextIndex index : List.of(segment, memory))
                 {
                     String description = pattern + " in " + index.getClass().getSimpleName() + ", seed " + seed;
@@ -1972,7 +1972,7 @@ public class TextSegmentTest
         int rows = 20_000;
         try (TextSegment segment = segment(IntStream.range(0, rows).mapToObj(row -> "t" + row + " u" + row)))
         {
-            TextQuery query = paths.wordLike("t%", null, List.of("a"));
+            TextQuery query = paths.wordLike("t%", null, false, List.of("a"));
             long[] spent = new long[1];
             assertThat(segment.matches(query, steps -> spent[0] += steps).expectedRows(rows)).isEqualTo(rows);
             long all = spent[0];
@@ -2338,7 +2338,7 @@ public class TextSegmentTest
             batch.add(row, document);
             memory.add(document);
         }
-        TextQuery query = paths.wordLike("t%", null, List.of("a"));
+        TextQuery query = paths.wordLike("t%", null, false, List.of("a"));
         try (TextSegment segment = write(rows, List.of(batch), List.of(row -> row)))
         {
             for (TextIndex index : List.of(segment, memory))
@@ -2351,7 +2351,7 @@ public class TextSegmentTest
                 assertThat(spent[0] - before).as(index.getClass().getSimpleName()).isGreaterThan(rows * 9L / 10 * SearchSteps.ENTRY_OF_SEVERAL);
             }
             assertThat(segment.blocksOfPatterns(query)).isGreaterThan(10);
-            assertThat(segment.blocksOfPatterns(paths.wordLike("%", null, List.of("a")))).isZero();
+            assertThat(segment.blocksOfPatterns(paths.wordLike("%", null, false, List.of("a")))).isZero();
         }
     }
 
@@ -2382,7 +2382,7 @@ public class TextSegmentTest
                     try
                     {
                         for (String pattern : List.of("t%", "%1%", "t%2"))
-                            segment.matches(paths.wordLike(pattern, null, List.of("a")), UNLIMITED).expectedRows(5000);
+                            segment.matches(paths.wordLike(pattern, null, false, List.of("a")), UNLIMITED).expectedRows(5000);
                     }
                     catch (CorruptTextException e)
                     {
@@ -2406,7 +2406,7 @@ public class TextSegmentTest
         {
             long[] most = new long[]{ rows / Byte.SIZE - 1 };
             long[] held = new long[1];
-            TextMatches matches = segment.matches(paths.wordLike("t%", null, List.of("a")), limitOf(most, held));
+            TextMatches matches = segment.matches(paths.wordLike("t%", null, false, List.of("a")), limitOf(most, held));
             assertThatThrownBy(matches::rows).isInstanceOf(FilterTooLargeException.class);
             assertThat(held[0]).isZero();
             most[0] = 2 * most[0];
@@ -2418,7 +2418,7 @@ public class TextSegmentTest
         {
             long[] most = new long[]{ 3 * SearchLimit.BYTES_OF_AN_OPEN_LIST };
             long[] held = new long[1];
-            TextMatches matches = segment.matches(paths.wordLike("t%", null, List.of("a")), limitOf(most, held));
+            TextMatches matches = segment.matches(paths.wordLike("t%", null, false, List.of("a")), limitOf(most, held));
             assertThat(matches.expectedRows(10_000)).isEqualTo(10_000);
             long before = held[0];
             assertThatThrownBy(matches::rows).isInstanceOf(FilterTooLargeException.class);

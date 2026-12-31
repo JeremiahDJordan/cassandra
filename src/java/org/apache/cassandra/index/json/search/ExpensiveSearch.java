@@ -264,11 +264,14 @@ public final class ExpensiveSearch extends InvalidRequestException
         String path = EscapedPaths.quote(condition.path());
         JsonValue operand = condition.literals().get(0);
         // the one of $fuzzy can have options beside the text
-        String text = EscapedPaths.quote(((TextValue) (operand.kind() == JsonValue.Kind.OBJECT ? ((ObjectValue) operand).get("value") : operand)).text());
+        ObjectValue options = operand.kind() == JsonValue.Kind.OBJECT ? (ObjectValue) operand : null;
+        boolean hasPrefixLength = options == null || options.get("value") != null;
+        JsonValue wanted = options == null ? operand : options.get(hasPrefixLength ? "value" : "near");
+        String text = EscapedPaths.quote(((TextValue) wanted).text());
         if (condition.operator() == Operator.NOT_LIKE || condition.operator() == Operator.NOT_FUZZY || condition.operator() == Operator.NOT_REGEXP)
             return String.format("To know that a document doesn't match the %s %s at %s, it has to be read", operator, text, path);
         String cause = String.format("The %s %s at %s may have to be compared with too many strings. ", operator, text, path);
-        cause += operator.equals("$fuzzy") ? "Allow fewer edits, or give it a longer prefixLength" : "Give it more letters in a row, best at its beginning";
+        cause += operator.equals("$fuzzy") ? "Allow fewer edits" + (hasPrefixLength ? ", or give it a longer prefixLength" : "") : "Give it more letters in a row, best at its beginning";
         // a pattern with a fixed beginning is looked up by that, and the option helps only one that has parts of three characters
         if (!isPatternPath && condition.pattern().prefix().length == 0 && !condition.pattern().grams().isEmpty())
             cause += ". To have " + path + " in the " + AbstractJsonIndex.PATTERN_PATHS_OPTION + " of the index helps";

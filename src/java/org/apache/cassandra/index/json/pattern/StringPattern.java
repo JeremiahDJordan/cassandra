@@ -28,7 +28,9 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.CharMatcher;
 
 import org.apache.cassandra.cql3.LikePatterns;
+import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.db.marshal.UTF8Type;
+import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.sai.disk.v10.dict.V10UpperTrie.DfaLiveTable;
 import org.apache.cassandra.index.sai.utils.AutomatonQueries;
 import org.apache.cassandra.utils.ByteBufferUtil;
@@ -354,6 +356,34 @@ public final class StringPattern
                 nearer[i] = new StringPattern(definition(before + word, i, prefix.length(), counted), compile(near(automata, i, prefix, counted)), Collections.emptyList(), NO_PART);
         }
         return new StringPattern(definition(before + word, edits, prefix.length(), counted), compile(near(automata, edits, prefix, counted)), Collections.emptyList(), NO_PART, nearer);
+    }
+
+    /**
+     * As the operators FUZZY and TOKEN_FUZZY of CQL. All characters can change, also those of a short text.
+     *
+     * @param operator one of these two
+     * @param before the characters that all strings begin with, before those of the text
+     * @throws IllegalArgumentException if the text is too long. The message is for the client
+     */
+    public static StringPattern near(Operator operator, String text, int maxEdits, String before)
+    {
+        if (maxEdits < 0 || maxEdits > MAX_EDITS)
+            throw new IllegalArgumentException("The number of edits must be between 0 and " + MAX_EDITS);
+        if (maxEdits == 0 && !text.isEmpty())
+            return new StringPattern(LikePatterns.escape(before + text), before + text, false, false, Collections.emptyList());
+        try
+        {
+            // not the internal form of a pattern, as in the one of a word with edits
+            String definition = LikePatterns.ESCAPE + "=" + operator + ' ' + maxEdits + ' ' + before.length() + ' ' + before + text;
+            // the automata can be large, and CQL keeps the last ones
+            CompiledAutomaton compiled = before.isEmpty() ? LikePatterns.forPatternOperator(operator, LikePatterns.fuzzyValue(operator, ByteBufferUtil.bytes(text), maxEdits, null), null)
+                                                          : LikePatterns.compileFuzzy(operator, text, maxEdits, before);
+            return new StringPattern(definition, compiled, Collections.emptyList(), NO_PART);
+        }
+        catch (TooComplexToDeterminizeException | InvalidRequestException e)
+        {
+            throw new IllegalArgumentException("The text is too long for so many edits");
+        }
     }
 
     /**

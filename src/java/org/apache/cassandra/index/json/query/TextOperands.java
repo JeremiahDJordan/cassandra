@@ -74,7 +74,13 @@ final class TextOperands
     private static final String LIKE = "like";
     private static final String REGEX = "regex";
     private static final String ESCAPE = "escape";
-    private static final Set<String> LIKE_KEYS = Set.of(LIKE, ESCAPE);
+    /** Beside {@link #LIKE}: whether no analyzer normalizes the letters of the pattern. */
+    private static final String AS_WRITTEN = "asWritten";
+    /** One word that no analyzer changes, or in a filter a list of some, of which one is enough. */
+    private static final String WORD = "word";
+    private static final Set<String> LIKE_KEYS = Set.of(LIKE, ESCAPE, AS_WRITTEN);
+    private static final Set<String> WORD_KEYS = Set.of(WORD, FUZZY);
+    private static final Set<String> WORD_SEARCH_KEYS = Set.of(WORD, PATH);
     private static final Set<String> MATCH_KEYS = Set.of(QUERY, MATCH_CRITERIA, MINIMUM_SHOULD_MATCH, FUZZY, PREFIX);
     private static final Set<String> SEARCH_KEYS = Set.of(QUERY, PATH, MATCH_CRITERIA, MINIMUM_SHOULD_MATCH, FUZZY, PREFIX, MAX_EXPANSIONS, TYPE, TIE_BREAKER);
     private static final Set<String> FUZZY_KEYS = Set.of(MAX_EDITS, PREFIX_LENGTH, PatternOperands.EXACT_EDITS);
@@ -107,6 +113,12 @@ final class TextOperands
 
         if (operand.kind() == Kind.OBJECT && ((ObjectValue) operand).get(REGEX) != null)
             return new Filter.TextMatch(name, wordRegex((ObjectValue) operand, weights.keySet(), position), isNegated);
+
+        if (operand.kind() == Kind.OBJECT && ((ObjectValue) operand).get(PatternOperands.NEAR) != null)
+            return new Filter.TextMatch(name, wordNear((ObjectValue) operand, weights.keySet(), position), isNegated);
+
+        if (operand.kind() == Kind.OBJECT && ((ObjectValue) operand).get(WORD) != null)
+            return new Filter.TextMatch(name, wordsAsWritten((ObjectValue) operand, WORD_KEYS, weights, position), isNegated);
 
         ObjectValue members = members(operand, MATCH_KEYS, "Neither a string nor an object with a " + QUERY, position);
         return new Filter.TextMatch(name, query(members, weights, false, position), isNegated);
@@ -168,7 +180,8 @@ final class TextOperands
 
     SortOrder search(JsonValue operand, ValuePath position) throws InvalidExpressionException
     {
-        ObjectValue members = members(operand, SEARCH_KEYS, "Not an object with a " + QUERY + " and a " + PATH, position);
+        boolean isWritten = operand.kind() == Kind.OBJECT && ((ObjectValue) operand).get(WORD) != null;
+        ObjectValue members = isWritten ? (ObjectValue) operand : members(operand, SEARCH_KEYS, "Not an object with a " + QUERY + " and a " + PATH, position);
         JsonValue path = members.get(PATH);
         if (path == null)
             throw InvalidExpressionException.at(position, "No " + PATH);
@@ -193,6 +206,11 @@ final class TextOperands
                 break;
             default:
                 throw InvalidExpressionException.at(pathPosition, "Neither a path nor an array of paths nor an object with their weights");
+        }
+        if (isWritten)
+        {
+            text(members.get(WORD), position.member(WORD));
+            return new SortOrder(wordsAsWritten(members, WORD_SEARCH_KEYS, weights, position));
         }
         TextQuery search = query(members, weights, true, position);
         // the defaults are lowered, down to one word for each
@@ -305,32 +323,14 @@ final class TextOperands
         if (prefix != null && prefix.kind() != Kind.BOOLEAN)
             throw InvalidExpressionException.at(position.member(PREFIX), "Not a boolean");
 
-        int maxEdits = 0;
-        int prefixLength = 0;
-        boolean areEditsExact = false;
-        JsonValue fuzzy = members.get(FUZZY);
-        if (fuzzy != null)
-        {
-            ValuePath fuzzyPosition = position.member(FUZZY);
-            if (fuzzy.kind() != Kind.OBJECT)
-                throw InvalidExpressionException.at(fuzzyPosition, "Not an object");
-            ObjectValue options = (ObjectValue) fuzzy;
-            checkKeys(options, FUZZY_KEYS, fuzzyPosition);
-            maxEdits = integer(options, MAX_EDITS, DEFAULT_MAX_EDITS, fuzzyPosition);
-            if (maxEdits == 0)
-                throw InvalidExpressionException.at(fuzzyPosition.member(MAX_EDITS), "Neither 1 nor 2");
-            prefixLength = integer(options, PREFIX_LENGTH, DEFAULT_PREFIX_LENGTH, fuzzyPosition);
-            JsonValue exact = options.get(PatternOperands.EXACT_EDITS);
-            areEditsExact = exact != null && PatternOperands.bool(exact, fuzzyPosition.member(PatternOperands.EXACT_EDITS));
-        }
-
+        Fuzziness fuzziness = new Fuzziness(members.get(FUZZY), position.member(FUZZY));
         boolean hasPrefix = prefix != null && ((BooleanValue) prefix).value();
-        if (members.get(MAX_EXPANSIONS) != null && maxEdits == 0 && !hasPrefix)
+        if (members.get(MAX_EXPANSIONS) != null && fuzziness.maxEdits == 0 && !hasPrefix)
             throw InvalidExpressionException.at(position.member(MAX_EXPANSIONS), "Only for " + FUZZY + " and " + PREFIX);
         String type = type(members, position);
         if (type.equals(MOST_FIELDS) && minWords != null && minWords.applyAsInt(TextQuery.MAX_WORDS) > 1)
             throw QueryExpressionParser.unsupported("a " + MINIMUM_SHOULD_MATCH + " above 1 with \"" + MOST_FIELDS + '"', position.member(MINIMUM_SHOULD_MATCH));
-        return query(text(members.get(QUERY), position.member(QUERY)), weights, isAll, minWords, maxEdits, prefixLength, areEditsExact, hasPrefix,
+        return query(text(members.get(QUERY), position.member(QUERY)), weights, isAll, minWords, fuzziness.maxEdits, fuzziness.prefixLength, fuzziness.areEditsExact, hasPrefix,
                      members.get(MAX_EXPANSIONS) == null ? null : integer(members, MAX_EXPANSIONS, 0, position), type.equals(CROSS_FIELDS),
                      shareOfOtherPaths(members, type, isAll, position), type.equals(BEST_FIELDS), position);
     }
@@ -342,6 +342,71 @@ final class TextOperands
         {
             return paths.query(text, Collections.unmodifiableMap(weights),
                                new TextQuery.Options(isAll, minWords, maxEdits, prefixLength, areEditsExact, hasPrefix, maxExpansions, isCrossFields, shareOfOtherPaths, isOfOnePath));
+        }
+        catch (InvalidTextQueryException e)
+        {
+            throw InvalidExpressionException.at(position, e.getMessage());
+        }
+    }
+
+    /** The operand of {@link #FUZZY}. */
+    private static final class Fuzziness
+    {
+        private final int maxEdits;
+        private final int prefixLength;
+        private final boolean areEditsExact;
+
+        private Fuzziness(@Nullable JsonValue operand, ValuePath position) throws InvalidExpressionException
+        {
+            if (operand == null)
+            {
+                maxEdits = 0;
+                prefixLength = 0;
+                areEditsExact = false;
+                return;
+            }
+            if (operand.kind() != Kind.OBJECT)
+                throw InvalidExpressionException.at(position, "Not an object");
+            ObjectValue options = (ObjectValue) operand;
+            checkKeys(options, FUZZY_KEYS, position);
+            maxEdits = integer(options, MAX_EDITS, DEFAULT_MAX_EDITS, position);
+            if (maxEdits == 0)
+                throw InvalidExpressionException.at(position.member(MAX_EDITS), "Neither 1 nor 2");
+            prefixLength = integer(options, PREFIX_LENGTH, DEFAULT_PREFIX_LENGTH, position);
+            JsonValue exact = options.get(PatternOperands.EXACT_EDITS);
+            areEditsExact = exact != null && PatternOperands.bool(exact, position.member(PatternOperands.EXACT_EDITS));
+        }
+    }
+
+    private TextQuery wordsAsWritten(ObjectValue members, Set<String> keys, Map<String, Float> weights, ValuePath position) throws InvalidExpressionException
+    {
+        checkKeys(members, keys, position);
+        JsonValue operand = members.get(WORD);
+        List<String> words = new ArrayList<>();
+        if (operand.kind() == Kind.ARRAY)
+        {
+            for (int i = 0; i < operand.size(); i++)
+                words.add(text(((ArrayValue) operand).element(i), position.member(WORD).element(i)));
+        }
+        else
+            words.add(text(operand, position.member(WORD)));
+        Fuzziness fuzziness = new Fuzziness(members.get(FUZZY), position.member(FUZZY));
+        try
+        {
+            return paths.wordsAsWritten(words, weights, new TextQuery.Options(true, fuzziness.maxEdits, fuzziness.prefixLength, fuzziness.areEditsExact, false, null, false, 0, false));
+        }
+        catch (InvalidTextQueryException e)
+        {
+            throw InvalidExpressionException.at(position, e.getMessage());
+        }
+    }
+
+    private TextQuery wordNear(ObjectValue members, Set<String> names, ValuePath position) throws InvalidExpressionException
+    {
+        int maxEdits = PatternOperands.maxEditsOfNear(members, position);
+        try
+        {
+            return paths.wordNear(text(members.get(PatternOperands.NEAR), position.member(PatternOperands.NEAR)), maxEdits, names);
         }
         catch (InvalidTextQueryException e)
         {
@@ -375,9 +440,10 @@ final class TextOperands
         }
         String pattern = text(members.get(LIKE), position.member(LIKE));
         String escape = members.get(ESCAPE) == null ? null : text(members.get(ESCAPE), position.member(ESCAPE));
+        boolean isWritten = members.get(AS_WRITTEN) != null && PatternOperands.bool(members.get(AS_WRITTEN), position.member(AS_WRITTEN));
         try
         {
-            return paths.wordLike(pattern, escape, names);
+            return paths.wordLike(pattern, escape, isWritten, names);
         }
         catch (InvalidTextQueryException e)
         {

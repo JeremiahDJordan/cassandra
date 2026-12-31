@@ -504,6 +504,9 @@ public class QueryExpressionParserTest
         assertFilter("{\"$nor\": [{\"a\": {\"$fuzzy\": \"x\"}}]}", "{\"$not\":{\"a\":{\"$fuzzy\":\"x\"}}}");
         assertThat(condition("{\"a\": {\"$fuzzy\": {\"value\": \"ab\", \"exactEdits\": true}}}").pattern().matches("ac")).isTrue();
         assertThat(condition("{\"a\": {\"$fuzzy\": {\"value\": \"ab\", \"exactEdits\": false}}}").pattern().matches("ac")).isFalse();
+        assertThat(condition("{\"a\": {\"$fuzzy\": {\"near\": \"ab\"}}}").pattern().matches("cd")).isTrue();
+        assertThat(condition("{\"a\": {\"$fuzzy\": {\"near\": \"ab\", \"maxEdits\": 0}}}").pattern().matches("ac")).isFalse();
+        assertInvalidFilter("{\"a\": {\"$fuzzy\": {\"near\": \"ab\", \"value\": \"a\"}}}", "Not beside near, at path 'filter.a.$fuzzy.value'");
         assertInvalidFilter("{\"a\": {\"$fuzzy\": {\"value\": \"ab\", \"exactEdits\": 1}}}", "Not a boolean, at path 'filter.a.$fuzzy.exactEdits'");
         assertInvalidFilter("{\"a\": {\"$fuzzy\": 1}}", "Not a string, at path 'filter.a.$fuzzy'");
         assertInvalidFilter("{\"a\": {\"$fuzzy\": {}}}", "No value, at path 'filter.a.$fuzzy'");

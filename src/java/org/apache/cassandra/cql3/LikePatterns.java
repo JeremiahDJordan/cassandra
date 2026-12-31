@@ -428,14 +428,7 @@ public final class LikePatterns
                 return compileRegex(regexAutomaton(utf8(value)), "");
             case FUZZY:
             case TOKEN_FUZZY:
-                int edits = maxEdits(value);
-                String term = utf8(fuzzyTerm(value));
-                // The Levenshtein construction visits every distinct character for every state, before determinization.
-                int limit = edits == 0 ? MAX_STATES - 1 : MAX_FUZZY_TERM_LENGTH;
-                if (term.codePointCount(0, term.length()) > limit)
-                    throw new IllegalArgumentException(operator + " term exceeds " + limit + " characters");
-                Automaton fuzzy = new LevenshteinAutomata(term, true).toAutomaton(edits);
-                return boundedCompile(operator == Operator.TOKEN_FUZZY ? nonEmpty(fuzzy) : fuzzy, true, MAX_FUZZY_STATES);
+                return compileFuzzy(operator, utf8(fuzzyTerm(value)), maxEdits(value), "");
             case LIKE_SUFFIX:
                 return suffixAutomaton(utf8(value));
             case LIKE_CONTAINS:
@@ -445,6 +438,25 @@ public final class LikePatterns
             default:
                 throw new AssertionError("Not a pattern operator: " + operator);
         }
+    }
+
+    /**
+     * @param operator FUZZY, or TOKEN_FUZZY to leave out the empty string
+     * @param edits from 0 to {@link #MAX_EDITS}
+     * @param before what each string has before the part that has to match
+     * @throws IllegalArgumentException if the term is too long
+     * @throws TooComplexToDeterminizeException if the automaton is too large
+     */
+    public static CompiledAutomaton compileFuzzy(Operator operator, String term, int edits, String before)
+    {
+        // The Levenshtein construction visits every distinct character for every state, before determinization.
+        int limit = edits == 0 ? MAX_STATES - 1 : MAX_FUZZY_TERM_LENGTH;
+        if (term.codePointCount(0, term.length()) > limit)
+            throw new IllegalArgumentException(operator + " term exceeds " + limit + " characters");
+        Automaton fuzzy = new LevenshteinAutomata(term, true).toAutomaton(edits);
+        if (operator == Operator.TOKEN_FUZZY)
+            fuzzy = nonEmpty(fuzzy);
+        return boundedCompile(before.isEmpty() ? fuzzy : Operations.concatenate(Automata.makeString(before), fuzzy), true, MAX_FUZZY_STATES);
     }
 
     /** FUZZY and TOKEN_FUZZY store the edit limit in the first byte of the row filter value, followed by the UTF-8 term. */

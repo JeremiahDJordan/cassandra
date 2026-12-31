@@ -108,6 +108,52 @@ public class TextOperandsTest
     }
 
     @Test
+    public void testWordAsWritten() throws Exception
+    {
+        TextQuery query = match("{\"title, a.b\": {\"$match\": {\"word\": \"Red Shoes!\"}}}");
+        assertThat(words(query)).containsExactly("Red Shoes!");
+        assertThat(query.words().get(0).pattern()).isNull();
+        query = match("{\"title\": {\"$match\": {\"word\": [\"Red\", \"a b\"]}}}");
+        assertThat(words(query)).containsExactly("Red", "a b");
+        assertThat(query.isAll()).isFalse();
+        // a digit makes no difference, as nobody has typed the word into a search box
+        query = match("{\"title\": {\"$match\": {\"word\": \"MX12\", \"fuzzy\": {\"maxEdits\": 1, \"prefixLength\": 0}}}}");
+        assertThat(query.words().get(0).pattern().matches("MX13")).isTrue();
+        assertThat(query.words().get(0).pattern().matches("mx12")).isFalse();
+        query = search("{\"$search\": {\"word\": \"Red\", \"path\": {\"title\": 2, \"a.b\": 1}}}");
+        assertThat(words(query)).containsExactly("Red");
+        assertThat(query.weight(0)).isEqualTo(2);
+
+        query = match("{\"title\": {\"$match\": {\"like\": \"%Ata\", \"asWritten\": true}}}");
+        assertThat(query.words().get(0).pattern().matches("dAta")).isTrue();
+        assertThat(query.words().get(0).pattern().matches("data")).isFalse();
+
+        assertInvalid("{\"filter\": {\"title\": {\"$match\": {\"word\": \"\"}}}}", "1 to 1024 bytes");
+        assertInvalid("{\"filter\": {\"title\": {\"$match\": {\"word\": 1}}}}", "Not a string");
+        assertInvalid("{\"filter\": {\"title\": {\"$match\": {\"word\": \"a\", \"query\": \"a\"}}}}", "Unknown key");
+        assertInvalid("{\"filter\": {\"title\": {\"$match\": {\"word\": \"" + "a".repeat(65) + "\", \"fuzzy\": {}}}}}", "1 to 64 characters");
+        assertInvalid("{\"filter\": {\"title\": {\"$match\": {\"like\": \"a\", \"asWritten\": 1}}}}", "Not a boolean");
+        assertInvalid("{\"sort\": {\"$search\": {\"word\": \"a\", \"path\": \"title\", \"fuzzy\": {}}}}", "Unknown key");
+        assertInvalid("{\"sort\": {\"$search\": {\"word\": \"a\"}}}", "No path");
+        assertInvalid("{\"sort\": {\"$search\": {\"word\": [\"a\"], \"path\": \"title\"}}}", "Not a string");
+        assertInvalid("{\"filter\": {\"title\": {\"$match\": {\"word\": [1]}}}}", "Not a string");
+    }
+
+    @Test
+    public void testNearAWord() throws Exception
+    {
+        TextQuery query = match("{\"title, a.b\": {\"$match\": {\"near\": \"(Shoes)\", \"maxEdits\": 1}}}");
+        assertThat(query.words()).hasSize(1);
+        assertThat(query.words().get(0).pattern().matches("shoe")).isTrue();
+        assertThat(query.words().get(0).pattern().matches("sho")).isFalse();
+        assertThat(match("{\"title\": {\"$match\": {\"near\": \"ab\"}}}").words().get(0).pattern().matches("cd")).isTrue();
+        for (String text : List.of("", "red shoes", "!"))
+            assertInvalid("{\"filter\": {\"title\": {\"$match\": {\"near\": \"" + text + "\"}}}}", "doesn't make one word");
+        assertInvalid("{\"filter\": {\"title\": {\"$match\": {\"near\": \"a\", \"maxEdits\": 3}}}}", "from 0 to 2");
+        assertInvalid("{\"filter\": {\"title\": {\"$match\": {\"near\": \"a\", \"prefixLength\": 1}}}}", "Not beside near");
+    }
+
+    @Test
     public void testRegularExpressionOfAWord() throws Exception
     {
         TextQuery query = match("{\"title, a.b\": {\"$match\": {\"regex\": \"err(or)?\\\\d{3}\"}}}");

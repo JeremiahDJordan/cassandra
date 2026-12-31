@@ -1011,9 +1011,15 @@ New features
       where the analyzer cuts at spaces. The expression is used as it is written, on the words as the analyzer leaves
       them. With the standard analyzer "err.*" finds "Error", and "Err.*" finds nothing. An expression that doesn't begin
       with fixed letters is compared with all words at the path, and ".*" finds the texts that have any word.
-      A word below three letters has no typing errors in a search, and one below six at most one. With "exactEdits": true
-      in "$fuzzy" and in "fuzzy" of "$match" and "$search", short words have as many as long ones, which is "maxEdits" or
-      2, but at least one letter of both words has to stay. "$fuzzy" can be under "$not" and "$nor".
+      {"body": {"$match": {"word": "River"}}} compares a word with those of the index as it is written, and
+      {"body": {"$match": {"like": "Riv%", "asWritten": true}}} a pattern. "word" also takes a list, of which one word is
+      enough, and "fuzzy" can be beside it. A word in "$search" ranks the texts that have it in this form.
+      {"body": {"$match": {"near": "River", "maxEdits": 1}}} finds what TOKEN_FUZZY of CQL does on a column, and
+      {"sku": {"$fuzzy": {"near": "MX-4410", "maxEdits": 1}}} what FUZZY does. "maxEdits" is from 0 to 2, and 2 without it. It
+      holds for short texts too, of which all letters can change.
+      With "fuzzy", and in "$fuzzy" without "near", a word below three letters has no typing errors, and one below six at
+      most one. With "exactEdits": true beside the edits short words have as many as long ones, which is "maxEdits" or 2,
+      but at least one letter of both words has to stay. "$fuzzy" can be under "$not" and "$nor".
       "$regexp" in a filter finds a string, or an array with one, that matches a regular expression as a whole, with the
       syntax and limits of REGEX in CQL:
         {"sku": {"$regexp": "MX-[0-9]{4}(-B)?"}}
@@ -1047,7 +1053,7 @@ New features
       compares versions in the memtables and SSTables.
       One value with a TTL, in any column, makes a replica read the rows of all its matches, not only that row, as long as
       the memtable or SSTable with it is there, also after it has expired.
-      The operator $fuzzy reads rows, while $match with "fuzzy" is counted from the index.
+      The operator $fuzzy reads rows if it allows edits, while $match with "fuzzy" is counted from the index.
       Set cassandra.index.json.count_from_lists to false to turn this off. It is on by default.
       CountedFromLists and CountedByReading record the two paths. Tracing shows why a count read rows.
     - $elemMatch in the filter of a query on a JSON index finds the documents with an array that has an element in a range,

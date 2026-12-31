@@ -208,9 +208,7 @@ public class LuceneAnalyzer extends AbstractAnalyzer
         String text = new String(charsBuilder.chars(), offsetAttr.startOffset(), offsetAttr.endOffset() - offsetAttr.startOffset());
         try
         {
-            BytesRef normalized = analyzer instanceof CustomAnalyzer ? normalize((CustomAnalyzer) analyzer, text)
-                                                                     : analyzer.normalize("field", text);
-            return ByteBuffer.wrap(BytesRef.deepCopyOf(normalized).bytes);
+            return ByteBuffer.wrap(BytesRef.deepCopyOf(normalize(analyzer, text)).bytes);
         }
         catch (IOException ex)
         {
@@ -222,6 +220,11 @@ public class LuceneAnalyzer extends AbstractAnalyzer
      * As {@link Analyzer#normalize}, which leaves out the character filters that don't only normalize characters, such
      * as the one that strips HTML, although they change the indexed terms.
      */
+    public static BytesRef normalize(Analyzer analyzer, String text) throws IOException
+    {
+        return analyzer instanceof CustomAnalyzer ? normalize((CustomAnalyzer) analyzer, text) : analyzer.normalize("field", text);
+    }
+
     private static BytesRef normalize(CustomAnalyzer analyzer, String text) throws IOException
     {
         Reader reader = new StringReader(text);

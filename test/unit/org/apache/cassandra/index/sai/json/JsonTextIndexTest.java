@@ -951,6 +951,73 @@ public class JsonTextIndexTest extends JsonTextIndexTester
         }
     }
 
+    @Test
+    public void testTokenFuzzyParityWithJsonNear() throws Throwable
+    {
+        String[] texts = { "Error404 on disk", "Running Shoes error202", "Caf\u00e9 na\u00efve \uD83D\uDE00x", "a on", "!!!", "", "run-time 42", "ab cd" };
+        for (String analyzer : new String[]{ "standard", "english" })
+        {
+            createTableWithIndex("{'text_paths': 'title', 'index_analyzer.title': '" + analyzer + "'}");
+            createIndex("CREATE INDEX ON %s (note) USING 'sai' WITH OPTIONS = {'index_analyzer': '" + analyzer + "'}");
+            for (int i = 0; i < texts.length; i++)
+                execute("INSERT INTO %s (id, doc, note) VALUES (?, ?, ?)", "k" + i, "{\"title\": \"" + texts[i] + "\"}", texts[i]);
+            execute("INSERT INTO %s (id, doc) VALUES ('none', '{}')");
+
+            runThenFlushThenCompact(() -> {
+                for (String text : new String[]{ "Shoes", "shose", "running", "runing", "run", "error40", "CAFE", "ab", "x", "disc", "43" })
+                {
+                    for (int edits = 0; edits <= 2; edits++)
+                    {
+                        String filter = "{\"title\": {\"$match\": {\"near\": \"" + text + "\", \"maxEdits\": " + edits + "}}}";
+                        String condition = "note TOKEN_FUZZY '" + text + "'~" + edits;
+                        assertThat(ids("{\"filter\": " + filter + '}', 0)).as(analyzer + ' ' + condition)
+                                                                         .containsExactlyInAnyOrderElementsOf(idsOf(condition));
+                        assertThat(ids("{\"filter\": {\"$not\": " + filter + "}}", 0)).as(analyzer + " NOT " + condition)
+                                                                                     .containsExactlyInAnyOrderElementsOf(idsOf("NOT (" + condition + ')'));
+                    }
+                }
+            });
+        }
+    }
+
+    /**
+     * A character filter changes the text before its words are cut, and also the one of the search.
+     */
+    @Test
+    public void testNearWithFilters() throws Throwable
+    {
+        String html = "{\"tokenizer\": {\"name\": \"keyword\"}, \"filters\": [{\"name\": \"lowercase\"}, {\"name\": \"porterstem\"}], \"charFilters\": [{\"name\": \"htmlstrip\"}]}";
+        String prefixes = "{\"tokenizer\": {\"name\": \"standard\"}, \"filters\": [{\"name\": \"edgengram\", \"args\": {\"minGramSize\": \"1\", \"maxGramSize\": \"4\"}}]}";
+        createTableWithIndex("{'text_paths': 'html, prefixes', 'index_analyzer.html': '" + html + "', 'index_analyzer.prefixes': '" + prefixes + "'}");
+        execute("INSERT INTO %s (id, doc) VALUES ('hello', '{\"html\": \"he<b>ll</b>o\", \"prefixes\": \"shoe\"}')");
+        execute("INSERT INTO %s (id, doc) VALUES ('run', '{\"html\": \"<i>run</i>ning\"}')");
+        for (String text : new String[]{ "hello", "he<b>ll</b>o", "<i>HELLO</i>" })
+            assertThat(ids("{\"filter\": {\"html\": {\"$match\": {\"near\": \"" + text + "\", \"maxEdits\": 0}}}}", 0)).as(text).containsExactly("hello");
+        assertThat(ids("{\"filter\": {\"html\": {\"$match\": {\"near\": \"<i>run</i>ning\", \"maxEdits\": 0}}}}", 0)).isEmpty();
+        // several words at one place
+        assertThatThrownBy(() -> ids("{\"filter\": {\"prefixes\": {\"$match\": {\"near\": \"shoe\"}}}}", 0)).hasMessageContaining("doesn't make one word");
+    }
+
+    @Test
+    public void testOrderByAWordAsWritten() throws Throwable
+    {
+        createTableWithIndex("{'text_paths': 'title'}");
+        execute("INSERT INTO %s (id, doc) VALUES ('one', '{\"title\": \"Red shoes\"}')");
+        execute("INSERT INTO %s (id, doc) VALUES ('two', '{\"title\": \"red RED\"}')");
+        runThenFlushThenCompact(() -> {
+            assertThat(ids("{\"sort\": {\"$search\": {\"word\": \"red\", \"path\": \"title\"}}}", 10)).containsExactly("two", "one");
+            assertThat(ids("{\"sort\": {\"$search\": {\"word\": \"Red\", \"path\": \"title\"}}}", 10)).isEmpty();
+        });
+    }
+
+    private List<String> idsOf(String condition) throws Throwable
+    {
+        List<String> ids = new ArrayList<>();
+        for (UntypedResultSet.Row row : execute("SELECT id FROM %s WHERE " + condition))
+            ids.add(row.getString("id"));
+        return ids;
+    }
+
     /**
      * The words are compared once, although the order comes to the rows in any order.
      */

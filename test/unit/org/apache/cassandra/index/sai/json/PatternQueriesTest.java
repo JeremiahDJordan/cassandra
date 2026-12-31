@@ -311,6 +311,11 @@ public class PatternQueriesTest extends JsonCQLTester
                             "Give it more letters in a row, best at its beginning. To have 'code' in the pattern_paths of the index helps. " +
                             "Another condition in the filter helps as well.");
                 assertThat(ids("{\"filter\":{\"n\":7}}", 100)).containsExactly("k7");
+                // each number of three digits is near, and their rows are read
+                String near = "{\"code\":{\"$fuzzy\":{\"near\":\"a long name with the number 100\"}}}";
+                assertThatThrownBy(() -> ids("{\"filter\":" + near + '}', 100)).isInstanceOf(InvalidQueryException.class).hasMessageContaining("$fuzzy 'a long name with the number 100' at 'code'")
+                                                                              .hasMessageContaining("Allow fewer edits. ");
+                assertThatThrownBy(() -> ids("{\"filter\":{\"$not\":" + near + "}}", 100)).isInstanceOf(InvalidQueryException.class).hasMessageContaining("$fuzzy 'a long name with the number 100' at 'code'");
             }
             assertThat(ids("{\"filter\":{\"code\":{\"$like\":\"%word%\"}}}", 100)).isEmpty();
             flush();

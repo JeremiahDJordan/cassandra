@@ -250,7 +250,8 @@ public class JsonIndexFilterTest extends JsonCQLTester
                 return List.of("\"%4410%\"", "\"MX%\"", "\"%-B\"", "\"_ed\"", "\"MX-4410-B\"");
             case FUZZY:
             case NOT_FUZZY:
-                return List.of("\"MX-4402\"", "{\"value\": \"rat\", \"exactEdits\": true}", "{\"value\": \"rad\", \"maxEdits\": 1, \"prefixLength\": 0}");
+                return List.of("\"MX-4402\"", "{\"value\": \"rat\", \"exactEdits\": true}", "{\"value\": \"rad\", \"maxEdits\": 1, \"prefixLength\": 0}",
+                               "{\"near\": \"rad\"}", "{\"near\": \"red\", \"maxEdits\": 0}");
             case REGEXP:
             case NOT_REGEXP:
                 return List.of("\".*4410.*\"", "\"MX.*\"", "\"(r|b)ed\"", "\"MX-4410-B\"", "\"\"", "\".*\"");
@@ -345,6 +346,15 @@ public class JsonIndexFilterTest extends JsonCQLTester
                                "{\"title\": {\"$match\": {\"query\": \"rat\", \"fuzzy\": {\"exactEdits\": true}}}}",
                                "{\"title\": {\"$match\": {\"like\": \"%e%\"}}}",
                                "{\"title\": {\"$match\": {\"like\": \"%\"}}}",
+                               "{\"title\": {\"$match\": {\"like\": \"%E%\", \"asWritten\": true}}}",
+                               "{\"title, b.c\": {\"$match\": {\"word\": \"red\"}}}",
+                               "{\"$not\": {\"title\": {\"$match\": {\"word\": \"Red\"}}}}",
+                               "{\"title, b.c\": {\"$match\": {\"word\": [\"shoes\", \"Red\", \"word1\"]}}}",
+                               "{\"$not\": {\"title\": {\"$match\": {\"word\": [\"red\", \"blue\"]}}}}",
+                               "{\"title\": {\"$match\": {\"word\": []}}}",
+                               "{\"title\": {\"$match\": {\"word\": \"word1\", \"fuzzy\": {\"maxEdits\": 1}}}}",
+                               "{\"title, b.c\": {\"$match\": {\"near\": \"Rat\", \"maxEdits\": 1}}}",
+                               "{\"$not\": {\"all\": {\"$match\": {\"near\": \"rat\"}}}}",
                                "{\"b.c\": {\"$match\": \"red\"}}",
                                "{\"all\": {\"$match\": \"red 3\"}}",
                                "{\"all\": {\"$match\": {\"query\": \"blue mx\", \"prefix\": true}}}",

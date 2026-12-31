@@ -27,6 +27,9 @@ import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
 import org.junit.Test;
 
 import org.apache.cassandra.cql3.LikePatterns;
+import org.apache.cassandra.cql3.Operator;
+import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.lucene.util.automaton.CompiledAutomaton;
 import org.apache.lucene.util.automaton.TooComplexToDeterminizeException;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -256,8 +259,45 @@ public class StringPatternTest
     }
 
     @Test
+    public void testNear()
+    {
+        String[] texts = { "", "a", "ab", "ba", "abc", "Abc", "abcdef", "a1", "\u00e9b", "\ud834\udd1eb", "a".repeat(255) };
+        for (Operator operator : new Operator[]{ Operator.FUZZY, Operator.TOKEN_FUZZY })
+        {
+            for (String text : texts)
+            {
+                for (int edits = 0; edits <= 2; edits++)
+                {
+                    CompiledAutomaton inCql = LikePatterns.forPatternOperator(operator, LikePatterns.fuzzyValue(operator, ByteBufferUtil.bytes(text), edits, null), null);
+                    StringPattern near = StringPattern.near(operator, text, edits, "");
+                    StringPattern ofMember = StringPattern.near(operator, text, edits, "x.");
+                    for (String other : texts)
+                    {
+                        boolean isNear = edits == 0 ? other.equals(text) && (operator == Operator.FUZZY || !other.isEmpty()) : inCql.runAutomaton.run(utf8(other), 0, utf8(other).length);
+                        assertThat(near.matches(other)).as("%s '%s' ~%s '%s'", operator, text, edits, other).isEqualTo(isNear);
+                        assertThat(ofMember.matches("x." + other)).isEqualTo(isNear);
+                        assertThat(ofMember.matches("y." + other)).isFalse();
+                    }
+                }
+            }
+        }
+        assertThat(StringPattern.near(Operator.FUZZY, "ab", 1, "").matches("ba")).isTrue();
+        assertThat(StringPattern.near(Operator.FUZZY, "ab", 0, "").matches("ba")).isFalse();
+        assertThat(StringPattern.near(Operator.FUZZY, "abc", 1, "").matches("cab")).isFalse();
+        // unlike with typing errors no character has to stay
+        assertThat(StringPattern.near(Operator.FUZZY, "ab", 2, "").matches("cd")).isTrue();
+        assertThatThrownBy(() -> StringPattern.near(Operator.FUZZY, "a".repeat(256), 1, "")).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> StringPattern.near(Operator.FUZZY, "a", 3, "")).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
     public void testEquals()
     {
+        StringPattern near = StringPattern.near(Operator.FUZZY, "bc", 1, "a");
+        assertThat(near).isEqualTo(StringPattern.near(Operator.FUZZY, "bc", 1, "a"))
+                        .isNotEqualTo(StringPattern.near(Operator.FUZZY, "c", 1, "ab"))
+                        .isNotEqualTo(StringPattern.near(Operator.FUZZY, "bc", 2, "a"))
+                        .isNotEqualTo(StringPattern.near(Operator.TOKEN_FUZZY, "bc", 1, "a"));
         assertThat(StringPattern.like("a!%%", "!")).isEqualTo(StringPattern.like("a#%%", "#")).isEqualTo(StringPattern.startingWith("a%"));
         assertThat(StringPattern.like("a%", null)).isNotEqualTo(StringPattern.like("a_", null)).isNotEqualTo(StringPattern.startingWith("a%"));
         assertThat(StringPattern.fuzzy("abcdef", 2, 1)).isEqualTo(StringPattern.fuzzy("abcdef", 2, 1));

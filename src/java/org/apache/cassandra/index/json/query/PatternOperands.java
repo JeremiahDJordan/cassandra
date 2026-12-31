@@ -18,6 +18,7 @@ package org.apache.cassandra.index.json.query;
 
 import javax.annotation.Nullable;
 
+import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.index.json.model.JsonValue;
 import org.apache.cassandra.index.json.model.JsonValue.BooleanValue;
 import org.apache.cassandra.index.json.model.JsonValue.Kind;
@@ -36,6 +37,9 @@ final class PatternOperands
     private static final int DEFAULT_PREFIX_LENGTH = 1;
     /** Whether a short word has as many edits as a long one, of which at least one character stays. */
     static final String EXACT_EDITS = "exactEdits";
+    static final String MAX_EDITS = "maxEdits";
+    /** A text that is compared as FUZZY of CQL does. */
+    static final String NEAR = "near";
 
     private PatternOperands()
     {
@@ -89,6 +93,18 @@ final class PatternOperands
         long prefixLength = DEFAULT_PREFIX_LENGTH;
         boolean isExact = false;
         ObjectValue options = (ObjectValue) operand;
+        if (options.get(NEAR) != null)
+        {
+            String text = text(options.get(NEAR), position.member(NEAR));
+            try
+            {
+                return StringPattern.near(Operator.FUZZY, text, maxEditsOfNear(options, position), "");
+            }
+            catch (IllegalArgumentException e)
+            {
+                throw InvalidExpressionException.at(position, e.getMessage());
+            }
+        }
         for (int i = 0; i < options.size(); i++)
         {
             ValuePath optionPosition = position.member(options.name(i));
@@ -97,7 +113,7 @@ final class PatternOperands
                 case "value":
                     value = options.value(i);
                     break;
-                case "maxEdits":
+                case MAX_EDITS:
                     maxEdits = integer(options.value(i), 1, StringPattern.MAX_EDITS, optionPosition);
                     break;
                 case "prefixLength":
@@ -113,6 +129,20 @@ final class PatternOperands
         if (value == null)
             throw InvalidExpressionException.at(position, "No value");
         return fuzzy(value, position.member("value"), (int) maxEdits, (int) prefixLength, isExact);
+    }
+
+    /**
+     * @param options with {@link #NEAR}, which only the number of edits can be beside
+     */
+    static int maxEditsOfNear(ObjectValue options, ValuePath position) throws InvalidExpressionException
+    {
+        for (int i = 0; i < options.size(); i++)
+        {
+            if (!options.name(i).equals(NEAR) && !options.name(i).equals(MAX_EDITS))
+                throw InvalidExpressionException.at(position.member(options.name(i)), "Not beside " + NEAR);
+        }
+        JsonValue maxEdits = options.get(MAX_EDITS);
+        return maxEdits == null ? StringPattern.MAX_EDITS : (int) integer(maxEdits, 0, StringPattern.MAX_EDITS, position.member(MAX_EDITS));
     }
 
     private static StringPattern fuzzy(JsonValue value, ValuePath position, int maxEdits, int prefixLength, boolean isExact) throws InvalidExpressionException

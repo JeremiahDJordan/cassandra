@@ -40,6 +40,7 @@ import io.netty.util.concurrent.FastThreadLocal;
 
 import org.agrona.collections.IntArrayList;
 import org.apache.cassandra.cql3.LikePatterns;
+import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.json.model.EscapedPaths;
 import org.apache.cassandra.index.json.model.JsonValue;
@@ -57,6 +58,7 @@ import org.apache.cassandra.index.json.pattern.StringPattern;
 import org.apache.cassandra.index.json.query.Filter;
 import org.apache.cassandra.index.json.query.QueryExpression;
 import org.apache.cassandra.index.sai.analyzer.JSONAnalyzerParser;
+import org.apache.cassandra.index.sai.analyzer.LuceneAnalyzer;
 import org.apache.cassandra.index.sai.analyzer.PhraseMatcher;
 import org.apache.cassandra.utils.Hex;
 import org.apache.lucene.analysis.Analyzer;
@@ -754,12 +756,8 @@ public final class TextPaths implements AutoCloseable
         int size = 0;
         for (Map.Entry<String, Float> entry : weights.entrySet())
         {
-            String quoted = EscapedPaths.quote(entry.getKey());
             int place = placeOf(entry.getKey());
-            float weight = entry.getValue();
-            if (!(weight >= TextQuery.MIN_WEIGHT && weight <= TextQuery.MAX_WEIGHT))
-                throw new InvalidTextQueryException("The weight of the path " + quoted + " must be from " + TextQuery.MIN_WEIGHT +
-                                                    " to " + TextQuery.MAX_WEIGHT);
+            float weight = checkedWeight(entry);
             places[size] = place;
             members[size] = member(entry.getKey(), place);
             fieldOf[size] = size;
@@ -953,16 +951,133 @@ public final class TextPaths implements AutoCloseable
     }
 
     /**
+     * Words that are compared with those of the index as they are, without an analyzer. A document needs one of them.
+     *
+     * @param weights by path
+     * @param options of which only those for typing errors count
+     */
+    public TextQuery wordsAsWritten(List<String> words, Map<String, Float> weights, TextQuery.Options options) throws InvalidTextQueryException
+    {
+        checkCount(weights.size());
+        if (words.size() > TextQuery.MAX_WORDS)
+            throw tooManyWords();
+        int[] places = new int[weights.size()];
+        String[] members = new String[places.length];
+        float[] weightOf = new float[places.length];
+        int[] fieldOf = new int[places.length];
+        int size = 0;
+        for (Map.Entry<String, Float> entry : weights.entrySet())
+        {
+            places[size] = placeOf(entry.getKey());
+            members[size] = member(entry.getKey(), places[size]);
+            fieldOf[size] = size;
+            weightOf[size++] = checkedWeight(entry);
+        }
+        List<TextQuery.Word> written = new ArrayList<>(words.size());
+        for (String word : words)
+        {
+            byte[] term = word.getBytes(StandardCharsets.UTF_8);
+            if (term.length == 0 || term.length > MAX_WORD_BYTES)
+                throw new InvalidTextQueryException("A word of a text search must have 1 to " + MAX_WORD_BYTES + " bytes");
+            if (options.maxEdits > 0 && word.codePointCount(0, word.length()) > StringPattern.MAX_WORD_CHARACTERS)
+                throw new InvalidTextQueryException("A word with typing errors must have 1 to " + StringPattern.MAX_WORD_CHARACTERS + " characters");
+            written.add(TextQuery.Word.written(term, options.maxEdits, options.prefixLength, options.areEditsExact, (1L << size) - 1));
+        }
+        return new TextQuery(places, weightOf, fieldOf, ofMembers(written, members), false, 1, 0, false, 0, false);
+    }
+
+    private static float checkedWeight(Map.Entry<String, Float> weightOfPath) throws InvalidTextQueryException
+    {
+        float weight = weightOfPath.getValue();
+        if (!(weight >= TextQuery.MIN_WEIGHT && weight <= TextQuery.MAX_WEIGHT))
+            throw new InvalidTextQueryException("The weight of the path " + EscapedPaths.quote(weightOfPath.getKey()) + " must be from " + TextQuery.MIN_WEIGHT +
+                                                " to " + TextQuery.MAX_WEIGHT);
+        return weight;
+    }
+
+    /**
      * The analyzer of each path normalizes the letters of the pattern, but doesn't cut it or take its ending off.
      *
      * @param pattern of the client for one word, as of {@code LIKE}, only % for any
      * @param escape {@code null} for none
+     * @param isWritten whether the letters stay as they are
      * @param names of the paths, one of which has to have a word that matches
      */
-    public TextQuery wordLike(String pattern, @Nullable String escape, Collection<String> names) throws InvalidTextQueryException
+    public TextQuery wordLike(String pattern, @Nullable String escape, boolean isWritten, Collection<String> names) throws InvalidTextQueryException
+    {
+        boolean isAnyWord = !pattern.isEmpty() && (escape == null || escape.codePointCount(0, escape.length()) == 1 && !escape.equals("%")) && CharMatcher.is('%').matchesAllOf(pattern);
+        return wordMatching(pattern, isAnyWord, names, (analyzer, before) -> StringPattern.like(pattern, escape, part -> isWritten ? part : analyzer.normalize("text", part).utf8ToString(), before));
+    }
+
+    /**
+     * The analyzer of each path normalizes the letters of the word, but doesn't take its ending off.
+     *
+     * @param text of the client, with one word
+     * @param maxEdits as of {@code TOKEN_FUZZY} in CQL
+     * @param names of the paths, one of which has to have a word that matches
+     */
+    public TextQuery wordNear(String text, int maxEdits, Collection<String> names) throws InvalidTextQueryException
+    {
+        return wordMatching(text, false, names, (analyzer, before) -> StringPattern.near(Operator.TOKEN_FUZZY, normalizedWord(analyzer, text), maxEdits, before));
+    }
+
+    private static String normalizedWord(Analyzer analyzer, String text)
+    {
+        String word = null;
+        boolean isAlone = true;
+        try (TokenStream tokens = analyzer.tokenStream("text", text))
+        {
+            OffsetAttribute offsets = tokens.addAttribute(OffsetAttribute.class);
+            tokens.reset();
+            while (tokens.incrementToken())
+            {
+                isAlone = word == null;
+                if (isAlone)
+                    word = text.substring(offsets.startOffset(), offsets.endOffset());
+            }
+            tokens.end();
+        }
+        catch (IOException e)
+        {
+            // the text is in memory
+            throw new AssertionError(e);
+        }
+        String normalized = word == null ? "" : normalize(analyzer, word);
+        if (!isAlone || normalized.isEmpty())
+            throw new IllegalArgumentException("The analyzer doesn't make one word of the text");
+        return normalized;
+    }
+
+    private static String normalize(Analyzer analyzer, String word)
+    {
+        try
+        {
+            return LuceneAnalyzer.normalize(analyzer, word).utf8ToString();
+        }
+        catch (IOException e)
+        {
+            // the word is in memory
+            throw new AssertionError(e);
+        }
+    }
+
+    private interface PatternOfPath
+    {
+        /**
+         * @param analyzer of the path
+         * @param before the characters that all words of the path begin with in the index
+         * @throws IllegalArgumentException if there is none, with a message for the client
+         */
+        StringPattern of(Analyzer analyzer, String before);
+    }
+
+    /**
+     * @param written by the client
+     * @param isAnyWord whether the pattern matches all words, so that none is needed
+     */
+    private TextQuery wordMatching(String written, boolean isAnyWord, Collection<String> names, PatternOfPath pattern) throws InvalidTextQueryException
     {
         checkCount(names.size());
-        boolean isAnyWord = !pattern.isEmpty() && (escape == null || escape.codePointCount(0, escape.length()) == 1 && !escape.equals("%")) && CharMatcher.is('%').matchesAllOf(pattern);
         int[] places = new int[names.size()];
         float[] weights = new float[places.length];
         Arrays.fill(weights, 1);
@@ -980,21 +1095,21 @@ public final class TextPaths implements AutoCloseable
             if (isAnyWord)
             {
                 TextQuery.Word same = anyWords.get(before);
-                anyWords.put(before, same == null ? TextQuery.Word.any(pattern, key, place) : same.at(same.places() | place));
+                anyWords.put(before, same == null ? TextQuery.Word.any(written, key, place) : same.at(same.places() | place));
                 continue;
             }
             MemberWords.checkIsShort(key);
             StringPattern normalized;
             try
             {
-                normalized = StringPattern.like(pattern, escape, part -> analyzer.normalize("text", part).utf8ToString(), before);
+                normalized = pattern.of(analyzer, before);
             }
             catch (IllegalArgumentException e)
             {
                 throw new InvalidTextQueryException(e.getMessage());
             }
             TextQuery.Word same = forms.get(normalized);
-            forms.put(normalized, same == null ? TextQuery.Word.like(pattern, normalized, key, place) : same.at(same.places() | place));
+            forms.put(normalized, same == null ? TextQuery.Word.like(written, normalized, key, place) : same.at(same.places() | place));
         }
         List<TextQuery.Word> words = new ArrayList<>(forms.size());
         for (TextQuery.Word word : isAnyWord ? anyWords.values() : forms.values())

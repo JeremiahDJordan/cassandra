@@ -346,6 +346,15 @@ public final class TextQuery
         }
 
         /**
+         * One that no analyzer has seen, so with typing errors also if it has a digit.
+         */
+        static Word written(byte[] term, int maxEdits, int prefixLength, boolean areEditsExact, long places)
+        {
+            Kind kind = maxEdits == 0 ? Kind.EXACT : areEditsExact ? Kind.FUZZY_WITH_EXACT_EDITS : Kind.FUZZY;
+            return new Word(Collections.singletonList(term), NO_KEY, kind, maxEdits, prefixLength, places, false);
+        }
+
+        /**
          * Any word that matches the pattern.
          *
          * @param key that the pattern begins with

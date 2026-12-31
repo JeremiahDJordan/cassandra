@@ -425,7 +425,7 @@ public class TextInputTest
         {
             for (String pattern : List.of("t%", "%1%", "%zzz%", "t%z", "%zzz"))
             {
-                TextQuery query = paths.wordLike(pattern, null, List.of("a"));
+                TextQuery query = paths.wordLike(pattern, null, false, List.of("a"));
                 long[] spent = new long[1];
                 count(segment.rows(query, steps -> spent[0] += steps));
                 long all = spent[0];
