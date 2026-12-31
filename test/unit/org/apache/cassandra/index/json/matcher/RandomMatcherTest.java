@@ -91,6 +91,8 @@ public class RandomMatcherTest
     private static final String[][] PATHS = { { "a" }, { "a" }, { "b" }, { "a", "b" }, { "a", "0" }, { "a", "1", "b" },
                                               { "b", "a" }, { "b", "a", "0" }, { "", "a" }, { "a", "" }, { "a", "00" },
                                               { "a.b" }, { "&", "a" }, { "a", "_id" }, { "0" } };
+    /** In a filter for an element. */
+    private static final String[][] ITSELF = { {} };
 
     private static final List<Value> SCALARS = List.of(
         new Value("null", Null.NULL), new Value("null", Null.NULL), new Value("true", true), new Value("false", false),
@@ -283,7 +285,7 @@ public class RandomMatcherTest
             Random random = new Random(seed);
             KeyType keyType = KeyType.values()[random.nextInt(KeyType.values().length)];
             int maxLength = random.nextInt(4) == 0 ? SHORT_NUMBERS : Matchers.MAX_NUMBER_LENGTH;
-            Node filter = Node.filter(random, 3, keyType);
+            Node filter = Node.filter(random, 3, keyType, PATHS);
             JsonMatcher matcher = Matchers.onCoordinator(filter.text, keyType.type, maxLength);
             boolean usesKey = filter.text.contains("\"_id\":");
             for (int i = 0; i < DOCUMENTS; i++)
@@ -722,7 +724,10 @@ public class RandomMatcherTest
             this.literals = literals;
         }
 
-        private static Node filter(Random random, int depth, KeyType keyType)
+        /**
+         * @param keyType {@code null} in a filter for an element
+         */
+        private static Node filter(Random random, int depth, KeyType keyType, String[][] paths)
         {
             List<Node> members = new ArrayList<>();
             List<String> texts = new ArrayList<>();
@@ -736,13 +741,13 @@ public class RandomMatcherTest
                 if (choice >= 6)
                 {
                     name = choice == 6 ? "$and" : choice == 7 ? "$not" : "$or";
-                    member = group(random, name, depth - 1, keyType);
+                    member = group(random, name, depth - 1, keyType, paths);
                 }
                 else
                 {
-                    String[] path = choice == 0 && keyType.type != null ? null : PATHS[random.nextInt(PATHS.length)];
+                    String[] path = choice == 0 && keyType != null && keyType.type != null ? null : paths[random.nextInt(paths.length)];
                     name = path == null ? "_id" : escape(path);
-                    member = operators(random, path, keyType);
+                    member = operators(random, path, depth, keyType);
                 }
                 if (names.add(name))
                 {
@@ -753,18 +758,18 @@ public class RandomMatcherTest
             return new Node("$and", '{' + String.join(",", texts) + '}', members, null, null);
         }
 
-        private static Node group(Random random, String operator, int depth, KeyType keyType)
+        private static Node group(Random random, String operator, int depth, KeyType keyType, String[][] paths)
         {
             if (operator.equals("$not"))
             {
-                Node filter = filter(random, depth, keyType);
+                Node filter = filter(random, depth, keyType, paths);
                 return new Node(operator, filter.text, List.of(filter), null, null);
             }
             List<Node> members = new ArrayList<>();
             List<String> texts = new ArrayList<>();
             for (int i = random.nextInt(4); i > 0; i--)
             {
-                Node member = filter(random, depth, keyType);
+                Node member = filter(random, depth, keyType, paths);
                 members.add(member);
                 texts.add(member.text);
             }
@@ -774,7 +779,7 @@ public class RandomMatcherTest
         /**
          * @return one operator in four as an implicit {@code $eq}, else an object of operators
          */
-        private static Node operators(Random random, String[] path, KeyType keyType)
+        private static Node operators(Random random, String[] path, int depth, KeyType keyType)
         {
             KeyType onKey = path == null ? keyType : null;
             if (random.nextInt(4) == 0)
@@ -795,12 +800,31 @@ public class RandomMatcherTest
                 String operator = operators[random.nextInt(choices)];
                 if (!names.add(operator))
                     continue;
+                if (operator.equals("$elemMatch") && depth > 0 && random.nextInt(4) != 0)
+                {
+                    Node filter = filterForElement(random, depth - 1);
+                    texts.add("\"$elemMatch\":" + filter.text);
+                    members.add(new Node(operator, null, List.of(filter), path, null));
+                    continue;
+                }
                 List<Object> literals = new ArrayList<>();
                 String operand = operand(random, operator, onKey, literals);
                 texts.add('"' + operator + "\":" + operand);
                 members.add(new Node(operator, null, null, path, literals));
             }
             return new Node("$and", '{' + String.join(",", texts) + '}', members, null, null);
+        }
+
+        private static Node filterForElement(Random random, int depth)
+        {
+            String[][] paths = random.nextInt(3) == 0 ? ITSELF : PATHS;
+            Node filter;
+            do
+            {
+                filter = filter(random, depth, null, paths);
+            }
+            while (filter.members.isEmpty());
+            return filter;
         }
 
         private static String operand(Random random, String operator, KeyType keyType, List<Object> literals)
@@ -891,12 +915,26 @@ public class RandomMatcherTest
                 case "$lt":
                 case "$lte":
                     return isInRange(operator, document, key, maxLength) != isNegated;
+                case "$elemMatch":
+                    if (members == null)
+                        return isSatisfied(valueAt(document, key), maxLength) != isNegated;
+                    Object array = valueAt(document, key);
+                    Node filter = members.get(0);
+                    return (array instanceof List && ((List<?>) array).stream().anyMatch(element -> (element instanceof Map || !filter.namesMembers()) && filter.matches(element, null, false, maxLength))) != isNegated;
                 case "$ne":
                 case "$nin":
                     return isSatisfied(valueAt(document, key), maxLength) == isNegated;
                 default:
                     return isSatisfied(valueAt(document, key), maxLength) != isNegated;
             }
+        }
+
+        /**
+         * @return whether a condition in the filter for an element is on a member of it
+         */
+        private boolean namesMembers()
+        {
+            return path == null ? members.stream().anyMatch(Node::namesMembers) : path.length > 0;
         }
 
         private boolean isInRange(String range, Object document, Key key, int maxLength)
@@ -960,7 +998,7 @@ public class RandomMatcherTest
                 case "$nin":
                     for (Object literal : literals)
                     {
-                        if (isEqual(value, literal, maxLength) || isScalar(literal) && hasElement(value, literal, maxLength))
+                        if (isEqual(value, literal, maxLength) || path.length > 0 && isScalar(literal) && hasElement(value, literal, maxLength))
                             return true;
                     }
                     return false;
@@ -1004,9 +1042,10 @@ public class RandomMatcherTest
             return value != null && value != Null.NULL;
         }
 
-        private static boolean hasText(Object value, Predicate<int[]> test)
+        private boolean hasText(Object value, Predicate<int[]> test)
         {
-            List<?> texts = value instanceof List ? (List<?>) value : List.of(value);
+            // an element that is an array isn't looked into
+            List<?> texts = value instanceof List && path.length > 0 ? (List<?>) value : List.of(value);
             return texts.stream().anyMatch(text -> text instanceof String && test.test(((String) text).codePoints().toArray()));
         }
 

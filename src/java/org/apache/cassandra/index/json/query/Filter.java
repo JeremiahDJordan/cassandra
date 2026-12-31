@@ -47,6 +47,8 @@ public abstract class Filter
         AND,
         OR,
         CONDITION,
+        /** The elements of an {@link ElementMatch}. */
+        ELEMENTS,
         /** The words of a {@link TextMatch}. */
         TEXT,
         /** The words of a {@link PhraseMatch}. */
@@ -127,6 +129,81 @@ public abstract class Filter
         public String toString()
         {
             return kind().toString() + members;
+        }
+    }
+
+    /**
+     * A filter that one element of the array at a path satisfies, or that none does. In it a path begins at the element, and the empty one is the element itself.
+     */
+    public static final class ElementMatch extends Filter
+    {
+        private final String path;
+        private final List<String> segments;
+        @Nullable
+        private final JsonValue.Kind asked;
+        private final Filter filter;
+        private final boolean isNegated;
+
+        /**
+         * @param segments the segments of the path; kept, and must not change
+         * @param asked the kind of the elements that can satisfy the filter, {@code null} for all
+         * @param isNegated whether it is for all documents in which no element satisfies the filter, also those without an array
+         */
+        ElementMatch(String path, List<String> segments, @Nullable JsonValue.Kind asked, Filter filter, boolean isNegated)
+        {
+            super(Kind.ELEMENTS);
+            this.path = path;
+            this.segments = Collections.unmodifiableList(segments);
+            this.asked = asked;
+            this.filter = filter;
+            this.isNegated = isNegated;
+        }
+
+        /**
+         * @return the path in the form of {@link EscapedPaths}
+         */
+        public String path()
+        {
+            return path;
+        }
+
+        /**
+         * @return the segments of the path, without escapes
+         */
+        public List<String> segments()
+        {
+            return segments;
+        }
+
+        /**
+         * @return {@link JsonValue.Kind#OBJECT} if the filter names members, {@link JsonValue.Kind#ARRAY} if it names positions, {@code null} if it is about the elements themselves
+         */
+        @Nullable
+        public JsonValue.Kind asked()
+        {
+            return asked;
+        }
+
+        public Filter filter()
+        {
+            return filter;
+        }
+
+        public boolean isNegated()
+        {
+            return isNegated;
+        }
+
+        @Override
+        public int valueCount()
+        {
+            return filter.valueCount();
+        }
+
+        @Override
+        public String toString()
+        {
+            return EscapedPaths.quote(path) + (isNegated ? " NOT_" : " ") + kind() + '[' + filter + ']';
         }
     }
 

@@ -117,6 +117,9 @@ public final class QueryExpressionParser
     private ValuePath idPath;
     private final List<Filter.Condition> idConditions = new ArrayList<>();
     private final List<ValuePath> idConditionPaths = new ArrayList<>();
+    /** Of the filter for an element that is being parsed, {@code null} outside of one. */
+    @Nullable
+    private Elements elements;
 
     private QueryExpressionParser(int maxNumberLength, TextPaths textPaths, FilterLimits limits, @Nullable Map<String, AbstractType<?>> columns, @Nullable String keyColumn,
                                   @Nullable IdType keyType)
@@ -453,7 +456,7 @@ public final class QueryExpressionParser
                     group.add(parseFilterObject(value, memberPath, depth + 1, !isNegated));
                     break;
                 default:
-                    parseConditions(group, name, value, memberPath, isNegated);
+                    parseConditions(group, name, value, memberPath, isNegated, depth);
             }
         }
         return group.result();
@@ -478,13 +481,13 @@ public final class QueryExpressionParser
      * @param name the path of the field, or an unknown operator
      * @param position of the operand in the expression
      */
-    private void parseConditions(GroupAccumulator group, String name, JsonValue operand, ValuePath position, boolean isNegated)
+    private void parseConditions(GroupAccumulator group, String name, JsonValue operand, ValuePath position, boolean isNegated, int depth)
     throws InvalidExpressionException
     {
         if (!hasOperators(operand))
         {
             Field field = parseField(name, position);
-            group.add(parseOperator(field, Operator.EQ, operand, position, isNegated, null));
+            group.add(parseOperator(field, Operator.EQ, operand, position, isNegated, null, depth));
             return;
         }
 
@@ -499,6 +502,8 @@ public final class QueryExpressionParser
             {
                 if (operators.size() > 1)
                     throw InvalidExpressionException.at(position, operator + " must be the only operator");
+                if (elements != null)
+                    throw unsupported("words in the filter for an element of an array", position.member(operator));
                 // at one of the paths, or negated at none
                 GroupAccumulator paths = new GroupAccumulator(isNegated);
                 ValuePath at = position.member(operator);
@@ -525,7 +530,7 @@ public final class QueryExpressionParser
             if (operator.equals(ESCAPE))
                 continue;
             group.add(parseOperator(field, OPERATORS.get(operator), operators.value(i), position.member(operator),
-                                    isNegated, operators.get(ESCAPE)));
+                                    isNegated, operators.get(ESCAPE), depth));
         }
     }
 
@@ -562,6 +567,8 @@ public final class QueryExpressionParser
 
     private Field parseField(String name, ValuePath position) throws InvalidExpressionException
     {
+        if (elements != null)
+            return parseFieldOfElement(name, position);
         if (name.isEmpty())
             throw InvalidExpressionException.at(position, "Empty path");
         List<String> segments = new ArrayList<>(segments(name, position));
@@ -578,18 +585,45 @@ public final class QueryExpressionParser
         }
         boolean isId = first.equals(SpecialNames.ID);
         boolean isReserved = SpecialNames.isReservedField(first);
-        for (int i = isReserved ? 1 : 0; i < segments.size(); i++)
+        checkSegments(segments, isReserved ? 1 : 0, position);
+        if (segments.size() > 1 && (isId || isReserved))
+            throw InvalidExpressionException.at(position, "Path below " + first);
+        if (isId && idPath == null)
+            idPath = position;
+        return new Field(EscapedPaths.join(segments), segments, segments, isId, isReserved);
+    }
+
+    private static void checkSegments(List<String> segments, int from, ValuePath position) throws InvalidExpressionException
+    {
+        for (int i = from; i < segments.size(); i++)
         {
             if (segments.get(i).startsWith("$"))
                 throw InvalidExpressionException.at(position, "Unknown operator, or path segment that starts with $");
             if (segments.get(i).equals(EscapedPaths.ANY))
                 throw InvalidExpressionException.at(position, "Any position of an array can't be in a path");
         }
-        if (segments.size() > 1 && (isId || isReserved))
-            throw InvalidExpressionException.at(position, "Path below " + first);
-        if (isId && idPath == null)
-            idPath = position;
-        return new Field(EscapedPaths.join(segments), segments, isId, isReserved);
+    }
+
+    /**
+     * @param name a path from the element on, empty for the element itself
+     */
+    private Field parseFieldOfElement(String name, ValuePath position) throws InvalidExpressionException
+    {
+        List<String> fromRoot = new ArrayList<>(elements.array);
+        fromRoot.add(EscapedPaths.ANY);
+        int start = fromRoot.size();
+        fromRoot.addAll(segments(name, position));
+        checkSegments(fromRoot, start, position);
+        if (columns != null)
+            fromRoot = ColumnValues.membersAndPositions(columns.get(fromRoot.get(0)), fromRoot);
+        List<String> segments = fromRoot.subList(start, fromRoot.size());
+        if (segments.isEmpty())
+            elements.isOfElements = true;
+        else if (EscapedPaths.memberName(segments.get(0)) == null)
+            elements.isOfPositions = true;
+        else
+            elements.isOfMembers = true;
+        return new Field(EscapedPaths.join(segments), segments, fromRoot, false, false);
     }
 
     /**
@@ -607,7 +641,7 @@ public final class QueryExpressionParser
     /**
      * @param escape the operand of {@link #ESCAPE} beside the operator, or {@code null} when there is none
      */
-    private Filter parseOperator(Field field, Operator operator, JsonValue value, ValuePath position, boolean isNegated, @Nullable JsonValue escape)
+    private Filter parseOperator(Field field, Operator operator, JsonValue value, ValuePath position, boolean isNegated, @Nullable JsonValue escape, int depth)
     throws InvalidExpressionException
     {
         countProperty(position);
@@ -635,6 +669,8 @@ public final class QueryExpressionParser
                 literals = Collections.singletonList(value);
                 break;
             case ELEM_MATCH:
+                if (isFilter(value))
+                    return elementFilter(field, value, position, isNegated, depth);
                 return elementCondition(field, isNegated ? Operator.NOT_ELEM_MATCH : Operator.ELEM_MATCH, value, position);
             case LIKE:
                 return patternCondition(field, isNegated ? Operator.NOT_LIKE : Operator.LIKE, value, PatternOperands.like(value, position, escape), position);
@@ -672,6 +708,69 @@ public final class QueryExpressionParser
             idConditionPaths.add(position);
         }
         return condition;
+    }
+
+    /**
+     * @return whether the operand of {@code $elemMatch} is a filter for the element, and not a value or a range for it
+     */
+    private static boolean isFilter(JsonValue operand)
+    {
+        if (operand.kind() != Kind.OBJECT)
+            return false;
+        ObjectValue members = (ObjectValue) operand;
+        for (int i = 0; i < members.size(); i++)
+        {
+            String name = members.name(i);
+            if (!name.startsWith("$") || name.equals(AND) || name.equals(OR) || name.equals(NOT) || name.equals(NOR))
+                return true;
+        }
+        return false;
+    }
+
+    private Filter elementFilter(Field field, JsonValue operand, ValuePath position, boolean isNegated, int depth) throws InvalidExpressionException
+    {
+        checkDepth(depth, position);
+        Elements outer = elements;
+        Elements current = new Elements(field.fromRoot);
+        elements = current;
+        Filter filter = parseFilterObject(operand, position, depth + 1, false);
+        elements = outer;
+        if ((current.isOfMembers ? 1 : 0) + (current.isOfPositions ? 1 : 0) + (current.isOfElements ? 1 : 0) > 1)
+            throw InvalidExpressionException.at(position, "Conditions on members, on positions and on the element itself can't be in the filter for one element");
+        if (filter.kind() == Filter.Kind.NOTHING)
+            return isNegated ? Filter.EVERY_DOCUMENT : Filter.NOTHING;
+        Filter ofValue = current.isOfElements ? conditionOnElement(field, filter, isNegated ? Operator.NOT_ELEM_MATCH : Operator.ELEM_MATCH) : null;
+        if (ofValue != null)
+            return ofValue;
+        Kind asked = current.isOfMembers ? Kind.OBJECT : current.isOfPositions ? Kind.ARRAY : null;
+        return new Filter.ElementMatch(field.path, field.segments, asked, filter, isNegated);
+    }
+
+    /**
+     * @param filter for the element itself
+     * @return the same as a condition on the array, {@code null} if it isn't a value or a range for the element
+     */
+    @Nullable
+    private static Filter conditionOnElement(Field field, Filter filter, Operator operator)
+    {
+        List<Filter> members = filter.kind() == Filter.Kind.AND ? ((Filter.Group) filter).members() : Collections.singletonList(filter);
+        List<Operator> ranges = new ArrayList<>(2);
+        List<JsonValue> bounds = new ArrayList<>(2);
+        for (Filter member : members)
+        {
+            if (member.kind() != Filter.Kind.CONDITION)
+                return null;
+            Filter.Condition condition = (Filter.Condition) member;
+            if (members.size() == 1 && (condition.operator() == Operator.EQ || condition.operator() == Operator.IN))
+                return new Filter.Condition(field.path, field.segments, operator, condition.literals());
+            if (!condition.operator().isRange())
+                return null;
+            ranges.add(condition.operator());
+            bounds.add(condition.literals().get(0));
+        }
+        if (ranges.size() > 2 || ranges.size() == 2 && (ranges.get(0).isLowerBound() == ranges.get(1).isLowerBound() || bounds.get(0).kind() != bounds.get(1).kind()))
+            return null;
+        return new Filter.Condition(field.path, field.segments, operator, bounds, ranges);
     }
 
     /**
@@ -746,7 +845,7 @@ public final class QueryExpressionParser
      */
     private boolean namesKeys(Field field, Operator operator, List<JsonValue> literals, ValuePath position)
     {
-        if (operator != Operator.EQ && operator != Operator.IN || field.segments.size() > 1 || !field.segments.get(0).equals(keyColumn) || !keyType.hasOneKeyForEachValue())
+        if (elements != null || operator != Operator.EQ && operator != Operator.IN || field.segments.size() > 1 || !field.segments.get(0).equals(keyColumn) || !keyType.hasOneKeyForEachValue())
             return false;
         try
         {
@@ -779,7 +878,12 @@ public final class QueryExpressionParser
     {
         try
         {
-            return columns == null ? literal : ColumnValues.literal(columns.get(field.segments.get(0)), field.segments, literal, isElement);
+            if (columns == null)
+                return literal;
+            // an element itself has the types that the elements of its array can have
+            boolean isOfElement = field.segments.isEmpty() && !isElement;
+            List<String> segments = isOfElement ? field.fromRoot.subList(0, field.fromRoot.size() - 1) : field.fromRoot;
+            return ColumnValues.literal(columns.get(field.fromRoot.get(0)), segments, literal, isElement || isOfElement);
         }
         catch (MarshalException e)
         {
@@ -789,7 +893,7 @@ public final class QueryExpressionParser
 
     private Filter patternCondition(Field field, Operator operator, JsonValue operand, StringPattern pattern, ValuePath position) throws InvalidExpressionException
     {
-        AbstractType<?> type = columns == null ? null : ColumnValues.typeWithoutText(columns.get(field.segments.get(0)), field.segments);
+        AbstractType<?> type = columns == null ? null : ColumnValues.typeWithoutText(columns.get(field.fromRoot.get(0)), field.fromRoot);
         if (type != null)
             throw InvalidExpressionException.at(position, "The operator needs a text, not a value of the type " + type.asCQL3Type() + ". Use an equality or a range");
         return new Filter.Condition(field.path, field.segments, operator, Collections.singletonList(operand), pattern, null);
@@ -890,15 +994,35 @@ public final class QueryExpressionParser
     {
         private final String path;
         private final List<String> segments;
+        /** The same if the path isn't in the filter for an element. */
+        private final List<String> fromRoot;
         private final boolean isId;
         private final boolean hasOnlyExistence;
 
-        private Field(String path, List<String> segments, boolean isId, boolean hasOnlyExistence)
+        private Field(String path, List<String> segments, List<String> fromRoot, boolean isId, boolean hasOnlyExistence)
         {
             this.path = path;
             this.segments = segments;
+            this.fromRoot = fromRoot;
             this.isId = isId;
             this.hasOnlyExistence = hasOnlyExistence;
+        }
+    }
+
+    /**
+     * What the filter for an element is about.
+     */
+    private static final class Elements
+    {
+        /** The segments of the path of the array, from the document on. */
+        private final List<String> array;
+        private boolean isOfMembers;
+        private boolean isOfPositions;
+        private boolean isOfElements;
+
+        private Elements(List<String> array)
+        {
+            this.array = array;
         }
     }
 

@@ -239,6 +239,12 @@ public final class JsonMatcher
                     return new KeyRangeTest(condition.operator(), idConditions.bound(condition), idType);
                 return new KeyTest(condition.operator(), idConditions.keys(condition));
             }
+            case ELEMENTS:
+            {
+                Filter.ElementMatch match = (Filter.ElementMatch) filter;
+                paths.add(match.segments());
+                return new ElementTest(match);
+            }
             case TEXT:
             {
                 Filter.TextMatch match = (Filter.TextMatch) filter;
@@ -393,6 +399,24 @@ public final class JsonMatcher
         {
             super(Cost.DOCUMENT);
             this.condition = new PathCondition(condition);
+        }
+
+        @Override
+        boolean matches(Row row)
+        {
+            ObjectValue document = row.document();
+            return document != null && condition.matches(document);
+        }
+    }
+
+    private static final class ElementTest extends Test
+    {
+        private final ElementCondition condition;
+
+        private ElementTest(Filter.ElementMatch match)
+        {
+            super(Cost.DOCUMENT);
+            this.condition = new ElementCondition(match);
         }
 
         @Override

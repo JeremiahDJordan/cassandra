@@ -338,6 +338,14 @@ public class JsonIndexFilterTest extends JsonCQLTester
                 for (Operator operator : Operator.values())
                     conditions.addAll(conditions(operator));
                 return conditions;
+            case ELEMENTS:
+                return List.of("{\"a\": {\"$elemMatch\": {\"x\": 1}}}",
+                               "{\"a\": {\"$elemMatch\": {\"x\": 1, \"y\": {\"$exists\": false}}}}",
+                               "{\"a\": {\"$elemMatch\": {\"\": {\"$ne\": 3}}}}",
+                               "{\"a\": {\"$elemMatch\": {\"$or\": [{\"\": \"red\"}, {\"\": {\"$gt\": 3}}]}}}",
+                               "{\"a\": {\"$elemMatch\": {\"&0\": 3}}}",
+                               "{\"$not\": {\"a\": {\"$elemMatch\": {\"x\": 1}}}}",
+                               "{\"$not\": {\"a\": {\"$elemMatch\": {\"\": {\"$ne\": 3}}}}}");
             case TEXT:
                 return List.of("{\"title\": {\"$match\": \"red\"}}",
                                "{\"title\": {\"$match\": {\"query\": \"red shoes\", \"matchCriteria\": \"any\"}}}",
@@ -380,6 +388,7 @@ public class JsonIndexFilterTest extends JsonCQLTester
                 List<String> groups = new ArrayList<>();
                 List<String> others = List.of("{\"price\": {\"$gte\": 3}}", "{\"title\": {\"$match\": \"red\"}}", "{\"sku\": {\"$like\": \"%4410%\"}}", "{\"b.c\": {\"$ne\": 3}}");
                 List<String> single = new ArrayList<>(filters(Filter.Kind.CONDITION));
+                single.addAll(filters(Filter.Kind.ELEMENTS));
                 single.addAll(filters(Filter.Kind.TEXT));
                 single.addAll(filters(Filter.Kind.PHRASE));
                 for (int i = 0; i < single.size(); i++)

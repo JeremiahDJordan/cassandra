@@ -244,6 +244,49 @@ public class JsonMatcherTest
         rejects(uuids, "{\"a\":[" + ID_STRING + "]}", "{\"a\":" + UUID_LITERAL + "}", "{\"a\":[{\"$uuid\":\"01234567-89ab-4def-0123-456789abcdef\"}]}");
     }
 
+    /**
+     * Two conditions in the filter are about the same element, and with names in it only elements that are objects are asked.
+     */
+    @Test
+    public void testFilterForAnElement() throws Exception
+    {
+        String both = "{\"a\":{\"$elemMatch\":{\"x\":1,\"y\":{\"$gt\":2}}}}";
+        String[] with = { "{\"a\":[{\"x\":2,\"y\":3},{\"x\":1,\"y\":3}]}", "{\"a\":[7,{\"x\":[1],\"y\":3}]}" };
+        String[] without = { "{\"a\":[{\"x\":1,\"y\":2},{\"x\":2,\"y\":3}]}", "{\"a\":{\"x\":1,\"y\":3}}", "{\"a\":[[{\"x\":1,\"y\":3}]]}", "{\"a\":[]}", "{}" };
+        accepts(both, with);
+        rejects(both, without);
+        accepts("{\"$not\":" + both + '}', without);
+        rejects("{\"$not\":" + both + '}', with);
+        for (String lacks : List.of("{\"x\":{\"$exists\":false}}", "{\"$not\":{\"x\":1}}", "{\"$or\":[{\"x\":{\"$ne\":1}},{\"y\":1}]}"))
+        {
+            accepts("{\"a\":{\"$elemMatch\":" + lacks + "}}", "{\"a\":[{}]}", "{\"a\":[{\"x\":1},{\"z\":1}]}");
+            rejects("{\"a\":{\"$elemMatch\":" + lacks + "}}", "{\"a\":[7]}", "{\"a\":[[]]}", "{\"a\":[null,{\"x\":1}]}", "{\"a\":{}}", "{}");
+        }
+        accepts("{\"a\":{\"$elemMatch\":{\"b.&0\":1,\"c\":{\"$elemMatch\":{\"x\":1}}}}}", "{\"a\":[{\"b\":[1]},{\"b\":[1],\"c\":[{\"x\":1}]}]}");
+        rejects("{\"a\":{\"$elemMatch\":{\"b.&0\":1,\"c\":{\"$elemMatch\":{\"x\":1}}}}}", "{\"a\":[{\"b\":[1]},{\"b\":[2,1],\"c\":[{\"x\":1}]}]}");
+        // a position asks only arrays
+        accepts("{\"a\":{\"$elemMatch\":{\"&1\":{\"$exists\":false}}}}", "{\"a\":[[1]]}");
+        rejects("{\"a\":{\"$elemMatch\":{\"&1\":{\"$exists\":false}}}}", "{\"a\":[{},1,[1,2]]}");
+    }
+
+    /**
+     * The empty path is the element itself, and isn't looked into if it is an array.
+     */
+    @Test
+    public void testElementItself() throws Exception
+    {
+        accepts("{\"a\":{\"$elemMatch\":{\"\":5}}}", "{\"a\":[1,5.0]}");
+        rejects("{\"a\":{\"$elemMatch\":{\"\":5}}}", "{\"a\":[[5]]}", "{\"a\":5}", "{\"a\":[{\"\":5}]}");
+        accepts("{\"a\":{\"$elemMatch\":{\"\":{\"$like\":\"x%\"}}}}", "{\"a\":[1,\"xy\"]}");
+        rejects("{\"a\":{\"$elemMatch\":{\"\":{\"$like\":\"x%\"}}}}", "{\"a\":[[\"xy\"]]}", "{\"a\":\"xy\"}");
+        accepts("{\"a\":{\"$elemMatch\":{\"\":{\"$ne\":5}}}}", "{\"a\":[5,null]}", "{\"a\":[[5]]}");
+        rejects("{\"a\":{\"$elemMatch\":{\"\":{\"$ne\":5}}}}", "{\"a\":[5,5]}", "{\"a\":[]}", "{\"a\":6}");
+        accepts("{\"a\":{\"$elemMatch\":{\"$or\":[{\"\":{\"$lt\":2}},{\"\":{\"$gt\":8}}]}}}", "{\"a\":[5,9]}");
+        rejects("{\"a\":{\"$elemMatch\":{\"$or\":[{\"\":{\"$lt\":2}},{\"\":{\"$gt\":8}}]}}}", "{\"a\":[5,8]}");
+        accepts("{\"a\":{\"$elemMatch\":{\"\":{\"$elemMatch\":{\"$eq\":5}}}}}", "{\"a\":[[1],[5]]}");
+        rejects("{\"a\":{\"$elemMatch\":{\"\":{\"$elemMatch\":{\"$eq\":5}}}}}", "{\"a\":[5]}");
+    }
+
     @Test
     public void testLike() throws Exception
     {

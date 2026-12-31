@@ -16,6 +16,8 @@
 
 package org.apache.cassandra.index.json.search;
 
+import java.util.List;
+
 import org.junit.After;
 import org.junit.BeforeClass;
 import org.junit.Test;
@@ -162,6 +164,21 @@ public class ExpensiveSearchTest extends JsonCQLTester
         String like = "The pattern '%%4410%%' at '%s' may have to be compared with too many strings. Give it more letters in a row, best at its beginning";
         assertRefused("doc.code[0] LIKE '%4410%'", "a pattern", String.format(like, "code[0]") + CONDITION);
         assertRefused("doc.items[0].sku LIKE '%4410%'", "a pattern", String.format(like, "items[0].sku") + ". To have 'items.sku' in the pattern_paths of the index helps" + CONDITION);
+    }
+
+    @Test
+    public void testConditionsOnOneElement()
+    {
+        createTableWithIndex();
+        String conditions = "The documents where some elements at '%s' meet the conditions may be too many, as each is read to find one element that meets them all" + CONDITION;
+        assertRefused("doc.items CONTAINS (color = 'red' AND stock > 0)", "conditions on one element", String.format(conditions, "items"));
+        assertRefused("doc.items[*].sizes CONTAINS (n = 1 AND stock > 0)", "conditions on one element", String.format(conditions, "items[*].sizes"));
+        String lacks = "To know whether an element at '%s' lacks a value, the document has to be read" + CONDITION;
+        for (String condition : List.of("doc.items[*].color IS NULL", "doc.items[*].color != 'red'", "NOT (doc.items[*].color = 'red')", "doc.items CONTAINS (n = 1 AND NOT (color = 'red'))"))
+            assertRefused(condition, "elements without a value", String.format(lacks, "items"));
+        assertRefused("doc.items[*].sku LIKE '%4410%'", "a pattern",
+                      "The pattern '%4410%' at 'items[*].sku' may have to be compared with too many strings. Give it more letters in a row, best at its beginning" +
+                      ". To have 'items.sku' in the pattern_paths of the index helps" + CONDITION);
     }
 
     /**

@@ -431,6 +431,13 @@ public class RandomPathsTest extends JsonSAITester
     {
         if (random.nextInt(6) == 0)
             return table.elementCondition();
+        // the same strings are in arrays in the array
+        if (random.nextInt(8) == 0)
+        {
+            String[] ofString = { "{\"$like\": \"ant\"}", "{\"$regexp\": \"ant\"}", "{\"$like\": \"b%\"}", "{\"$fuzzy\": \"bea\"}" };
+            String ofElement = "{\"" + (random.nextBoolean() ? "items" : "address.a") + "\": {\"$elemMatch\": {\"\": " + ofString[random.nextInt(ofString.length)] + "}}}";
+            return random.nextBoolean() ? ofElement : "{\"$not\": " + ofElement + '}';
+        }
         // an index with pattern_paths looks up patterns with three letters in a row
         if (random.nextInt(8) == 0)
             return "{\"lines." + (random.nextBoolean() ? "1" : "&1") + ".a\": {\"$like\": \"" + (random.nextBoolean() ? "%ant%" : "%bee%") + "\"}}";
@@ -474,7 +481,7 @@ public class RandomPathsTest extends JsonSAITester
                 operand = "{\"$elemMatch\": {" + ofElement[random.nextInt(ofElement.length)] + "}}";
                 break;
             case 12:
-                String[] patterns = { "b%", "%e%", "%bee%", "%ant%", "ant%" };
+                String[] patterns = { "b%", "%e%", "%bee%", "%ant%", "ant%", "bee", "ant" };
                 operand = random.nextInt(4) == 0 ? "{\"$fuzzy\": \"bea\"}" : "{\"$like\": \"" + patterns[random.nextInt(patterns.length)] + "\"}";
                 break;
             default:

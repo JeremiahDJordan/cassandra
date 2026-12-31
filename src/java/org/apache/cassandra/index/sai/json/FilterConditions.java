@@ -103,6 +103,23 @@ final class FilterConditions
         return new FilterConditions(filter, patternPaths, null, work).conditions;
     }
 
+    private FilterConditions()
+    {
+        this.cut = null;
+    }
+
+    /**
+     * @param path of the keys
+     * @param condition no negation
+     * @return the conditions, all of which a row has to match, for one of a filter at another path. Other rows than the right ones can match those that aren't exact
+     */
+    static List<SegmentCondition> at(String path, Filter.Condition condition, Set<String> patternPaths, SearchLimit work)
+    {
+        List<SegmentCondition> conditions = new ArrayList<>();
+        new FilterConditions().add(condition, condition.operator(), path, patternPaths, null, work, null, conditions);
+        return conditions;
+    }
+
     private void add(Filter filter, Set<String> patternPaths, @Nullable JsonIndex merged, SearchLimit work, List<SegmentCondition> conditions)
     {
         switch (filter.kind())
@@ -128,6 +145,18 @@ final class FilterConditions
                 }
                 else
                     add(condition, patternPaths, merged, work, conditions);
+                break;
+            case ELEMENTS:
+                Filter.ElementMatch elements = (Filter.ElementMatch) filter;
+                SegmentCondition candidates = new ElementCandidates(patternPaths, work).of(elements);
+                if (merged != null && elements.segments().size() > 1 && merged.documents().isDivisible(elements.segments()))
+                    candidates.ofWholeValue();
+                if (!elements.isNegated())
+                    conditions.add(candidates);
+                else if (candidates.isExact())
+                    conditions.add(SegmentCondition.not(candidates));
+                else
+                    isComplete = false;
                 break;
             case TEXT:
                 // Both the matcher and the lists use full analyzed words, even for prefixes. Both omit words over the byte limit.
@@ -332,7 +361,10 @@ final class FilterConditions
                 conditions.add(SegmentCondition.exists(path));
                 // which element has the empty value isn't known
                 if (SegmentKeys.isOfAny(path))
+                {
+                    conditions.add(SegmentCondition.isDocument().notExact());
                     break;
+                }
                 conditions.add(SegmentCondition.not(SegmentCondition.isEmpty(path)));
                 leaveContainers(path, cut);
                 break;
