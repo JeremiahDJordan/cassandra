@@ -643,7 +643,6 @@ public abstract class ModificationStatement implements CQLStatement.SingleKeyspa
                    type.isUpdate()? "updates" : "deletions");
 
         DecoratedKey key = metadata().partitioner.decorateKey(keys.get(0));
-        long timestamp = options.getTimestamp(queryState);
         long nowInSeconds = options.getNowInSeconds(queryState);
 
         checkFalse(restrictions.clusteringKeyRestrictionsHasIN(),
@@ -654,7 +653,7 @@ public abstract class ModificationStatement implements CQLStatement.SingleKeyspa
         CQL3CasRequest request = new CQL3CasRequest(metadata(), key, conditionColumns(), updatesRegularRows(), updatesStaticRow());
 
         addConditions(clustering, request, options);
-        request.addRowUpdate(clustering, this, options, timestamp, nowInSeconds);
+        request.addRowUpdate(clustering, this, options, nowInSeconds);
 
         return request;
     }
