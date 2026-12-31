@@ -51,6 +51,8 @@ import org.apache.cassandra.locator.ReplicaPlans;
 import org.apache.cassandra.locator.TokenMetadata;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.Verb;
+import org.apache.cassandra.schema.KeyspaceMetadata;
+import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.QueryInfoTracker;
 import org.apache.cassandra.service.StorageService;
@@ -60,6 +62,7 @@ import org.apache.cassandra.service.reads.sorted.SortedRead;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.NonThrowingCloseable;
 
 /**
  * Sorted reads by {@link SortedRead} itself, on tables whose replicas can be written one by one.
@@ -141,6 +144,15 @@ public abstract class SortedReadTester extends TestBaseImpl
         });
     }
 
+    /** What happens between the choice of the replicas of a page and its read. */
+    enum RingChange
+    {
+        /** Every range has three replicas instead of two, and the third one doesn't have its rows yet. */
+        MORE_REPLICAS,
+        /** Every node has the ranges of another one. */
+        OTHER_REPLICAS
+    }
+
     static void delaySortedReads(Cluster cluster, int node, int millis)
     {
         cluster.get(node).runOnInstance(() -> MessagingService.instance().inboundSink.add(message -> {
@@ -170,7 +182,7 @@ public abstract class SortedReadTester extends TestBaseImpl
     static List<Integer> keys(Cluster cluster, int coordinator, String query, ConsistencyLevel consistency, int pageSize)
     {
         List<Integer> keys = new ArrayList<>();
-        for (String row : read(cluster, coordinator, query, consistency, pageSize, false))
+        for (String row : read(cluster, coordinator, query, consistency, pageSize, null))
             keys.add(key(row));
         return keys;
     }
@@ -181,13 +193,13 @@ public abstract class SortedReadTester extends TestBaseImpl
     }
 
     /**
-     * @param changesRing whether every node gets the tokens of another one, as far as the coordinator knows, once it has
-     *                    chosen the replicas of a page, until it has read the page
+     * @param change as far as the coordinator knows, until the page was read, or {@code null}
      * @return the partition key and the note of each row
      */
-    static List<String> read(Cluster cluster, int coordinator, String query, ConsistencyLevel consistency, int pageSize, boolean changesRing)
+    static List<String> read(Cluster cluster, int coordinator, String query, ConsistencyLevel consistency, int pageSize, RingChange change)
     {
         String level = consistency.name();
+        String ringChange = change == null ? "" : change.name();
         return cluster.get(coordinator).callOnInstance(() -> {
             ConsistencyLevel ofRead = ConsistencyLevel.valueOf(level);
             SelectStatement select = (SelectStatement) QueryProcessor.getStatement(query, ClientState.forInternalCalls());
@@ -198,17 +210,17 @@ public abstract class SortedReadTester extends TestBaseImpl
             for (int before = -1; before < rows.size();)
             {
                 before = rows.size();
+                long ringVersion = StorageService.instance.getTokenMetadata().getRingVersion();
                 List<ReplicaPlan.ForRangeRead> plans = replicaPlans(command, ofRead);
-                if (changesRing)
-                    rotateTokens(1);
-                new SortedRead(command, plans, last[0], pageSize, ofRead,
-                               Dispatcher.RequestTime.forImmediateExecution(), QueryInfoTracker.ReadTracker.NOOP).read((place, row) -> {
-                    last[0] = place;
-                    var note = row.lastRow().getCell(command.metadata().getColumn(ByteBufferUtil.bytes("note")));
-                    rows.add(Int32Type.instance.compose(row.partitionKey().getKey()) + " " + (note == null ? null : UTF8Type.instance.compose(note.buffer())));
-                });
-                if (changesRing)
-                    rotateTokens(-1);
+                try (NonThrowingCloseable restore = changeRing(ringChange))
+                {
+                    new SortedRead(command, plans, ringVersion, last[0], pageSize, ofRead,
+                                   Dispatcher.RequestTime.forImmediateExecution(), QueryInfoTracker.ReadTracker.NOOP).read((place, row) -> {
+                        last[0] = place;
+                        var note = row.lastRow().getCell(command.metadata().getColumn(ByteBufferUtil.bytes("note")));
+                        rows.add(Int32Type.instance.compose(row.partitionKey().getKey()) + " " + (note == null ? null : UTF8Type.instance.compose(note.buffer())));
+                    });
+                }
             }
             return rows;
         });
@@ -220,6 +232,21 @@ public abstract class SortedReadTester extends TestBaseImpl
             return RangeCommands.allReplicaPlans((PartitionRangeReadCommand) command, consistency);
         DecoratedKey key = ((SinglePartitionReadCommand) command).partitionKey();
         return Collections.singletonList(ReplicaPlans.forRangeRead(Keyspace.open(KEYSPACE), command.indexQueryPlan(), consistency, new Bounds<>(key, key), 1));
+    }
+
+    private static NonThrowingCloseable changeRing(String change)
+    {
+        if (change.isEmpty())
+            return () -> {};
+        if (RingChange.valueOf(change) == RingChange.OTHER_REPLICAS)
+        {
+            rotateTokens(1);
+            return () -> rotateTokens(-1);
+        }
+        Keyspace keyspace = Keyspace.open(KEYSPACE);
+        KeyspaceMetadata before = keyspace.getMetadata();
+        keyspace.setMetadata(before.withSwapped(KeyspaceParams.simple(3)));
+        return () -> keyspace.setMetadata(before);
     }
 
     private static void rotateTokens(int distance)

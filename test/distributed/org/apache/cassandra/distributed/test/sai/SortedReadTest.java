@@ -125,7 +125,7 @@ public class SortedReadTest extends SortedReadTester
         execute(nodes(2, 3), "UPDATE %s USING TIMESTAMP 20 SET note = 'new' WHERE k = 1 AND c = 1");
         execute(nodes(1, 3), "UPDATE %s USING TIMESTAMP 20 SET note = 'new' WHERE k = 2 AND c = 2");
         for (int coordinator : ALL)
-            assertThat(read(cluster, coordinator, "SELECT * FROM " + table + " ORDER BY v LIMIT 10", ConsistencyLevel.QUORUM, 10, false))
+            assertThat(read(cluster, coordinator, "SELECT * FROM " + table + " ORDER BY v LIMIT 10", ConsistencyLevel.QUORUM, 10, null))
             .containsExactly("0 null", "1 new", "2 new", "3 null");
     }
 
@@ -141,7 +141,7 @@ public class SortedReadTest extends SortedReadTester
         for (int coordinator : ALL)
         {
             for (int pageSize : PAGE_SIZES)
-                assertThat(read(cluster, coordinator, query, ConsistencyLevel.QUORUM, pageSize, false))
+                assertThat(read(cluster, coordinator, query, ConsistencyLevel.QUORUM, pageSize, null))
                 .containsExactly("1 c11", "1 c10", "1 c8", "1 c7", "1 c6", "1 c5", "1 c4", "1 c2", "1 c1", "1 c0", "1 c9");
         }
     }
