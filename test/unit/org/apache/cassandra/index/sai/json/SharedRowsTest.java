@@ -44,12 +44,20 @@ import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Directories;
+import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.compaction.CompactionManager;
 import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.dht.AbstractBounds;
+import org.apache.cassandra.dht.Murmur3Partitioner;
+import org.apache.cassandra.dht.Range;
+import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.index.json.search.RowsNotComparedException;
 import org.apache.cassandra.index.json.text.SearchLimit;
 import org.apache.cassandra.index.sai.disk.json.RowKeysReader;
 import org.apache.cassandra.index.IndexNotAvailableException;
+import org.apache.cassandra.index.json.search.ExpensiveSearch;
+import org.apache.cassandra.index.json.search.SearchTooExpensiveException;
 import org.apache.cassandra.inject.ActionBuilder;
 import org.apache.cassandra.inject.Expression;
 import org.apache.cassandra.inject.Injection;
@@ -514,6 +522,154 @@ public class SharedRowsTest extends JsonIndexTester
         {
             end.countDown();
         }
+    }
+
+    /**
+     * Some of the SSTables have only rows of another node, as when all nodes share them. They are compared when a search looks into them.
+     */
+    @Test
+    public void testSSTablesOfAnotherNode() throws Throwable
+    {
+        // this node has the tokens up to 0
+        setTokens(0, Long.MAX_VALUE);
+        createTableOfRows();
+        createRowIndex();
+        int[] ofNode = { 0, 0 };
+        for (String column : new String[]{ "a", "b" })
+        {
+            for (boolean isOwn : new boolean[]{ true, false })
+            {
+                for (int id = 0; id < 100; id++)
+                {
+                    if (tokenOf(id) <= 0 != isOwn)
+                        continue;
+                    execute("UPDATE %s SET " + column + " = 1 WHERE id = ?", id);
+                    ofNode[isOwn ? 0 : 1]++;
+                }
+                flush();
+            }
+        }
+        String select = "SELECT id FROM %s WHERE expr(" + index + ", '" + BOTH + "')";
+        assertThat(execute(select + " AND token(id) <= 0").size()).isEqualTo(ofNode[0] / 2);
+        assertThat(areCompared(true)).isTrue();
+        assertThat(areCompared(false)).isFalse();
+
+        // the node gets the other range
+        setTokens(0);
+        assertThat(execute(select + " AND token(id) > 0").size()).isEqualTo(ofNode[1] / 2);
+        assertThat(areCompared(false)).isTrue();
+        assertThat(execute(select).size()).isEqualTo(100);
+    }
+
+    /**
+     * A node with many tokens has an SSTable in its ranges if one of them overlaps it.
+     */
+    @Test
+    public void testSSTablesInManyRanges() throws Throwable
+    {
+        createTableOfRows();
+        createRowIndex();
+        for (int id = 0; id < 20; id++)
+            write("a", id, id + 1 + id % 3, 1);
+        JsonIndexGroup group = (JsonIndexGroup) getCurrentColumnFamilyStore().indexManager.listIndexGroups().iterator().next();
+        Random random = new Random(1);
+        int[] counts = new int[2];
+        for (int i = 0; i < 500; i++)
+        {
+            List<Range<Token>> some = new ArrayList<>();
+            for (int count = 1 + random.nextInt(8); count > 0; count--)
+            {
+                long left = random.nextLong();
+                some.add(new Range<>(new Murmur3Partitioner.LongToken(left), new Murmur3Partitioner.LongToken(left + (random.nextLong() >>> 4))));
+            }
+            List<AbstractBounds<PartitionPosition>> ranges = new ArrayList<>();
+            for (Range<Token> range : Range.normalize(some))
+                ranges.add(Range.makeRowRange(range));
+            for (SSTableSegment segment : group.segments.open())
+            {
+                boolean overlaps = ranges.stream().anyMatch(segment::overlaps);
+                assertThat(segment.overlapsAny(ranges)).isEqualTo(overlaps);
+                counts[overlaps ? 1 : 0]++;
+            }
+        }
+        assertThat(counts[0]).isPositive();
+        assertThat(counts[1]).isPositive();
+    }
+
+    /**
+     * A search of all that is on the node gets the rows of the other one, too.
+     */
+    @Test
+    public void testSearchOfSSTablesOfAnotherNode() throws Throwable
+    {
+        setTokens(Long.MIN_VALUE + 1, Long.MAX_VALUE);
+        createTableOfRows();
+        createRowIndex();
+        write("a", 0, 100, 1);
+        write("b", 0, 50, 1);
+        assertThat(areCompared(false)).isFalse();
+        assertThat(find(BOTH)).isEqualTo(50);
+        // and again with a new one
+        write("b", 50, 100, 1);
+        assertThat(find(BOTH)).isEqualTo(100);
+    }
+
+    /**
+     * The background looks at all rows of an SSTable, also if the node has only some of the tokens, as it gets others without another look.
+     */
+    @Test
+    public void testSortAfterNodeGetsMoreTokens() throws Throwable
+    {
+        setTokens(0, Long.MAX_VALUE);
+        createTableOfRows();
+        createRowIndex();
+        for (String column : new String[]{ "a", "b" })
+        {
+            for (int id = 0; id < 4000; id++)
+                execute("INSERT INTO %s (id, " + column + ") VALUES (?, ?)", id, id);
+            flush();
+        }
+        int before = DividedRows.minLookUps;
+        DividedRows.minLookUps = 100;
+        // not enough to look up which rows have their place in the other SSTable
+        try (WithProperties ignored = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT, 200_000))
+        {
+            Util.spinAssertEquals(true, () -> isAnswered("AND token(id) <= 0"), 15);
+            setTokens(0);
+            Util.spinAssertEquals(true, () -> isAnswered(""), 15);
+        }
+        finally
+        {
+            DividedRows.minLookUps = before;
+        }
+    }
+
+    private boolean isAnswered(String range)
+    {
+        try
+        {
+            return executeLocalSearch("SELECT id FROM %s WHERE expr(" + index + ", ?) " + range + " LIMIT 3", "{\"sort\": {\"a\": 1}}").size() == 3;
+        }
+        catch (ExpensiveSearch | SearchTooExpensiveException e)
+        {
+            return false;
+        }
+    }
+
+    /**
+     * @return whether the SSTables with tokens up to 0, or the others, are compared with each other
+     */
+    private boolean areCompared(boolean isUpToZero)
+    {
+        JsonIndexGroup group = (JsonIndexGroup) getCurrentColumnFamilyStore().indexManager.listIndexGroups().iterator().next();
+        List<SSTableSegment> segments = new ArrayList<>();
+        for (SSTableSegment segment : group.segments.open())
+        {
+            if (segment.lastToken() <= 0 == isUpToZero)
+                segments.add(segment);
+        }
+        assertThat(segments).hasSizeGreaterThan(1);
+        return group.segments.sharedRows.areCompared(segments);
     }
 
     /**

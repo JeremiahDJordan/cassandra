@@ -29,6 +29,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
 import javax.annotation.Nullable;
@@ -43,6 +44,8 @@ import org.apache.cassandra.concurrent.ScheduledExecutors;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.ConsistencyLevel;
+import org.apache.cassandra.db.DataRange;
+import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.compaction.CompactionManager;
 import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.compaction.TableOperation;
@@ -51,6 +54,9 @@ import org.apache.cassandra.db.lifecycle.SSTableSet;
 import org.apache.cassandra.db.lifecycle.Tracker;
 import org.apache.cassandra.db.lifecycle.View;
 import org.apache.cassandra.db.memtable.Memtable;
+import org.apache.cassandra.dht.AbstractBounds;
+import org.apache.cassandra.dht.Range;
+import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.IndexBuildDecider;
 import org.apache.cassandra.index.IndexStatusManager;
@@ -67,6 +73,11 @@ import org.apache.cassandra.io.sstable.SSTableWatcher;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.File;
+import org.apache.cassandra.locator.AbstractReplicationStrategy;
+import org.apache.cassandra.locator.PendingRangeMaps;
+import org.apache.cassandra.locator.Replica;
+import org.apache.cassandra.locator.TokenMetadata;
+import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.JVMStabilityInspector;
 import org.apache.cassandra.utils.concurrent.AsyncPromise;
@@ -113,6 +124,10 @@ final class SSTableSegments
     private final Map<Descriptor, Integer> changes = new HashMap<>();
 
     private final Consumer<Descriptor> onRebuild;
+    /** What searches wait for, until the next comparison takes it. */
+    private final AtomicReference<Set<Descriptor>> wanted = new AtomicReference<>(Collections.emptySet());
+    @Nullable
+    private volatile RangesOfNode rangesOfNode;
 
     SSTableSegments(ColumnFamilyStore cfs, JsonIndex index, JsonComponents components, Consumer<SSTableReader> onDamage, Consumer<Descriptor> onRebuild)
     {
@@ -190,6 +205,8 @@ final class SSTableSegments
         /** For merged documents, {@code null} until all of them are compared. */
         @Nullable
         private SharedRows<SSTableSegment>.View shared;
+        /** Searches can still use them. */
+        private final List<SharedRows<SSTableSegment>.View> replaced = new ArrayList<>();
         private final AtomicInteger references = new AtomicInteger(1);
 
         private Snapshot()
@@ -276,17 +293,27 @@ final class SSTableSegments
         /**
          * To be called with a reference.
          *
-         * @return the rows that the segments share, {@code null} if two of them weren't compared yet
+         * @param searched those that a search looks into
+         * @return the rows that they share with others, {@code null} if two of the segments that this node needs weren't compared yet, or if it needs one that is searched only now
          */
         @Nullable
-        synchronized SharedRows<SSTableSegment>.View shared(SharedRows<SSTableSegment> rows)
+        synchronized SharedRows<SSTableSegment>.View shared(SSTableSegments of, List<SSTableSegment> searched)
         {
             // there is only one empty snapshot for all indexes
-            if (entries.isEmpty())
-                return rows.view(Collections.emptyList());
-            if (shared == null)
-                shared = rows.view(all());
-            return shared;
+            if (searched.size() < 2)
+                return entries.isEmpty() ? of.sharedRows.view(Collections.emptyList()) : null;
+            if (shared != null && shared.hasAll(searched))
+                return shared;
+            // others were compared since, or this node has other ranges
+            Set<SSTableSegment> wider = new HashSet<>(shared == null ? of.needed(all()) : shared.segments());
+            wider.addAll(searched);
+            SharedRows<SSTableSegment>.View view = of.sharedRows.view(new ArrayList<>(wider));
+            if (view == null)
+                return null;
+            if (shared != null)
+                replaced.add(shared);
+            shared = view;
+            return view;
         }
 
         boolean contains(Object descriptor)
@@ -314,6 +341,7 @@ final class SSTableSegments
             {
                 if (shared != null)
                     shared.close();
+                replaced.forEach(SharedRows.View::close);
             }
         }
     }
@@ -357,18 +385,24 @@ final class SSTableSegments
     }
 
     /**
-     * @return the keys of the segments of these sstables, {@code null} if one has none
+     * @return the keys of the segments of these sstables, each with those of the others that it overlaps. {@code null} if one has no segment
      */
     @Nullable
-    synchronized Set<String> keys(Set<Descriptor> sstables)
+    synchronized Map<String, Set<String>> keys(Set<Descriptor> sstables)
     {
-        Set<String> keys = new HashSet<>();
+        Map<String, Set<String>> keys = new HashMap<>();
         for (Descriptor sstable : sstables)
         {
             SSTableSegment segment = segments.get(sstable);
             if (segment == null)
                 return null;
-            keys.add(segment.key());
+            Set<String> overlapping = new HashSet<>();
+            for (SSTableSegment other : open())
+            {
+                if (other != segment && other.overlaps(segment))
+                    overlapping.add(other.key());
+            }
+            keys.put(segment.key(), overlapping);
         }
         return keys;
     }
@@ -1610,7 +1644,7 @@ final class SSTableSegments
      */
     private void compareShared(SSTableSegment segment, Set<Descriptor> originals)
     {
-        if (!sharedRows.isUsable() || !segment.tryReference())
+        if (!sharedRows.isUsable() || needed(List.of(segment)).isEmpty() || !segment.tryReference())
             return;
         List<SSTableSegment> others = new ArrayList<>();
         try
@@ -1624,7 +1658,7 @@ final class SSTableSegments
                         others.add(other);
                 }
             }
-            sharedRows.compare(segment, others, steps -> checkStop(originals));
+            sharedRows.compare(segment, needed(others), steps -> checkStop(originals));
         }
         catch (AbortedOperationException e)
         {
@@ -1731,6 +1765,106 @@ final class SSTableSegments
         }
         saved.forget(segment);
         forgetShared(segment);
+    }
+
+    /**
+     * @return the ranges that this node replicates or will soon, in the order of the ring and without overlaps. All if it has or knows none
+     */
+    List<AbstractBounds<PartitionPosition>> rangesOfNode()
+    {
+        AbstractReplicationStrategy strategy = cfs.keyspace.getReplicationStrategy();
+        TokenMetadata tokens = StorageService.instance.getTokenMetadataForKeyspace(cfs.getKeyspaceName());
+        long ringVersion = tokens.getRingVersion();
+        // another one after each change
+        PendingRangeMaps pending = tokens.getPendingRanges(cfs.getKeyspaceName());
+        RangesOfNode known = rangesOfNode;
+        if (known == null || known.strategy != strategy || known.ringVersion != ringVersion || known.pending != pending)
+            rangesOfNode = known = new RangesOfNode(strategy, ringVersion, pending, findRangesOfNode(strategy, tokens));
+        return known.ranges;
+    }
+
+    /**
+     * Goes through all tokens of the ring.
+     */
+    private List<AbstractBounds<PartitionPosition>> findRangesOfNode(AbstractReplicationStrategy strategy, TokenMetadata tokens)
+    {
+        List<Range<Token>> replicated = new ArrayList<>();
+        for (Replica replica : strategy.getAddressReplicas(FBUtilities.getBroadcastAddressAndPort()))
+            replicated.add(replica.range());
+        for (Replica replica : tokens.getPendingRanges(cfs.getKeyspaceName(), FBUtilities.getBroadcastAddressAndPort()))
+            replicated.add(replica.range());
+        if (replicated.isEmpty())
+            return List.of(DataRange.allData(cfs.getPartitioner()).keyRange());
+        List<AbstractBounds<PartitionPosition>> ranges = new ArrayList<>();
+        for (Range<Token> range : Range.normalize(replicated))
+            ranges.add(Range.makeRowRange(range));
+        return ranges;
+    }
+
+    private static final class RangesOfNode
+    {
+        private final AbstractReplicationStrategy strategy;
+        private final long ringVersion;
+        @Nullable
+        private final PendingRangeMaps pending;
+        private final List<AbstractBounds<PartitionPosition>> ranges;
+
+        private RangesOfNode(AbstractReplicationStrategy strategy, long ringVersion, @Nullable PendingRangeMaps pending, List<AbstractBounds<PartitionPosition>> ranges)
+        {
+            this.strategy = strategy;
+            this.ringVersion = ringVersion;
+            this.pending = pending;
+            this.ranges = ranges;
+        }
+    }
+
+    /**
+     * An sstable can have only rows of other nodes. No search of this node asks for these, unless it gets their ranges or is asked for all that it has.
+     *
+     * @return those that searches need
+     */
+    List<SSTableSegment> needed(Collection<SSTableSegment> all)
+    {
+        List<AbstractBounds<PartitionPosition>> ranges = rangesOfNode();
+        List<SSTableSegment> needed = new ArrayList<>(all.size());
+        for (SSTableSegment segment : all)
+        {
+            if (segment.overlapsAny(ranges))
+                needed.add(segment);
+        }
+        return needed;
+    }
+
+    /**
+     * Lets the next comparison have these as well.
+     */
+    void want(List<SSTableSegment> searched)
+    {
+        wanted.updateAndGet(before -> {
+            Set<Descriptor> all = new HashSet<>(before);
+            for (SSTableSegment segment : searched)
+                all.add(segment.descriptor);
+            return all;
+        });
+    }
+
+    /**
+     * @param isTaken whether they are compared now
+     * @return those that are {@link #needed}, and those that searches wait for
+     */
+    List<SSTableSegment> toCompare(Collection<SSTableSegment> all, boolean isTaken)
+    {
+        Set<Descriptor> ofSearch = isTaken ? wanted.getAndSet(Collections.emptySet()) : wanted.get();
+        List<SSTableSegment> compared = needed(all);
+        if (ofSearch.isEmpty())
+            return compared;
+        Set<SSTableSegment> known = new HashSet<>(compared);
+        for (SSTableSegment segment : all)
+        {
+            if (ofSearch.contains(segment.descriptor) && !known.contains(segment))
+                compared.add(segment);
+        }
+        return compared;
     }
 
     /**
