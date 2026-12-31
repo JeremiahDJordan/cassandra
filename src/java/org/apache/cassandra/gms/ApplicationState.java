@@ -63,6 +63,7 @@ public enum ApplicationState
     INDEX_STATUS,
     // DO NOT EDIT OR REMOVE PADDING STATES BELOW - only add new states above.  See CASSANDRA-16484
     // X2 to X7 are reserved in the DSE 6 mode: they hold the states DSE 6 gossips at 15 to 20 (DseGossipStates)
+    // X9 holds the support for token positions in SAI indexes (StorageAttachedIndex.POSITIONS_STATE)
     X1,
     X2,
     X3,

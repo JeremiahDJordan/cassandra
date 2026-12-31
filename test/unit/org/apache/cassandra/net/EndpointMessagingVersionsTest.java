@@ -26,6 +26,7 @@ import org.apache.cassandra.locator.InetAddressAndPort;
 
 import static org.apache.cassandra.net.MessagingService.VERSION_40;
 import static org.apache.cassandra.net.MessagingService.VERSION_50;
+import static org.apache.cassandra.net.MessagingService.VERSION_DS_20;
 import static org.apache.cassandra.net.MessagingService.current_version;
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -79,6 +80,27 @@ public class EndpointMessagingVersionsTest
 
         versions.reset(peer1);
         assertThat(versions.minClusterVersion).isEqualTo(VERSION_50);
+        versions.reset(peer2);
+        assertThat(versions.minClusterVersion).isEqualTo(current_version);
+    }
+
+    @Test
+    public void resetRestoresMinClusterVersion() throws Exception
+    {
+        EndpointMessagingVersions versions = new EndpointMessagingVersions();
+        InetAddressAndPort peer1 = InetAddressAndPort.getByAddressOverrideDefaults(InetAddress.getByName("127.0.0.32"), 7000);
+        InetAddressAndPort peer2 = InetAddressAndPort.getByAddressOverrideDefaults(InetAddress.getByName("127.0.0.33"), 7000);
+
+        versions.set(peer1, VERSION_40);
+        assertThat(versions.minClusterVersion).isEqualTo(VERSION_40);
+        versions.reset(peer1);
+        assertThat(versions.minClusterVersion).isEqualTo(current_version);
+
+        versions.set(peer1, VERSION_40);
+        versions.set(peer2, VERSION_DS_20);
+        assertThat(versions.minClusterVersion).isEqualTo(VERSION_40);
+        versions.reset(peer1);
+        assertThat(versions.minClusterVersion).isEqualTo(VERSION_DS_20);
         versions.reset(peer2);
         assertThat(versions.minClusterVersion).isEqualTo(current_version);
     }
