@@ -14,11 +14,16 @@
  * limitations under the License.
  */
 
-package org.apache.cassandra.index.json;
+package org.apache.cassandra.service.reads.sorted;
 
+import java.io.IOException;
 import java.util.Arrays;
 import java.util.Comparator;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.io.util.CheckedInput;
+import org.apache.cassandra.io.util.DataInputPlus;
+import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.utils.ByteArrayUtil;
 
 /**
@@ -69,6 +74,23 @@ public final class SortedPlace
     public static Comparator<SortedPlace> comparator(boolean isDescending)
     {
         return isDescending ? DESCENDING : ASCENDING;
+    }
+
+    public void serialize(DataOutputPlus out) throws IOException
+    {
+        ByteArrayUtil.writeWithVIntLength(sortKey, out);
+        key.serialize(out);
+    }
+
+    public static SortedPlace deserialize(DataInputPlus in) throws IOException
+    {
+        byte[] sortKey = CheckedInput.readBytes(in, DatabaseDescriptor.getInternodeMaxMessageSizeInBytes());
+        return new SortedPlace(sortKey, RowKey.deserialize(in));
+    }
+
+    public long serializedSize()
+    {
+        return ByteArrayUtil.serializedSizeWithVIntLength(sortKey) + key.serializedSize();
     }
 
     @Override

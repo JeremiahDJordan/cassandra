@@ -30,12 +30,12 @@ import javax.annotation.Nullable;
 import com.google.common.primitives.Bytes;
 
 import org.apache.cassandra.db.TypeSizes;
-import org.apache.cassandra.index.json.CheckedInput;
 import org.apache.cassandra.index.json.pattern.Expansions;
 import org.apache.cassandra.index.json.pattern.Expansions.Expansion;
 import org.apache.cassandra.index.json.pattern.StringPattern;
 import org.apache.cassandra.index.json.pattern.Words;
 import org.apache.cassandra.io.IVersionedSerializer;
+import org.apache.cassandra.io.util.CheckedInput;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.utils.ByteArrayUtil;

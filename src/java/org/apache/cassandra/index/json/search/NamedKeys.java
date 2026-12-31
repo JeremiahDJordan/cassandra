@@ -35,9 +35,9 @@ import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.index.json.AbstractJsonIndex;
 import org.apache.cassandra.index.json.FilteredKeys;
 import org.apache.cassandra.index.json.JsonExpression;
-import org.apache.cassandra.index.json.RowKey;
 import org.apache.cassandra.index.json.text.SearchLimit;
 import org.apache.cassandra.index.json.text.SearchSteps;
+import org.apache.cassandra.service.reads.sorted.RowKey;
 
 /**
  * The keys that a filter names, whose rows are read, among those that an index finds for the rest of the filter. A statement has at most 64 KB, so it can't

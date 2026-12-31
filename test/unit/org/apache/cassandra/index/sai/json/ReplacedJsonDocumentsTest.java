@@ -62,7 +62,6 @@ import org.apache.cassandra.index.json.RandomJsonTable;
 import org.apache.cassandra.index.json.query.SortOrder;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.json.FilteredKeys;
-import org.apache.cassandra.index.json.RowKey;
 import org.apache.cassandra.index.sai.disk.json.DocumentKeys;
 import org.apache.cassandra.index.sai.disk.json.SortedSearch;
 import org.apache.cassandra.inject.Injections;
@@ -70,6 +69,7 @@ import org.apache.cassandra.inject.InvokePointBuilder;
 import org.apache.cassandra.io.sstable.SSTableRewriter;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.File;
+import org.apache.cassandra.service.reads.sorted.RowKey;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.lucene.util.SparseFixedBitSet;
 

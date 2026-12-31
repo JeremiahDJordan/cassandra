@@ -27,10 +27,10 @@ import java.util.TreeSet;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ClusteringComparator;
 import org.apache.cassandra.index.json.FilteredKeys;
-import org.apache.cassandra.index.json.RowKey;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
 import org.apache.cassandra.index.sai.plan.KeyFilter;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
+import org.apache.cassandra.service.reads.sorted.RowKey;
 
 /**
  * The filter of a JSON expression in the plan of a search for the nearest vectors.

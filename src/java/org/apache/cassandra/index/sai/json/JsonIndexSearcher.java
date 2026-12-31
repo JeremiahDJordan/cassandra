@@ -49,7 +49,6 @@ import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.json.JsonExpression;
 import org.apache.cassandra.index.json.RowDocument;
-import org.apache.cassandra.index.json.RowKey;
 import org.apache.cassandra.index.json.query.Filter;
 import org.apache.cassandra.index.json.search.NamedPartitions;
 import org.apache.cassandra.index.json.search.PageLimit;
@@ -68,6 +67,7 @@ import org.apache.cassandra.index.sai.disk.json.SegmentCondition;
 import org.apache.cassandra.index.sai.disk.json.SegmentReader;
 import org.apache.cassandra.index.sai.plan.QueryController;
 import org.apache.cassandra.io.util.FileUtils;
+import org.apache.cassandra.service.reads.sorted.RowKey;
 import org.apache.cassandra.utils.ByteBufferUtil;
 
 import static org.apache.cassandra.utils.Clock.Global.nanoTime;

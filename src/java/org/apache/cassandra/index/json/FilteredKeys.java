@@ -19,6 +19,8 @@ package org.apache.cassandra.index.json;
 import java.io.IOException;
 import java.util.List;
 
+import org.apache.cassandra.service.reads.sorted.RowKey;
+
 /**
  * The keys of the rows that the filter of a query may let through, in all sstables and memtables of this node, for a search in another
  * index of the table. They are candidates, whose rows have to be read. For one thread.

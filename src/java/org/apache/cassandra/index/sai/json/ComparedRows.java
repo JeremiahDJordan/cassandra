@@ -37,12 +37,12 @@ import org.apache.lucene.util.BitSetIterator;
 import org.apache.lucene.util.FixedBitSet;
 import org.apache.lucene.util.SparseFixedBitSet;
 
-import org.apache.cassandra.index.json.RowKey;
 import org.apache.cassandra.index.json.text.SearchLimit;
 import org.apache.cassandra.index.json.text.SearchSteps;
 import org.apache.cassandra.index.sai.json.JsonIndexView.Segment;
 import org.apache.cassandra.index.sai.json.JsonIndexView.Shard;
 import org.apache.cassandra.index.sai.json.JsonIndexView.Source;
+import org.apache.cassandra.service.reads.sorted.RowKey;
 
 /**
  * What is left of each row in one view, after every pair of sources has been compared.

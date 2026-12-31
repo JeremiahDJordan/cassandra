@@ -41,7 +41,6 @@ import org.apache.cassandra.index.json.FilteredKeys;
 import org.apache.cassandra.index.json.JsonCQLTester;
 import org.apache.cassandra.index.json.JsonExpression;
 import org.apache.cassandra.index.json.JsonTableModel;
-import org.apache.cassandra.index.json.RowKey;
 import org.apache.cassandra.index.json.search.ExpensiveSearch;
 import org.apache.cassandra.index.json.search.FilterTooLargeException;
 import org.apache.cassandra.index.json.search.PageLimit;
@@ -52,6 +51,7 @@ import org.apache.cassandra.index.sai.disk.json.SegmentFilter;
 import org.apache.cassandra.index.sai.disk.json.SortedFields;
 import org.apache.cassandra.index.sai.disk.json.SortedSearch;
 import org.apache.cassandra.io.storage.StorageProvider;
+import org.apache.cassandra.service.reads.sorted.RowKey;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 
