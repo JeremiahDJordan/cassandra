@@ -1,4 +1,5 @@
 4.0.22
+ * Refuse an empty partition key in an index query (CASSANDRA-XXXXX)
  * Apply the token restriction to an index query with a full partition key (CASSANDRA-XXXXX)
  * Remove the previous owner of vnode tokens when a newer node takes all of them (CASSANDRA-21933)
  * Release the buffers of a multi-frame native protocol request once it is processed (CASSANDRA-21884)
