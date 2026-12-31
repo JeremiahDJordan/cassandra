@@ -129,12 +129,14 @@ public final class V10MultiColumnBm25Scorer
                                                                  FieldPosting[][] wordPostings,
                                                                  MultiColumnBM25Query.Prepared prepared,
                                                                  QueryContext queryContext,
+                                                                 int firstLimit,
                                                                  int limit,
                                                                  @Nullable SparseFixedBitSet filter,
                                                                  @Nullable RowExclusion rowExclusion,
                                                                  @Nullable V10Bm25Scorer.Stats stats) throws IOException
     {
         int boundedLimit = Math.min(Math.max(1, limit), MAX_WAND_BATCH);
+        int firstBatch = Math.min(Math.max(1, firstLimit), boundedLimit);
         MultiColumnIterator iterator = new MultiColumnIterator(sstableId,
                                                                pkm,
                                                                contexts,
@@ -145,6 +147,7 @@ public final class V10MultiColumnBm25Scorer
                                                                wordPostings,
                                                                prepared,
                                                                queryContext,
+                                                               firstBatch,
                                                                boundedLimit,
                                                                filter,
                                                                rowExclusion,
@@ -169,12 +172,14 @@ public final class V10MultiColumnBm25Scorer
                                                                          FieldPosting[][][] fieldWordPostings,
                                                                          MultiColumnBM25Query.Prepared prepared,
                                                                          QueryContext queryContext,
+                                                                         int firstLimit,
                                                                          int limit,
                                                                          @Nullable SparseFixedBitSet filter,
                                                                          @Nullable RowExclusion rowExclusion,
                                                                          @Nullable V10Bm25Scorer.Stats stats) throws IOException
     {
         int boundedLimit = Math.min(Math.max(1, limit), MAX_WAND_BATCH);
+        int firstBatch = Math.min(Math.max(1, firstLimit), boundedLimit);
         PerFieldMultiColumnIterator iterator = new PerFieldMultiColumnIterator(sstableId,
                                                                                pkm,
                                                                                contexts,
@@ -185,6 +190,7 @@ public final class V10MultiColumnBm25Scorer
                                                                                fieldGroups(fieldWordPostings, prepared, fieldRowShifts, rangeMaxRelRow, filter != null),
                                                                                prepared,
                                                                                queryContext,
+                                                                               firstBatch,
                                                                                boundedLimit,
                                                                                filter,
                                                                                rowExclusion,
@@ -238,6 +244,9 @@ public final class V10MultiColumnBm25Scorer
 
         // Refill state
         private int currentBatchK;
+        private final int limit;
+        /** The rows of all batches so far. */
+        private int given;
         private boolean hasCeiling = false;
         private float ceilingScore;
         private int ceilingRowId;
@@ -256,6 +265,7 @@ public final class V10MultiColumnBm25Scorer
                       MultiColumnBM25Query.Prepared prepared,
                       QueryContext queryContext,
                       int initialLimit,
+                      int limit,
                       @Nullable SparseFixedBitSet filter,
                       @Nullable RowExclusion rowExclusion,
                       @Nullable V10Bm25Scorer.Stats stats)
@@ -271,6 +281,7 @@ public final class V10MultiColumnBm25Scorer
             this.prepared = prepared;
             this.queryContext = queryContext;
             this.currentBatchK = initialLimit;
+            this.limit = limit;
             this.filter = filter;
             this.rowExclusion = rowExclusion;
             this.stats = stats;
@@ -335,7 +346,7 @@ public final class V10MultiColumnBm25Scorer
                 allWords[w].reset();
             if (rowExclusion != null)
                 rowExclusion.reset();
-            currentBatchK = nextRefillBatchK(currentBatchK);
+            currentBatchK = given < limit ? limit - given : nextRefillBatchK(given);
             runBatch();
         }
 
@@ -367,6 +378,7 @@ public final class V10MultiColumnBm25Scorer
                 }
             }
 
+            given += batchLen;
             if (batchLen < currentBatchK)
             {
                 exhausted = true;
@@ -590,6 +602,7 @@ public final class V10MultiColumnBm25Scorer
                             MultiColumnBM25Query.Prepared prepared,
                             QueryContext queryContext,
                             int initialLimit,
+                            int limit,
                             @Nullable SparseFixedBitSet filter,
                             @Nullable RowExclusion rowExclusion,
                             @Nullable V10Bm25Scorer.Stats stats) throws IOException
@@ -605,6 +618,7 @@ public final class V10MultiColumnBm25Scorer
                   prepared,
                   queryContext,
                   initialLimit,
+                  limit,
                   filter,
                   rowExclusion,
                   stats);
@@ -1248,6 +1262,7 @@ public final class V10MultiColumnBm25Scorer
                                     MultiColumnBM25Query.Prepared prepared,
                                     QueryContext queryContext,
                                     int initialLimit,
+                                    int limit,
                                     @Nullable SparseFixedBitSet filter,
                                     @Nullable RowExclusion rowExclusion,
                                     @Nullable V10Bm25Scorer.Stats stats)
@@ -1263,6 +1278,7 @@ public final class V10MultiColumnBm25Scorer
                   prepared,
                   queryContext,
                   initialLimit,
+                  limit,
                   filter,
                   rowExclusion,
                   stats);
