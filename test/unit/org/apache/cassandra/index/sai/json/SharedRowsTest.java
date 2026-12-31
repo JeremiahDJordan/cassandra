@@ -21,12 +21,14 @@ import java.nio.file.Files;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Random;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -41,6 +43,7 @@ import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Directories;
 import org.apache.cassandra.db.compaction.CompactionManager;
+import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.index.json.search.RowsNotComparedException;
 import org.apache.cassandra.index.json.text.SearchLimit;
 import org.apache.cassandra.index.sai.disk.json.RowKeysReader;
@@ -66,6 +69,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  */
 public class SharedRowsTest extends JsonIndexTester
 {
+    private static final int PAGE = 4096;
     private static final String BOTH = "{\"filter\": {\"a\": 1, \"b\": 1}}";
 
     @BeforeClass
@@ -442,7 +446,7 @@ public class SharedRowsTest extends JsonIndexTester
         write("b", 0, 5000, 10);
         assertThat(find(BOTH)).isEqualTo(500);
         deleteLists();
-        damageRowKeys(true);
+        damageRowKeys(true, false);
         Injections.Counter builds = countBuilds();
         ColumnFamilyStore table = getCurrentColumnFamilyStore();
         ReplacedJsonDocumentsTest.openAgain(table, index);
@@ -450,6 +454,45 @@ public class SharedRowsTest extends JsonIndexTester
         waitForBuilds();
         assertThat(builds.get()).isEqualTo(2);
         assertThat(table.indexManager.validateSSTableAttachedIndexes(table.getLiveSSTables(), false, true)).isTrue();
+    }
+
+    /**
+     * The comparison looks up first which rows of one SSTable can be in the other one.
+     */
+    @Test
+    public void testDamageFoundBeforeAnyRowIsCompared() throws Throwable
+    {
+        createTableOfRows();
+        createRowIndex();
+        List<Integer> byToken = new ArrayList<>();
+        for (int id = 0; id < 4000; id++)
+            byToken.add(id);
+        byToken.sort(Comparator.comparing(id -> getCurrentColumnFamilyStore().decorateKey(Int32Type.instance.decompose(id))));
+        for (int i = 0; i < byToken.size(); i += 2)
+            execute("UPDATE %s SET a = 1 WHERE id = ?", byToken.get(i));
+        flush();
+        // more rows within the tokens of the others
+        for (int i = 700; i < 3300; i++)
+            execute("UPDATE %s SET b = 1 WHERE id = ?", byToken.get(i));
+        flush();
+        assertThat(find(BOTH)).isEqualTo(1300);
+        deleteLists();
+        damageRowKeys(true, true);
+        ReplacedJsonDocumentsTest.openAgain(getCurrentColumnFamilyStore(), index);
+        // a comparison that fails isn't tried again for some time, but these are built again
+        List<String> refusals = new CopyOnWriteArrayList<>();
+        Util.spinAssertEquals(1300, () -> {
+            try
+            {
+                return find(BOTH);
+            }
+            catch (Throwable t)
+            {
+                refusals.add(String.valueOf(t.getMessage()));
+                return -1;
+            }
+        }, 60);
+        assertThat(refusals).noneMatch(message -> message.contains("can't compare its SSTables"));
     }
 
     /**
@@ -513,7 +556,7 @@ public class SharedRowsTest extends JsonIndexTester
 
     private void damageAndStopBuilds() throws Throwable
     {
-        damageRowKeys(false);
+        damageRowKeys(false, false);
         Injections.inject(stopBuilds());
         ColumnFamilyStore table = getCurrentColumnFamilyStore();
         assertThat(table.indexManager.validateSSTableAttachedIndexes(table.getLiveSSTables(), false, true)).isFalse();
@@ -537,15 +580,17 @@ public class SharedRowsTest extends JsonIndexTester
 
     /**
      * @param isReplaced whether only those that open the files again meet the damage
+     * @param isEachPage whether only the first page is left
      */
-    private void damageRowKeys(boolean isReplaced) throws IOException
+    private void damageRowKeys(boolean isReplaced, boolean isEachPage) throws IOException
     {
         int damaged = 0;
         Set<SSTableReader> sstables = getCurrentColumnFamilyStore().getLiveSSTables();
         for (File file : sstables.iterator().next().descriptor.directory.tryList((dir, name) -> name.endsWith("RowKeys.db")))
         {
             byte[] content = Files.readAllBytes(file.toPath());
-            content[content.length / 2] ^= 0x55;
+            for (int i = isEachPage ? PAGE + 100 : content.length / 2; i < content.length; i += PAGE)
+                content[i] ^= 0x55;
             // the old one can be mapped into memory, so it isn't cut
             if (isReplaced)
                 Files.delete(file.toPath());

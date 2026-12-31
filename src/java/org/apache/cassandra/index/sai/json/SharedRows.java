@@ -559,12 +559,6 @@ public final class SharedRows<S extends SharedRows.Source<S>> implements Closeab
                 ofMany.finish();
                 left.decrementAndGet();
             }
-            catch (CorruptSSTableException e)
-            {
-                segment.checkDamage();
-                other.checkDamage();
-                throw e;
-            }
             finally
             {
                 if (sstable != null)
@@ -949,6 +943,13 @@ public final class SharedRows<S extends SharedRows.Source<S>> implements Closeab
                 Throwables.propagateIfPossible(failure, IOException.class);
                 throw new IOException(failure);
             }
+        }
+        catch (CorruptSSTableException e)
+        {
+            segment.checkDamage();
+            for (S other : others)
+                other.checkDamage();
+            throw e;
         }
         finally
         {
