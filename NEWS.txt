@@ -848,16 +848,21 @@ Upgrading
       service (CMS) initialized. If the cluster still uses gossip for metadata, complete initialization and
       configure the CMS on Apache first. Every Apache node needs a release with metadata version V11. If
       serialization_version in system_views.cluster_metadata_directory is below 11 for an Apache node, upgrade
-      that node on Apache first, or remove it from the cluster if it can't be started. This release refuses to
+      that node on Apache first, or remove it from the cluster if it can't be started. Run `nodetool cms snapshot`
+      before that upgrade too, for the reason in step 1, and set the auto_repair options of tables again with
+      ALTER TABLE after it, as snapshots with an earlier metadata version don't have them. This release refuses to
       start next to an Apache 6.0 node without V11. A node that was ignored when the CMS was initialized and
       still runs an earlier release needs a release with V11 too, to join again. Check membership with
       `nodetool cms describe`, take a backup and keep a quorum of CMS members available. Preserve the data
       directories, cluster identity, topology, tokens, memtable configurations and default_compaction,
       including whether it was set. Without a configured default, a table created without a compaction
       clause uses STCS on an Apache coordinator and UCS on a DataStax coordinator. Specify the strategy
-      explicitly during the roll. Consider taking a CMS snapshot on Apache with `nodetool cms snapshot` to
-      limit the log each node must replay.
-        1. Drain and restart one node at a time on this release with storage_compatibility_mode CASSANDRA_6.
+      explicitly during the roll.
+        1. Run `nodetool cms snapshot` on Apache after the last schema change, right before the first node is
+           upgraded. Otherwise a node of this release executes earlier statements of the metadata log again, and
+           can refuse one that Apache accepted and not start. If that has happened, go back to Apache with this
+           node as described under "Rolling back to Apache Cassandra 6.0", take the snapshot and upgrade it again.
+        2. Drain and restart one node at a time on this release with storage_compatibility_mode CASSANDRA_6.
            We recommend starting with the CMS members. Other orders work too. Check that each node rejoins
            and catches up before continuing. Use CASSANDRA_6 for new nodes and offline writers too.
            A node starting in HCD_2 (the default) refuses the initialized service. NONE refuses a directory
@@ -866,13 +871,13 @@ Upgrading
            Apache "aa" SAI files. Check the startup settings below before the first restart. Incompatible
            settings prevent startup. Dictionary compression, SAI indexes on blobs and frozen collection
            elements and expirations after 2038 remain available.
-        2. Once every node runs this release, restart each node in UPGRADING, one at a time. Use UPGRADING
+        3. Once every node runs this release, restart each node in UPGRADING, one at a time. Use UPGRADING
            for new nodes. They write current DataStax formats and share V11 metadata with CASSANDRA_6 members.
            Wait until every node sees serialization_version 1011 for every member other than LEFT in
            system_views.cluster_metadata_directory. This change is permanent. If a node that was down still
            sees V11 after all members have moved to UPGRADING or NONE, start it in UPGRADING to catch up
            before moving to NONE.
-        3. Restart one node at a time in NONE, waiting for each to rejoin and catch up. Use NONE for new
+        4. Restart one node at a time in NONE, waiting for each to rejoin and catch up. Use NONE for new
            nodes. Keep the existing CMS, log, snapshots and host IDs. Do not run `nodetool cms initialize`
            again. Schema and ring changes remain available throughout the upgrade.
            See CLUSTER METADATA WITH APACHE CASSANDRA 6.0 NODES above for the schema restrictions.
@@ -1134,8 +1139,11 @@ Upgrading
       precedes is made again on the new schema, and fails after cms_await_timeout if that keeps happening.
       This applies to the changes and metadata snapshots that this release writes, but not to the statements that an
       earlier build of 6.0 wrote to the metadata log, and the snapshots of such builds don't have the auto_repair options
-      of tables. When upgrading from an earlier build of 6.0, make no schema changes until every node runs this release,
-      then run `nodetool cms snapshot`.
+      of tables. When upgrading from an earlier build of 6.0, run `nodetool cms snapshot` right before the first node is
+      upgraded, make no schema changes until every node runs this release, then run it again. Without the first
+      snapshot, a node of this release can refuse a statement that the earlier build accepted, and not start. Start it
+      with the earlier build again in this case, take the snapshot and upgrade it again. If tables have auto_repair
+      options, set them again with ALTER TABLE after the upgrade, as the first snapshot doesn't have them.
     - With the cluster metadata service, CREATE CUSTOM INDEX with the simple name of a class in
       -Dcassandra.trusted_index_implementations stores the full name of the class, so the other nodes don't need the
       property.
