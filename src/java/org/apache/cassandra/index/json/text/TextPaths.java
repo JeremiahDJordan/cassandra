@@ -494,6 +494,36 @@ public final class TextPaths implements AutoCloseable
         return -1;
     }
 
+    /** Whether the index keeps this text as one word, just as it is written. */
+    public boolean isWord(int path, String text)
+    {
+        int[] count = new int[1];
+        analyzePlaces(fields.get(path).indexAnalyzer, text, (word, position) -> {
+            if (!word.utf8ToString().equals(text))
+                count[0] = -1;
+            else if (count[0] >= 0)
+                count[0]++;
+        });
+        return count[0] == 1;
+    }
+
+    public boolean sameQueryAnalyzer(int first, int second)
+    {
+        return fields.get(first).definition.queryAnalyzer.equals(fields.get(second).definition.queryAnalyzer);
+    }
+
+    public boolean changesLetters(int path, String pattern)
+    {
+        return !normalize(fields.get(path).indexAnalyzer, pattern).equals(pattern);
+    }
+
+    /** The start of a word only counts as such at the very end of the text. */
+    public boolean endsInWord(int path, String text)
+    {
+        List<int[]> places = placesOfWords(fields.get(path).queryAnalyzer, text);
+        return !places.isEmpty() && places.get(places.size() - 1)[1] == text.length();
+    }
+
     /**
      * @param place of the path
      * @return the member whose words the path has, or {@code null} if it has all words of the field

@@ -94,6 +94,7 @@ public final class DocumentSearch extends CustomIndexExpression
     @Nullable
     private Term expression;
     private List<Condition> prepared;
+    private int conditionCount;
     /** {@code null} without one. */
     @Nullable
     private Order order;
@@ -427,6 +428,7 @@ public final class DocumentSearch extends CustomIndexExpression
         int[] count = new int[1];
         for (ExpressionElement condition : conditions)
             prepared.add(prepare(condition, 0, count, context));
+        conditionCount = count[0];
         order = orderings.isEmpty() ? null : prepareOrder(context);
         functions = context.functions;
     }
@@ -876,19 +878,24 @@ public final class DocumentSearch extends CustomIndexExpression
         IndexMetadata index = table.indexes.get(targetIndex.getName()).orElseThrow(() -> IndexRestrictions.indexNotFound(targetIndex, table));
         List<String> written = writeAll(prepared, options);
         String sort = order == null ? null : order.write(options, filter.bm25OptionsOfDocuments());
-        ByteBuffer value = expression == null ? SearchWriter.expression(written.isEmpty() ? null : SearchWriter.and(written), sort)
-                                              : join(table, index, expression.bindAndGet(options), written, sort);
-        filter.addCustomIndexExpression(table, index, value);
+        if (expression == null)
+            filter.addCustomIndexExpression(table, index, SearchWriter.expression(written.isEmpty() ? null : SearchWriter.and(written), sort));
+        else
+        {
+            ByteBuffer value = expression.bindAndGet(options);
+            AbstractJsonIndex target = (AbstractJsonIndex) IndexRegistry.obtain(table).getIndex(index);
+            if (!addOpenSearch(filter, table, target, value, written, conditionCount, sort))
+                filter.addCustomIndexExpression(table, index, join(table, target, value, written, sort));
+        }
     }
 
     /**
      * @param value of {@code expr()}
      */
-    private ByteBuffer join(TableMetadata table, IndexMetadata index, @Nullable ByteBuffer value, List<String> written, @Nullable String sort)
+    private ByteBuffer join(TableMetadata table, AbstractJsonIndex target, @Nullable ByteBuffer value, List<String> written, @Nullable String sort)
     {
         checkFalse(value == null, "Invalid null value for custom index expression");
         checkFalse(value == ByteBufferUtil.UNSET_BYTE_BUFFER, "Invalid unset value for custom index expression");
-        AbstractJsonIndex target = (AbstractJsonIndex) IndexRegistry.obtain(table).getIndex(index);
         // refuses what is wrong in it with its own places, before it is a part of another one
         JsonExpression parsed = target.customExpressionFor(table, value);
         checkFalse(parsed.query().sort() != null && sort != null, JsonExpression.TWO_ORDERS);

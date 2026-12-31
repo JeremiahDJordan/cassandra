@@ -158,7 +158,6 @@ public final class QueryExpressionParser
                                                  @Nullable String keyColumn,
                                                  @Nullable IdType keyType) throws InvalidExpressionException
     {
-        check(text);
         return new QueryExpressionParser(maxNumberLength, textPaths, FilterLimits.DEFAULT, columns, keyColumn, keyType).parse(text);
     }
 
@@ -167,7 +166,6 @@ public final class QueryExpressionParser
                                           TextPaths textPaths,
                                           FilterLimits limits) throws InvalidExpressionException
     {
-        check(text);
         return new QueryExpressionParser(maxNumberLength, textPaths, limits, null, null, null).parse(text);
     }
 
@@ -189,8 +187,9 @@ public final class QueryExpressionParser
         return position > value.position() && position < value.limit() && value.get(position) == ':';
     }
 
-    private QueryExpression parse(ByteBuffer text) throws InvalidExpressionException
+    static ObjectValue read(ByteBuffer text, int maxNumberLength) throws InvalidExpressionException
     {
+        check(text);
         ParsedDocument document;
         try
         {
@@ -205,7 +204,12 @@ public final class QueryExpressionParser
         if (document.loneSurrogate() != null)
             throw InvalidExpressionException.at(document.loneSurrogate(), "String with a lone surrogate");
 
-        ObjectValue root = document.root();
+        return document.root();
+    }
+
+    private QueryExpression parse(ByteBuffer text) throws InvalidExpressionException
+    {
+        ObjectValue root = read(text, maxNumberLength);
         // before the other keys, which depend on it
         checkVersion(root.get("v"));
 

@@ -1349,6 +1349,8 @@ public class RowFilter
         private final IndexHints indexHints;
         private final OptimizerOptions optimizerOptions;
         private BM25Options bm25OptionsOfDocuments = BM25Options.NONE;
+        private int documentLimit = Integer.MAX_VALUE;
+        private boolean countsDocuments;
         // the column of the last != and the index whose analyzer it uses, as a NOT IN adds a != per value
         private ColumnMetadata notEqualsColumn;
         private Optional<Index> notEqualsIndex;
@@ -1369,10 +1371,22 @@ public class RowFilter
         /**
          * @param options for the words of a custom expression, which has them in its value, and not for those of a column
          */
-        public Builder withBM25OptionsOfDocuments(BM25Options options)
+        public Builder withDocumentOptions(BM25Options options, int limit, boolean countsDocuments)
         {
+            this.documentLimit = limit;
+            this.countsDocuments = countsDocuments;
             bm25OptionsOfDocuments = options;
             return this;
+        }
+
+        public int documentLimit()
+        {
+            return documentLimit;
+        }
+
+        public boolean countsDocuments()
+        {
+            return countsDocuments;
         }
 
         public BM25Options bm25OptionsOfDocuments()
@@ -1536,7 +1550,8 @@ public class RowFilter
             {
                 // If we're in disjunction mode, we must not pass the current builder to addToRowFilter.
                 // We create a new conjunction sub-builder instead and add all expressions there.
-                var builder = new Builder(needsReconciliation, indexRegistry, indexHints, optimizerOptions);
+                Builder builder = new Builder(needsReconciliation, indexRegistry, indexHints, optimizerOptions)
+                                  .withDocumentOptions(bm25OptionsOfDocuments, documentLimit, countsDocuments);
                 addToRowFilterDelegate.accept(builder);
                 hasCustomExpression |= builder.hasCustomExpression;
 

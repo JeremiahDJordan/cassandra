@@ -560,7 +560,7 @@ public abstract class AbstractJsonIndex implements Index
     private static void validateVector(SortOrder sort, DataLimits limits)
     {
         if (limits.count() > MAX_VECTOR_LIMIT)
-            throw new InvalidRequestException("A sort by $vector needs a LIMIT of at most " + MAX_VECTOR_LIMIT);
+            throw new InvalidRequestException("A vector search needs a LIMIT of at most " + MAX_VECTOR_LIMIT);
         if (sort.candidates() > 0 && sort.candidates() < limits.count())
             throw new InvalidRequestException("The query has a LIMIT of " + limits.count() + " and needs at least as many candidates, not " + sort.candidates());
     }
@@ -685,7 +685,7 @@ public abstract class AbstractJsonIndex implements Index
             if (group == null || !baseCfs.indexManager.isSaiIndexed(expression, filter.indexHints))
             {
                 // that of an ORDER BY was there when the statement was prepared
-                String order = ((JsonExpression) filter.customExpression).isOrdered() ? "A sort by $vector" : "An ORDER BY with ANN OF";
+                String order = ((JsonExpression) filter.customExpression).isOrdered() ? "A vector search" : "An ORDER BY with ANN OF";
                 throw new InvalidRequestException(order + " needs a StorageAttachedIndex on the column " + expression.column().name + " that the query can use");
             }
             return group.queryPlanFor(filter);

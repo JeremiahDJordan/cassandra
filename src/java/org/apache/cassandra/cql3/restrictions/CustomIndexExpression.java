@@ -17,6 +17,7 @@
  */
 package org.apache.cassandra.cql3.restrictions;
 
+import java.nio.ByteBuffer;
 import java.util.List;
 import java.util.Objects;
 
@@ -24,9 +25,15 @@ import org.apache.cassandra.cql3.*;
 import org.apache.cassandra.cql3.functions.Function;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.marshal.AbstractType;
+import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.Index;
+import org.apache.cassandra.index.IndexRegistry;
+import org.apache.cassandra.index.json.AbstractJsonIndex;
+import org.apache.cassandra.index.json.query.OpenSearchParser;
+import org.apache.cassandra.index.json.vector.VectorColumn;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.utils.ByteBufferUtil;
 
 public class CustomIndexExpression implements ExternalRestriction
 {
@@ -78,7 +85,36 @@ public class CustomIndexExpression implements ExternalRestriction
         IndexMetadata index = table.indexes
                                    .get(targetIndex.getName())
                                    .orElseThrow(() -> IndexRestrictions.indexNotFound(targetIndex, table));
-        filter.addCustomIndexExpression(table, index, value.bindAndGet(options));
+        ByteBuffer input = value.bindAndGet(options);
+        Index target = IndexRegistry.obtain(table).getIndex(index);
+        if (!(target instanceof AbstractJsonIndex) || !addOpenSearch(filter, table, (AbstractJsonIndex) target, input, List.of(), 0, null))
+            filter.addCustomIndexExpression(table, index, input);
+    }
+
+    boolean addOpenSearch(RowFilter.Builder filter, TableMetadata table, AbstractJsonIndex target, ByteBuffer input,
+                          List<String> conditions, int count, String order)
+    {
+        if (input == null || input == ByteBufferUtil.UNSET_BYTE_BUFFER)
+            return false;
+        IndexMetadata index = target.getIndexMetadata();
+        OpenSearchParser parser = new OpenSearchParser(target.textPaths(), () -> VectorColumn.target(table, index.options.get(AbstractJsonIndex.VECTOR_COLUMN_OPTION)),
+                                                       filter.documentLimit(), filter.countsDocuments());
+        ByteBuffer translated = parser.translate(input, conditions, count, order, isFilterOfOrdering);
+        if (translated == null)
+            return false;
+        try
+        {
+            filter.addCustomIndexExpression(table, index, translated);
+        }
+        catch (InvalidRequestException e)
+        {
+            String message = e.getMessage();
+            int position = message.indexOf(", at path ");
+            if (position >= 0)
+                message = message.substring(0, position);
+            throw new InvalidRequestException("Can't search with the index " + index.name + ". " + (message.contains("$") ? "Invalid query or sort" : message));
+        }
+        return true;
     }
 
     @Override

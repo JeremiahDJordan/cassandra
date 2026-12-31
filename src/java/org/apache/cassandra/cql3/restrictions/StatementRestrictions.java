@@ -1575,6 +1575,17 @@ public class StatementRestrictions
                                   SelectOptions selectOptions,
                                   boolean guardFilters)
     {
+        return getRowFilter(indexRegistry, options, clientState, selectOptions, guardFilters, Integer.MAX_VALUE, false);
+    }
+
+    public RowFilter getRowFilter(IndexRegistry indexRegistry,
+                                  QueryOptions options,
+                                  ClientState clientState,
+                                  SelectOptions selectOptions,
+                                  boolean guardFilters,
+                                  int limit,
+                                  boolean countsDocuments)
+    {
         DocumentSearch documents = documentSearch();
         boolean areWordsInDocuments = documents != null && documents.isRanked();
         if (selectOptions.hasProperty(SelectOptions.BM25_OPTIONS) && !areWordsInDocuments && !hasBm25Ordering())
@@ -1604,7 +1615,7 @@ public class StatementRestrictions
         optionsOfColumns.validateForColumns(hasMultiColumnBm25Ordering());
         OptimizerOptions optimizerOptions = selectOptions.parseOptimizerOptions();
 
-        RowFilter.Builder filterBuilder = new RowFilter.Builder(needsReconciliation, indexRegistry, indexHints, optimizerOptions).withBM25OptionsOfDocuments(bm25Options);
+        RowFilter.Builder filterBuilder = new RowFilter.Builder(needsReconciliation, indexRegistry, indexHints, optimizerOptions).withDocumentOptions(bm25Options, limit, countsDocuments);
         return filterBuilder.buildFromRestrictions(this, table, options, clientState, annOptions, guardFilters)
                             .withBM25Options(optionsOfColumns)
                             .withReplicaFilteringStrictness(table.keyspace, options.getConsistency());

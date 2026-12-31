@@ -1082,6 +1082,23 @@ New features
       ORDER BY a clustering column orders the rows of expr(...), too. In an OR or a NOT all conditions have to be on the
       documents of one column. If several JSON indexes on the column would find
       different words, the query has to name one of them in included_indexes.
+    - expr(...) on a JSON index also takes a search in OpenSearch's language, as in SELECT id FROM books WHERE
+      expr(books_by_doc, '{"query": {"bool": {"filter": [{"term": {"tags": "walk"}}, {"range": {"price": {"lt": 20}}}]}},
+      "sort": [{"price": "asc"}]}') LIMIT 10. "query" can have bool, match, match_phrase, match_bool_prefix, multi_match,
+      term, terms, range, exists, ids, prefix, wildcard, regexp, fuzzy, geo_distance, geo_bounding_box, geo_polygon, knn,
+      match_all and match_none. What isn't supported is refused with its place in the query. LIMIT, OFFSET, FACET and the
+      choice of columns stay in CQL, in place of size, from, aggs and _source.
+      The paths in text_paths are analyzed text, and title.keyword is the whole value of such a path. Strings at other
+      paths are keywords. A search has the score of one match, multi_match or term on a text path. To use others beside it,
+      put them into "filter". To use several without a rank, put all of them there or add a sort. Other clauses have no
+      score, so without such a text clause or a sort the rows are in no order of relevance. knn searches the vector column
+      of the table, and its k can't be smaller than LIMIT.
+      Some answers differ from OpenSearch's. Values aren't converted, so "20" doesn't find the number 20, and a date
+      that is stored as a string is compared as a string. 0.0 and -0.0 are equal. A path goes through arrays of
+      objects only for words, and never through arrays in arrays. [lon, lat] in a document isn't a point. A phrase needs a slop of 256 to go from one
+      string of an array to the next, not 100. An array has no value in a sort, only the first 256 bytes of a string
+      count in one, and ties are in the order of tokens and keys. max_expansions doesn't limit count(*), nor a search
+      that finds few rows.
     - SELECT count(*) with an order by the score of a text counts the documents that the search finds, whatever LIMIT is.
       The same goes for min, max and the other aggregates that don't depend on the order. A count with typing errors or
       starts of words can be larger than the number of rows, as it isn't cut off by "maxExpansions".

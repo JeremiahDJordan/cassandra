@@ -49,8 +49,10 @@ public class JsonIndexMaskedColumnsTest extends JsonCQLTester
     private static final String MASK = "****";
     private static final String DOC = "{\"n\": 1, \"title\": \"red\"}";
     private static final String[] WITHOUT_ID = { "{\"filter\": {\"n\": 1}}", "{\"sort\": {\"n\": 1}}", "{\"sort\": {\"title\": \"red\"}}", "{}",
+                                                  "{\"query\": {\"match\": {\"title\": \"red\"}}}",
                                                   "{\"filter\": {\"$or\": [{\"n\": 1}, {\"a\": {\"$geoWithin\": {\"circle\": {\"center\": {\"lat\": 1, \"lon\": 2}, \"radius\": 3}}}}]}}" };
     private static final String[] WITH_ID = { "{\"filter\": {\"_id\": \"k\"}}", "{\"filter\": {\"$or\": [{\"n\": 5}, {\"_id\": {\"$gte\": \"a\"}}]}, \"sort\": {\"n\": 1}}",
+                                               "{\"query\": {\"ids\": {\"values\": [\"k\"]}}}",
                                                "{\"filter\": {\"$not\": {\"_id\": \"b\"}}, \"sort\": {\"title\": \"red\"}}" };
 
     private String index;
@@ -169,6 +171,7 @@ public class JsonIndexMaskedColumnsTest extends JsonCQLTester
         assertRefusedToUser(refused, query);
         String ofStatement = "SELECT id FROM %s WHERE expr(" + index + ", '{}') ORDER BY embedding ANN OF [1, 2] LIMIT 5";
         assertRefusedToUser(refused, ofStatement);
+        assertRefusedToUser(refused, "SELECT id FROM %s WHERE expr(" + index + ", '{\"query\":{\"knn\":{\"embedding\":{\"vector\":[1,2],\"k\":5}}}}') LIMIT 5");
         assertAllowed("k", DOC, WITHOUT_ID);
         assertAllowed("k", DOC, WITH_ID);
 

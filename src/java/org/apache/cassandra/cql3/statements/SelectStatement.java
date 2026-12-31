@@ -1009,10 +1009,12 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
         // The filters of a query with facets are guarded together with the conditions of the facets. A read of facets does
         // that when it binds them. The read of their rows does it here, as it is the first of the two.
         boolean guardFilters = facets == null && facetCounts == null;
-        RowFilter restrictionsFilter = restrictions.getRowFilter(indexRegistry, options, state, boundOptions, guardFilters);
+        boolean countsDocuments = aggregationSpec == AggregationSpecification.AGGREGATE_EVERYTHING && selection.ignoresOrder();
+        int limit = userOffset == NO_OFFSET ? userLimit : IntMath.saturatedAdd(userLimit, userOffset);
+        RowFilter restrictionsFilter = restrictions.getRowFilter(indexRegistry, options, state, boundOptions, guardFilters, limit, countsDocuments);
         if ((facetStatement != null || facets != null) && restrictionsFilter.customExpression != null)
             restrictionsFilter.customExpression.validateForFacets();
-        if (facets != null || aggregationSpec == AggregationSpecification.AGGREGATE_EVERYTHING && selection.ignoresOrder() && isOrderedByValues(restrictionsFilter))
+        if (facets != null || countsDocuments && isOrderedByValues(restrictionsFilter))
             restrictionsFilter = restrictionsFilter.withoutOrder();
         if (facets == null && facetCounts != null)
         {
@@ -2303,7 +2305,8 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
 
     public RowFilter getRowFilter(QueryOptions options, ClientState state, IndexRegistry indexRegistry) throws InvalidRequestException
     {
-        RowFilter filter = restrictions.getRowFilter(indexRegistry, options, state, selectOptions.bind(options));
+        boolean countsDocuments = getAggregationSpec(options) == AggregationSpecification.AGGREGATE_EVERYTHING && selection.ignoresOrder();
+        RowFilter filter = restrictions.getRowFilter(indexRegistry, options, state, selectOptions.bind(options), true, getLimit(options), countsDocuments);
         guardIntersectFiltering(filter, state);
         return SystemKeyspacesFiltering.filter(filter, table, state);
     }
