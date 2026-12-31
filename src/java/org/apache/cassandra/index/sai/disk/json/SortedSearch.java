@@ -41,6 +41,7 @@ import org.apache.cassandra.index.json.text.SearchSteps;
 import org.apache.cassandra.index.sai.disk.PostingList;
 import org.apache.cassandra.index.sai.postings.IntArrayPostingList;
 import org.apache.cassandra.io.util.FileUtils;
+import org.apache.cassandra.io.util.PageAware;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.lucene.util.LSBRadixSorter;
 import org.apache.lucene.util.LongHeap;
@@ -233,6 +234,8 @@ public final class SortedSearch
     private static final int STEP_GROWTH = 4;
     private static final int MAX_TIMES_EXPECTED = 8;
     private static final int MIN_TIMES_EXPECTED = 2;
+    /** A walk that is off course has found at most one of so many hits that it should have. */
+    private static final int OFF_COURSE = 4;
     /** Maximum rows scanned when checking for documents that lack the path. */
     @VisibleForTesting
     public static volatile long maxRowsWithUnknownPath = 200_000;
@@ -591,6 +594,28 @@ public final class SortedSearch
         return tested >= budgetOfWalk;
     }
 
+    /**
+     * The rows of a list can come late in the order. The walk ends then when it has found far fewer than expected, and to collect costs less than what the walk may still do.
+     */
+    private boolean isOffCourse()
+    {
+        // else there is no other way to the rows
+        if (way != Way.CHOOSE || !isFiltered || testsOfWalk >= 0 || limit * (double) tested / testsOfAll < OFF_COURSE * Math.max(1, hits.size()))
+            return false;
+        double left = Math.min(budgetOfWalk - tested, (limit - hits.size()) * (double) tested / Math.max(1, hits.size()));
+        for (Searched segment : searched)
+        {
+            for (SegmentMatches match : segment.matches)
+            {
+                // the others are collected in another way, or from more than their own rows
+                if (!match.isRuns() && !match.condition().hasOnlyKeys())
+                    return false;
+            }
+            left -= segment.costByPages();
+        }
+        return left > 0;
+    }
+
     private boolean walkMissing() throws IOException
     {
         return needsPath && missing == null || walkGroup(searched, null, startsAtMissing());
@@ -665,6 +690,11 @@ public final class SortedSearch
                 {
                     last = finishBatch(walked);
                     size = 0;
+                    if (hits.size() < limit && isOffCourse())
+                    {
+                        goOnAfter(last);
+                        return false;
+                    }
                     batch = 2 * hits.size() < limit && batch < maxTestsAtOnce ? Math.min(maxTestsAtOnce, 2 * batch) : Math.max(Math.min(limit, batch), batch / 2);
                 }
             }
@@ -2280,6 +2310,22 @@ public final class SortedSearch
                 return cost + (double) collectable / DENSE_READS_PER_TEST;
             // few are read from places far apart, as on the walk
             return cost + (isAsking() ? collectable : (double) collectable / COLLECTED_PER_TEST);
+        }
+
+        /**
+         * @return the price of the collection when each page of the lists and of the ranks is read once
+         */
+        private double costByPages()
+        {
+            double pages = Math.min(collectable, pages(reader.rowCount()));
+            for (SegmentMatches match : matches)
+                pages += match.condition().lookups() + pages(match.rowsOfLists());
+            return pages + (double) collectable / COLLECTED_PER_TEST;
+        }
+
+        private double pages(long rows)
+        {
+            return Math.ceil((double) rows * PackedNumbers.bits(reader.rowCount()) / (PageAware.PAGE_SIZE * Byte.SIZE));
         }
 
         private void closeConditions()

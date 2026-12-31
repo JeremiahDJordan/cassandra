@@ -859,6 +859,19 @@ public final class SegmentCondition
     }
 
     /**
+     * @return whether the rows are those of some keys, or in some of such lists, or in all of them
+     */
+    boolean hasOnlyKeys()
+    {
+        for (SegmentCondition member : members)
+        {
+            if (!member.hasOnlyKeys())
+                return false;
+        }
+        return kind == Kind.ANY_OF || kind == Kind.EXISTS || kind == Kind.UNION || kind == Kind.INTERSECTION;
+    }
+
+    /**
      * The strings of the path that begin with the {@link #prefix} of a pattern, whatever the elements of an array are.
      */
     SegmentCondition rangeOfStrings()

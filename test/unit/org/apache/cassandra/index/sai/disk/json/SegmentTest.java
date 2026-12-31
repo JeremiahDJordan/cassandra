@@ -2205,6 +2205,132 @@ public class SegmentTest
     }
 
     /**
+     * The walk ends when it has found nothing in more tests than the page should need, and goes on when it finds as many rows as expected.
+     */
+    @Test
+    public void testSortedPageOfAListWithTheLastValues() throws Exception
+    {
+        String[] documents = new String[100_000];
+        int[] values = new int[documents.length];
+        for (int row = 0; row < documents.length; row++)
+        {
+            values[row] = row * 7919 % documents.length;
+            documents[row] = "{\"a\":" + values[row] + ",\"group\":" + values[row] / 1000 + ",\"spread\":" + values[row] % 100 + '}';
+        }
+        try (SegmentReader segment = open(new SegmentFiles(write(1024, documents))))
+        {
+            List<SortedSearch.Input> inputs = List.of(new SortedSearch.Input(segment, rows(documents.length), 0));
+            SortedSearch last = new SortedSearch(inputs, "a", false, List.of(SegmentCondition.anyOf("group", number(99))), null, 5);
+            assertThat(last.search()).extracting(hit -> values[hit.row]).containsExactly(99_000, 99_001, 99_002, 99_003, 99_004);
+            assertThat(last.collected()).isEqualTo(1000);
+            assertThat(last.tested()).isPositive().isLessThan(700);
+
+            SortedSearch spread = new SortedSearch(inputs, "a", false, List.of(SegmentCondition.anyOf("spread", number(99))), null, 5);
+            assertThat(spread.search()).extracting(hit -> values[hit.row]).containsExactly(99, 199, 299, 399, 499);
+            // in memory it costs less to collect them at once
+            if (isCached)
+                assertThat(spread.collected()).isZero();
+        }
+    }
+
+    /**
+     * The first match comes later than expected, but the walk is allowed fewer tests than it costs to collect the rows.
+     */
+    @Test
+    public void testSortedPageJustBehindAGap() throws Exception
+    {
+        String[] documents = new String[100_000];
+        int[] values = new int[documents.length];
+        for (int row = 0; row < documents.length; row++)
+        {
+            values[row] = row * 7919 % documents.length;
+            documents[row] = "{\"a\":" + values[row] + ",\"group\":" + values[row] / 500 % 10 + '}';
+        }
+        try (SegmentReader segment = open(new SegmentFiles(write(1024, documents))))
+        {
+            List<SortedSearch.Input> inputs = List.of(new SortedSearch.Input(segment, rows(documents.length), 0));
+            SortedSearch search = new SortedSearch(inputs, "a", false, List.of(SegmentCondition.anyOf("group", number(1))), null, 32);
+            assertThat(search.search()).extracting(hit -> values[hit.row]).isEqualTo(IntStream.range(500, 532).boxed().collect(Collectors.toList()));
+            assertThat(search.collected()).isZero();
+        }
+    }
+
+    /**
+     * The first rows of the range were replaced. To collect all rows of the range would cost much more than to go on.
+     */
+    @Test
+    public void testSortedPageOfARangeBehindReplacedRows() throws Exception
+    {
+        String[] documents = IntStream.range(0, 40_000).mapToObj(row -> "{\"a\":" + row + '}').toArray(String[]::new);
+        try (SegmentReader segment = open(new SegmentFiles(write(1024, documents))))
+        {
+            List<SortedSearch.Input> inputs = List.of(new SortedSearch.Input(segment, rowsFrom(300, rows(documents.length)), 0));
+            SortedSearch search = new SortedSearch(inputs, "a", false, List.of(SegmentCondition.range("a", null, false, number(20_000), false)), null, 50);
+            assertThat(rowsOf(search.search())).isEqualTo(IntStream.range(300, 350).boxed().collect(Collectors.toList()));
+            assertThat(search.collected()).isZero();
+        }
+    }
+
+    /**
+     * All rows have the same first value, and the first ones by the second path were replaced. Without the walk on that path all rows are gone through.
+     */
+    @Test
+    public void testSecondPathBehindReplacedRows() throws Exception
+    {
+        String[] documents = IntStream.range(0, 40_000).mapToObj(row -> "{\"group\":1,\"a\":" + row + '}').toArray(String[]::new);
+        try (SegmentReader segment = open(new SegmentFiles(write(1024, documents))))
+        {
+            List<SortedSearch.Input> inputs = List.of(new SortedSearch.Input(segment, rowsFrom(2000, rows(documents.length)), 0));
+            long[] steps = { 0 };
+            SearchLimit work = count -> steps[0] += count;
+            SortedFields fields = new SortedFields(JsonTableModel.byFields("\"group\": 1, \"a\": 1"), (input, row) -> null, work);
+            SortedSearch search = new SortedSearch(inputs, "group", false, List.of(), null, 10, work);
+            assertThat(rowsOf(search.search(fields))).isEqualTo(IntStream.range(2000, 2010).boxed().collect(Collectors.toList()));
+            fields.finish();
+            assertThat(steps[0]).isLessThan((long) documents.length * SearchSteps.ENTRY_OF_SEVERAL);
+        }
+    }
+
+    /**
+     * @return those of the rows from this one on, as the others were replaced
+     */
+    private static TableRows rowsFrom(int first, TableRows rows)
+    {
+        return new TableRows()
+        {
+            @Override
+            public long token(int row) throws IOException
+            {
+                return rows.token(row);
+            }
+
+            @Override
+            public ByteBuffer key(int row) throws IOException
+            {
+                return rows.key(row);
+            }
+
+            @Override
+            public int firstRowAfter(long token, ByteBuffer key) throws IOException
+            {
+                return rows.firstRowAfter(token, key);
+            }
+
+            @Override
+            public int withoutDead(int[] all, int size)
+            {
+                int left = 0;
+                for (int i = 0; i < size; i++)
+                {
+                    if (all[i] >= first)
+                        all[left++] = all[i];
+                }
+                return left;
+            }
+        };
+    }
+
+    /**
      * All rows have the same value. Of the 32 rows the walk can test, the first 20 give no matches and the last 12 give the whole page.
      */
     @Test

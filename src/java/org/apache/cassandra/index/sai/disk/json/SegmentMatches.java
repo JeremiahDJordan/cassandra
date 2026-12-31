@@ -450,6 +450,19 @@ final class SegmentMatches implements Closeable
     }
 
     /**
+     * @return how many rows the lists have together that give the matches
+     */
+    long rowsOfLists()
+    {
+        if (members.isEmpty())
+            return Math.max(count, entries);
+        long rows = 0;
+        for (SegmentMatches member : members)
+            rows += member.rowsOfLists();
+        return rows;
+    }
+
+    /**
      * @return how many of the rows are in the runs that are searched, as if they were spread evenly
      */
     double countInRuns()
