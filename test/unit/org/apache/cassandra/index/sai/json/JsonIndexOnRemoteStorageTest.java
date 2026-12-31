@@ -19,8 +19,10 @@ import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
@@ -38,9 +40,11 @@ import org.apache.cassandra.db.DataRange;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.index.sai.disk.json.RowKeysReader;
 import org.apache.cassandra.index.sai.disk.json.SegmentReader;
+import org.apache.cassandra.index.sai.disk.v10.V10RebuffererPageSource;
 import org.apache.cassandra.index.sai.utils.AbortedOperationException;
 import org.apache.cassandra.io.filesystem.NetworkFileSystem;
 import org.apache.cassandra.io.filesystem.StorageReads;
+import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.storage.NetworkStorageProvider;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileHandle;
@@ -334,6 +338,46 @@ public class JsonIndexOnRemoteStorageTest
             {
                 storage.setReadTime(NetworkFileSystem.Layer.SLOW, 0, TimeUnit.MILLISECONDS);
             }
+        }
+
+        /**
+         * A merge reads its files from their start to their end, in large parts that don't go into the chunk cache.
+         */
+        @Test
+        public void testReadsOfMerge() throws Exception
+        {
+            createTable("CREATE TABLE %s (id text PRIMARY KEY, doc text)");
+            disableCompaction();
+            String index = createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + indexClass() + "' WITH OPTIONS = {'text_paths': 'title'}");
+            for (int i = 0; i < 20_000; i++)
+            {
+                execute("INSERT INTO %s (id, doc) VALUES (?, ?)", "the key of document " + i, "{\"n\": " + i + ", \"title\": \"red shoe" + i + "\"}");
+                if (i % 10_000 == 9999)
+                    flush();
+            }
+            Map<String, Long> expected = new HashMap<>();
+            long bytesOfKeys = 0;
+            for (SSTableReader sstable : getCurrentColumnFamilyStore().getLiveSSTables())
+            {
+                for (File file : sstable.descriptor.directory.tryList())
+                {
+                    String kind = NetworkFileSystem.kindOf(file.name());
+                    if (!file.name().startsWith(sstable.descriptor.filenamePart()) || kind == null || !kind.startsWith("SAI "))
+                        continue;
+                    expected.merge(kind, 1 + file.length() / V10RebuffererPageSource.SCAN_BUFFER_BYTES, Long::sum);
+                    bytesOfKeys += kind.equals("SAI Keys.db") ? file.length() : 0;
+                }
+            }
+            StorageReads.Recording merge = NetworkStorageProvider.readsOf(() -> {
+                compact();
+                return null;
+            });
+            Map<String, Integer> reads = merge.countBy(read -> read.kind);
+            for (String kind : List.of("SAI Keys.db", "SAI RowKeys.db"))
+                assertThat(reads.get(kind)).as("%s, %s", kind, expected).isBetween(1, expected.get(kind).intValue());
+            assertThat(merge.loadedBytes()).isLessThan(bytesOfKeys / 2);
+            assertThat(executeLocalSearch("SELECT id FROM %s WHERE expr(" + index + ", '{\"filter\": {\"n\": 19999}}')")).hasSize(1);
+            assertThat(executeLocalSearch("SELECT id FROM %s WHERE expr(" + index + ", '{\"filter\": {\"title\": {\"$match\": \"shoe7\"}}}')")).hasSize(1);
         }
 
         /**

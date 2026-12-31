@@ -24,6 +24,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import javax.annotation.Nullable;
 
 import org.apache.cassandra.index.sai.disk.v1.trie.TrieTermsDictionaryReader;
+import org.apache.cassandra.index.sai.disk.v10.V10RebuffererPageSource;
 import org.apache.cassandra.io.sstable.CorruptSSTableException;
 import org.apache.cassandra.io.util.FileHandle;
 import org.apache.cassandra.io.util.FileUtils;
@@ -46,6 +47,7 @@ public final class RowKeysReader implements Closeable
     private final SegmentFiles files;
     private final SegmentHead head;
     private final FileHandle file;
+    private final boolean isForMerge;
     /** Has the directory of the pages and the optional trie. */
     private final FileHandle meta;
     private final long directory;
@@ -73,6 +75,7 @@ public final class RowKeysReader implements Closeable
             || (head.rowKeys.root >= 0) != (ofTrie != null))
             throw new CorruptSSTableException(new IOException("The segment doesn't have the keys of its rows"), segment.meta().file());
         files = segment.files();
+        isForMerge = false;
         this.head = head;
         rows = head.rowKeys;
         pages = rows.pages;
@@ -98,6 +101,7 @@ public final class RowKeysReader implements Closeable
     private RowKeysReader(RowKeysReader other)
     {
         files = other.files;
+        isForMerge = true;
         head = other.head;
         damage = other.damage;
         FileHandle metaCopy = other.meta.sharedCopy();
@@ -222,9 +226,14 @@ public final class RowKeysReader implements Closeable
         FileUtils.closeQuietly(file, meta);
     }
 
-    private static LoadedPages pages(FileHandle file)
+    private Rebufferer rebuffererOfRows()
     {
-        LoadedPages pages = new LoadedPages(file);
+        return isForMerge ? file.instantiateScanRebufferer(V10RebuffererPageSource.SCAN_BUFFER_BYTES) : file.instantiateRebufferer(null, ReadPattern.RANDOM);
+    }
+
+    private static LoadedPages pages(FileHandle file, Rebufferer rebufferer)
+    {
+        LoadedPages pages = new LoadedPages(file, rebufferer);
         pages.setWaiting(true);
         return pages;
     }
@@ -235,8 +244,8 @@ public final class RowKeysReader implements Closeable
     public final class Cursor implements KeyedRows, TableRows
     {
         /** {@code null} when this is closed. */
-        private LoadedPages input = pages(file);
-        private final LoadedPages inputOfEntries = pages(meta);
+        private LoadedPages input = pages(file, rebuffererOfRows());
+        private final LoadedPages inputOfEntries = pages(meta, meta.instantiateRebufferer(null, ReadPattern.RANDOM));
         private final PagesOfRowKeys entries = new PagesOfRowKeys(inputOfEntries.createReader(), directory, pages);
         private boolean isWaiting = true;
         private final RowKeysPage page = new RowKeysPage(rows.maxPageBytes, rows.hasClusterings);
@@ -750,7 +759,7 @@ public final class RowKeysReader implements Closeable
     public final class Partitions implements Closeable
     {
         /** {@code null} when this is closed. */
-        private Rebufferer input = file.instantiateRebufferer(null, ReadPattern.RANDOM);
+        private Rebufferer input = file.instantiateScanRebufferer(V10RebuffererPageSource.SCAN_BUFFER_BYTES);
         private final RowKeysPage page = new RowKeysPage(rows.maxPageBytes, rows.hasClusterings);
         private long placeOfPage;
         private int partition = -1;
