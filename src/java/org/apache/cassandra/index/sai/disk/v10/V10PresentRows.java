@@ -28,6 +28,7 @@ import org.apache.cassandra.index.sai.disk.format.IndexComponents;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.v1.SegmentMetadata;
 import org.apache.cassandra.index.sai.disk.v10.dict.V10PageCursor;
+import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.io.util.FileHandle;
 import org.apache.cassandra.io.util.PageChecksums;
 
@@ -80,7 +81,8 @@ public final class V10PresentRows implements Closeable
     public static boolean supports(IndexComponents.ForWrite components)
     {
         return components.version() == Version.JA && components.context().getDefinition().isRegular()
-               && !components.context().isVector() && !components.context().isNonFrozenCollection();
+               && !components.context().isVector() && !components.context().isNonFrozenCollection()
+               && !TypeUtil.isGeo(components.context().getValidator());
     }
 
     public static void discard(SegmentMetadata.ComponentMetadataMap components)

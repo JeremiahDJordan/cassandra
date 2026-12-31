@@ -2819,6 +2819,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
             case RANGE:
             case PREFIX:
             case AUTOMATON:
+            case GEO:
                 if (optimizerOptions.useTermStatistics() && hasTermsHistograms(predicate.context, scope))
                     return estimateMatchingRowCountUsingHistograms(predicate, scope);
                 if (isPrefixlessAutomaton(predicate))
@@ -3266,7 +3267,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     @Override
     public OrderedSSTables v10FilteredOrderSSTables(Orderer ordering)
     {
-        if (ordering.isANN() || ordering.isBM25())
+        if (ordering.isANN() || ordering.isBM25() || ordering.isGeo())
             return OrderedSSTables.NONE;
         if (ordering == orderer && cachedV10OrderSSTables != null)
             return cachedV10OrderSSTables;

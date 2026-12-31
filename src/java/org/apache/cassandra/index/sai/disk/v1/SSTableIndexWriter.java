@@ -364,6 +364,10 @@ public class SSTableIndexWriter implements PerIndexWriter
             return;
         }
 
+        // a segment starts at the first place on the earth, as its row ids are counted from there
+        if (term.remaining() == 0 && TypeUtil.isGeo(type))
+            return;
+
         if (currentBuilder == null)
         {
             currentBuilder = newSegmentBuilder(sstableRowId);
@@ -649,7 +653,7 @@ public class SSTableIndexWriter implements PerIndexWriter
     }
 
     /**
-     * The version of the components written must support vector indexes. The per-index components are written at the
+     * The version of the components written must support vector and geo indexes. The per-index components are written at the
      * version of the sstable's per-sstable components. Checked before anything is built.
      */
     private void checkVersionSupport()

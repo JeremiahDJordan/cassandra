@@ -355,7 +355,8 @@ public class MemtableIndexWriter implements PerIndexWriter
                     writer.setPresentRows(presentRows);
                     indexMetas = writer.writeAll(metadataBuilder.intercept(terms));
                     numPostings = writer.getPointCount();
-                    numRows = numPostings;
+                    // a line or polygon has several terms
+                    numRows = TypeUtil.isLineOrPolygon(termComparator) ? countRows() : numPostings;
                     totalTermCount = numPostings;
                 }
             }

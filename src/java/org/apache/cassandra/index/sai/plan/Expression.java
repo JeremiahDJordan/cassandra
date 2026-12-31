@@ -52,6 +52,7 @@ import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.analyzer.AbstractAnalyzer;
 import org.apache.cassandra.index.sai.analyzer.PhraseQuery;
 import org.apache.cassandra.index.sai.disk.format.Version;
+import org.apache.cassandra.index.sai.geo.GeoPredicate;
 import org.apache.cassandra.index.sai.utils.AutomatonQueries;
 import org.apache.cassandra.index.sai.utils.GeoUtil;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
@@ -78,7 +79,7 @@ public class Expression
         EQ, MATCH, NOT_MATCH, IS_NULL, IS_NOT_NULL, PREFIX, NOT_EQ, RANGE,
         CONTAINS_KEY, CONTAINS_VALUE,
         NOT_CONTAINS_VALUE, NOT_CONTAINS_KEY,
-        IN, ORDER_BY, BOUNDED_ANN, AUTOMATON;
+        IN, ORDER_BY, BOUNDED_ANN, AUTOMATON, GEO;
 
         public static Op valueOf(Operator operator)
         {
@@ -125,6 +126,7 @@ public class Expression
                 case ANALYZER_MATCHES:
                     return MATCH;
                 case NOT_ANALYZER_MATCHES:
+                case NOT_GEO:
                     return NOT_MATCH;
                 case IS_NULL:
                     return IS_NULL;
@@ -138,10 +140,14 @@ public class Expression
                 case BM25:
                 case ORDER_BY_ASC:
                 case ORDER_BY_DESC:
+                case GEO_ORDER:
                     return ORDER_BY;
 
                 case BOUNDED_ANN:
                     return BOUNDED_ANN;
+
+                case GEO:
+                    return GEO;
 
                 default:
                     return null;
@@ -292,7 +298,17 @@ public class Expression
     }
 
     /**
-     * Whether the index finds exactly the rows that this {@link Op#NOT_MATCH} negates.
+     * For {@link Op#GEO} expressions, returns the condition on the place.
+     */
+    public GeoPredicate getGeoPredicate()
+    {
+        assert operation == Op.GEO : "Geo predicate requested for operation " + operation;
+        return ((RowFilter.GeoExpression) unindexed).predicate();
+    }
+
+    /**
+     * Whether the index finds exactly the rows that this {@link Op#NOT_MATCH} negates. It finds more places than those
+     * that a function of a place matches.
      */
     public boolean canSubtractMatches()
     {
@@ -495,6 +511,7 @@ public class Expression
             case BM25:
             case ORDER_BY_ASC:
             case ORDER_BY_DESC:
+            case GEO_ORDER:
                 // If we alread have an operation on the column, we don't need to set the ORDER_BY op because
                 // it is only used to force validation on a column, and the presence of another operation will do that.
                 if (operation == null)
@@ -999,6 +1016,9 @@ public class Expression
         if (negatedPattern != null)
             return String.format("Expression{name: %s, op: %s, pattern: %s}",
                                  context.getColumnName(), operation, negatedPattern.toString(redact));
+
+        if (unindexed instanceof RowFilter.GeoExpression)
+            return String.format("Expression{%s}", unindexed.toCQLString(redact ? Redaction.REDACT : Redaction.NONE));
 
         return String.format("Expression{name: %s, op: %s, lower: (%s, %s), upper: (%s, %s), exclusions: %s%s%s}",
                              context.getColumnName(),
