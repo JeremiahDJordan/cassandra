@@ -280,7 +280,7 @@ public class EndpointStateTest
         // Apache Cassandra 4.0 knows 29 states and 4.1 30
         assertEquals(Set.of(ApplicationState.HOST_ID, ApplicationState.X8), receivedStates(state, MessagingService.VERSION_40));
 
-        for (int version : new int[]{ MessagingService.VERSION_50, MessagingService.VERSION_DS_20, MessagingService.VERSION_DS_22 })
+        for (int version : new int[]{ MessagingService.VERSION_50, MessagingService.VERSION_DS_20, MessagingService.VERSION_DS_22, MessagingService.VERSION_DS_23 })
             assertEquals(states.keySet(), receivedStates(state, version));
     }
 
