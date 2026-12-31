@@ -1246,6 +1246,16 @@ Sorted searches are also recorded in the slow query log.
 | Tracks search limits, slot rejections, divided-row refusals, prefetched rows, and capped prefix or fuzzy expansions.
 |===
 
+=== Building an index on existing data
+
+Creating an index on a table that already has data builds the index for several SSTables at the same time.
+`concurrent_index_builders` in `cassandra.yaml` sets how many builds run at once on a node. It is `2` by default and applies to all indexes of the node.
+The build of one index is also split into at most `concurrent_compactors` parts, so more builders only help with at least as many compactors, and with several SSTables in the table.
+More builders take processor time and memory from reads and writes until the build has finished.
+
+The attribute `ConcurrentIndexBuilders` of the `StorageService` MBean changes the number while the node runs, until its next restart.
+A higher number starts waiting builds at once. With a lower number the running builds finish first.
+
 === Files, streaming, rebuilds, and downgrade
 
 JSON index files are SSTable components.
