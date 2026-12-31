@@ -21,6 +21,8 @@ package org.apache.cassandra.distributed.test.accord;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -72,6 +74,7 @@ public class AccordReplicaExecutionTest extends AccordTestBase
     {
         AccordReplicaExecutionTest.replicaExecuteReads = replicaExecuteReads;
         AccordTestBase.setupCluster(builder -> builder.withConfig(config -> config.set("accord.replica_execution", replicaExecuteReads ? "ALL" : "BLIND_WRITE")
+                                                                                     .set("write_request_timeout", "10s")
                                                                                      .set("accord.send_stable", "TO_ALL_REPLICA_EXECUTABLE_ELSE_FOR_READS")
                                                                                      .set("accord.alpha_compatibility_serialize_write_keys", Boolean.toString(serializeWriteKeys))), 3);
         SHARED_CLUSTER.schemaChange("CREATE KEYSPACE IF NOT EXISTS " + RF1_KEYSPACE + " WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}");
@@ -96,9 +99,9 @@ public class AccordReplicaExecutionTest extends AccordTestBase
     }
 
     /**
-     * @return the number of failures, if tolerated
+     * @return an error describing the failed requests, or null if none failed
      */
-    private static int executeConcurrently(String description, IntFunction<String> query, boolean tolerateFailures)
+    private static AssertionError executeConcurrently(String description, IntFunction<String> query)
     {
         ExecutorService executor = Executors.newFixedThreadPool(CONCURRENCY);
         List<Throwable> failures = new ArrayList<>();
@@ -120,15 +123,18 @@ public class AccordReplicaExecutionTest extends AccordTestBase
         {
             executor.shutdownNow();
         }
-        if (!failures.isEmpty())
-        {
-            AssertionError error = new AssertionError(failures.size() + " of " + TXNS + ' ' + description + " failed");
-            failures.forEach(error::addSuppressed);
-            if (!tolerateFailures)
-                throw error;
-            logger.warn("Tolerating failures", error);
-        }
-        return failures.size();
+        if (failures.isEmpty())
+            return null;
+
+        Map<String, List<Throwable>> byClass = new TreeMap<>();
+        for (Throwable failure : failures)
+            byClass.computeIfAbsent(failure.getClass().getName(), ignore -> new ArrayList<>()).add(failure);
+        StringBuilder message = new StringBuilder().append(failures.size()).append(" of ").append(TXNS).append(' ').append(description).append(" failed:");
+        byClass.forEach((name, group) -> message.append(' ').append(group.size()).append(" x ").append(name)
+                                                .append(" (first: ").append(group.get(0).getMessage()).append(')'));
+        AssertionError error = new AssertionError(message.toString());
+        failures.forEach(error::addSuppressed);
+        return error;
     }
 
     private static void awaitReplicas(String keyspace, String table, int key, IntPredicate isExpected, String expected) throws InterruptedException
@@ -169,7 +175,9 @@ public class AccordReplicaExecutionTest extends AccordTestBase
     {
         String table = createTable(keyspace);
         long localExecutions = localExecutions();
-        executeConcurrently("blind writes", txn -> format("INSERT INTO %s.%s (k, v) VALUES (%d, %d)", keyspace, table, txn, txn), false);
+        AssertionError failure = executeConcurrently("blind writes", txn -> format("INSERT INTO %s.%s (k, v) VALUES (%d, %d)", keyspace, table, txn, txn));
+        if (failure != null)
+            throw failure;
         localExecutions = localExecutions() - localExecutions;
         logger.info("{} local executions for {} blind writes", localExecutions, TXNS);
 
@@ -196,14 +204,29 @@ public class AccordReplicaExecutionTest extends AccordTestBase
 
         long localExecutions = localExecutions();
         String increment = format("BEGIN TRANSACTION\n  UPDATE %s.%s SET v += 1 WHERE k = 0;\nCOMMIT TRANSACTION", keyspace, table);
-        int failures = executeConcurrently("read-modify-writes", txn -> increment, replicaExecuteReads);
+        AssertionError failure = executeConcurrently("read-modify-writes", txn -> increment);
         localExecutions = localExecutions() - localExecutions;
-        logger.info("{} local executions and {} failures for {} read-modify-writes", localExecutions, failures, TXNS);
+        logger.info("{} local executions and {} failures for {} read-modify-writes", localExecutions, failure == null ? 0 : failure.getSuppressed().length, TXNS);
         // with BLIND_WRITE we do not assert there are none, as recovery may execute a backlog of transactions locally (see accord.coordinator_backlog_execution)
         if (replicaExecuteReads)
             assertTrue("Expected some read-modify-writes to be executed by replicas", localExecutions > 0);
         // every transaction must be applied exactly once, even if the coordinator reported a failure to the client
-        awaitReplicas(keyspace, table, 0, v -> v == TXNS, TXNS + " increments");
+        try
+        {
+            awaitReplicas(keyspace, table, 0, v -> v == TXNS, TXNS + " increments");
+        }
+        catch (AssertionError e)
+        {
+            if (failure != null)
+                throw new AssertionError(e.getMessage() + "; " + failure.getMessage(), failure);
+            throw e;
+        }
+        if (failure != null)
+        {
+            if (!replicaExecuteReads)
+                throw failure;
+            logger.warn("Tolerating failures", failure);
+        }
     }
 
     private static boolean isReplica(IInvokableInstance instance, String keyspace, String table, int k)
