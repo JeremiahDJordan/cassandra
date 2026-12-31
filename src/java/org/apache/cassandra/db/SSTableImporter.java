@@ -147,7 +147,7 @@ public class SSTableImporter
                                 try
                                 {
                                     for (Index.Group group : groups)
-                                        group.checkCompleteForImport(descriptor);
+                                        group.checkCompleteForImport(descriptor, options.validateIndexChecksum);
                                 }
                                 finally
                                 {
