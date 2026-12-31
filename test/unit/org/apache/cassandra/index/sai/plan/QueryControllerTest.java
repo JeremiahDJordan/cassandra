@@ -43,6 +43,7 @@ import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReadExecutionController;
 import org.apache.cassandra.db.ReplicatedRanges;
+import org.apache.cassandra.db.SortedReadCommand;
 import org.apache.cassandra.db.filter.IndexHints;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.Redaction;
@@ -127,6 +128,7 @@ public class QueryControllerTest extends SAITester
         replicated.add(new Range<>(sstables.get(0).last.getToken().maxKeyBound(), second.last.getToken().maxKeyBound()));
         assertSSTables(withReplicatedRanges(topK, replicated), second);
         assertEquals(List.of(10, 11, 12, 13, 14), keysOf(withReplicatedRanges(topK, replicated), keys));
+        assertSSTables(SortedReadCommand.hitsOfRanges(topK, topK.dataRange(), replicated, null, 5, null, 0, 0, 0), second);
 
         // the end of one SSTable is the start of the range, which isn't in it, and the start of the next one is its end
         replicated = new ReplicatedRanges();
