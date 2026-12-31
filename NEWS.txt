@@ -1070,6 +1070,9 @@ New features
       array with an element that is equal, and CONTAINS only such an array. IS NULL finds null and a missing path,
       and "= null" only null itself. != and NOT IN need a value that is another one, while NOT (...), NOT LIKE and
       NOT CONTAINS find all documents that the condition doesn't find, also those without a value.
+      GEO_DISTANCE(doc.place, ?) < ?, GEO_WITHIN and GEO_WITHIN_BOX find places, {"lat": 52.4, "lon": 4.9} or a GeoJSON
+      point, and arrays with such a place. GEO_INTERSECTS, GEO_CONTAINS and ORDER BY GEO_DISTANCE can't be used on paths.
+      All polygons of a query together can have some 2,000 corners, as a search on documents is limited to 65,501 bytes.
       A value has the type that it shows, and types aren't converted: doc.price = '12' doesn't find the number 12.
       A marker needs a type, as in doc.price < (double) ?, except where the operator has only one.
       ORDER BY puts documents without a value, or with an object or an array there, last in either direction, unless it has
@@ -1107,7 +1110,8 @@ New features
                                              "northeast": {"lat": 52.4, "lon": 5.0}}}}}
         {"location": {"$geoWithin": {"polygon": {"type": "Polygon",
                                                  "coordinates": [[[4.7, 52.3], [5.0, 52.3], [4.9, 52.4], [4.7, 52.3]]]}}}}
-      The radius is in meters on a sphere, which differs from the real distance by up to 0.6%. Edges of polygons are
+      The radius is in meters on a sphere, which differs from the real distance by up to 0.6%. With "excludesEdge": true
+      in a circle, points at the exact radius are outside. Edges of polygons are
       straight lines in longitude and latitude. A box whose west is greater than its east crosses the date line, and a
       polygon can't cross it. A polygon can have holes, and about 4,000 corners at most. A point is written as
       {"lat": 52.37, "lon": 4.9} or as GeoJSON, {"type": "Point", "coordinates": [4.9, 52.37]}, with the longitude first,

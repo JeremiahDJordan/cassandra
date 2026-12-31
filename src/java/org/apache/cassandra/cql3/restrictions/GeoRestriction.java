@@ -103,6 +103,16 @@ public final class GeoRestriction extends SingleColumnRestriction
             return new ColumnSpecification(column.ksName, column.cfName, new ColumnIdentifier(names[index], true), types[index]);
         }
 
+        String argumentName(int index)
+        {
+            return names[index];
+        }
+
+        AbstractType<?> argumentType(int index)
+        {
+            return types[index];
+        }
+
         private GeoPredicate predicate(List<ByteBuffer> arguments)
         {
             switch (this)

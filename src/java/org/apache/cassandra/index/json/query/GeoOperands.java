@@ -17,6 +17,7 @@ package org.apache.cassandra.index.json.query;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import javax.annotation.Nullable;
 
 import com.esri.core.geometry.GeometryException;
 import com.esri.core.geometry.ogc.OGCGeometry;
@@ -39,6 +40,7 @@ final class GeoOperands
     private static final String CIRCLE = "circle";
     private static final String BOX = "box";
     private static final String POLYGON = "polygon";
+    private static final String EXCLUDES_EDGE = "excludesEdge";
 
     private static final int WKB_POLYGON = 3;
     private static final int MIN_POSITIONS = 4;
@@ -72,18 +74,20 @@ final class GeoOperands
 
     private static PointArea circle(JsonValue value, ValuePath position) throws InvalidExpressionException
     {
-        ObjectValue circle = object(value, position, "center", "radius");
+        ObjectValue circle = object(value, position, "center", "radius", EXCLUDES_EDGE);
         double[] center = point(circle, "center", position);
         JsonValue radius = member(circle, "radius", position);
         Number meters = radius.kind() == Kind.NUMBER ? ((NumberValue) radius).canonical() : null;
         if (meters == null || meters.doubleValue() < 0)
             throw InvalidExpressionException.at(position.member("radius"), "Not a number of meters from 0");
-        return PointArea.circle(center[0], center[1], meters.doubleValue());
+        JsonValue excludes = circle.get(EXCLUDES_EDGE);
+        boolean excludesEdge = excludes != null && PatternOperands.bool(excludes, position.member(EXCLUDES_EDGE));
+        return PointArea.circle(center[0], center[1], meters.doubleValue(), !excludesEdge);
     }
 
     private static PointArea box(JsonValue value, ValuePath position) throws InvalidExpressionException
     {
-        ObjectValue box = object(value, position, "southwest", "northeast");
+        ObjectValue box = object(value, position, "southwest", "northeast", null);
         double[] southwest = point(box, "southwest", position);
         double[] northeast = point(box, "northeast", position);
         if (southwest[1] > northeast[1])
@@ -91,15 +95,16 @@ final class GeoOperands
         return PointArea.box(southwest[0], southwest[1], northeast[0], northeast[1]);
     }
 
-    private static ObjectValue object(JsonValue value, ValuePath position, String first, String second) throws InvalidExpressionException
+    private static ObjectValue object(JsonValue value, ValuePath position, String first, String second, @Nullable String optional) throws InvalidExpressionException
     {
         if (value.kind() != Kind.OBJECT)
             throw InvalidExpressionException.at(position, "Not an object with " + first + " and " + second);
         ObjectValue object = (ObjectValue) value;
         for (int i = 0; i < object.size(); i++)
         {
-            if (!object.name(i).equals(first) && !object.name(i).equals(second))
-                throw InvalidExpressionException.at(position.member(object.name(i)), "Unknown option");
+            String name = object.name(i);
+            if (!name.equals(first) && !name.equals(second) && !name.equals(optional))
+                throw InvalidExpressionException.at(position.member(name), "Unknown option");
         }
         return object;
     }

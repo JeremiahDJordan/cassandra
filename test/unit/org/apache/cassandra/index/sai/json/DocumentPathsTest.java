@@ -17,6 +17,7 @@
 package org.apache.cassandra.index.sai.json;
 
 import java.math.BigDecimal;
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -29,9 +30,12 @@ import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.cql3.QueryProcessor;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.cql3.statements.SelectStatement;
+import org.apache.cassandra.db.marshal.PointType;
+import org.apache.cassandra.db.marshal.PolygonType;
 import org.apache.cassandra.db.marshal.Redaction;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.json.JsonCQLTester;
+import org.apache.cassandra.index.sai.geo.GeoUtils;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.QueryState;
 import org.apache.cassandra.utils.ByteBufferUtil;
@@ -45,6 +49,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 public class DocumentPathsTest extends JsonCQLTester
 {
     private String index;
+    private List<String> allIds;
 
     @Before
     public void createBooks() throws Throwable
@@ -56,6 +61,7 @@ public class DocumentPathsTest extends JsonCQLTester
         insert("maps", "{\"title\": \"Maps\", \"price\": \"free\", \"tags\": [], \"a.b\": 7, \"a b\": 1, \"sale\": 15}");
         insert("odd", "{\"price\": 2, \"tags\": [null, \"walk\"], \"Price\": 1, \"at\": {\"$date\": 1700000000000}, \"key\": {\"$uuid\": \"5b6962dd-3f90-4c93-8f61-eabfa4a803e2\"}}");
         insert("empty", "{}");
+        allIds = List.of("walk", "night", "maps", "odd", "empty");
     }
 
     private void insert(String id, String doc)
@@ -75,7 +81,7 @@ public class DocumentPathsTest extends JsonCQLTester
     {
         assertThat(ids(condition)).as(condition).containsExactlyInAnyOrder(expected);
         // all others, whether or not they have a value
-        List<String> others = new ArrayList<>(List.of("walk", "night", "maps", "odd", "empty"));
+        List<String> others = new ArrayList<>(allIds);
         others.removeAll(List.of(expected));
         assertThat(ids("NOT (" + condition + ')')).as("NOT (" + condition + ')').containsExactlyInAnyOrderElementsOf(others);
         assertThat(execute("SELECT count(*) FROM %s WHERE " + condition.replace("%", "%%")).one().getLong("count")).as(condition).isEqualTo(expected.length);
@@ -374,7 +380,7 @@ public class DocumentPathsTest extends JsonCQLTester
                 assertDoesNotNameDocuments("SELECT id FROM %s WHERE " + place + condition);
                 assertDoesNotNameDocuments("DELETE FROM %s WHERE id = 'a' AND c = 'x' AND " + place + condition);
             }
-            for (String order : List.of(place, place + " BM25 OF 'a'", "(" + place + ", " + place + ") BM25 OF 'a'"))
+            for (String order : List.of(place, place + " BM25 OF 'a'", "(" + place + ", " + place + ") BM25 OF 'a'", "GEO_DISTANCE(" + place + ", (1, 2))"))
                 assertDoesNotNameDocuments("SELECT id FROM %s ORDER BY " + order + " LIMIT 2");
             assertDoesNotNameDocuments("SELECT FACET(QUERIES(" + place + " LIKE 'a')) FROM %s");
         }
@@ -392,5 +398,155 @@ public class DocumentPathsTest extends JsonCQLTester
     private void assertDoesNotNameDocuments(String statement)
     {
         assertThatThrownBy(() -> execute(statement)).as(statement).isInstanceOf(InvalidRequestException.class).satisfies(e -> assertThat(e.getMessage()).doesNotContainIgnoringCase("document").doesNotContain("JSON"));
+    }
+
+    @Test
+    public void testGeo() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id text PRIMARY KEY, doc text, votes int)");
+        createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + JsonIndex.class.getName() + '\'');
+        insert("ams", "{\"title\": \"Amsterdam\", \"price\": 10, \"place\": {\"lat\": 52.3731, \"lon\": 4.8932}}");
+        insert("utrecht", "{\"title\": \"Utrecht\", \"price\": 20, \"place\": {\"type\": \"Point\", \"coordinates\": [5.1214, 52.0907]}}");
+        insert("paris", "{\"title\": \"Paris\", \"price\": 30, \"place\": {\"type\": \"Point\", \"coordinates\": [2.2945, 48.8584, 35]}}");
+        insert("tour", "{\"title\": \"Tour\", \"price\": 40, \"place\": [{\"lat\": 52.3731, \"lon\": 4.8932}, {\"type\": \"Point\", \"coordinates\": [178.4419, -18.1416]}]}");
+        insert("apia", "{\"title\": \"Apia\", \"price\": 50, \"place\": {\"lat\": -13.8333, \"lon\": -171.7667}}");
+        insert("wrong", "{\"title\": \"Wrong\", \"price\": 60, \"place\": {\"lat\": 95, \"lon\": 4.8932}}");
+        insert("text", "{\"title\": \"Text\", \"price\": 70, \"place\": \"here\"}");
+        insert("null", "{\"title\": \"Null\", \"price\": 80, \"place\": null}");
+        insert("missing", "{\"title\": \"Missing\", \"price\": 90}");
+        allIds = List.of("ams", "utrecht", "paris", "tour", "apia", "wrong", "text", "null", "missing");
+
+        String amsterdam = "'POINT(4.8932 52.3731)'";
+        double toUtrecht = GeoUtils.distance(4.8932, 52.3731, 5.1214, 52.0907);
+
+        beforeAndAfterFlush(() -> {
+            assertFinds("GEO_DISTANCE(doc.place, " + amsterdam + ") < 50000", "ams", "utrecht", "tour");
+            assertFinds("GEO_DISTANCE(doc.place, " + amsterdam + ") <= " + toUtrecht, "ams", "utrecht", "tour");
+            assertFinds("GEO_DISTANCE(doc.place, " + amsterdam + ") < " + toUtrecht, "ams", "tour");
+            assertFinds("GEO_DISTANCE(doc.place, " + amsterdam + ") <= 0", "ams", "tour");
+            assertFinds("GEO_DISTANCE(doc.place, " + amsterdam + ") < 0");
+            assertFinds("GEO_DISTANCE(doc.place, 'POINT(180 -16)') < 1000000", "tour", "apia");
+            assertFinds("GEO_DISTANCE(doc.place[1], 'POINT(178.4419 -18.1416)') <= 0", "tour");
+
+            assertFinds("GEO_WITHIN(doc.place, 'POLYGON((4 51, 6 51, 6 53, 4 53, 4 51))')", "ams", "utrecht", "tour");
+            assertFinds("GEO_WITHIN(doc.place, 'POLYGON((4 51, 6 51, 6 53, 4 53, 4 51), (4.5 52.2, 4.5 52.5, 5 52.5, 5 52.2, 4.5 52.2))')", "utrecht");
+
+            assertFinds("GEO_WITHIN_BOX(doc.place, 'POINT(2 48)', 'POINT(5 53)')", "ams", "paris", "tour");
+            assertFinds("GEO_WITHIN_BOX(doc.place, 'POINT(170 -20)', 'POINT(-170 0)')", "tour", "apia");
+
+            // combinations with AND, OR, NOT and other path conditions
+            assertFinds("GEO_DISTANCE(doc.place, " + amsterdam + ") < 50000 AND doc.price <= 20", "ams", "utrecht");
+            assertFinds("(GEO_DISTANCE(doc.place, " + amsterdam + ") <= 0 OR doc.title = 'Apia')", "ams", "tour", "apia");
+            assertFinds("NOT (GEO_DISTANCE(doc.place, " + amsterdam + ") < 50000 OR doc.price > 50)", "paris", "apia");
+            assertFinds("NOT (doc.price > 50 OR GEO_WITHIN_BOX(doc.place, 'POINT(4 51)', 'POINT(6 53)'))", "paris", "apia");
+            assertFinds("GEO_WITHIN_BOX(doc.place, 'POINT(4 51)', 'POINT(6 53)') AND GEO_DISTANCE(doc.place, 'POINT(178.4419 -18.1416)') < 1000", "tour");
+        });
+
+        // markers need no cast
+        ByteBuffer point = PointType.instance.fromString("POINT(4.8932 52.3731)");
+        ByteBuffer sw = PointType.instance.fromString("POINT(2 48)");
+        ByteBuffer ne = PointType.instance.fromString("POINT(5 53)");
+        ByteBuffer polygon = PolygonType.instance.fromString("POLYGON((4 51, 6 51, 6 53, 4 53, 4 51))");
+        assertThat(ids("GEO_DISTANCE(doc.place, ?) < ?", point, toUtrecht)).containsExactlyInAnyOrder("ams", "tour");
+        assertThat(ids("GEO_DISTANCE(doc.place, ?) <= ?", point, toUtrecht)).containsExactlyInAnyOrder("ams", "utrecht", "tour");
+        assertThat(ids("GEO_DISTANCE(doc.place, geo_point(?, ?)) <= ?", 4.8932, 52.3731, 0.0)).containsExactlyInAnyOrder("ams", "tour");
+        assertThat(ids("GEO_WITHIN(doc.place, ?)", polygon)).containsExactlyInAnyOrder("ams", "utrecht", "tour");
+        assertThat(ids("GEO_WITHIN_BOX(doc.place, ?, ?)", sw, ne)).containsExactlyInAnyOrder("ams", "paris", "tour");
+
+        // null, unset, empty and impossible arguments name the path and not $geoWithin
+        assertGeoError("GEO_DISTANCE(doc.place, null) < 10", "doc.place", "Invalid null value");
+        assertGeoError("GEO_DISTANCE(doc.place, ?) < 10", "doc.place", "Invalid null value", (Object) null);
+        assertGeoError("GEO_DISTANCE(doc.place, ?) < ?", "doc.place", "Invalid unset value", point, unset());
+        assertGeoError("GEO_DISTANCE(doc.place, ?) < ?", "doc.place", "Invalid empty value", point, ByteBuffer.allocate(0));
+        assertGeoError("GEO_WITHIN(doc.place, ?)", "doc.place", "Invalid null value", (Object) null);
+        assertGeoError("GEO_WITHIN_BOX(doc.place, ?, ?)", "doc.place", "Invalid unset value", sw, unset());
+        assertGeoError("GEO_DISTANCE(doc.place, 'POINT(0 95)') < 10", "doc.place", "latitude 95.0");
+        assertGeoError("GEO_DISTANCE(doc.place, 'POINT(0 0)') < -1", "doc.place", "got -1.0");
+        assertGeoError("GEO_DISTANCE(doc.place, 'POINT(0 0)') < NaN", "doc.place", "got NaN");
+        assertGeoError("GEO_DISTANCE(doc.place, 'POINT(0 0)') < Infinity", "doc.place", "got Infinity");
+        assertGeoError("GEO_WITHIN_BOX(doc.place, 'POINT(0 2)', 'POINT(1 1)')", "doc.place", "southwest");
+        assertGeoError("GEO_WITHIN_BOX(doc.place, 'POINT(0 0)', 'POINT(181 0)')", "doc.place", "longitude 181.0");
+        assertGeoError("GEO_WITHIN(doc.place, 'POLYGON((170 0, -170 0, -170 10, 170 10, 170 0))')", "doc.place", "spans more than 180 degrees");
+        assertGeoError("GEO_WITHIN(doc.place, 'POLYGON((0 0, 1 0, 1 95, 0 0))')", "doc.place", "between -90 and 90");
+        assertGeoError("GEO_WITHIN(doc.place, 'POLYGON EMPTY')", "doc.place", "must not be empty");
+        assertGeoError("GEO_WITHIN(doc.place, 'POLYGON M ((0 0 1, 1 0 1, 1 1 1, 0 0 1))')", "doc.place", "without measures");
+
+        // disallowed operators and unsupported functions are invalid requests, not syntax errors
+        for (String op : List.of(">", ">=", "=", "!=", ":"))
+            assertThatThrownBy(() -> ids("GEO_DISTANCE(doc.place, " + amsterdam + ") " + op + " 10"))
+            .as(op).isInstanceOf(InvalidRequestException.class).hasMessageContaining("cannot be used with the GEO_DISTANCE function");
+        assertThatThrownBy(() -> ids("NOT (GEO_DISTANCE(doc.place, " + amsterdam + ") > 10)"))
+        .isInstanceOf(InvalidRequestException.class).hasMessageContaining("cannot be used with the GEO_DISTANCE function");
+        assertThatThrownBy(() -> ids("GEO_INTERSECTS(doc.place, 'POLYGON((0 0, 1 0, 1 1, 0 0))')"))
+        .isInstanceOf(InvalidRequestException.class).hasMessage("GEO_INTERSECTS is not supported on document paths");
+        assertThatThrownBy(() -> ids("GEO_CONTAINS(doc.place, 'POINT(0 0)')"))
+        .isInstanceOf(InvalidRequestException.class).hasMessage("GEO_CONTAINS is not supported on document paths");
+        assertThatThrownBy(() -> execute("SELECT id FROM %s ORDER BY GEO_DISTANCE(doc.place, 'POINT(0 0)') LIMIT 5"))
+        .isInstanceOf(InvalidRequestException.class).hasMessage("ORDER BY GEO_DISTANCE is not supported on document paths");
+        assertThatThrownBy(() -> execute("SELECT id FROM %s WHERE doc.price > 0 ORDER BY GEO_DISTANCE(doc.place, 'POINT(0 0)') LIMIT 5"))
+        .isInstanceOf(InvalidRequestException.class).hasMessage("ORDER BY GEO_DISTANCE is not supported on document paths");
+        assertInvalid("GEO_DISTANCE(doc.place, " + amsterdam + ") < 10 OR votes = 1", "votes = 1 can't be in an OR or a NOT with a condition on a document path");
+        assertThatThrownBy(() -> execute("DELETE FROM %s WHERE GEO_DISTANCE(doc.place, 'POINT(0 0)') < 10"))
+        .isInstanceOf(InvalidRequestException.class).hasMessageContaining("Document paths");
+    }
+
+    private void assertGeoError(String clauses, String path, String detail, Object... values)
+    {
+        assertThatThrownBy(() -> ids(clauses, values))
+        .as(clauses)
+        .isInstanceOf(InvalidRequestException.class)
+        .hasMessageContaining(path)
+        .hasMessageContaining(detail)
+        .hasMessageNotContaining("$geoWithin");
+    }
+
+    @Test
+    public void testGeoMatchesPointColumn() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id text PRIMARY KEY, doc text, loc 'PointType')");
+        createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + JsonIndex.class.getName() + '\'');
+        createIndex("CREATE CUSTOM INDEX ON %s (loc) USING 'StorageAttachedIndex'");
+
+        String insert = "INSERT INTO %s (id, doc, loc) VALUES (?, ?, ?)";
+        execute(insert, "ams", "{\"place\": {\"lat\": 52.3731, \"lon\": 4.8932}}", PointType.instance.fromString("POINT(4.8932 52.3731)"));
+        execute(insert, "utrecht", "{\"place\": {\"type\": \"Point\", \"coordinates\": [5.1214, 52.0907]}}", PointType.instance.fromString("POINT(5.1214 52.0907)"));
+        execute(insert, "paris", "{\"place\": {\"lat\": 48.8584, \"lon\": 2.2945}}", PointType.instance.fromString("POINT(2.2945 48.8584)"));
+        execute(insert, "suva", "{\"place\": {\"type\": \"Point\", \"coordinates\": [178.4419, -18.1416]}}", PointType.instance.fromString("POINT(178.4419 -18.1416)"));
+        execute(insert, "apia", "{\"place\": {\"lat\": -13.8333, \"lon\": -171.7667}}", PointType.instance.fromString("POINT(-171.7667 -13.8333)"));
+        execute(insert, "dateline", "{\"place\": {\"lat\": 5, \"lon\": 180}}", PointType.instance.fromString("POINT(180 5)"));
+        execute(insert, "pole", "{\"place\": {\"type\": \"Point\", \"coordinates\": [77, 90]}}", PointType.instance.fromString("POINT(77 90)"));
+        execute("INSERT INTO %s (id, doc) VALUES ('none', '{}')");
+
+        double toUtrecht = GeoUtils.distance(4.8932, 52.3731, 5.1214, 52.0907);
+        List<String> templates = List.of(
+        "GEO_DISTANCE(%s, 'POINT(4.8932 52.3731)') < 50000",
+        "GEO_DISTANCE(%s, 'POINT(4.8932 52.3731)') <= " + toUtrecht,
+        "GEO_DISTANCE(%s, 'POINT(4.8932 52.3731)') < " + toUtrecht,
+        "GEO_DISTANCE(%s, 'POINT(4.8932 52.3731)') <= 0",
+        "GEO_DISTANCE(%s, 'POINT(4.8932 52.3731)') < 0",
+        "GEO_DISTANCE(%s, 'POINT(-180 5)') < 1000",
+        "GEO_DISTANCE(%s, 'POINT(0 89.9)') < 20000",
+        "GEO_WITHIN_BOX(%s, 'POINT(2 48)', 'POINT(5 53)')",
+        "GEO_WITHIN_BOX(%s, 'POINT(170 -20)', 'POINT(-170 10)')",
+        "GEO_WITHIN_BOX(%s, 'POINT(-180 -90)', 'POINT(-170 10)')",
+        "GEO_WITHIN_BOX(%s, 'POINT(-180 -90)', 'POINT(180 90)')",
+        "GEO_WITHIN(%s, 'POLYGON((4 51, 6 51, 6 53, 4 53, 4 51))')",
+        "GEO_WITHIN(%s, 'POLYGON((4 51, 6 51, 6 53, 4 53, 4 51), (4.5 52.2, 4.5 52.5, 5 52.5, 5 52.2, 4.5 52.2))')",
+        "GEO_WITHIN(%s, 'POLYGON((-180 -90, 180 -90, 180 90, -180 90, -180 -90))')"
+        );
+
+        beforeAndAfterFlush(() -> {
+            for (String template : templates)
+            {
+                String onPath = String.format(template, "doc.place");
+                String onColumn = String.format(template, "loc");
+                assertThat(ids(onPath)).as(onPath).containsExactlyInAnyOrderElementsOf(ids(onColumn));
+                assertThat(ids("NOT (" + onPath + ')')).as("NOT (" + onPath + ')').containsExactlyInAnyOrderElementsOf(ids("NOT (" + onColumn + ')'));
+            }
+            String acrossDateLine = "GEO_WITHIN(%1$s, 'POLYGON((170 -20, 180 -20, 180 0, 170 0, 170 -20))') OR " +
+                                    "GEO_WITHIN(%1$s, 'POLYGON((-180 -20, -170 -20, -170 0, -180 0, -180 -20))')";
+            assertThat(ids(String.format(acrossDateLine, "doc.place")))
+            .containsExactlyInAnyOrderElementsOf(ids(String.format(acrossDateLine, "loc")));
+        });
     }
 }

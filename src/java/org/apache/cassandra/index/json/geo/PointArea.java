@@ -29,7 +29,7 @@ import org.apache.cassandra.index.sai.geo.GeoPredicate;
 import org.apache.cassandra.index.sai.geo.GeoUtils;
 
 /**
- * The circle, box or polygon of a {@code $geoWithin}, with the edge. {@link GeoPredicate} decides about the points, as for the points of CQL.
+ * The circle, box or polygon of a {@code $geoWithin}, with the edge unless a circle excludes it. {@link GeoPredicate} decides about the points, as for the points of CQL.
  * <p>
  * A point is an object with the numbers {@code lat} and {@code lon}, or a GeoJSON one. Anything else is no point, also if one of its coordinates isn't on the earth.
  */
@@ -68,7 +68,16 @@ public final class PointArea
      */
     public static PointArea circle(double longitude, double latitude, double radius)
     {
-        GeoPredicate predicate = GeoPredicate.distance(GeoUtils.toPoint(longitude, latitude), DoubleType.instance.decompose(radius), true);
+        return circle(longitude, latitude, radius, true);
+    }
+
+    /**
+     * @param radius in meters
+     * @param inclusive whether points at the exact radius are inside
+     */
+    public static PointArea circle(double longitude, double latitude, double radius, boolean inclusive)
+    {
+        GeoPredicate predicate = GeoPredicate.distance(GeoUtils.toPoint(longitude, latitude), DoubleType.instance.decompose(radius), inclusive);
         double angle = (radius + MARGIN_METERS) / GeoUtils.EARTH_RADIUS_METERS;
         double degrees = Math.toDegrees(angle);
         // the farthest meridian that it touches, all of them if a pole is inside

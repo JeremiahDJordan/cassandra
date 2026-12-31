@@ -538,7 +538,11 @@ orderByClause[List<Ordering.Raw> orderings]
         List<Term.Raw> weights = new ArrayList<>();
     }
     : ( K_NORMALIZED '(' c=cident ')' { normalized = true; }
-      | K_GEO_DISTANCE '(' g=cident ',' p=term ')' { expr = new Ordering.Raw.GeoDistance(g, p); }
+      | K_GEO_DISTANCE '('
+          ( (cident ('.' | '['))=> place=documentPath ',' term { expr = new Ordering.Raw.DocumentGeoDistance(place); }
+          | g=cident ',' p=term { expr = new Ordering.Raw.GeoDistance(g, p); }
+          )
+        ')'
       | (cident ('.' | '['))=> d=documentPath
         ( K_BM25 K_OF t=term { expr = new Ordering.Raw.DocumentWords(List.of(d), Collections.singletonList(null), t); } )?
       | ('(' cident ('.' | '['))=> '(' weightedPath[paths, weights] (',' weightedPath[paths, weights])* ')' K_BM25 K_OF t=term
@@ -1943,6 +1947,7 @@ relation[WhereClause.Builder clauses]
                 addRecognitionError("Only collection_count can be used on a document path in a condition");
             $clauses.add(PathRelation.length(path, type, t));
         }
+    | (geoFunction '(' cident ('.' | '['))=> g=documentGeoRelation { $clauses.add(g); }
     | columnRelation[$clauses]
     ;
 
@@ -2038,7 +2043,7 @@ startOfDocumentCondition
     : '(' startOfDocumentCondition
     | K_NOT '(' startOfDocumentCondition
     | cident ('.' | '[')
-    | IDENT '(' cident ('.' | '[')
+    | (IDENT | geoFunction) '(' cident ('.' | '[')
     ;
 
 documentCondition[WhereClause.Builder clauses, DocumentPath path]
@@ -2099,6 +2104,27 @@ documentStep returns [DocumentPath.Step step]
 
 documentMember returns [DocumentPath.Step step]
     : t=( IDENT | QUOTED_NAME | BOOLEAN | K_SELECT | K_FROM | K_AS | K_WHERE | K_AND | K_KEY | K_KEYS | K_ENTRIES | K_FULL | K_INSERT | K_UPDATE | K_WITH | K_LIMIT | K_OFFSET | K_PER | K_PARTITION | K_USING | K_USE | K_DISTINCT | K_COUNT | K_SET | K_BEGIN | K_UNLOGGED | K_BATCH | K_APPLY | K_TRUNCATE | K_DELETE | K_IN | K_CREATE | K_SCHEMA | K_KEYSPACE | K_KEYSPACES | K_COLUMNFAMILY | K_TABLES | K_MATERIALIZED | K_VIEW | K_INDEX | K_CUSTOM | K_ON | K_TO | K_DROP | K_PRIMARY | K_INTO | K_VALUES | K_TIMESTAMP | K_TTL | K_CAST | K_ALTER | K_RENAME | K_ADD | K_TYPE | K_TYPES | K_COMPACT | K_STORAGE | K_ORDER | K_BY | K_ASC | K_DESC | K_ALLOW | K_FILTERING | K_IF | K_IS | K_CONTAINS | K_GROUP | K_CLUSTER | K_INTERNALS | K_ONLY | K_GRANT | K_ALL | K_PERMISSION | K_PERMISSIONS | K_OF | K_REVOKE | K_MODIFY | K_AUTHORIZE | K_DESCRIBE | K_EXECUTE | K_NORECURSIVE | K_MBEAN | K_MBEANS | K_USER | K_USERS | K_ROLE | K_ROLES | K_SUPERUSER | K_NOSUPERUSER | K_PASSWORD | K_HASHED | K_LOGIN | K_NOLOGIN | K_OPTIONS | K_ACCESS | K_DATACENTERS | K_CIDRS | K_IDENTITY | K_CLUSTERING | K_ASCII | K_BIGINT | K_BLOB | K_BOOLEAN | K_COUNTER | K_DECIMAL | K_DOUBLE | K_DURATION | K_FLOAT | K_INET | K_INT | K_SMALLINT | K_TINYINT | K_TEXT | K_UUID | K_VARCHAR | K_VARINT | K_TIMEUUID | K_TOKEN | K_WRITETIME | K_MAXWRITETIME | K_DATE | K_TIME | K_GEO_DISTANCE | K_GEO_WITHIN | K_GEO_WITHIN_BOX | K_GEO_INTERSECTS | K_GEO_CONTAINS | K_NULLS | K_FIRST | K_LAST | K_NULL | K_NOT | K_EXISTS | K_MAP | K_LIST | K_POSITIVE_NAN | K_NEGATIVE_NAN | K_POSITIVE_INFINITY | K_NEGATIVE_INFINITY | K_TUPLE | K_TRIGGER | K_STATIC | K_FROZEN | K_FUNCTION | K_FUNCTIONS | K_AGGREGATE | K_AGGREGATES | K_SFUNC | K_STYPE | K_FINALFUNC | K_INITCOND | K_RETURNS | K_CALLED | K_INPUT | K_LANGUAGE | K_OR | K_REPLACE | K_DETERMINISTIC | K_MONOTONIC | K_JSON | K_DEFAULT | K_UNSET | K_LIKE | K_TOKEN_LIKE | K_TOKEN_REGEX | K_TOKEN_RLIKE | K_TOKEN_FUZZY | K_NORMALIZED | K_BETWEEN | K_REGEX | K_RLIKE | K_FUZZY | K_ESCAPE | K_MASKED | K_UNMASK | K_SELECT_MASKED | K_VECTOR | K_EDGE | K_VERTEX | K_LABEL | K_DROPPED | K_COLUMN | K_RECORD | K_ANN | K_BM25 | K_FACET | K_RANGES | K_QUERIES | K_TOP | K_MISSING ) { $step = DocumentPath.Step.named($t.text, $t.type == QUOTED_NAME); }
+    ;
+
+geoFunction
+    : K_GEO_DISTANCE
+    | K_GEO_WITHIN
+    | K_GEO_WITHIN_BOX
+    | K_GEO_INTERSECTS
+    | K_GEO_CONTAINS
+    ;
+
+documentGeoRelation returns [PathRelation relation]
+    : K_GEO_DISTANCE '(' path=documentPath ',' point=term ')' type=relationType distance=term
+        { $relation = PathRelation.geoDistance(path, point, type, distance); }
+    | K_GEO_WITHIN '(' path=documentPath ',' polygon=term ')'
+        { $relation = PathRelation.geo(path, GeoRestriction.Kind.WITHIN_POLYGON, List.of(polygon)); }
+    | K_GEO_WITHIN_BOX '(' path=documentPath ',' southwest=term ',' northeast=term ')'
+        { $relation = PathRelation.geo(path, GeoRestriction.Kind.WITHIN_BOX, List.of(southwest, northeast)); }
+    | K_GEO_INTERSECTS '(' path=documentPath ',' polygon=term ')'
+        { $relation = PathRelation.geo(path, GeoRestriction.Kind.INTERSECTS, List.of(polygon)); }
+    | K_GEO_CONTAINS '(' path=documentPath ',' point=term ')'
+        { $relation = PathRelation.geo(path, GeoRestriction.Kind.CONTAINS, List.of(point)); }
     ;
 
 geoRelation returns [GeoRelation relation]

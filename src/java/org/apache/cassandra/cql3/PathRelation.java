@@ -22,6 +22,7 @@ import javax.annotation.Nullable;
 
 import com.google.common.base.Joiner;
 
+import org.apache.cassandra.cql3.restrictions.GeoRestriction;
 import org.apache.cassandra.cql3.restrictions.Restriction;
 import org.apache.cassandra.cql3.statements.Bound;
 import org.apache.cassandra.db.filter.IndexHints;
@@ -46,7 +47,9 @@ public final class PathRelation extends Relation
         /** On the number of elements of the array at the path. */
         LENGTH,
         /** Whether the path is there at all, with {@link Operator#IS_NULL} or {@link Operator#IS_NOT}. */
-        MISSING
+        MISSING,
+        /** A geo function of the place at the path. */
+        GEO
     }
 
     public final Form form;
@@ -55,13 +58,16 @@ public final class PathRelation extends Relation
     /** {@code null} if the condition has {@link #inValues}. */
     @Nullable
     private final Term.Raw value;
+    /** Values of IN, or the arguments of a geo function. */
     @Nullable
     private final List<Term.Raw> inValues;
     /** The escape of a pattern, or the edits of a text that can have typing errors. {@code null} if it isn't written. */
     @Nullable
     public final Term.Raw modifier;
+    @Nullable
+    public final GeoRestriction.Kind geo;
 
-    private PathRelation(Form form, List<DocumentPath> paths, Operator operator, @Nullable Term.Raw value, @Nullable List<Term.Raw> inValues, @Nullable Term.Raw modifier)
+    private PathRelation(Form form, List<DocumentPath> paths, Operator operator, @Nullable Term.Raw value, @Nullable List<Term.Raw> inValues, @Nullable Term.Raw modifier, @Nullable GeoRestriction.Kind geo)
     {
         this.form = form;
         this.paths = paths;
@@ -69,11 +75,12 @@ public final class PathRelation extends Relation
         this.value = value;
         this.inValues = inValues;
         this.modifier = modifier;
+        this.geo = geo;
     }
 
     public PathRelation(DocumentPath path, Operator operator, Term.Raw value)
     {
-        this(Form.VALUE, List.of(path), operator, value, null, null);
+        this(Form.VALUE, List.of(path), operator, value, null, null, null);
     }
 
     /**
@@ -81,27 +88,38 @@ public final class PathRelation extends Relation
      */
     public static PathRelation in(DocumentPath path, Operator operator, List<Term.Raw> values)
     {
-        return new PathRelation(Form.VALUE, List.of(path), operator, null, values, null);
+        return new PathRelation(Form.VALUE, List.of(path), operator, null, values, null, null);
     }
 
     public static PathRelation length(DocumentPath path, Operator operator, Term.Raw length)
     {
-        return new PathRelation(Form.LENGTH, List.of(path), operator, length, null, null);
+        return new PathRelation(Form.LENGTH, List.of(path), operator, length, null, null, null);
     }
 
     public static PathRelation missing(DocumentPath path, boolean isMissing)
     {
-        return new PathRelation(Form.MISSING, List.of(path), isMissing ? Operator.IS_NULL : Operator.IS_NOT, Constants.NULL_LITERAL, null, null);
+        return new PathRelation(Form.MISSING, List.of(path), isMissing ? Operator.IS_NULL : Operator.IS_NOT, Constants.NULL_LITERAL, null, null, null);
     }
 
     public static PathRelation words(List<DocumentPath> paths, Term.Raw words)
     {
-        return new PathRelation(Form.VALUE, paths, Operator.ANALYZER_MATCHES, words, null, null);
+        return new PathRelation(Form.VALUE, paths, Operator.ANALYZER_MATCHES, words, null, null, null);
     }
 
     public static PathRelation pattern(DocumentPath path, Operator operator, Term.Raw pattern, @Nullable Term.Raw modifier)
     {
-        return new PathRelation(Form.VALUE, List.of(path), operator, pattern, null, modifier);
+        return new PathRelation(Form.VALUE, List.of(path), operator, pattern, null, modifier, null);
+    }
+
+    public static PathRelation geoDistance(DocumentPath path, Term.Raw point, Operator operator, Term.Raw distance)
+    {
+        GeoRestriction.Kind kind = operator == Operator.LTE ? GeoRestriction.Kind.DISTANCE_LTE : GeoRestriction.Kind.DISTANCE_LT;
+        return new PathRelation(Form.GEO, List.of(path), operator, null, List.of(point, distance), null, kind);
+    }
+
+    public static PathRelation geo(DocumentPath path, GeoRestriction.Kind kind, List<Term.Raw> arguments)
+    {
+        return new PathRelation(Form.GEO, List.of(path), Operator.GEO, null, arguments, null, kind);
     }
 
     private boolean isComparison()
@@ -193,7 +211,7 @@ public final class PathRelation extends Relation
         List<DocumentPath> renamed = new ArrayList<>(paths.size());
         for (DocumentPath path : paths)
             renamed.add(path.withColumn(to));
-        return new PathRelation(form, renamed, relationType, value, inValues, modifier);
+        return new PathRelation(form, renamed, relationType, value, inValues, modifier, geo);
     }
 
     @Override
@@ -202,6 +220,15 @@ public final class PathRelation extends Relation
         String path = paths.size() == 1 ? paths.get(0).toString() : '(' + Joiner.on(", ").join(paths) + ')';
         if (form == Form.MISSING)
             return path + (relationType == Operator.IS_NULL ? " IS MISSING" : " IS NOT MISSING");
+        if (form == Form.GEO)
+        {
+            if (geo == GeoRestriction.Kind.DISTANCE_LT || geo == GeoRestriction.Kind.DISTANCE_LTE)
+                return geo.function + '(' + path + ", " + inValues.get(0).getText() + ") " + relationType + ' ' + inValues.get(1).getText();
+            StringBuilder builder = new StringBuilder(geo.function).append('(').append(path);
+            for (Term.Raw argument : inValues)
+                builder.append(", ").append(argument.getText());
+            return builder.append(')').toString();
+        }
         if (form == Form.LENGTH)
             path = "collection_count(" + path + ')';
         if (inValues != null)

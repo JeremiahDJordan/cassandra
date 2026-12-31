@@ -180,6 +180,28 @@ public final class GeoShape implements GeoArea
     }
 
     /**
+     * @return the rings as the coordinates of a GeoJSON Polygon
+     */
+    public String geoJsonCoordinates()
+    {
+        StringBuilder coordinates = new StringBuilder("[");
+        for (int ring = 0; ring < longitudes.length; ring++)
+        {
+            if (ring > 0)
+                coordinates.append(',');
+            coordinates.append('[');
+            for (int i = 0; i < longitudes[ring].length; i++)
+            {
+                if (i > 0)
+                    coordinates.append(',');
+                coordinates.append('[').append(longitudes[ring][i]).append(',').append(latitudes[ring][i]).append(']');
+            }
+            coordinates.append(']');
+        }
+        return coordinates.append(']').toString();
+    }
+
+    /**
      * The shape as Lucene's tree of edges, whose relations to boxes are cheap for many corners. It treats the edges of
      * holes differently from {@link #contains}.
      */

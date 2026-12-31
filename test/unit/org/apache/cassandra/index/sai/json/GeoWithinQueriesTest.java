@@ -84,7 +84,12 @@ public class GeoWithinQueriesTest extends JsonCQLTester
 
     private static String circle(double latitude, double longitude, double radius)
     {
-        return "{\"circle\": {\"center\": " + pair(latitude, longitude) + ", \"radius\": " + radius + "}}";
+        return circle(latitude, longitude, radius, false);
+    }
+
+    private static String circle(double latitude, double longitude, double radius, boolean excludesEdge)
+    {
+        return "{\"circle\": {\"center\": " + pair(latitude, longitude) + ", \"radius\": " + radius + (excludesEdge ? ", \"excludesEdge\": true" : "") + "}}";
     }
 
     private static String box(double south, double west, double north, double east)
@@ -131,8 +136,12 @@ public class GeoWithinQueriesTest extends JsonCQLTester
 
         for (int i = 0; i < 3; i++)
         {
+            double toEdge = GeoUtils.distance(15, 5, 20, 10);
             assertWithin(box(0, 0, 10, 20), "pair", "geojson", "height", "array", "edge", "digits");
             assertWithin(circle(5, 15, 0), "pair", "geojson", "height", "array");
+            assertWithin(circle(5, 15, 0, true));
+            assertWithin(circle(5, 15, toEdge), "pair", "geojson", "height", "array", "edge", "digits", "beside");
+            assertWithin(circle(5, 15, toEdge, true), "pair", "geojson", "height", "array", "beside");
             assertWithin(circle(5, 15, 1e9), "pair", "geojson", "height", "array", "edge", "beside", "digits", "dateline", "other side", "pole");
             assertWithin("{\"polygon\": {\"type\": \"Polygon\", \"coordinates\": [[[10, 0], [20, 0], [20, 10], [10, 0]]]}}", "pair", "geojson", "height", "array", "edge", "digits");
             // 180 and -180 are one place for a circle, but not for a box
@@ -252,8 +261,10 @@ public class GeoWithinQueriesTest extends JsonCQLTester
                     {
                         // some have a point exactly on the edge
                         double radius = random.nextInt(3) == 0 ? GeoUtils.distance(first[1], first[0], second[1], second[0]) : Math.pow(10, 1 + 6 * random.nextDouble());
-                        area = circle(first[0], first[1], radius);
-                        isInside = place -> GeoUtils.distance(first[1], first[0], place[1], place[0]) <= radius;
+                        boolean excludesEdge = random.nextBoolean();
+                        area = circle(first[0], first[1], radius, excludesEdge);
+                        isInside = excludesEdge ? place -> GeoUtils.distance(first[1], first[0], place[1], place[0]) < radius
+                                                : place -> GeoUtils.distance(first[1], first[0], place[1], place[0]) <= radius;
                     }
                     List<String> expected = new ArrayList<>();
                     all.forEach((id, places) -> {

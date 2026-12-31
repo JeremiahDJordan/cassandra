@@ -589,6 +589,10 @@ public class QueryExpressionParserTest
         assertThat(condition(circle).area().contains(value("{\"lat\": 52.38, \"lon\": 4.9}"))).isTrue();
         assertThat(condition(circle.replace("{\"lat\":52.37,\"lon\":4.9}", "{\"type\":\"Point\",\"coordinates\":[4.9,52.37]}"))
                    .area().contains(value("{\"lat\": 52.38, \"lon\": 4.9}"))).isTrue();
+        assertThat(condition("{\"a\":{\"$geoWithin\":{\"circle\":{\"center\":{\"lat\":52.37,\"lon\":4.9},\"radius\":0,\"excludesEdge\":false}}}}")
+                   .area().contains(value("{\"lat\": 52.37, \"lon\": 4.9}"))).isTrue();
+        assertThat(condition("{\"a\":{\"$geoWithin\":{\"circle\":{\"center\":{\"lat\":52.37,\"lon\":4.9},\"radius\":0,\"excludesEdge\":true}}}}")
+                   .area().contains(value("{\"lat\": 52.37, \"lon\": 4.9}"))).isFalse();
         String ring = "[[4.7,52.3],[5.0,52.3],[4.9,52.4],[4.7,52.3]]";
         // in both directions
         for (String corners : List.of(ring, "[[4.7,52.3],[4.9,52.4],[5.0,52.3],[4.7,52.3]]"))
@@ -606,6 +610,8 @@ public class QueryExpressionParserTest
         assertInvalidGeoWithin("{\"circle\": {\"radius\": 1}}", "No center, at path 'filter.a.$geoWithin.circle'");
         assertInvalidGeoWithin("{\"circle\": {\"center\": " + point + "}}", "No radius, at path 'filter.a.$geoWithin.circle'");
         assertInvalidGeoWithin("{\"circle\": {\"center\": " + point + ", \"radius\": 1, \"unit\": \"km\"}}", "Unknown option, at path 'filter.a.$geoWithin.circle.unit'");
+        assertInvalidGeoWithin("{\"circle\": {\"center\": " + point + ", \"radius\": 1, \"excludesEdge\": 1}}", "Not a boolean, at path 'filter.a.$geoWithin.circle.excludesEdge'");
+        assertInvalidGeoWithin("{\"box\": {\"southwest\": " + point + ", \"northeast\": " + point + ", \"excludesEdge\": true}}", "Unknown option, at path 'filter.a.$geoWithin.box.excludesEdge'");
         for (String radius : List.of("-1", "\"1\"", "null"))
             assertInvalidGeoWithin("{\"circle\": {\"center\": " + point + ", \"radius\": " + radius + "}}", "Not a number of meters from 0, at path 'filter.a.$geoWithin.circle.radius'");
         for (String center : List.of("[4.9, 52.37]", "{\"lat\": 95, \"lon\": 2}", "{\"lat\": \"1\", \"lon\": 2}", "{\"lat\": 1, \"lng\": 2}", "{\"type\": \"Point\", \"lat\": 1, \"lon\": 2}"))

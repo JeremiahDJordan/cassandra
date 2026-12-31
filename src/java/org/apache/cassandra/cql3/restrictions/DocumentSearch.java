@@ -27,6 +27,7 @@ import javax.annotation.Nullable;
 import com.google.common.base.CharMatcher;
 import com.google.common.base.Joiner;
 
+import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.cql3.Constants;
 import org.apache.cassandra.cql3.DocumentPath;
 import org.apache.cassandra.cql3.Operator;
@@ -46,6 +47,7 @@ import org.apache.cassandra.db.filter.BM25Options;
 import org.apache.cassandra.db.filter.IndexHints;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.marshal.AbstractType;
+import org.apache.cassandra.db.marshal.DoubleType;
 import org.apache.cassandra.db.marshal.FloatType;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.ListType;
@@ -55,19 +57,25 @@ import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.IndexRegistry;
 import org.apache.cassandra.index.json.AbstractJsonIndex;
 import org.apache.cassandra.index.json.JsonExpression;
+import org.apache.cassandra.index.json.geo.PointArea;
 import org.apache.cassandra.index.json.model.DocumentParser;
 import org.apache.cassandra.index.json.model.EscapedPaths;
 import org.apache.cassandra.index.json.model.InvalidJsonException;
 import org.apache.cassandra.index.json.model.JsonValue.ObjectValue;
 import org.apache.cassandra.index.json.query.FilterLimits;
 import org.apache.cassandra.index.json.query.SearchWriter;
+import org.apache.cassandra.index.sai.geo.GeoPredicate;
+import org.apache.cassandra.index.sai.geo.GeoShape;
+import org.apache.cassandra.index.sai.geo.GeoUtils;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.serializers.MarshalException;
 import org.apache.cassandra.utils.ByteBufferUtil;
 
 import static org.apache.cassandra.cql3.statements.RequestValidations.checkFalse;
 import static org.apache.cassandra.cql3.statements.RequestValidations.checkTrue;
+import static org.apache.cassandra.cql3.statements.RequestValidations.invalidRequest;
 
 /**
  * All that a SELECT asks of the documents of a column: the conditions on their paths, the order, and the value of an {@code expr()} on the same column.
@@ -155,6 +163,11 @@ public final class DocumentSearch extends CustomIndexExpression
         boolean isOrderedByKey = !orderings.isEmpty();
         for (Ordering.Raw ordering : orderings)
         {
+            if (ordering.expression() instanceof Ordering.Raw.DocumentGeoDistance)
+            {
+                ((Ordering.Raw.DocumentGeoDistance) ordering.expression()).path.checkIsInDocument(table);
+                throw invalidRequest("ORDER BY %s is not supported on document paths", GeoPredicate.GEO_DISTANCE);
+            }
             if (ordering.expression() instanceof Ordering.Raw.DocumentField)
             {
                 paths.add(((Ordering.Raw.DocumentField) ordering.expression()).path);
@@ -225,8 +238,11 @@ public final class DocumentSearch extends CustomIndexExpression
             {
                 if (isOnDocument(relation, table))
                 {
-                    ((PathRelation) relation).checkIsOnDocuments(table);
-                    paths.addAll(((PathRelation) relation).paths);
+                    PathRelation pathRelation = (PathRelation) relation;
+                    pathRelation.checkIsOnDocuments(table);
+                    if (pathRelation.geo == GeoRestriction.Kind.INTERSECTS || pathRelation.geo == GeoRestriction.Kind.CONTAINS)
+                        throw invalidRequest("%s is not supported on document paths", pathRelation.geo.function);
+                    paths.addAll(pathRelation.paths);
                 }
             }
         }
@@ -370,6 +386,8 @@ public final class DocumentSearch extends CustomIndexExpression
 
         private void add(PathRelation relation)
         {
+            if (relation.form != PathRelation.Form.VALUE)
+                return;
             Operator operator = relation.operator();
             boolean isOfWords = operator == Operator.ANALYZER_MATCHES || operator.isTokenPattern();
             if (!isOfWords && operator != Operator.LIKE && operator != Operator.REGEX)
@@ -462,6 +480,8 @@ public final class DocumentSearch extends CustomIndexExpression
             case LENGTH:
                 DocumentValue length = DocumentValue.ofType(relation.getValue(), "collection_count(" + name + ')', Int32Type.instance, context);
                 return options -> ofLength(path, operator, length.write(options), relation);
+            case GEO:
+                return prepareGeo(relation, path, name, context);
             default:
         }
 
@@ -577,6 +597,122 @@ public final class DocumentSearch extends CustomIndexExpression
             String in = SearchWriter.condition(path, "$in", SearchWriter.list(wanted));
             return relation.operator() == Operator.IN ? in : otherValue(path, in);
         };
+    }
+
+    private static Condition prepareGeo(PathRelation relation, String path, String name, DocumentValue.Context context)
+    {
+        GeoRestriction.Kind kind = relation.geo;
+        if (kind == GeoRestriction.Kind.DISTANCE_LT || kind == GeoRestriction.Kind.DISTANCE_LTE)
+        {
+            Operator operator = relation.operator();
+            checkTrue(operator == Operator.LT || operator == Operator.LTE,
+                      "%s cannot be used with the %s function", operator, GeoPredicate.GEO_DISTANCE);
+        }
+        List<Term.Raw> raw = relation.getInValues();
+        List<Term> terms = new ArrayList<>(raw.size());
+        for (int i = 0; i < raw.size(); i++)
+            terms.add(context.prepare(raw.get(i), kind.argumentName(i), kind.argumentType(i)));
+        return options -> SearchWriter.condition(path, "$geoWithin", geoArea(kind, terms, name, options));
+    }
+
+    private static String geoArea(GeoRestriction.Kind kind, List<Term> terms, String name, QueryOptions options)
+    {
+        List<ByteBuffer> values = new ArrayList<>(terms.size());
+        for (int i = 0; i < terms.size(); i++)
+        {
+            ByteBuffer value = terms.get(i).bindAndGet(options);
+            if (value == null || value == ByteBufferUtil.UNSET_BYTE_BUFFER || !value.hasRemaining())
+                throw invalidRequest("Invalid %s value for the %s of %s on %s",
+                                     value == null ? "null" : value == ByteBufferUtil.UNSET_BYTE_BUFFER ? "unset" : "empty",
+                                     kind.argumentName(i), kind.function, name);
+            values.add(value);
+        }
+        switch (kind)
+        {
+            case DISTANCE_LT:
+            case DISTANCE_LTE:
+                return circle(values.get(0), values.get(1), kind == GeoRestriction.Kind.DISTANCE_LTE, name);
+            case WITHIN_BOX:
+                return box(values.get(0), values.get(1), name);
+            case WITHIN_POLYGON:
+                return polygon(values.get(0), name);
+            default:
+                throw new AssertionError(kind);
+        }
+    }
+
+    private static String circle(ByteBuffer center, ByteBuffer radius, boolean inclusive, String name)
+    {
+        double[] coordinates = coordinates(center, GeoPredicate.GEO_DISTANCE, name);
+        double meters = DoubleType.instance.compose(radius);
+        checkTrue(meters >= 0 && Double.isFinite(meters),
+                  "The radius of %s on %s must be a finite number that isn't negative, got %s",
+                  GeoPredicate.GEO_DISTANCE, name, meters);
+        return SearchWriter.object("circle", SearchWriter.object("center", point(coordinates[0], coordinates[1]),
+                                                                 "radius", Double.toString(meters == 0 ? 0 : meters),
+                                                                 "excludesEdge", inclusive ? null : "true"));
+    }
+
+    private static String box(ByteBuffer southwest, ByteBuffer northeast, String name)
+    {
+        double[] sw = coordinates(southwest, GeoPredicate.GEO_WITHIN_BOX, name);
+        double[] ne = coordinates(northeast, GeoPredicate.GEO_WITHIN_BOX, name);
+        if (sw[1] > ne[1])
+            throw invalidRequest("The first corner of %s on %s must be the southwest one and the second one the northeast one, got latitudes %s and %s",
+                                 GeoPredicate.GEO_WITHIN_BOX, name, sw[1], ne[1]);
+        return SearchWriter.object("box", SearchWriter.object("southwest", point(sw[0], sw[1]),
+                                                              "northeast", point(ne[0], ne[1])));
+    }
+
+    private static String polygon(ByteBuffer value, String name)
+    {
+        int maxBytes = CassandraRelevantProperties.SAI_GEO_MAX_POLYGON_BYTES.getInt();
+        if (value.remaining() > maxBytes)
+            throw invalidRequest("The polygon of %s on %s is too large (%d bytes, the maximum is %d)",
+                                 GeoPredicate.GEO_WITHIN, name, value.remaining(), maxBytes);
+        GeoShape rings;
+        try
+        {
+            rings = GeoShape.parsePolygon(value);
+        }
+        catch (MarshalException e)
+        {
+            throw invalidRequest("Invalid polygon of %s on %s: %s", GeoPredicate.GEO_WITHIN, name, e.getMessage());
+        }
+        checkFalse(rings.isEmpty(), "The polygon of %s on %s must not be empty", GeoPredicate.GEO_WITHIN, name);
+        checkTrue(rings.isValid(), "The polygon of %s on %s must have longitudes between -180 and 180 degrees and latitudes between -90 and 90",
+                  GeoPredicate.GEO_WITHIN, name);
+        checkFalse(rings.hasEdgeOverHalfTheEarth(),
+                   "The polygon of %s on %s has an edge that spans more than 180 degrees of longitude. For an area " +
+                   "across the date line use two polygons, one on each side, with OR. For a wider area add a point in the middle of the edge",
+                   GeoPredicate.GEO_WITHIN, name);
+        return SearchWriter.object("polygon", SearchWriter.object(PointArea.TYPE, "\"Polygon\"",
+                                                                  PointArea.COORDINATES, rings.geoJsonCoordinates()));
+    }
+
+    private static double[] coordinates(ByteBuffer point, String function, String name)
+    {
+        double longitude;
+        double latitude;
+        try
+        {
+            longitude = GeoUtils.longitude(point);
+            latitude = GeoUtils.latitude(point);
+        }
+        catch (MarshalException e)
+        {
+            throw invalidRequest("Invalid point of %s on %s: %s", function, name, e.getMessage());
+        }
+        if (!GeoUtils.isValid(longitude, latitude))
+            throw invalidRequest("The points of %s on %s must have a longitude between -180 and 180 degrees and a latitude between -90 and 90, got longitude %s and latitude %s",
+                                 function, name, longitude, latitude);
+        return new double[]{ longitude, latitude };
+    }
+
+    private static String point(double longitude, double latitude)
+    {
+        return SearchWriter.object(PointArea.LATITUDE, Double.toString(latitude),
+                                   PointArea.LONGITUDE, Double.toString(longitude));
     }
 
     private static Condition prepareText(PathRelation relation, String path, List<String> paths, String name, DocumentValue.Context context)

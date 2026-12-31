@@ -519,6 +519,26 @@ public class Ordering
             }
         }
 
+        /**
+         * {@code ORDER BY GEO_DISTANCE(doc.place, point)}, parsed to give a clear error.
+         */
+        public static class DocumentGeoDistance implements Expression
+        {
+            public final DocumentPath path;
+
+            DocumentGeoDistance(DocumentPath path)
+            {
+                this.path = path;
+            }
+
+            @Override
+            public Ordering.Expression bind(TableMetadata table, VariableSpecifications boundNames, Ordering.Direction direction)
+            {
+                path.checkIsInDocument(table);
+                throw invalidRequest("ORDER BY %s is not supported on document paths", GeoPredicate.GEO_DISTANCE);
+            }
+        }
+
         public static class Ann implements Expression
         {
             final ColumnIdentifier columnId;

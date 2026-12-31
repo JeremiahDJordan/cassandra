@@ -20,7 +20,10 @@ import java.util.Random;
 
 import org.junit.Test;
 
+import org.apache.cassandra.index.json.model.DocumentParser;
+import org.apache.cassandra.index.json.model.JsonValue;
 import org.apache.cassandra.index.sai.geo.GeoUtils;
+import org.apache.cassandra.utils.ByteBufferUtil;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -118,5 +121,19 @@ public class PointAreaTest
         assertInBounds(box, -180, 5);
         assertThat(box.longitudes()[0][1]).isBetween(-170.0, -169.99);
         assertThat(box.longitudes()[1][0]).isBetween(169.99, 170.0);
+    }
+
+    @Test
+    public void testCircleExcludesEdge() throws Exception
+    {
+        JsonValue center = DocumentParser.parseExpression(ByteBufferUtil.bytes("{\"lat\": 5, \"lon\": 15}"), 30).root();
+        JsonValue edge = DocumentParser.parseExpression(ByteBufferUtil.bytes("{\"lat\": 10, \"lon\": 20}"), 30).root();
+        double distance = GeoUtils.distance(15, 5, 20, 10);
+
+        assertThat(PointArea.circle(15, 5, 0, true).contains(center)).isTrue();
+        assertThat(PointArea.circle(15, 5, 0, false).contains(center)).isFalse();
+        assertThat(PointArea.circle(15, 5, distance, true).contains(edge)).isTrue();
+        assertThat(PointArea.circle(15, 5, distance, false).contains(edge)).isFalse();
+        assertThat(PointArea.circle(15, 5, distance, false).contains(center)).isTrue();
     }
 }
