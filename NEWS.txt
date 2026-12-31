@@ -765,6 +765,24 @@ Upgrading
       4.0 a new 5.0 node needs another 5.0 node that is up, and one of these properties to skip the 4.0 nodes. If no 5.0
       node is up, bootstrap or replace with a 4.0 node. Remove the property once the 4.0 nodes are upgraded, as a node
       doesn't pull schema changes from the endpoints and versions it skips.
+    - A conditional batch that deletes a partition or a range of rows and also writes in it now deletes what it writes
+      there, as the same batch without conditions does, because all statements of a batch have the same timestamp, at
+      which a deletion wins, in whatever order they are listed. Before, such a batch kept what it wrote, except on
+      tables with the TrieMemtableStage3 memtable.
+      - On a table without clustering columns, the deletion of a row is the deletion of its partition, so this batch now
+        leaves no row:
+          BEGIN BATCH
+            DELETE FROM t WHERE k = 1;
+            INSERT INTO t (k, v) VALUES (1, 1) IF NOT EXISTS;
+          APPLY BATCH;
+      - On a table with clustering columns, the deletion of a partition also covers what the batch writes to its static
+        columns. Conditional batches that delete a single row and write it, or that overwrite collections, act as
+        before.
+      - To replace a row, partition or range, run two conditional requests, first the deletion and then the inserts,
+        such as DELETE ... IF EXISTS and INSERT ... IF NOT EXISTS. They are not applied as one, so other requests can come
+        between them. A deletion without a condition is not enough, because its timestamp can be later than that of the
+        conditional insert after it, which it then deletes. A partition or range is deleted with a condition in a batch
+        that also has a conditional statement, such as DELETE ... IF EXISTS of one of its rows.
 
 5.0.9
 =====
