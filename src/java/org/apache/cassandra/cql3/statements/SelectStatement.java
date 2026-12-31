@@ -2469,19 +2469,11 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
 
             DataRange dataRange = new DataRange(keyBounds, clusteringIndexFilter);
 
-            if (!dataRange.isUnrestricted(table) || !rowFilter.isEmpty())
-            {
-                sb.append(" WHERE ");
-                // We put the row filter first because the data range can end by "ORDER BY"
-                if (!rowFilter.isEmpty())
-                {
-                    sb.append(rowFilter.toCQLString(Redaction.REDACT));
-                    if (!dataRange.isUnrestricted(table))
-                        sb.append(" AND ");
-                }
-                if (!dataRange.isUnrestricted(table))
-                    sb.append(dataRange.toCQLString(table, rowFilter, Redaction.REDACT));
-            }
+            // the text of the data range doesn't have the clustering filter, which appends the row filter
+            String rangeString = dataRange.isUnrestricted(table) ? "" : dataRange.toCQLString(table, rowFilter, Redaction.REDACT);
+            String filterString = clusteringIndexFilter.toCQLString(table, rowFilter, Redaction.REDACT);
+            sb.append(new CqlBuilder().appendRestrictions(rangeString, false)
+                                      .appendRestrictions(filterString, !rangeString.isEmpty()));
         }
         else
         {
