@@ -52,6 +52,7 @@ import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.MapType;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.exceptions.ReadFailureException;
+import org.apache.cassandra.exceptions.UnavailableException;
 import org.apache.cassandra.index.IndexBuildInProgressException;
 import org.apache.cassandra.index.IndexNotAvailableException;
 import org.apache.cassandra.index.json.search.RowsNotComparedException;
@@ -323,7 +324,7 @@ public class RandomRowIndexTest extends JsonIndexTester
             {
                 return search.run();
             }
-            catch (RowsNotComparedException | IndexBuildInProgressException | IndexNotAvailableException | ReadFailureException | com.datastax.driver.core.exceptions.ReadFailureException e)
+            catch (RowsNotComparedException | IndexBuildInProgressException | IndexNotAvailableException | ReadFailureException | UnavailableException | com.datastax.driver.core.exceptions.ReadFailureException e)
             {
                 if (!isBusy || attempt == 1000)
                     throw e;
