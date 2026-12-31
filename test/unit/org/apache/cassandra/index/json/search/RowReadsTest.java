@@ -134,7 +134,7 @@ public class RowReadsTest extends CQLTester
     private static ImmutableBTreePartition read(SinglePartitionReadCommand command, Function<Integer, Integer> read)
     {
         read.apply(id(command));
-        return ReplicaSearch.read(command);
+        return new PageLimit(Long.MAX_VALUE, 0).read(command);
     }
 
     private static int id(SinglePartitionReadCommand command)

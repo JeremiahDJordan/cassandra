@@ -40,7 +40,7 @@ final class MonitoredSearch extends MonitorableImpl
 
     /**
      * @param part of the query that the request is for
-     * @param isForRows whether its answer has rows, or places of them
+     * @param isForRows whether it can read rows of the table
      * @param createdAtNanos when the request was made, so that the time is in it for which it waits
      */
     MonitoredSearch(Supplier<String> command, String part, boolean isForRows, PageLimit work, InetAddressAndPort coordinator, long createdAtNanos)

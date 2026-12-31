@@ -19,6 +19,7 @@ package org.apache.cassandra.index.json.search;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.ArrayDeque;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.NoSuchElementException;
 import java.util.Queue;
 import java.util.function.BooleanSupplier;
@@ -40,6 +41,7 @@ import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.partitions.AbstractUnfilteredPartitionIterator;
 import org.apache.cassandra.db.partitions.ImmutableBTreePartition;
 import org.apache.cassandra.db.rows.AbstractUnfilteredRowIterator;
+import org.apache.cassandra.db.rows.BTreeRow;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
@@ -84,10 +86,13 @@ public abstract class UnorderedRows extends AbstractUnfilteredPartitionIterator
     private Entry current;
     private final int limit;
     private int returned;
-    private int asked;
+    /** By any thread. */
+    private final AtomicInteger read = new AtomicInteger();
     /** Read and not returned. */
     @Nullable
     private ImmutableBTreePartition next;
+    /** Of {@link #next} in a table with clustering columns. */
+    private Row nextRow;
     @Nullable
     private DecoratedKey lastPartition;
 
@@ -143,7 +148,6 @@ public abstract class UnorderedRows extends AbstractUnfilteredPartitionIterator
                 filter = new ClusteringIndexNamesFilter(BTreeSet.of(comparator, clustering), false);
             }
             entries.add(entry);
-            asked++;
             return SinglePartitionReadCommand.create(command.metadata(), command.nowInSec(), command.columnFilter(), RowFilter.none(),
                                                      DataLimits.NONE, key.partitionKey, filter);
         }
@@ -151,11 +155,11 @@ public abstract class UnorderedRows extends AbstractUnfilteredPartitionIterator
     }
 
     /**
-     * @return how many rows were asked for, also those that are gone
+     * @return how many rows were read, also those that are gone or that nobody has asked for in the end
      */
-    protected int rowsRead()
+    public int rowsRead()
     {
-        return asked;
+        return read.get();
     }
 
     /**
@@ -178,10 +182,9 @@ public abstract class UnorderedRows extends AbstractUnfilteredPartitionIterator
 
     private ImmutableBTreePartition read(SinglePartitionReadCommand read, ReadExecutionController ofRead)
     {
-        try (UnfilteredRowIterator partition = read.queryMemtableAndDisk(cfs, ofRead))
-        {
-            return ImmutableBTreePartition.create(partition);
-        }
+        ImmutableBTreePartition partition = read.readMerged(cfs, ofRead);
+        this.read.incrementAndGet();
+        return partition;
     }
 
     /**
@@ -221,9 +224,12 @@ public abstract class UnorderedRows extends AbstractUnfilteredPartitionIterator
                 return false;
             current = entries.remove();
             returned++;
-            // the coordinator asks for its deletion by the name of the row if another replica returns it
-            if (hasClusterings() && !next.hasRows())
-                next = null;
+            if (hasClusterings())
+            {
+                nextRow = rowOf(next, current.key.clustering(command.metadata().comparator));
+                if (nextRow == null)
+                    next = null;
+            }
         }
         return true;
     }
@@ -259,6 +265,18 @@ public abstract class UnorderedRows extends AbstractUnfilteredPartitionIterator
         return partition;
     }
 
+    /**
+     * @return a deletion for a row that is gone, which counts for the query. The filter leaves it out, and the coordinator asks for it by the name of the row if another replica
+     * returns the row. {@code null} if the deletion is gone, too, which can be purged after the index has given the row
+     */
+    @Nullable
+    static Row rowOf(ImmutableBTreePartition partition, Clustering<?> clustering)
+    {
+        Row row = partition.getRow(clustering);
+        DeletionTime deletion = partition.partitionLevelDeletion();
+        return row == null && !deletion.isLive() ? BTreeRow.emptyDeletedRow(clustering, Row.Deletion.regular(deletion)) : row;
+    }
+
     private final class Partition extends AbstractUnfilteredRowIterator
     {
         private Partition(ImmutableBTreePartition first)
@@ -272,9 +290,8 @@ public abstract class UnorderedRows extends AbstractUnfilteredPartitionIterator
         {
             if (!readNext() || !next.partitionKey().equals(partitionKey))
                 return endOfData();
-            Row row = next.getRow(next.rowIterator().next().clustering());
             next = null;
-            return row;
+            return nextRow;
         }
     }
 

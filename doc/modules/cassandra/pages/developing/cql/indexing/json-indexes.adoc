@@ -1230,6 +1230,9 @@ JSON indexes appear in the same virtual tables as SAI indexes, with `null` in co
 
 Sorted searches are also recorded in the slow query log.
 
+To find a search that reads many rows and returns few of them, compare `TotalRowsFetched` with `TotalRowsReturned`. The slow query log has both numbers for each search as `rowsFetched` and `rowsReturned`.
+The table counts all rows that a search reads in its scanned rows and tombstones, also those that don't match, so the tombstone guardrail and the `local_read_size` thresholds can end such a search.
+
 [cols="2,3,3",options="header"]
 |===
 | Metric group | Metric names | Notes

@@ -438,6 +438,14 @@ public class JsonIndex extends AbstractJsonIndex implements AttachedIndex, KeyFi
     }
 
     @Override
+    public void onRowsFetched(long rows)
+    {
+        JsonQueryMetrics metrics = group.queryMetrics;
+        if (metrics != null)
+            metrics.totalRowsFetched.inc(rows);
+    }
+
+    @Override
     public String columnName()
     {
         return documents.name();

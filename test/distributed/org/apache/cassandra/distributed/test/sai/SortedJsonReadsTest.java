@@ -193,6 +193,35 @@ public class SortedJsonReadsTest extends JsonIndexTestBase
         }
     }
 
+    private static long rowsFetched(int node, String table)
+    {
+        String name = table.substring(table.indexOf('.') + 1);
+        return cluster.get(node).metrics().getCounter("org.apache.cassandra.metrics.StorageAttachedIndex.TotalRowsFetched." + table + '.' + name + "_idx.TableQueryMetrics");
+    }
+
+    /**
+     * A row that the replicas have in different states is read once more by its key.
+     */
+    @Test
+    public void testRowsThatDiffer()
+    {
+        createTable(KEYSPACE);
+        insert(0, 10, 10);
+        for (String expression : EXPRESSIONS)
+        {
+            long before = rowsFetched(2, table);
+            assertThat(cluster.coordinator(1).execute(select(expression), ConsistencyLevel.ALL).length).as(expression).isEqualTo(10);
+            assertThat(rowsFetched(2, table) - before).as(expression).isEqualTo(10);
+        }
+        cluster.get(2).executeInternal("UPDATE " + table + " SET note = 'other' WHERE id = 'r1'");
+        for (String expression : EXPRESSIONS)
+        {
+            long before = rowsFetched(2, table);
+            assertThat(cluster.coordinator(1).execute(select(expression), ConsistencyLevel.ALL).length).as(expression).isEqualTo(10);
+            assertThat(rowsFetched(2, table) - before).as(expression).isEqualTo(11);
+        }
+    }
+
     private static double bytesRead(String select, String consistency)
     {
         return cluster.get(1).callOnInstance(() -> {
