@@ -75,22 +75,15 @@ public class ReadCommandVerbHandler implements IVerbHandler<ReadCommand>
         // no out of token range checking for partition range reads yet
         if (command.isSinglePartitionRead())
         {
-            boolean outOfRangeTokenLogging = DatabaseDescriptor.getLogOutOfTokenRangeRequests();
-            boolean outOfRangeTokenRejection = DatabaseDescriptor.getRejectOutOfTokenRangeRequests();
-
-            DecoratedKey key = ((SinglePartitionReadCommand)command).partitionKey();
-            if (!command.metadata().isVirtual() && isOutOfRangeRead(command.metadata().keyspace, key))
+            if (rejectsOutOfRangeRead(message, ((SinglePartitionReadCommand) command).partitionKey()))
+                // no need to respond, just drop the request
+                return;
+        }
+        else if (command instanceof SortedReadCommand)
+        {
+            for (DataRange range : ((SortedReadCommand) command).ranges())
             {
-                StorageService.instance.incOutOfRangeOperationCount();
-                Keyspace.open(command.metadata().keyspace).metric.outOfRangeTokenReads.inc();
-
-                // Log at most 1 message per second
-                if (outOfRangeTokenLogging)
-                    NoSpamLogger.log(logger, NoSpamLogger.Level.WARN, 1, TimeUnit.SECONDS, logMessageTemplate,
-                                     message.from(), key.getToken(), command.metadata().keyspace,  command.metadata().name);
-
-                if (outOfRangeTokenRejection)
-                    // no need to respond, just drop the request
+                if (range.isSinglePartition() && rejectsOutOfRangeRead(message, (DecoratedKey) range.keyRange().left))
                     return;
             }
         }
@@ -156,6 +149,23 @@ public class ReadCommandVerbHandler implements IVerbHandler<ReadCommand>
             Tracing.trace("Discarding partial response to {} (timed out)", message.from());
             MessagingService.instance().metrics.recordDroppedMessage(message, message.elapsedSinceCreated(NANOSECONDS), NANOSECONDS);
         }
+    }
+
+    private boolean rejectsOutOfRangeRead(Message<ReadCommand> message, DecoratedKey key)
+    {
+        TableMetadata metadata = message.payload.metadata();
+        if (metadata.isVirtual() || !isOutOfRangeRead(metadata.keyspace, key))
+            return false;
+
+        StorageService.instance.incOutOfRangeOperationCount();
+        Keyspace.open(metadata.keyspace).metric.outOfRangeTokenReads.inc();
+
+        // Log at most 1 message per second
+        if (DatabaseDescriptor.getLogOutOfTokenRangeRequests())
+            NoSpamLogger.log(logger, NoSpamLogger.Level.WARN, 1, TimeUnit.SECONDS, logMessageTemplate,
+                             message.from(), key.getToken(), metadata.keyspace, metadata.name);
+
+        return DatabaseDescriptor.getRejectOutOfTokenRangeRequests();
     }
 
     private static final class MessageReadExecution implements ReadExecution

@@ -21,6 +21,7 @@ import java.util.Arrays;
 import java.util.Comparator;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.dht.IPartitioner;
 import org.apache.cassandra.io.util.CheckedInput;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
@@ -84,8 +85,13 @@ public final class SortedPlace
 
     public static SortedPlace deserialize(DataInputPlus in) throws IOException
     {
+        return deserialize(in, DatabaseDescriptor.getPartitioner());
+    }
+
+    public static SortedPlace deserialize(DataInputPlus in, IPartitioner partitioner) throws IOException
+    {
         byte[] sortKey = CheckedInput.readBytes(in, DatabaseDescriptor.getInternodeMaxMessageSizeInBytes());
-        return new SortedPlace(sortKey, RowKey.deserialize(in));
+        return new SortedPlace(sortKey, RowKey.deserialize(in, partitioner));
     }
 
     public long serializedSize()

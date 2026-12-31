@@ -224,13 +224,22 @@ public abstract class ReadCommand extends AbstractReadQuery
     {
         SINGLE_PARTITION (SinglePartitionReadCommand.selectionDeserializer),
         PARTITION_RANGE  (PartitionRangeReadCommand.selectionDeserializer),
-        MULTI_RANGE      (MultiRangeReadCommand.selectionDeserializer);
+        MULTI_RANGE      (MultiRangeReadCommand.selectionDeserializer),
+        SORTED           (SortedReadCommand.selectionDeserializer);
 
         private final SelectionDeserializer selectionDeserializer;
 
         Kind(SelectionDeserializer selectionDeserializer)
         {
             this.selectionDeserializer = selectionDeserializer;
+        }
+
+        /**
+         * @param version of the connection
+         */
+        private int serializationVersion(int version)
+        {
+            return this == SORTED ? SortedReadCommand.VERSION : version;
         }
     }
 
@@ -258,6 +267,23 @@ public abstract class ReadCommand extends AbstractReadQuery
         this.indexQueryPlan = indexQueryPlan;
         this.trackWarnings = trackWarnings;
         this.dataRange = dataRange;
+    }
+
+    /**
+     * @return the token ranges that the coordinator of an ordered read asks a replica for, beside the range of the query, or {@code null} for all that the query reads
+     */
+    @Nullable
+    public ReplicatedRanges replicatedRanges()
+    {
+        return null;
+    }
+
+    /**
+     * @return how many rows the replica reads at most, which is what a plan for its indexes counts with
+     */
+    public int rowLimit()
+    {
+        return limits().rows();
     }
 
     public static ReadCommand getCommand()
@@ -1744,6 +1770,7 @@ public abstract class ReadCommand extends AbstractReadQuery
         public void serialize(ReadCommand command, DataOutputPlus out, int version) throws IOException
         {
             command.checkSerializable(version);
+            version = command.kind.serializationVersion(version);
 
             out.writeByte(command.kind.ordinal());
             // the pre-4.0 layout has no NEEDS_RECONCILIATION bit (a DSE 6 replica filters strictly, see
@@ -1775,6 +1802,7 @@ public abstract class ReadCommand extends AbstractReadQuery
         public ReadCommand deserialize(DataInputPlus in, int version) throws IOException
         {
             Kind kind = Kind.values()[in.readByte()];
+            version = kind.serializationVersion(version);
             int flags = in.readByte();
             boolean isDigest = isDigest(flags);
             boolean acceptsTransient = acceptsTransient(flags);
@@ -1942,6 +1970,7 @@ public abstract class ReadCommand extends AbstractReadQuery
 
         public long serializedSize(ReadCommand command, int version)
         {
+            version = command.kind.serializationVersion(version);
             return 2 // kind + flags
                    + (command.isDigestQuery() ? TypeSizes.sizeofUnsignedVInt(command.digestVersion()) : 0)
                    + command.metadata().id.serializedSize()

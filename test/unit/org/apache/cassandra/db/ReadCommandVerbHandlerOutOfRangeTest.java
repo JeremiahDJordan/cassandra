@@ -18,6 +18,7 @@
 
 package org.apache.cassandra.db;
 
+import java.util.List;
 import java.util.TreeSet;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -44,6 +45,7 @@ import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.StorageService;
+import org.apache.cassandra.service.reads.sorted.RowKey;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.TokenRangeTestUtil;
@@ -52,6 +54,7 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.fail;
 
 import static org.apache.cassandra.net.Verb.READ_REQ;
+import static org.apache.cassandra.net.Verb.SORTED_READ_REQ;
 import static org.apache.cassandra.utils.TokenRangeTestUtil.broadcastAddress;
 import static org.apache.cassandra.utils.TokenRangeTestUtil.bytesToken;
 import static org.apache.cassandra.utils.TokenRangeTestUtil.node1;
@@ -125,6 +128,17 @@ public class ReadCommandVerbHandlerOutOfRangeTest
         int key = 200;
         ReadCommand command = command(key);
         handler.doVerb(Message.builder(READ_REQ, command).from(node1).withId(messageId).build());
+        getAndVerifyResponse(messageSink, messageId, true, true);
+    }
+
+    @Test
+    public void rejectSortedReadForTokenOutOfRange() throws Exception
+    {
+        ListenableFuture<TokenRangeTestUtil.MessageDelivery> messageSink = registerOutgoingMessageSink();
+        int messageId = randomInt();
+        List<RowKey> keys = List.of(RowKey.of(key(metadata_nonreplicated, 50)), RowKey.of(key(metadata_nonreplicated, 200)));
+        ReadCommand command = SortedReadCommand.rows(command(50), keys, 0, 0);
+        handler.doVerb(Message.builder(SORTED_READ_REQ, command).from(node1).withId(messageId).build());
         getAndVerifyResponse(messageSink, messageId, true, true);
     }
 
