@@ -38,6 +38,11 @@ public class ArrayLiteral extends Term.Raw
         this.elements = elements;
     }
 
+    public List<Term.Raw> elements()
+    {
+        return elements;
+    }
+
     private Term.Raw forReceiver(ColumnSpecification receiver)
     {
         AbstractType<?> type = receiver.type.unwrap();

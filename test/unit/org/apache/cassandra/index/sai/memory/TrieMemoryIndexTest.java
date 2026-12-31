@@ -29,9 +29,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.IntFunction;
 
+import org.apache.cassandra.utils.ObjectSizes;
+import org.assertj.core.api.Assertions;
 import org.junit.Before;
 import org.junit.Test;
 
@@ -40,6 +43,7 @@ import com.google.common.collect.Ordering;
 import org.apache.cassandra.SchemaLoader;
 import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.cql3.statements.schema.IndexTarget;
+import org.apache.cassandra.db.BufferClustering;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.DataRange;
 import org.apache.cassandra.db.DecoratedKey;
@@ -49,13 +53,16 @@ import org.apache.cassandra.db.marshal.CompositeType;
 import org.apache.cassandra.db.marshal.DecimalType;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.LongType;
+import org.apache.cassandra.db.marshal.ReversedType;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.db.marshal.TimestampType;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.index.TargetParser;
 import org.apache.cassandra.index.sai.IndexContext;
+import org.apache.cassandra.index.sai.SAIUtil;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
+import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
 import org.apache.cassandra.index.sai.iterators.KeyRangeUnionIterator;
 import org.apache.cassandra.index.sai.plan.Expression;
@@ -72,6 +79,8 @@ import org.apache.cassandra.utils.Pair;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 import org.apache.cassandra.utils.bytecomparable.ByteSource;
 import org.apache.cassandra.utils.bytecomparable.ByteSourceInverse;
+import org.github.jamm.MemoryMeter;
+import org.github.jamm.MemoryMeter.Guess;
 
 import static org.apache.cassandra.inject.InvokePointBuilder.newInvokePoint;
 import static org.junit.Assert.assertEquals;
@@ -84,6 +93,10 @@ public class TrieMemoryIndexTest
     private static final String PART_KEY_COL = "key";
     private static final String REG_COL = "col";
     public static final long[] EMTPY_LONG_ARRAY = {};
+    private static final MemoryMeter METER = MemoryMeter.builder()
+                                                        .withGuessing(Guess.INSTRUMENTATION_AND_SPECIFICATION,
+                                                                      Guess.UNSAFE)
+                                                        .build();
 
     private static DecoratedKey key = Murmur3Partitioner.instance.decorateKey(ByteBufferUtil.bytes("key"));
 
@@ -133,7 +146,7 @@ public class TrieMemoryIndexTest
     public void testDocumentLengthHeap()
     {
         // Values without terms, so that only the document length uses heap
-        TrieMemoryIndex index = new TrieMemoryIndex(newIndexContext(UTF8Type.instance, UTF8Type.instance, Map.of("index_analyzer", "standard")));
+        TrieMemoryIndex index = new TrieMemoryIndex(newIndexContext(UTF8Type.instance, null, UTF8Type.instance, Map.of("index_analyzer", "standard")));
         DecoratedKey key = makeKey(table, "0");
         LongAdder onHeap = new LongAdder();
         index.add(key, Clustering.EMPTY, UTF8Type.instance.decompose(""), onHeap::add, allocatedBytes -> {});
@@ -144,7 +157,8 @@ public class TrieMemoryIndexTest
         assertEquals(documentLength, onHeap.sum());
 
         index.update(key, Clustering.EMPTY, UTF8Type.instance.decompose(" "), null, onHeap::add, allocatedBytes -> {}, null);
-        assertEquals(0, onHeap.sum());
+        // the hash table keeps its slot, one of 16 for 12 entries
+        Assertions.assertThat(onHeap.sum()).isBetween(0L, ObjectSizes.sizeOfReferenceArray(16) / 12 + 1);
 
         index.update(key, Clustering.EMPTY, null, UTF8Type.instance.decompose(""), onHeap::add, allocatedBytes -> {}, null);
         assertEquals(documentLength, onHeap.sum());
@@ -526,6 +540,50 @@ public class TrieMemoryIndexTest
         assertTrue(String.format("Estimated %d, actual %d", estimated, actual), (double) Math.abs(estimated - actual) / (actual + 1) < 0.2);
     }
 
+    @Test
+    public void testRangeEstimatesUnderJA()
+    {
+        SAIUtil.setCurrentVersion(Version.JA);
+        try
+        {
+            int numRows = 2000;
+            long[] values = new long[numRows];
+            for (int i = 0; i < numRows; i++)
+                values[i] = (i - 1000L) * 1000L;
+
+            for (AbstractType<?> columnType : new AbstractType<?>[]{ LongType.instance, ReversedType.getInstance(LongType.instance) })
+            {
+                IndexContext context = newIndexContext(UTF8Type.instance, columnType);
+                TrieMemoryIndex index = new TrieMemoryIndex(context);
+                for (int i = 0; i < numRows; i++)
+                    index.add(makeKey(table, Integer.toString(i)), Clustering.EMPTY, LongType.instance.decompose(values[i]), allocatedBytes -> {}, allocatedBytes -> {});
+
+                testLongFilterEstimate(context, index, values, -500_000L, 500_000L);
+                testLongFilterEstimate(context, index, values, -900_000L, 0L);
+                testLongFilterEstimate(context, index, values, 0L, 900_000L);
+                testLongFilterEstimate(context, index, values, Long.MIN_VALUE, Long.MAX_VALUE);
+            }
+
+            CompositeType mapEntryType = CompositeType.getInstance(UTF8Type.instance, LongType.instance);
+            IndexContext entryContext = newIndexContext(UTF8Type.instance, mapEntryType);
+            TrieMemoryIndex entryIndex = new TrieMemoryIndex(entryContext);
+            for (int i = 0; i < 1000; i++)
+                entryIndex.add(makeKey(table, Integer.toString(i)), Clustering.EMPTY, mapEntryType.decompose("k", 1000L + i), allocatedBytes -> {}, allocatedBytes -> {});
+
+            Expression entryExpr = new Expression(entryContext);
+            entryExpr.add(Operator.GTE, mapEntryType.decompose("k", 1200L));
+            entryExpr.add(Operator.LTE, mapEntryType.decompose("k", 1700L));
+            long estimated = entryIndex.estimateMatchingRowsCount(entryExpr);
+            long actual = 501L;
+            assertTrue(String.format("Estimated %d, actual %d", estimated, actual),
+                       (double) Math.abs(estimated - actual) / (actual + 1) < 0.15);
+        }
+        finally
+        {
+            SAIUtil.resetCurrentVersion();
+        }
+    }
+
     private void shouldAcceptPrefixValuesForType(AbstractType<?> type, IntFunction<ByteBuffer> decompose)
     {
         final TrieMemoryIndex index = newTrieMemoryIndex(UTF8Type.instance, type);
@@ -554,24 +612,296 @@ public class TrieMemoryIndexTest
     }
 
 
-    private IndexContext newIndexContext(AbstractType<?> partitionKeyType, AbstractType<?> columnType)
+    @Test
+    public void testReportedOnHeapMemoryMatchesMeasuredNumericIndex()
     {
-        return newIndexContext(partitionKeyType, columnType, Map.of());
+        TrieMemoryIndex index = newTrieMemoryIndex(Int32Type.instance, Int32Type.instance);
+        long deepSizeBefore = measuredUsedOnHeap(index);
+        AtomicLong reportedOnHeap = new AtomicLong();
+
+        int numRows = 10_000;
+        for (int i = 0; i < numRows; i++)
+        {
+            DecoratedKey pk = makeKey(table, Integer.toString(i));
+            index.add(pk, Clustering.EMPTY, Int32Type.instance.decompose(i), reportedOnHeap::addAndGet, offHeap -> {});
+        }
+
+        long actualOnHeap = measuredUsedOnHeap(index) - deepSizeBefore;
+        assertHeapWithinTolerance("numeric index (10k distinct values)", reportedOnHeap.get(), actualOnHeap, 0.15);
     }
 
-    private IndexContext newIndexContext(AbstractType<?> partitionKeyType, AbstractType<?> columnType, Map<String, String> indexOptions)
+    @Test
+    public void testReportedOnHeapMemoryMatchesMeasuredTextIndex()
     {
-        table = TableMetadata.builder(KEYSPACE, TABLE)
-                             .addPartitionKeyColumn(PART_KEY_COL, partitionKeyType)
-                             .addRegularColumn(REG_COL, columnType)
-                             .partitioner(Murmur3Partitioner.instance)
-                             .caching(CachingParams.CACHE_NOTHING)
-                             .build();
+        // Non-analyzed text with 10,000 distinct values
+        TrieMemoryIndex literalIndex = newTrieMemoryIndex(Int32Type.instance, UTF8Type.instance);
+        long literalBefore = measuredUsedOnHeap(literalIndex);
+        AtomicLong literalReported = new AtomicLong();
 
-        Map<String, String> options = new HashMap<>();
+        int numRows = 10_000;
+        for (int i = 0; i < numRows; i++)
+        {
+            DecoratedKey pk = makeKey(table, Integer.toString(i));
+            literalIndex.add(pk, Clustering.EMPTY, UTF8Type.instance.decompose("value_" + i), literalReported::addAndGet, offHeap -> {});
+        }
+
+        long literalActual = measuredUsedOnHeap(literalIndex) - literalBefore;
+        assertHeapWithinTolerance("literal text index (10k distinct values)", literalReported.get(), literalActual, 0.15);
+
+        // Analyzed text with 10,000 distinct terms across 100 documents (100 terms per doc)
+        IndexContext analyzedContext = newIndexContext(Int32Type.instance, null, UTF8Type.instance, Map.of("index_analyzer", "standard"));
+        warmUpAnalyzer(analyzedContext);
+        TrieMemoryIndex analyzedIndex = new TrieMemoryIndex(analyzedContext);
+        long analyzedBefore = measuredUsedOnHeap(analyzedIndex);
+        AtomicLong analyzedReported = new AtomicLong();
+
+        int docs = 100;
+        int termsPerDoc = 100;
+        for (int d = 0; d < docs; d++)
+        {
+            StringBuilder sb = new StringBuilder(termsPerDoc * 12);
+            for (int t = 0; t < termsPerDoc; t++)
+            {
+                if (t > 0)
+                    sb.append(' ');
+                sb.append("term").append(d).append('x').append(t);
+            }
+            DecoratedKey pk = makeKey(table, Integer.toString(d));
+            analyzedIndex.add(pk, Clustering.EMPTY, UTF8Type.instance.decompose(sb.toString()), analyzedReported::addAndGet, offHeap -> {});
+        }
+
+        long analyzedActual = measuredUsedOnHeap(analyzedIndex) - analyzedBefore;
+        assertHeapWithinTolerance("analyzed text index (10k distinct terms)", analyzedReported.get(), analyzedActual, 0.15);
+    }
+
+    @Test
+    public void testUpdateAndRemovalOnHeapAccountingMatchesMeasured()
+    {
+        IndexContext context = newIndexContext(Int32Type.instance, null, UTF8Type.instance, Map.of("index_analyzer", "standard"));
+        warmUpAnalyzer(context);
+        TrieMemoryIndex index = new TrieMemoryIndex(context);
+        long deepSizeBefore = measuredUsedOnHeap(index);
+        AtomicLong reportedOnHeap = new AtomicLong();
+
+        // Build a term repeated 150 times so frequency exceeds the Integer cache, plus distinct terms
+        StringBuilder repeated = new StringBuilder();
+        for (int i = 0; i < 150; i++)
+            repeated.append("hot ");
+        String hotDoc = repeated.toString();
+
+        int numRows = 1_000;
+        DecoratedKey[] pks = new DecoratedKey[numRows];
+        for (int i = 0; i < numRows; i++)
+        {
+            pks[i] = makeKey(table, Integer.toString(i));
+            ByteBuffer initial = UTF8Type.instance.decompose(hotDoc + "old" + i);
+            index.add(pks[i], Clustering.EMPTY, initial, reportedOnHeap::addAndGet, offHeap -> {});
+        }
+
+        long afterAddsReported = reportedOnHeap.get();
+        long afterAddsActual = measuredUsedOnHeap(index) - deepSizeBefore;
+        assertHeapWithinTolerance("after initial adds", afterAddsReported, afterAddsActual, 0.15);
+
+        // Update each row to replace old term with new term and reduce hot frequency back to 1
+        for (int i = 0; i < numRows; i++)
+        {
+            ByteBuffer oldVal = UTF8Type.instance.decompose(hotDoc + "old" + i);
+            ByteBuffer newVal = UTF8Type.instance.decompose("hot new" + i);
+            index.update(pks[i], Clustering.EMPTY, oldVal, newVal, reportedOnHeap::addAndGet, offHeap -> {}, null);
+        }
+
+        long afterUpdatesReported = reportedOnHeap.get();
+        long afterUpdatesActual = measuredUsedOnHeap(index) - deepSizeBefore;
+        assertHeapWithinTolerance("after updates", afterUpdatesReported, afterUpdatesActual, 0.15);
+
+        // Repeat update with the same value twice to verify updates do not leak docLengths accounting
+        for (int i = 0; i < numRows; i++)
+        {
+            ByteBuffer sameVal = UTF8Type.instance.decompose("hot new" + i);
+            index.update(pks[i], Clustering.EMPTY, sameVal, sameVal, reportedOnHeap::addAndGet, offHeap -> {}, null);
+        }
+        long afterFirstRepeat = reportedOnHeap.get();
+        for (int i = 0; i < numRows; i++)
+        {
+            ByteBuffer sameVal = UTF8Type.instance.decompose("hot new" + i);
+            index.update(pks[i], Clustering.EMPTY, sameVal, sameVal, reportedOnHeap::addAndGet, offHeap -> {}, null);
+        }
+        assertEquals("Repeated updates with unchanged terms must not leak reported heap",
+                     afterFirstRepeat, reportedOnHeap.get());
+
+        // Remove all values from every row; reported heap must stay non-negative and match retained empty structures
+        for (int i = 0; i < numRows; i++)
+        {
+            ByteBuffer oldVal = UTF8Type.instance.decompose("hot new" + i);
+            index.update(pks[i], Clustering.EMPTY, oldVal, null, reportedOnHeap::addAndGet, offHeap -> {}, null);
+        }
+
+        long afterRemovalsReported = reportedOnHeap.get();
+        long afterRemovalsActual = measuredUsedOnHeap(index) - deepSizeBefore;
+        assertTrue("Reported heap must not drift negative: " + afterRemovalsReported, afterRemovalsReported > 0);
+        assertHeapWithinTolerance("after removals", afterRemovalsReported, afterRemovalsActual, 0.15);
+    }
+
+    @Test
+    public void testClusteredTablesAccountingMatchesMeasured()
+    {
+        // Case A: many distinct partitions with non-empty text clustering columns
+        IndexContext distinctContext = newIndexContext(Int32Type.instance, UTF8Type.instance, Int32Type.instance, Map.of());
+        TrieMemoryIndex distinctIndex = new TrieMemoryIndex(distinctContext);
+        long distinctBefore = measuredUsedOnHeap(distinctIndex);
+        AtomicLong distinctReported = new AtomicLong();
+
+        String clusteringPadding = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+        int distinctRows = 5_000;
+        for (int i = 0; i < distinctRows; i++)
+        {
+            DecoratedKey pk = makeKey(table, Integer.toString(i));
+            Clustering<ByteBuffer> ck = BufferClustering.make(UTF8Type.instance.decompose(clusteringPadding + i));
+            distinctIndex.add(pk, ck, Int32Type.instance.decompose(i), distinctReported::addAndGet, offHeap -> {});
+        }
+
+        long distinctActual = measuredUsedOnHeap(distinctIndex) - distinctBefore;
+        assertHeapWithinTolerance("clustered table (5k distinct partitions)", distinctReported.get(), distinctActual, 0.15);
+
+        // Case B: wide partitions with many clustering rows sharing one 1 KiB DecoratedKey
+        IndexContext wideContext = newIndexContext(UTF8Type.instance, Int32Type.instance, Int32Type.instance, Map.of());
+        TrieMemoryIndex wideIndex = new TrieMemoryIndex(wideContext);
+        long wideBefore = measuredUsedOnHeap(wideIndex);
+        AtomicLong wideReported = new AtomicLong();
+
+        StringBuilder keyPad = new StringBuilder(1024);
+        for (int i = 0; i < 1000; i++)
+            keyPad.append('k');
+        String widePrefix = keyPad.toString();
+
+        int partitions = 5;
+        int rowsPerPartition = 1_000;
+        for (int p = 0; p < partitions; p++)
+        {
+            DecoratedKey sharedPk = makeKey(table, widePrefix + p);
+            for (int r = 0; r < rowsPerPartition; r++)
+            {
+                Clustering<ByteBuffer> ck = BufferClustering.make(Int32Type.instance.decompose(r));
+                wideIndex.add(sharedPk, ck, Int32Type.instance.decompose(p * rowsPerPartition + r), wideReported::addAndGet, offHeap -> {});
+            }
+        }
+
+        long wideActual = measuredUsedOnHeap(wideIndex) - wideBefore;
+        assertHeapWithinTolerance("wide partitions (shared 1 KiB DecoratedKey)", wideReported.get(), wideActual, 0.15);
+    }
+
+    @Test
+    public void testSharedAndFreshDecoratedKeyRemovalAccounting()
+    {
+        String keyStr = "k".repeat(1024);
+        int rows = 1_000;
+
+        // Add with one shared DecoratedKey, remove with a fresh equal DecoratedKey per row.
+        IndexContext ctx1 = newIndexContext(UTF8Type.instance, Int32Type.instance, UTF8Type.instance, Map.of("index_analyzer", "standard"));
+        warmUpAnalyzer(ctx1);
+        TrieMemoryIndex sharedToFresh = new TrieMemoryIndex(ctx1);
+        long before1 = measuredUsedOnHeap(sharedToFresh);
+        AtomicLong reported1 = new AtomicLong();
+
+        DecoratedKey sharedPk = makeKey(table, keyStr);
+        for (int r = 0; r < rows; r++)
+        {
+            Clustering<ByteBuffer> ck = BufferClustering.make(Int32Type.instance.decompose(r));
+            sharedToFresh.add(sharedPk, ck, UTF8Type.instance.decompose("alpha beta" + r), reported1::addAndGet, offHeap -> {});
+        }
+        assertEquals(rows, sharedToFresh.getDocLengths().size());
+        for (Integer len : sharedToFresh.getDocLengths().values())
+            assertEquals(Integer.valueOf(2), len);
+        assertHeapWithinTolerance("shared add", reported1.get(), measuredUsedOnHeap(sharedToFresh) - before1, 0.15);
+
+        for (int r = 0; r < rows; r++)
+        {
+            DecoratedKey freshPk = makeKey(table, keyStr);
+            Clustering<ByteBuffer> ck = BufferClustering.make(Int32Type.instance.decompose(r));
+            sharedToFresh.update(freshPk, ck, UTF8Type.instance.decompose("alpha beta" + r), null, reported1::addAndGet, offHeap -> {}, null);
+        }
+        assertEquals(0, sharedToFresh.getDocLengths().size());
+        assertTrue("Reported heap must remain positive after shared->fresh removals: " + reported1.get(), reported1.get() > 0);
+        assertHeapWithinTolerance("shared add -> fresh remove", reported1.get(), measuredUsedOnHeap(sharedToFresh) - before1, 0.15);
+
+        // Add with a fresh equal DecoratedKey per row, remove with one shared DecoratedKey.
+        IndexContext ctx2 = newIndexContext(UTF8Type.instance, Int32Type.instance, UTF8Type.instance, Map.of("index_analyzer", "standard"));
+        warmUpAnalyzer(ctx2);
+        TrieMemoryIndex freshToShared = new TrieMemoryIndex(ctx2);
+        long before2 = measuredUsedOnHeap(freshToShared);
+        AtomicLong reported2 = new AtomicLong();
+
+        for (int r = 0; r < rows; r++)
+        {
+            DecoratedKey freshPk = makeKey(table, keyStr);
+            Clustering<ByteBuffer> ck = BufferClustering.make(Int32Type.instance.decompose(r));
+            freshToShared.add(freshPk, ck, UTF8Type.instance.decompose("alpha beta" + r), reported2::addAndGet, offHeap -> {});
+        }
+        assertHeapWithinTolerance("fresh add", reported2.get(), measuredUsedOnHeap(freshToShared) - before2, 0.15);
+
+        DecoratedKey sharedRemovePk = makeKey(table, keyStr);
+        for (int r = 0; r < rows; r++)
+        {
+            Clustering<ByteBuffer> ck = BufferClustering.make(Int32Type.instance.decompose(r));
+            freshToShared.update(sharedRemovePk, ck, UTF8Type.instance.decompose("alpha beta" + r), null, reported2::addAndGet, offHeap -> {}, null);
+        }
+        assertEquals(0, freshToShared.getDocLengths().size());
+        assertTrue("Reported heap must remain positive after fresh->shared removals: " + reported2.get(), reported2.get() > 0);
+        assertHeapWithinTolerance("fresh add -> shared remove", reported2.get(), measuredUsedOnHeap(freshToShared) - before2, 0.15);
+    }
+
+    private static long measuredUsedOnHeap(TrieMemoryIndex index)
+    {
+        return METER.measureDeep(index) - index.unusedReservedOnHeapMemory();
+    }
+
+    private static void warmUpAnalyzer(IndexContext context)
+    {
+        // Initialize any lazy schema-level analyzer state on IndexContext before taking the baseline deep size.
+        var analyzer = context.getAnalyzerFactory().create();
+        try
+        {
+            analyzer.reset(UTF8Type.instance.decompose("warmup"));
+            while (analyzer.hasNext())
+                analyzer.next();
+        }
+        finally
+        {
+            analyzer.end();
+        }
+    }
+
+    private static void assertHeapWithinTolerance(String label, long reported, long actual, double maxRelativeError)
+    {
+        double ratio = (double) reported / actual;
+        double error = Math.abs(ratio - 1.0);
+        assertTrue(String.format("%s: reported=%d B, actual=%d B (ratio=%.3f, error=%.1f%% > %.1f%%)",
+                                 label, reported, actual, ratio, error * 100.0, maxRelativeError * 100.0),
+                   error <= maxRelativeError);
+    }
+
+    private IndexContext newIndexContext(AbstractType<?> partitionKeyType, AbstractType<?> columnType)
+    {
+        return newIndexContext(partitionKeyType, null, columnType, Map.of());
+    }
+
+    private IndexContext newIndexContext(AbstractType<?> partitionKeyType,
+                                         AbstractType<?> clusteringType,
+                                         AbstractType<?> columnType,
+                                         Map<String, String> extraOptions)
+    {
+        TableMetadata.Builder builder = TableMetadata.builder(KEYSPACE, TABLE)
+                                                     .addPartitionKeyColumn(PART_KEY_COL, partitionKeyType);
+        if (clusteringType != null)
+            builder.addClusteringColumn("ck", clusteringType);
+        table = builder.addRegularColumn(REG_COL, columnType)
+                       .partitioner(Murmur3Partitioner.instance)
+                       .caching(CachingParams.CACHE_NOTHING)
+                       .build();
+
+        Map<String, String> options = new HashMap<>(extraOptions);
         options.put(IndexTarget.CUSTOM_INDEX_OPTION_NAME, StorageAttachedIndex.class.getCanonicalName());
         options.put("target", REG_COL);
-        options.putAll(indexOptions);
 
         IndexMetadata indexMetadata = IndexMetadata.fromSchemaMetadata("col_index", IndexMetadata.Kind.CUSTOM, options);
         Pair<ColumnMetadata, IndexTarget.Type> target = TargetParser.parse(table, indexMetadata);

@@ -33,6 +33,7 @@ import org.apache.cassandra.cql3.CQL3Type;
 import org.apache.cassandra.cql3.ColumnIdentifier;
 import org.apache.cassandra.cql3.ColumnSpecification;
 import org.apache.cassandra.cql3.Constants;
+import org.apache.cassandra.cql3.DocumentPath;
 import org.apache.cassandra.cql3.FieldIdentifier;
 import org.apache.cassandra.cql3.Lists;
 import org.apache.cassandra.cql3.Maps;
@@ -660,9 +661,10 @@ public interface Selectable extends AssignmentTestable
             if (!type.isUDT())
             {
                 throw new InvalidRequestException(
-                        String.format("Invalid field selection: %s of type %s is not a user type",
+                        String.format("Invalid field selection: %s of type %s is not a user type%s",
                                 selected,
-                                type.asCQL3Type()));
+                                type.asCQL3Type(),
+                                selected instanceof ColumnMetadata && DocumentPath.canHaveDocuments((ColumnMetadata) selected) ? ". Paths of a document can only be used in WHERE and ORDER BY" : ""));
             }
 
             UserType ut = (UserType) type;
