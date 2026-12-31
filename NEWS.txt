@@ -954,6 +954,8 @@ Upgrading
       ambiguity error they gave before.
     - A materialized view's internal SELECT is prepared again when the view's definition changes: a view of every
       column built after its base table gets a column has that column's cells.
+    - CREATE MATERIALIZED VIEW refuses a filter that can't be applied, such as an empty partition key (k = '') or a null
+      (c = null). Every write to the base table of such a view failed until the view was dropped.
     - The offline tools that write sstables (sstableupgrade, sstablescrub, sstablesplit) and clients such as
       CQLSSTableWriter write what a node in their configured storage compatibility mode writes: the
       storage_compatibility_mode of the cassandra.yaml they read or, for a client, the system property
