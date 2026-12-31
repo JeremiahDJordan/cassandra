@@ -176,6 +176,14 @@ public abstract class Filter
         }
 
         /**
+         * @return whether the path ends in {@link EscapedPaths#EACH}, so that it can also have an object that satisfies the filter
+         */
+        public boolean takesObject()
+        {
+            return !segments.isEmpty() && segments.get(segments.size() - 1).equals(EscapedPaths.EACH);
+        }
+
+        /**
          * @return {@link JsonValue.Kind#OBJECT} if the filter names members, {@link JsonValue.Kind#ARRAY} if it names positions, {@code null} if it is about the elements themselves
          */
         @Nullable
@@ -359,6 +367,14 @@ public abstract class Filter
             this.pattern = pattern;
             this.area = area;
             this.ranges = Collections.unmodifiableList(ranges);
+        }
+
+        /**
+         * @return the same operator with the same operands at another path
+         */
+        Condition at(List<String> segments, Operator operator)
+        {
+            return new Condition(EscapedPaths.join(segments), segments, operator, literals, pattern, area, ranges);
         }
 
         /**

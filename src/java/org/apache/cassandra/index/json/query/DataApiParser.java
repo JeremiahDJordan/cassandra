@@ -226,6 +226,8 @@ final class DataApiParser extends SearchParser
             List<String> segments = EscapedPaths.split(name);
             if (segments.size() > 1 && segments.get(0).equals(SpecialNames.ID))
                 throw new InvalidRequestException("A path can't go below _id");
+            if (segments.contains(EscapedPaths.EACH))
+                throw new InvalidRequestException("Each object of an array can't be in a path");
             return SearchWriter.path(segments);
         }
         catch (IllegalArgumentException | InvalidRequestException e)

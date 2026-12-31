@@ -37,6 +37,7 @@ import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.json.JsonExpression;
 import org.apache.cassandra.index.json.model.JsonValue;
 import org.apache.cassandra.index.json.model.JsonValue.ArrayValue;
+import org.apache.cassandra.index.json.model.EscapedPaths;
 import org.apache.cassandra.index.json.model.JsonValue.Kind;
 import org.apache.cassandra.index.json.model.JsonValue.ObjectValue;
 import org.apache.cassandra.index.json.model.JsonValue.TextValue;
@@ -62,6 +63,7 @@ final class OpenSearchParser extends SearchParser
     private static final String ALL = object();
     private static final String NONE = or(List.of());
     private static final String KEYWORD = ".keyword";
+    private static final String NESTED_CANNOT_RANK = "A nested query can't rank. Move it to filter, use a score_mode of none, or add a sort";
     private static final Pattern DISTANCE = Pattern.compile("([+]?(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)(?:[Ee][+-]?[0-9]+)?)\\s*([a-zA-Z]*)");
 
     private enum Score
@@ -80,6 +82,9 @@ final class OpenSearchParser extends SearchParser
     @Nullable
     private String alternatives;
     private boolean knn;
+    /** The names on the way to the elements that the clause is about, {@code null} outside of a nested query. */
+    @Nullable
+    private List<String> nested;
 
     OpenSearchParser(@Nullable TextPaths texts, Supplier<ColumnMetadata> vectorColumn, int limit, boolean count)
     {
@@ -159,10 +164,12 @@ final class OpenSearchParser extends SearchParser
                 String name = text(body.get("field"), at + ".field");
                 if (name.contains("*"))
                     throw unsupported(at + ".field", "A wildcard in the field name");
-                return condition(field(name, at + ".field").path, "$hasValue", "true");
+                return condition(field(name, at + ".field").ways, "$hasValue", "true");
             case "ids":
+                if (nested != null)
+                    throw error(at, "The key is that of the document. Move ids out of the nested query");
                 options(body, at, "values");
-                return terms(new Field("_id", "_id", -1), body.get("values"), at + ".values");
+                return terms(new Field("_id", "_id", "_id", -1), body.get("values"), at + ".values");
             case "terms":
                 String key = fieldName(body, at, "value_type");
                 options(body, at, key, "value_type");
@@ -176,6 +183,8 @@ final class OpenSearchParser extends SearchParser
                 return geo(kind, body, at);
             case "knn":
                 return knn(body, at, depth, score);
+            case "nested":
+                return nested(body, at, depth, score);
             case "range":
             case "match":
             case "match_phrase":
@@ -254,6 +263,8 @@ final class OpenSearchParser extends SearchParser
     {
         if (score == Score.FILTER || count)
             return false;
+        if (nested != null)
+            throw error(at, NESTED_CANNOT_RANK);
         if (score == Score.NESTED || ranked || knn)
             throw error(at, "Only one query can rank. Move it to filter, or add a sort");
         ranked = true;
@@ -264,12 +275,15 @@ final class OpenSearchParser extends SearchParser
     {
         final String name;
         final String path;
+        /** The path that also goes through arrays of objects. In a nested query it begins at the element. */
+        final String ways;
         final int text;
 
-        Field(String name, String path, int text)
+        Field(String name, String path, String ways, int text)
         {
             this.name = name;
             this.path = path;
+            this.ways = ways;
             this.text = text;
         }
     }
@@ -293,11 +307,71 @@ final class OpenSearchParser extends SearchParser
         {
             String parent = path.substring(0, path.length() - KEYWORD.length());
             if (texts.indexOf(parent) >= 0)
+            {
                 path = parent;
+                names = names.subList(0, names.size() - 1);
+            }
         }
         if (text >= 0 && (names.contains("*") || path.contains(",") || !path.trim().equals(path)))
             throw unsupported(at, "A wildcard, comma or surrounding space in a text path");
-        return new Field(name, path, text);
+        if (nested == null)
+            return new Field(name, path, ways(names), text);
+        if (names.size() <= nested.size() || !names.subList(0, nested.size()).equals(nested))
+            throw error(at, "In a nested query the names of fields begin with its path, as in " + String.join(".", nested) + ".name");
+        return new Field(name, path, ways(names.subList(nested.size(), names.size())), text);
+    }
+
+    /**
+     * @return the path through objects or arrays of objects. Digits after the name of an array are a position
+     */
+    private static String ways(List<String> names)
+    {
+        List<String> steps = new ArrayList<>();
+        for (int i = 0; i < names.size(); i++)
+        {
+            if (i > 0 && !EscapedPaths.isAllDigits(names.get(i)))
+                steps.add(EscapedPaths.EACH);
+            steps.add(names.get(i));
+        }
+        return EscapedPaths.join(steps);
+    }
+
+    /**
+     * One object of an array, or the object in its place, matches the query.
+     */
+    private String nested(ObjectValue body, String at, int depth, Score score)
+    {
+        options(body, at, "path", "query", "score_mode", "ignore_unmapped");
+        if (body.get("ignore_unmapped") != null)
+            bool(body.get("ignore_unmapped"), at + ".ignore_unmapped");
+        String mode = option(body, "score_mode", at, "avg");
+        if (!List.of("none", "avg", "max", "min", "sum").contains(mode))
+            throw unsupported(at + ".score_mode", "This score_mode");
+        // the sum would be that of the objects that match
+        if (mode.equals("sum") && score != Score.FILTER && !count)
+            throw error(at, NESTED_CANNOT_RANK);
+        if (body.get("query") == null)
+            throw error(at, "Expected a query");
+        List<String> outer = nested;
+        List<String> names = Arrays.asList(text(body.get("path"), at + ".path").split("\\.", -1));
+        try
+        {
+            SearchWriter.path(names);
+        }
+        catch (InvalidRequestException e)
+        {
+            throw error(at + ".path", e.getMessage());
+        }
+        if (outer != null && (names.size() <= outer.size() || !names.subList(0, outer.size()).equals(outer)))
+            throw error(at + ".path", "The path of a nested query in another one begins with the path of that one");
+        nested = names;
+        // without words it has the same score for all, as such a query has alone
+        String query = clause(body.get("query"), at + ".query", depth + 1, score == Score.FILTER || mode.equals("none") ? Score.FILTER : Score.NESTED);
+        nested = outer;
+        if (query.equals(NONE))
+            return NONE;
+        String array = ways(outer == null ? names : names.subList(outer.size(), names.size())) + '.' + EscapedPaths.escape(EscapedPaths.EACH);
+        return condition(array, "$elemMatch", query.equals(ALL) ? and(List.of()) : query);
     }
 
     private String terms(Field field, JsonValue values, String at)
@@ -320,7 +394,7 @@ final class OpenSearchParser extends SearchParser
         }
         if (parts.isEmpty())
             return NONE;
-        return field.text < 0 ? condition(field.path, "$in", list(parts)) : condition(field.path, "$match", object("word", list(parts)));
+        return field.text < 0 ? condition(field.ways, "$in", list(parts)) : condition(field.path, "$match", object("word", list(parts)));
     }
 
     private static String range(Field field, ObjectValue body, String at)
@@ -348,10 +422,22 @@ final class OpenSearchParser extends SearchParser
             bounds[offset + 1] = scalar(bound, at + '.' + key);
         }
         if (kind == null)
-            return condition(field.path, "$hasValue", "true");
-        // Both bounds have to hold for the same element.
+            return condition(field.ways, "$hasValue", "true");
         String range = object(bounds);
-        return or(List.of(object(field.path, range), condition(field.path, "$elemMatch", range)));
+        String each = '.' + EscapedPaths.escape(EscapedPaths.EACH) + '.';
+        int last = field.ways.lastIndexOf(each);
+        if (last < 0 || bounds[0] == null || bounds[2] == null)
+            return anyInRange(field.ways, range);
+        // the same value has to be in both bounds, and not one of another object
+        return condition(field.ways.substring(0, last + each.length() - 1), "$elemMatch", anyInRange(field.ways.substring(last + each.length()), range));
+    }
+
+    /**
+     * Both bounds have to hold for the same element.
+     */
+    private static String anyInRange(String path, String range)
+    {
+        return or(List.of(object(path, range), condition(path, "$elemMatch", range)));
     }
 
     private String term(String kind, Field field, ObjectValue body, String at, Score score)
@@ -391,7 +477,7 @@ final class OpenSearchParser extends SearchParser
         String parameter = body.get("value") == null ? alias : "value";
         JsonValue operand = body.get(parameter);
         if (term && field.text < 0)
-            return condition(field.path, "$eq", scalar(operand, at + '.' + parameter));
+            return condition(field.ways, "$eq", scalar(operand, at + '.' + parameter));
 
         String word = asText(operand, at + '.' + parameter);
         warn(field, word, !term && !fuzzy);
@@ -403,8 +489,8 @@ final class OpenSearchParser extends SearchParser
             if (word.codePointCount(0, word.length()) > StringPattern.MAX_WORD_CHARACTERS)
                 edits = 0;
             if (field.text < 0)
-                return word.isEmpty() || edits == 0 ? condition(field.path, "$eq", string(word))
-                                                   : condition(field.path, "$fuzzy", fuzzy(word, edits, prefix));
+                return word.isEmpty() || edits == 0 ? condition(field.ways, "$eq", string(word))
+                                                   : condition(field.ways, "$fuzzy", fuzzy(word, edits, prefix));
             boolean rank = term && ranks(score, at);
             if (word.isEmpty())
                 return NONE;
@@ -436,12 +522,12 @@ final class OpenSearchParser extends SearchParser
             return condition(field.path, "$match", object("like", string(like), "escape", string("\\"), "asWritten", "true"));
         if (CharMatcher.is('%').matchesAllOf(like))
             return regex(field, ".*");
-        return object(field.path, object("$like", string(like), "$escape", string("\\")));
+        return object(field.ways, object("$like", string(like), "$escape", string("\\")));
     }
 
     private static String regex(Field field, String pattern)
     {
-        return field.text < 0 ? condition(field.path, "$regexp", string(pattern))
+        return field.text < 0 ? condition(field.ways, "$regexp", string(pattern))
                               : condition(field.path, "$match", object("regex", string(pattern)));
     }
 
@@ -553,7 +639,7 @@ final class OpenSearchParser extends SearchParser
         {
             if (!kind.equals("match") || edits != 0 || body.get("max_expansions") != null || body.get("minimum_should_match") != null)
                 throw unsupported(at, "This match on a field outside text_paths");
-            return condition(field.path, "$eq", scalar(query, at));
+            return condition(field.ways, "$eq", scalar(query, at));
         }
 
         Map<String, Float> paths = multi ? paths(body.get("fields"), at + ".fields") : Map.of(field.path, 1f);
@@ -783,7 +869,7 @@ final class OpenSearchParser extends SearchParser
         defaultValue(body, at, "validation_method", "STRICT");
         defaultValue(body, at, "ignore_unmapped", false);
         String position = at + '.' + name;
-        String path = field(name, position).path;
+        String path = field(name, position).ways;
         JsonValue shape = body.get(name);
         String area;
         if (distance)

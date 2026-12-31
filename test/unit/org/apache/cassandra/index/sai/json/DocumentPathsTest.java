@@ -476,12 +476,49 @@ public class DocumentPathsTest extends JsonCQLTester
         assertInvalid("doc.m CONTAINS ([0] = 1 AND [1] = 5)", "can't begin with a place");
         assertInvalid("doc.items NOT CONTAINS (color = 'red')", "Write NOT (doc.items CONTAINS (..))");
         assertInvalid("doc.items CONTAINS (color = 'red' AND = 5)", "but not on both");
-        assertInvalid("doc.items[*].color : 'red'", "Words can't be searched in one element of an array, as in doc.items[*].color");
-        assertInvalid("doc.items CONTAINS (color TOKEN_LIKE 'r%')", "Words can't be searched in one element of an array");
         assertInvalid("doc[*].color = 'red'", "[*] is not supported in doc[*].color");
         assertInvalid("doc.items CONTAINS (\"$x\" = 1)", "begins with $");
         for (String statement : List.of("DELETE FROM %s WHERE id = 'a' AND doc.items[*].color = 'red'", "SELECT FACET(QUERIES(doc.items CONTAINS (a = 1))) FROM %s"))
             assertThatThrownBy(() -> execute(statement)).as(statement).isInstanceOf(InvalidRequestException.class);
+    }
+
+    @Test
+    public void testWordsOfOneElement() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id text PRIMARY KEY, doc text)");
+        index = createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + JsonIndex.class.getName() + "' WITH OPTIONS = {'text_paths': 'items.name, items.parts.name, tags', 'index_analyzer': 'standard'}");
+        insert("both", "{\"items\": [{\"name\": \"Red shoe\", \"stock\": 3}, {\"name\": \"blue hat\", \"stock\": 0}], \"tags\": [\"big sale\", \"new\"]}");
+        insert("cross", "{\"items\": [{\"name\": \"red hat\", \"stock\": 0}, {\"name\": \"blue shoe\", \"stock\": 3}], \"tags\": [\"big\", \"sale\"]}");
+        insert("parts", "{\"items\": [{\"parts\": [{\"name\": \"red lace\", \"n\": 1}, {\"name\": \"sole\", \"n\": 2}]}]}");
+        insert("object", "{\"items\": {\"name\": \"red shoe\", \"stock\": 3}, \"tags\": \"big sale\"}");
+        insert("none", "{}");
+        insert("inner", "{\"items\": [[{\"name\": \"red shoe\", \"stock\": 3}], {\"name\": [[\"red shoe\"]], \"stock\": 3}], \"tags\": [[\"big sale\"]]}");
+        allIds = List.of("both", "cross", "parts", "object", "none", "inner");
+        beforeAndAfterFlush(() -> {
+            assertFinds("doc.items.name : 'red shoe'", "both", "cross", "object");
+            assertFinds("doc.items[*].name : 'red shoe'", "both");
+            assertFinds("doc.items CONTAINS (name : 'red' AND stock > 0)", "both");
+            assertFinds("doc.items CONTAINS (name : 'shoe' AND NOT (name : 'red'))", "cross");
+            assertFinds("doc.items CONTAINS (name : 'lace' OR stock = 0)", "both", "cross");
+            assertFinds("doc.items CONTAINS (name TOKEN_LIKE 'r%' AND stock = 0)", "cross");
+            assertFinds("doc.items[*].name : '\"red shoe\"'", "both");
+            assertFinds("doc.items[*].parts CONTAINS (name : 'red' AND n = 1)", "parts");
+            assertFinds("doc.items[*].parts CONTAINS (name : 'red' AND n = 2)");
+            assertFinds("doc.tags : 'big sale'", "both", "cross", "object");
+            assertFinds("doc.tags[*] : 'big sale'", "both");
+            assertFinds("doc.tags CONTAINS (: 'big sale')", "both");
+            assertFinds("doc.tags CONTAINS (TOKEN_LIKE 'sal%')", "both", "cross");
+            assertFinds("doc.tags CONTAINS (TOKEN_LIKE 'sal%' OR TOKEN_FUZZY 'nww'~1)", "both", "cross");
+            assertThat(ids("doc.tags CONTAINS (TOKEN_REGEX :pattern)", "sal.")).containsExactlyInAnyOrder("both", "cross");
+            assertThat(ids("doc.tags CONTAINS (: :words)", "big sale")).containsExactly("both");
+            // the words of an array directly in another one aren't found anywhere
+            assertFinds("doc.tags[*][*] : 'big sale'");
+            assertFinds("doc.items[*][*].name : 'red shoe'");
+            assertFinds("doc.items[*].name[*] : 'red shoe'");
+            assertFinds("doc.items[0].parts CONTAINS (name : 'red')", "parts");
+            assertFinds("doc.items[1].parts CONTAINS (name : 'red')");
+        });
+        assertInvalid("doc.items CONTAINS (stock : 'red')", "the path is not in the text_paths");
     }
 
     /**
@@ -595,7 +632,8 @@ public class DocumentPathsTest extends JsonCQLTester
                                          "LIKE 'a%'", "NOT LIKE '%b'", "LIKE 'a!%%' ESCAPE '!'", "NOT LIKE 'a!%%' ESCAPE '!'", "REGEX 'a.*'", "RLIKE 'a.*'", "FUZZY 'ab'", "FUZZY 'abc'~1",
                                          "CONTAINS (x = 1)", "CONTAINS (x = 1 AND y > 2)", "CONTAINS (x = 1 OR y > 2)", "CONTAINS (NOT (x = 1))", "CONTAINS (= 1 OR > 5)", "CONTAINS (>= 1 AND < 5)", "CONTAINS (LIKE 'a%')", "CONTAINS (x CONTAINS (y = 1 AND z = 2) AND w = 3)");
         List<String> paths = List.of("doc.a", "doc.\"a b\"", "doc['a b']", "doc.\"q\"\"q\"", "doc.a.b", "doc.a[0]", "doc.a[2].b", "doc['2'].b", "doc.text", "doc.v[*].x", "doc.v[*]", "doc.v[*][*]", "doc.v[*][1]", "doc.v[*][1].x", "doc.v[*].w[*].x", "doc.v[*].\"a b\"", "doc.v[*]['c d']", "doc.v[*].text", "doc.v[*].\"in\"", "doc.v[1][*].x");
-        List<String> conditions = new ArrayList<>(List.of("doc.name : 'red shoe'", "collection_count(doc.v[*].x) = 2", "collection_count(doc.v[*]) = 2", "doc.v CONTAINS (collection_count(x) > 1 AND y = 2)", "GEO_DISTANCE(doc.v[*].at, 'POINT(1 2)') < 5", "GEO_WITHIN_BOX(doc.v[*].at, 'POINT(1 2)', 'POINT(3 4)')",
+        List<String> conditions = new ArrayList<>(List.of("doc.name : 'red shoe'", "doc.v[*].name : '\"red shoe\"'", "doc.v CONTAINS (name : 'red' AND n = 1)", "doc.v[*].name TOKEN_LIKE 'r%'", "doc.v[*].name TOKEN_FUZZY 'red'~1", "doc.v[*] : 'red'",
+                                                          "collection_count(doc.v[*].x) = 2", "collection_count(doc.v[*]) = 2", "doc.v CONTAINS (collection_count(x) > 1 AND y = 2)", "GEO_DISTANCE(doc.v[*].at, 'POINT(1 2)') < 5", "GEO_WITHIN_BOX(doc.v[*].at, 'POINT(1 2)', 'POINT(3 4)')",
                                                           "doc.v CONTAINS (x = 1 AND (y = 2 OR NOT (z = 3 AND w[*].n = 4)))", "NOT (doc.v CONTAINS (x = 1))", "doc.v CONTAINS (x.y = 1 AND x[0] = 2 AND \"a b\".c = 3 AND in = 4 AND like LIKE 'a%')",
                                                           "doc.v CONTAINS (w CONTAINS (n = 1) OR w[*].n BETWEEN 2 AND 3)", "(doc.a = 1 OR doc.v[*].x = 2) AND doc.b = 3", "doc.v CONTAINS (x BETWEEN 1 AND 2)", "doc.v CONTAINS (x = 1 OR y BETWEEN 1 AND 2)", "doc.v CONTAINS (x NOT LIKE 'a%')"));
         for (String path : paths)
@@ -665,7 +703,6 @@ public class DocumentPathsTest extends JsonCQLTester
         }
         assertThat(ids("doc.v CONTAINS (text = (int) ? AND date IS MISSING)", 5)).containsExactly("text");
         assertThat(ids("doc.v CONTAINS (text IN (list<int>) ?)", List.of(4, 5))).containsExactly("text");
-        assertInvalid("doc.v CONTAINS (text : 'red')", "Words can't be searched in one element");
     }
 
     /**
