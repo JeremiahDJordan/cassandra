@@ -33,6 +33,7 @@ import java.util.TreeMap;
 import java.util.function.BiConsumer;
 import javax.annotation.Nullable;
 
+import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.DecoratedKey;
@@ -48,6 +49,7 @@ import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.partitions.FilteredPartition;
 import org.apache.cassandra.db.partitions.ImmutableBTreePartition;
 import org.apache.cassandra.db.partitions.PartitionIterator;
+import org.apache.cassandra.db.partitions.PartitionIterators;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterators;
 import org.apache.cassandra.db.rows.Row;
@@ -112,6 +114,10 @@ public final class SortedRead
         private final Map<RowKey, Candidate> candidates = new HashMap<>();
         /** The keys that were decided on, which happens once in a page. */
         private final Set<RowKey> judged = new HashSet<>();
+        /** The rows that were read by key because a replica hadn't listed them, since the range was started. */
+        private int differences;
+        /** How often a replica had another row than the reconciled one. */
+        private final Map<InetAddressAndPort, Integer> behind = new HashMap<>();
         /** The bytes of its rows, which the page gets back if the range is read again. */
         private long rowBytes;
 
@@ -119,6 +125,16 @@ public final class SortedRead
         {
             this.position = position;
             this.plan = plan;
+        }
+
+        private boolean isReadingRows()
+        {
+            for (Candidate candidate : candidates.values())
+            {
+                if (candidate.isRead)
+                    return true;
+            }
+            return false;
         }
 
         private AbstractBounds<PartitionPosition> bounds()
@@ -190,6 +206,11 @@ public final class SortedRead
             this.rows = new ReadResponse[range.lists.size()];
         }
 
+        private boolean isMissing()
+        {
+            return Arrays.asList(hits).contains(null);
+        }
+
         /**
          * @return whether all replicas have the same row, whose place is that of the first one
          */
@@ -252,6 +273,7 @@ public final class SortedRead
     private final QueryInfoTracker.ReadTracker readTracker;
     private final SortedReadRequests requests;
     private final int digestVersion;
+    private final int maxDifferences = CassandraRelevantProperties.SORTED_READS_MAX_READS_OF_DIFFERENCES.getInt();
     private final InetAddressAndPort self = FBUtilities.getBroadcastAddressAndPort();
 
     private final List<TokenRange> ranges = new ArrayList<>();
@@ -378,6 +400,7 @@ public final class SortedRead
         Map<InetAddressAndPort, List<Candidate>> reads = new LinkedHashMap<>();
         // of the results, and of the candidates, as each of them can be a row of the page
         int rowsBefore = 0;
+        TokenRange tooDifferent = null;
         Iterator<SortedPlace> resultPlaces = results.keySet().iterator();
         SortedPlace result = resultPlaces.hasNext() ? resultPlaces.next() : null;
         for (Candidate candidate : candidates.values())
@@ -393,6 +416,17 @@ public final class SortedRead
             if (candidate.isRead)
                 continue;
 
+            if (candidate.isMissing())
+            {
+                if (candidate.range.differences >= maxDifferences)
+                {
+                    // the rows that are being read tell which replica to replace
+                    if (certain.isEmpty() && reads.isEmpty() && !candidate.range.isReadingRows())
+                        tooDifferent = candidate.range;
+                    break;
+                }
+                candidate.range.differences++;
+            }
             candidate.isRead = true;
             if (!candidate.isCertain())
             {
@@ -409,8 +443,10 @@ public final class SortedRead
             }
         }
         for (Candidate candidate : certain)
-            put(candidate, candidate.hits[0].place, liveRow(candidate, candidate.hits[0].row));
+            put(candidate, candidate.hits[0].place, liveRow(candidate, candidate.hits[0].row, readTracker));
         requestRows(reads);
+        if (tooDifferent != null)
+            replaceMostBehind(tooDifferent);
         return !certain.isEmpty();
     }
 
@@ -747,7 +783,7 @@ public final class SortedRead
         command.setDigestVersion(digestVersion);
         if (command.digest(partition(candidate, row)).equals(hit.digest))
         {
-            put(candidate, hit.place, liveRow(candidate, row));
+            put(candidate, hit.place, liveRow(candidate, row, readTracker));
             return true;
         }
         candidate.hits[position] = null;
@@ -780,10 +816,13 @@ public final class SortedRead
                 resolver.preprocess(Message.remoteResponse(candidate.range.lists.get(i).node, Verb.READ_RSP, Collections.emptyMap(), candidate.rows[i]));
 
             FilteredPartition reconciled;
-            try (PartitionIterator partitions = filter.filter(resolver.resolve(), query.metadata(), query.nowInSec()))
+            try (PartitionIterator partitions = resolver.resolve())
             {
                 reconciled = liveRow(partitions);
             }
+            countBehind(candidate, reconciled);
+            if (reconciled != null)
+                reconciled = filtered(reconciled);
             Row row = reconciled == null ? null : reconciled.lastRow();
             put(candidate, row == null ? null : order.place(candidate.key, row, query.nowInSec()), reconciled);
         }
@@ -791,6 +830,31 @@ public final class SortedRead
             repair.maybeSendAdditionalWrites();
         for (ReadRepair<EndpointsForToken, ReplicaPlan.ForTokenRead> repair : repairs)
             repair.awaitWrites();
+    }
+
+    /**
+     * @return the row if it matches the query, or {@code null}
+     */
+    @Nullable
+    private FilteredPartition filtered(FilteredPartition row)
+    {
+        try (PartitionIterator partitions = filter.filter(PartitionIterators.singletonIterator(row.rowIterator()), query.metadata(), query.nowInSec()))
+        {
+            return liveRow(partitions);
+        }
+    }
+
+    private void countBehind(Candidate candidate, @Nullable FilteredPartition reconciled)
+    {
+        if (candidate.rows.length == 1)
+            return;
+        Row row = reconciled == null ? null : reconciled.lastRow();
+        for (int i = 0; i < candidate.rows.length; i++)
+        {
+            FilteredPartition own = liveRow(candidate, candidate.rows[i], QueryInfoTracker.ReadTracker.NOOP);
+            if (own == null ? row != null : !own.lastRow().equals(row))
+                candidate.range.behind.merge(candidate.range.lists.get(i).node, 1, Integer::sum);
+        }
     }
 
     /**
@@ -829,11 +893,10 @@ public final class SortedRead
     }
 
     /**
-     * @param response the row on which all replicas agree
-     * @return what a client sees of it, or {@code null} for nothing
+     * @return what a client sees of the row of a replica, or {@code null} for nothing
      */
     @Nullable
-    private FilteredPartition liveRow(Candidate candidate, ReadResponse response)
+    private FilteredPartition liveRow(Candidate candidate, ReadResponse response, QueryInfoTracker.ReadTracker readTracker)
     {
         UnfilteredPartitionIterator partitions = response.makeIterator(readByKey(candidate.key));
         if (readTracker != QueryInfoTracker.ReadTracker.NOOP)
@@ -870,23 +933,56 @@ public final class SortedRead
             if (positionOf(range, failed.node) < 0)
                 continue;
 
-            // each datacenter has its own quorum, so a replica of another one can't stand in
-            Replica spare = PASSED_LIMITS.contains(reason) || reason == RequestFailureReason.TIMEOUT || consistency == ConsistencyLevel.EACH_QUORUM
-                            ? null
-                            : range.plan.firstUncontactedCandidate(replica -> !range.contacted.contains(replica.endpoint()));
-            if (spare == null)
+            if (PASSED_LIMITS.contains(reason) || reason == RequestFailureReason.TIMEOUT || !replace(range, failed.node))
                 throw failure(range, failed.node, reason);
-
-            Tracing.trace("Reading {} from {} instead of {}", range.bounds(), spare, failed.node);
-            Set<InetAddressAndPort> contacts = new HashSet<>(range.plan.contacts().endpoints());
-            contacts.remove(failed.node);
-            contacts.add(spare.endpoint());
-            range.plan = range.plan.withContacts(range.plan.readCandidates().keep(contacts));
-            readTracker.onReplicaPlan(range.plan);
-            clear(range);
             replaced.add(range);
         }
         startLists(replaced);
+    }
+
+    /**
+     * Takes another replica in the place of the one that had old rows most often.
+     */
+    private void replaceMostBehind(TokenRange range)
+    {
+        InetAddressAndPort most = null;
+        for (NodeList list : range.lists)
+        {
+            if (most == null || range.behind.getOrDefault(list.node, 0) > range.behind.getOrDefault(most, 0))
+                most = list.node;
+        }
+        int blockFor = range.lists.size();
+        if (!replace(range, most))
+        {
+            TooManyDifferencesException exception = new TooManyDifferencesException(consistency, blockFor, range.bounds().toString(), maxDifferences);
+            exception.report(query.metadata());
+            throw exception;
+        }
+        startLists(Collections.singletonList(range));
+    }
+
+    /**
+     * Drops what the range has given so far, to be read again with another replica.
+     *
+     * @return whether there is a replica that the page hasn't used
+     */
+    private boolean replace(TokenRange range, InetAddressAndPort node)
+    {
+        // each datacenter has its own quorum, so a replica of another one can't stand in
+        Replica spare = consistency == ConsistencyLevel.EACH_QUORUM
+                        ? null
+                        : range.plan.firstUncontactedCandidate(replica -> !range.contacted.contains(replica.endpoint()));
+        if (spare == null)
+            return false;
+
+        Tracing.trace("Reading {} from {} instead of {}", range.bounds(), spare, node);
+        Set<InetAddressAndPort> contacts = new HashSet<>(range.plan.contacts().endpoints());
+        contacts.remove(node);
+        contacts.add(spare.endpoint());
+        range.plan = range.plan.withContacts(range.plan.readCandidates().keep(contacts));
+        readTracker.onReplicaPlan(range.plan);
+        clear(range);
+        return true;
     }
 
     /**
@@ -900,6 +996,8 @@ public final class SortedRead
             candidates.remove(candidate.place);
         range.candidates.clear();
         range.judged.clear();
+        range.differences = 0;
+        range.behind.clear();
         results.values().removeIf(result -> result.range == range);
         for (NodeList list : range.lists)
         {

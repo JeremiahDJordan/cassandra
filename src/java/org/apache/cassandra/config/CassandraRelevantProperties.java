@@ -648,11 +648,6 @@ public enum CassandraRelevantProperties
      * A search takes one for each 1,000 lists that it opens.
      */
     JSON_INDEX_MAX_RANKED_SEARCHES("cassandra.index.json.max_ranked_searches"),
-    /**
-     * The reads by key that a page of a sorted query on a JSON index can make in one token range for rows that only a
-     * part of the replicas has found, before it reads the range from another replica, and then fails.
-     */
-    JSON_INDEX_MAX_READS_OF_DIFFERENCES("cassandra.index.json.max_reads_of_differences", "1000"),
     /** Whether a JSON index can have the whole rows of a table, whose searches can miss rows of which some cells have expired. */
     JSON_INDEX_ROWS("cassandra.index.json.rows", "false"),
     /**
@@ -1259,6 +1254,11 @@ public enum CassandraRelevantProperties
      * Validates names of to-be-taken snapshots, defaults to false.
      */
     SNAPSHOT_NAME_VALIDATION("cassandra.snapshot.validation", "false"),
+    /**
+     * The reads by key that a page of a sorted query can make in one token range for rows that only a part of the replicas
+     * has found, before it reads the range from another replica, and then fails.
+     */
+    SORTED_READS_MAX_READS_OF_DIFFERENCES("cassandra.sorted_reads.max_reads_of_differences", "1000"),
     SSL_ENABLE("ssl.enable"),
     SSL_STORAGE_PORT("cassandra.ssl_storage_port"),
     SSTABLE_CHECKSUM_AWS_CRT_DETECTION_ENABLED("cassandra.sstable.checksums.aws_crt_detection_enabled", "true"),
