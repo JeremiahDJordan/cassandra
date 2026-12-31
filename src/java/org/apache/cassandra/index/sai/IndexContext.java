@@ -133,6 +133,7 @@ public class IndexContext
     public static final int MAX_FROZEN_TERM_SIZE = SAI_MAX_FROZEN_TERM_SIZE.getInt() * 1024;
     public static final int MAX_VECTOR_TERM_SIZE = SAI_MAX_VECTOR_TERM_SIZE.getInt() * 1024;
     public static final int MAX_ANALYZED_SIZE = SAI_MAX_ANALYZED_SIZE.getInt() * 1024;
+    public static final int MIN_LITERAL_PREFIX_BYTES = 4;
     // The largest term RAMStringIndexer's BytesRefHash holds; larger ones would fail flushes and compactions.
     public static final long MAX_ON_DISK_TERM_SIZE = ByteBlockPool.BYTE_BLOCK_SIZE - 2;
     private static final String TERM_OVERSIZE_LOG_MESSAGE =
@@ -1094,6 +1095,11 @@ public class IndexContext
     public IndexWriterConfig getIndexWriterConfig()
     {
         return indexWriterConfig;
+    }
+
+    public boolean hasPositions()
+    {
+        return indexWriterConfig.positions;
     }
 
     public View getView()
