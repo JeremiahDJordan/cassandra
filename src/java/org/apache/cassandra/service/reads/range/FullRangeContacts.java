@@ -58,13 +58,17 @@ final class FullRangeContacts
     /** Of each node that has only a part of what the query reads. */
     final Map<InetAddressAndPort, ReplicatedRanges> replicatedRanges;
     final int rangeCount;
+    /** The replicas that the nodes were chosen from, null if that was with a plan for each token range. */
+    @Nullable
+    final RingReplicas ring;
 
-    private FullRangeContacts(ConsistencyLevel consistencyLevel, Set<InetAddressAndPort> endpoints, Map<InetAddressAndPort, ReplicatedRanges> replicatedRanges, int rangeCount)
+    private FullRangeContacts(ConsistencyLevel consistencyLevel, Set<InetAddressAndPort> endpoints, Map<InetAddressAndPort, ReplicatedRanges> replicatedRanges, int rangeCount, @Nullable RingReplicas ring)
     {
         this.consistencyLevel = consistencyLevel;
         this.endpoints = endpoints;
         this.replicatedRanges = replicatedRanges;
         this.rangeCount = rangeCount;
+        this.ring = ring;
     }
 
     static FullRangeContacts create(Iterator<ReplicaPlan.ForRangeRead> replicaPlans, PartitionRangeReadCommand command, int rangeCount)
@@ -88,7 +92,7 @@ final class FullRangeContacts
         allRanges.add(command.dataRange().keyRange());
         replicatedRanges.keySet().retainAll(endpoints);
         replicatedRanges.values().removeIf(allRanges::equals);
-        return new FullRangeContacts(consistencyLevel, endpoints, replicatedRanges, rangeCount);
+        return new FullRangeContacts(consistencyLevel, endpoints, replicatedRanges, rangeCount, null);
     }
 
     /**
@@ -142,7 +146,7 @@ final class FullRangeContacts
             if (!rangesOfNodes[node].isWholeRing())
                 replicatedRanges.put(nodes.get(node).endpoint(), rangesOfNodes[node]);
         }
-        return new FullRangeContacts(consistencyLevel, endpoints, replicatedRanges, ring.size() + 1);
+        return new FullRangeContacts(consistencyLevel, endpoints, replicatedRanges, ring.size() + 1, ring);
     }
 
     private static ReplicatedRanges[] replicatedRanges(RingReplicas ring, boolean[] isContacted)

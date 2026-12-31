@@ -44,9 +44,17 @@ public abstract class ResponseResolver<E extends Endpoints<E>, P extends Replica
 
     public ResponseResolver(ReadCommand command, Supplier<? extends P> replicaPlan, Dispatcher.RequestTime requestTime)
     {
+        this(command, replicaPlan, requestTime, replicaPlan.get().readCandidates().size());
+    }
+
+    /**
+     * @param maxResponses how many replicas can be asked at most, which can be more than the candidates of the first plan
+     */
+    protected ResponseResolver(ReadCommand command, Supplier<? extends P> replicaPlan, Dispatcher.RequestTime requestTime, int maxResponses)
+    {
         this.command = command;
         this.replicaPlan = replicaPlan;
-        this.responses = new Accumulator<>(replicaPlan.get().readCandidates().size());
+        this.responses = new Accumulator<>(maxResponses);
         this.requestTime = requestTime;
     }
 

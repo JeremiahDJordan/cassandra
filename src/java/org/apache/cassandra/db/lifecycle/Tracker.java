@@ -58,6 +58,7 @@ import org.apache.cassandra.notifications.InitialSSTableAddedNotification;
 import org.apache.cassandra.notifications.MemtableDiscardedNotification;
 import org.apache.cassandra.notifications.MemtableRenewedNotification;
 import org.apache.cassandra.notifications.MemtableSwitchedNotification;
+import org.apache.cassandra.notifications.SSTableAddFailedNotification;
 import org.apache.cassandra.notifications.SSTableAddedNotification;
 import org.apache.cassandra.notifications.SSTableAddingNotification;
 import org.apache.cassandra.notifications.SSTableDeletingNotification;
@@ -337,10 +338,17 @@ public class Tracker
                                         Predicate<Runnable> addToView)
     {
         if (!addToView.apply(() -> {
-            notifyAdding(sstables, operationType);
-            if (!isDummy())
-                setupOnline(sstables);
-            apply(updateLiveSet(emptySet(), sstables, maybeGetSSTableIntervalTreeLatencyMetrics()));
+            try
+            {
+                notifyAdding(sstables, operationType);
+                if (!isDummy())
+                    setupOnline(sstables);
+                apply(updateLiveSet(emptySet(), sstables, maybeGetSSTableIntervalTreeLatencyMetrics()));
+            }
+            catch (Throwable t)
+            {
+                maybeFail(notify(new SSTableAddFailedNotification(sstables), t));
+            }
         }))
             return false;
 
