@@ -537,9 +537,9 @@ public class MultiColumnBM25Test extends SAITester
             assertRowsIgnoringOrder(execute(base + " WITH bm25_options = {'minimum_should_match': '67%%'}"), row(2), row(3), row(4));
             assertRowsIgnoringOrder(execute(base + " WITH bm25_options = {'minimum_should_match': '100%%'}"), row(3));
 
-            // Repeated query word does not count twice toward minimum_should_match.
+            // A repeated query word counts each time.
             assertRowsIgnoringOrder(execute("SELECT k FROM %s ORDER BY (title ^ 2.0, body ^ 1.0) BM25 OF 'alpha alpha beta' LIMIT 10 WITH bm25_options = {'minimum_should_match': 2}"),
-                                    row(2), row(3));
+                                    row(1), row(2), row(3));
         });
     }
 
@@ -3028,6 +3028,34 @@ public class MultiColumnBM25Test extends SAITester
         assertThat(dirty).isEqualTo(2);
     }
 
+    @Test
+    public void testRepeatedWordsCountEachTime() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text) WITH allow_multi_column_bm25 = true");
+        createTitleAndBodyIndexes();
+        execute("INSERT INTO %s (k, title, body) VALUES (1, 'new york', 'filler')");
+        execute("INSERT INTO %s (k, title, body) VALUES (2, 'filler', 'new jersey')");
+        execute("INSERT INTO %s (k, title, body) VALUES (3, 'york jersey', 'york jersey')");
+        execute("INSERT INTO %s (k, title, body) VALUES (4, 'new', 'york')");
+        String words = " BM25 OF 'new york new jersey' LIMIT 10 WITH bm25_options = {'minimum_should_match': '75%%'";
+        beforeAndAfterFlush(() -> {
+            for (String pattern : new String[]{ "", ", 'fuzziness': '1'", ", 'prefix': 'true'" })
+            {
+                for (String type : new String[]{ "best_fields_per_word", "cross_fields" })
+                {
+                    assertRowsIgnoringOrder(execute("SELECT k FROM %s ORDER BY (title, body)" + words + ", 'type': '" + type + '\'' + pattern + '}'),
+                                            row(1), row(2), row(4));
+                }
+                for (String type : new String[]{ "best_fields", "most_fields" })
+                {
+                    assertRowsIgnoringOrder(execute("SELECT k FROM %s ORDER BY (title, body)" + words + ", 'type': '" + type + '\'' + pattern + '}'),
+                                            row(1), row(2));
+                }
+                assertRows(execute("SELECT k FROM %s ORDER BY title" + words + pattern + '}'), row(1));
+            }
+        });
+    }
+
     /**
      * The new value is in the same memtable as the one that was ranked.
      */
@@ -3446,7 +3474,7 @@ public class MultiColumnBM25Test extends SAITester
         // A search of one column for all words has no limit.
         execute("INSERT INTO %s (k, title) VALUES (2, ?)", distinctWords(600));
         assertRows(execute("SELECT k FROM %s ORDER BY title BM25 OF ? LIMIT 5", distinctWords(600)), row(2));
-        assertRows(execute(single + "{'minimum_should_match': '100%%'}", distinctWords(600)), row(2));
+        assertInvalidMessage("can't have more than 512 words", single + "{'minimum_should_match': '100%%'}", distinctWords(513));
         // The last letter counts, although the search leaves it out.
         assertInvalidMessage("can't have more than 512 words", single + "{'operator': 'OR', 'prefix': 'true'}", distinctWords(512) + 'z');
     }

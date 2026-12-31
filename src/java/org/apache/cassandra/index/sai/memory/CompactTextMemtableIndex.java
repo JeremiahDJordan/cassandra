@@ -705,7 +705,7 @@ public final class CompactTextMemtableIndex extends AbstractMemtableIndex
         List<ByteBuffer> queryTerms = orderer.getQueryTerms();
         if (queryTerms.isEmpty())
             return 0L;
-        boolean isConjunction = orderer.minimumShouldMatch() == queryTerms.size();
+        boolean isConjunction = !orderer.isDisjunctiveBM25();
         long cost = isConjunction ? Long.MAX_VALUE : 0L;
         for (int i = 0; i < queryTerms.size(); i++)
         {
@@ -729,7 +729,7 @@ public final class CompactTextMemtableIndex extends AbstractMemtableIndex
             Expression expr = new Expression(indexContext).add(Operator.ANALYZER_MATCHES, queryTerms.get(i));
             termIterators.add(search(queryContext, expr, keyRange));
         }
-        KeyRangeIterator candidates = orderer.minimumShouldMatch() < queryTerms.size()
+        KeyRangeIterator candidates = orderer.isDisjunctiveBM25()
                                       ? KeyRangeUnionIterator.build(termIterators)
                                       : KeyRangeIntersectionIterator.builder(termIterators).withTimeoutChecks(queryContext).build();
         try
@@ -747,7 +747,6 @@ public final class CompactTextMemtableIndex extends AbstractMemtableIndex
                                                                           Orderer orderer)
     {
         List<ByteBuffer> queryTerms = orderer.getQueryTerms();
-        int minimum = orderer.minimumShouldMatch();
         AbstractAnalyzer analyzer = indexContext.getAnalyzerFactory().create();
         Iterator<BM25Utils.DocTF> it = new AbstractIterator<BM25Utils.DocTF>()
         {
@@ -759,7 +758,7 @@ public final class CompactTextMemtableIndex extends AbstractMemtableIndex
                     PrimaryKey pk = keyIt.next();
                     queryContext.checkpoint();
                     Cell<?> cell = memtable.getCellForKey(pk.partitionKey(), pk.clustering(), indexContext.getDefinition());
-                    BM25Utils.DocTF doc = BM25Utils.EagerDocTF.createFromDocument(pk, cell, analyzer, queryTerms, minimum);
+                    BM25Utils.DocTF doc = BM25Utils.EagerDocTF.createFromDocument(pk, cell, analyzer, orderer);
                     if (doc != null)
                         return doc;
                 }
@@ -791,11 +790,16 @@ public final class CompactTextMemtableIndex extends AbstractMemtableIndex
         for (int i = 0; i < queryTerms.size(); i++)
             queryTermBytes[i] = ByteBufferUtil.getArray(queryTerms.get(i));
 
-        int minimum = orderer.minimumShouldMatch();
+        boolean isDisjunctive = orderer.isDisjunctiveBM25();
         List<BM25Utils.DocTF> docs = new ArrayList<>();
         for (int p = startPart; p <= endPart; p++)
-            forEachPartRowMatch(p, partVisibleRows(p), queryContext, queryTermBytes, minimum, keyRange, sortedAllowedKeys,
-                                (pk, tfs, docLength) -> docs.add(new IndexedDocTF(pk, docLength, queryTerms, tfs)));
+        {
+            forEachPartRowMatch(p, partVisibleRows(p), queryContext, queryTermBytes, orderer.minimumTerms(), keyRange, sortedAllowedKeys, (pk, tfs, docLength) -> {
+                BM25Utils.DocTF document = new IndexedDocTF(pk, docLength, queryTerms, tfs);
+                if (!isDisjunctive || orderer.matches(document))
+                    docs.add(document);
+            });
+        }
 
         return BM25Utils.computeScores(queryContext,
                                        docs.iterator(),
@@ -884,12 +888,12 @@ public final class CompactTextMemtableIndex extends AbstractMemtableIndex
                                     int visibleRows,
                                     QueryContext queryContext,
                                     byte[][] termBytes,
-                                    int minimumShouldMatch,
+                                    int minimumTerms,
                                     @Nullable AbstractBounds<PartitionPosition> keyRange,
                                     @Nullable List<PrimaryKey> sortedAllowedKeys,
                                     RowMatchConsumer consumer)
     {
-        parts[part].forEachRowMatch(visibleRows, queryContext, termBytes, minimumShouldMatch, keyRange, sortedAllowedKeys, hasExactKeys, consumer);
+        parts[part].forEachRowMatch(visibleRows, queryContext, termBytes, minimumTerms, keyRange, sortedAllowedKeys, hasExactKeys, consumer);
     }
 
     @Override

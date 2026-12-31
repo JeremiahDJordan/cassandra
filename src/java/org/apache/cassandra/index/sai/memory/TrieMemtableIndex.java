@@ -497,7 +497,7 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
                 termIterators.add(iterator);
             }
             // The cell read checks the timeout and counts distinct terms even for stale postings.
-            KeyRangeIterator candidates = orderer.minimumShouldMatch() < queryTerms.size()
+            KeyRangeIterator candidates = orderer.isDisjunctiveBM25()
                                           ? KeyRangeUnionIterator.build(termIterators)
                                           : KeyRangeIntersectionIterator.builder(termIterators).withTimeoutChecks(queryContext).build();
             try
@@ -713,7 +713,6 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
     {
         assert orderer.isBM25();
         List<ByteBuffer> queryTerms = orderer.getQueryTerms();
-        int minimum = orderer.minimumShouldMatch();
         AbstractAnalyzer analyzer = indexContext.getAnalyzerFactory().create();
         Iterator<BM25Utils.DocTF> it = new AbstractIterator<>()
         {
@@ -724,7 +723,7 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
                 {
                     PrimaryKey pk = keys.next();
                     Cell<?> cell = getCellForKey(queryContext, pk);
-                    BM25Utils.DocTF doc = BM25Utils.EagerDocTF.createFromDocument(pk, cell, analyzer, queryTerms, minimum);
+                    BM25Utils.DocTF doc = BM25Utils.EagerDocTF.createFromDocument(pk, cell, analyzer, orderer);
                     if (doc != null)
                         return doc;
                 }

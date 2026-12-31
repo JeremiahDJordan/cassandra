@@ -425,11 +425,15 @@ public final class BM25Options
         return hasFuzziness() || prefix;
     }
 
-    public int minimumShouldMatch(int uniqueTerms)
+    /**
+     * @param words of the query, each as often as it was typed
+     * @return how many of them a row needs
+     */
+    public int minimumShouldMatch(int words)
     {
         if (minimum == 0)
-            return uniqueTerms;
-        return minimum > 0 ? minimum : Math.max(1, (int) ((long) uniqueTerms * -minimum / 100));
+            return words;
+        return minimum > 0 ? minimum : Math.max(1, (int) ((long) words * -minimum / 100));
     }
 
     boolean hasExtendedWireOptions()

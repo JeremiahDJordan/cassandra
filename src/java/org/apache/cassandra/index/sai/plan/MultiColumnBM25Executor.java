@@ -1236,8 +1236,9 @@ public final class MultiColumnBM25Executor
         int alreadyOpened = opened.size();
         int wordCount = prepared.fieldWordCount(fromField);
         FieldPosting[][] wordPostings = new FieldPosting[wordCount][];
-        int wordsWithPostings = 0;
-        for (int w = 0; w < wordCount && wordsWithPostings + (wordCount - w) >= minimum; w++)
+        // Words that can still match, as often as they are in the query
+        int possibleWords = prepared.typedWordCount(fromField);
+        for (int w = 0; w < wordCount && possibleWords >= minimum; w++)
         {
             List<FieldPosting> ofWord = new ArrayList<>();
             for (int f = fromField; f < toField; f++)
@@ -1260,13 +1261,12 @@ public final class MultiColumnBM25Executor
                         ofWord.add(new FieldPosting(f, postings, wt.weight));
                 }
             }
-            if (!ofWord.isEmpty())
-            {
+            if (ofWord.isEmpty())
+                possibleWords -= prepared.wordMultiplicity(w, fromField);
+            else
                 wordPostings[w] = ofWord.toArray(new FieldPosting[0]);
-                wordsWithPostings++;
-            }
         }
-        if (wordsWithPostings >= minimum)
+        if (possibleWords >= minimum)
             return wordPostings;
 
         List<PostingList> unused = opened.subList(alreadyOpened, opened.size());
@@ -1479,7 +1479,7 @@ public final class MultiColumnBM25Executor
 
     /**
      * Collects upper-bound candidates for divided and fallback rows in rarest-word-first order across
-     * all sources, allowing new candidate creation only on the pigeonhole seed words. Returns {@code false}
+     * all sources. A word only creates new candidates while it and the later ones are enough words. Returns {@code false}
      * if there are more than {@code maxDividedCandidates} candidates or classified memtable rows, or a concurrent write made the classification of a row ambiguous.
      */
     private static boolean collectDividedCandidates(List<ExcludedJaSstable> excludedJaSstables,
@@ -1527,10 +1527,11 @@ public final class MultiColumnBM25Executor
                 wordDfs[w] = df;
             }
             int[] wordOrder = byAscendingEstimate(wordDfs);
-            int seedWords = wordCount - minimum + 1;
+            // The words that are left, as often as they are in the query. A row without a word so far needs enough of them.
+            int remainingWords = query.typedWordCount(0);
             for (int ord = 0; ord < wordCount; ord++)
             {
-                boolean createAllowed = ord < seedWords;
+                boolean createAllowed = remainingWords >= minimum;
                 if (!createAllowed && dividedUpperBounds.isEmpty())
                     break;
                 int w = wordOrder[ord];
@@ -1555,8 +1556,8 @@ public final class MultiColumnBM25Executor
                 {
                     return false;
                 }
-                int remainingWords = wordCount - 1 - ord;
-                if (ord >= seedWords && remainingWords > 0 && !dividedUpperBounds.isEmpty())
+                remainingWords -= query.multiplicity(0, w);
+                if (!createAllowed && remainingWords > 0 && !dividedUpperBounds.isEmpty())
                 {
                     int neededSoFar = minimum - remainingWords;
                     Iterator<Map.Entry<PrimaryKey, RowAccumulator>> it = dividedUpperBounds.entrySet().iterator();
@@ -1591,12 +1592,11 @@ public final class MultiColumnBM25Executor
                 wordDfs[w] = df;
             }
             int[] wordOrder = byAscendingEstimate(wordDfs);
-            int seedWords = wordCount - minimum + 1;
+            int remainingWords = query.typedWordCount(f);
             for (int ord = 0; ord < wordCount; ord++)
             {
-                boolean createAllowed = ord < seedWords;
-                int remainingWordsBefore = wordCount - ord;
-                if (!createAllowed && !anyCandidateCanMatchField(dividedUpperBounds, f, minimum - remainingWordsBefore))
+                boolean createAllowed = remainingWords >= minimum;
+                if (!createAllowed && !anyCandidateCanMatchField(dividedUpperBounds, f, minimum - remainingWords))
                     break;
                 int w = wordOrder[ord];
                 if (!collectDividedWordAcrossSources(w,
@@ -1620,19 +1620,16 @@ public final class MultiColumnBM25Executor
                 {
                     return false;
                 }
-                int remainingWordsAfter = wordCount - 1 - ord;
-                if (ord >= seedWords - 1 && !dividedUpperBounds.isEmpty())
+                remainingWords -= query.multiplicity(f, w);
+                int neededSoFar = minimum - remainingWords;
+                if (neededSoFar > 0)
                 {
-                    int neededSoFar = minimum - remainingWordsAfter;
-                    if (neededSoFar > 0)
+                    Iterator<Map.Entry<PrimaryKey, RowAccumulator>> it = dividedUpperBounds.entrySet().iterator();
+                    while (it.hasNext())
                     {
-                        Iterator<Map.Entry<PrimaryKey, RowAccumulator>> it = dividedUpperBounds.entrySet().iterator();
-                        while (it.hasNext())
-                        {
-                            RowAccumulator acc = it.next().getValue();
-                            if (acc.matchedFieldWordCount(f) < neededSoFar && !acc.hasMatchedFieldBefore(f))
-                                it.remove();
-                        }
+                        RowAccumulator acc = it.next().getValue();
+                        if (acc.matchedFieldWordCount(f) < neededSoFar && !acc.hasMatchedFieldBefore(f))
+                            it.remove();
                     }
                 }
             }
@@ -2547,7 +2544,7 @@ public final class MultiColumnBM25Executor
                 termBytes[t] = terms.get(t).bytes;
 
             boolean[] truncated = new boolean[1];
-            compact[0].forEachPartRowMatch(p, visibleRowsByField[0][p], queryContext, termBytes, prepared.minimumShouldMatch(), mergeRange, sortedAllowedKeys, (pk, tfs, docLen) -> {
+            compact[0].forEachPartRowMatch(p, visibleRowsByField[0][p], queryContext, termBytes, prepared.fewestWords(0, prepared.minimumShouldMatch()), mergeRange, sortedAllowedKeys, (pk, tfs, docLen) -> {
                 if (isExcludedFromClean(pk))
                     return;
                 RowAccumulator accumulator = new RowAccumulator(prepared);
@@ -2580,7 +2577,7 @@ public final class MultiColumnBM25Executor
                 }
             }
             int[] wordOrder = byAscendingEstimate(wordEst);
-            boolean isAnd = minimum == wordCount;
+            boolean isAnd = minimum == prepared.typedWordCount(fromField);
             if (isAnd && wordEst[wordOrder[0]] == 0L)
                 return;
 
@@ -3200,7 +3197,7 @@ public final class MultiColumnBM25Executor
     }
 
     /**
-     * @return the rows with at least {@code minimum} words in the fields from {@code fromField} to before {@code toField}
+     * @return the rows that can have {@code minimum} words in the fields from {@code fromField} to before {@code toField}
      */
     private static KeyRangeIterator buildWordsIterator(QueryController controller,
                                                        MultiColumnBM25Query query,
@@ -3230,7 +3227,7 @@ public final class MultiColumnBM25Executor
                 wordIterators.add(atLeast(1, termIterators, queryContext));
                 termIterators = new ArrayList<>();
             }
-            return atLeast(minimum, wordIterators, queryContext);
+            return atLeast(prepared.fewestWords(fromField, minimum), wordIterators, queryContext);
         }
         catch (Throwable t)
         {

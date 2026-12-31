@@ -382,7 +382,7 @@ public final class MultiColumnBM25Query
         boolean countsWords;
         if (fieldWords == null)
         {
-            countsWords = !options.isDisjunctive() || options.minimumShouldMatch(words.size()) > 1;
+            countsWords = !options.isDisjunctive() || options.minimumShouldMatch(typedWordCount(0)) > 1;
         }
         else
         {
@@ -540,7 +540,7 @@ public final class MultiColumnBM25Query
             }
             List<FieldWord> list = Collections.unmodifiableList(new ArrayList<>(merged.values()));
             perFieldWords.add(list);
-            fieldMin[f] = list.isEmpty() ? Integer.MAX_VALUE : options.minimumShouldMatch(list.size());
+            fieldMin[f] = list.isEmpty() ? Integer.MAX_VALUE : options.minimumShouldMatch(typedWordCount(list));
         }
         return new MultiColumnBM25Query(contexts,
                                         weights.clone(),
@@ -591,6 +591,7 @@ public final class MultiColumnBM25Query
     private static List<RawPosition> tokenizeField(IndexContext context, ByteBuffer queryTerm)
     {
         List<RawPosition> placed = new ArrayList<>();
+        int skippedPositions = 0;
         AbstractAnalyzer analyzer = context.getQueryAnalyzerFactory().create();
         analyzer.reset(queryTerm);
         try
@@ -598,10 +599,14 @@ public final class MultiColumnBM25Query
             while (analyzer.hasNext())
             {
                 ByteBuffer token = analyzer.next();
+                int posInc = analyzer.positionIncrement() + skippedPositions;
                 if (!token.hasRemaining())
+                {
+                    skippedPositions = posInc;
                     continue;
+                }
+                skippedPositions = 0;
                 byte[] bytes = ByteBufferUtil.getArray(token);
-                int posInc = analyzer.positionIncrement();
                 int start = analyzer.startOffset();
                 int end = analyzer.endOffset();
                 boolean hasOffsets = start >= 0 && end >= start;
@@ -694,7 +699,7 @@ public final class MultiColumnBM25Query
 
     public int minimumShouldMatch()
     {
-        return options.minimumShouldMatch(wordCount());
+        return options.minimumShouldMatch(typedWordCount(0));
     }
 
     /**
@@ -703,6 +708,67 @@ public final class MultiColumnBM25Query
     public int fieldWordCount(int fieldIndex)
     {
         return fieldWords == null ? words.size() : fieldWords.get(fieldIndex).size();
+    }
+
+    /**
+     * @return how many times the word is in the query, as analyzed for the field
+     */
+    public int multiplicity(int fieldIndex, int wordIndex)
+    {
+        return fieldWords == null ? words.get(wordIndex).multiplicity : fieldWords.get(fieldIndex).get(wordIndex).multiplicity;
+    }
+
+    /**
+     * @return the words that the minimum counts, which are those of the query as often as they were typed
+     */
+    public int typedWordCount(int fieldIndex)
+    {
+        int count = 0;
+        for (int w = 0; w < fieldWordCount(fieldIndex); w++)
+            count += multiplicity(fieldIndex, w);
+        return count;
+    }
+
+    private static int typedWordCount(List<FieldWord> words)
+    {
+        int count = 0;
+        for (int w = 0; w < words.size(); w++)
+            count += words.get(w).multiplicity;
+        return count;
+    }
+
+    /**
+     * @return whether a search of one column has the rows and scores of one with the operator AND
+     */
+    public boolean needsAllTerms()
+    {
+        for (int w = 0; w < words.size(); w++)
+        {
+            if (words.get(w).terms(0).size() != 1 || words.get(w).multiplicity != 1)
+                return false;
+        }
+        return minimumShouldMatch() == words.size();
+    }
+
+    /**
+     * @return whether the document has enough words of a search of one column for whole words
+     */
+    public boolean matches(BM25Utils.DocTF document)
+    {
+        int matchedWords = 0;
+        for (int w = 0; w < words.size(); w++)
+        {
+            List<ByteBuffer> terms = words.get(w).terms(0);
+            for (int t = 0; t < terms.size(); t++)
+            {
+                if (document.getTermFrequency(terms.get(t)) > 0)
+                {
+                    matchedWords += words.get(w).multiplicity;
+                    break;
+                }
+            }
+        }
+        return matchedWords >= minimumShouldMatch();
     }
 
     /**
@@ -730,16 +796,14 @@ public final class MultiColumnBM25Query
     {
         if (fieldWords == null)
             return true;
-        int count = fieldWords.get(fieldIndex).size();
-        return count > 0 && fieldMinimumShouldMatch[fieldIndex] <= count;
+        return fieldMinimumShouldMatch[fieldIndex] <= typedWordCount(fieldIndex);
     }
 
     public boolean hasAnyMatchableField()
     {
         if (fieldWords == null)
         {
-            int count = words.size();
-            return count > 0 && options.minimumShouldMatch(count) <= count;
+            return !words.isEmpty() && minimumShouldMatch() <= typedWordCount(0);
         }
         for (int f = 0; f < fieldWords.size(); f++)
         {
@@ -861,7 +925,7 @@ public final class MultiColumnBM25Query
                 }
             }
         }
-        return new Prepared(this, null, 0, preparedWords, lengthFactors, options.minimumShouldMatch(wordCount));
+        return new Prepared(this, null, 0, preparedWords, lengthFactors, minimumShouldMatch());
     }
 
     /**
@@ -1134,7 +1198,7 @@ public final class MultiColumnBM25Query
          */
         public int wordMultiplicity(int wordIndex, int fieldIndex)
         {
-            return query.isPerFieldMode() ? query.fieldWord(fieldIndex, wordIndex).multiplicity() : query.word(wordIndex).multiplicity();
+            return query.multiplicity(fieldIndex, wordIndex);
         }
 
         /**
@@ -1161,6 +1225,26 @@ public final class MultiColumnBM25Query
         public int fieldWordCount(int fieldIndex)
         {
             return query.fieldWordCount(fieldIndex);
+        }
+
+        public int typedWordCount(int fieldIndex)
+        {
+            return query.typedWordCount(fieldIndex);
+        }
+
+        /**
+         * @return how few different words of the field can be {@code minimum} words of the query
+         */
+        public int fewestWords(int fieldIndex, int minimum)
+        {
+            int[] multiplicities = new int[query.fieldWordCount(fieldIndex)];
+            for (int w = 0; w < multiplicities.length; w++)
+                multiplicities[w] = query.multiplicity(fieldIndex, w);
+            Arrays.sort(multiplicities);
+            int fewest = 0;
+            for (int left = minimum; left > 0 && fewest < multiplicities.length; fewest++)
+                left -= multiplicities[multiplicities.length - 1 - fewest];
+            return fewest;
         }
 
         public int fieldMinimumShouldMatch(int fieldIndex)
@@ -1429,7 +1513,7 @@ public final class MultiColumnBM25Query
         }
 
         /**
-         * @return the number of distinct query words matched so far under per-word scoring modes
+         * @return the words matched so far under per-word scoring modes, as often as they are in the query
          */
         public int matchedWordCount()
         {
@@ -1451,13 +1535,13 @@ public final class MultiColumnBM25Query
                     }
                 }
                 if (matched)
-                    matchedWords++;
+                    matchedWords += prepared.wordMultiplicity(w, 0);
             }
             return matchedWords;
         }
 
         /**
-         * @return the number of distinct query words matched so far for {@code fieldIndex} under per-field scoring modes
+         * @return the words matched so far for {@code fieldIndex} under per-field scoring modes, as often as they are in the query
          */
         public int matchedFieldWordCount(int fieldIndex)
         {
@@ -1467,7 +1551,7 @@ public final class MultiColumnBM25Query
             for (int w = 0; w < wordCount; w++)
             {
                 if (bestParts[offset + w] > 0.0f)
-                    matchedWords++;
+                    matchedWords += prepared.wordMultiplicity(w, fieldIndex);
             }
             return matchedWords;
         }
@@ -1506,8 +1590,9 @@ public final class MultiColumnBM25Query
                     float part = bestParts[prepared.fieldWordOffsets[f] + w];
                     if (part > 0.0f)
                     {
-                        matchedWords++;
-                        sum += (double) part * prepared.wordMultiplicity(w, f);
+                        int multiplicity = prepared.wordMultiplicity(w, f);
+                        matchedWords += multiplicity;
+                        sum += (double) part * multiplicity;
                     }
                 }
                 if (matchedWords >= prepared.fieldMinimumShouldMatch(f))
@@ -1529,8 +1614,9 @@ public final class MultiColumnBM25Query
                     ofWord += shareParts[w * fieldCount + f];
                 if (ofWord > 0.0)
                 {
-                    matchedWords++;
-                    sum += ofWord * prepared.wordMultiplicity(w, 0);
+                    int multiplicity = prepared.wordMultiplicity(w, 0);
+                    matchedWords += multiplicity;
+                    sum += ofWord * multiplicity;
                 }
             }
             return matchedWords >= prepared.minimumShouldMatch() ? (float) sum : Float.NaN;

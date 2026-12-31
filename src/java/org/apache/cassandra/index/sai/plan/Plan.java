@@ -1673,7 +1673,7 @@ abstract public class Plan
         {
             if (ordering.isBM25())
             {
-                if (ordering.usesMultiColumnBM25Engine() || ordering.minimumShouldMatch() < ordering.queryTermCount())
+                if (ordering.usesMultiColumnBM25Engine() || ordering.isDisjunctiveBM25())
                 {
                     double bm25Selectivity = factory.costEstimator.estimateBM25Selectivity(ordering);
                     if (sourceMatchesQueryTerm())

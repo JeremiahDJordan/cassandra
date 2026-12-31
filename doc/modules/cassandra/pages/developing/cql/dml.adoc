@@ -348,11 +348,13 @@ include::example$CQL/query_with_bm25_options.cql[]
 The options are:
 
 * `operator`: `AND`, the default, requires all the terms, and `OR` requires any of them.
-* `minimum_should_match`: the number of distinct terms that are required, as a positive integer or as a percentage of
-the terms of the query from `1%` to `100%`. A percentage is rounded down, but at least one term is required. If the
-number is greater than the number of terms of the query, no rows are returned. This option implies `OR`, and can't be
+* `minimum_should_match`: the number of words that are required, as a positive integer or as a percentage of
+the words of the query from `1%` to `100%`. A word counts each time it is in the query, and terms at the same position,
+such as synonyms, are one word. A percentage is rounded down, but at least one word is required. If the
+number is greater than the number of words of the query, no rows are returned. This option implies `OR`, and can't be
 combined with `AND`. With `best_fields_per_word` and `cross_fields`, a word that the analyzer of only some of the columns
-drops, such as a stop word, isn't counted under `AND` or a `minimum_should_match` other than `1`.
+drops, such as a stop word, isn't counted under `AND` or a `minimum_should_match` other than `1`, if the analyzers of
+all columns keep another word.
 * `type`: for multi-column BM25 queries (`ORDER BY (title ^ 2.0, body) BM25 OF 'query'`), selects
 `best_fields_per_word` (the default, per-column IDF with the best-scoring column per aligned word), `cross_fields`
 (shared IDF across participating columns for the same term form, with the best-scoring column per aligned word),

@@ -23,6 +23,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -1579,44 +1580,37 @@ public class CompactTextMemtableIndexTest extends SAITester
 
     private void assertBm25ScoresMatch(String trieTable, String compactTable, String queryTemplate, String label)
     {
-        UntypedResultSet expectedRows = execute(queryTemplate.replace("%s", KEYSPACE + '.' + trieTable));
         UntypedResultSet actualRows = execute(queryTemplate.replace("%s", KEYSPACE + '.' + compactTable));
+        String expectedQuery = queryTemplate.replace("%s", KEYSPACE + '.' + trieTable);
         if (queryTemplate.contains("bm25_options"))
-            assertBm25ScoresClose(expectedRows, actualRows, limitOf(queryTemplate), label + ": " + queryTemplate);
+            assertBm25ScoresClose(expectedQuery, actualRows, label + ": " + queryTemplate);
         else
-            assertBm25ResultSetsMatch(expectedRows, actualRows, label + ": " + queryTemplate);
+            assertBm25ResultSetsMatch(execute(expectedQuery), actualRows, label + ": " + queryTemplate);
     }
 
     /**
      * Searches for some of the terms round the part of each term in format JA, so scores can differ from those of older
-     * formats in the last bits, and rows with nearly equal scores can change places.
+     * formats in the last bits, and rows with nearly equal scores can change places, also at the limit.
      */
-    private void assertBm25ScoresClose(UntypedResultSet expectedRows, UntypedResultSet actualRows, int limit, String label)
+    private void assertBm25ScoresClose(String expectedQuery, UntypedResultSet actualRows, String label)
     {
-        Map<String, Float> expected = scoresByKey(expectedRows, label);
+        Matcher limit = Pattern.compile(" LIMIT (\\d+)").matcher(expectedQuery);
+        assertTrue(expectedQuery, limit.find());
+        int maxRows = Integer.parseInt(limit.group(1));
+        Map<String, Float> matches = scoresByKey(execute(limit.replaceFirst(" LIMIT 1000")), label);
+        assertTrue(label, matches.size() < 1000);
         Map<String, Float> actual = scoresByKey(actualRows, label);
-        assertEquals(label, expected.size(), actual.size());
-        List<Float> expectedScores = new ArrayList<>(expected.values());
-        List<Float> actualScores = new ArrayList<>(actual.values());
-        for (int i = 0; i < expectedScores.size(); i++)
-            assertEquals(label + " score " + i, expectedScores.get(i), actualScores.get(i), 1e-6f * expectedScores.get(i));
+        assertEquals(label, Math.min(maxRows, matches.size()), actual.size());
 
+        Iterator<Float> bestScores = matches.values().iterator();
         for (Map.Entry<String, Float> row : actual.entrySet())
         {
-            // rows with the score at the cut can be others
-            Float score = expected.get(row.getKey());
-            if (score == null && expected.size() == limit)
-                score = expectedScores.get(limit - 1);
-            assertNotNull(label + " unexpected row " + row.getKey(), score);
-            assertEquals(label + " score of " + row.getKey(), score, row.getValue(), 1e-6f * score);
+            float score = bestScores.next();
+            assertEquals(label + " score at " + row.getKey(), score, row.getValue(), 1e-6f * score);
+            Float ofRow = matches.get(row.getKey());
+            assertNotNull(label + " unexpected row " + row.getKey(), ofRow);
+            assertEquals(label + " score of " + row.getKey(), ofRow, row.getValue(), 1e-6f * ofRow);
         }
-    }
-
-    private static int limitOf(String query)
-    {
-        Matcher matcher = Pattern.compile(" LIMIT (\\d+)").matcher(query);
-        assertTrue(query, matcher.find());
-        return Integer.parseInt(matcher.group(1));
     }
 
     private static Map<String, Float> scoresByKey(UntypedResultSet rows, String label)

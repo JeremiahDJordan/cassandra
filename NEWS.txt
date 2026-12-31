@@ -771,16 +771,17 @@ New features
       bytes by one unsigned vint per row giving the row order.
     - SAI queries with ORDER BY body BM25 OF 'red running shoe' still require all distinct analyzed terms by
       default (operator AND). After LIMIT, add WITH bm25_options = {'operator': 'OR'} to match any term, or
-      WITH bm25_options = {'minimum_should_match': '2'} to require at least two distinct terms. The minimum
-      implies OR and cannot be combined with explicit AND. An integer greater than the number of distinct
-      query terms matches no rows. For a percentage from 1% through 100%, multiply the distinct term count by
-      the percentage, round down and use at least one term (75% of three terms requires two). Repeated query
-      terms count once for matching. Searches for any or some of the terms can have at most 512 words. If all
-      SSTable indexes that such a query reads have the format JA and no truncated terms, a repeated term adds to
-      the score each time, and scores, and with a minimum and synonyms also the rows found, can differ from those
-      of the same query while it reads an SSTable index of an older format or with truncated terms. Disjunctive queries require messaging version DS 23 in the
-      5.0 family on every node the read can contact. FACET BY is refused with the operator OR or a
-      minimum_should_match, as facets only count the rows with all the terms.
+      WITH bm25_options = {'minimum_should_match': '2'} to require at least two words of the query. The minimum
+      implies OR and cannot be combined with explicit AND. It counts the words as often as they are typed, so
+      'new york new jersey' with a minimum of 3 finds rows with "new" and "york", but not those with only "york"
+      and "jersey". Terms that the analyzer puts at the same position, such as synonyms, are one word. An integer
+      greater than the number of words matches no rows. For a percentage from 1% through 100%, multiply the number
+      of words by the percentage, round down and use at least one word (75% of three words requires two). These
+      searches can have at most 512 words. If all SSTable indexes that such a query reads have the format JA and
+      no truncated terms, a repeated word adds to the score each time, and scores can differ from those of the
+      same query while it reads an SSTable index of an older format or with truncated terms. Disjunctive
+      queries require messaging version DS 23 in the 5.0 family on every node the read can contact. FACET BY is
+      refused with the operator OR or a minimum_should_match, as facets only count the rows with all the terms.
     - SAI queries support multi-column weighted BM25 ranking with
       `ORDER BY (col1 ^ 2.0, col2) BM25 OF 'query' LIMIT k` on tables with `allow_multi_column_bm25 = true`
       (default `false`), set on `CREATE TABLE` or `ALTER TABLE`. Enabling `allow_multi_column_bm25` on a table
@@ -804,7 +805,7 @@ New features
       more than 8000 expanded terms, summed over its words and columns, is refused. Each replica chooses the expansions
       and computes the BM25 statistics from its own data. With `'best_fields_per_word'` and `'cross_fields'`, a word that
       only some of the columns' analyzers drop, such as a stop word, isn't counted under `AND` or a
-      `minimum_should_match` other than 1.
+      `minimum_should_match` other than 1, if the analyzers of all columns keep another word.
       Multi-column BM25 queries require messaging version DS 24 in the 5.0 family on every node the read can contact
       and SAI index version ED or later. Fuzzy and prefix BM25 queries require messaging version DS 24 across
       contacted nodes and SAI index version JA or later on every participating index.

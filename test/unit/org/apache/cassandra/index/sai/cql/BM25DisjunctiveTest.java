@@ -16,6 +16,13 @@
 
 package org.apache.cassandra.index.sai.cql;
 
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Random;
+import java.util.Set;
+
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
@@ -29,6 +36,9 @@ import org.apache.cassandra.index.sai.SAIUtil;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertTrue;
 
 public class BM25DisjunctiveTest extends SAITester
 {
@@ -85,7 +95,8 @@ public class BM25DisjunctiveTest extends SAITester
                 assertRows(execute(SELECT + " WITH bm25_options = {'minimum_should_match': '100%%'}"), row(3));
                 assertEmpty(execute(SELECT + " WITH bm25_options = {'minimum_should_match': '4'}"));
                 String repeated = SELECT.replace("red green blue", "red RED the green green");
-                assertRows(execute(repeated + TWO), row(3));
+                assertRowsIgnoringOrder(execute(repeated + TWO), row(1), row(2), row(3));
+                assertRows(execute(repeated + " WITH bm25_options = {'minimum_should_match': '3'}"), row(3));
                 assertRows(execute(repeated + OR), getRows(execute(SELECT.replace("red green blue", "red green") + OR)));
                 assertRowsIgnoringOrder(execute(SELECT.replace("red green blue", "green") + OR), row(2), row(3));
                 assertRowsIgnoringOrder(execute(SELECT.replace("red green blue", "green missing") + OR), row(2), row(3));
@@ -141,6 +152,166 @@ public class BM25DisjunctiveTest extends SAITester
         execute("INSERT INTO %s (k, body, category) VALUES (7, 'red green', 1)");
         assertFiltered("red green", TWO, row(7));
         assertRows(execute(query.replace("LIMIT 10", "LIMIT 1") + OR), row(7));
+    }
+
+    private static String minimum(String minimum)
+    {
+        return " WITH bm25_options = {'minimum_should_match': '" + minimum + "'}";
+    }
+
+    @Test
+    public void testRepeatedWordsCountEachTime() throws Throwable
+    {
+        for (Version version : new Version[]{ Version.GA, Version.JA })
+        {
+            SAIUtil.setCurrentVersion(version);
+            createIndexes();
+            String[] bodies = { "new york", "new jersey", "york jersey", "new", "new york jersey", "york" };
+            for (int i = 0; i < bodies.length; i++)
+                execute("INSERT INTO %s (k, body, category) VALUES (?, ?, 1)", i + 1, bodies[i]);
+            String words = "new york new jersey";
+            String query = SELECT.replace("red green blue", words);
+            beforeAndAfterFlush(() -> {
+                assertRowsIgnoringOrder(execute(query + OR), row(1), row(2), row(3), row(4), row(5), row(6));
+                assertRowsIgnoringOrder(execute(query + TWO), row(1), row(2), row(3), row(4), row(5));
+                assertRowsIgnoringOrder(execute(query + minimum("3")), row(1), row(2), row(5));
+                assertRowsIgnoringOrder(execute(query + minimum("75%%")), row(1), row(2), row(5));
+                assertRows(execute(query + minimum("4")), row(5));
+                assertRows(execute(query + minimum("100%%")), row(5));
+                assertRows(execute(query), row(5));
+                assertEmpty(execute(query + minimum("5")));
+                assertFiltered(words, minimum("75%%"), row(1), row(2), row(5));
+                assertFiltered(words, minimum("4"), row(5));
+            });
+        }
+    }
+
+    /**
+     * The analyzer gives two terms for each word with an accent, which are one word for the minimum.
+     */
+    @Test
+    public void testTermsAtTheSamePositionCountOnce() throws Throwable
+    {
+        for (Version version : new Version[]{ Version.GA, Version.JA })
+        {
+            SAIUtil.setCurrentVersion(version);
+            createTable("CREATE TABLE %s (k int PRIMARY KEY, body text, category int)");
+            createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': " +
+                        "'{\"tokenizer\": {\"name\": \"standard\"}, \"filters\": [{\"name\": \"lowercase\"}, " +
+                        "{\"name\": \"asciifolding\", \"args\": {\"preserveOriginal\": \"true\"}}]}'}");
+            createIndex("CREATE CUSTOM INDEX ON %s(category) USING 'StorageAttachedIndex'");
+            String[] bodies = { "caf\u00e9 th\u00e9", "cafe the", "caf\u00e9", "other" };
+            for (int i = 0; i < bodies.length; i++)
+                execute("INSERT INTO %s (k, body, category) VALUES (?, ?, 1)", i + 1, bodies[i]);
+            String words = "caf\u00e9 th\u00e9";
+            String query = SELECT.replace("red green blue", words);
+            beforeAndAfterFlush(() -> {
+                assertRowsIgnoringOrder(execute(query + minimum("1")), row(1), row(2), row(3));
+                assertRowsIgnoringOrder(execute(query + minimum("50%%")), row(1), row(2), row(3));
+                assertRowsIgnoringOrder(execute(query + minimum("2")), row(1), row(2));
+                assertRowsIgnoringOrder(execute(query + minimum("100%%")), row(1), row(2));
+                assertEmpty(execute(query + minimum("3")));
+                assertEmpty(execute(query + minimum("4")));
+                assertFiltered(words, minimum("2"), row(1), row(2));
+                assertRows(execute(query), row(1));
+            });
+        }
+    }
+
+    /**
+     * The analyzer replaces some of the terms with empty ones, which are left out and keep their positions.
+     */
+    @Test
+    public void testEmptyTerms() throws Throwable
+    {
+        for (Version version : new Version[]{ Version.GA, Version.JA })
+        {
+            SAIUtil.setCurrentVersion(version);
+            createTable("CREATE TABLE %s (k int PRIMARY KEY, body text, category int)");
+            createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard', 'query_analyzer': " +
+                        "'{\"tokenizer\": {\"name\": \"whitespace\"}, \"filters\": [" +
+                        "{\"name\": \"asciifolding\", \"args\": {\"preserveOriginal\": \"true\"}}, " +
+                        "{\"name\": \"patternReplace\", \"args\": {\"pattern\": \"^(x|cafe)$\", \"replacement\": \"\"}}]}'}");
+            execute("INSERT INTO %s (k, body) VALUES (1, 'red')");
+            execute("INSERT INTO %s (k, body) VALUES (2, 'caf\u00e9')");
+            execute("INSERT INTO %s (k, body) VALUES (3, 'blue')");
+            beforeAndAfterFlush(() -> {
+                assertRows(execute(SELECT.replace("red green blue", "red x") + OR), row(1));
+                assertRows(execute(SELECT.replace("red green blue", "x red") + minimum("100%%")), row(1));
+                String query = SELECT.replace("red green blue", "red caf\u00e9 caf\u00e9");
+                assertRowsIgnoringOrder(execute(query + OR), row(1), row(2));
+                assertRows(execute(query + TWO), row(2));
+            });
+        }
+    }
+
+    @Test
+    public void testRepeatedWordsMatchCountedWords() throws Throwable
+    {
+        String[] vocabulary = { "alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta" };
+        for (Version version : new Version[]{ Version.GA, Version.JA })
+        {
+            SAIUtil.setCurrentVersion(version);
+            createIndexes();
+            Random random = new Random(7);
+            List<Set<String>> rows = new ArrayList<>();
+            for (int k = 0; k < 1000; k++)
+            {
+                Set<String> words = new HashSet<>();
+                StringBuilder body = new StringBuilder("filler");
+                for (int w = 0; w < vocabulary.length; w++)
+                {
+                    // from 7 rows in 8 to one in 30
+                    if (random.nextInt(8 << w) >= 7)
+                        continue;
+                    words.add(vocabulary[w]);
+                    body.append((' ' + vocabulary[w]).repeat(1 + random.nextInt(3)));
+                }
+                body.append(" filler".repeat(random.nextInt(30)));
+                rows.add(words);
+                execute("INSERT INTO %s (k, body, category) VALUES (?, ?, ?)", k, body.toString(), k % 3);
+            }
+
+            beforeAndAfterFlush(() -> {
+                Random queries = new Random(11);
+                for (int q = 0; q < 80; q++)
+                {
+                    List<String> typed = new ArrayList<>();
+                    int different = 1 + queries.nextInt(4);
+                    for (int w = 0; w < different; w++)
+                        typed.add(vocabulary[queries.nextInt(vocabulary.length)]);
+                    for (int repeated = queries.nextInt(4); repeated > 0; repeated--)
+                        typed.add(typed.get(queries.nextInt(different)));
+                    Collections.shuffle(typed, queries);
+                    int minimum = 1 + queries.nextInt(typed.size() + 1);
+                    boolean isFiltered = q % 4 == 0;
+
+                    Set<Integer> expected = new HashSet<>();
+                    for (int k = 0; k < rows.size(); k++)
+                    {
+                        int found = 0;
+                        for (String word : typed)
+                            found += rows.get(k).contains(word) ? 1 : 0;
+                        if (found >= minimum && (!isFiltered || k % 3 == 1))
+                            expected.add(k);
+                    }
+
+                    String query = "SELECT k, score() FROM %s" + (isFiltered ? " WHERE category = 1" : "") +
+                                   " ORDER BY body BM25 OF '" + String.join(" ", typed) + "' LIMIT ";
+                    Object[][] all = getRows(execute(query + 1000 + minimum(Integer.toString(minimum))));
+                    Set<Integer> found = new HashSet<>();
+                    for (Object[] r : all)
+                        assertTrue(query, found.add((Integer) r[0]));
+                    assertEquals(query + minimum, expected, found);
+
+                    // the best rows of a search that can skip others
+                    Object[][] best = getRows(execute(query + 5 + minimum(Integer.toString(minimum))));
+                    assertEquals(query + minimum, Math.min(5, all.length), best.length);
+                    for (int i = 0; i < best.length; i++)
+                        assertEquals(query + minimum, (Float) all[i][1], (Float) best[i][1], 0f);
+                }
+            });
+        }
     }
 
     @Test

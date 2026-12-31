@@ -756,7 +756,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         Plan.KeysIteration keysIterationPlan = whereKeysPlan;
         if (orderer != null)
         {
-            if (orderer.isBM25() && !orderer.usesMultiColumnBM25Engine() && orderer.minimumShouldMatch() >= orderer.getQueryTerms().size())
+            if (orderer.isBM25() && !orderer.usesMultiColumnBM25Engine() && !orderer.isDisjunctiveBM25())
                 whereKeysPlan = intersectWhereClauseWithBM25Terms(whereKeysPlan);
             keysIterationPlan = planFactory.sort(whereKeysPlan, orderer);
         }
@@ -2243,7 +2243,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
             QueryView view = getOrderingQueryView();
             if (orderer.isBM25())
             {
-                if (orderer.minimumShouldMatch() > orderer.getQueryTerms().size())
+                if (orderer.isDisjunctiveBM25() && !orderer.getMultiColumnBM25Query().hasAnyMatchableField())
                     return CloseableIterator.emptyIterator();
 
                 // Pre-calculate term expressions
@@ -3014,33 +3014,18 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
             return 0.0;
 
         double result;
-        if (ordering.usesMultiColumnBM25Engine())
+        if (ordering.usesMultiColumnBM25Engine() || ordering.isDisjunctiveBM25())
         {
             result = estimateMultiColumnBM25Selectivity(ordering, totalRows);
         }
         else
         {
-            // For OR, estimate the union by the probability of missing every term. The sum of term
-            // counts divided by the required number of matches also bounds the number of matching rows.
-            int minimum = ordering.minimumShouldMatch();
-            if (minimum > ordering.getQueryTerms().size())
+            result = 1.0;
+            for (ByteBuffer term : ordering.getQueryTerms())
             {
-                result = 0.0;
-            }
-            else
-            {
-                boolean union = minimum < ordering.getQueryTerms().size();
-                double selectivity = 1.0;
-                double sum = 0.0;
-                for (ByteBuffer term : ordering.getQueryTerms())
-                {
-                    Expression termExpression = new Expression(ordering.context).add(Operator.ANALYZER_MATCHES, term);
-                    long termMatchingRows = estimateMatchingRowCount(termExpression, Plan.DataScope.ALL);
-                    double fraction = Math.min(1.0, (double) termMatchingRows / totalRows);
-                    selectivity *= union ? 1.0 - fraction : fraction;
-                    sum += fraction;
-                }
-                result = union ? Math.min(1.0 - selectivity, sum / minimum) : Math.min(1.0, selectivity);
+                Expression termExpression = new Expression(ordering.context).add(Operator.ANALYZER_MATCHES, term);
+                long termMatchingRows = estimateMatchingRowCount(termExpression, Plan.DataScope.ALL);
+                result *= Math.min(1.0, (double) termMatchingRows / totalRows);
             }
         }
         if (ordering == orderer)
@@ -3065,6 +3050,8 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         if (!query.hasAnyMatchableField())
             return 0.0;
 
+        // A union is estimated by the probability of missing every word. The sum of the word counts divided by the
+        // required number of matches also bounds the number of matching rows.
         if (query.isPerFieldMode())
         {
             double missAll = 1.0;
@@ -3075,7 +3062,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
                     continue;
                 int wordCount = query.fieldWordCount(f);
                 int minimum = query.fieldMinimumShouldMatch(f);
-                boolean union = minimum < wordCount;
+                boolean union = minimum < query.typedWordCount(f);
                 double fieldSel = 1.0;
                 double wordSum = 0.0;
                 for (int w = 0; w < wordCount; w++)
@@ -3083,7 +3070,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
                     MultiColumnBM25Query.FieldWord fw = query.fieldWord(f, w);
                     double wordSelectivity = estimateFieldTermsSelectivity(query.context(f), fw.terms(), fw.kind(), totalRows);
                     fieldSel *= union ? 1.0 - wordSelectivity : wordSelectivity;
-                    wordSum += wordSelectivity;
+                    wordSum += wordSelectivity * query.multiplicity(f, w);
                 }
                 double effFieldSel = union ? Math.min(1.0 - fieldSel, wordSum / minimum) : Math.min(1.0, fieldSel);
                 missAll *= 1.0 - Math.min(1.0, effFieldSel);
@@ -3094,7 +3081,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
 
         int wordCount = query.wordCount();
         int minimum = query.minimumShouldMatch();
-        boolean union = minimum < wordCount;
+        boolean union = minimum < query.typedWordCount(0);
         double selectivity = 1.0;
         double sum = 0.0;
         for (int w = 0; w < wordCount; w++)
@@ -3113,7 +3100,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
             }
             double wordSelectivity = Math.min(1.0 - missWord, Math.min(1.0, wordSum));
             selectivity *= union ? 1.0 - wordSelectivity : wordSelectivity;
-            sum += wordSelectivity;
+            sum += wordSelectivity * query.multiplicity(0, w);
         }
         return union ? Math.min(1.0 - selectivity, sum / minimum) : Math.min(1.0, selectivity);
     }

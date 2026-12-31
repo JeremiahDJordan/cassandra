@@ -1390,19 +1390,19 @@ final class CompactTextShard
     }
 
     /**
-     * Calls the consumer for each row with at least {@code minimumShouldMatch} of the terms.
+     * Calls the consumer for each row with at least {@code minimumTerms} of the terms.
      */
     void forEachRowMatch(int visibleRows,
                          QueryContext queryContext,
                          byte[][] queryTermBytes,
-                         int minimumShouldMatch,
+                         int minimumTerms,
                          @Nullable AbstractBounds<PartitionPosition> keyRange,
                          @Nullable List<PrimaryKey> sortedAllowedKeys,
                          boolean hasExactKeys,
                          CompactTextMemtableIndex.RowMatchConsumer consumer)
     {
         MemoryText current = text;
-        if (current == null || visibleRows <= 0 || minimumShouldMatch <= 0)
+        if (current == null || visibleRows <= 0 || minimumTerms <= 0)
             return;
 
         int termCount = queryTermBytes.length;
@@ -1421,7 +1421,7 @@ final class CompactTextShard
             }
         }
 
-        if (activeCount < minimumShouldMatch)
+        if (activeCount < minimumTerms)
             return;
 
         // Sort by expected size ascending so rarer lists drive advance jumps.
@@ -1469,7 +1469,7 @@ final class CompactTextShard
                 order[j + 1] = idx;
             }
 
-            int pivot = currentRows[order[minimumShouldMatch - 1]];
+            int pivot = currentRows[order[minimumTerms - 1]];
             if (pivot == RowIterator.END)
                 break;
 
@@ -1494,7 +1494,7 @@ final class CompactTextShard
                 continue;
             }
 
-            int matchEnd = minimumShouldMatch;
+            int matchEnd = minimumTerms;
             while (matchEnd < activeCount && currentRows[order[matchEnd]] == pivot)
                 matchEnd++;
 

@@ -521,6 +521,48 @@ public final class V10MultiColumnBm25Scorer
         return fields.toArray(new FieldGroup[0]);
     }
 
+    /**
+     * @return how many words of the query the first {@code count} ones are, as a repeated one counts each time
+     */
+    private static int wordsOfQuery(WordGroup[] words, int count)
+    {
+        int sum = 0;
+        for (int i = 0; i < count; i++)
+            sum += words[i].multiplicity;
+        return sum;
+    }
+
+    /**
+     * @param counts gets for each index the number of words of the query that come before it
+     */
+    private static void countPrefixWords(WordGroup[] words, int count, int[] counts)
+    {
+        for (int i = 0; i < count; i++)
+            counts[i + 1] = counts[i] + words[i].multiplicity;
+    }
+
+    /**
+     * @return the first word that makes {@code minimum} words of the query together with the ones before it
+     */
+    private static int firstNeeded(WordGroup[] words, int minimum)
+    {
+        int first = 0;
+        for (int sum = words[0].multiplicity; sum < minimum; sum += words[first].multiplicity)
+            first++;
+        return first;
+    }
+
+    /**
+     * @return the most rows that can have {@code minimum} words of the query
+     */
+    private static long maxHitsOf(WordGroup[] words, int minimum)
+    {
+        long postings = 0L;
+        for (int w = 0; w < words.length; w++)
+            postings += words[w].initialPostingCount() * words[w].multiplicity;
+        return Math.max(1L, postings / minimum);
+    }
+
     private static final class MultiColumnIterator extends BatchIterator
     {
         private final int minimumShouldMatch;
@@ -532,6 +574,9 @@ public final class V10MultiColumnBm25Scorer
         // Reusable scratch arrays
         private final double[] prefixGlobalUpper;
         private final double[] prefixLocalUpper;
+        // How many words of the query the first active ones are
+        private final int[] prefixWords;
+        private boolean needsAllWords;
         private final WordGroup[] matchedWords;
         private double scratchCoarseUpper;
 
@@ -574,18 +619,14 @@ public final class V10MultiColumnBm25Scorer
             this.anyCoarseLevels = hasCoarse;
             this.prefixGlobalUpper = new double[allWords.length];
             this.prefixLocalUpper = new double[allWords.length];
+            this.prefixWords = new int[allWords.length + 1];
             this.matchedWords = new WordGroup[allWords.length];
         }
 
         @Override
         protected long maxHits()
         {
-            if (allWords.length < minimumShouldMatch)
-                return 0L;
-            long postings = 0L;
-            for (int w = 0; w < allWords.length; w++)
-                postings += allWords[w].initialPostingCount();
-            return Math.max(1L, postings / minimumShouldMatch);
+            return maxHitsOf(allWords, minimumShouldMatch);
         }
 
         @Override
@@ -599,8 +640,6 @@ public final class V10MultiColumnBm25Scorer
                 if (wg.init(stats))
                     active[count++] = wg;
             }
-            if (count < minimumShouldMatch)
-                return;
 
             boolean prune = heap.isFull();
             float lastPartitionThresh = prune ? heap.threshold() : -1.0f;
@@ -612,7 +651,7 @@ public final class V10MultiColumnBm25Scorer
             int lastFailedSbEnd = -1;
             rangeSteps = 0;
 
-            while (count >= minimumShouldMatch && target <= rangeMaxRelRow)
+            while (target <= rangeMaxRelRow)
             {
                 queryContext.checkpoint();
                 if (filter != null)
@@ -637,8 +676,6 @@ public final class V10MultiColumnBm25Scorer
                 if (removedAny)
                 {
                     count = newCount;
-                    if (count < minimumShouldMatch)
-                        return;
                     lastPartitionThresh = prune ? heap.threshold() : -1.0f;
                     firstGlobalEss = partitionGlobal(active, count, lastPartitionThresh, prune);
                     if (firstGlobalEss >= count)
@@ -673,8 +710,6 @@ public final class V10MultiColumnBm25Scorer
                 }
                 if (essRemoved)
                 {
-                    if (count < minimumShouldMatch)
-                        return;
                     lastPartitionThresh = prune ? heap.threshold() : -1.0f;
                     firstGlobalEss = partitionGlobal(active, count, lastPartitionThresh, prune);
                     if (firstGlobalEss >= count)
@@ -718,12 +753,12 @@ public final class V10MultiColumnBm25Scorer
                     }
                 }
 
-                // For pure conjunction (minimumShouldMatch == count), skip the window early if any
-                // non-essential word has zero postings overlapping [target..minEssBlockEnd].
+                // If all words are needed, skip the window early if any non-essential word has zero postings
+                // overlapping [target..minEssBlockEnd].
                 int localFirstEss;
                 if (!prune)
                 {
-                    if (minimumShouldMatch == count && firstGlobalEss > 0)
+                    if (needsAllWords && firstGlobalEss > 0)
                     {
                         boolean missingWord = false;
                         for (int i = firstGlobalEss - 1; i >= 0; i--)
@@ -773,18 +808,18 @@ public final class V10MultiColumnBm25Scorer
                     }
 
                     int tightenedFrom = firstGlobalEss;
-                    if (firstGlobalEss > 0 && (minimumShouldMatch == count || Math.nextUp((float) essBlockSum) <= thresh))
+                    if (firstGlobalEss > 0 && (needsAllWords || Math.nextUp((float) essBlockSum) <= thresh))
                     {
                         double tightened = essBlockSum;
                         boolean skipped = false;
                         for (int i = firstGlobalEss - 1; i >= 0; i--)
                         {
-                            if (minimumShouldMatch < count && Math.nextUp((float) tightened) > thresh)
+                            if (!needsAllWords && Math.nextUp((float) tightened) > thresh)
                                 break;
                             double lu = active[i].rangeUpperBound(target, minEssBlockEnd);
                             active[i].localUpper = lu;
                             tightenedFrom = i;
-                            if (minimumShouldMatch == count && lu == 0.0)
+                            if (needsAllWords && lu == 0.0)
                             {
                                 skipped = true;
                                 break;
@@ -884,11 +919,18 @@ public final class V10MultiColumnBm25Scorer
             return false;
         }
 
+        /**
+         * @return the first essential word, or {@code count} if no row can match or beat {@code thresh}
+         */
         private int partitionGlobal(WordGroup[] active, int count, float thresh, boolean prune)
         {
+            int words = wordsOfQuery(active, count);
+            if (words < minimumShouldMatch)
+                return count;
+            needsAllWords = words == minimumShouldMatch;
             if (!prune)
             {
-                // Place largest words first so minimumShouldMatch - 1 non-essential slots skip the most postings.
+                // Place largest words first so that the non-essential ones skip the most postings.
                 for (int i = 1; i < count; i++)
                 {
                     WordGroup cur = active[i];
@@ -908,7 +950,7 @@ public final class V10MultiColumnBm25Scorer
                     pref += active[i].globalUpper;
                     prefixGlobalUpper[i] = pref;
                 }
-                return minimumShouldMatch - 1;
+                return firstNeeded(active, minimumShouldMatch);
             }
 
             sortByUpperDensity(active, 0, count, thresh, false);
@@ -923,7 +965,7 @@ public final class V10MultiColumnBm25Scorer
                 first++;
             if (first >= count)
                 return count;
-            return Math.max(first, minimumShouldMatch - 1);
+            return Math.max(first, firstNeeded(active, minimumShouldMatch));
         }
 
         private static void sortByUpperDensity(WordGroup[] active, int from, int to, float thresh, boolean useLocal)
@@ -977,6 +1019,7 @@ public final class V10MultiColumnBm25Scorer
         {
             boolean prune = heap.isFull();
             float thresh = prune ? heap.threshold() : -1.0f;
+            countPrefixWords(active, count, prefixWords);
 
             for (int i = localFirstEss; i < count; i++)
                 active[i].advanceRowInBlock(target, rangeEnd, stats);
@@ -1012,6 +1055,7 @@ public final class V10MultiColumnBm25Scorer
 
                 // Collect essential words matching minRow and compute their per-doc upper bounds without docLen reads.
                 int matchedCount = 0;
+                int matchedOfQuery = 0;
                 double essUpperSum = 0.0;
                 for (int i = localFirstEss; i < count; i++)
                 {
@@ -1022,10 +1066,11 @@ public final class V10MultiColumnBm25Scorer
                         matchedWords[matchedCount] = wg;
                         essUpperSum += upper;
                         matchedCount++;
+                        matchedOfQuery += wg.multiplicity;
                     }
                 }
 
-                if (matchedCount + localFirstEss < minimumShouldMatch)
+                if (matchedOfQuery + prefixWords[localFirstEss] < minimumShouldMatch)
                     continue;
 
                 if (rowExclusion != null && rowExclusion.isRowIdExcluded(rangeBase + minRow))
@@ -1034,7 +1079,7 @@ public final class V10MultiColumnBm25Scorer
                 double nonEssRem = localFirstEss > 0 ? prefixLocalUpper[localFirstEss - 1] : 0.0;
                 if (prune && Math.nextUp((float) (essUpperSum + nonEssRem)) <= thresh)
                 {
-                    if (matchedCount >= minimumShouldMatch && stats != null)
+                    if (matchedOfQuery >= minimumShouldMatch && stats != null)
                         stats.docLenReadsAvoided++;
                     continue;
                 }
@@ -1042,7 +1087,7 @@ public final class V10MultiColumnBm25Scorer
                 // Lazily resolve exact scores of essential words if we already have enough words or after probing.
                 boolean resolvedExact = false;
                 double exactSum = 0.0;
-                if (matchedCount >= minimumShouldMatch)
+                if (matchedOfQuery >= minimumShouldMatch)
                 {
                     exactSum = computeExactSum(matchedWords, matchedCount, minRow);
                     resolvedExact = true;
@@ -1053,7 +1098,7 @@ public final class V10MultiColumnBm25Scorer
                 boolean dead = false;
                 for (int i = localFirstEss - 1; i >= 0; i--)
                 {
-                    if (matchedCount + (i + 1) < minimumShouldMatch)
+                    if (matchedOfQuery + prefixWords[i + 1] < minimumShouldMatch)
                     {
                         dead = true;
                         break;
@@ -1082,6 +1127,7 @@ public final class V10MultiColumnBm25Scorer
                     {
                         matchedWords[matchedCount] = wg;
                         matchedCount++;
+                        matchedOfQuery += wg.multiplicity;
                         if (resolvedExact)
                         {
                             exactSum += computeExactWordScore(wg, minRow);
@@ -1089,7 +1135,7 @@ public final class V10MultiColumnBm25Scorer
                         else
                         {
                             essUpperSum += matchUpper;
-                            if (matchedCount >= minimumShouldMatch)
+                            if (matchedOfQuery >= minimumShouldMatch)
                             {
                                 if (prune && Math.nextUp((float) (essUpperSum + remAfterI)) <= thresh)
                                 {
@@ -1105,7 +1151,7 @@ public final class V10MultiColumnBm25Scorer
                     }
                 }
 
-                if (dead || matchedCount < minimumShouldMatch)
+                if (dead || matchedOfQuery < minimumShouldMatch)
                     continue;
 
                 if (!resolvedExact)
@@ -1520,6 +1566,7 @@ public final class V10MultiColumnBm25Scorer
         private double scoreEssentialFieldAt(FieldGroup fg, int relRow) throws IOException
         {
             int matchedCount = 0;
+            int matchedOfQuery = 0;
             int nextMin = PostingList.END_OF_STREAM;
             for (int i = fg.essWordStart; i < fg.activeWordCount; i++)
             {
@@ -1528,28 +1575,32 @@ public final class V10MultiColumnBm25Scorer
                 {
                     wg.collectMatchesAt(relRow);
                     fg.matchedWords[matchedCount++] = wg;
+                    matchedOfQuery += wg.multiplicity;
                 }
                 if (wg.minRow >= 0 && (nextMin == PostingList.END_OF_STREAM || wg.minRow < nextMin))
                     nextMin = wg.minRow;
             }
             fg.minRow = nextMin;
 
-            if (matchedCount + fg.essWordStart < fg.minWords)
+            if (matchedOfQuery + fg.prefixWords[fg.essWordStart] < fg.minWords)
                 return Double.NaN;
 
             for (int i = fg.essWordStart - 1; i >= 0; i--)
             {
-                if (matchedCount + (i + 1) < fg.minWords)
+                if (matchedOfQuery + fg.prefixWords[i + 1] < fg.minWords)
                     return Double.NaN;
                 WordGroup wg = fg.activeWords[i];
                 if (wg.exhausted || wg.localUpper == 0.0)
                     continue;
                 double u = wg.probeAndCollectAt(relRow, rangeMaxRelRow, stats);
                 if (!Double.isNaN(u))
+                {
                     fg.matchedWords[matchedCount++] = wg;
+                    matchedOfQuery += wg.multiplicity;
+                }
             }
 
-            if (matchedCount < fg.minWords)
+            if (matchedOfQuery < fg.minWords)
                 return Double.NaN;
             return computeExactFieldScore(fg, matchedCount, relRow);
         }
@@ -1557,18 +1608,22 @@ public final class V10MultiColumnBm25Scorer
         private double probeNonEssentialFieldAt(FieldGroup fg, int relRow) throws IOException
         {
             int matchedCount = 0;
+            int matchedOfQuery = 0;
             for (int i = fg.activeWordCount - 1; i >= 0; i--)
             {
-                if (matchedCount + (i + 1) < fg.minWords)
+                if (matchedOfQuery + fg.prefixWords[i + 1] < fg.minWords)
                     return Double.NaN;
                 WordGroup wg = fg.activeWords[i];
                 if (wg.exhausted || wg.localUpper == 0.0)
                     continue;
                 double u = wg.probeAndCollectAt(relRow, rangeMaxRelRow, stats);
                 if (!Double.isNaN(u))
+                {
                     fg.matchedWords[matchedCount++] = wg;
+                    matchedOfQuery += wg.multiplicity;
+                }
             }
-            if (matchedCount < fg.minWords)
+            if (matchedOfQuery < fg.minWords)
                 return Double.NaN;
             return computeExactFieldScore(fg, matchedCount, relRow);
         }
@@ -1604,6 +1659,8 @@ public final class V10MultiColumnBm25Scorer
         final WordGroup[] allWords;
         final WordGroup[] activeWords;
         final WordGroup[] matchedWords;
+        // How many words of the query the first active ones are
+        final int[] prefixWords;
 
         int activeWordCount;
         int essWordStart;
@@ -1619,14 +1676,12 @@ public final class V10MultiColumnBm25Scorer
             this.allWords = allWords;
             this.activeWords = new WordGroup[allWords.length];
             this.matchedWords = new WordGroup[allWords.length];
+            this.prefixWords = new int[allWords.length + 1];
         }
 
         long initialMaxHits()
         {
-            long sum = 0L;
-            for (int i = 0; i < allWords.length; i++)
-                sum += allWords[i].initialPostingCount();
-            return Math.max(1L, sum / Math.max(1, minWords));
+            return maxHitsOf(allWords, minWords);
         }
 
         boolean init(@Nullable V10Bm25Scorer.Stats stats) throws IOException
@@ -1640,7 +1695,7 @@ public final class V10MultiColumnBm25Scorer
                 if (wg.init(stats))
                     activeWords[activeWordCount++] = wg;
             }
-            if (activeWordCount < minWords)
+            if (wordsOfQuery(activeWords, activeWordCount) < minWords)
             {
                 exhausted = true;
                 globalUpper = 0.0;
@@ -1652,7 +1707,7 @@ public final class V10MultiColumnBm25Scorer
 
         private void partitionWords()
         {
-            // Place largest words first so minWords - 1 non-essential slots skip the most postings.
+            // Place largest words first so that the non-essential ones skip the most postings.
             for (int i = 1; i < activeWordCount; i++)
             {
                 WordGroup cur = activeWords[i];
@@ -1666,7 +1721,8 @@ public final class V10MultiColumnBm25Scorer
                 }
                 activeWords[pos] = cur;
             }
-            essWordStart = minWords - 1;
+            essWordStart = firstNeeded(activeWords, minWords);
+            countPrefixWords(activeWords, activeWordCount, prefixWords);
             double sum = 0.0;
             for (int i = 0; i < activeWordCount; i++)
                 sum += activeWords[i].globalUpper;
@@ -1682,7 +1738,7 @@ public final class V10MultiColumnBm25Scorer
                     activeWords[kept++] = activeWords[i];
             }
             activeWordCount = kept;
-            if (activeWordCount < minWords)
+            if (wordsOfQuery(activeWords, activeWordCount) < minWords)
             {
                 exhausted = true;
                 globalUpper = 0.0;
@@ -1745,7 +1801,7 @@ public final class V10MultiColumnBm25Scorer
                     anyExhausted = true;
                 if (u > 0.0)
                 {
-                    matchingWords++;
+                    matchingWords += wg.multiplicity;
                     sum += u;
                 }
             }

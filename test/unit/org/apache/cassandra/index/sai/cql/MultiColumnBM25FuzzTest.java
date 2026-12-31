@@ -235,15 +235,14 @@ public class MultiColumnBM25FuzzTest extends SAITester
                 else
                     queryWords.add(rng.nextBoolean() ? VOCAB[26 + rng.nextInt(4)] : "absentword");
             }
-            // Occasionally duplicate a word to test multiplicity alignment.
-            if (rng.nextInt(4) == 0)
-                queryWords.set(wordCount - 1, queryWords.get(0));
+            // A minimum counts repeated words each time.
+            for (int r = rng.nextInt(3); r > 0; r--)
+                queryWords.set(rng.nextInt(wordCount), queryWords.get(0));
 
             String queryText = String.join(" ", queryWords);
             LinkedHashMap<String, Integer> distinctWords = new LinkedHashMap<>();
             for (String w : queryWords)
                 distinctWords.merge(w, 1, Integer::sum);
-            int distinctCount = distinctWords.size();
 
             BM25Options.Type[] types = BM25Options.Type.values();
             BM25Options.Type type = types[q % types.length];
@@ -256,7 +255,7 @@ public class MultiColumnBM25FuzzTest extends SAITester
             if (mode == 0)
             {
                 // Default AND
-                effectiveMsm = distinctCount;
+                effectiveMsm = wordCount;
             }
             else if (mode == 1)
             {
@@ -265,25 +264,27 @@ public class MultiColumnBM25FuzzTest extends SAITester
             }
             else if (mode == 2 || mode == 3)
             {
-                // Explicit integer minimum_should_match in [2, distinctCount - 1]
-                explicitMsm = Math.min(distinctCount, 2 + rng.nextInt(Math.max(1, distinctCount - 1)));
+                // Explicit integer minimum_should_match in [2, wordCount - 1]
+                explicitMsm = Math.min(wordCount, 2 + rng.nextInt(Math.max(1, wordCount - 1)));
                 effectiveMsm = explicitMsm;
             }
             else if (mode == 4)
             {
                 int pct = 25 + rng.nextInt(60); // 25%..84%
                 percentMsm = pct + "%";
-                effectiveMsm = Math.max(1, (int) ((long) distinctCount * pct / 100));
+                effectiveMsm = Math.max(1, (int) ((long) wordCount * pct / 100));
             }
             else
             {
-                // Negative / high threshold including impossible > distinctCount
-                explicitMsm = distinctCount + 1;
+                // Negative / high threshold including impossible > wordCount
+                explicitMsm = wordCount + 1;
                 effectiveMsm = explicitMsm;
             }
 
             int[] limitChoices = { 1, 3, 7, 15, 40, 120, 300 };
-            int limit = limitChoices[rng.nextInt(limitChoices.length)];
+            // The rows that match only by a repeated word are among the last ones.
+            boolean isRepeated = distinctWords.size() < wordCount;
+            int limit = isRepeated ? 1000 : limitChoices[rng.nextInt(limitChoices.length)];
             int filterBucket = (q % 5 == 0) ? rng.nextInt(5) : -1;
 
             String cql = buildCql(cols, weights, queryText, limit, type, tieBreaker, useOr, explicitMsm, percentMsm, filterBucket);
@@ -520,18 +521,19 @@ public class MultiColumnBM25FuzzTest extends SAITester
             LinkedHashMap<String, Integer> distinctWords = new LinkedHashMap<>();
             for (String w : queryWords)
                 distinctWords.merge(w, 1, Integer::sum);
-            int distinctCount = distinctWords.size();
 
             BM25Options.Type[] types = BM25Options.Type.values();
             BM25Options.Type type = types[q % types.length];
             float tieBreaker = pickTieBreaker(rng, type);
             int mode = q / types.length % 4;
             boolean useOr = mode == 1;
-            int explicitMsm = mode == 2 ? Math.min(distinctCount, 2) : -1;
-            int effectiveMsm = mode == 0 ? distinctCount : (mode == 1 ? 1 : (mode == 2 ? explicitMsm : Math.max(1, distinctCount / 2)));
+            int explicitMsm = mode == 2 ? Math.min(wordCount, 2) : -1;
+            int effectiveMsm = mode == 0 ? wordCount : (mode == 1 ? 1 : (mode == 2 ? explicitMsm : Math.max(1, wordCount / 2)));
             String percentMsm = mode == 3 ? "50%" : null;
             int[] limitChoices = { 1, 5, 15, 50, 120 };
-            int limit = limitChoices[rng.nextInt(limitChoices.length)];
+            // The rows that match only by a repeated word are among the last ones.
+            boolean isRepeated = distinctWords.size() < wordCount;
+            int limit = isRepeated ? 1000 : limitChoices[rng.nextInt(limitChoices.length)];
             int filterBucket = (q % 5 == 0) ? rng.nextInt(5) : -1;
 
             String cql = buildCql(cols, weights, queryText, limit, type, tieBreaker, useOr, explicitMsm, percentMsm, filterBucket);
@@ -728,11 +730,12 @@ public class MultiColumnBM25FuzzTest extends SAITester
                 weights[c] = colCount == 1 ? 1.0f : pickWeight(rng);
             }
 
-            // Pick distinct query words so minimum_should_match aligns directly with TextScorer.
             int wordCount = 1 + rng.nextInt(3);
             List<String> pool = new ArrayList<>(List.of(queryPool));
             Collections.shuffle(pool, rng);
             String queryText = String.join(" ", pool.subList(0, wordCount));
+            if (rng.nextBoolean())
+                queryText = pool.get(0) + ' ' + queryText;
 
             int patternMode = q % 4;
             int maxEdits = 0;
@@ -770,7 +773,7 @@ public class MultiColumnBM25FuzzTest extends SAITester
             boolean isCrossFields = false;
             boolean isOfOnePath = false;
             float shareOfOtherPaths = 0.0f;
-            int minWords = rng.nextBoolean() ? 0 : 1; // AND (0) or OR (1)
+            int minWords = rng.nextInt(3); // AND (0), OR (1) or minimum_should_match
             if (colCount > 1)
             {
                 int tChoice = (q / 4) % 4;
@@ -829,6 +832,8 @@ public class MultiColumnBM25FuzzTest extends SAITester
             List<String> optParts = new ArrayList<>();
             if (minWords == 1)
                 optParts.add("'operator': 'OR'");
+            else if (minWords > 1)
+                optParts.add("'minimum_should_match': '" + minWords + '\'');
             if (colCount > 1 && type != BM25Options.Type.BEST_FIELDS_PER_WORD)
                 optParts.add("'type': '" + type.cqlName + '\'');
             if (colCount > 1 && tieBreaker > 0.0f)
@@ -1091,17 +1096,13 @@ public class MultiColumnBM25FuzzTest extends SAITester
                                                 int filterBucket,
                                                 int limit) throws Exception
     {
-        if (minimumShouldMatch > distinctWords.size())
+        if (minimumShouldMatch > queryText.split(" ").length)
             return Collections.emptyList();
 
         boolean isBestFields = type == BM25Options.Type.BEST_FIELDS;
         boolean isMostFields = type == BM25Options.Type.MOST_FIELDS;
         int minWords = isAnd ? 0 : minimumShouldMatch;
-        String distinctText = String.join(" ", distinctWords.keySet());
-        // A TextQuery counts each of the repeated words of a query, and minimum_should_match only one of them.
-        boolean isCountedOnce = minWords > 1 && !distinctText.equals(queryText);
         TextScorer scorer = null;
-        TextScorer matcher = null;
         if (isMostFields)
         {
             if (minWords == 1)
@@ -1110,11 +1111,9 @@ public class MultiColumnBM25FuzzTest extends SAITester
         else if (!isBestFields)
         {
             boolean isCrossFields = type == BM25Options.Type.CROSS_FIELDS;
-            scorer = textScorer(indexed, fieldDocCounts, fieldTotalTerms, cols, weights, queryText, isCountedOnce ? 2 : minWords, isCrossFields, tieBreaker, false);
-            if (isCountedOnce)
-                matcher = textScorer(indexed, fieldDocCounts, fieldTotalTerms, cols, weights, distinctText, minWords, isCrossFields, tieBreaker, false);
+            scorer = textScorer(indexed, fieldDocCounts, fieldTotalTerms, cols, weights, queryText, minWords, isCrossFields, tieBreaker, false);
         }
-        else if (tieBreaker == 0.0f && !isCountedOnce)
+        else if (tieBreaker == 0.0f)
         {
             scorer = textScorer(indexed, fieldDocCounts, fieldTotalTerms, cols, weights, queryText, minWords, false, 0.0f, true);
         }
@@ -1136,8 +1135,6 @@ public class MultiColumnBM25FuzzTest extends SAITester
         {
             Doc doc = docs.get(i);
             if (filterBucket >= 0 && doc.bucket != filterBucket)
-                continue;
-            if (matcher != null && Float.isNaN(matcher.score(texts.get(i))))
                 continue;
             float score = scorer != null
                           ? scorer.score(texts.get(i))
@@ -1208,7 +1205,7 @@ public class MultiColumnBM25FuzzTest extends SAITester
                 Integer frequency = frequencies.get(word.getKey());
                 if (frequency == null)
                     continue;
-                found++;
+                found += word.getValue();
                 float part = isMostFields ? RankedText.partWithShare(weight, frequency, lengthFactor) : RankedText.part(weight, frequency, lengthFactor);
                 ofColumn += (double) part * word.getValue();
             }

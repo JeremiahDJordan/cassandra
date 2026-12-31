@@ -1152,8 +1152,8 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
         }
 
         List<ByteBuffer> queryTerms = orderer.getQueryTerms();
-        int minimum = orderer.minimumShouldMatch();
-        if (queryTerms.isEmpty() || minimum > queryTerms.size())
+        int minimum = orderer.minimumTerms();
+        if (queryTerms.isEmpty())
             return CloseableIterator.emptyIterator();
 
         if (hasTruncatedTerms())
@@ -1162,7 +1162,7 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
         boolean isOldFormat = metadata.totalTermCount == INVALID_TOTAL_TERM_COUNT
                               || orderer.bm25stats.hasOldFormatIndex();
         double avgDocLength = orderer.bm25stats.getAvgDocLength();
-        if (minimum < queryTerms.size() || isOldFormat || limit <= 0 || limit == Integer.MAX_VALUE || avgDocLength <= 0.0 || !Double.isFinite(avgDocLength))
+        if (orderer.isDisjunctiveBM25() || isOldFormat || limit <= 0 || limit == Integer.MAX_VALUE || avgDocLength <= 0.0 || !Double.isFinite(avgDocLength))
         {
             if (keys != null)
                 return InvertedIndexSearcher.orderResultsByBM25(sstable, indexContext, metadata, docLengthsMeta, queryContext, keys, orderer);
@@ -1310,7 +1310,7 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
                             queryContext.checkpoint();
                             PrimaryKey pk = keyStream.next();
                             Cell<?> cell = cells.read(pk.partitionKey(), pk.clustering());
-                            BM25Utils.DocTF doc = BM25Utils.EagerDocTF.createFromDocument(pk, cell, analyzer, queryTerms, minimum);
+                            BM25Utils.DocTF doc = BM25Utils.EagerDocTF.createFromDocument(pk, cell, analyzer, orderer);
                             if (doc != null)
                                 return doc;
                         }
@@ -1589,7 +1589,7 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
                     queryContext.checkpoint();
                     PrimaryKey pk = keyStream.next();
                     Cell<?> cell = cells.read(pk.partitionKey(), pk.clustering());
-                    BM25Utils.DocTF doc = BM25Utils.EagerDocTF.createFromDocument(pk, cell, analyzer, queryTerms, minimum);
+                    BM25Utils.DocTF doc = BM25Utils.EagerDocTF.createFromDocument(pk, cell, analyzer, orderer);
                     if (doc == null)
                         continue;
                     float score = BM25Utils.scoreDoc(doc,

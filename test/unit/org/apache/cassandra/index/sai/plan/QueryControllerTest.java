@@ -551,7 +551,7 @@ public class QueryControllerTest extends SAITester
             try
             {
                 assertEquals(2, andOrderer.queryTermCount());
-                assertEquals(2, andOrderer.minimumShouldMatch());
+                assertEquals(2, andOrderer.getMultiColumnBM25Query().minimumShouldMatch());
                 andController.buildPlan();
                 expectedAndSelectivity = andController.estimateBM25Selectivity(andOrderer);
                 assertTrue("Expected selective multi-column BM25 estimate, got " + expectedAndSelectivity,
@@ -580,7 +580,7 @@ public class QueryControllerTest extends SAITester
             try
             {
                 assertEquals(2, orOrderer.queryTermCount());
-                assertEquals(1, orOrderer.minimumShouldMatch());
+                assertEquals(1, orOrderer.getMultiColumnBM25Query().minimumShouldMatch());
                 orController.buildPlan();
                 expectedOrSelectivity = orController.estimateBM25Selectivity(orOrderer);
                 assertTrue("Expected selective OR multi-column BM25 estimate, got " + expectedOrSelectivity,

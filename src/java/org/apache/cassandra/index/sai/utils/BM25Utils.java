@@ -18,7 +18,6 @@ package org.apache.cassandra.index.sai.utils;
 
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
-import java.util.Collection;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
@@ -34,6 +33,7 @@ import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.analyzer.AbstractAnalyzer;
 import org.apache.cassandra.index.sai.disk.v10.postings.V10Bm25Impacts;
+import org.apache.cassandra.index.sai.plan.Orderer;
 import org.apache.cassandra.io.sstable.SSTableId;
 import org.apache.cassandra.utils.AbstractIterator;
 import org.apache.cassandra.utils.CloseableIterator;
@@ -97,12 +97,12 @@ public class BM25Utils
         public static DocTF createFromDocument(PrimaryKey pk,
                                                Cell<?> cell,
                                                AbstractAnalyzer docAnalyzer,
-                                               Collection<ByteBuffer> queryTerms,
-                                               int minimumShouldMatch)
+                                               Orderer orderer)
         {
             if (cell == null)
                 return null;
 
+            List<ByteBuffer> queryTerms = orderer.getQueryTerms();
             int count = 0;
             Map<ByteBuffer, Integer> frequencies = new HashMap<>();
             docAnalyzer.reset(cell.buffer());
@@ -121,10 +121,8 @@ public class BM25Utils
                 docAnalyzer.end();
             }
 
-            if (frequencies.size() < minimumShouldMatch)
-                return null;
-
-            return new EagerDocTF(pk, count, frequencies);
+            DocTF document = new EagerDocTF(pk, count, frequencies);
+            return orderer.matches(document) ? document : null;
         }
     }
 

@@ -50,6 +50,7 @@ import org.apache.cassandra.index.sai.disk.vector.VectorCompression;
 import org.apache.cassandra.index.sai.geo.GeoOrder;
 import org.apache.cassandra.index.sai.geo.GeoPredicate;
 import org.apache.cassandra.index.sai.utils.DocBm25Stats;
+import org.apache.cassandra.index.sai.utils.BM25Utils;
 import org.apache.cassandra.index.sai.utils.MultiColumnBM25Query;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithByteComparable;
@@ -349,11 +350,11 @@ public class Orderer
     }
 
     /**
-     * @return whether this is a BM25 query for whole words of one column that doesn't need all of them
+     * @return whether this is a BM25 query for whole words of one column that also finds rows without all of the terms
      */
     public boolean isDisjunctiveBM25()
     {
-        return isBM25() && !usesMultiColumnBM25Engine() && minimumShouldMatch() < getQueryTerms().size();
+        return isBM25() && !usesMultiColumnBM25Engine() && bm25Options.isDisjunctive() && !getMultiColumnBM25Query().needsAllTerms();
     }
 
     /**
@@ -525,16 +526,41 @@ public class Orderer
         return context.getIndexWriterConfig().getSimilarityFunction().compare(getVectorTerm(), floatVector);
     }
 
-    public int minimumShouldMatch()
+    /**
+     * @return how many of the query terms a row has at least, in a search of one column for whole words
+     */
+    public int minimumTerms()
     {
-        return usesMultiColumnBM25Engine() ? getMultiColumnBM25Query().minimumShouldMatch()
-                                           : bm25Options.minimumShouldMatch(getQueryTerms().size());
+        return isDisjunctiveBM25() ? 1 : getQueryTerms().size();
+    }
+
+    /**
+     * @return whether a document has enough of the words of a search of one column for whole words
+     */
+    public boolean matches(BM25Utils.DocTF document)
+    {
+        if (isDisjunctiveBM25())
+            return getMultiColumnBM25Query().matches(document);
+        List<ByteBuffer> terms = getQueryTerms();
+        for (int i = 0; i < terms.size(); i++)
+        {
+            if (document.getTermFrequency(terms.get(i)) == 0)
+                return false;
+        }
+        return true;
     }
 
     public List<ByteBuffer> getQueryTerms()
     {
         if (queryTerms != null)
             return queryTerms;
+
+        // the terms of the words that the minimum counts
+        if (isBM25() && !usesMultiColumnBM25Engine() && bm25Options.isDisjunctive())
+        {
+            queryTerms = new ArrayList<>(getMultiColumnBM25Query().fieldTerms(0));
+            return queryTerms;
+        }
 
         var queryAnalyzer = context.getQueryAnalyzerFactory().create();
         // Split query into unique terms in query order
