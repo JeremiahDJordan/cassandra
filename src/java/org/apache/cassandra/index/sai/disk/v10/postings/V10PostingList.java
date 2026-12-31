@@ -1461,18 +1461,27 @@ public final class V10PostingList implements PostingList
 
     private int advanceInLoadedBlock(int targetRowID)
     {
-        int lo = rowPos;
-        int hi = rowLimit - 1;
-        if (lo > hi || rows[hi] < targetRowID)
+        int found = firstFrom(rows, rowPos, rowLimit, targetRowID);
+        if (found == rowLimit)
         {
             rowPos = rowLimit;
             return END_OF_STREAM;
         }
+        rowPos = found + 1;
+        return rows[found];
+    }
+
+    /**
+     * @return the position of the first row at or after {@code targetRowID} in {@code rows[from, to)}, or {@code to}
+     */
+    public static int firstFrom(int[] rows, int from, int to, int targetRowID)
+    {
+        int lo = from;
+        int hi = to - 1;
+        if (lo > hi || rows[hi] < targetRowID)
+            return to;
         if (rows[lo] >= targetRowID)
-        {
-            rowPos = lo + 1;
-            return rows[lo];
-        }
+            return lo;
         int step = 1;
         int probe = lo + 1;
         while (probe < hi && rows[probe] < targetRowID)
@@ -1492,8 +1501,7 @@ public final class V10PostingList implements PostingList
             else
                 hi = mid;
         }
-        rowPos = lo + 1;
-        return rows[lo];
+        return lo;
     }
 
     private int jumpViaDirectory(int fromBlock, int targetRowID) throws IOException
@@ -2251,32 +2259,7 @@ public final class V10PostingList implements PostingList
 
     public int advanceInCurrentBlock(int fromPos, int targetRowID)
     {
-        int lo = Math.max(0, fromPos);
-        int hi = rowLimit - 1;
-        if (lo > hi || rows[hi] < targetRowID)
-            return rowLimit;
-        if (rows[lo] >= targetRowID)
-            return lo;
-        int step = 1;
-        int probe = lo + 1;
-        while (probe < hi && rows[probe] < targetRowID)
-        {
-            lo = probe;
-            step <<= 1;
-            probe = lo + step;
-        }
-        if (probe < hi)
-            hi = probe;
-        lo++;
-        while (lo < hi)
-        {
-            int mid = (lo + hi) >>> 1;
-            if (rows[mid] < targetRowID)
-                lo = mid + 1;
-            else
-                hi = mid;
-        }
-        return lo;
+        return firstFrom(rows, Math.max(0, fromPos), rowLimit, targetRowID);
     }
 
     public void reset()
@@ -3627,39 +3610,14 @@ public final class V10PostingList implements PostingList
         {
             if (listener != null)
                 listener.onAdvance();
-            int lo = pos;
-            int hi = count - 1;
-            if (lo > hi || rows[hi] < targetRowID)
+            int found = firstFrom(rows, pos, count, targetRowID);
+            if (found == count)
             {
                 pos = count;
                 return END_OF_STREAM;
             }
-            if (rows[lo] >= targetRowID)
-            {
-                pos = lo + 1;
-                return rows[lo];
-            }
-            int step = 1;
-            int probe = lo + 1;
-            while (probe < hi && rows[probe] < targetRowID)
-            {
-                lo = probe;
-                step <<= 1;
-                probe = lo + step;
-            }
-            if (probe < hi)
-                hi = probe;
-            lo++;
-            while (lo < hi)
-            {
-                int mid = (lo + hi) >>> 1;
-                if (rows[mid] < targetRowID)
-                    lo = mid + 1;
-                else
-                    hi = mid;
-            }
-            pos = lo + 1;
-            return rows[lo];
+            pos = found + 1;
+            return rows[found];
         }
 
         @Override

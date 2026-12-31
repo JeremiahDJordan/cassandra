@@ -2673,33 +2673,10 @@ public final class V10MultiColumnBm25Scorer
                 }
                 long targetLocalLong = (long) targetRel - rowShift;
                 int targetLocal = targetLocalLong <= 0L ? 0 : (targetLocalLong > Integer.MAX_VALUE ? Integer.MAX_VALUE : (int) targetLocalLong);
-                int lo = blockPos;
-                int hi = blockLen - 1;
-                if (lo > hi || blockRows[hi] < targetLocal)
-                {
-                    blockPos = blockLen;
+                blockPos = V10PostingList.firstFrom(blockRows, blockPos, blockLen, targetLocal);
+                if (blockPos == blockLen)
                     return PostingList.END_OF_STREAM;
-                }
-                if (blockRows[lo] < targetLocal)
-                {
-                    int step = 1;
-                    while (lo + step <= hi && blockRows[lo + step] < targetLocal)
-                    {
-                        lo += step;
-                        step <<= 1;
-                    }
-                    int right = Math.min(hi, lo + step);
-                    while (lo < right)
-                    {
-                        int mid = (lo + right) >>> 1;
-                        if (blockRows[mid] < targetLocal)
-                            lo = mid + 1;
-                        else
-                            right = mid;
-                    }
-                }
-                blockPos = lo;
-                long rel = (long) blockRows[lo] + rowShift;
+                long rel = (long) blockRows[blockPos] + rowShift;
                 if (rel > rangeMaxRelRow)
                 {
                     blockPos = blockLen;
@@ -2709,33 +2686,10 @@ public final class V10MultiColumnBm25Scorer
             }
 
             // Non-impact inline rows are already stored in relRow coordinates within [0..rangeMaxRelRow].
-            int lo = blockPos;
-            int hi = blockLen - 1;
-            if (lo > hi || blockRows[hi] < targetRel)
-            {
-                blockPos = blockLen;
+            blockPos = V10PostingList.firstFrom(blockRows, blockPos, blockLen, targetRel);
+            if (blockPos == blockLen)
                 return PostingList.END_OF_STREAM;
-            }
-            if (blockRows[lo] < targetRel)
-            {
-                int step = 1;
-                while (lo + step <= hi && blockRows[lo + step] < targetRel)
-                {
-                    lo += step;
-                    step <<= 1;
-                }
-                int right = Math.min(hi, lo + step);
-                while (lo < right)
-                {
-                    int mid = (lo + right) >>> 1;
-                    if (blockRows[mid] < targetRel)
-                        lo = mid + 1;
-                    else
-                        right = mid;
-                }
-            }
-            blockPos = lo;
-            return blockRows[lo];
+            return blockRows[blockPos];
         }
 
         int currentFreq() throws IOException
