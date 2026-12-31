@@ -492,12 +492,18 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
      * is provided and is lower than the page size, it means that we will only return at most one page and thus paging
      * is unnecessary in this case. That applies to the page size defined in rows - if the page size is defined in bytes
      * we cannot say anything about the relation beteween the user rows limit and the page size.
+     * <p>
+     * A query with a paging state goes on after the page before, which can have been smaller than this one, so its paging
+     * isn't skipped.
      */
-    private boolean canSkipPaging(DataLimits userLimits, PageSize pageSize, boolean topK)
+    private boolean canSkipPaging(DataLimits userLimits, PageSize pageSize, @Nullable PagingState pagingState, boolean topK)
     {
-        return !pageSize.isDefined() ||
-               pageSize.getUnit() == PageSize.PageUnit.ROWS && !pageSize.isCompleted(userLimits.count(), PageSize.PageUnit.ROWS) ||
-               topK;
+        if (topK)
+            return true;
+
+        return pagingState == null &&
+               (!pageSize.isDefined() ||
+                pageSize.getUnit() == PageSize.PageUnit.ROWS && !pageSize.isCompleted(userLimits.count(), PageSize.PageUnit.ROWS));
     }
 
     @Override
@@ -629,12 +635,12 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
 
     /**
      * Whether the given read of a client request is read without a pager. That is decided on the page size the client
-     * asked for, and never for a read that resumes from a paging state.
+     * asked for.
      */
     private boolean skipsPaging(ReadQuery query, QueryOptions options, @Nullable AggregationSpecification aggregationSpec)
     {
         return aggregationSpec == null
-               && (query.isTopK() || options.getPagingState() == null && canSkipPaging(query.limits(), options.getPageSize(), false));
+               && canSkipPaging(query.limits(), options.getPageSize(), options.getPagingState(), query.isTopK());
     }
 
     /**
@@ -1224,7 +1230,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
         // verb handlers (for internode messages), so RequestTracker.instance.get() always returns null here.
         try (ReadExecutionController executionController = query.executionController())
         {
-            if (aggregationSpec == null && canSkipPaging(query.limits(), pageSize, query.isTopK()))
+            if (aggregationSpec == null && canSkipPaging(query.limits(), pageSize, options.getPagingState(), query.isTopK()))
             {
                 try (PartitionIterator data = query.executeInternal(executionController))
                 {
