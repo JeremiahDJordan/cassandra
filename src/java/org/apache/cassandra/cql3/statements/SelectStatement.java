@@ -277,6 +277,18 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
             Guardrails.allowFilteringEnabled.ensureEnabled(state);
     }
 
+    /**
+     * Whether the whole result fits in one page, so that the query can be read without a pager. A query with a paging
+     * state goes on after the page before, which can have been smaller than this one, so it needs its pager.
+     */
+    private static boolean canSkipPaging(ReadQuery query, int pageSize, PagingState pagingState)
+    {
+        if (query.isTopK())
+            return true;
+
+        return pagingState == null && (pageSize <= 0 || query.limits().count() <= pageSize);
+    }
+
     public ResultMessage.Rows execute(QueryState state, QueryOptions options, Dispatcher.RequestTime requestTime)
     {
         ConsistencyLevel cl = options.getConsistency();
@@ -335,7 +347,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
             query.trackWarnings();
         ResultMessage.Rows rows;
 
-        if (aggregationSpec == null && (pageSize <= 0 || (query.limits().count() <= pageSize) || query.isTopK()))
+        if (aggregationSpec == null && canSkipPaging(query, pageSize, options.getPagingState()))
         {
             rows = execute(query, options, state.getClientState(), selectors, nowInSec, userLimit, null, requestTime, unmask);
         }
@@ -539,7 +551,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                   + " you must either remove the ORDER BY or the IN and sort client side, or disable paging for this query");
 
         ResultMessage.Rows msg;
-        try (PartitionIterator page = pager.fetchPage(pageSize, requestTime))
+        try (PartitionIterator page = pager.fetchPage(pageSize <= 0 ? DataLimits.NO_LIMIT : pageSize, requestTime))
         {
             msg = processResults(page, options, selectors, nowInSec, userLimit, aggregationSpec, unmask, state.getClientState());
         }
@@ -599,7 +611,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
 
         try (ReadExecutionController executionController = query.executionController())
         {
-            if (aggregationSpec == null && (pageSize <= 0 || (query.limits().count() <= pageSize) || query.isTopK()))
+            if (aggregationSpec == null && canSkipPaging(query, pageSize, options.getPagingState()))
             {
                 try (PartitionIterator data = query.executeInternal(executionController))
                 {
