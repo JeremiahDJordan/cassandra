@@ -272,7 +272,7 @@ public class VectorMemtableIndex extends AbstractMemtableIndex
             if (resultKeys.isEmpty())
                 return CloseableIterator.emptyIterator();
 
-            int bruteForceRows = maxBruteForceRows(rerankK, resultKeys.size(), graph.size());
+            int bruteForceRows = maxBruteForceRows(limit, rerankK, resultKeys.size(), graph.size());
             logger.trace("Search range covers {} rows; max brute force rows is {} for memtable index with {} nodes, rerankK {}, LIMIT {}",
                          resultKeys.size(), bruteForceRows, graph.size(), rerankK, limit);
             Tracing.trace("Search range covers {} rows; max brute force rows is {} for memtable index with {} nodes, rerankK {}, LIMIT {}",
@@ -333,7 +333,7 @@ public class VectorMemtableIndex extends AbstractMemtableIndex
         });
 
         int rerankK = orderer.rerankKFor(limit, VectorCompression.NO_COMPRESSION);
-        int maxBruteForceRows = maxBruteForceRows(rerankK, relevantOrdinals.size(), graph.size());
+        int maxBruteForceRows = maxBruteForceRows(limit, rerankK, relevantOrdinals.size(), graph.size());
         Tracing.logAndTrace(logger, "{} rows relevant to current memtable out of {} materialized by SAI; max brute force rows is {} for memtable index with {} nodes, rerankK {}",
                             relevantOrdinals.size(), keys.size(), maxBruteForceRows, graph.size(), rerankK);
 
@@ -409,15 +409,24 @@ public class VectorMemtableIndex extends AbstractMemtableIndex
         return new PrimaryKeyWithScore(indexContext, memtable, key, score);
     }
 
-    private int maxBruteForceRows(int rerankK, int nPermittedOrdinals, int graphSize)
+    private int maxBruteForceRows(int limit, int rerankK, int nPermittedOrdinals, int graphSize)
     {
+        rerankK = searchedRerankK(limit, rerankK);
         int expectedNodesVisited = expectedNodesVisited(rerankK, nPermittedOrdinals, graphSize);
         return min(max(rerankK, expectedNodesVisited), GLOBAL_BRUTE_FORCE_ROWS);
     }
 
-    public int estimateAnnNodesVisited(int rerankK, int nPermittedOrdinals)
+    public int estimateAnnNodesVisited(int limit, int rerankK, int nPermittedOrdinals)
     {
-        return expectedNodesVisited(rerankK, nPermittedOrdinals, graph.size());
+        return expectedNodesVisited(searchedRerankK(limit, rerankK), nPermittedOrdinals, graph.size());
+    }
+
+    /**
+     * @return the rerankK that a graph search uses, which is the limit if there is no reranking (rerankK <= 0)
+     */
+    public static int searchedRerankK(int limit, int rerankK)
+    {
+        return rerankK > 0 ? rerankK : limit;
     }
 
     /**
