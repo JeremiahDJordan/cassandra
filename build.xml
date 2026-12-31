@@ -119,7 +119,7 @@
 
     <property name="test.timeout" value="480000" />
     <property name="test.memory.timeout" value="480000" />
-    <property name="test.long.timeout" value="600000" />
+    <property name="test.long.timeout" value="900000" />
     <property name="test.burn.timeout" value="60000000" />
     <property name="test.distributed.timeout" value="900000" />
 

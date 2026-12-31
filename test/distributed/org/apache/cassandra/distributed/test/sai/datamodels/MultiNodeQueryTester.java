@@ -85,7 +85,6 @@ abstract class MultiNodeQueryTester extends TestBaseImpl
             cluster.close();
     }
 
-    @SuppressWarnings("unused")
     @Parameterized.Parameters(name = "{0}")
     public static List<Object[]> params() throws Throwable
     {
@@ -106,6 +105,25 @@ abstract class MultiNodeQueryTester extends TestBaseImpl
         scenarios.add(new Object[]{ "CompositePartitionKeyDataModel",
                                     (Supplier<DataModel>) () -> new DataModel.CompositePartitionKeyDataModel(DataModel.NORMAL_COLUMNS, DataModel.NORMAL_COLUMN_DATA),
                                     ImmutableList.builder().addAll(IndexQuerySupport.BASE_QUERY_SETS).addAll(IndexQuerySupport.COMPOSITE_PARTITION_QUERY_SETS).build() });
+
+        return scenarios;
+    }
+
+    /**
+     * Every {@code splits}-th data model, starting from the {@code split}-th, for a class split into {@code splits}
+     * classes to stay within the per-class test timeout.
+     */
+    protected static List<Object[]> params(int split, int splits) throws Throwable
+    {
+        return splitParams(params(), split, splits);
+    }
+
+    protected static List<Object[]> splitParams(List<Object[]> all, int split, int splits)
+    {
+        List<Object[]> scenarios = new LinkedList<>();
+
+        for (int i = split - 1; i < all.size(); i += splits)
+            scenarios.add(all.get(i));
 
         return scenarios;
     }
