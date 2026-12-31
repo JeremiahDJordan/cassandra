@@ -1687,9 +1687,10 @@ public class StorageAttachedIndex implements Index
     @Override
     public void validate(ReadCommand command) throws InvalidRequestException
     {
-        // With range read endpoint grouping (the default), an SAI range read is always sent through messaging, even to
-        // this node, and so is a top-k one. A single-partition read, or without endpoint grouping a range read, served
-        // by this node's replica alone isn't serialized, and works with larger values.
+        // With range read endpoint grouping (the default), an SAI range read is sent through messaging, also to this node
+        // unless cassandra.range_read_local_grouping_enabled is set, and so is a top-k one. A single-partition read, or
+        // without endpoint grouping a range read, served by this node's replica alone isn't serialized, and works with
+        // larger values.
         boolean serialized = command instanceof PartitionRangeReadCommand
                              && (ENDPOINT_GROUPING_ENABLED || command.isTopK());
         if (serialized)
