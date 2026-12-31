@@ -1,4 +1,6 @@
 5.0.9
+ * Compare SAI filter-then-sort plans of several conditions with sort-then-filter, unless
+   cassandra.sai.sort_then_filter_fallback is false (CNDB-XXX)
  * Fall back to filter-then-sort when the ordered scan of an SAI ORDER BY query reads many more rows than planned, unless
    cassandra.sai.sort_then_filter_fallback is false (CNDB-XXX)
  * Upgrade jackson-dataformat-msgpack (msgpack-core) to 0.9.13 for CVE-2026-90472 and CVE-2026-90473 (CNDB-20635)
