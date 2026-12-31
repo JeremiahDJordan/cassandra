@@ -26,14 +26,17 @@ public final class SearchCounts
     /** Also those that were deleted since the index had them, and those that were read ahead. */
     public final long rowsRead;
     public final long rowsFound;
+    /** The work of the search, see {@link PageLimit}. */
+    public final long steps;
     public final boolean isTimedOut;
 
-    public SearchCounts(long elapsedNanos, int sstables, long rowsRead, long rowsFound, boolean isTimedOut)
+    public SearchCounts(long elapsedNanos, int sstables, long rowsRead, long rowsFound, long steps, boolean isTimedOut)
     {
         this.elapsedNanos = elapsedNanos;
         this.sstables = sstables;
         this.rowsRead = rowsRead;
         this.rowsFound = rowsFound;
+        this.steps = steps;
         this.isTimedOut = isTimedOut;
     }
 }

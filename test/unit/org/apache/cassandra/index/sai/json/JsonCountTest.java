@@ -527,7 +527,7 @@ public class JsonCountTest extends JsonSAITester
     }
 
     @Test
-    public void testSelectiveCountsFinishComparingTwoSSTables()
+    public void testSelectiveCountsFinishComparingTwoSSTables() throws Exception
     {
         create("standard");
         for (int version = 1; version <= 2; version++)
@@ -540,6 +540,9 @@ public class JsonCountTest extends JsonSAITester
         String filter = "{\"n\": 2}";
         assertThat(count(filter)).isOne();
         assertThat(metric("CountedByReading")).isOne();
+        // the count that gave up, and the read
+        assertThat(metric("TotalQueriesCompleted")).isOne();
+        assertThat(getMBeanAttribute(objectName("SearchSteps", KEYSPACE, currentTable(), index, "PerQuery"), "Count")).isEqualTo(2L);
         for (int i = 0; i < 200 && metric("CountedFromLists") == 0; i++)
             assertThat(count(filter)).isOne();
         assertThat(metric("CountedFromLists")).isOne();

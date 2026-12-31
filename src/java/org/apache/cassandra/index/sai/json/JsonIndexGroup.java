@@ -252,6 +252,14 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
             (fromLists ? current.countedFromLists : current.countedByReading).inc();
     }
 
+    /** The rows are read instead, which is a search of its own. */
+    void onCountGivenUp(long steps)
+    {
+        JsonQueryMetrics current = queryMetrics;
+        if (current != null)
+            current.searchSteps.update(steps);
+    }
+
     void onSearchEnd(SearchCounts search)
     {
         JsonQueryMetrics current = queryMetrics;
