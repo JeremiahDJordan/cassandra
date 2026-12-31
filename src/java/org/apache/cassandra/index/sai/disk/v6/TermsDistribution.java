@@ -23,19 +23,13 @@ import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.math.MathContext;
 import java.math.RoundingMode;
-import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collections;
 import java.util.List;
-import java.util.Map;
-import java.util.NavigableMap;
 import java.util.PriorityQueue;
-import java.util.SortedMap;
-import java.util.TreeMap;
 
 import javax.annotation.Nonnull;
-import javax.annotation.Nullable;
 import javax.annotation.concurrent.Immutable;
 import javax.annotation.concurrent.NotThreadSafe;
 import javax.annotation.concurrent.ThreadSafe;
@@ -46,6 +40,7 @@ import org.apache.cassandra.db.marshal.NumberType;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.io.IndexInput;
 import org.apache.cassandra.index.sai.disk.io.IndexOutput;
+import org.apache.cassandra.index.sai.disk.oldlucene.ByteArrayIndexInput;
 import org.apache.cassandra.index.sai.disk.v1.SegmentMetadata;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
@@ -70,41 +65,43 @@ public class TermsDistribution
     // this many more digits than the longest of them, plus one.
     private static final int MAX_EXACT_SUBTRACTION_SCALE_GAP = 100;
 
-    // Special virtual bucket placed before all the other buckets of the histogram.
-    // Can be considered a bucket at index -1. The existence of this instance allows us to never return null
-    // when looking up the bucket by an index and simplifies the code.
-    private static final Bucket MIN_BUCKET = new Bucket(null, 0, 0);
-
     private static final int MAGIC = 0xd57a75;  // STATS ;)
 
     public final AbstractType<?> termType;
     public final Version indexVersion;
     public final ByteComparable.Version byteComparableVersion;
 
-    final ByteComparable minTerm;
-    final ByteComparable maxTerm;
-    final List<Bucket> histogram;
-    final NavigableMap<ByteComparable, Long> mostFrequentTerms;
+    // The highest term of each histogram bucket, and the number of points and rows with this term or a smaller one.
+    final Terms bucketTerms;
+    private final long[] cumulativePointCounts;
+    private final long[] cumulativeRowCounts;
+
+    final Terms mostFrequentTerms;
+    private final long[] mostFrequentRowCounts;
 
     public final long numPoints;
     final long numRows;
 
     private TermsDistribution(AbstractType<?> termType,
-                              List<Bucket> histogram,
-                              NavigableMap<ByteComparable, Long> mostFrequentTerms,
+                              Terms bucketTerms,
+                              long[] cumulativePointCounts,
+                              long[] cumulativeRowCounts,
+                              Terms mostFrequentTerms,
+                              long[] mostFrequentRowCounts,
                               Version indexVersion,
                               ByteComparable.Version byteComparableVersion)
     {
         this.termType = termType;
         this.indexVersion = indexVersion;
         this.byteComparableVersion = byteComparableVersion;
-        this.histogram = histogram;
+        this.bucketTerms = bucketTerms;
+        this.cumulativePointCounts = cumulativePointCounts;
+        this.cumulativeRowCounts = cumulativeRowCounts;
         this.mostFrequentTerms = mostFrequentTerms;
+        this.mostFrequentRowCounts = mostFrequentRowCounts;
 
-        this.numRows = histogram.isEmpty() ? 0 : histogram.get(histogram.size() - 1).cumulativeRowCount;
-        this.numPoints = histogram.isEmpty() ? 0 : histogram.get(histogram.size() - 1).cumulativePointCount;
-        this.minTerm = histogram.isEmpty() ? null : histogram.get(0).term;
-        this.maxTerm = histogram.isEmpty() ? null : histogram.get(histogram.size() - 1).term;
+        this.numRows = cumulativeCount(cumulativeRowCounts, bucketTerms.size() - 1);
+        this.numPoints = cumulativeCount(cumulativePointCounts, bucketTerms.size() - 1);
     }
 
     /**
@@ -114,21 +111,21 @@ public class TermsDistribution
      */
     public long estimateNumRowsMatchingExact(ByteComparable term)
     {
-        Long count = mostFrequentTerms.get(term);
-        if (count != null)
-            return count;
+        byte[] termBytes = term.asByteComparableArray(byteComparableVersion);
+        int frequent = mostFrequentTerms.search(termBytes);
+        if (frequent >= 0)
+            return mostFrequentRowCounts[frequent];
 
-        int index = indexOfBucketContaining(term);
-        Bucket low = getBucket(index - 1);
-        Bucket high = getBucket(index);
+        int bucket = indexOfBucketContaining(bucketTerms.search(termBytes));
 
         // The histogram buckets include all most frequent terms,
         // but if we're here, we know our term is *not* any of the frequent values.
         // Therefore, we should subtract frequent values to get better precision:
-        var mft = mostFrequentTermsInRange(low.term, high.term);
+        int firstFrequent = countFrequentTermsUpToBucket(bucket - 1);
+        int endFrequent = countFrequentTermsUpToBucket(bucket);
 
-        long points = high.cumulativePointCount - low.cumulativePointCount - mft.size();
-        long rows = high.cumulativeRowCount - low.cumulativeRowCount - sumValues(mft);
+        long points = countInBucket(cumulativePointCounts, bucket) - (endFrequent - firstFrequent);
+        long rows = countInBucket(cumulativeRowCounts, bucket) - countFrequentRows(firstFrequent, endFrequent);
         return rows == 0 ? 0 : Math.round((double) rows / points);
     }
 
@@ -158,16 +155,16 @@ public class TermsDistribution
      */
     public long estimateNumRowsInRange(ByteComparable min, ByteComparable max)
     {
-        Bucket low = (min != null) ? interpolate(min) : getBucket(-1);
-        Bucket high = (max != null) ? interpolate(max) : getBucket(histogram.size());
-        return Math.max(0, high.cumulativeRowCount - low.cumulativeRowCount);
+        long low = (min != null) ? interpolate(min) : 0;
+        long high = (max != null) ? interpolate(max) : numRows;
+        return Math.max(0, high - low);
     }
 
     /**
-     * Returns cumulative point count and cumulative row count for given term
+     * Returns the cumulative row count for given term
      * by linear interpolation of two adjacent histogram buckets.
      * <p>
-     * The information from the most frequent terms map is also included,
+     * The information from the most frequent terms is also included,
      * so if any of the frequent terms are lower or equal to the given term, their
      * row counts will be also added.
      * <p>
@@ -182,30 +179,26 @@ public class TermsDistribution
      * </pre>
      * The results of calling this function are as follows:
      * <pre>
-     * interpolate("1.0") = Bucket("1.0", 0, 0)
-     * interpolate("1.9") = Bucket("1.9", 0, 0)
-     * interpolate("2.0") = Bucket("2.0", 100, 10000)
-     * interpolate("2.5") = Bucket("2.5", 120, 15000)
-     * interpolate("3.0") = Bucket("3.0", 140, 20000)
-     * interpolate("4.0") = Bucket("4.0", 140, 20000)
+     * interpolate("1.0") = 0
+     * interpolate("1.9") = 0
+     * interpolate("2.0") = 10000
+     * interpolate("2.5") = 15000
+     * interpolate("3.0") = 20000
+     * interpolate("4.0") = 20000
      * </pre>
      */
-    private @Nonnull Bucket interpolate(@Nonnull ByteComparable term)
+    private long interpolate(@Nonnull ByteComparable term)
     {
-        int searchResult = searchHistogram(term);
-        int bucketIndex = indexOfBucketContaining(searchResult);
-        Bucket bucket = getBucket(bucketIndex);
-        Bucket prevBucket = getBucket(bucketIndex - 1);
+        byte[] termBytes = term.asByteComparableArray(byteComparableVersion);
+        int searchResult = bucketTerms.search(termBytes);
+        int bucket = indexOfBucketContaining(searchResult);
 
         // A term found in the histogram is the maximum term of its bucket, so the whole bucket is on its left side.
-        if (prevBucket.term == null || searchResult >= 0)
-            return new Bucket(term, bucket.cumulativePointCount, bucket.cumulativeRowCount);
+        if (searchResult >= 0 || bucket < 0 || bucket == bucketTerms.size())
+            return cumulativeCount(cumulativeRowCounts, bucket);
 
-        ByteComparable bucketMinTerm = prevBucket.term;
-        ByteComparable bucketMaxTerm = bucket.term;
-
-        BigDecimal bucketMinValue = toBigDecimal(bucketMinTerm);
-        BigDecimal bucketMaxValue = toBigDecimal(bucketMaxTerm);
+        BigDecimal bucketMinValue = toBigDecimal(bucketTerms.get(bucket - 1));
+        BigDecimal bucketMaxValue = toBigDecimal(bucketTerms.get(bucket));
 
         // Estimate the fraction of the bucket on the left side of the term.
         // We assume terms are distributed evenly.
@@ -218,30 +211,31 @@ public class TermsDistribution
         // to distinguish terms. If we didn't return early in this case,
         // the later interpolation logic would divide by 0.
         if (bucketSize.signum() <= 0)
-            return new Bucket(term, bucket.cumulativePointCount, bucket.cumulativeRowCount);
+            return cumulativeRowCounts[bucket];
 
         double fraction = divide(termDistance, bucketSize);
         assert fraction >= 0.0 && fraction <= 1.0: "Invalid fraction value: " + fraction;
 
         // Total number of points and rows in this bucket:
-        long pointCount = bucket.cumulativePointCount - prevBucket.cumulativePointCount;
-        long rowCount = bucket.cumulativeRowCount - prevBucket.cumulativeRowCount;
+        long pointCount = countInBucket(cumulativePointCounts, bucket);
+        long rowCount = countInBucket(cumulativeRowCounts, bucket);
 
         // We need those to include precise information about most frequent terms in the calculation.
         // For most frequent terms we know the exact number of rows, so if we're matching any most frequent
         // terms, those will be added at the end to the final row count estimate.
-        SortedMap<ByteComparable, Long> bucketMft = mostFrequentTermsInRange(prevBucket.term, bucket.term);
-        SortedMap<ByteComparable, Long> matchedMft = mostFrequentTermsInRange(prevBucket.term, term);
-        long matchedMftPointCount = matchedMft.size();
-        long matchedMftRowCount = sumValues(matchedMft);
+        int firstFrequent = countFrequentTermsUpToBucket(bucket - 1);
+        int endFrequent = countFrequentTermsUpToBucket(bucket);
+        int endMatchedFrequent = mostFrequentTerms.countUpTo(termBytes, 0, termBytes.length);
+        long matchedMftPointCount = endMatchedFrequent - firstFrequent;
+        long matchedMftRowCount = countFrequentRows(firstFrequent, endMatchedFrequent);
 
         // We likely don't have the information on all the points in the MFT table.
         // Compute the average number of rows per point for all the non-MFT points, that is
         // as if all the most frequent terms didn't exist.
         // Then we'll multiply this value by the number of matching non-MFT points to get
         // a reasonable row count estimate for the non-MFT points.
-        long nonMftPointCount = pointCount - bucketMft.size();
-        long nonMftRowCount = rowCount - sumValues(bucketMft);
+        long nonMftPointCount = pointCount - (endFrequent - firstFrequent);
+        long nonMftRowCount = rowCount - countFrequentRows(firstFrequent, endFrequent);
         assert nonMftPointCount >= 0 : "point count cannot be negative";
         assert nonMftRowCount >= 0 : "row count cannot be negative";
         double rowsPerPoint = nonMftPointCount == 0 ? 0.0 : (double) nonMftRowCount / nonMftPointCount;
@@ -252,11 +246,8 @@ public class TermsDistribution
         double matchedNonMftRowCount = Math.max(0.0, matchedPointCount - matchedMftPointCount) * rowsPerPoint;
         double matchedRowCount = matchedNonMftRowCount + matchedMftRowCount;
 
-        long cumulativePointCount = prevBucket.cumulativePointCount + Math.round(matchedPointCount);
-        long cumulativeRowCount = prevBucket.cumulativeRowCount + Math.round(matchedRowCount);
-        return new Bucket(term, cumulativePointCount, cumulativeRowCount);
+        return cumulativeRowCounts[bucket - 1] + Math.round(matchedRowCount);
     }
-
 
     /**
      * @see #toBigDecimal(ByteComparable, AbstractType, Version, ByteComparable.Version)
@@ -434,68 +425,46 @@ public class TermsDistribution
     }
 
     /**
-     * Finds the bucket at given index.
-     * Saturates at edges, so never returns null.
-     * If index is negative, returns {@link this#MIN_BUCKET}.
-     * If index >= histogram.size(), returns the last (highest) bucket.
+     * Returns the index of the lowest bucket whose term is equal or greater than the term searched in the histogram.
+     * If the term is lower than the term of the first bucket, returns -1.
+     * If the term is higher than the term of the last bucket, returns the number of buckets.
      */
-    private @Nonnull Bucket getBucket(int index)
-    {
-        if (index < 0 || histogram.isEmpty())
-            return MIN_BUCKET;
-        if (index >= histogram.size())
-            return histogram.get(histogram.size() - 1);
-
-        return histogram.get(index);
-    }
-
-    /**
-     * Returns the index of the highest bucket whose term value is equal or greater than the given value.
-     * If the value is lower than {@link this#minTerm}, returns -1.
-     * If the value is higher than {@link this#maxTerm}, returns {@code histogram.size()}.
-     */
-    private int indexOfBucketContaining(@Nonnull ByteComparable b)
-    {
-        return indexOfBucketContaining(searchHistogram(b));
-    }
-
     private static int indexOfBucketContaining(int searchResult)
     {
         return (searchResult >= -1) ? searchResult : -(searchResult + 1);
     }
 
     /**
-     * @return the result of {@link Collections#binarySearch} for the bucket of the given term in the histogram
+     * Returns the cumulative count of the bucket at given index, saturating at the edges: 0 if the index is negative,
+     * the count of the last bucket if it is beyond that.
      */
-    private int searchHistogram(@Nonnull ByteComparable b)
+    private static long cumulativeCount(long[] cumulativeCounts, int bucket)
     {
-        Bucket needle = new Bucket(b, 0, 0);
-        return Collections.binarySearch(histogram, needle, (b1, b2) -> ByteComparable.compare(b1.term, b2.term, byteComparableVersion));
+        return bucket < 0 || cumulativeCounts.length == 0 ? 0 : cumulativeCounts[Math.min(bucket, cumulativeCounts.length - 1)];
+    }
+
+    private static long countInBucket(long[] cumulativeCounts, int bucket)
+    {
+        return cumulativeCount(cumulativeCounts, bucket) - cumulativeCount(cumulativeCounts, bucket - 1);
     }
 
     /**
-     * Helper function to return the sum of values in a map
+     * Returns the number of most frequent terms in the bucket at given index and in the buckets before it.
      */
-    private static long sumValues(Map<?, Long> map)
+    private int countFrequentTermsUpToBucket(int bucket)
     {
-        return map.values().stream().mapToLong(Long::longValue).sum();
+        if (bucket < 0 || bucketTerms.size() == 0)
+            return 0;
+        int last = Math.min(bucket, bucketTerms.size() - 1);
+        return mostFrequentTerms.countUpTo(bucketTerms.bytes, bucketTerms.starts[last], bucketTerms.ends[last]);
     }
 
-    /**
-     * Returns a subtree of {@code mostFrequentTerms} map with values between given range.
-     * A null term means a term before the lowest term.
-     *
-     * @param min exclusive lower bound
-     * @param max inclusive upper bound
-     */
-    private SortedMap<ByteComparable, Long>  mostFrequentTermsInRange(@Nullable ByteComparable min, @Nullable ByteComparable max)
+    private long countFrequentRows(int first, int end)
     {
-        if (max == null)
-            return Collections.emptySortedMap();
-        if (min == null)
-            return mostFrequentTerms.headMap(max);
-
-        return mostFrequentTerms.subMap(min, false, max, true);
+        long rows = 0;
+        for (int i = first; i < end; i++)
+            rows += mostFrequentRowCounts[i];
+        return rows;
     }
 
     public void write(IndexOutput out) throws IOException
@@ -512,25 +481,27 @@ public class TermsDistribution
 
         out.writeString(indexVersion.toString());
         out.writeString(byteComparableVersion.toString());
-        out.writeShort((short) histogram.size());
-        for (Bucket b : histogram)
+        out.writeShort((short) bucketTerms.size());
+        for (int i = 0; i < bucketTerms.size(); i++)
         {
-            var term = ByteBuffer.wrap(b.term.asByteComparableArray(byteComparableVersion));
-            out.writeBytes(term);
-            out.writeVLong(b.cumulativePointCount);
-            out.writeVLong(b.cumulativeRowCount);
+            bucketTerms.write(i, out);
+            out.writeVLong(cumulativePointCounts[i]);
+            out.writeVLong(cumulativeRowCounts[i]);
         }
         out.writeShort((short) mostFrequentTerms.size());
-        for (Map.Entry<ByteComparable, Long> entry : mostFrequentTerms.entrySet())
+        for (int i = 0; i < mostFrequentTerms.size(); i++)
         {
-            var term = ByteBuffer.wrap(entry.getKey().asByteComparableArray(byteComparableVersion));
-            out.writeBytes(term);
-            out.writeVLong(entry.getValue());
+            mostFrequentTerms.write(i, out);
+            out.writeVLong(mostFrequentRowCounts[i]);
         }
     }
 
-    public static TermsDistribution read(IndexInput input, AbstractType<?> termType) throws IOException
+    /**
+     * @param bytes what {@link #write} has written, which the returned object keeps
+     */
+    public static TermsDistribution read(byte[] bytes, ByteOrder order, AbstractType<?> termType) throws IOException
     {
+        IndexInput input = new ByteArrayIndexInput("TermsDistribution", bytes, order);
         long magic = input.readInt();
         if (magic != MAGIC)
             throw new IOException(String.format(
@@ -542,36 +513,38 @@ public class TermsDistribution
         input.readLong();  // reserved
 
         Version indexVersion = decodeIndexVersion(input.readString());
-        ByteComparable.Version bcVersion = decodeByteComparableVersion(input.readString());
+        ByteComparable.Version byteComparableVersion = decodeByteComparableVersion(input.readString());
 
         int bucketCount = input.readShort();
         if (bucketCount < 0)
             throw new IOException("Number of buckets cannot be negative: " + bucketCount);
 
-        List<Bucket> buckets = new ArrayList<>(bucketCount);
+        Terms bucketTerms = new Terms(byteComparableVersion, bytes, bucketCount);
+        long[] cumulativePointCounts = new long[bucketCount];
+        long[] cumulativeRowCounts = new long[bucketCount];
         for (int i = 0; i < bucketCount; i++)
         {
-            ByteBuffer termBytes = input.readBytes();
-            ByteComparable term = ByteComparable.preencoded(bcVersion, termBytes);
-            long cumulativePointCount = input.readVLong();
-            long cumulativeRowCount = input.readVLong();
-            buckets.add(new Bucket(term, cumulativePointCount, cumulativeRowCount));
+            bucketTerms.read(i, input);
+            cumulativePointCounts[i] = input.readVLong();
+            cumulativeRowCounts[i] = input.readVLong();
         }
 
         int mostFrequentTermsCount = input.readShort();
         if (mostFrequentTermsCount < 0)
             throw new IOException("Number of most frequent terms cannot be negative: " + mostFrequentTermsCount);
 
-        NavigableMap<ByteComparable, Long> mostFrequentTerms = new TreeMap<>((b1, b2) -> ByteComparable.compare(b1, b2, bcVersion));
+        Terms mostFrequentTerms = new Terms(byteComparableVersion, bytes, mostFrequentTermsCount);
+        long[] mostFrequentRowCounts = new long[mostFrequentTermsCount];
         for (int i = 0; i < mostFrequentTermsCount; i++)
         {
-            ByteBuffer termBytes = input.readBytes();
-            ByteComparable term = ByteComparable.preencoded(bcVersion, termBytes);
-            long rowCount = input.readVLong();
-            mostFrequentTerms.put(term, rowCount);
+            mostFrequentTerms.read(i, input);
+            mostFrequentRowCounts[i] = input.readVLong();
         }
 
-        return new TermsDistribution(termType, buckets, mostFrequentTerms, indexVersion, bcVersion);
+        return new TermsDistribution(termType,
+                                     bucketTerms, cumulativePointCounts, cumulativeRowCounts,
+                                     mostFrequentTerms, mostFrequentRowCounts,
+                                     indexVersion, byteComparableVersion);
     }
 
     private static ByteComparable.Version decodeByteComparableVersion(String versionStr) throws IOException
@@ -707,12 +680,31 @@ public class TermsDistribution
 
             shrink();
 
-            var mft = new TreeMap<ByteComparable, Long>((b1, b2) -> ByteComparable.compare(b1, b2, byteComparableVersion));
-            for (Point point : mostFrequentTerms) {
-                mft.put(point.term, point.rowCount);
+            List<ByteComparable> bucketTerms = new ArrayList<>(buckets.size());
+            long[] cumulativePointCounts = new long[buckets.size()];
+            long[] cumulativeRowCounts = new long[buckets.size()];
+            for (int i = 0; i < buckets.size(); i++)
+            {
+                Bucket bucket = buckets.get(i);
+                bucketTerms.add(bucket.term);
+                cumulativePointCounts[i] = bucket.cumulativePointCount;
+                cumulativeRowCounts[i] = bucket.cumulativeRowCount;
             }
 
-            return new TermsDistribution(termType, buckets, mft, version, byteComparableVersion);
+            List<Point> frequentPoints = new ArrayList<>(mostFrequentTerms);
+            frequentPoints.sort((p1, p2) -> ByteComparable.compare(p1.term, p2.term, byteComparableVersion));
+            List<ByteComparable> frequentTerms = new ArrayList<>(frequentPoints.size());
+            long[] frequentRowCounts = new long[frequentPoints.size()];
+            for (int i = 0; i < frequentPoints.size(); i++)
+            {
+                frequentTerms.add(frequentPoints.get(i).term);
+                frequentRowCounts[i] = frequentPoints.get(i).rowCount;
+            }
+
+            return new TermsDistribution(termType,
+                                         Terms.of(byteComparableVersion, bucketTerms), cumulativePointCounts, cumulativeRowCounts,
+                                         Terms.of(byteComparableVersion, frequentTerms), frequentRowCounts,
+                                         version, byteComparableVersion);
         }
 
         /**
@@ -740,6 +732,110 @@ public class TermsDistribution
                 }
             }
             buckets.subList(targetIndex, buckets.size()).clear();
+        }
+    }
+
+    /**
+     * Byte-comparable terms in ascending order that lie in one array.
+     */
+    static final class Terms
+    {
+        private final ByteComparable.Version version;
+        private final byte[] bytes;
+        private final int[] starts;
+        private final int[] ends;
+
+        private Terms(ByteComparable.Version version, byte[] bytes, int count)
+        {
+            this.version = version;
+            this.bytes = bytes;
+            this.starts = new int[count];
+            this.ends = new int[count];
+        }
+
+        private static Terms of(ByteComparable.Version version, List<ByteComparable> list)
+        {
+            byte[][] arrays = new byte[list.size()][];
+            int length = 0;
+            for (int i = 0; i < arrays.length; i++)
+            {
+                arrays[i] = list.get(i).asByteComparableArray(version);
+                length += arrays[i].length;
+            }
+
+            Terms terms = new Terms(version, new byte[length], arrays.length);
+            int position = 0;
+            for (int i = 0; i < arrays.length; i++)
+            {
+                System.arraycopy(arrays[i], 0, terms.bytes, position, arrays[i].length);
+                terms.starts[i] = position;
+                position += arrays[i].length;
+                terms.ends[i] = position;
+            }
+            return terms;
+        }
+
+        int size()
+        {
+            return starts.length;
+        }
+
+        ByteComparable get(int index)
+        {
+            return ByteComparable.preencoded(version, bytes, starts[index], ends[index] - starts[index]);
+        }
+
+        /**
+         * @return the same as {@link Arrays#binarySearch(Object[], Object)}
+         */
+        int search(byte[] term)
+        {
+            return search(term, 0, term.length);
+        }
+
+        private int search(byte[] array, int start, int end)
+        {
+            int low = 0;
+            int high = size() - 1;
+            while (low <= high)
+            {
+                int middle = (low + high) >>> 1;
+                int cmp = Arrays.compareUnsigned(bytes, starts[middle], ends[middle], array, start, end);
+                if (cmp == 0)
+                    return middle;
+                if (cmp < 0)
+                    low = middle + 1;
+                else
+                    high = middle - 1;
+            }
+            return -(low + 1);
+        }
+
+        /**
+         * @return the number of terms that are equal to the given one or smaller
+         */
+        private int countUpTo(byte[] array, int start, int end)
+        {
+            int index = search(array, start, end);
+            return index >= 0 ? index + 1 : -(index + 1);
+        }
+
+        private void write(int index, IndexOutput out) throws IOException
+        {
+            int length = ends[index] - starts[index];
+            out.writeVInt(length);
+            out.writeBytes(bytes, starts[index], length);
+        }
+
+        /**
+         * Finds the next term of the input, which reads the array of this object.
+         */
+        private void read(int index, IndexInput input) throws IOException
+        {
+            int length = input.readVInt();
+            starts[index] = Math.toIntExact(input.getFilePointer());
+            ends[index] = Math.addExact(starts[index], length);
+            input.seek(ends[index]);
         }
     }
 

@@ -45,7 +45,6 @@ import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.index.sai.SAIUtil;
 import org.apache.cassandra.index.sai.disk.ModernResettableByteBuffersIndexOutput;
 import org.apache.cassandra.index.sai.disk.format.Version;
-import org.apache.cassandra.index.sai.disk.oldlucene.ByteArrayIndexInput;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 
@@ -175,7 +174,7 @@ public class TermsDistributionTest
         {
             ByteComparable term = encode(String.format("%020d-term", i));
             ByteComparable sameValue = encode(String.format("%020d-ter", i));
-            if (td.histogram.stream().anyMatch(bucket -> ByteComparable.compare(bucket.term, term, VERSION) == 0))
+            if (isIn(td.bucketTerms, term))
                 bucketTerms++;
 
             assertEquals(td.estimateNumRowsInRange(null, sameValue), td.estimateNumRowsInRange(null, term));
@@ -199,10 +198,10 @@ public class TermsDistributionTest
         for (int i = 0; i < 1000; i++)
         {
             ByteComparable term = encode(String.format("%020d-term", i));
-            if (td.histogram.stream().noneMatch(bucket -> ByteComparable.compare(bucket.term, term, VERSION) == 0))
+            if (!isIn(td.bucketTerms, term))
                 continue;
             bucketTerms++;
-            if (td.mostFrequentTerms.containsKey(term))
+            if (isIn(td.mostFrequentTerms, term))
                 frequentBucketTerms++;
 
             assertEquals(cumulativeRowCounts[i], td.estimateNumRowsInRange(null, term));
@@ -210,6 +209,16 @@ public class TermsDistributionTest
         }
         assertTrue(bucketTerms > 1);
         assertTrue(frequentBucketTerms > 0);
+    }
+
+    private static boolean isIn(TermsDistribution.Terms terms, ByteComparable term)
+    {
+        for (int i = 0; i < terms.size(); i++)
+        {
+            if (ByteComparable.compare(terms.get(i), term, VERSION) == 0)
+                return true;
+        }
+        return false;
     }
 
     @Test
@@ -377,7 +386,7 @@ public class TermsDistributionTest
         {
             td.write(out);
             var input = out.toArrayCopy();
-            var tdCopy = TermsDistribution.read(new ByteArrayIndexInput("", input, ByteOrder.LITTLE_ENDIAN), type);
+            var tdCopy = TermsDistribution.read(input, ByteOrder.LITTLE_ENDIAN, type);
 
             assertEquals(td.numPoints, tdCopy.numPoints);
             assertEquals(td.numRows, tdCopy.numRows);
@@ -580,7 +589,7 @@ public class TermsDistributionTest
                 td.write(out);
                 serialized = out.toArrayCopy();
             }
-            TermsDistribution deserialized = TermsDistribution.read(new ByteArrayIndexInput("", serialized, ByteOrder.LITTLE_ENDIAN), type);
+            TermsDistribution deserialized = TermsDistribution.read(serialized, ByteOrder.LITTLE_ENDIAN, type);
             ByteComparable boundA = Version.JA.onDiskFormat().encodeForTrie(LongType.instance.decompose(-200L), type);
             ByteComparable boundB = Version.JA.onDiskFormat().encodeForTrie(LongType.instance.decompose(200L), type);
             ByteComparable lower = type.isReversed() ? boundB : boundA;
@@ -603,7 +612,7 @@ public class TermsDistributionTest
             td.write(out);
             serialized = out.toArrayCopy();
         }
-        TermsDistribution deserialized = TermsDistribution.read(new ByteArrayIndexInput("", serialized, ByteOrder.LITTLE_ENDIAN), mapEntryType);
+        TermsDistribution deserialized = TermsDistribution.read(serialized, ByteOrder.LITTLE_ENDIAN, mapEntryType);
         ByteComparable lower = Version.JA.onDiskFormat().encodeForTrie(mapEntryType.decompose("k", 100L), mapEntryType);
         ByteComparable upper = Version.JA.onDiskFormat().encodeForTrie(mapEntryType.decompose("k", 300L), mapEntryType);
         long estimate = deserialized.estimateNumRowsInRange(lower, true, upper, true);

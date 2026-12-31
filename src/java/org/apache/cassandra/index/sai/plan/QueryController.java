@@ -20,6 +20,7 @@ package org.apache.cassandra.index.sai.plan;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -27,9 +28,11 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.NavigableSet;
+import java.util.Queue;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.TimeUnit;
@@ -125,9 +128,11 @@ import org.apache.cassandra.index.sai.utils.PrimaryKeyWithSortKey;
 import org.apache.cassandra.index.sai.utils.RowWithSource;
 import org.apache.cassandra.index.sai.utils.RangeUtil;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
+import org.apache.cassandra.io.FSReadError;
 import org.apache.cassandra.io.sstable.SSTableReadsListener;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.FileUtils;
+import org.apache.cassandra.io.util.Prefetches;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.tracing.Tracing;
@@ -207,6 +212,10 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
      * filters representing the filtering effect of BM25, as done by {@link #intersectWhereClauseWithBM25Terms}.
      */
     private Plan.KeysIteration whereKeysPlan;
+
+    /** The segments whose terms distributions the plan can need and hasn't asked for yet. */
+    private final Queue<Segment> unaskedSegments = new ArrayDeque<>();
+
     private List<Expression> exclusions = List.of();
 
     /**
@@ -780,7 +789,10 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         exclusions = candidateExclusions(tree);
         whereKeysPlan = maybeBuildSinglePrefixlessAutomatonPlan(tree);
         if (whereKeysPlan == null)
+        {
+            askForTermsDistributions(tree);
             whereKeysPlan = tree.plan(this);
+        }
 
         // Because the orderer has a specific queue view
         Plan.KeysIteration keysIterationPlan = whereKeysPlan;
@@ -797,6 +809,78 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
             throw invalidRequest(INDEX_MAY_HAVE_BEEN_DROPPED);
 
         return keysIterationPlan;
+    }
+
+    /**
+     * Asks for the terms distributions of all the segments that the plan can need, so that the estimates wait for
+     * the storage once and not once for each segment.
+     */
+    private void askForTermsDistributions(Operation.Node tree)
+    {
+        unaskedSegments.clear();
+        if (!optimizerOptions.useTermStatistics() || !indexFeatureSet.hasTermsHistogram())
+            return;
+
+        Set<IndexContext> contexts = new LinkedHashSet<>();
+        addScannedIndexes(tree, contexts);
+        if (orderer != null && orderer.isBM25())
+            contexts.addAll(orderer.isMultiColumnBM25() ? orderer.bm25Contexts() : List.of(orderer.context));
+
+        askForTermsDistributions(contexts);
+    }
+
+    private void askForTermsDistributions(Collection<IndexContext> contexts)
+    {
+        for (IndexContext context : contexts)
+        {
+            for (SSTableIndex index : getQueryView(context).sstableIndexes)
+                unaskedSegments.addAll(index.getSegments());
+        }
+        askForMoreTermsDistributions();
+    }
+
+    /**
+     * Asks for as many as the query may load at once. An error is left to the estimate that needs the file.
+     */
+    private void askForMoreTermsDistributions()
+    {
+        if (unaskedSegments.isEmpty())
+            return;
+        Prefetches prefetches = queryContext.prefetches();
+        while (!unaskedSegments.isEmpty())
+        {
+            try
+            {
+                if (!unaskedSegments.peek().askForTermsDistribution(prefetches))
+                    break;
+            }
+            catch (RuntimeException | FSReadError e)
+            {
+                logger.debug("Failed to ask for the terms distribution of {}", unaskedSegments.peek(), e);
+            }
+            unaskedSegments.remove();
+        }
+        prefetches.start();
+    }
+
+    private void beforeSegmentEstimate()
+    {
+        queryContext.checkpoint();
+        askForMoreTermsDistributions();
+    }
+
+    private void addScannedIndexes(Operation.Node node, Set<IndexContext> contexts)
+    {
+        if (node.expressionMap != null)
+        {
+            for (Expression expression : node.expressionMap.values())
+            {
+                if (isIndexScanned(expression))
+                    contexts.add(expression.context);
+            }
+        }
+        for (Operation.Node child : node.children())
+            addScannedIndexes(child, contexts);
     }
 
     /**
@@ -2972,8 +3056,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
 
             for (SSTableIndex index : queryView.sstableIndexes)
             {
-                queryContext.checkpoint();
-                long count = estimateOrAssumeAllRows(range, index, index::estimateMatchingRowsCount, index::getRowCount);
+                long count = estimateOrAssumeAllRows(range, index, e -> index.estimateMatchingRowsCount(e, this::beforeSegmentEstimate), index::getRowCount);
                 rowCount += scaleRowCount(count, sstableRangeFraction(index.getSSTable()));
             }
         }
@@ -2996,7 +3079,11 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         {
             return estimator.applyAsLong(predicate);
         }
-        catch (RuntimeException | AssertionError e)
+        catch (AbortedOperationException e)
+        {
+            throw e;
+        }
+        catch (RuntimeException | AssertionError | FSReadError e)
         {
             queryContext.addEstimateFailure();
             long allRows = rowCount.getAsLong();
@@ -3205,6 +3292,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     {
         if (prefix.length == 0 || !hasTermsHistograms(context, Plan.DataScope.ALL))
             return 1.0;
+        askForTermsDistributions(List.of(context));
         Expression expression = new Expression(context).add(Operator.LIKE_PREFIX, ByteBuffer.wrap(prefix));
         return Math.min(1.0, (double) estimateMatchingRowCountUsingHistograms(expression, Plan.DataScope.ALL) / totalRows);
     }
