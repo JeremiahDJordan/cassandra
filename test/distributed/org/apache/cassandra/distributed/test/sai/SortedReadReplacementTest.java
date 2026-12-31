@@ -16,12 +16,16 @@
 package org.apache.cassandra.distributed.test.sai;
 
 import java.io.IOException;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 
 import org.junit.Test;
 
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.distributed.Cluster;
+import org.apache.cassandra.distributed.api.IMessageFilters;
+import org.apache.cassandra.net.Verb;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -55,8 +59,8 @@ public class SortedReadReplacementTest extends SortedReadTester
                 {
                     for (int pageSize : new int[]{ 9, 100 })
                         assertThat(keys(cluster, coordinator, query, ConsistencyLevel.ONE, pageSize)).as("node %s fails, node %s asks", failing, coordinator).containsExactly(expected);
-                    // the ring changes after the replicas were chosen, which still answer only for the ranges that they were asked for
-                    assertThat(read(cluster, coordinator, query, ConsistencyLevel.ONE, 1000, true)).extracting(SortedReadTester::key).containsExactly(expected);
+                    // the nodes that become replicas after the choice aren't asked, as they don't have the rows yet
+                    assertThat(read(cluster, coordinator, query, ConsistencyLevel.ONE, 1000, RingChange.MORE_REPLICAS)).extracting(SortedReadTester::key).containsExactly(expected);
                 }
                 // a range has no replica left, which ends the query long before its timeout
                 long started = System.nanoTime();
@@ -64,6 +68,10 @@ public class SortedReadReplacementTest extends SortedReadTester
                 assertThatThrownBy(() -> keys(cluster, other, query, ConsistencyLevel.ALL, 100)).hasStackTraceContaining("Operation failed");
                 assertThat(TimeUnit.NANOSECONDS.toSeconds(System.nanoTime() - started)).isLessThan(5);
                 failSortedReads(cluster, failing, false);
+
+                // the replicas may have removed the rows of the ranges that they had
+                assertThatThrownBy(() -> read(cluster, other, query, ConsistencyLevel.ONE, 1000, RingChange.OTHER_REPLICAS)).hasStackTraceContaining("Cannot achieve consistency level ONE");
+                assertStopped(cluster, query, other, failing);
             }
         }
     }
@@ -100,5 +108,26 @@ public class SortedReadReplacementTest extends SortedReadTester
                 failSortedReads(cluster, failing, false);
             }
         }
+    }
+
+    /**
+     * The page ends when a node fails, and tells the others that haven't answered yet.
+     */
+    private static void assertStopped(Cluster cluster, String query, int coordinator, int failing)
+    {
+        // neither the one that asks nor the one that fails, whose number is the one before
+        int silent = coordinator % 4 + 1;
+        Set<Integer> stopped = ConcurrentHashMap.newKeySet();
+        IMessageFilters.Filter answers = cluster.filters().outbound().verbs(Verb.SORTED_READ_RSP.id).from(silent).drop();
+        IMessageFilters.Filter stops = cluster.filters().outbound().verbs(Verb.SORTED_READ_STOP.id).from(coordinator).messagesMatching((from, to, message) -> {
+            stopped.add(to);
+            return false;
+        }).drop();
+        failSortedReads(cluster, failing, true);
+        assertThatThrownBy(() -> keys(cluster, coordinator, query, ConsistencyLevel.ALL, 100)).hasStackTraceContaining("Operation failed");
+        assertThat(stopped).contains(silent);
+        failSortedReads(cluster, failing, false);
+        answers.off();
+        stops.off();
     }
 }
