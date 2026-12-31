@@ -1934,6 +1934,8 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                 }
                 else
                 {
+                    checkTrue(selectable instanceof ColumnMetadata,
+                              "Group by is currently only supported on the columns of the PRIMARY KEY, got %s", selectable);
                     def = (ColumnMetadata) selectable;
                     checkTrue(def.isPartitionKey() || def.isClusteringColumn(),
                               "Group by is currently only supported on the columns of the PRIMARY KEY, got %s", def.name);
