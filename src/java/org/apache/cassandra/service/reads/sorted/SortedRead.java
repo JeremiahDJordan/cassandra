@@ -62,14 +62,17 @@ import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.exceptions.ReadFailureException;
 import org.apache.cassandra.exceptions.ReadTimeoutException;
 import org.apache.cassandra.exceptions.RequestFailureReason;
+import org.apache.cassandra.exceptions.UnavailableException;
 import org.apache.cassandra.locator.EndpointsForToken;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.locator.ReplicaPlan;
+import org.apache.cassandra.locator.TokenMetadata;
 import org.apache.cassandra.net.Message;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.net.Verb;
 import org.apache.cassandra.service.QueryInfoTracker;
+import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.service.reads.DataResolver;
 import org.apache.cassandra.service.reads.ReadTrackingTransformation;
 import org.apache.cassandra.service.reads.repair.ReadRepair;
@@ -265,6 +268,7 @@ public final class SortedRead
     private final RowFilter filter;
     /** Whether each range is a partition that the query names. */
     private final boolean areNamed;
+    private final long ringVersion;
     @Nullable
     private final SortedPlace start;
     private final int limit;
@@ -290,16 +294,18 @@ public final class SortedRead
     /**
      * @param query a read of token ranges, or that of one of the partitions if the query names them
      * @param plans in the order of the ring, each with a token range or a named partition
+     * @param ringVersion that of the ring before the plans were made
      * @param start the place of the last row of the page before, {@code null} for the first page
      * @param limit the rows of the page
      */
-    public SortedRead(ReadCommand query, List<ReplicaPlan.ForRangeRead> plans, @Nullable SortedPlace start, int limit, ConsistencyLevel consistency,
+    public SortedRead(ReadCommand query, List<ReplicaPlan.ForRangeRead> plans, long ringVersion, @Nullable SortedPlace start, int limit, ConsistencyLevel consistency,
                       Dispatcher.RequestTime requestTime, QueryInfoTracker.ReadTracker readTracker)
     {
         this.query = query;
         this.order = query.indexQueryPlan().sortedOrder();
         this.filter = query.rowFilter().withoutOrderingExpressions();
         this.areNamed = query instanceof SinglePartitionReadCommand;
+        this.ringVersion = ringVersion;
         this.start = start;
         this.limit = limit;
         this.consistency = consistency;
@@ -330,6 +336,7 @@ public final class SortedRead
                     throw timeout();
                 handle(answer);
             }
+            checkReplicas();
         }
         finally
         {
@@ -344,6 +351,45 @@ public final class SortedRead
                 break;
             add.accept(result.getKey(), result.getValue().row);
         }
+    }
+
+    /**
+     * A node that has given a token range away can have removed its rows, and then says that there are none. So the page
+     * fails if a replica that it has read doesn't have all of its ranges any more.
+     */
+    private void checkReplicas()
+    {
+        TokenMetadata ring = StorageService.instance.getTokenMetadata();
+        ReplicaPlan.ForRangeRead plan = ranges.get(0).plan;
+        if (ring.getRingVersion() == ringVersion && plan.keyspace().getReplicationStrategy() == plan.replicationStrategy())
+            return;
+
+        List<Token> ends = ring.sortedTokens();
+        for (TokenRange range : ranges)
+        {
+            // the replicas of the last token are those after the last end within the range, too
+            checkReplicas(range, range.bounds().right.getToken());
+            PartitionPosition right = range.bounds().right;
+            int first = Collections.binarySearch(ends, range.bounds().left.getToken());
+            for (int i = first < 0 ? -first - 1 : first; i < ends.size(); i++)
+            {
+                PartitionPosition end = ends.get(i).maxKeyBound();
+                if (!right.isMinimum() && end.compareTo(right) > 0)
+                    break;
+                if (range.bounds().contains(end))
+                    checkReplicas(range, ends.get(i));
+            }
+        }
+    }
+
+    private void checkReplicas(TokenRange range, Token token)
+    {
+        EndpointsForToken replicas = range.plan.keyspace().getReplicationStrategy().getNaturalReplicasForToken(token);
+        int remaining = 0;
+        for (NodeList list : range.lists)
+            remaining += replicas.endpoints().contains(list.node) ? 1 : 0;
+        if (remaining < range.lists.size())
+            throw UnavailableException.create(consistency, range.lists.size(), remaining);
     }
 
     /**
