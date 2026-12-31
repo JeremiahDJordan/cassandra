@@ -174,6 +174,7 @@ public class QueryControllerTest extends SAITester
             assertEquals(Set.of(expected), searched);
             assertEquals(Arrays.stream(expected).mapToLong(SSTableReader::getTotalRows).sum(), controller.planFactory.tableMetrics.rows);
             assertEquals(expected.length, controller.planFactory.tableMetrics.sstables);
+            assertEquals(expected.length, controller.buildFilter().maxSSTableIndexesPerExpression(controller));
         }
         finally
         {
