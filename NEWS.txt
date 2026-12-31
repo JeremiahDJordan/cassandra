@@ -1094,6 +1094,9 @@ Upgrading
       stand for whole partitions: indexes on static columns, and those on partition key columns of a table that has or
       had static columns. Set the new system property cassandra.sai.sort_then_filter_fallback to false to turn this
       off.
+      Unless the property is false, a query over several partitions with several indexed conditions can also be
+      planned as an ordered scan where it was planned as filter-then-sort, if the planner expects the ordered scan to
+      cost less.
     - SAI indexes hold the zero-byte values of DESC clustering columns of string and boolean types, and of the frozen
       types that accept a zero-byte value, such as tuples, which they skipped. The =, != and NOT IN restrictions find
       them, and for strings and booleans the ranges too. The SSTable indexes written before don't hold them: rebuild

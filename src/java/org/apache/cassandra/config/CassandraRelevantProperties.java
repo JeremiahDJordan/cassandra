@@ -1016,7 +1016,8 @@ public enum CassandraRelevantProperties
 
     /**
      * Whether an ORDER BY query planned as an ordered scan of the ordering index falls back to filter-then-sort when it
-     * reads many more rows than planned. ANN and BM25 ordering never fall back.
+     * reads many more rows than planned. The planner then also chooses the ordered scan for more queries with several
+     * indexed conditions. ANN and BM25 ordering never fall back.
      */
     SAI_SORT_THEN_FILTER_FALLBACK("cassandra.sai.sort_then_filter_fallback", "true"),
 

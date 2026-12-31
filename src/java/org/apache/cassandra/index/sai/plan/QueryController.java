@@ -508,7 +508,19 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         Plan.RowsIteration plan = origPlan;
 
         if (optimizerOptions.queryOptimizationLevel() > 0)
+        {
             plan = origPlan.optimize();
+
+            // Removing the leaves one by one can stop at a filter-then-sort plan whose leaves each cost more on their own
+            // than together, so compare it with sort-then-filter as well. Not for a single partition, because the ordered
+            // scan reads the whole index, and the plan is costed as if the partition had all the rows of its sstables.
+            if (canFallBackToFilterThenSort() && !(command instanceof SinglePartitionReadCommand))
+            {
+                Plan.RowsIteration sortThenFilter = origPlan.withSortThenFilter();
+                if (sortThenFilter != null && sortThenFilter.fullCost() < plan.fullCost() && fallbackOf(sortThenFilter) != null)
+                    plan = sortThenFilter;
+            }
+        }
 
         plan = plan.limitIntersectedClauses(optimizerOptions.intersectionClauseLimit());
 
@@ -706,27 +718,15 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
      * Returns how many keys in the queried ranges the planned sort-then-filter may read the rows of before the query
      * falls back to filter-then-sort: the keys that cost as much as the filter-then-sort, but at least
      * {@link #MIN_SORT_THEN_FILTER_KEYS} and {@link #SORT_THEN_FILTER_KEYS_FACTOR} times the keys the plan expects to
-     * read.
-     * <p>
-     * There is no limit without {@link CassandraRelevantProperties#SAI_SORT_THEN_FILTER_FALLBACK}, for ANN and BM25
-     * ordering, for an ordered scan that the query options or an index hint ask for, for indexes whose keys can stand
-     * for whole partitions, or if the filter-then-sort is expected to have too many keys, because it would switch back
-     * to the ordered scan.
+     * read. There is no limit if the query can't fall back.
      */
     long sortThenFilterKeyBudget()
     {
-        if (!canFallBackToFilterThenSort()
-            || optimizerOptions.hybridSortOrder() != OptimizerOptions.HybridSortOrder.AUTO
-            || planFactory.hints.includes(orderer.getIndexName())
-            || !originalPlan.isSearchThenOrderHybrid())
+        if (!canFallBackToFilterThenSort() || !originalPlan.isSearchThenOrderHybrid())
             return Long.MAX_VALUE;
 
-        fallbackPlan = withFilterThenSort(optimizedPlan);
-        if (fallbackPlan == null || hasPartitionKeys(fallbackPlan))
-            return Long.MAX_VALUE;
-
-        int maxKeys = maxFilterThenSortKeysInRange();
-        if (maxKeys > 0 && fallbackPlan.firstNodeOfType(Plan.KeysSort.class).expectedKeys() > maxKeys)
+        fallbackPlan = fallbackOf(optimizedPlan);
+        if (fallbackPlan == null)
             return Long.MAX_VALUE;
 
         Plan.Fetch fetch = optimizedPlan.firstNodeOfType(Plan.Fetch.class);
@@ -735,6 +735,27 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
                       ? max(SORT_THEN_FILTER_KEYS_FACTOR * fetch.expectedRows(), fallbackPlan.fullCost() / fetch.costPerRow())
                       : 0;
         return max(MIN_SORT_THEN_FILTER_KEYS, (long) Math.ceil(keys));
+    }
+
+    /**
+     * Returns the filter-then-sort that the given sort-then-filter can fall back to, or null if it can't: for an
+     * ordered scan that the query options or an index hint ask for, for indexes whose keys can stand for whole
+     * partitions, or if the filter-then-sort is expected to have too many keys, because it would switch back to the
+     * ordered scan.
+     */
+    @Nullable
+    private Plan.RowsIteration fallbackOf(Plan.RowsIteration sortThenFilter)
+    {
+        if (optimizerOptions.hybridSortOrder() != OptimizerOptions.HybridSortOrder.AUTO
+            || planFactory.hints.includes(orderer.getIndexName()))
+            return null;
+
+        Plan.RowsIteration fallback = withFilterThenSort(sortThenFilter);
+        if (fallback == null || hasPartitionKeys(fallback))
+            return null;
+
+        int maxKeys = maxFilterThenSortKeysInRange();
+        return maxKeys > 0 && fallback.firstNodeOfType(Plan.KeysSort.class).expectedKeys() > maxKeys ? null : fallback;
     }
 
     /**
