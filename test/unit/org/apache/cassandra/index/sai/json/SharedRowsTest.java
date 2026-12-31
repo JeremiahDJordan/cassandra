@@ -29,11 +29,13 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
+import com.google.common.util.concurrent.Uninterruptibles;
 import org.junit.After;
+import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
@@ -78,9 +80,16 @@ public class SharedRowsTest extends JsonIndexTester
         CassandraRelevantProperties.JSON_INDEX_ROWS.setBoolean(true);
     }
 
+    @Before
+    public void waitForComparisons()
+    {
+        Util.spinAssertEquals(0, () -> SharedRows.comparer.getActiveTaskCount() + SharedRows.comparer.getPendingTaskCount(), 60);
+    }
+
     @After
     public void restore()
     {
+        Injections.Hold.releaseAll();
         Injections.deleteAll();
         SharedRows.rowsOfAPart = 1 << 18;
     }
@@ -287,19 +296,26 @@ public class SharedRowsTest extends JsonIndexTester
         write("a", 0, 100, 1);
         write("b", 0, 50, 1);
         ColumnFamilyStore table = getCurrentColumnFamilyStore();
-        long pause = TimeUnit.SECONDS.toMillis(10);
-        Injections.inject(Injections.newPause("slow", pause).add(in(SharedRows.class, "compare", SSTableSegment.class, Collection.class, SearchLimit.class)).build());
-        AtomicLong nanosToAdd = new AtomicLong();
+        Injections.Hold comparison = Injections.newHold("comparison_beside_truncation").add(in(SharedRows.class, "compare", SSTableSegment.class, Collection.class, SearchLimit.class)).build();
+        Injections.inject(comparison);
         AtomicReference<CompletableFuture<Void>> truncation = new AtomicReference<>();
         table.runUnlessTruncated(System.nanoTime(), () -> {
             truncation.set(CompletableFuture.runAsync(table::truncateBlocking));
             Util.spinAssertEquals(true, table::isTruncationWaiting, 30);
-            long start = System.nanoTime();
+            // fails if this waits until the hold gives up
             importCopies(table);
-            nanosToAdd.set(System.nanoTime() - start);
+            try
+            {
+                // the truncation removes the SSTables after this
+                comparison.awaitHeld();
+            }
+            catch (InterruptedException e)
+            {
+                throw new AssertionError(e);
+            }
         });
+        comparison.release();
         truncation.get().get(1, TimeUnit.MINUTES);
-        assertThat(TimeUnit.NANOSECONDS.toMillis(nanosToAdd.get())).isLessThan(pause);
         assertThat(table.getLiveSSTables()).isEmpty();
         Injections.deleteAll();
         write("a", 0, 100, 1);
@@ -427,6 +443,77 @@ public class SharedRowsTest extends JsonIndexTester
                 return -1;
             }
         }, 30);
+    }
+
+    /**
+     * That the rows of the memtable are compared ahead only saves time, so a search doesn't fail for it.
+     */
+    @Test
+    public void testSearchDuringComparisonOfTheMemtable() throws Throwable
+    {
+        createTableOfRows();
+        createRowIndex();
+        write("a", 0, 100, 1);
+        assertThat(find("{\"filter\": {\"a\": 1}}")).isEqualTo(100);
+        Injections.Hold memtable = Injections.newHold("comparison_of_memtable").add(in(JsonIndexGroup.class, "compareMemtablesNow")).build();
+        Injections.inject(memtable, Injections.newCustom("not_prepared").add(in(SSTableSegments.class, "compareShared")).add(ActionBuilder.newActionBuilder().actions().doReturn("")).build());
+        for (int id = 0; id < 4200; id++)
+            execute("UPDATE %s SET b = 1 WHERE id = ?", id);
+        memtable.awaitHeld();
+        // longer than a search waits
+        Thread.sleep(1200);
+        flush();
+        assertThat(find(BOTH)).isEqualTo(100);
+        memtable.release();
+    }
+
+    /**
+     * The threads that compare SSTables are busy with another table, but nothing is left to compare in this one when the last SSTable comes.
+     */
+    @Test
+    public void testSearchAfterFlushesWhileThreadsAreBusy() throws Throwable
+    {
+        createTableOfRows();
+        createRowIndex();
+        CountDownLatch end = new CountDownLatch(1);
+        int threads = SharedRows.comparer.getMaximumPoolSize();
+        for (int i = 0; i < threads; i++)
+            SharedRows.comparer.execute(() -> Uninterruptibles.awaitUninterruptibly(end));
+        try
+        {
+            Util.spinAssertEquals(threads, () -> SharedRows.comparer.getActiveTaskCount(), 10);
+            write("a", 0, 100, 1);
+            write("b", 0, 50, 1);
+            assertThat(SharedRows.comparer.getPendingTaskCount()).isZero();
+            assertThat(find(BOTH)).isEqualTo(50);
+        }
+        finally
+        {
+            end.countDown();
+        }
+    }
+
+    /**
+     * The SSTables from before the start are compared already, also if the writes of the commit log are flushed before the index has opened them.
+     */
+    @Test
+    public void testFlushBeforeSavedListsAreLoaded() throws Throwable
+    {
+        createTableOfRows();
+        createRowIndex();
+        write("a", 0, 100, 1);
+        write("b", 0, 50, 1);
+        assertThat(find(BOTH)).isEqualTo(50);
+        waitForComparisons();
+        for (int id = 50; id < 60; id++)
+            execute("UPDATE %s SET b = 1 WHERE id = ?", id);
+        Injections.Counter comparisons = Injections.newCounter("comparisons").add(in(SSTableSegment.class, "overlapRowRange", SSTableSegment.class)).build();
+        Injections.inject(comparisons);
+        ReplacedJsonDocumentsTest.openAgain(getCurrentColumnFamilyStore(), index);
+        assertThat(find(BOTH)).isEqualTo(60);
+        waitForComparisons();
+        // of the new one with each of the others
+        assertThat(comparisons.get()).isEqualTo(2);
     }
 
     private void assertRefused()

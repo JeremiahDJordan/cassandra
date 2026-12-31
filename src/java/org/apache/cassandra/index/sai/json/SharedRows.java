@@ -875,6 +875,14 @@ public final class SharedRows<S extends SharedRows.Source<S>> implements Closeab
     }
 
     /**
+     * @return whether all segments are compared with each other, as far as that is known without the saved lists
+     */
+    boolean isNothingMissing(List<S> segments)
+    {
+        return segments.size() < 2 || isLoaded && missing(segments, true).isEmpty();
+    }
+
+    /**
      * Compares all segments with each other that weren't yet. What is done stays so if it is stopped.
      */
     @SuppressWarnings("unchecked")

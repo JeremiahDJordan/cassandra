@@ -83,7 +83,7 @@ final class JsonIndexView implements Closeable
         /** Whole-index word reads that never check replaced rows or value indexes. */
         TEXTS_ONLY;
 
-        /** Only a search starts the build of a segment that is missing. */
+        /** Only a search starts the build of a segment that is missing or the comparison of the segments, and waits for that. */
         boolean isOfSearch()
         {
             return this != COMPARISON && this != SSTABLES_ONLY;
@@ -267,14 +267,15 @@ final class JsonIndexView implements Closeable
      *
      * @return false if the view can't be searched, as two of its segments weren't compared yet
      */
-    boolean findSharedRows(SearchLimit work)
+    boolean findSharedRows(Mode mode, SearchLimit work)
     {
         work.spend(0);
         sharedRows = snapshot.shared(group.segments.sharedRows);
         if (sharedRows != null)
             return true;
-        // it would take too much of a search, and be lost with it
-        group.compareInBackground();
+        // it would take too much of a search, and be lost with it. What isn't a search is started by the end of the comparison
+        if (mode.isOfSearch())
+            group.compareInBackground();
         // those that this search needs can be compared already
         List<SSTableSegment> searched = new ArrayList<>(segments.size());
         for (Segment segment : segments)

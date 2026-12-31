@@ -782,7 +782,7 @@ public class JsonIndex extends AbstractJsonIndex implements AttachedIndex, KeyFi
                 if (!partitionDeletion.isLive() && comparator.size() > 0 && !hasFailed && isDeleted())
                     ofMemtable.addDeletedPartition(key, partitionDeletion.markedForDeleteAt());
                 if (shard.takeComparisonDue())
-                    group.compareInBackground();
+                    group.compareMemtables();
                 // here the write has no lock of the memtable any more
                 if (needsFlush)
                     ofMemtable.requestFlush(memtable);

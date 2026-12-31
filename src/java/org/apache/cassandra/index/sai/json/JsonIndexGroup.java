@@ -140,6 +140,8 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
     private static final int STEPS_BETWEEN_CHECKS_OF_COMPACTIONS = 1 << 20;
     /** Searches don't wait for these, so they don't take the threads of the comparisons. */
     private static final LocalAwareExecutorPlus lister = SharedExecutorPool.SHARED.newExecutor(1, "internal", "JsonIndexLists");
+    /** Nor do they wait for these. The lists of another table can take long. */
+    private static final LocalAwareExecutorPlus memtableComparer = SharedExecutorPool.SHARED.newExecutor(Math.max(1, FBUtilities.getAvailableProcessors() / 8), "internal", "JsonIndexMemtables");
     private static final long MAX_NANOS_FOR_LISTS = TimeUnit.SECONDS.toNanos(1);
     private static final long MAX_NANOS_FOR_LISTS_OF_COMPACTION = TimeUnit.SECONDS.toNanos(10);
     private static final long NANOS_BETWEEN_FAILED_COMPARISONS = TimeUnit.SECONDS.toNanos(10);
@@ -171,8 +173,8 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
     private volatile boolean hasFlushed;
     /** Whether the rows that some search needs are looked for in the background. */
     private final AtomicBoolean isFindingRows = new AtomicBoolean();
-    private final AtomicBoolean isFindingSkippedParts = new AtomicBoolean();
-    private volatile boolean areSkippedPartsWanted;
+    private final InBackground lists = new InBackground(lister, this::findSkippedPartsNow, "make the lists for its sorts");
+    private final InBackground comparisonOfMemtables = new InBackground(memtableComparer, this::compareMemtablesNow, "compare the rows of its memtables");
     /** The running flushes and compactions with the number of their writers. Guarded by itself. */
     private final Map<LifecycleNewTracker, RunningOperation> operations = new IdentityHashMap<>();
     @Nullable
@@ -580,6 +582,22 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
         try
         {
             return segments.sharedRows.areCompared(snapshot.all());
+        }
+        finally
+        {
+            snapshot.release();
+        }
+    }
+
+    /**
+     * @return whether that is known without the saved lists, which only a comparison loads. Before all segments are open it would leave out those of the others
+     */
+    private boolean isNothingToCompare()
+    {
+        SSTableSegments.Snapshot snapshot = segments.takeSnapshot();
+        try
+        {
+            return segments.sharedRows.isNothingMissing(snapshot.all());
         }
         finally
         {
@@ -1049,7 +1067,7 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
                         throw new IndexNotAvailableException(index);
                     boolean needsParts = areMerged() && mode != JsonIndexView.Mode.TEXTS_ONLY;
                     // before anything is read for a search that has to wait
-                    isCompared = !needsParts || view.findSharedRows(work);
+                    isCompared = !needsParts || view.findSharedRows(mode, work);
                     if (isCompared)
                     {
                         view.complete(mode);
@@ -1066,7 +1084,7 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
             }
             view.close();
             if (waits > 0)
-                waitForComparison(start, waits, isCompared);
+                waitForComparison(start, waits, isCompared, mode);
         }
     }
 
@@ -1075,15 +1093,14 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
      *
      * @param isCompared whether the segments are compared, so that it is something else
      */
-    private void waitForComparison(long start, int waits, boolean isCompared)
+    private void waitForComparison(long start, int waits, boolean isCompared, JsonIndexView.Mode mode)
     {
         if (!isCompared && hasComparisonFailed())
             throw new RowsNotComparedException("The JSON index " + name + " can't compare its SSTables on this node, which has to be done before a search. The log has the reason");
         // long enough for the SSTables of a flush, but the thread is one of all reads of the node, so only the first searches wait for a longer one
         Long since = isCompared ? null : comparedSince;
         long waited = nanoTime() - (since != null && since - start < 0 ? since : start);
-        // the thread that compares would wait for itself
-        if (comparing.isHeldByCurrentThread() || waited > Math.min(MAX_WAIT_FOR_COMPARISON_NANOS, DatabaseDescriptor.getRangeRpcTimeout(TimeUnit.NANOSECONDS) / 10 * 8))
+        if (!mode.isOfSearch() || waited > Math.min(MAX_WAIT_FOR_COMPARISON_NANOS, DatabaseDescriptor.getRangeRpcTimeout(TimeUnit.NANOSECONDS) / 10 * 8))
             throw new RowsNotComparedException("The JSON index " + name + " is still comparing its SSTables on this node or flushing a memtable, which has to be done before a search. Try again later");
         sleepUninterruptibly(Math.min(waits, MAX_SLEEP_FOR_COMPARISON_MILLIS), TimeUnit.MILLISECONDS);
     }
@@ -1102,9 +1119,13 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
      */
     void compareInBackground()
     {
-        // for the view at the end of a comparison, which would never end if it asked for another one. Who adds a segment asks for it, and so does the next search
-        if (comparing.isHeldByCurrentThread())
+        // a run that had nothing to do could wait long for a thread, and searches would count that as a comparison
+        if (!isComparing.get() && isNothingToCompare())
+        {
+            compareMemtables();
+            findSkippedParts();
             return;
+        }
         isComparisonWanted = true;
         if (hasComparisonFailed() || !isComparing.compareAndSet(false, true))
             return;
@@ -1227,7 +1248,7 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
     /**
      * Compares the rows of the memtables with the segments, as each view does with those that weren't yet.
      */
-    private void compareMemtables()
+    private void compareMemtablesNow()
     {
         List<AbstractBounds<PartitionPosition>> all = Collections.singletonList(DataRange.allData(cfs.getPartitioner()).keyRange());
         SearchLimit work = steps -> {
@@ -1246,47 +1267,89 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
     }
 
     /**
+     * Compares the rows of the memtables with the segments in the background, so that the next search has few left to compare. It isn't part of the comparison of the
+     * segments, which searches wait for.
+     */
+    void compareMemtables()
+    {
+        if (!memtables.isEmpty() && !cfs.getLiveSSTables().isEmpty())
+            comparisonOfMemtables.start();
+    }
+
+    /**
      * Brings the lists of the sorts that were used lately up to the segments of now, in the background. Searches don't wait for it.
      */
     void findSkippedParts()
     {
-        areSkippedPartsWanted = true;
-        if (withoutPlace.used().isEmpty() || !isFindingSkippedParts.compareAndSet(false, true))
-            return;
-        boolean isStarted = false;
-        try
+        if (!withoutPlace.used().isEmpty())
+            lists.start();
+    }
+
+    private interface Work
+    {
+        void run() throws IOException;
+    }
+
+    /**
+     * Work that searches don't need. It runs once at a time, and once more if it was started meanwhile.
+     */
+    private final class InBackground
+    {
+        private final LocalAwareExecutorPlus executor;
+        private final Work work;
+        private final String what;
+        private final AtomicBoolean isRunning = new AtomicBoolean();
+        private volatile boolean isWanted;
+
+        private InBackground(LocalAwareExecutorPlus executor, Work work, String what)
         {
-            lister.execute(() -> {
-                try
-                {
-                    while (areSkippedPartsWanted && !segments.isClosed())
-                    {
-                        areSkippedPartsWanted = false;
-                        findSkippedPartsNow();
-                    }
-                }
-                catch (AbortedOperationException e)
-                {
-                    logger.debug("The JSON index {} was closed while the lists for its sorts were made", name);
-                }
-                catch (IOException | RuntimeException | FSError e)
-                {
-                    // searches look up the parts that the lists don't know
-                    noSpamLogger.warn("Can't make the lists for the sorts of the JSON index {}", name, e);
-                }
-                finally
-                {
-                    isFindingSkippedParts.set(false);
-                }
-                if (areSkippedPartsWanted && !segments.isClosed())
-                    findSkippedParts();
-            });
-            isStarted = true;
+            this.executor = executor;
+            this.work = work;
+            this.what = what;
         }
-        finally
+
+        private void start()
         {
-            if (!isStarted)
-                isFindingSkippedParts.set(false);
+            isWanted = true;
+            if (!isRunning.compareAndSet(false, true))
+                return;
+            boolean isStarted = false;
+            try
+            {
+                executor.execute(this::run);
+                isStarted = true;
+            }
+            finally
+            {
+                if (!isStarted)
+                    isRunning.set(false);
+            }
+        }
+
+        private void run()
+        {
+            try
+            {
+                while (isWanted && !segments.isClosed())
+                {
+                    isWanted = false;
+                    work.run();
+                }
+            }
+            catch (AbortedOperationException e)
+            {
+                logger.debug("The JSON index {} was closed. It didn't {} to the end", name, what);
+            }
+            catch (IOException | RuntimeException | FSError e)
+            {
+                noSpamLogger.warn("The JSON index {} can't {}", name, what, e);
+            }
+            finally
+            {
+                isRunning.set(false);
+            }
+            if (isWanted && !segments.isClosed())
+                start();
         }
     }
 
@@ -1412,7 +1475,7 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
                 SSTableSegment added = snapshot.get(descriptor).segment;
                 for (SSTableSegment segment : snapshot.all())
                     view.add(snapshot.get(segment.descriptor), null, view.ranges());
-                if (added.keys.isEmpty() || !view.findSharedRows(work) || !view.findDividedRows(work))
+                if (added.keys.isEmpty() || !view.findSharedRows(JsonIndexView.Mode.SSTABLES_ONLY, work) || !view.findDividedRows(work))
                     return;
                 DividedRows divided = new DividedRows(view, Collections.emptyList(), work);
                 for (PartsWithoutPlace parts : withoutPlace.used())
