@@ -1,0 +1,672 @@
+/*
+ * Copyright IBM Corp.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package org.apache.cassandra.db;
+
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.BitSet;
+import java.util.List;
+import java.util.concurrent.TimeUnit;
+import javax.annotation.Nullable;
+
+import com.google.common.base.Preconditions;
+
+import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.cql3.CqlBuilder;
+import org.apache.cassandra.db.filter.ClusteringIndexFilter;
+import org.apache.cassandra.db.filter.ColumnFilter;
+import org.apache.cassandra.db.filter.DataLimits;
+import org.apache.cassandra.db.filter.RowFilter;
+import org.apache.cassandra.db.lifecycle.View;
+import org.apache.cassandra.db.marshal.Redaction;
+import org.apache.cassandra.db.partitions.PartitionIterator;
+import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
+import org.apache.cassandra.dht.Bounds;
+import org.apache.cassandra.exceptions.IncompatibleMessagingVersionException;
+import org.apache.cassandra.index.Index;
+import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.util.CheckedInput;
+import org.apache.cassandra.io.util.DataInputPlus;
+import org.apache.cassandra.io.util.DataOutputPlus;
+import org.apache.cassandra.metrics.TableMetrics;
+import org.apache.cassandra.net.MessagingService;
+import org.apache.cassandra.net.Verb;
+import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.service.ClientState;
+import org.apache.cassandra.service.pager.PagingState;
+import org.apache.cassandra.service.pager.QueryPager;
+import org.apache.cassandra.service.reads.sorted.RowKey;
+import org.apache.cassandra.service.reads.sorted.SortedPlace;
+import org.apache.cassandra.transport.Dispatcher;
+import org.apache.cassandra.transport.ProtocolVersion;
+import org.apache.cassandra.utils.ByteArrayUtil;
+import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.FBUtilities;
+
+/**
+ * Asks a replica for a part of a query that an index orders. It has one of three forms:
+ * <ul>
+ * <li>The next hits of token ranges, each with its place in the order.
+ * <li>The next hits of named partitions.
+ * <li>The rows of given keys, which the replicas have listed differently.
+ * </ul>
+ * The limits are those of the query, and it says beside them how many hits the replica gives. The answer is a {@link SortedReadResponse}.
+ */
+public final class SortedReadCommand extends ReadCommand implements MultiPartitionReadQuery
+{
+    protected static final SelectionDeserializer selectionDeserializer = new Deserializer();
+
+    /** The common part has the form of this version on each connection, or a replica would lose conditions that an earlier one can't have. */
+    static final int VERSION = MessagingService.VERSION_DS_23;
+
+    private enum Form
+    {
+        RANGES, PARTITIONS, ROWS
+    }
+
+    // the flags of the selection, with neither of the first two for ranges
+    private static final int FOR_PARTITIONS = 0x01;
+    private static final int FOR_ROWS = 0x02;
+    private static final int HAS_RANGES = 0x04;
+    /** Without them all hits can have rows. */
+    private static final int HAS_RANGES_WITH_ROWS = 0x08;
+    private static final int HAS_AFTER = 0x10;
+    private static final int HAS_DIGESTS = 0x20;
+    // 0x40 is kept for the number of all matches
+    private static final int KNOWN_FLAGS = 0x3F;
+
+    private final Form form;
+    /** That of the query, or one for each named partition or row. */
+    private final List<DataRange> dataRanges;
+    /** The token ranges that the replica answers for, {@code null} for all that the query reads. */
+    @Nullable
+    private final ReplicatedRanges ranges;
+    /** Those whose hits have their rows, {@code null} for all. */
+    @Nullable
+    private final ReplicatedRanges rangesWithRows;
+    /** Those of the named partitions whose hits have their rows, by their number. */
+    @Nullable
+    private final BitSet partitionsWithRows;
+    @Nullable
+    private final List<RowKey> rowKeys;
+    /** How many the replica gives at most, 0 for rows. */
+    private final int hits;
+    /** The hits come after this place, {@code null} for the first ones. */
+    @Nullable
+    private final SortedPlace after;
+    /** Of all rows of the answer together. The first row that doesn't fit is left out with those after it. */
+    private final long maxRowBytes;
+    /** By which the coordinator knows the page that this is for. */
+    private final long page;
+
+    private SortedReadCommand(Form form,
+                              int digestVersion,
+                              TableMetadata metadata,
+                              long nowInSec,
+                              ColumnFilter columnFilter,
+                              RowFilter rowFilter,
+                              DataLimits limits,
+                              @Nullable Index.QueryPlan indexQueryPlan,
+                              boolean trackWarnings,
+                              List<DataRange> dataRanges,
+                              @Nullable ReplicatedRanges ranges,
+                              @Nullable ReplicatedRanges rangesWithRows,
+                              @Nullable BitSet partitionsWithRows,
+                              @Nullable List<RowKey> rowKeys,
+                              int hits,
+                              @Nullable SortedPlace after,
+                              long maxRowBytes,
+                              long page)
+    {
+        super(Kind.SORTED, false, digestVersion, false, metadata, nowInSec, columnFilter, rowFilter, limits, indexQueryPlan, trackWarnings, null);
+        Preconditions.checkArgument(!dataRanges.isEmpty(), "Nothing to read");
+        this.form = form;
+        this.dataRanges = dataRanges;
+        this.ranges = ranges;
+        this.rangesWithRows = rangesWithRows;
+        this.partitionsWithRows = partitionsWithRows;
+        this.rowKeys = rowKeys;
+        this.hits = hits;
+        this.after = after;
+        this.maxRowBytes = maxRowBytes;
+        this.page = page;
+    }
+
+    /**
+     * @param query with the table, the columns, the filter and the index
+     * @param ranges that the replica answers for, {@code null} for all of the data range
+     * @param rangesWithRows those whose hits have their rows, {@code null} for all
+     * @param hits how many the replica gives
+     * @param after the place of the hit before them, if there is one
+     * @param maxRowBytes of all rows of the answer together, 0 for hits without rows
+     * @param digestVersion that of the digests which the hits have, 0 for hits without digests
+     */
+    public static SortedReadCommand hitsOfRanges(ReadCommand query, DataRange dataRange, @Nullable ReplicatedRanges ranges, @Nullable ReplicatedRanges rangesWithRows,
+                                                 int hits, @Nullable SortedPlace after, long maxRowBytes, int digestVersion, long page)
+    {
+        return new SortedReadCommand(Form.RANGES, digestVersion, query.metadata(), query.nowInSec(), query.columnFilter(), query.rowFilter(), query.limits(),
+                                     query.indexQueryPlan(), query.isTrackingWarnings(), List.of(dataRange), ranges, rangesWithRows, null, null,
+                                     Math.min(hits, query.limits().count()), after, maxRowBytes, page);
+    }
+
+    /**
+     * @param partitions in the order of their tokens
+     * @param partitionsWithRows those whose hits have their rows, by their number
+     */
+    public static SortedReadCommand hitsOfPartitions(ReadCommand query, List<DecoratedKey> partitions, ClusteringIndexFilter filter, BitSet partitionsWithRows,
+                                                     int hits, @Nullable SortedPlace after, long maxRowBytes, int digestVersion, long page)
+    {
+        return new SortedReadCommand(Form.PARTITIONS, digestVersion, query.metadata(), query.nowInSec(), query.columnFilter(), query.rowFilter(), query.limits(),
+                                     query.indexQueryPlan(), query.isTrackingWarnings(), dataRanges(partitions, filter), null, null, partitionsWithRows, null,
+                                     Math.min(hits, query.limits().count()), after, maxRowBytes, page);
+    }
+
+    /**
+     * @return the command for the rows of these keys, whether they match the filter of the query or not
+     */
+    public static SortedReadCommand rows(ReadCommand query, List<RowKey> keys, long maxRowBytes, long page)
+    {
+        return new SortedReadCommand(Form.ROWS, 0, query.metadata(), query.nowInSec(), query.columnFilter(), RowFilter.none(), DataLimits.NONE,
+                                     null, query.isTrackingWarnings(), dataRanges(query.metadata(), keys), null, null, null, keys,
+                                     0, null, maxRowBytes, page);
+    }
+
+    private static List<DataRange> dataRanges(List<DecoratedKey> partitions, ClusteringIndexFilter filter)
+    {
+        List<DataRange> dataRanges = new ArrayList<>(partitions.size());
+        for (DecoratedKey partition : partitions)
+            dataRanges.add(new DataRange(new Bounds<>(partition, partition), filter));
+        return dataRanges;
+    }
+
+    private static List<DataRange> dataRanges(TableMetadata metadata, List<RowKey> keys)
+    {
+        List<DataRange> dataRanges = new ArrayList<>(keys.size());
+        for (RowKey key : keys)
+            dataRanges.add(new DataRange(new Bounds<>(key.partitionKey, key.partitionKey), key.filter(metadata.comparator)));
+        return dataRanges;
+    }
+
+    /**
+     * @return the keys whose rows are wanted, or {@code null} if this asks for hits
+     */
+    @Nullable
+    public List<RowKey> rowKeys()
+    {
+        return rowKeys;
+    }
+
+    @Nullable
+    public SortedPlace after()
+    {
+        return after;
+    }
+
+    @Override
+    public int rowLimit()
+    {
+        return hits;
+    }
+
+    @Override
+    @Nullable
+    public ReplicatedRanges replicatedRanges()
+    {
+        return ranges;
+    }
+
+    public long maxRowBytes()
+    {
+        return maxRowBytes;
+    }
+
+    public long page()
+    {
+        return page;
+    }
+
+    private DecoratedKey partition(int number)
+    {
+        return (DecoratedKey) dataRanges.get(number).keyRange().left;
+    }
+
+    /**
+     * @param key of a hit
+     */
+    boolean wantsRow(DecoratedKey key)
+    {
+        if (form == Form.RANGES)
+            return rangesWithRows == null || rangesWithRows.contains(key.getToken());
+
+        int partition = partitionOf(key);
+        return partition >= 0 && partitionsWithRows.get(partition);
+    }
+
+    /**
+     * @return the number of a named partition, or a negative number if the command doesn't name it
+     */
+    private int partitionOf(DecoratedKey key)
+    {
+        int low = 0;
+        int high = dataRanges.size() - 1;
+        while (low <= high)
+        {
+            int middle = (low + high) >>> 1;
+            int order = partition(middle).compareTo(key);
+            if (order == 0)
+                return middle;
+            if (order < 0)
+                low = middle + 1;
+            else
+                high = middle - 1;
+        }
+        return -1;
+    }
+
+    /**
+     * @return where the search reads the key, {@code null} if it doesn't
+     */
+    @Nullable
+    private DataRange dataRangeOf(DecoratedKey key)
+    {
+        assert form != Form.ROWS;
+        if (form == Form.RANGES)
+            return dataRanges.get(0).contains(key) ? dataRanges.get(0) : null;
+        int partition = partitionOf(key);
+        return partition < 0 ? null : dataRanges.get(partition);
+    }
+
+    @Override
+    public List<DataRange> ranges()
+    {
+        return dataRanges;
+    }
+
+    @Override
+    public DataRange dataRange()
+    {
+        throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public boolean isSinglePartition()
+    {
+        return isLimitedToOnePartition();
+    }
+
+    @Override
+    public boolean isLimitedToOnePartition()
+    {
+        return dataRanges.size() == 1 && dataRanges.get(0).isSinglePartition();
+    }
+
+    @Override
+    public boolean isRangeRequest()
+    {
+        return false;
+    }
+
+    @Override
+    public boolean isReversed()
+    {
+        return dataRanges.get(0).isReversed();
+    }
+
+    @Override
+    public ClusteringIndexFilter clusteringIndexFilter(DecoratedKey key)
+    {
+        DataRange dataRange = dataRangeOf(key);
+        Preconditions.checkArgument(dataRange != null, "The command doesn't read %s", key);
+        return dataRange.clusteringIndexFilter(key);
+    }
+
+    @Override
+    public boolean selectsKey(DecoratedKey key)
+    {
+        return dataRangeOf(key) != null && rowFilter().partitionKeyRestrictionsAreSatisfiedBy(key, metadata().partitionKeyType);
+    }
+
+    @Override
+    public boolean selectsClustering(DecoratedKey key, Clustering<?> clustering)
+    {
+        if (clustering == Clustering.STATIC_CLUSTERING)
+            return !columnFilter().fetchedColumns().statics.isEmpty();
+
+        DataRange dataRange = dataRangeOf(key);
+        return dataRange != null
+               && dataRange.clusteringIndexFilter(key).selects(clustering)
+               && rowFilter().clusteringKeyRestrictionsAreSatisfiedBy(clustering);
+    }
+
+    @Override
+    public boolean selectsFullPartition()
+    {
+        return dataRanges.get(0).selectsAllPartition() && !rowFilter().needsMatchingRow();
+    }
+
+    /**
+     * Named partitions have the time of a read, as without an order.
+     */
+    @Override
+    public long getTimeout(TimeUnit unit)
+    {
+        return form == Form.RANGES ? DatabaseDescriptor.getRangeRpcTimeout(unit) : DatabaseDescriptor.getReadRpcTimeout(unit);
+    }
+
+    @Override
+    public Verb verb()
+    {
+        return Verb.SORTED_READ_REQ;
+    }
+
+    private SortedReadCommand with(DataLimits limits)
+    {
+        return new SortedReadCommand(form, digestVersion(), metadata(), nowInSec(), columnFilter(), rowFilter(), limits, indexQueryPlan(), isTrackingWarnings(),
+                                     dataRanges, ranges, rangesWithRows, partitionsWithRows, rowKeys, hits, after, maxRowBytes, page);
+    }
+
+    @Override
+    public ReadCommand withUpdatedLimit(DataLimits newLimits)
+    {
+        return with(newLimits);
+    }
+
+    @Override
+    public ReadCommand copy()
+    {
+        return with(limits());
+    }
+
+    @Override
+    protected ReadCommand copyAsTransientQuery()
+    {
+        throw new UnsupportedOperationException();
+    }
+
+    @Override
+    protected ReadCommand copyAsDigestQuery()
+    {
+        throw new UnsupportedOperationException();
+    }
+
+    /**
+     * Not the last hits, as this is also the answer of a read that has passed a threshold.
+     */
+    @Override
+    public ReadResponse createEmptyResponse()
+    {
+        return SortedReadResponse.EMPTY;
+    }
+
+    @Override
+    public UnfilteredPartitionIterator queryStorage(ColumnFamilyStore cfs, ReadExecutionController executionController)
+    {
+        throw new UnsupportedOperationException("Only an index can order the rows");
+    }
+
+    @Override
+    protected void updateMinOldestUnrepairedTombstone(ColumnFamilyStore cfs, ReadExecutionController executionController)
+    {
+        for (DataRange dataRange : dataRanges)
+            executionController.updateMinOldestUnrepairedTombstone(cfs.select(View.selectLive(dataRange.keyRange())));
+    }
+
+    @Override
+    protected boolean intersects(SSTableReader sstable)
+    {
+        return dataRanges.get(0).clusteringIndexFilter.intersects(sstable.metadata().comparator, sstable.getSSTableMetadata().coveredClustering);
+    }
+
+    @Override
+    protected void recordReadLatency(TableMetrics metric, long latencyNanos)
+    {
+        if (form == Form.RANGES)
+            metric.rangeLatency.addNano(latencyNanos);
+        else
+            metric.readLatency.addNano(latencyNanos);
+    }
+
+    @Override
+    protected void recordReadRequest(TableMetrics metric)
+    {
+        if (form == Form.RANGES)
+            metric.rangeRequests.inc();
+        else
+            metric.readRequests.inc();
+    }
+
+    @Override
+    public void appendCQLWhereClause(CqlBuilder builder, Redaction redaction)
+    {
+        MultiPartitionReadQuery.super.appendCQLWhereClause(builder, redaction);
+    }
+
+    @Override
+    public String loggableTokens()
+    {
+        return ranges == null ? dataRanges.toString() : ranges.toString();
+    }
+
+    @Override
+    public PartitionIterator execute(ConsistencyLevel consistency, ClientState state, Dispatcher.RequestTime requestTime)
+    {
+        throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public QueryPager getPager(PagingState pagingState, ProtocolVersion protocolVersion)
+    {
+        throw new UnsupportedOperationException();
+    }
+
+    /**
+     * Nodes that don't know the message close the connection. The coordinator asks for the features of the nodes before.
+     * The version of a connection can still be lower, while the nodes of a cluster restart with a new
+     * {@code ds.current_messaging_version}, and doesn't change the form of the command.
+     */
+    @Override
+    protected void checkSerializable(int version)
+    {
+        checkVersion(version);
+    }
+
+    public static void checkVersion(int version)
+    {
+        if (version < MessagingService.VERSION_DS_20 || version >= MessagingService.VERSION_DS_30)
+            throw new IncompatibleMessagingVersionException(String.format("Cannot serialize a sorted read for messaging version %d", version));
+    }
+
+    private int flags()
+    {
+        return (form == Form.PARTITIONS ? FOR_PARTITIONS : 0)
+               | (form == Form.ROWS ? FOR_ROWS : 0)
+               | (ranges != null ? HAS_RANGES : 0)
+               | (rangesWithRows != null ? HAS_RANGES_WITH_ROWS : 0)
+               | (after != null ? HAS_AFTER : 0)
+               | (digestVersion() != 0 ? HAS_DIGESTS : 0);
+    }
+
+    @Override
+    protected void serializeSelection(DataOutputPlus out, int version) throws IOException
+    {
+        out.writeUnsignedVInt32(flags());
+        switch (form)
+        {
+            case RANGES:
+                DataRange.serializer.serialize(dataRanges.get(0), out, version, metadata());
+                if (ranges != null)
+                    ByteArrayUtil.writeWithVIntLength(ranges.serialize(metadata().partitioner), out);
+                if (rangesWithRows != null)
+                    ByteArrayUtil.writeWithVIntLength(rangesWithRows.serialize(metadata().partitioner), out);
+                break;
+            case PARTITIONS:
+                ClusteringIndexFilter.serializer.serialize(dataRanges.get(0).clusteringIndexFilter, out, version);
+                out.writeUnsignedVInt32(dataRanges.size());
+                for (int i = 0; i < dataRanges.size(); i++)
+                    ByteBufferUtil.writeWithVIntLength(partition(i).getKey(), out);
+                ByteArrayUtil.writeWithVIntLength(partitionsWithRows.toByteArray(), out);
+                break;
+            case ROWS:
+                out.writeUnsignedVInt32(rowKeys.size());
+                for (RowKey key : rowKeys)
+                    key.serialize(out);
+                break;
+        }
+        if (form != Form.ROWS)
+            out.writeUnsignedVInt32(hits);
+        if (after != null)
+            after.serialize(out);
+        out.writeUnsignedVInt(maxRowBytes);
+        if (digestVersion() != 0)
+            out.writeUnsignedVInt32(digestVersion());
+        out.writeUnsignedVInt(page);
+        out.writeUnsignedVInt32(0); // the bytes that the index adds
+    }
+
+    @Override
+    protected long selectionSerializedSize(int version)
+    {
+        long size = TypeSizes.sizeofUnsignedVInt(flags());
+        switch (form)
+        {
+            case RANGES:
+                size += DataRange.serializer.serializedSize(dataRanges.get(0), version, metadata());
+                if (ranges != null)
+                    size += sizeWithLength(ranges.serializedSize(metadata().partitioner));
+                if (rangesWithRows != null)
+                    size += sizeWithLength(rangesWithRows.serializedSize(metadata().partitioner));
+                break;
+            case PARTITIONS:
+                size += ClusteringIndexFilter.serializer.serializedSize(dataRanges.get(0).clusteringIndexFilter, version) + TypeSizes.sizeofUnsignedVInt(dataRanges.size());
+                for (int i = 0; i < dataRanges.size(); i++)
+                    size += ByteBufferUtil.serializedSizeWithVIntLength(partition(i).getKey());
+                size += sizeWithLength((partitionsWithRows.length() + 7) >>> 3);
+                break;
+            case ROWS:
+                size += TypeSizes.sizeofUnsignedVInt(rowKeys.size());
+                for (RowKey key : rowKeys)
+                    size += key.serializedSize();
+                break;
+        }
+        return size
+               + (form == Form.ROWS ? 0 : TypeSizes.sizeofUnsignedVInt(hits))
+               + (after == null ? 0 : after.serializedSize())
+               + TypeSizes.sizeofUnsignedVInt(maxRowBytes)
+               + (digestVersion() == 0 ? 0 : TypeSizes.sizeofUnsignedVInt(digestVersion()))
+               + TypeSizes.sizeofUnsignedVInt(page)
+               + sizeWithLength(0);
+    }
+
+    private static long sizeWithLength(int bytes)
+    {
+        return TypeSizes.sizeofUnsignedVInt(bytes) + bytes;
+    }
+
+    private static class Deserializer extends SelectionDeserializer
+    {
+        @Override
+        public ReadCommand deserialize(DataInputPlus in,
+                                       int version,
+                                       boolean isDigest,
+                                       int digestVersion,
+                                       boolean acceptsTransient,
+                                       TableMetadata metadata,
+                                       long nowInSec,
+                                       ColumnFilter columnFilter,
+                                       RowFilter rowFilter,
+                                       DataLimits limits,
+                                       Index.QueryPlan indexQueryPlan) throws IOException
+        {
+            int flags = in.readUnsignedVInt32();
+            check((flags & ~KNOWN_FLAGS) == 0 && isPossible(flags & (FOR_PARTITIONS | FOR_ROWS | HAS_RANGES | HAS_RANGES_WITH_ROWS)), "Unknown flags of a sorted read: " + flags);
+            Form form = (flags & FOR_PARTITIONS) != 0 ? Form.PARTITIONS : (flags & FOR_ROWS) != 0 ? Form.ROWS : Form.RANGES;
+            List<DataRange> dataRanges;
+            ReplicatedRanges ranges = null;
+            ReplicatedRanges rangesWithRows = null;
+            BitSet partitionsWithRows = null;
+            List<RowKey> rowKeys = null;
+            switch (form)
+            {
+                case RANGES:
+                    dataRanges = List.of(DataRange.serializer.deserialize(in, version, metadata));
+                    if ((flags & HAS_RANGES) != 0)
+                        ranges = deserializeRanges(in, metadata);
+                    if ((flags & HAS_RANGES_WITH_ROWS) != 0)
+                        rangesWithRows = deserializeRanges(in, metadata);
+                    break;
+                case PARTITIONS:
+                    ClusteringIndexFilter filter = ClusteringIndexFilter.serializer.deserialize(in, version, metadata);
+                    int partitions = CheckedInput.readCount(in, Integer.MAX_VALUE);
+                    dataRanges = new ArrayList<>();
+                    DecoratedKey last = null;
+                    for (int i = 0; i < partitions; i++)
+                    {
+                        DecoratedKey partition = metadata.partitioner.decorateKey(ByteBuffer.wrap(CheckedInput.readBytes(in, FBUtilities.MAX_UNSIGNED_SHORT)));
+                        check(last == null || last.compareTo(partition) < 0, "Partitions of a sorted read out of order");
+                        dataRanges.add(new DataRange(new Bounds<>(partition, partition), filter));
+                        last = partition;
+                    }
+                    check(partitions > 0, "A sorted read without partitions");
+                    partitionsWithRows = BitSet.valueOf(CheckedInput.readBytes(in, (partitions + 7) >>> 3));
+                    check(partitionsWithRows.length() <= partitions, "A sorted read of partitions that it doesn't name");
+                    break;
+                case ROWS:
+                    int rows = CheckedInput.readCount(in, Integer.MAX_VALUE);
+                    check(rows > 0, "A sorted read without rows");
+                    rowKeys = new ArrayList<>();
+                    for (int i = 0; i < rows; i++)
+                        rowKeys.add(RowKey.deserialize(in, metadata.partitioner));
+                    dataRanges = dataRanges(metadata, rowKeys);
+                    break;
+                default:
+                    throw new AssertionError(form);
+            }
+            int hits = form == Form.ROWS ? 0 : in.readUnsignedVInt32();
+            check(hits > 0 || form == Form.ROWS && hits == 0, "A sorted read of " + hits + " hits");
+            SortedPlace after = (flags & HAS_AFTER) == 0 ? null : SortedPlace.deserialize(in, metadata.partitioner);
+            long maxRowBytes = in.readUnsignedVInt();
+            int hitDigestVersion = (flags & HAS_DIGESTS) == 0 ? 0 : in.readUnsignedVInt32();
+            long page = in.readUnsignedVInt();
+            check(in.readUnsignedVInt32() == 0, "The index can't read what a sorted read has for it");
+            return new SortedReadCommand(form, hitDigestVersion, metadata, nowInSec, columnFilter, rowFilter, limits, indexQueryPlan, false,
+                                         dataRanges, ranges, rangesWithRows, partitionsWithRows, rowKeys, hits, after, maxRowBytes, page);
+        }
+
+        private static boolean isPossible(int flagsOfSelection)
+        {
+            return flagsOfSelection == FOR_PARTITIONS || flagsOfSelection == FOR_ROWS || (flagsOfSelection & (FOR_PARTITIONS | FOR_ROWS)) == 0;
+        }
+
+        private static ReplicatedRanges deserializeRanges(DataInputPlus in, TableMetadata metadata) throws IOException
+        {
+            try
+            {
+                return ReplicatedRanges.deserialize(CheckedInput.readBytes(in, Integer.MAX_VALUE), metadata.partitioner);
+            }
+            catch (IllegalArgumentException e)
+            {
+                throw new IOException("The token ranges of a sorted read are damaged", e);
+            }
+        }
+
+        private static void check(boolean isRight, String message) throws IOException
+        {
+            if (!isRight)
+                throw new IOException(message);
+        }
+    }
+}

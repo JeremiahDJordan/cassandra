@@ -204,8 +204,7 @@ public final class ReplicatedRanges
         {
             boolean isEndOfRing = i == bounds.size() - 1 && bounds.get(i).isMinimum();
             int order = isEndOfRing ? -1 : bounds.get(i - 1).compareTo(bounds.get(i));
-            // a range can start where the one before it ends
-            checkArgument(order < 0 || order == 0 && i % 2 == 0, "Ranges out of order: %s", bounds);
+            checkArgument(order < 0, "Ranges out of order: %s", bounds);
         }
     }
 
