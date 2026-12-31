@@ -30,12 +30,15 @@ import org.slf4j.LoggerFactory;
 import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.dht.IPartitioner;
+import org.apache.cassandra.io.compress.CorruptBlockException;
+import org.apache.cassandra.io.sstable.CorruptSSTableException;
 import org.apache.cassandra.io.sstable.metadata.ZeroCopyMetadata;
 import org.apache.cassandra.io.tries.SerializationNode;
 import org.apache.cassandra.io.tries.TrieNode;
 import org.apache.cassandra.io.tries.TrieSerializer;
 import org.apache.cassandra.io.tries.ValueIterator;
 import org.apache.cassandra.io.tries.Walker;
+import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileDataInput;
 import org.apache.cassandra.io.util.FileHandle;
 import org.apache.cassandra.io.util.Rebufferer;
@@ -196,11 +199,19 @@ public class PartitionIndex implements Closeable
                                       ZeroCopyMetadata zeroCopyMetadata,
                                       ByteComparable.Version version) throws IOException
     {
-        try (FileDataInput rdr = fh.createReader(fh.dataLength() - FOOTER_LENGTH))
+        long footerPos = fh.dataLength() - FOOTER_LENGTH;
+        if (footerPos < 0)
+            throw damagedFooter(fh, footerPos);
+
+        try (FileDataInput rdr = fh.createReader(footerPos))
         {
             long firstPos = rdr.readLong();
             long keyCount = rdr.readLong();
             long root = rdr.readLong();
+            // the first and last key are written after the root of the trie
+            if (root < 0 || root >= firstPos || firstPos >= footerPos)
+                throw damagedFooter(fh, footerPos);
+
             rdr.seek(firstPos);
             DecoratedKey first = partitioner != null ? partitioner.decorateKey(ByteBufferUtil.readWithShortLength(rdr)) : null;
             DecoratedKey last = partitioner != null ? partitioner.decorateKey(ByteBufferUtil.readWithShortLength(rdr)) : null;
@@ -237,6 +248,11 @@ public class PartitionIndex implements Closeable
 
             return new PartitionIndex(fh, root, keyCount, first, last, filterFirst, filterLast, version);
         }
+    }
+
+    private static CorruptSSTableException damagedFooter(FileHandle fh, long footerPos)
+    {
+        return new CorruptSSTableException(new CorruptBlockException(new File(fh.path()), footerPos, FOOTER_LENGTH), fh.path());
     }
 
     @Override
