@@ -77,7 +77,7 @@ import org.apache.cassandra.service.QueryInfoTracker;
 import org.apache.cassandra.service.StorageProxy;
 import org.apache.cassandra.service.pager.PagingState;
 import org.apache.cassandra.service.pager.QueryPager;
-import org.apache.cassandra.service.reads.range.ReplicaPlanIterator;
+import org.apache.cassandra.service.reads.range.RangeCommands;
 import org.apache.cassandra.service.reads.sorted.RowKey;
 import org.apache.cassandra.service.reads.sorted.SortedPlace;
 import org.apache.cassandra.tracing.Tracing;
@@ -212,42 +212,12 @@ public final class SortedQueryPager implements QueryPager
             return PartitionIterators.concat(Collections.emptyList());
 
         Function<QueryInfoTracker.ReadTracker, PartitionIterator> read = readTracker -> {
-            List<ReplicaPlan.ForRangeRead> plans = partitions == null ? allReplicaPlans(command, consistency) : partitions.plans(command, consistency);
+            List<ReplicaPlan.ForRangeRead> plans = partitions == null ? RangeCommands.allReplicaPlans(command, consistency) : partitions.plans(command, consistency);
             PageRequests requests = prepare(consistency, requestTime, readTracker, false, plans);
             return fetchPage(pageSize, consistency, plans, requests, requestTime, false);
         };
         return group == null ? StorageProxy.getRangeSlice(command, consistency, requestTime, clientState, read)
                              : StorageProxy.read(group, consistency, clientState, requestTime, read);
-    }
-
-    /**
-     * The parts of the range of a command with the replicas to read, for a read that needs all of them at once because
-     * its rows aren't in token order. Adjacent parts are one if they have the same replicas, so none has fewer
-     * candidates than its tokens.
-     */
-    static List<ReplicaPlan.ForRangeRead> allReplicaPlans(PartitionRangeReadCommand command, ConsistencyLevel consistencyLevel)
-    {
-        Keyspace keyspace = Keyspace.open(command.metadata().keyspace);
-        ReplicaPlanIterator replicaPlans = new ReplicaPlanIterator(command.dataRange().keyRange(),
-                                                                   command.indexQueryPlan(),
-                                                                   keyspace,
-                                                                   consistencyLevel);
-        List<ReplicaPlan.ForRangeRead> merged = new ArrayList<>();
-        while (replicaPlans.hasNext())
-        {
-            ReplicaPlan.ForRangeRead next = replicaPlans.next();
-            ReplicaPlan.ForRangeRead last = merged.isEmpty() ? null : merged.get(merged.size() - 1);
-            ReplicaPlan.ForRangeRead both = last != null
-                                            && !last.range().right.isMinimum()
-                                            && last.readCandidates().endpoints().equals(next.readCandidates().endpoints())
-                                            ? ReplicaPlans.maybeMerge(keyspace, consistencyLevel, last, next)
-                                            : null;
-            if (both == null)
-                merged.add(next);
-            else
-                merged.set(merged.size() - 1, both);
-        }
-        return merged;
     }
 
     @Override
