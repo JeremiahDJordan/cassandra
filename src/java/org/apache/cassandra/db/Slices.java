@@ -572,6 +572,10 @@ public abstract class Slices implements Iterable<Slice>
                 }
             }
 
+            // The row filter can contain copies of the clustering filter restrictions, because indexed clustering key
+            // restrictions are added to the row filter at the CQL layer for easier consumption downstream. We remove those
+            // that we print from the first level of the row filter, so we don't print them twice. Other restrictions of a
+            // clustering column are there if a disjunction was simplified to the only branch that can match.
             boolean needAnd = false;
             for (int i = 0; i < clusteringSize; i++)
             {
@@ -604,7 +608,6 @@ public abstract class Slices implements Iterable<Slice>
                     if (values.size() == 1)
                     {
                         sb.append(" = ").append(column.type.toCQLString(first.startValue, redaction));
-                        rowFilter = rowFilter.without(column, Operator.EQ, first.startValue);
                     }
                     else
                     {
@@ -613,10 +616,10 @@ public abstract class Slices implements Iterable<Slice>
                         for (ByteBuffer value : values)
                         {
                             sb.append(j++ == 0 ? "" : ", ").append(column.type.toCQLString(value, redaction));
-                            rowFilter = rowFilter.without(column, Operator.EQ, value);
                         }
                         sb.append(")");
                     }
+                    rowFilter = rowFilter.withoutFirstLevelExpressionsSatisfiedBy(column, values);
                 }
                 else
                 {
@@ -637,7 +640,7 @@ public abstract class Slices implements Iterable<Slice>
                             operator = first.startInclusive ? Operator.GTE : Operator.GT;
                         sb.append(' ').append(operator).append(' ')
                           .append(column.type.toCQLString(first.startValue, redaction));
-                        rowFilter = rowFilter.without(column, operator, first.startValue);
+                        rowFilter = rowFilter.withoutFirstLevelExpressionsImpliedBy(column, operator, first.startValue);
                     }
                     if (first.endValue != null)
                     {
@@ -651,16 +654,9 @@ public abstract class Slices implements Iterable<Slice>
                             operator = first.endInclusive ? Operator.LTE : Operator.LT;
                         sb.append(' ').append(operator).append(' ')
                           .append(column.type.toCQLString(first.endValue, redaction));
-                        rowFilter = rowFilter.without(column, operator, first.endValue);
+                        rowFilter = rowFilter.withoutFirstLevelExpressionsImpliedBy(column, operator, first.endValue);
                     }
                 }
-
-                // Remove index restrictions for this clustering column from the row filter, so we don't print them twice.
-                // The row filter can contain expressions copying the clustering filter restrictions, because indexed
-                // clustering key restrictions are added to the row filter at the CQL layer for easier consumption
-                // downstream. However, due to CQL validation the row filter won't contain additional expressions for
-                // columns that are included in the clustering filter, besided the aformentioned copies.
-                rowFilter = rowFilter.withoutFirstLevelExpression(column);
             }
 
             // Append the row filter.
