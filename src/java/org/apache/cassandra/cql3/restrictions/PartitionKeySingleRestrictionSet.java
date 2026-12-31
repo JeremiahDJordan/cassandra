@@ -87,7 +87,9 @@ final class PartitionKeySingleRestrictionSet extends RestrictionSetWrapper imple
             if (builder.hasMissingElements())
                 break;
         }
-        return toByteBuffers(builder.build());
+        // Values that are equal in different bytes, as the decimals 1.1 and 1.10, are different partitions.
+        return toByteBuffers(hasIN() ? builder.build(comparator.thenComparing(c -> c.clustering().serializeAsPartitionKey()))
+                                     : builder.build());
     }
 
     @Override
