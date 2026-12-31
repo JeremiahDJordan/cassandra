@@ -26,20 +26,35 @@ import java.util.List;
 import java.util.Map;
 
 import com.google.common.annotations.VisibleForTesting;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
+import org.apache.cassandra.concurrent.DebuggableTask.RunnableDebuggableTask;
+import org.apache.cassandra.concurrent.Stage;
+import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.config.DatabaseDescriptor;
+import org.apache.cassandra.db.MessageParams;
 import org.apache.cassandra.db.MultiRangeReadCommand;
 import org.apache.cassandra.db.MultiRangeReadResponse;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadCommand;
+import org.apache.cassandra.db.ReadCommandVerbHandler;
+import org.apache.cassandra.db.ReadExecutionController;
 import org.apache.cassandra.db.ReadResponse;
+import org.apache.cassandra.db.RejectException;
 import org.apache.cassandra.db.filter.DataLimits;
+import org.apache.cassandra.db.filter.TombstoneOverwhelmingException;
 import org.apache.cassandra.db.partitions.PartitionIterator;
 import org.apache.cassandra.db.partitions.PartitionIterators;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.db.rows.RowIterator;
 import org.apache.cassandra.dht.AbstractBounds;
+import org.apache.cassandra.exceptions.QueryCancelledException;
 import org.apache.cassandra.exceptions.RequestFailureReason;
+import org.apache.cassandra.index.IndexBuildInProgressException;
+import org.apache.cassandra.index.IndexNotAvailableException;
+import org.apache.cassandra.index.sai.utils.AbortedOperationException;
 import org.apache.cassandra.locator.Endpoints;
 import org.apache.cassandra.locator.EndpointsForRange;
 import org.apache.cassandra.locator.InetAddressAndPort;
@@ -53,6 +68,7 @@ import org.apache.cassandra.sensors.Context;
 import org.apache.cassandra.sensors.ExecutionTimeSensorAccumulator;
 import org.apache.cassandra.sensors.RequestSensors;
 import org.apache.cassandra.sensors.Type;
+import org.apache.cassandra.service.ClientWarn;
 import org.apache.cassandra.service.QueryInfoTracker;
 import org.apache.cassandra.service.reads.DataResolver;
 import org.apache.cassandra.service.reads.ReadCallback;
@@ -60,7 +76,15 @@ import org.apache.cassandra.service.reads.ShortReadPartitionsProtection;
 import org.apache.cassandra.service.reads.ShortReadProtection;
 import org.apache.cassandra.service.reads.repair.NoopReadRepair;
 import org.apache.cassandra.service.reads.repair.ReadRepair;
+import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.transport.Dispatcher;
+import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.NoSpamLogger;
+
+import static java.util.concurrent.TimeUnit.NANOSECONDS;
+import static java.util.concurrent.TimeUnit.SECONDS;
+import static org.apache.cassandra.utils.Clock.Global.nanoTime;
+import static org.apache.cassandra.utils.MonotonicClock.Global.preciseTime;
 
 /**
  * Coordinates the process of endpoint grouping queries for given vnode ranges based on concurrency factor:
@@ -82,6 +106,9 @@ import org.apache.cassandra.transport.Dispatcher;
  */
 public class EndpointGroupingCoordinator
 {
+    private static final Logger logger = LoggerFactory.getLogger(EndpointGroupingCoordinator.class);
+    private static final boolean LOCAL_GROUPING_ENABLED = CassandraRelevantProperties.RANGE_READ_LOCAL_GROUPING_ENABLED.getBoolean();
+
     private final PartitionRangeReadCommand command;
     private final DataLimits.Counter counter;
     private final Map<InetAddressAndPort, EndpointQueryContext> endpointContexts;
@@ -288,9 +315,118 @@ public class EndpointGroupingCoordinator
             assert multiRangeCommand == null : "Can only query given endpoint once";
             this.multiRangeCommand = MultiRangeReadCommand.create(handlers);
 
+            if (LOCAL_GROUPING_ENABLED && endpoint.equals(FBUtilities.getBroadcastAddressAndPort()))
+            {
+                Tracing.trace("Executing {} ranges locally", handlers.size());
+                Stage.READ.execute(new LocalRead());
+                return;
+            }
+
             SingleEndpointCallback proxy = new SingleEndpointCallback();
             Message<ReadCommand> message = multiRangeCommand.createMessage(false, requestTime);
             MessagingService.instance().sendWithCallback(message, endpoint, proxy);
+        }
+
+        private class LocalRead extends SingleEndpointCallback implements RunnableDebuggableTask
+        {
+            private final long deadline = requestTime.computeDeadline(Verb.MULTI_RANGE_REQ.expiresAfterNanos());
+            private final long createdAtNanos = preciseTime.now();
+
+            @Override
+            public void run()
+            {
+                if (preciseTime.now() > deadline)
+                {
+                    recordDrop();
+                    return;
+                }
+
+                // Only warnings carried by the replica response belong to the coordinator.
+                ClientWarn.instance.resetWarnings();
+                MessageParams.reset();
+                ReadResponse response;
+                long start = nanoTime();
+                try
+                {
+                    ReadCommandVerbHandler.checkReadiness(multiRangeCommand.metadata());
+                    multiRangeCommand.setMonitoringTime(startTimeNanos(), false, deadline - startTimeNanos(),
+                                                        DatabaseDescriptor.getSlowQueryTimeout(NANOSECONDS));
+                    try (ReadExecutionController controller = multiRangeCommand.executionController();
+                         UnfilteredPartitionIterator iterator = multiRangeCommand.executeLocally(controller))
+                    {
+                        response = multiRangeCommand.createResponse(iterator, controller.getRepairedDataInfo());
+                    }
+                }
+                catch (QueryCancelledException e)
+                {
+                    logger.debug("Query cancelled (timeout)", e);
+                    response = null;
+                }
+                catch (Throwable t)
+                {
+                    if (t instanceof RejectException && multiRangeCommand.isTrackingWarnings() && !(t instanceof TombstoneOverwhelmingException))
+                    {
+                        logger.error(t.getMessage());
+                        respond(multiRangeCommand.createEmptyResponse());
+                        return;
+                    }
+
+                    onFailure(endpoint, RequestFailureReason.forException(t));
+                    if (t instanceof TombstoneOverwhelmingException ||
+                        t instanceof IndexNotAvailableException ||
+                        t instanceof IndexBuildInProgressException)
+                        NoSpamLogger.log(logger, NoSpamLogger.Level.ERROR, t.getClass().getName(), 1, SECONDS, "{}", t.getMessage());
+                    else if (!(t instanceof AbortedOperationException))
+                        throw t;
+                    return;
+                }
+
+                if (response == null || !multiRangeCommand.complete())
+                {
+                    recordDrop();
+                    onFailure(endpoint, RequestFailureReason.TIMEOUT);
+                    return;
+                }
+
+                accumulateExecutionTimeSensor(sensorsContext(), Type.READ_EXECUTION_TIME, nanoTime() - start);
+                respond(response);
+                recordLatency();
+            }
+
+            private void respond(ReadResponse response)
+            {
+                onResponse(MessageParams.addToMessage(Message.internalResponse(Verb.MULTI_RANGE_RSP, response)));
+            }
+
+            private void recordDrop()
+            {
+                MessagingService.instance().metrics.recordSelfDroppedMessage(Verb.MULTI_RANGE_REQ, preciseTime.now() - startTimeNanos(), NANOSECONDS);
+                recordLatency();
+            }
+
+            // like a remote replica, timed from when its read was issued
+            private void recordLatency()
+            {
+                MessagingService.instance().latencySubscribers.add(endpoint, preciseTime.now() - createdAtNanos, NANOSECONDS);
+            }
+
+            @Override
+            public long creationTimeNanos()
+            {
+                return requestTime.enqueuedAtNanos();
+            }
+
+            @Override
+            public long startTimeNanos()
+            {
+                return requestTime.startedAtNanos();
+            }
+
+            @Override
+            public String description()
+            {
+                return multiRangeCommand.toRedactedCQLString();
+            }
         }
 
         @VisibleForTesting
