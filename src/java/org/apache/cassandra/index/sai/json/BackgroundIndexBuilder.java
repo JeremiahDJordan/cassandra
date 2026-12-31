@@ -26,6 +26,7 @@ import org.slf4j.LoggerFactory;
 import org.apache.cassandra.db.compaction.CompactionInterruptedException;
 import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.index.SecondaryIndexBuilder;
+import org.apache.cassandra.index.sai.utils.AbortedOperationException;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.TimeUUID;
 
@@ -70,6 +71,10 @@ final class BackgroundIndexBuilder extends SecondaryIndexBuilder
                     throw new CompactionInterruptedException(getProgress(), trigger());
                 rowsDone = Math.min(totalRows, rowsDone + rows);
             });
+        }
+        catch (AbortedOperationException e)
+        {
+            logger.debug("Nobody needs the result any more: {}", errorMessage);
         }
         catch (IOException e)
         {

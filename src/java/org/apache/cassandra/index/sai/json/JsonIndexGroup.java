@@ -111,6 +111,7 @@ import org.apache.cassandra.notifications.SSTableListChangedNotification;
 import org.apache.cassandra.notifications.TruncationNotification;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.NonThrowingCloseable;
 import org.apache.cassandra.utils.NoSpamLogger;
 import org.apache.cassandra.utils.concurrent.OpOrder;
 import org.apache.cassandra.utils.concurrent.Refs;
@@ -721,24 +722,48 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
         builder(sstables, false).build();
     }
 
-    /**
-     * @param segment one that the caller has open, as the other one
-     */
     void compareInBackground(SSTableSegment segment, SSTableSegment other, SSTableSegment.Pair pair)
     {
-        segment.tryReference();
-        other.tryReference();
-        Runnable onEnd = () -> {
-            pair.endComparison();
-            segment.release();
-            other.release();
-        };
         submitBackground(new BackgroundIndexBuilder(
             cfs.metadata(),
             pair.cost(),
             "Can't compare the JSON segment of " + segment.descriptor + " with that of " + other.descriptor,
-            progress -> segment.compareWith(other, pair, () -> progress.accept(SSTableSegment.ROWS_BETWEEN_CHECKS)),
-            onEnd), onEnd);
+            progress -> {
+                // not while this waits for a thread, as the files are kept as long as the segments are open
+                if (!segment.tryReference())
+                    return;
+                try
+                {
+                    if (!other.tryReference())
+                        return;
+                    try
+                    {
+                        checkIsNeeded(segment, other);
+                        segment.compareWith(other, pair, () -> {
+                            checkIsNeeded(segment, other);
+                            progress.accept(SSTableSegment.ROWS_BETWEEN_CHECKS);
+                        });
+                    }
+                    finally
+                    {
+                        other.release();
+                    }
+                }
+                finally
+                {
+                    segment.release();
+                }
+            },
+            pair::endComparison));
+    }
+
+    /**
+     * Ends the comparison of a segment that has left the table meanwhile, as its files are kept until then.
+     */
+    private void checkIsNeeded(SSTableSegment segment, SSTableSegment other)
+    {
+        if (segment.isRemoved || other.isRemoved || segments.isClosed())
+            throw new AbortedOperationException();
     }
 
     /**
@@ -750,20 +775,9 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
     {
         if (!isFindingRows.compareAndSet(false, true))
             return;
-        List<SSTableSegment> open = new ArrayList<>(unknown.size());
         long totalRows = 0;
         for (SortedSearch.UnknownRows rows : unknown)
-        {
-            SSTableSegment segment = searched.get(rows.input).segment;
-            segment.tryReference();
-            open.add(segment);
             totalRows += rows.rowsOfValue;
-        }
-        Runnable onEnd = () -> {
-            for (SSTableSegment segment : open)
-                segment.release();
-            isFindingRows.set(false);
-        };
         submitBackground(new BackgroundIndexBuilder(
             cfs.metadata(),
             totalRows,
@@ -772,22 +786,41 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
                 for (SortedSearch.UnknownRows ofSegment : unknown)
                 {
                     progress.accept(0);
-                    ofSegment.find();
+                    SSTableSegment segment = searched.get(ofSegment.input).segment;
+                    // it can be gone since the search
+                    if (!segment.tryReference())
+                        continue;
+                    try
+                    {
+                        ofSegment.find();
+                    }
+                    finally
+                    {
+                        segment.release();
+                    }
                     progress.accept(ofSegment.rowsOfValue);
                 }
             },
-            onEnd), onEnd);
+            () -> isFindingRows.set(false)));
     }
 
-    private static void submitBackground(BackgroundIndexBuilder builder, Runnable onEnd)
+    /**
+     * Not on the threads for index builds, which can take hours, while searches need the result.
+     */
+    private static void submitBackground(BackgroundIndexBuilder builder)
     {
         try
         {
-            CompactionManager.instance.submitIndexBuild(builder);
+            SharedRows.comparer.execute(() -> {
+                try (NonThrowingCloseable ignored = CompactionManager.instance.active.onOperationStart(builder))
+                {
+                    builder.build();
+                }
+            });
         }
         catch (Throwable t)
         {
-            onEnd.run();
+            builder.onNotExecuted();
             throw t;
         }
     }

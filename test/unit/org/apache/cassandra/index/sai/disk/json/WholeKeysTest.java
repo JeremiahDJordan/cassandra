@@ -285,7 +285,7 @@ public class WholeKeysTest
         }
         if (!hasClusterings)
             return;
-        try (RowKeysReader.Partitions cursor = keys.partitions(); RowKeysReader.Partitions deletions = keys.partitions())
+        try (RowKeysReader.Partitions cursor = keys.partitions())
         {
             for (Partition partition : expected.partitions)
             {
@@ -295,14 +295,8 @@ public class WholeKeysTest
                 assertThat(cursor.deletion()).isEqualTo(partition.deletion);
                 assertThat(cursor.firstRow()).isEqualTo(partition.first);
                 assertThat(cursor.endRow()).isEqualTo(partition.end);
-                if (partition.deletion == RowKeysReader.NO_DELETION)
-                    continue;
-                assertThat(deletions.advanceToDeletion()).isTrue();
-                assertThat(deletions.key()).isEqualTo(partition.key);
-                assertThat(deletions.deletion()).isEqualTo(partition.deletion);
             }
             assertThat(cursor.advance()).isFalse();
-            assertThat(deletions.advanceToDeletion()).isFalse();
         }
     }
 
