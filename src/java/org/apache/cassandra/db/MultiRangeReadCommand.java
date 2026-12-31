@@ -279,6 +279,12 @@ public class MultiRangeReadCommand extends ReadCommand implements MultiPartition
     }
 
     @Override
+    public ReadResponse createLocalResponse(UnfilteredPartitionIterator iterator, RepairedDataInfo rdi)
+    {
+        return createResponse(iterator, rdi);
+    }
+
+    @Override
     public ClusteringIndexFilter clusteringIndexFilter(DecoratedKey key)
     {
         for (DataRange dataRange : ranges())
