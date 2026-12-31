@@ -110,6 +110,8 @@ import org.apache.cassandra.service.paxos.Commit.Agreed;
 import org.apache.cassandra.service.paxos.PrepareResponse;
 import org.apache.cassandra.service.paxos.v1.PrepareVerbHandler;
 import org.apache.cassandra.service.paxos.v1.ProposeVerbHandler;
+import org.apache.cassandra.service.reads.sorted.SortedReadStop;
+import org.apache.cassandra.service.reads.sorted.SortedReadVerbHandler;
 import org.apache.cassandra.streaming.ReplicationDoneVerbHandler;
 import org.apache.cassandra.utils.ReflectionUtils;
 import org.apache.cassandra.utils.TimeUUID;
@@ -168,7 +170,8 @@ public class Verb
     public static Verb MULTI_RANGE_RSP        = new Verb("MULTI_RANGE_RSP",        67,  P2, rangeTimeout,    REQUEST_RESPONSE,  () -> MultiRangeReadResponse.serializer,    () -> ResponseVerbHandler.instance                             );
     public static Verb MULTI_RANGE_REQ        = new Verb("MULTI_RANGE_REQ",        7,   P3, rangeTimeout,    READ,              () -> MultiRangeReadCommand.serializer,     () -> ReadCommandVerbHandler.instance,     MULTI_RANGE_RSP     );
     public static Verb SORTED_READ_RSP        = new Verb("SORTED_READ_RSP",        117, P2, rangeTimeout,    REQUEST_RESPONSE,  () -> SortedReadResponse.serializer,        () -> ResponseVerbHandler.instance                             );
-    public static Verb SORTED_READ_REQ        = new Verb("SORTED_READ_REQ",        118, P3, rangeTimeout,    READ,              () -> ReadCommand.serializer,               () -> ReadCommandVerbHandler.instance,     SORTED_READ_RSP     );
+    public static Verb SORTED_READ_REQ        = new Verb("SORTED_READ_REQ",        118, P3, rangeTimeout,    READ,              () -> ReadCommand.serializer,               () -> SortedReadVerbHandler.instance,      SORTED_READ_RSP     );
+    public static Verb SORTED_READ_STOP       = new Verb("SORTED_READ_STOP",       116, P1, rangeTimeout,    REQUEST_RESPONSE,  () -> SortedReadStop.serializer,            () -> SortedReadStop.handler                                   );
     public static Verb JSON_SEARCH_RSP        = new Verb("JSON_SEARCH_RSP",        124, P2, rangeTimeout,    REQUEST_RESPONSE,  () -> SearchBatch.serializer,               () -> ResponseVerbHandler.instance                             );
     public static Verb JSON_SEARCH_REQ        = new Verb("JSON_SEARCH_REQ",        125, P3, rangeTimeout,    READ,              () -> SearchRequest.serializer,             () -> SearchRequest.handler     ,          JSON_SEARCH_RSP     );
     public static Verb JSON_STATISTICS_RSP    = new Verb("JSON_STATISTICS_RSP",    119, P2, rangeTimeout,    REQUEST_RESPONSE,  () -> StatisticsAnswer.serializer,          () -> ResponseVerbHandler.instance                             );

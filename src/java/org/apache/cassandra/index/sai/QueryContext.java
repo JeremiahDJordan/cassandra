@@ -358,7 +358,7 @@ public class QueryContext
 
         if (command != null && !DISABLE_TIMEOUT && command.isAborted())
         {
-            queryTimedOut = true;
+            queryTimedOut = !command.isStopped();
             throw new AbortedOperationException();
         }
     }

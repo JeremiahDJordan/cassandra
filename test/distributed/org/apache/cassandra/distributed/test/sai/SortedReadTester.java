@@ -23,6 +23,9 @@ import java.util.List;
 import java.util.Queue;
 import java.util.TreeSet;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.TimeUnit;
+
+import com.google.common.util.concurrent.Uninterruptibles;
 
 import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.cql3.QueryProcessor;
@@ -66,6 +69,8 @@ public abstract class SortedReadTester extends TestBaseImpl
     private static final String INJECTED = "Injected failure";
     /** Of this node. */
     private static final Queue<Integer> requestedHits = new ConcurrentLinkedQueue<>();
+    /** Of another node in milliseconds, as this one has counted them. */
+    private static final Queue<Long> latencies = new ConcurrentLinkedQueue<>();
     private static int tables;
 
     String table;
@@ -134,6 +139,32 @@ public abstract class SortedReadTester extends TestBaseImpl
             MessagingService.instance().inboundSink.clear();
             return new ArrayList<>(requestedHits);
         });
+    }
+
+    static void delaySortedReads(Cluster cluster, int node, int millis)
+    {
+        cluster.get(node).runOnInstance(() -> MessagingService.instance().inboundSink.add(message -> {
+            if (message.verb() == Verb.SORTED_READ_REQ)
+                Uninterruptibles.sleepUninterruptibly(millis, TimeUnit.MILLISECONDS);
+            return true;
+        }));
+    }
+
+    static void recordLatencies(Cluster cluster, int coordinator, int node)
+    {
+        String address = cluster.get(node).broadcastAddress().getAddress().getHostAddress();
+        cluster.get(coordinator).runOnInstance(() -> {
+            latencies.clear();
+            MessagingService.instance().latencySubscribers.subscribe((replica, latency, unit) -> {
+                if (replica.getHostAddress(false).equals(address))
+                    latencies.add(unit.toMillis(latency));
+            });
+        });
+    }
+
+    static List<Long> latencies(Cluster cluster, int coordinator)
+    {
+        return cluster.get(coordinator).callOnInstance(() -> new ArrayList<>(latencies));
     }
 
     static List<Integer> keys(Cluster cluster, int coordinator, String query, ConsistencyLevel consistency, int pageSize)
