@@ -24,6 +24,7 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import javax.annotation.Nullable;
 
 import com.google.common.base.MoreObjects;
 import com.google.common.base.Objects;
@@ -39,11 +40,16 @@ import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.index.sai.disk.EmptyIndex;
 import org.apache.cassandra.index.sai.disk.PrimaryKeyMapIterator;
 import org.apache.cassandra.index.sai.disk.SearchableIndex;
+import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
 import org.apache.cassandra.index.sai.disk.format.IndexComponents;
 import org.apache.cassandra.index.sai.disk.format.IndexFeatureSet;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.v1.Segment;
+import org.apache.cassandra.index.sai.disk.v1.V1SearchableIndex;
+import org.apache.cassandra.index.sai.disk.v10.V10PresentRows;
+import org.apache.cassandra.index.sai.disk.v10.dict.V10SegmentMeta;
 import org.apache.cassandra.index.sai.iterators.KeyRangeAntiJoinIterator;
+import org.apache.cassandra.index.sai.iterators.KeyRangeIntersectionIterator;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
 import org.apache.cassandra.index.sai.plan.Expression;
 import org.apache.cassandra.index.sai.plan.Orderer;
@@ -170,9 +176,19 @@ public class SSTableIndex implements Comparable<SSTableIndex>
         queryContext.addSstablesHit(1);
         assert !isReleased();
 
-        try (KeyRangeIterator keyIterator = search(predicate, keyRange, queryContext, false))
+        try
         {
-            return keyIterator.getMaxKeys();
+            if (!predicate.getOp().isNullPredicate()
+                && predicate.getOp() != Expression.Op.NOT_MATCH
+                && !predicate.getOp().isNonEquality())
+            {
+                return searchableIndex.getMatchingRowsCount(predicate, keyRange, queryContext);
+            }
+
+            try (KeyRangeIterator keyIterator = search(predicate, keyRange, queryContext, false))
+            {
+                return keyIterator.getMaxKeys();
+            }
         }
         catch (Throwable e)
         {
@@ -268,7 +284,8 @@ public class SSTableIndex implements Comparable<SSTableIndex>
             || TypeUtil.supportsRounding(expression.validator)
             || !this.getVersion().onDiskFormat().indexFeatureSet().isRowAware()
             || expression.hasUnindexedEmptyValue()
-            || !IndexContext.canSubtractMatches(expression))
+            || !IndexContext.canSubtractMatches(expression)
+            || hasTruncatedTerms())
         {
             return allKeys;
         }
@@ -298,12 +315,114 @@ public class SSTableIndex implements Comparable<SSTableIndex>
                                    boolean defer,
                                    boolean subtractMatches) throws IOException
     {
+        if (expression.getOp().isNullPredicate())
+        {
+            boolean present = expression.getOp() == Expression.Op.IS_NOT_NULL;
+            if (getVersion() != Version.JA || indexContext.isVector() || !(searchableIndex instanceof V1SearchableIndex)
+                || (!present && (!subtractMatches || sstable.mayHaveTombstones())))
+                return allSSTableKeys(keyRange);
+
+            V10PresentRows rows = ((V1SearchableIndex) searchableIndex).presentRows(present, context);
+            return rows == null ? allSSTableKeys(keyRange) : keysWithPresence(keyRange, rows);
+        }
+        if (expression.getOp() == Expression.Op.NOT_MATCH)
+        {
+            KeyRangeIterator candidates = allSSTableKeys(keyRange);
+            if (!subtractMatches)
+                return candidates;
+
+            try
+            {
+                return subtractMatches(candidates, expression, keyRange, context, defer);
+            }
+            catch (Throwable t)
+            {
+                FileUtils.closeQuietly(candidates);
+                throw t;
+            }
+        }
         if (expression.getOp().isNonEquality())
         {
             return getNonEqIterator(expression, keyRange, context, defer, subtractMatches);
         }
 
         return searchableIndex.search(expression, keyRange, context, defer);
+    }
+
+    /**
+     * @return whether any segment of this index contains prefix-truncated literal terms
+     */
+    public boolean hasTruncatedTerms()
+    {
+        if (!getVersion().onOrAfter(Version.JA) || indexContext.isVector() || !(searchableIndex instanceof V1SearchableIndex))
+            return false;
+        List<Segment> segments = getSegments();
+        for (int i = 0; i < segments.size(); i++)
+        {
+            if (V10SegmentMeta.hasTruncatedTerms(segments.get(i).metadata.componentMetadatas.getOptional(IndexComponentType.TERMS_DATA)))
+                return true;
+        }
+        return false;
+    }
+
+    /**
+     * @return the rows with a value for the column, or {@code null} if they aren't known
+     */
+    @Nullable
+    public V10PresentRows presentRows(QueryContext context)
+    {
+        return getVersion() == Version.JA && !indexContext.isVector() && searchableIndex instanceof V1SearchableIndex
+               ? ((V1SearchableIndex) searchableIndex).presentRows(true, true, context)
+               : null;
+    }
+
+    private KeyRangeIterator keysWithPresence(AbstractBounds<PartitionPosition> keyRange, V10PresentRows rows) throws IOException
+    {
+        try
+        {
+            return PrimaryKeyMapIterator.create(sstableContext, keyRange, false, rows);
+        }
+        catch (Throwable t)
+        {
+            FileUtils.closeQuietly(rows);
+            throw t;
+        }
+    }
+
+    /** Only subtract from candidates whose indexed value cannot have been overwritten in another source. */
+    public KeyRangeIterator subtractMatches(KeyRangeIterator candidates, Expression expression,
+                                             AbstractBounds<PartitionPosition> keyRange, QueryContext context,
+                                             boolean defer) throws IOException
+    {
+        if (!indexFeatureSet().isRowAware() || !indexContext.getDefinition().isRegular())
+            return candidates;
+
+        if (expression.getOp() == Expression.Op.IS_NULL)
+        {
+            if (getVersion() != Version.JA || indexContext.isVector() || !(searchableIndex instanceof V1SearchableIndex)
+                || sstable.mayHaveTombstones())
+                return candidates;
+            V10PresentRows rows = ((V1SearchableIndex) searchableIndex).presentRows(true, context);
+            return rows == null ? candidates : KeyRangeAntiJoinIterator.create(candidates, keysWithPresence(keyRange, rows));
+        }
+
+        assert expression.getOp() == Expression.Op.NOT_MATCH;
+        // An expired or deleted term can still have a posting, and prefix-truncated terms can produce false positives.
+        if (!expression.canSubtractMatches() || sstable.mayHaveTombstones() || expression.hasUnindexedEmptyValue() || hasTruncatedTerms())
+            return candidates;
+
+        KeyRangeIntersectionIterator.Builder matches = KeyRangeIntersectionIterator.builder().withTimeoutChecks(context);
+        try
+        {
+            for (Expression match : expression.negatedMatches())
+                matches.add(searchableIndex.search(match, keyRange, context, defer));
+            return KeyRangeAntiJoinIterator.create(candidates, matches.build());
+        }
+        catch (Throwable t)
+        {
+            FileUtils.closeQuietly(matches.ranges());
+            throw t;
+        }
     }
 
     public List<CloseableIterator<PrimaryKeyWithSortKey>> orderBy(Orderer orderer,

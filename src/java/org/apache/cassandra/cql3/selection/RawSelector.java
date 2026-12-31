@@ -19,9 +19,11 @@
 package org.apache.cassandra.cql3.selection;
 
 import java.util.List;
+import javax.annotation.Nullable;
 
 import com.google.common.collect.Lists;
 
+import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.cql3.ColumnIdentifier;
 
@@ -41,16 +43,17 @@ public class RawSelector
      * Converts the specified list of <code>RawSelector</code>s into a list of <code>Selectable</code>s.
      *
      * @param raws the <code>RawSelector</code>s to converts.
+     * @param scoreColumn the synthetic column that {@code score()} selects, or {@code null} if the rows have no score
      * @return a list of <code>Selectable</code>s
      */
-    public static List<Selectable> toSelectables(List<RawSelector> raws, final TableMetadata table)
+    public static List<Selectable> toSelectables(List<RawSelector> raws, final TableMetadata table, @Nullable ColumnMetadata scoreColumn)
     {
-        return Lists.transform(raws, raw -> raw.prepare(table));
+        return Lists.transform(raws, raw -> raw.prepare(table, scoreColumn));
     }
 
-    private Selectable prepare(TableMetadata table)
+    private Selectable prepare(TableMetadata table, @Nullable ColumnMetadata scoreColumn)
     {
-        Selectable s = selectable.prepare(table);
+        Selectable s = selectable.prepare(table, scoreColumn);
         return alias != null ? new AliasedSelectable(s, alias) : s;
     }
 }

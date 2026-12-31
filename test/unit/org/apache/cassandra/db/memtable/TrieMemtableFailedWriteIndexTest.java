@@ -24,6 +24,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import com.google.common.collect.ImmutableList;
 import org.junit.After;
+import org.junit.BeforeClass;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 
@@ -96,9 +97,11 @@ import static org.junit.Assert.fail;
 })
 public class TrieMemtableFailedWriteIndexTest extends CQLTester
 {
-    static
+    @BeforeClass
+    public static void setUpClass()
     {
         SAI_VECTOR_DEFERRED_GRAPH_INSERT_ENABLED.setBoolean(true);
+        CQLTester.setUpClass();
     }
 
     /// The memtables that apply updates atomically, which must not deliver the index events of a failed write.

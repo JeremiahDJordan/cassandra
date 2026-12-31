@@ -16,17 +16,24 @@
 
 package org.apache.cassandra.distributed.test.sai;
 
+import java.util.concurrent.atomic.AtomicReference;
+
 import org.junit.Test;
 
 import net.bytebuddy.ByteBuddy;
 import net.bytebuddy.dynamic.loading.ClassLoadingStrategy;
 import net.bytebuddy.implementation.MethodDelegation;
 import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.distributed.Cluster;
 import org.apache.cassandra.distributed.api.ConsistencyLevel;
 import org.apache.cassandra.distributed.api.ICoordinator;
+import org.apache.cassandra.distributed.api.IMessage;
+import org.apache.cassandra.distributed.impl.Instance;
 import org.apache.cassandra.distributed.test.TestBaseImpl;
 import org.apache.cassandra.net.MessagingService;
+import org.apache.cassandra.net.Verb;
+import org.apache.cassandra.serializers.BooleanSerializer;
 import org.assertj.core.api.Assertions;
 
 import static net.bytebuddy.matcher.ElementMatchers.named;
@@ -56,6 +63,39 @@ public class ANNOptionsDistributedTest extends TestBaseImpl
         {
             // null indicates that the query should succeed
             testSelectWithAnnOptions(cluster, null);
+        }
+    }
+
+    @Test
+    public void testBoundANNOptionsOnReplica() throws Throwable
+    {
+        CassandraRelevantProperties.DS_CURRENT_MESSAGING_VERSION.setInt(MessagingService.VERSION_DS_11);
+
+        // With RF 1 the coordinator must read part of the range from the other node.
+        try (Cluster cluster = init(Cluster.build(NUM_REPLICAS)
+                                           .withConfig(config -> config.with(GOSSIP).with(NETWORK))
+                                           .start(), 1))
+        {
+            cluster.schemaChange(withKeyspace("CREATE TABLE %s.t (k int PRIMARY KEY, n int, v vector<float, 2>)"));
+            cluster.schemaChange(withKeyspace("CREATE CUSTOM INDEX ON %s.t(n) USING 'StorageAttachedIndex'"));
+            cluster.schemaChange(withKeyspace("CREATE CUSTOM INDEX ON %s.t(v) USING 'StorageAttachedIndex'"));
+            SAIUtil.waitForIndexQueryableOnAllNodes(cluster, KEYSPACE);
+
+            AtomicReference<IMessage> received = new AtomicReference<>();
+            cluster.filters().inbound().from(1).to(2).verbs(Verb.RANGE_REQ.id, Verb.MULTI_RANGE_REQ.id).messagesMatching((from, to, message) -> {
+                received.set(message);
+                return false;
+            }).drop();
+
+            String query = withKeyspace("SELECT * FROM %s.t WHERE n = ? ORDER BY v ANN OF [1, 1] LIMIT ? WITH ann_options = {'rerank_k': ?, 'use_pruning': ?}");
+            cluster.coordinator(1).execute(query, ConsistencyLevel.ONE, 1, 10, 20, BooleanSerializer.FALSE);
+            IMessage message = received.get();
+            Assertions.assertThat(message).isNotNull();
+            String options = cluster.get(2).callOnInstance(() -> {
+                ReadCommand command = (ReadCommand) Instance.deserializeMessage(message).payload;
+                return command.rowFilter().annOptions().toCQLString();
+            });
+            Assertions.assertThat(options).isEqualTo("{'rerank_k': 20, 'use_pruning': false}");
         }
     }
 

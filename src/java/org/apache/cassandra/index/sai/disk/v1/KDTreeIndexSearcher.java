@@ -19,6 +19,7 @@ package org.apache.cassandra.index.sai.disk.v1;
 
 import java.io.IOException;
 import java.lang.invoke.MethodHandles;
+import javax.annotation.Nullable;
 
 import com.google.common.base.MoreObjects;
 import org.slf4j.Logger;
@@ -46,8 +47,12 @@ import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.utils.AbstractGuavaIterator;
 import org.apache.cassandra.utils.CloseableIterator;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
+import org.apache.cassandra.utils.bytecomparable.ByteSourceInverse;
 
+import static org.apache.cassandra.index.sai.disk.v1.kdtree.BKDQueries.atLeast;
+import static org.apache.cassandra.index.sai.disk.v1.kdtree.BKDQueries.atMost;
 import static org.apache.cassandra.index.sai.disk.v1.kdtree.BKDQueries.bkdQueryFrom;
+import static org.apache.cassandra.index.sai.disk.v1.kdtree.BKDQueries.exactTerm;
 
 /**
  * Executes {@link Expression}s against the kd-tree for an individual index segment.
@@ -119,9 +124,37 @@ public class KDTreeIndexSearcher extends IndexSearcher
         var query = slice != null && slice.getOp().isEqualityOrRange()
                     ? bkdQueryFrom(slice, bkdReader.getNumDimensions(), bkdReader.getBytesPerDimension())
                     : null;
+        if (orderer.paged)
+            return toMetaSortedIterator(orderPage(orderer, query), queryContext);
         var direction = orderer.isAscending() ? BKDReader.Direction.FORWARD : BKDReader.Direction.BACKWARD;
         var iter = new RowIdIterator(bkdReader.iteratorState(direction, query));
         return toMetaSortedIterator(iter, queryContext);
+    }
+
+    private CloseableIterator<RowIdWithByteComparable> orderPage(Orderer orderer, @Nullable BKDReader.IntersectVisitor query) throws IOException
+    {
+        byte[] resumeTerm = orderer.resumeTerm;
+        int resumeRow = resumeRow(orderer);
+        if (orderer.isAscending())
+            return new RowIdIterator(bkdReader.forwardIterator(resumeTerm == null ? query : atLeast(query, resumeTerm), resumeTerm, resumeRow));
+
+        BKDReader.IntersectVisitor range = resumeTerm == null ? query : atMost(query, resumeTerm, false);
+        return new DescendingRowsIterator(orderer, resumeRow)
+        {
+            @Override
+            protected CloseableIterator<RowIdWithByteComparable> scanBelow(@Nullable ByteComparable term) throws IOException
+            {
+                BKDReader.IntersectVisitor below = term == null ? range : atMost(range, ByteSourceInverse.readBytes(TypeUtil.termBytes(term)), true);
+                return new RowIdIterator(bkdReader.iteratorState(BKDReader.Direction.BACKWARD, below));
+            }
+
+            @Override
+            protected CloseableIterator<RowIdWithByteComparable> rowsOf(ByteComparable term, int firstRow) throws IOException
+            {
+                byte[] bytes = ByteSourceInverse.readBytes(TypeUtil.termBytes(term));
+                return new RowIdIterator(bkdReader.forwardIterator(exactTerm(bytes), bytes, firstRow));
+            }
+        };
     }
 
     /**

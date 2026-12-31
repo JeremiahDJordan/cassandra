@@ -28,6 +28,7 @@ import org.apache.cassandra.db.filter.ANNOptions;
 import org.apache.cassandra.db.filter.IndexHints;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.guardrails.Guardrails;
+import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.IndexRegistry;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.ClientState;
@@ -148,20 +149,8 @@ final class PartitionKeySingleRestrictionSet extends RestrictionSetWrapper imple
         if (isEmpty())
             return false;
 
-        // slice or has unrestricted key component
-        return hasUnrestrictedPartitionKeyComponents(table) || hasSlice() || hasContains() || hasLike();
-    }
-
-    // LIKE doesn't select partition keys: like a slice, it's either served by an index or filtered
-    private boolean hasLike()
-    {
-        List<SingleRestriction> restrictions = restrictions();
-        for (int i = 0; i < restrictions.size(); i++)
-        {
-            if (restrictions.get(i).isLIKE())
-                return true;
-        }
-        return false;
+        // Only = and IN on every component identify the partitions to read.
+        return hasUnrestrictedPartitionKeyComponents(table) || !hasOnlyEqualityRestrictions();
     }
 
     @Override
@@ -209,7 +198,11 @@ final class PartitionKeySingleRestrictionSet extends RestrictionSetWrapper imple
                 if (restriction.isOnToken())
                     return buildWithTokens(restrictionSet, i, indexRegistry);
 
-                restrictionSet.addRestriction((SingleRestriction) restriction, isDisjunction);
+                SingleRestriction columnRestriction = (SingleRestriction) restriction;
+                if (!restrictionSet.isEmpty() && (columnRestriction.isMultiColumn() || restrictionSet.lastRestriction().isMultiColumn()))
+                    throw new InvalidRequestException("An IN on the whole partition key cannot be combined with another restriction on its components");
+
+                restrictionSet.addRestriction(columnRestriction, isDisjunction);
             }
 
             return buildPartitionKeyRestrictions(restrictionSet);

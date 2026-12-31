@@ -78,7 +78,7 @@ public class SelectorSerializationTest extends CQLTester
         // Test MapSelector serialization
         Pair<Selectable.Raw, Selectable.Raw> pair = Pair.create(RawIdentifier.forUnquoted("v"),
                                                                 RawIdentifier.forUnquoted("c1"));
-        checkSerialization(new Selectable.WithMapOrUdt(table, asList(pair)), table, MapType.getInstance(Int32Type.instance, Int32Type.instance, false));
+        checkSerialization(new Selectable.WithMapOrUdt(table, asList(pair), null), table, MapType.getInstance(Int32Type.instance, Int32Type.instance, false));
 
         // Test TupleSelector serialization
         checkSerialization(new Selectable.BetweenParenthesesOrWithTuple(asList(table.getColumn(new ColumnIdentifier("c2", false)),
@@ -101,10 +101,10 @@ public class SelectorSerializationTest extends CQLTester
                                                                  Pair.create(RawIdentifier.forUnquoted("f2"),
                                                                              RawIdentifier.forUnquoted("pk")));
 
-        checkSerialization(new Selectable.WithMapOrUdt(table, list), table, type);
+        checkSerialization(new Selectable.WithMapOrUdt(table, list, null), table, type);
 
         // Test FieldSelector serialization
-        checkSerialization(new Selectable.WithFieldSelection(new Selectable.WithTypeHint(typeName, type, new Selectable.WithMapOrUdt(table, list)), FieldIdentifier.forUnquoted("f1")), table, type);
+        checkSerialization(new Selectable.WithFieldSelection(new Selectable.WithTypeHint(typeName, type, new Selectable.WithMapOrUdt(table, list, null)), FieldIdentifier.forUnquoted("f1")), table, type);
 
         // Test AggregateFunctionSelector serialization
         Function max = AggregateFcts.makeMaxFunction(Int32Type.instance);

@@ -143,6 +143,7 @@ public class GuardrailsOptions implements GuardrailsConfig
         enforceDefault("in_select_cartesian_product_fail_threshold", (IntConsumer) (v -> config.in_select_cartesian_product_fail_threshold = v), NO_LIMIT, 25, 25);
         enforceDefault("partition_keys_in_select_fail_threshold", (IntConsumer) (v -> config.partition_keys_in_select_fail_threshold = v), NO_LIMIT, 20, 20);
 
+
         enforceDefault("tombstone_warn_threshold", (IntConsumer) (v -> config.tombstone_warn_threshold = v), 1000, 1000, 1000);
         enforceDefault("tombstone_failure_threshold", (IntConsumer) (v -> config.tombstone_failure_threshold = v), 100000, 100000, 100000);
 

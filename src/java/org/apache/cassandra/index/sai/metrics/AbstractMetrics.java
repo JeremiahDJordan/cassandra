@@ -40,7 +40,7 @@ public abstract class AbstractMetrics
         this(keyspace, table, null, scope);
     }
 
-    AbstractMetrics(String keyspace, String table, String index, String scope)
+    protected AbstractMetrics(String keyspace, String table, String index, String scope)
     {
         assert keyspace != null && table != null : "SAI metrics must include table metadata";
         this.keyspace = keyspace;

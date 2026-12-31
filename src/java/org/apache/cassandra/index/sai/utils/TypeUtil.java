@@ -89,8 +89,8 @@ public class TypeUtil
 
     public static final int DEFAULT_FIXED_LENGTH = 16;
     /**
-     * Byte comparable version currently used for all SAI files and structures, with the exception of terms data in
-     * the early AA on-disk format.
+     * Default byte-comparable version used by SAI formats BA through GA. Format AA terms use the SSTable's
+     * byte-comparable version, and format JA and Apache formats use {@link ByteComparable.Version#OSS50}.
      */
     public static final ByteComparable.Version BYTE_COMPARABLE_VERSION = ByteComparable.Version.OSS41;
 
@@ -236,6 +236,9 @@ public class TypeUtil
     {
         if (isIndexedUnreversed(type))
             return ByteBuffer.wrap(ByteSourceInverse.readBytes(bytes));
+        // Top-level bigint terms use fixed 8-byte encoding in every version, matching asComparableBytes.
+        if (type.unwrap() instanceof LongType)
+            version = BYTE_COMPARABLE_VERSION;
 
         return type.fromComparableBytes(ByteSource.peekable(bytes), version);
     }
@@ -264,8 +267,8 @@ public class TypeUtil
 
     /**
      * The bytes of an index term. A term read from an index is preencoded in the version of its component, which for
-     * {@link Version#AA} on sstables of a later byte-comparable version isn't {@link #BYTE_COMPARABLE_VERSION}, but
-     * its bytes are those of that version.
+     * {@link Version#JA}, Apache formats, or {@link Version#AA} on sstables of a later byte-comparable version isn't
+     * {@link #BYTE_COMPARABLE_VERSION}, so its bytes are read with its preencoded version.
      */
     public static ByteSource termBytes(ByteComparable term)
     {
@@ -428,12 +431,12 @@ public class TypeUtil
         type = baseType(type);
         try
         {
-            ByteSource bytes = type.asComparableBytes(ByteBufferAccessor.instance, value, BYTE_COMPARABLE_VERSION);
+            ByteSource bytes = type.asComparableBytes(ByteBufferAccessor.instance, value, ByteComparable.Version.OSS50);
             if (bytes == null)
                 return value;
             ByteBuffer canonical = type.fromComparableBytes(ByteBufferAccessor.instance,
                                                             ByteSource.peekable(bytes),
-                                                            BYTE_COMPARABLE_VERSION);
+                                                            ByteComparable.Version.OSS50);
             if (canonical.equals(value))
                 return value;
             // The byte-comparable form of an empty element (e.g. blobAsDecimal(0x)) is that of a null, which a
@@ -666,9 +669,9 @@ public class TypeUtil
 
     private static boolean useFastByteOperations(AbstractType<?> type, Version version)
     {
-        // BigInteger types, BigDecimal types, frozen types and composite types (map entries) use compareUnsigned to
-        // maintain a consistent order between the in-memory index and the on-disk index. Starting with Version.DB,
-        // composite types are compared using their AbstractType.
+        // BigInteger types, BigDecimal types, geometric types, frozen types and composite types (map entries) use
+        // compareUnsigned to maintain a consistent order between the in-memory index and the on-disk index. Starting
+        // with Version.DB, composite types are compared using their AbstractType.
         return isBigInteger(type)
                || isBigDecimal(type)
                || (!isComposite(type) && isFrozen(type))
@@ -1007,8 +1010,8 @@ public class TypeUtil
 
     /**
      * Returns {@code true} if the values of the type are indexed unreversed even as a DESC clustering column: inet,
-     * varint and decimal, whose index encodings are compared as unsigned bytes and written to the balanced tree without
-     * the reversal (see {@link #toComparableBytes}), so queries must treat the type as non-reversed. A DESC
+     * varint, decimal and geometric types, whose index encodings are compared as unsigned bytes and written to the
+     * balanced tree without the reversal (see {@link #toComparableBytes}), so queries must treat the type as non-reversed. A DESC
      * {@link LongType} column is indexed reversed.
      */
     public static boolean isIndexedUnreversed(AbstractType<?> type)
@@ -1071,8 +1074,8 @@ public class TypeUtil
 
     /**
      * @return {@code true} if the given value of the given type belongs in the index: a non-null value, which is not
-     * empty unless the type indexes empty values (see {@link #skipsEmptyValue(AbstractType)}). Inserts and updates must
-     * agree on this, so that an update adds and removes exactly the values an insert would index.
+     * empty unless the type indexes empty values (see {@link #skipsEmptyValue(AbstractType)}). Inserts and updates must agree on
+     * this, so that an update adds and removes exactly the values an insert would index.
      */
     public static boolean indexesValue(@Nullable ByteBuffer value, AbstractType<?> type)
     {

@@ -113,6 +113,14 @@ public interface PrimaryKey extends Comparable<PrimaryKey>, Accountable, ByteCom
          * @return a {@link PrimaryKey} contain the partition key and clustering
          */
         PrimaryKey create(DecoratedKey partitionKey, Clustering<?> clustering);
+
+        /**
+         * Returns whether {@code key} uses the same byte-comparable encoding as keys created by this factory.
+         */
+        default boolean hasCompatibleEncoding(PrimaryKey key)
+        {
+            return false;
+        }
     }
 
     /**

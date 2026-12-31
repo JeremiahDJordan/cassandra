@@ -94,7 +94,10 @@ public class QueryEvents
         if (statement instanceof CQLStatement.SingleKeyspaceCqlStatement)
         {
             ClientRequestsMetrics metrics = ClientRequestsMetricsProvider.instance.metrics(((CQLStatement.SingleKeyspaceCqlStatement) statement).keyspace());
-            if (cause instanceof InvalidRequestException)
+            // a node has refused it while it ran
+            if (cause instanceof InvalidRequestException && ((InvalidRequestException) cause).countsAsFailure())
+                metrics.allRequestsMetrics.failures.mark();
+            else if (cause instanceof InvalidRequestException)
                 metrics.allRequestsMetrics.invalid.mark();
             else if (cause instanceof UnavailableException)
                 metrics.allRequestsMetrics.unavailables.mark();

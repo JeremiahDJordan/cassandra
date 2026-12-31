@@ -71,6 +71,11 @@ public class PrimaryKeyWithSource implements PrimaryKey
         return sourceRowIdSpace.equals(primaryKeyMap.rowIdSpace());
     }
 
+    public boolean hasRowIdsOf(Object rowIdSpace)
+    {
+        return sourceRowIdSpace.equals(rowIdSpace);
+    }
+
     @Override
     public PrimaryKey forStaticRow()
     {

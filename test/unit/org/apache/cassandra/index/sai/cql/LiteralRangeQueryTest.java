@@ -29,6 +29,7 @@ import org.junit.Test;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.sai.SAITester;
+import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.metrics.ColumnQueryMetrics;
 
 import static org.apache.cassandra.utils.ByteBufferUtil.EMPTY_BYTE_BUFFER;
@@ -645,8 +646,16 @@ public class LiteralRangeQueryTest extends SAITester.Versioned
         assertEquals(merges, opened.getCount());
 
         assertEquals(100, execute("SELECT pk FROM %s WHERE v >= 'val_00000' LIMIT 100").size());
-        assertEquals(merges + 1, opened.getCount());
-        assertTrue(opened.getSnapshot().getMax() > 0);
+        if (version.onOrAfter(Version.JA))
+        {
+            // Format JA inlines singleton postings inside leaf blocks without opening external posting lists.
+            assertEquals(merges, opened.getCount());
+        }
+        else
+        {
+            assertEquals(merges + 1, opened.getCount());
+            assertTrue(opened.getSnapshot().getMax() > 0);
+        }
     }
 
     private static List<Integer> keys(UntypedResultSet result)

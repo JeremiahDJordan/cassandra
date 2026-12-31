@@ -29,7 +29,13 @@ import org.apache.cassandra.index.sai.utils.PrimaryKey;
  */
 public interface PerSSTableWriter
 {
-    public static final PerSSTableWriter NONE = (key) -> {};
+    public static final PerSSTableWriter NONE = new PerSSTableWriter()
+    {
+        @Override
+        public void nextRow(PrimaryKey primaryKey)
+        {
+        }
+    };
 
     /**
      * Allows implementations to perform any necessary setup for a new partition.
@@ -38,6 +44,12 @@ public interface PerSSTableWriter
      * @param position     The position of the key in the component preferred for reading keys
      */
     default void startPartition(DecoratedKey decoratedKey, long position) throws IOException
+    {}
+
+    /**
+     * Records that the SSTable contains a partition-level deletion or range tombstone.
+     */
+    default void recordCoveringDeletion()
     {}
 
     void nextRow(PrimaryKey primaryKey) throws IOException;

@@ -17,6 +17,8 @@
  */
 package org.apache.cassandra.index.sai;
 
+import javax.annotation.Nullable;
+
 import com.google.common.base.Objects;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
@@ -59,6 +61,15 @@ public class SSTableContext extends SharedCloseableImpl
     private SSTableContext(SSTableContext copy)
     {
         super(copy);
+        this.sstable = copy.sstable;
+        this.perSSTableComponents = copy.perSSTableComponents;
+        this.primaryKeyFactory = copy.primaryKeyFactory;
+        this.primaryKeyMapFactory = copy.primaryKeyMapFactory;
+    }
+
+    private SSTableContext(SSTableContext copy, Ref<?> ref)
+    {
+        super(ref);
         this.sstable = copy.sstable;
         this.perSSTableComponents = copy.perSSTableComponents;
         this.primaryKeyFactory = copy.primaryKeyFactory;
@@ -116,6 +127,13 @@ public class SSTableContext extends SharedCloseableImpl
     public SSTableContext sharedCopy()
     {
         return new SSTableContext(this);
+    }
+
+    @Nullable
+    public SSTableContext trySharedCopy()
+    {
+        Ref<?> copyRef = tryRef();
+        return copyRef == null ? null : new SSTableContext(this, copyRef);
     }
 
     /**

@@ -44,9 +44,11 @@ import org.apache.cassandra.db.memtable.ShardBoundaries;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.dht.AbstractBounds;
+import org.apache.cassandra.index.json.pattern.Words;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.disk.format.Version;
+import org.apache.cassandra.index.sai.disk.v10.V10OnDiskFormat;
 import org.apache.cassandra.index.sai.analyzer.AbstractAnalyzer;
 import org.apache.cassandra.index.sai.disk.vector.AbstractMemtableIndex;
 import org.apache.cassandra.index.sai.iterators.KeyRangeConcatIterator;
@@ -62,6 +64,7 @@ import org.apache.cassandra.index.sai.utils.PrimaryKeyWithByteComparable;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithSortKey;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.io.util.FileUtils;
+import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.sensors.Context;
 import org.apache.cassandra.sensors.RequestSensors;
 import org.apache.cassandra.sensors.RequestTracker;
@@ -87,6 +90,11 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
 
     private final Context sensorContext;
     private final RequestTracker requestTracker;
+
+    // Whether some row had an empty value of a type whose empty values aren't indexed
+    private volatile boolean hasUnindexedValues;
+    // Whether some row had a value without exact order (e.g. empty value or NaN)
+    private volatile boolean hasNonExactOrderValues;
 
     public TrieMemtableIndex(IndexContext indexContext, Memtable memtable, Version version)
     {
@@ -151,6 +159,71 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
     public int shardCount()
     {
         return rangeIndexes.length;
+    }
+
+    /** Whether some rows may have a value that this index holds nothing for, not even a document length. */
+    public boolean hasUnindexedValues()
+    {
+        return hasUnindexedValues;
+    }
+
+    /**
+     * Whether every non-null value written to this index has exact order and no term was skipped
+     * (see {@link V10OnDiskFormat#EXACT_COUNT}).
+     */
+    public boolean hasExactCount()
+    {
+        if (hasUnindexedValues || hasNonExactOrderValues)
+            return false;
+        for (TrieMemoryIndex memoryIndex : rangeIndexes)
+        {
+            if (memoryIndex.hasSkippedTerms() || memoryIndex.hasTruncatedTerms())
+                return false;
+        }
+        return true;
+    }
+
+    public boolean hasTruncatedTerms()
+    {
+        for (TrieMemoryIndex memoryIndex : rangeIndexes)
+        {
+            if (memoryIndex.hasTruncatedTerms())
+                return true;
+        }
+        return false;
+    }
+
+    public boolean hasSkippedTerms()
+    {
+        for (TrieMemoryIndex memoryIndex : rangeIndexes)
+        {
+            if (memoryIndex.hasSkippedTerms())
+                return true;
+        }
+        return false;
+    }
+
+    public boolean hasSkippedRemovals()
+    {
+        for (TrieMemoryIndex memoryIndex : rangeIndexes)
+        {
+            if (memoryIndex.hasSkippedRemovals())
+                return true;
+        }
+        return false;
+    }
+
+    private boolean indexesValue(@Nullable ByteBuffer value)
+    {
+        boolean indexed = TypeUtil.indexesValue(value, validator);
+        if (value != null)
+        {
+            if (!indexed && !hasUnindexedValues)
+                hasUnindexedValues = true;
+            if (!hasNonExactOrderValues && !V10OnDiskFormat.hasExactOrder(validator, value))
+                hasNonExactOrderValues = true;
+        }
+        return indexed;
     }
 
     @Override
@@ -220,7 +293,7 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
     @Override
     public void index(DecoratedKey key, Clustering clustering, ByteBuffer value, Memtable memtable, OpOrder.Group opGroup, @Nullable Row row)
     {
-        if (!TypeUtil.indexesValue(value, validator))
+        if (!indexesValue(value))
             return;
 
         RequestSensors sensors = requestTracker.get();
@@ -267,7 +340,7 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
         // Ignore the values the index doesn't hold, such as the empty values of the types that skip them, but not the
         // empty values of those that index them: an update from or to an empty value changes the index
         boolean indexesOld = TypeUtil.indexesValue(oldValue, validator);
-        boolean indexesNew = TypeUtil.indexesValue(newValue, validator);
+        boolean indexesNew = indexesValue(newValue);
         if (!indexesOld && !indexesNew)
             return;
 
@@ -358,7 +431,7 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
         // result iterator. Therefore, the first shard search is special - we run the search eagerly,
         // but the rest of the iterators are create lazily in the loop below.
         assert rangeIndexes[startShard] != null;
-        KeyRangeIterator firstIterator = rangeIndexes[startShard].search(expression, keyRange);
+        KeyRangeIterator firstIterator = rangeIndexes[startShard].search(queryContext, expression, keyRange);
         // Assume all shards are the same size, but we must not pass 0 because of some checks in KeyRangeIterator
         // that assume 0 means empty iterator and could fail.
         var keyCount = Math.max(1, firstIterator.getMaxKeys());
@@ -373,7 +446,7 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
             var shardRange = boundaries.getBounds(shard);
             var minKey = keyFactory.createTokenOnly(shardRange.left.getToken());
             var maxKey = keyFactory.createTokenOnly(shardRange.right.getToken());
-            builder.add(new KeyRangeLazyIterator(() -> index.search(expression, keyRange), minKey, maxKey, keyCount));
+            builder.add(new KeyRangeLazyIterator(() -> index.search(queryContext, expression, keyRange), minKey, maxKey, keyCount));
         }
 
         return builder.build();
@@ -405,7 +478,6 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
 
         if (orderer.isBM25())
         {
-            // Intersect iterators to find documents containing all terms
             List<ByteBuffer> queryTerms = orderer.getQueryTerms();
             List<KeyRangeIterator> termIterators = new ArrayList<>(queryTerms.size());
             for (ByteBuffer term : queryTerms)
@@ -414,29 +486,42 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
                 KeyRangeIterator iterator = eagerSearch(expr, keyRange);
                 termIterators.add(iterator);
             }
-            KeyRangeIterator intersectedIterator = KeyRangeIntersectionIterator.builder(termIterators)
-                                                                               .withTimeoutChecks(queryContext)
-                                                                               .build();
+            // The cell read checks the timeout and counts distinct terms even for stale postings.
+            KeyRangeIterator candidates = KeyRangeIntersectionIterator.builder(termIterators).withTimeoutChecks(queryContext).build();
             try
             {
                 // the scores hold the keys, not the iterator
-                return List.of(orderByBM25(queryContext, intersectedIterator, orderer));
+                return List.of(orderByBM25(queryContext, candidates, orderer));
             }
             finally
             {
-                FileUtils.closeQuietly(intersectedIterator);
+                FileUtils.closeQuietly(candidates);
             }
         }
         else
         {
-            var iterators = new ArrayList<CloseableIterator<PrimaryKeyWithSortKey>>(endShard - startShard + 1);
+            List<CloseableIterator<PrimaryKeyWithSortKey>> iterators = new ArrayList<>(endShard - startShard + 1);
+            ColumnMetadata column = indexContext.getDefinition();
             for (int shard = startShard; shard <= endShard; ++shard)
             {
                 assert rangeIndexes[shard] != null;
-                iterators.add(rangeIndexes[shard].orderBy(orderer, slice));
+                if (rangeIndexes[shard].hasTruncatedTerms())
+                    iterators.add(rangeIndexes[shard].orderBy(orderer, slice, keyRange, queryContext, limit,
+                                                              pk -> readFullMemtableValue(queryContext, pk, column)));
+                else
+                    iterators.add(rangeIndexes[shard].orderBy(orderer, slice));
             }
             return iterators;
         }
+    }
+
+    @Nullable
+    private ByteBuffer readFullMemtableValue(QueryContext queryContext, PrimaryKey pk, ColumnMetadata column)
+    {
+        if (column.isPrimaryKeyColumn())
+            return indexContext.primaryKeyValue(pk);
+        Cell<?> cell = getCellForKey(queryContext, pk);
+        return cell == null || cell.isTombstone() ? null : cell.buffer();
     }
 
     /**
@@ -472,7 +557,7 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
             case NOT_CONTAINS_KEY:
             case NOT_CONTAINS_VALUE:
                 // The search returns all the rows when it can't subtract the matches of the negated expression
-                if (TypeUtil.supportsRounding(expression.validator) || !IndexContext.canSubtractMatches(expression))
+                if (TypeUtil.supportsRounding(expression.validator) || !IndexContext.canSubtractMatches(expression) || hasTruncatedTerms())
                     return Memtable.estimateRowCount(memtable);
                 else
                     // need to clamp at 0, because row count is imprecise
@@ -547,13 +632,12 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
                 keys,
                 key ->
                 {
-                    Cell<?> cell = getCellForKey(queryContext, key);
-                    if (cell == null)
+                    ByteBuffer sortKey = indexContext.sortKey(getCellForKey(queryContext, key));
+                    if (sortKey == null)
                         return null;
-
                     // We do two kinds of encoding... it'd be great to make this more straight forward, but this is what
                     // we have for now. I leave it to the reader to inspect the two methods to see the nuanced differences.
-                    var encoding = encode(TypeUtil.asIndexBytes(cell.buffer(), validator));
+                    ByteComparable encoding = encode(TypeUtil.asIndexBytes(sortKey, validator));
                     return new PrimaryKeyWithByteComparable(indexContext, memtable, key, encoding);
                 },
                 Runnables.doNothing()
@@ -576,7 +660,7 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
                 {
                     PrimaryKey pk = keys.next();
                     Cell<?> cell = getCellForKey(queryContext, pk);
-                    BM25Utils.DocTF doc = BM25Utils.EagerDocTF.createFromDocument(pk, cell, analyzer, queryTerms);
+                    BM25Utils.DocTF doc = BM25Utils.EagerDocTF.createFromDocument(pk, cell, analyzer, orderer);
                     if (doc != null)
                         return doc;
                 }
@@ -589,7 +673,8 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
                                        orderer.bm25stats,
                                        indexContext,
                                        memtable,
-                                       orderer.bm25stats.hasOldFormatIndex());
+                                       orderer.bm25stats.hasOldFormatIndex(),
+                                       version.onOrAfter(Version.JA));
     }
 
 
@@ -610,6 +695,16 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
         PartitionPosition position = bounds.right;
         return position.isMinimum() ? boundaries.shardCount() - 1
                                     : boundaries.getShardForToken(position.getToken());
+    }
+
+    public void addWordLists(List<Words> out, @Nullable QueryContext queryContext)
+    {
+        for (int i = 0; i < rangeIndexes.length; i++)
+        {
+            Words words = rangeIndexes[i].wordList(queryContext);
+            if (words != null)
+                out.add(words);
+        }
     }
 
     /**

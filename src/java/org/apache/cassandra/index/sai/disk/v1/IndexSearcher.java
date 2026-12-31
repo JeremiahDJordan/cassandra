@@ -22,16 +22,11 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.util.List;
+import javax.annotation.Nullable;
 
 import com.google.common.util.concurrent.Runnables;
 
 import org.apache.cassandra.db.PartitionPosition;
-import org.apache.cassandra.db.RegularAndStaticColumns;
-import org.apache.cassandra.db.Slice;
-import org.apache.cassandra.db.Slices;
-import org.apache.cassandra.db.filter.ColumnFilter;
-import org.apache.cassandra.db.rows.Row;
-import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
@@ -52,7 +47,7 @@ import org.apache.cassandra.index.sai.utils.PrimaryKeyWithSortKey;
 import org.apache.cassandra.index.sai.utils.RowIdWithMeta;
 import org.apache.cassandra.index.sai.utils.SegmentOrdering;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
-import org.apache.cassandra.io.sstable.SSTableReadsListener;
+import org.apache.cassandra.io.sstable.format.CellReader;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.utils.CloseableIterator;
@@ -73,8 +68,6 @@ public abstract class IndexSearcher implements Closeable, SegmentOrdering
     protected final SegmentMetadata metadata;
     protected final IndexContext indexContext;
 
-    protected final ColumnFilter columnFilter;
-
     protected IndexSearcher(PrimaryKeyMap.Factory primaryKeyMapFactory,
                             PerIndexFiles perIndexFiles,
                             SegmentMetadata segmentMetadata,
@@ -84,7 +77,6 @@ public abstract class IndexSearcher implements Closeable, SegmentOrdering
         this.indexFiles = perIndexFiles;
         this.metadata = segmentMetadata;
         this.indexContext = indexContext;
-        columnFilter = ColumnFilter.selection(RegularAndStaticColumns.of(indexContext.getDefinition()));
     }
 
     /**
@@ -104,6 +96,32 @@ public abstract class IndexSearcher implements Closeable, SegmentOrdering
     public abstract KeyRangeIterator search(Expression expression, AbstractBounds<PartitionPosition> keyRange, QueryContext queryContext, boolean defer) throws IOException;
 
     /**
+     * @return {@code true} if {@link #searchSegmentPosting} is supported on this searcher for segment-level union
+     */
+    public boolean supportsPostingSearch()
+    {
+        return false;
+    }
+
+    /**
+     * Searches this segment and returns the matching {@link PostingList}, or {@code null} when unsupported or
+     * when no rows match. Callers must check {@link #supportsPostingSearch()} first.
+     */
+    @Nullable
+    public PostingList searchSegmentPosting(Expression expression, AbstractBounds<PartitionPosition> keyRange, QueryContext queryContext) throws IOException
+    {
+        return null;
+    }
+
+    public long getMatchingRowsCount(Expression expression, AbstractBounds<PartitionPosition> keyRange, QueryContext queryContext) throws IOException
+    {
+        try (KeyRangeIterator iterator = search(expression, keyRange, queryContext, false))
+        {
+            return iterator.getMaxKeys();
+        }
+    }
+
+    /**
      * Order the rows by the given Orderer.  Used for ORDER BY clause when
      * (1) the WHERE predicate is either a partition restriction or a range restriction on the index,
      * (2) there is no WHERE predicate, or
@@ -118,6 +136,20 @@ public abstract class IndexSearcher implements Closeable, SegmentOrdering
      */
     public abstract CloseableIterator<PrimaryKeyWithSortKey> orderBy(Orderer orderer, Expression slice, AbstractBounds<PartitionPosition> keyRange, QueryContext queryContext, int limit) throws IOException;
 
+    /** First segment row to consider for the cursor term. The cursor row itself is excluded after the merge. */
+    protected int resumeRow(Orderer orderer) throws IOException
+    {
+        if (orderer.resumeKey == null || orderer.resumeKey.compareTo(metadata.minKey) <= 0)
+            return 0;
+        if (orderer.resumeKey.compareTo(metadata.maxKey) > 0)
+            return Integer.MAX_VALUE;
+        try (PrimaryKeyMap map = primaryKeyMapFactory.newPerSSTablePrimaryKeyMap())
+        {
+            long row = map.ceiling(orderer.resumeKey);
+            return row < 0 ? Integer.MAX_VALUE : (int) Math.min(Integer.MAX_VALUE, Math.max(0, row - metadata.segmentRowIdOffset));
+        }
+    }
+
     /**
      * Order the rows by the given Orderer.  Used for ORDER BY clause when the WHERE predicates
      * have been applied first, yielding a list of primary keys.  Again, `limit` is a planner hint for ANN to determine
@@ -126,38 +158,26 @@ public abstract class IndexSearcher implements Closeable, SegmentOrdering
     @Override
     public CloseableIterator<PrimaryKeyWithSortKey> orderResultsBy(SSTableReader reader, QueryContext context, List<PrimaryKey> keys, Orderer orderer, int limit) throws IOException
     {
-        return SortingIterator.createCloseable(
-            orderer.getComparator(),
-            keys,
-            key ->
-            {
-                // Each key costs an SSTable read, so check the query timeout before each one.
-                context.checkpoint();
-                var slices = Slices.with(indexContext.comparator(), Slice.make(key.clustering()));
-                // TODO if we end up needing to read the row still, is it better to store offset and use reader.unfilteredAt?
-                try (var iter = reader.rowIterator(key.partitionKey(), slices, columnFilter, false, SSTableReadsListener.NOOP_LISTENER))
+        try (CellReader cells = reader.cellReader(indexContext.getDefinition()))
+        {
+            // This reads the cells of all the keys.
+            return SortingIterator.createCloseable(
+                orderer.getComparator(),
+                keys,
+                key ->
                 {
-                    while (iter.hasNext())
-                    {
-                        Unfiltered unfiltered = iter.next();
-                        // If the sstable has a range tombstone that covers the row (the row was written after the
-                        // range deletion), the slice of the row starts and ends with the markers of that range
-                        // tombstone, so skip anything that is not the row.
-                        if (!unfiltered.isRow())
-                            continue;
-                        var row = (Row) unfiltered;
-                        var cell = row.getCell(indexContext.getDefinition());
-                        if (cell == null)
-                            return null;
-                        // We encode the bytes to make sure they compare correctly.
-                        var byteComparable = encode(cell.buffer());
-                        return new PrimaryKeyWithByteComparable(indexContext, reader.descriptor.id, key, byteComparable);
-                    }
-                }
-                return null;
-            },
-            Runnables.doNothing()
-        );
+                    // Each key costs an SSTable read, so check the query timeout before each one.
+                    context.checkpoint();
+                    ByteBuffer sortKey = indexContext.sortKey(cells.read(key.partitionKey(), key.clustering()));
+                    if (sortKey == null)
+                        return null;
+                    // We encode the bytes to make sure they compare correctly.
+                    ByteComparable byteComparable = encode(sortKey);
+                    return new PrimaryKeyWithByteComparable(indexContext, reader.descriptor.id, key, byteComparable);
+                },
+                Runnables.doNothing()
+            );
+        }
     }
 
     private ByteComparable encode(ByteBuffer input)
@@ -245,7 +265,7 @@ public abstract class IndexSearcher implements Closeable, SegmentOrdering
         }
     }
 
-    protected KeyRangeIterator toPrimaryKeyIterator(PostingList postingList, QueryContext queryContext) throws IOException
+    public KeyRangeIterator toPrimaryKeyIterator(PostingList postingList, QueryContext queryContext) throws IOException
     {
         if (postingList == null || postingList.size() == 0)
         {
