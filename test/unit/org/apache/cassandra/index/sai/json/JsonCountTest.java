@@ -808,6 +808,55 @@ public class JsonCountTest extends JsonSAITester
     }
 
     /**
+     * Counts from index lists agree with documents for text, wildcard and source paths through arrays of objects.
+     */
+    @Test
+    public void testCountsInArraysOfObjects()
+    {
+        createWithOptions("{'text_paths': 'reviews.text, orders.items.note, attrs.*, all', " +
+                          "'sources.all': 'reviews.text, orders.items.*', " +
+                          "'phrase_paths': 'reviews.text, orders.items.note, attrs.*, all'}");
+        write("a", 10, "{\"reviews\": [{\"text\": \"red shoes\"}, {\"text\": \"blue\"}], \"orders\": [{\"items\": [{\"note\": \"fast ship\"}]}], \"attrs\": [{\"k\": \"red\"}, {\"k\": \"blue\"}]}");
+        write("b", 10, "{\"reviews\": [null, \"red\", [{\"text\": \"red\"}], {\"text\": \"red\"}, {\"text\": \"shoes\"}], \"orders\": [{\"items\": [{\"note\": \"fast\"}]}, {\"items\": [{\"note\": \"ship\"}]}]}");
+        write("c", 10, "{\"reviews\": [], \"attrs\": [{\"k\": \"red shoes\"}]}");
+        write("d", 10, "{\"reviews\": [{\"text\": \"green\"}]}");
+
+        for (int pass = 0; pass < 2; pass++)
+        {
+            assertCount("{\"reviews.text\": {\"$match\": \"red\"}}", 2, 0);
+            assertCount("{\"reviews.text\": {\"$match\": {\"query\": \"red shoes\", \"matchCriteria\": \"all\"}}}", 2, 0);
+            assertCount("{\"reviews.text\": {\"$match\": {\"query\": \"re\", \"prefix\": true}}}", 2, 0);
+            assertCount("{\"reviews.text\": {\"$phrase\": \"red shoes\"}}", 1, 0);
+            assertCount("{\"reviews.text\": {\"$phrase\": \"shoes blue\"}}", 0, 0);
+            assertCount("{\"$not\": {\"reviews.text\": {\"$match\": \"red\"}}}", 2, 0);
+            assertCount("{\"orders.items.note\": {\"$match\": \"fast ship\"}}", 2, 0);
+            assertCount("{\"orders.items.note\": {\"$phrase\": \"fast ship\"}}", 1, 0);
+            assertCount("{\"attrs.k\": {\"$match\": \"red\"}}", 2, 0);
+            assertCount("{\"attrs.k\": {\"$match\": \"red blue\"}}", 1, 0);
+            assertCount("{\"attrs.k\": {\"$phrase\": \"red shoes\"}}", 1, 0);
+            assertCount("{\"attrs.k\": {\"$phrase\": \"red blue\"}}", 0, 0);
+            assertCount("{\"all\": {\"$match\": \"red fast\"}}", 2, 0);
+            assertCount("{\"all\": {\"$phrase\": \"fast ship\"}}", 1, 0);
+            if (pass == 0)
+                flush();
+        }
+
+        // update in a second sstable and delete
+        write("b", 20, "{\"reviews\": [{\"text\": \"red shoes\"}]}");
+        RowUpdateBuilder.deleteRow(currentTableMetadata(), 20, "d").applyUnsafe();
+        for (int pass = 0; pass < 3; pass++)
+        {
+            assertCount("{\"reviews.text\": {\"$phrase\": \"red shoes\"}}", 2, 0);
+            assertCount("{\"reviews.text\": {\"$match\": \"green\"}}", 0, 0);
+            assertCount("{\"$not\": {\"reviews.text\": {\"$match\": \"red\"}}}", 1, 0);
+            if (pass == 0)
+                flush();
+            else if (pass == 1)
+                compact();
+        }
+    }
+
+    /**
      * A row can match with columns that are in several segments, and be in several lists.
      */
     @Test

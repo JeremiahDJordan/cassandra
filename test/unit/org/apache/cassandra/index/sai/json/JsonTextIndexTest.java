@@ -1213,6 +1213,100 @@ public class JsonTextIndexTest extends JsonTextIndexTester
         });
     }
 
+    /**
+     * Text paths, wildcard paths and collecting paths traverse arrays of objects at any depth without crossing element boundaries for phrases.
+     */
+    @Test
+    public void testArraysOfObjects() throws Throwable
+    {
+        createTableWithIndex("{'text_paths': 'reviews.text, orders.items.note, attrs.*, attrs.own, all', " +
+                             "'index_analyzer.attrs.own': 'whitespace', " +
+                             "'sources.all': 'reviews.text, orders.items.*', " +
+                             "'phrase_paths': 'reviews.text, orders.items.note, attrs.*, attrs.own, all'}");
+        createRows(Map.of("one", "{\"reviews\": [{\"text\": \"nice red\"}], \"attrs\": [{\"k\": \"red\", \"own\": \"Running\"}], \"n\": 1}",
+                          "many", "{\"reviews\": [null, \"plain\", 7, [{\"text\": \"hidden\"}], {\"text\": \"nice\"}, {\"text\": [\"soft\", \"blue\"]}], " +
+                                  "\"orders\": [{\"items\": [{\"note\": \"fast ship\"}, {\"note\": \"box\"}]}], " +
+                                  "\"attrs\": [{\"k\": \"red\", \"own\": \"Fast\"}, {\"k\": \"blue shoe\", \"own\": \"Light\"}], \"n\": 2}",
+                          "long", "{\"reviews\": [{\"text\": \"nice extra words\"}, {\"text\": \"more words here\"}], " +
+                                  "\"orders\": [{\"items\": [{\"note\": \"fast\"}]}, {\"items\": [{\"note\": \"ship\"}]}], \"n\": 3}",
+                          "empty", "{\"reviews\": [], \"orders\": [{\"items\": []}], \"attrs\": [null, \"str\", [{\"k\": \"red\"}]], \"n\": 4}",
+                          "none", "{\"reviews\": [null, {\"other\": \"nice\"}], \"n\": 5}",
+                          "gone", "{\"reviews\": [{\"text\": \"nice gone\"}], \"n\": 6}"));
+
+        assertArraysOfObjectsInitial();
+        flush();
+        assertArraysOfObjectsInitial();
+
+        // replace a document in a second sstable and delete another
+        execute("INSERT INTO %s (id, doc) VALUES ('one', '{\"reviews\": [{\"text\": \"updated green\"}], \"attrs\": [{\"k\": \"green\"}], \"n\": 1}')");
+        execute("DELETE FROM %s WHERE id = 'gone'");
+        runThenFlushThenCompact(() -> {
+            assertFound("reviews.text", "{\"$match\": \"updated\"}", "one");
+            assertFound("reviews.text", "{\"$match\": \"gone\"}");
+            assertFound("reviews.text", "{\"$match\": \"nice\"}", "many", "long");
+            assertFound("reviews.text", "{\"$match\": {\"query\": \"nice soft\", \"matchCriteria\": \"all\"}}", "many");
+            assertFound("reviews.text", "{\"$match\": {\"query\": \"nice updated\", \"matchCriteria\": \"any\"}}", "one", "many", "long");
+            assertFound("reviews.text", "{\"$match\": {\"query\": \"upd\", \"prefix\": true}}", "one");
+            assertFound("reviews.text", "{\"$phrase\": \"updated green\"}", "one");
+            assertFound("reviews.text", "{\"$phrase\": \"nice soft\"}");
+            assertThat(ids("{\"filter\": {\"$not\": {\"reviews.text\": {\"$match\": \"nice\"}}}}", 0))
+            .containsExactlyInAnyOrder("one", "empty", "none");
+            assertThat(ids("{\"sort\": {\"$search\": {\"query\": \"nice\", \"path\": \"reviews.text\"}}}", 10))
+            .containsExactly("many", "long");
+            assertFound("attrs.k", "{\"$match\": \"green\"}", "one");
+            assertFound("attrs.k", "{\"$match\": \"red blue\"}", "many");
+            assertFound("all", "{\"$match\": \"updated\"}", "one");
+            assertFound("all", "{\"$match\": \"nice box\"}", "many");
+            assertFound("all", "{\"$phrase\": \"fast ship\"}", "many");
+        });
+    }
+
+    private void assertArraysOfObjectsInitial()
+    {
+        assertFound("reviews.text", "{\"$match\": \"nice\"}", "one", "many", "long", "gone");
+        assertFound("reviews.text", "{\"$match\": {\"query\": \"nice blue\", \"matchCriteria\": \"all\"}}", "many");
+        assertFound("reviews.text", "{\"$match\": {\"query\": \"red blue\", \"matchCriteria\": \"any\"}}", "one", "many");
+        assertFound("reviews.text", "{\"$match\": {\"query\": \"so\", \"prefix\": true}}", "many");
+        assertFound("reviews.text", "{\"$match\": \"hidden\"}");
+        assertFound("reviews.text", "{\"$match\": \"plain\"}");
+        assertFound("reviews.text", "{\"$phrase\": \"nice red\"}", "one");
+        assertFound("reviews.text", "{\"$phrase\": \"nice soft\"}");
+        assertFound("reviews.text", "{\"$phrase\": \"soft blue\"}");
+        assertThat(ids("{\"filter\": {\"$not\": {\"reviews.text\": {\"$match\": \"nice\"}}}}", 0))
+        .containsExactlyInAnyOrder("empty", "none");
+
+        // ranking order by total word length across elements: one (2), gone (2), many (3), long (6)
+        List<String> ranked = ids("{\"sort\": {\"$search\": {\"query\": \"nice\", \"path\": \"reviews.text\"}}}", 10);
+        assertThat(ranked).hasSize(4);
+        assertThat(ranked.subList(0, 2)).containsExactlyInAnyOrder("one", "gone");
+        assertThat(ranked.subList(2, 4)).containsExactly("many", "long");
+
+        // two-level arrays of objects
+        assertFound("orders.items.note", "{\"$match\": \"fast ship\"}", "many", "long");
+        assertFound("orders.items.note", "{\"$phrase\": \"fast ship\"}", "many");
+        assertFound("orders.items.note", "{\"$phrase\": \"ship box\"}");
+
+        // wildcard path below an array of objects, with an explicit sibling path using its own analyzer
+        assertFound("attrs.k", "{\"$match\": \"red\"}", "one", "many");
+        assertFound("attrs.k", "{\"$match\": \"red blue\"}", "many");
+        assertFound("attrs.own", "{\"$match\": \"Running\"}", "one");
+        assertFound("attrs.own", "{\"$match\": \"running\"}");
+        assertFound("attrs.own", "{\"$match\": \"Fast Light\"}", "many");
+        assertFound("attrs.own", "{\"$phrase\": \"Fast Light\"}");
+        assertFound("attrs.k", "{\"$phrase\": \"blue shoe\"}", "many");
+        assertFound("attrs.k", "{\"$phrase\": \"red blue\"}");
+        assertThat(ids("{\"filter\": {\"$not\": {\"attrs.k\": {\"$match\": \"red\"}}}}", 0))
+        .containsExactlyInAnyOrder("long", "empty", "none", "gone");
+        assertThat(ids("{\"sort\": {\"$search\": {\"query\": \"red\", \"path\": \"attrs.k\"}}}", 10))
+        .containsExactly("one", "many");
+
+        // collecting path through arrays of objects
+        assertFound("all", "{\"$match\": \"nice box\"}", "many");
+        assertFound("all", "{\"$phrase\": \"fast ship\"}", "many");
+        assertFound("all", "{\"$phrase\": \"nice fast\"}");
+        assertFound("all", "{\"$match\": \"hidden\"}");
+    }
+
     @Test
     public void testSourcesThatAreRefused()
     {

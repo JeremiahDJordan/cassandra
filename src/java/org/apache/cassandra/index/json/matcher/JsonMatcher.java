@@ -81,7 +81,10 @@ public final class JsonMatcher
     {
         readsWords = true;
         for (int i = 0; i < query.pathCount(); i++)
-            textPaths.places(query.path(i)).forEach(paths::add);
+        {
+            for (List<String> place : textPaths.places(query.path(i)))
+                paths.addThroughArrays(place);
+        }
     }
 
     /**
@@ -245,7 +248,8 @@ public final class JsonMatcher
             case PHRASE:
             {
                 Filter.PhraseMatch match = (Filter.PhraseMatch) filter;
-                textPaths.places(match.phrase()).forEach(paths::add);
+                for (List<String> place : textPaths.places(match.phrase()))
+                    paths.addThroughArrays(place);
                 readsWords = true;
                 return new PhraseTest(match);
             }

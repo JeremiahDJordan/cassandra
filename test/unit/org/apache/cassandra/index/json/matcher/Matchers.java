@@ -26,6 +26,7 @@ import org.apache.cassandra.index.json.query.IdType;
 import org.apache.cassandra.index.json.query.InvalidExpressionException;
 import org.apache.cassandra.index.json.query.QueryExpression;
 import org.apache.cassandra.index.json.query.QueryExpressionParser;
+import org.apache.cassandra.index.json.text.TextPaths;
 import org.apache.cassandra.index.json.text.Texts;
 
 /**
@@ -51,15 +52,28 @@ final class Matchers
     static JsonMatcher onCoordinator(String filter, @Nullable AbstractType<?> keyType, int maxNumberLength)
     throws InvalidExpressionException
     {
-        ByteBuffer text = expression(filter);
-        return matcher(QueryExpressionParser.parseStatement(text, maxNumberLength, Texts.NO_PATHS), keyType);
+        return onCoordinator(filter, keyType, maxNumberLength, Texts.NO_PATHS);
     }
 
-    private static JsonMatcher matcher(QueryExpression expression, @Nullable AbstractType<?> keyType)
+    static JsonMatcher onCoordinator(String filter, @Nullable AbstractType<?> keyType, TextPaths textPaths)
+    throws InvalidExpressionException
+    {
+        return onCoordinator(filter, keyType, MAX_NUMBER_LENGTH, textPaths);
+    }
+
+    static JsonMatcher onCoordinator(String filter, @Nullable AbstractType<?> keyType, int maxNumberLength, TextPaths textPaths)
+    throws InvalidExpressionException
+    {
+        ByteBuffer text = expression(filter);
+        QueryExpression parsed = QueryExpressionParser.parseStatement(text, maxNumberLength, textPaths);
+        return matcher(parsed, keyType, textPaths.forQuery(parsed));
+    }
+
+    private static JsonMatcher matcher(QueryExpression expression, @Nullable AbstractType<?> keyType, TextPaths textPaths)
     throws InvalidExpressionException
     {
         IdType idType = keyType == null ? null : new IdType(keyType, expression.maxNumberLength());
-        return new JsonMatcher(new IdConditions(expression, idType), Texts.NO_PATHS);
+        return new JsonMatcher(new IdConditions(expression, idType), textPaths);
     }
 
     private static ByteBuffer expression(String filter)

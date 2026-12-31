@@ -22,6 +22,7 @@ import java.util.Random;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
+import javax.annotation.Nullable;
 
 import org.junit.Test;
 
@@ -113,6 +114,42 @@ public class PhraseSearchTest
         check(paths, documents, List.of(new Phrase("title", "far red shoes", 0), new Phrase("title", "red far", 0), new Phrase("title", "red shoes", 0), new Phrase("title", "x red shoes", 0), new Phrase("title", "x shoes red", 0), new Phrase("title", "x x", 1)));
     }
 
+    /**
+     * Phrases inside arrays of objects match within one element and never across two elements.
+     */
+    @Test
+    public void testPhrasesInArraysOfObjects() throws Exception
+    {
+        TextPaths paths = new TextPaths(List.of(new Definition("reviews.text", "english", null).withPositions(),
+                                                new Definition("orders.items.note", "english", null).withPositions(),
+                                                new Definition("attrs.*", "english", null).withPositions(),
+                                                new Definition("all", "english", null, false, List.of("reviews.text", "orders.items.*")).withPositions()));
+        List<JsonValue> documents = List.of(
+            document("{\"reviews\": [{\"text\": \"red shoes\"}, {\"text\": \"blue hat\"}]}"),
+            document("{\"reviews\": [{\"text\": \"red\"}, {\"text\": \"shoes\"}]}"),
+            document("{\"reviews\": [{\"text\": [\"red\", \"shoes\"]}, {\"text\": \"red running shoes\"}]}"),
+            document("{\"orders\": [{\"items\": [{\"note\": \"red\"}, {\"note\": \"shoes\"}]}, {\"items\": [{\"note\": \"red shoes\"}]}]}"),
+            document("{\"orders\": [{\"items\": [{\"note\": \"red\"}]}, {\"items\": [{\"note\": \"shoes\"}]}]}"),
+            document("{\"attrs\": [{\"text\": \"red\"}, {\"text\": \"shoes\"}]}"),
+            document("{\"attrs\": [{\"text\": \"red shoes\"}, {\"text\": \"blue\"}]}"),
+            document("{\"attrs\": [{\"0\": \"other\"}, {\"0\": \"red shoes\"}]}")
+        );
+        List<Phrase> phrases = List.of(
+            new Phrase("reviews.text", "red shoes", 0, List.of(0)),
+            new Phrase("reviews.text", "red shoes", 1, List.of(0, 2)),
+            new Phrase("reviews.text", "red shoes", 100, List.of(0, 2)),
+            new Phrase("reviews.text", "shoes blue", 100, List.of()),
+            new Phrase("orders.items.note", "red shoes", 0, List.of(3)),
+            new Phrase("orders.items.note", "red shoes", 100, List.of(3)),
+            new Phrase("attrs.text", "red shoes", 0, List.of(6)),
+            new Phrase("attrs.text", "red shoes", 100, List.of(6)),
+            new Phrase("attrs.0", "red shoes", 0, List.of(7)),
+            new Phrase("all", "red shoes", 0, List.of(0, 3)),
+            new Phrase("all", "red shoes", 100, List.of(0, 2, 3))
+        );
+        check(paths, documents, phrases);
+    }
+
     private void check(TextPaths paths, List<JsonValue> documents, List<Phrase> phrases) throws Exception
     {
         MemoryText text = new MemoryText(paths);
@@ -157,6 +194,8 @@ public class PhraseSearchTest
                     if (row % 5 != 0)
                         expectedAfterMerge.add(2 * row + 1);
                 }
+                if (of.expected != null)
+                    assertThat(expected).as("hasPhrase, " + description).isEqualTo(of.expected);
                 Collections.sort(expectedAfterShuffle);
                 Collections.sort(expectedAfterMerge);
                 checkRows(() -> text.rows(phrase.exact(), UNLIMITED), expected, "in memory, " + description);
@@ -224,12 +263,20 @@ public class PhraseSearchTest
         private final String path;
         private final String words;
         private final int slop;
+        @Nullable
+        private final List<Integer> expected;
 
         private Phrase(String path, String words, int slop)
+        {
+            this(path, words, slop, null);
+        }
+
+        private Phrase(String path, String words, int slop, @Nullable List<Integer> expected)
         {
             this.path = path;
             this.words = words;
             this.slop = slop;
+            this.expected = expected;
         }
 
         @Override

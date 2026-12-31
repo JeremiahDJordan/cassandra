@@ -54,6 +54,19 @@ public final class WordCollector
      */
     public boolean add(int path, byte[] word, int offset, int length)
     {
+        return add(path, word, offset, length, true);
+    }
+
+    /**
+     * Adds the word if it isn't there yet, without changing its frequency if it is.
+     */
+    boolean addOnce(int path, byte[] word, int offset, int length)
+    {
+        return add(path, word, offset, length, false);
+    }
+
+    private boolean add(int path, byte[] word, int offset, int length, boolean countDuplicates)
+    {
         int hash = MemoryText.hash(path, word, offset, length);
         int place = place(hash);
         while (table[place] != 0)
@@ -61,7 +74,8 @@ public final class WordCollector
             int i = table[place] - 1;
             if (hashes[i] == hash && Arrays.equals(bytes, offsets[i], offsets[i + 1], word, offset, offset + length))
             {
-                frequencies[i]++;
+                if (countDuplicates)
+                    frequencies[i]++;
                 last = i;
                 return false;
             }

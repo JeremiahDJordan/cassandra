@@ -90,15 +90,15 @@ public final class TextModel
         {
             for (String path : paths)
             {
-                JsonNode value = value(row, path);
-                if (value == null)
-                    continue;
-                if (contains(value))
-                    return true;
-                if (value.isArray())
-                    for (JsonNode element : value)
-                        if (contains(element))
-                            return true;
+                for (JsonNode value : values(row, path))
+                {
+                    if (contains(value))
+                        return true;
+                    if (value.isArray())
+                        for (JsonNode element : value)
+                            if (contains(element))
+                                return true;
+                }
             }
             return false;
         }
@@ -481,17 +481,15 @@ public final class TextModel
         return words;
     }
 
-    @Nullable
-    private static JsonNode value(Row row, String path)
+    private static List<JsonNode> values(Row row, String path)
     {
         if (row.doc == null)
-            return null;
+            return List.of();
         try
         {
-            JsonNode node = JsonUtils.JSON_OBJECT_MAPPER.readTree(row.doc);
-            for (String name : path.split("\\."))
-                node = node == null ? null : node.get(name);
-            return node;
+            List<JsonNode> found = new ArrayList<>();
+            collect(JsonUtils.JSON_OBJECT_MAPPER.readTree(row.doc), path.split("\\."), 0, found);
+            return found;
         }
         catch (IOException e)
         {
@@ -499,16 +497,40 @@ public final class TextModel
         }
     }
 
+    private static void collect(@Nullable JsonNode node, String[] segments, int from, List<JsonNode> found)
+    {
+        for (int i = from; i < segments.length && node != null; i++)
+        {
+            if (node.isObject())
+                node = node.get(segments[i]);
+            else if (node.isArray())
+            {
+                for (JsonNode element : node)
+                {
+                    if (element.isObject())
+                        collect(element.get(segments[i]), segments, i + 1, found);
+                }
+                return;
+            }
+            else
+                return;
+        }
+        if (node != null)
+            found.add(node);
+    }
+
     private static List<String> text(Row row, String path)
     {
-        JsonNode node = value(row, path);
         List<String> words = new ArrayList<>();
-        if (node != null && node.isTextual())
-            words.addAll(words(node.textValue()));
-        if (node != null && node.isArray())
-            for (JsonNode element : node)
-                if (element.isTextual())
-                    words.addAll(words(element.textValue()));
+        for (JsonNode node : values(row, path))
+        {
+            if (node.isTextual())
+                words.addAll(words(node.textValue()));
+            else if (node.isArray())
+                for (JsonNode element : node)
+                    if (element.isTextual())
+                        words.addAll(words(element.textValue()));
+        }
         return words;
     }
 

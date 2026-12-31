@@ -520,6 +520,19 @@ public final class ColumnValues
      */
     public static boolean canHaveText(AbstractType<?> columnType, List<String> segments)
     {
+        return canHaveText(columnType, segments, false);
+    }
+
+    /**
+     * @param columnType of the column at the start of the path
+     * @param segments the path, which can end in a wildcard for all members
+     * @param throughArrays whether non-positional steps go through arrays of objects
+     * @return whether a value there or an element of it can be a string
+     */
+    public static boolean canHaveText(AbstractType<?> columnType, List<String> segments, boolean throughArrays)
+    {
+        if (throughArrays)
+            return canHaveText(columnType.unwrap(), segments, 1);
         if (!segments.get(segments.size() - 1).equals("*") || segments.size() == 1)
             return typeAt(columnType, segments) != null && typeWithoutText(columnType, segments) == null;
         AbstractType<?> type = typeAt(columnType, segments.subList(0, segments.size() - 1));
@@ -531,6 +544,65 @@ public final class ColumnValues
                 return true;
         }
         return false;
+    }
+
+    private static boolean canHaveText(AbstractType<?> type, List<String> segments, int from)
+    {
+        if (from == segments.size())
+            return typeWithoutText(type, segments.subList(0, 1)) == null;
+        if (from == segments.size() - 1 && segments.get(from).equals("*") && segments.size() > 1)
+            return canHaveTextInMembers(type, segments);
+        String name = segments.get(from);
+        AbstractType<?> member = memberType(type, name);
+        if (member != null)
+            return canHaveText(member, segments, from + 1);
+        if (EscapedPaths.arrayPosition(name) >= 0)
+            return false;
+        return canHaveTextInElements(type, segments, from);
+    }
+
+    private static boolean canHaveTextInMembers(AbstractType<?> type, List<String> segments)
+    {
+        if (type instanceof UserType)
+        {
+            for (AbstractType<?> field : ((UserType) type).fieldTypes())
+            {
+                if (typeWithoutText(field, segments.subList(0, 1)) == null)
+                    return true;
+            }
+            return false;
+        }
+        if (type instanceof MapType)
+            return typeWithoutText(((MapType<?, ?>) type).getValuesType(), segments.subList(0, 1)) == null;
+        return canHaveTextInElements(type, segments, segments.size() - 1);
+    }
+
+    private static boolean canHaveTextInElements(AbstractType<?> type, List<String> segments, int from)
+    {
+        if (type instanceof ListType)
+            return canHaveTextInObject(((ListType<?>) type).getElementsType().unwrap(), segments, from);
+        if (type instanceof SetType)
+            return canHaveTextInObject(((SetType<?>) type).getElementsType().unwrap(), segments, from);
+        if (type instanceof TupleType && !(type instanceof UserType))
+        {
+            TupleType tuple = (TupleType) type;
+            for (int i = 0; i < tuple.size(); i++)
+            {
+                if (canHaveTextInObject(tuple.type(i).unwrap(), segments, from))
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean canHaveTextInObject(AbstractType<?> element, List<String> segments, int from)
+    {
+        if (!(element instanceof UserType) && !(element instanceof MapType))
+            return false;
+        if (from == segments.size() - 1 && segments.get(from).equals("*"))
+            return canHaveTextInMembers(element, segments);
+        AbstractType<?> member = memberType(element, segments.get(from));
+        return member != null && canHaveText(member, segments, from + 1);
     }
 
     /**

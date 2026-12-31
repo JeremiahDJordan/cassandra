@@ -43,6 +43,8 @@ import org.apache.cassandra.index.json.query.IdConditions;
 import org.apache.cassandra.index.json.query.IdType;
 import org.apache.cassandra.index.json.query.QueryExpression;
 import org.apache.cassandra.index.json.query.QueryExpressionParser;
+import org.apache.cassandra.index.json.text.TextPaths;
+import org.apache.cassandra.index.json.text.TextPaths.Definition;
 import org.apache.cassandra.index.json.text.Texts;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -746,6 +748,90 @@ public class JsonMatcherTest
         {
             executor.shutdownNow();
         }
+    }
+
+    /**
+     * Text paths keep object elements of arrays during partial parsing, while positional and plain conditions keep their rules.
+     */
+    @Test
+    public void testTextPathsThroughArraysOfObjects() throws Exception
+    {
+        TextPaths textPaths = new TextPaths(List.of(new Definition("reviews.text", "standard", null).withPositions(),
+                                                    new Definition("reviews.0.text", "standard", null).withPositions(),
+                                                    new Definition("orders.items.note", "standard", null).withPositions(),
+                                                    new Definition("attrs.*", "standard", null).withPositions(),
+                                                    new Definition("all", "standard", null, false, List.of("reviews.text", "orders.items.*")).withPositions()));
+        String doc = "{\"reviews\":[{\"rating\":5,\"text\":\"nice red\",\"extra\":1},\"skip\",null,[{\"text\":\"nested\"}],{\"rating\":2,\"text\":[\"blue\",\"shoes\"]}]," +
+                     "\"orders\":[{\"items\":[{\"note\":\"fast shipping\"},{\"note\":\"good box\"}]}]," +
+                     "\"attrs\":[{\"0\":\"first\",\"k\":\"red\"},{\"0\":\"red shoes\",\"k\":\"blue\"}]}";
+        assertTextMatches(textPaths, "{\"reviews.text\":{\"$match\":\"nice shoes\"}}", doc, true);
+        assertTextMatches(textPaths, "{\"reviews.text\":{\"$match\":\"nested\"}}", doc, false);
+        assertTextMatches(textPaths, "{\"reviews.text\":{\"$phrase\":\"nice red\"}}", doc, true);
+        assertTextMatches(textPaths, "{\"reviews.text\":{\"$phrase\":\"red blue\"}}", doc, false);
+        assertTextMatches(textPaths, "{\"reviews.0.text\":{\"$match\":\"nice\"}}", doc, true);
+        assertTextMatches(textPaths, "{\"reviews.0.text\":{\"$match\":\"shoes\"}}", doc, false);
+        assertTextMatches(textPaths, "{\"reviews.0.rating\":5,\"reviews.text\":{\"$match\":\"nice shoes\"}}", doc, true);
+        assertTextMatches(textPaths, "{\"reviews.0.rating\":2,\"reviews.text\":{\"$match\":\"nice shoes\"}}", doc, false);
+        assertTextMatches(textPaths, "{\"reviews.1.rating\":5,\"reviews.text\":{\"$match\":\"nice\"}}",
+                          "{\"reviews\":[\"skip\",{\"rating\":5,\"text\":\"nice\"}]}", true);
+        assertTextMatches(textPaths, "{\"reviews.1.rating\":2,\"reviews.text\":{\"$match\":\"nice\"}}",
+                          "{\"reviews\":[\"skip\",{\"rating\":5,\"text\":\"nice\"}]}", false);
+        assertTextMatches(textPaths, "{\"reviews.0\":{\"rating\":5,\"text\":\"nice red\",\"extra\":1},\"reviews.text\":{\"$match\":\"shoes\"}}", doc, true);
+        assertTextMatches(textPaths, "{\"reviews.rating\":5,\"reviews.text\":{\"$match\":\"nice\"}}", doc, false);
+        assertTextMatches(textPaths, "{\"orders.items.note\":{\"$match\":\"fast box\"}}", doc, true);
+        assertTextMatches(textPaths, "{\"orders.items.note\":{\"$phrase\":\"fast shipping\"}}", doc, true);
+        assertTextMatches(textPaths, "{\"orders.items.note\":{\"$phrase\":\"shipping good\"}}", doc, false);
+        assertTextMatches(textPaths, "{\"attrs.k\":{\"$match\":\"red blue\"}}", doc, true);
+        assertTextMatches(textPaths, "{\"attrs.0\":{\"$phrase\":\"red shoes\"}}", doc, true);
+        assertTextMatches(textPaths, "{\"all\":{\"$match\":\"nice box\"}}", doc, true);
+        assertTextMatches(textPaths, "{\"all\":{\"$phrase\":\"fast shipping\"}}", doc, true);
+        assertTextMatches(textPaths, "{\"all\":{\"$phrase\":\"red blue\"}}", doc, false);
+        // bare arrays inside arrays are skipped
+        assertTextMatches(textPaths, "{\"reviews.text\":{\"$match\":\"deep\"}}", "{\"reviews\":[[{\"text\":\"deep\"}]]}", false);
+
+        // a member named as a place, below an element that also has a text
+        assertTextMatches(textPaths, "{\"reviews.text\":{\"$match\":\"blue\"},\"reviews.0.0.0.0\":\"ok\"}",
+                          "{\"reviews\":[{\"text\":\"blue\",\"0\":{\"0\":{\"0\":\"ok\"}}}]}", true);
+        assertTextMatches(textPaths, "{\"reviews.text\":{\"$match\":\"blue\"},\"reviews.0.0.0.0\":\"ok\"}",
+                          "{\"reviews\":[{\"text\":\"blue\"}]}", false);
+        String manyZeros = "reviews." + "0.".repeat(20) + "0";
+        String nestedZeros = "{\"reviews\":[{\"text\":\"blue\"," + "\"0\":{".repeat(19) + "\"0\":\"ok\"" + "}".repeat(19) + "}]}";
+        assertTextMatches(textPaths, "{\"reviews.text\":{\"$match\":\"blue\"},\"" + manyZeros + "\":\"ok\"}", nestedZeros, true);
+        assertTextMatches(textPaths, "{\"reviews.text\":{\"$match\":\"blue\"},\"" + manyZeros + "\":\"ok\"}", "{\"reviews\":[{\"text\":\"blue\"}]}", false);
+
+        // a place in an array in an element whose text is searched through both arrays
+        TextPaths nestedPaths = Texts.paths("standard", "a.b.c");
+        assertTextMatches(nestedPaths, "{\"a.0.b.0.x\":1,\"a.b.c\":{\"$match\":\"hi bye\"}}",
+                          "{\"a\":[{\"b\":[{\"x\":1,\"c\":\"hi\"},{\"c\":\"bye\"}]}]}", true);
+        assertTextMatches(nestedPaths, "{\"a.0.b.0.x\":2,\"a.b.c\":{\"$match\":\"hi bye\"}}",
+                          "{\"a\":[{\"b\":[{\"x\":1,\"c\":\"hi\"},{\"c\":\"bye\"}]}]}", false);
+
+        // repeated named steps through arrays of objects fit on a small stack
+        int depth = 450;
+        String deepPath = "a.".repeat(depth) + "text";
+        TextPaths deepTextPaths = Texts.paths("standard", deepPath);
+        String deep = "{\"a\":[".repeat(depth) + "{\"text\":\"deep\"}" + "]}".repeat(depth);
+        Throwable[] failure = new Throwable[1];
+        Thread thread = new Thread(null, () -> {
+            try
+            {
+                assertTextMatches(deepTextPaths, "{\"" + deepPath + "\":{\"$match\":\"deep\"}}", deep, true);
+                assertTextMatches(deepTextPaths, "{\"$not\":{\"" + deepPath + "\":{\"$match\":\"deep\"}}}", deep, false);
+            }
+            catch (Throwable t)
+            {
+                failure[0] = t;
+            }
+        }, "small stack", 256 * 1024);
+        thread.start();
+        thread.join();
+        assertThat(failure[0]).isNull();
+    }
+
+    private static void assertTextMatches(TextPaths textPaths, String filter, String document, boolean expected) throws Exception
+    {
+        JsonMatcher matcher = Matchers.onCoordinator(filter, Int32Type.instance, textPaths);
+        assertThat(matcher.matches(KEY, Matchers.utf8(document))).as("%s on %s", cut(filter), cut(document)).isEqualTo(expected);
     }
 
     private static QueryExpression parse(String text) throws Exception

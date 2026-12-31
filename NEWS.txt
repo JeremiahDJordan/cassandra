@@ -967,7 +967,10 @@ New features
       The options index_analyzer and query_analyzer are for all text_paths. A path has its own ones with a dot and
       the path after the name of the option, as in 'index_analyzer.tags': 'whitespace'. A path with its own
       index_analyzer doesn't use the query_analyzer of the others. All text_paths can be sorted by and compared as
-      whole values, too. A search of several paths cuts its text with the analyzer of each path. For a search of all
+      whole values, too, though conditions on whole values such as equality don't go through arrays of objects. A path
+      in text_paths or sources goes through arrays of objects for word searches, so that 'reviews.text' collects the
+      words from every object in an array at reviews without letting a phrase cross from one element to the next. A
+      search of several paths cuts its text with the analyzer of each path. For a search of all
       words a document needs each word of the text at one of the paths, as the analyzer of that path has it. A word
       that the analyzer of one of the paths leaves out, as a stop word, isn't needed then.
       A sort by the words of several paths takes the best path of each word. A word counts more the fewer documents have it

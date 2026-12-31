@@ -3461,6 +3461,76 @@ public class RowIndexTest extends JsonIndexTester
         });
     }
 
+    /**
+     * Collections of user types, tuples and maps work with text paths, wildcards, phrases, ranking, counts and multi-cell updates.
+     */
+    @Test
+    public void testTextPathsInCollectionsOfUserTypes() throws Throwable
+    {
+        String review = createType("CREATE TYPE %s (author text, comment text, rating int)");
+        String item = createType("CREATE TYPE %s (note text)");
+        String order = createType("CREATE TYPE %s (items frozen<list<frozen<" + item + ">>>)");
+        String noText = createType("CREATE TYPE %s (a int, b int)");
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, reviews list<frozen<" + review + ">>, " +
+                    "other set<frozen<" + review + ">>, orders list<frozen<" + order + ">>, nums list<frozen<" + noText + ">>, " +
+                    "pair tuple<int, frozen<" + review + ">>, attrs list<frozen<map<text, text>>>)");
+        disableCompaction();
+        String create = "CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'";
+        // non-text fields and pattern_paths through collections of user types, tuples and maps are refused
+        assertInvalidMessage("needs a text", create + " WITH OPTIONS = {'text_paths': 'reviews.rating'}");
+        assertInvalidMessage("needs a text", create + " WITH OPTIONS = {'text_paths': 'reviews.missing'}");
+        assertInvalidMessage("needs a text", create + " WITH OPTIONS = {'text_paths': 'nums.*'}");
+        assertInvalidMessage("needs a text", create + " WITH OPTIONS = {'text_paths': 'pair.rating'}");
+        assertInvalidMessage("needs a text", create + " WITH OPTIONS = {'pattern_paths': 'reviews.comment'}");
+        assertInvalidMessage("needs a text", create + " WITH OPTIONS = {'pattern_paths': 'pair.comment'}");
+        assertInvalidMessage("needs a text", create + " WITH OPTIONS = {'pattern_paths': 'attrs.comment'}");
+
+        index = createIndex(create + " WITH OPTIONS = {'text_paths': 'reviews.comment, other.*, orders.items.note, pair.comment, attrs.comment'}");
+        execute("INSERT INTO %s (id, reviews, other, orders, pair, attrs) VALUES (1, [{author: 'a', comment: 'nice red', rating: 5}], " +
+                "{{author: 'a', comment: 'red', rating: 1}}, [{items: [{note: 'fast ship'}]}], " +
+                "(1, {author: 'a', comment: 'red', rating: 5}), [{'comment': 'red'}, {'comment': 'blue'}])");
+        execute("INSERT INTO %s (id, reviews, other, orders) VALUES (2, [{author: 'b', comment: 'nice', rating: 4}, {author: 'c', comment: 'blue hat', rating: 2}], " +
+                "{{author: 'b', comment: 'red', rating: 1}, {author: 'c', comment: 'blue', rating: 2}}, " +
+                "[{items: [{note: 'fast'}]}, {items: [{note: 'ship'}]}])");
+        execute("INSERT INTO %s (id, reviews) VALUES (3, [{author: 'd', comment: 'gone', rating: 1}])");
+        execute("INSERT INTO %s (id, reviews) VALUES (4, [])");
+
+        String rankNice = "{\"sort\": {\"$search\": {\"query\": \"nice\", \"path\": \"reviews.comment\"}}}";
+        beforeAndAfterFlush(() -> {
+            assertRowsIgnoringOrder(search("{\"filter\": {\"reviews.comment\": {\"$match\": \"nice\"}}}"), row(1), row(2));
+            assertRows(search("{\"filter\": {\"reviews.comment\": {\"$match\": {\"query\": \"nice blue\", \"matchCriteria\": \"all\"}}}}"), row(2));
+            assertRows(search("{\"filter\": {\"reviews.comment\": {\"$phrase\": \"nice red\"}}}"), row(1));
+            assertRows(search("{\"filter\": {\"reviews.comment\": {\"$phrase\": \"nice blue\"}}}"));
+            assertRowsIgnoringOrder(search("{\"filter\": {\"$not\": {\"reviews.comment\": {\"$match\": \"nice\"}}}}"), row(3), row(4));
+            assertRows(search(rankNice), row(1), row(2));
+            assertRows(execute("SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 1", rankNice), row(1));
+            assertRows(search("{\"filter\": {\"other.comment\": {\"$match\": \"red blue\"}}}"), row(2));
+            assertRows(search("{\"filter\": {\"other.comment\": {\"$phrase\": \"red blue\"}}}"));
+            assertRowsIgnoringOrder(search("{\"filter\": {\"orders.items.note\": {\"$match\": \"fast ship\"}}}"), row(1), row(2));
+            assertRows(search("{\"filter\": {\"orders.items.note\": {\"$phrase\": \"fast ship\"}}}"), row(1));
+            assertRows(search("{\"filter\": {\"pair.comment\": {\"$match\": \"red\"}}}"), row(1));
+            assertRows(search("{\"filter\": {\"attrs.comment\": {\"$match\": {\"query\": \"red blue\", \"matchCriteria\": \"all\"}}}}"), row(1));
+            assertRows(search("{\"filter\": {\"attrs.comment\": {\"$phrase\": \"red blue\"}}}"));
+            assertRows(execute("SELECT count(*) FROM %s WHERE expr(" + index + ", '{\"filter\": {\"reviews.comment\": {\"$match\": \"nice\"}}}')"), row(2L));
+        });
+
+        // multi-cell list append in a new sstable lengthens row 1 from 2 to 4 words (vs row 2's 3 words), reversing rank
+        execute("UPDATE %s SET reviews = reviews + [{author: 'e', comment: 'warm wool', rating: 5}] WHERE id = 1");
+        execute("DELETE FROM %s WHERE id = 3");
+        runThenFlushThenCompact(() -> {
+            assertRows(search("{\"filter\": {\"reviews.comment\": {\"$match\": \"nice wool\"}}}"), row(1));
+            assertRows(search("{\"filter\": {\"reviews.comment\": {\"$phrase\": \"warm wool\"}}}"), row(1));
+            assertRows(search("{\"filter\": {\"reviews.comment\": {\"$phrase\": \"red warm\"}}}"));
+            assertRows(search("{\"filter\": {\"reviews.comment\": {\"$match\": \"gone\"}}}"));
+            assertRows(search(rankNice), row(2), row(1));
+            assertRows(execute("SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 1", rankNice), row(2));
+            assertRows(search("{\"filter\": {\"pair.comment\": {\"$match\": \"red\"}}}"), row(1));
+            assertRows(search("{\"filter\": {\"attrs.comment\": {\"$match\": {\"query\": \"red blue\", \"matchCriteria\": \"all\"}}}}"), row(1));
+            assertRows(search("{\"filter\": {\"attrs.comment\": {\"$phrase\": \"red blue\"}}}"));
+            assertRows(execute("SELECT count(*) FROM %s WHERE expr(" + index + ", '{\"filter\": {\"reviews.comment\": {\"$match\": \"nice wool\"}}}')"), row(1L));
+        });
+    }
+
     @Test
     public void testRefused() throws Throwable
     {

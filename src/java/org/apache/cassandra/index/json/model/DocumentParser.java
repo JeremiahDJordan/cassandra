@@ -171,17 +171,38 @@ public final class DocumentParser
     /** The paths that a filter and an order read. At the end of a path it needs the whole value. */
     public static final class Paths
     {
+        private static final Paths ALL = new Paths();
+        static
+        {
+            ALL.whole = true;
+        }
+
         private final Map<String, Paths> members = new HashMap<>();
         private IntObjectHashMap<Paths> positions;
+        private boolean throughArrays;
         private boolean whole;
 
         public void add(List<String> segments)
         {
+            add(segments, false);
+        }
+
+        /**
+         * Adds a path that goes through arrays of objects at steps that don't name a position.
+         */
+        public void addThroughArrays(List<String> segments)
+        {
+            add(segments, true);
+        }
+
+        private void add(List<String> segments, boolean throughArrays)
+        {
             Paths paths = this;
-            for (String segment : segments)
+            for (int i = 0; i < segments.size(); i++)
             {
                 if (paths.whole)
                     return;
+                String segment = segments.get(i);
                 Paths child = paths.members.computeIfAbsent(segment, name -> new Paths());
                 int position = EscapedPaths.arrayPosition(segment);
                 if (position >= 0)
@@ -190,6 +211,8 @@ public final class DocumentParser
                         paths.positions = new IntObjectHashMap<>();
                     paths.positions.put(position, child);
                 }
+                else if (throughArrays && i > 0)
+                    paths.throughArrays = true;
                 paths = child;
             }
             paths.whole = true;
@@ -204,9 +227,13 @@ public final class DocumentParser
         }
 
         @Nullable
-        private Paths element(int position)
+        private Paths element(int position, boolean isObject)
         {
-            return positions == null ? null : positions.get(position);
+            Paths atPosition = positions == null ? null : positions.get(position);
+            if (!isObject || !throughArrays)
+                return atPosition;
+            // an element with paths of both kinds is rare, so all of it is kept
+            return atPosition == null ? this : ALL;
         }
     }
 
@@ -370,7 +397,7 @@ public final class DocumentParser
                 countValue();
                 if (open.paths != null && !open.paths.whole)
                 {
-                    child = open.isArray ? open.paths.element(open.size) : open.paths.members.get(open.name);
+                    child = open.isArray ? open.paths.element(open.size, token == JsonToken.START_OBJECT) : open.paths.members.get(open.name);
                     if (child == null)
                     {
                         if (token.isStructStart())

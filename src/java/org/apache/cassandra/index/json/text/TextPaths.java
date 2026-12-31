@@ -160,17 +160,16 @@ public final class TextPaths implements AutoCloseable
          */
         private boolean hasText(JsonValue document, Predicate<String> test)
         {
-            JsonValue value = lookup.find(document);
-            if (value == null)
-                return false;
             if (!isOfMembers)
-                return isAnyTextOf(value, test);
-            for (int i = 0; value.kind() == Kind.OBJECT && i < value.size(); i++)
-            {
-                if (isAnyTextOf(((ObjectValue) value).value(i), test))
-                    return true;
-            }
-            return false;
+                return lookup.anyMatch(document, value -> isAnyTextOf(value, test));
+            return lookup.anyMatch(document, value -> anyObject(value, object -> {
+                for (int i = 0; i < object.size(); i++)
+                {
+                    if (isAnyTextOf(object.value(i), test))
+                        return true;
+                }
+                return false;
+            }));
         }
 
         private static boolean isAnyTextOf(JsonValue value, Predicate<String> test)
@@ -251,6 +250,29 @@ public final class TextPaths implements AutoCloseable
             this.indexAnalyzer = analyzer(definition.indexAnalyzer);
             this.queryAnalyzer = definition.queryAnalyzer.equals(definition.indexAnalyzer) ? indexAnalyzer
                                                                                            : analyzer(definition.queryAnalyzer);
+        }
+
+        /**
+         * @param member of a wildcard path, {@code null} for a plain or collecting path
+         * @return whether one of the texts passes the test, after which the others aren't looked at
+         */
+        private boolean hasText(JsonValue document, @Nullable String member, Predicate<String> test)
+        {
+            if (sources != null)
+            {
+                for (Source source : sources)
+                {
+                    if (source.hasText(document, test))
+                        return true;
+                }
+                return false;
+            }
+            if (member == null)
+                return lookup.anyMatch(document, value -> anyString(value, test));
+            return lookup.anyMatch(document, value -> anyObject(value, object -> {
+                JsonValue memberValue = object.get(member);
+                return memberValue != null && anyString(memberValue, test);
+            }));
         }
     }
 
@@ -434,7 +456,7 @@ public final class TextPaths implements AutoCloseable
      */
     public List<List<String>> places(TextPhrase phrase)
     {
-        if (phrase.member() == null)
+        if (phrase.member() == null || EscapedPaths.arrayPosition(phrase.member()) >= 0)
             return places(phrase.path());
         List<String> place = new ArrayList<>(fields.get(phrase.path()).segments);
         place.add(phrase.member());
@@ -522,7 +544,7 @@ public final class TextPaths implements AutoCloseable
     }
 
     /**
-     * The text of a path is the string there, or the strings that are elements of the array there.
+     * The text of a path is the string there, or the strings that are elements of the array there, going through arrays of objects along the path.
      *
      * @return {@code null} when no path has a word
      */
@@ -553,24 +575,11 @@ public final class TextPaths implements AutoCloseable
             Field field = fields.get(i);
             if (field.sources != null)
                 continue;
-            JsonValue value = field.lookup.find(document);
-            if (value == null)
-                continue;
-            words.start(i, path(i), count, field.definition.hasPositions && searched == null);
+            words.start(i, field, count, field.definition.hasPositions && searched == null);
             if (!field.isOfMembers)
-                analyze(field.indexAnalyzer, value, words);
-            else if (value.kind() == Kind.OBJECT)
-            {
-                ObjectValue members = (ObjectValue) value;
-                for (int j = 0; j < members.size(); j++)
-                {
-                    if (field.otherMembers.contains(members.name(j)))
-                        continue;
-                    words.startMember(MemberWords.key(members.name(j)));
-                    analyze(field.indexAnalyzer, members.value(j), words);
-                    words.endMember();
-                }
-            }
+                field.lookup.anyMatch(document, words.analyzeValue);
+            else
+                field.lookup.anyMatch(document, words.analyzeMembers);
             if (words.collector.size() == 0)
                 continue;
             if (texts == null)
@@ -583,15 +592,9 @@ public final class TextPaths implements AutoCloseable
             Field field = fields.get(i);
             if (field.sources == null || searched != null && !searched[i])
                 continue;
-            words.start(i, path(i), count, field.definition.hasPositions && searched == null);
-            Words ofPath = words;
+            words.start(i, field, count, field.definition.hasPositions && searched == null);
             for (Source source : field.sources)
-            {
-                source.hasText(document, text -> {
-                    analyze(field.indexAnalyzer, text, ofPath);
-                    return false;
-                });
-            }
+                source.lookup.anyMatch(document, source.isOfMembers ? words.analyzeSourceMembers : words.analyzeSourceValue);
             if (words.collector.size() == 0)
                 continue;
             if (texts == null)
@@ -611,6 +614,9 @@ public final class TextPaths implements AutoCloseable
     {
         private final WordCollector collector = new WordCollector();
         private int path;
+        @Nullable
+        private Field field;
+        @Nullable
         private String name;
         @Nullable
         private KeyCount count;
@@ -624,12 +630,44 @@ public final class TextPaths implements AutoCloseable
         private int keyLength;
         private boolean hasWordOfMember;
 
-        private void start(int path, @Nullable String name, @Nullable KeyCount count, boolean hasPositions)
+        private final Predicate<String> analyzeText = text -> {
+            analyze(field.indexAnalyzer, text, this);
+            return false;
+        };
+
+        private final Predicate<JsonValue> analyzeValue = value -> anyString(value, analyzeText);
+
+        private final Predicate<ObjectValue> analyzeObject = members -> {
+            for (int j = 0; j < members.size(); j++)
+            {
+                if (field.otherMembers.contains(members.name(j)))
+                    continue;
+                startMember(MemberWords.key(members.name(j)));
+                anyString(members.value(j), analyzeText);
+                endMember();
+            }
+            return false;
+        };
+
+        private final Predicate<JsonValue> analyzeMembers = value -> anyObject(value, analyzeObject);
+
+        private final Predicate<JsonValue> analyzeSourceValue = value -> Source.isAnyTextOf(value, analyzeText);
+
+        private final Predicate<ObjectValue> analyzeSourceObject = object -> {
+            for (int i = 0; i < object.size(); i++)
+                Source.isAnyTextOf(object.value(i), analyzeText);
+            return false;
+        };
+
+        private final Predicate<JsonValue> analyzeSourceMembers = value -> anyObject(value, analyzeSourceObject);
+
+        private void start(int path, @Nullable Field field, @Nullable KeyCount count, boolean hasPositions)
         {
             this.hasPositions = hasPositions;
             position = -1;
             this.path = path;
-            this.name = name;
+            this.field = field;
+            this.name = field == null ? null : field.definition.path;
             this.count = count;
         }
 
@@ -643,8 +681,13 @@ public final class TextPaths implements AutoCloseable
         private void endMember()
         {
             ofMember.length = keyLength;
-            if (hasWordOfMember)
-                add(ofMember);
+            if (hasWordOfMember && collector.addOnce(path, ofMember.bytes, 0, keyLength))
+            {
+                if (count != null)
+                    count.add(name, keyLength);
+                if (hasPositions)
+                    collector.addPosition(position);
+            }
             ofMember = null;
         }
 
@@ -699,19 +742,36 @@ public final class TextPaths implements AutoCloseable
         }
     }
 
-    /**
-     * @param value a string, or an array that can have strings
-     */
-    private static void analyze(Analyzer analyzer, JsonValue value, Words words)
+    private static boolean anyObject(JsonValue value, Predicate<ObjectValue> test)
+    {
+        if (value.kind() == Kind.OBJECT)
+            return test.test((ObjectValue) value);
+        if (value.kind() != Kind.ARRAY)
+            return false;
+        ArrayValue array = (ArrayValue) value;
+        for (int i = 0; i < array.size(); i++)
+        {
+            JsonValue element = array.element(i);
+            if (element.kind() == Kind.OBJECT && test.test((ObjectValue) element))
+                return true;
+        }
+        return false;
+    }
+
+    private static boolean anyString(JsonValue value, Predicate<String> test)
     {
         if (value.kind() == Kind.STRING)
-            analyze(analyzer, ((TextValue) value).text(), words);
-        for (int i = 0; value.kind() == Kind.ARRAY && i < value.size(); i++)
+            return test.test(((TextValue) value).text());
+        if (value.kind() != Kind.ARRAY)
+            return false;
+        ArrayValue array = (ArrayValue) value;
+        for (int i = 0; i < array.size(); i++)
         {
-            JsonValue element = ((ArrayValue) value).element(i);
-            if (element.kind() == Kind.STRING)
-                analyze(analyzer, ((TextValue) element).text(), words);
+            JsonValue element = array.element(i);
+            if (element.kind() == Kind.STRING && test.test(((TextValue) element).text()))
+                return true;
         }
+        return false;
     }
 
     private static void analyze(Analyzer analyzer, String text, Words words)
@@ -874,36 +934,12 @@ public final class TextPaths implements AutoCloseable
 
     /**
      * @param onWords gets the number of words of each string that was looked at
-     * @return whether the document has the phrase in the string at its path, or in one string of the array there
+     * @return whether the document has the phrase in one of the strings at its path
      */
     public boolean hasPhrase(JsonValue document, TextPhrase phrase, IntConsumer onWords)
     {
         Field field = fields.get(phrase.path());
-        if (field.sources != null)
-        {
-            for (Source source : field.sources)
-            {
-                if (source.hasText(document, text -> hasPhrase(field.indexAnalyzer, text, phrase, onWords)))
-                    return true;
-            }
-            return false;
-        }
-        JsonValue value = field.lookup.find(document);
-        if (value != null && phrase.member() != null)
-            value = value.kind() == Kind.OBJECT ? ((ObjectValue) value).get(phrase.member()) : null;
-        if (value == null)
-            return false;
-        if (value.kind() == Kind.STRING)
-            return hasPhrase(field.indexAnalyzer, ((TextValue) value).text(), phrase, onWords);
-        if (value.kind() != Kind.ARRAY)
-            return false;
-        for (int i = 0; i < value.size(); i++)
-        {
-            JsonValue element = ((ArrayValue) value).element(i);
-            if (element.kind() == Kind.STRING && hasPhrase(field.indexAnalyzer, ((TextValue) element).text(), phrase, onWords))
-                return true;
-        }
-        return false;
+        return field.hasText(document, phrase.member(), text -> hasPhrase(field.indexAnalyzer, text, phrase, onWords));
     }
 
     private static boolean hasPhrase(Analyzer analyzer, String text, TextPhrase phrase, IntConsumer onWords)

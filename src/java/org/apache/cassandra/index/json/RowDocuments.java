@@ -164,13 +164,14 @@ final class RowDocuments implements DocumentSource
      */
     static void validateTexts(TableMetadata table, String option, List<String> paths)
     {
+        boolean throughArrays = option.equals(AbstractJsonIndex.TEXT_PATHS_OPTION);
         for (String path : paths)
         {
             List<String> segments = EscapedPaths.split(path);
             ColumnMetadata column = table.getColumn(new ColumnIdentifier(segments.get(0), true));
             if (column == null)
                 throw new InvalidRequestException("The table has no column for the path " + EscapedPaths.quote(path) + " in " + option);
-            if (!ColumnValues.isSupported(column.type) || !ColumnValues.canHaveText(column.type, segments))
+            if (!ColumnValues.isSupported(column.type) || !ColumnValues.canHaveText(column.type, segments, throughArrays))
                 throw new InvalidRequestException("A path in " + option + " needs a text, unlike " + EscapedPaths.quote(path) + " in a column of the type " + column.type.asCQL3Type());
         }
     }

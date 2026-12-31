@@ -17,6 +17,7 @@
 package org.apache.cassandra.index.json.model;
 
 import java.util.List;
+import java.util.function.Predicate;
 import javax.annotation.Nullable;
 
 import org.apache.cassandra.index.json.model.JsonValue.ArrayValue;
@@ -59,5 +60,48 @@ public final class PathLookup
                 value = null;
         }
         return value;
+    }
+
+    /**
+     * Visits each value at the path, going through arrays of objects at steps that don't name a position.
+     *
+     * @param test stops when it returns {@code true}
+     * @return whether {@code test} returned {@code true} for any value
+     */
+    public boolean anyMatch(@Nullable JsonValue document, Predicate<JsonValue> test)
+    {
+        return anyMatch(document, 0, test);
+    }
+
+    private boolean anyMatch(@Nullable JsonValue value, int from, Predicate<JsonValue> test)
+    {
+        for (int i = from; i < segments.length && value != null; i++)
+        {
+            if (value.kind() == JsonValue.Kind.OBJECT)
+                value = ((ObjectValue) value).get(segments[i]);
+            else if (value.kind() == JsonValue.Kind.ARRAY)
+            {
+                ArrayValue array = (ArrayValue) value;
+                if (positions[i] >= 0)
+                    value = positions[i] < array.size() ? array.element(positions[i]) : null;
+                else
+                {
+                    for (int j = 0; j < array.size(); j++)
+                    {
+                        JsonValue element = array.element(j);
+                        if (element.kind() == JsonValue.Kind.OBJECT)
+                        {
+                            JsonValue member = ((ObjectValue) element).get(segments[i]);
+                            if (member != null && anyMatch(member, i + 1, test))
+                                return true;
+                        }
+                    }
+                    return false;
+                }
+            }
+            else
+                return false;
+        }
+        return value != null && test.test(value);
     }
 }

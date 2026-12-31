@@ -220,7 +220,13 @@ public class JsonMissedWritesDistributedTest extends SortedJsonQueryTester
 
         List<Row> found = select(coordinator, cql, consistency, pageSize);
         if (isRepeatable)
-            assertThat(select(coordinator, cql, consistency, PAGE_SIZES[random.nextInt(PAGE_SIZES.length)])).as(message).isEqualTo(found);
+        {
+            int otherSize = PAGE_SIZES[random.nextInt(PAGE_SIZES.length)];
+            // at ONE a page of the whole table that begins elsewhere can be of another replica, as the ranges after it are merged in other groups
+            if (consistency == ConsistencyLevel.ONE && ids == null)
+                otherSize = pageSize;
+            assertThat(select(coordinator, cql, consistency, otherSize)).as(message).isEqualTo(found);
+        }
         if (consistency == ConsistencyLevel.ONE)
         {
             assertOfReplicas(message, query, ofNodes, found);

@@ -208,7 +208,15 @@ public final class RandomTextTable
         if (random.nextInt(3) > 0)
             members.add("\"description\": " + value(random.nextInt(5) == 0 ? 90 : 12));
         if (random.nextInt(2) == 0)
-            members.add("\"maker\": " + (random.nextInt(6) == 0 ? value(2) : "{\"name\": " + value(2) + ", \"title\": \"red\"}"));
+        {
+            int shape = random.nextInt(6);
+            if (shape == 0)
+                members.add("\"maker\": " + value(2));
+            else if (shape == 1)
+                members.add("\"maker\": [{\"name\": " + value(2) + "}, null, \"red\", [{\"name\": \"red\"}], {\"name\": " + value(2) + "}]");
+            else
+                members.add("\"maker\": {\"name\": " + value(2) + ", \"title\": \"red\"}");
+        }
         return '{' + String.join(", ", members) + '}';
     }
 
