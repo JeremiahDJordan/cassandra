@@ -208,10 +208,10 @@ final class JsonIndexSearcher implements Index.Searcher
         {
             super(cfs, command, executionController);
             this.view = view;
-            filterConditions = group.index.conditions(filter, view, null, true, work);
+            filterConditions = group.index.conditions(filter, view, null, ConditionChoice.Read.IN_NO_ORDER, work);
             conditions = new ConditionChoice(view, filterConditions.conditions, command.limits().count(), ConditionChoice.Read.IN_NO_ORDER, work);
             DividedRows divided = filterConditions.divided();
-            readsBeforeLookUps = divided == null ? 0 : divided.readsBeforeLookUps(command.limits().count());
+            readsBeforeLookUps = divided == null ? 0 : divided.readsBeforeLookUps();
             this.ranges = ranges;
             this.work = work;
             this.hits = hitsAfter(beforeFirst());
@@ -246,8 +246,7 @@ final class JsonIndexSearcher implements Index.Searcher
         protected Entry nextEntry() throws IOException
         {
             executionController.checkForCancellation();
-            DividedRows divided = filterConditions.divided();
-            if (last != null && divided != null && divided.isAnyLeftOut() && rowsReturned() - found > readsBeforeLookUps)
+            if (last != null && filterConditions.isAnyLeftOut() && rowsReturned() - found > readsBeforeLookUps)
             {
                 // the search holds memory for the same segments
                 hits.close();

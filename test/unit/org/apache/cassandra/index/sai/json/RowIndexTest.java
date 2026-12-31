@@ -1767,7 +1767,7 @@ public class RowIndexTest extends JsonIndexTester
                     String both = '{' + frequent + ", " + filter + '}';
                     assertThat(executeSearch("SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 100", "{\"filter\": " + both + '}').size()).as(both).isEqualTo(10);
                     // some in vain if the index doesn't know how many match
-                    assertThat(rowsRead() - read).as(both).isLessThanOrEqualTo(50);
+                    assertThat(rowsRead() - read).as(both).isLessThanOrEqualTo(200);
                 }
             }
         });
@@ -2135,6 +2135,114 @@ public class RowIndexTest extends JsonIndexTester
         }
     }
 
+    /**
+     * These searches read the rows for their place before the first one, so only those that match. The matches are few in each SSTable and too many in all.
+     */
+    @Test
+    public void testPlacesOfDividedRowsOfManySSTables() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int, c int, t text, u text)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "' WITH OPTIONS = {'text_paths': 't, u'}");
+        for (int id = 0; id < 4000; id++)
+        {
+            execute("INSERT INTO %s (id, a, b, c, t) VALUES (?, ?, ?, ?, 'red')", id, id, id, id % 4);
+            if (id % 500 == 499)
+                flush();
+        }
+        for (int id = 0; id < 4000; id++)
+            execute("UPDATE %s SET a = ?, u = 'red' WHERE id = ?", -id, id);
+        DividedRows.minMatches = 600;
+        beforeAndAfterFlush(() -> {
+            for (String sort : new String[]{ "{\"a\": 1, \"b\": 1}", "{\"$search\": {\"query\": \"red\", \"path\": [\"t\", \"u\"]}}" })
+            {
+                long read = rowsRead();
+                assertThat(search("{\"filter\": {\"c\": 1}, \"sort\": " + sort + '}')).as(sort).hasSize(10);
+                assertThat(rowsRead() - read).as(sort).isLessThan(1200);
+            }
+        });
+        for (int id = 0; id < 4000; id++)
+        {
+            execute("DELETE FROM %s WHERE id = ?", id);
+            execute("INSERT INTO %s (id, a, b, c) VALUES (?, ?, 1, ?)", id, id, id % 4);
+        }
+        beforeAndAfterFlush(() -> {
+            long read = rowsRead();
+            assertRows(execute("SELECT id FROM %s WHERE expr(" + index + ", '{\"filter\": {\"c\": 1}, \"sort\": {\"a\": -1}}') LIMIT 2"), row(3997), row(3993));
+            assertThat(rowsRead() - read).isLessThan(1200);
+        });
+    }
+
+    /**
+     * Each row that is read matches, so to look up which do would only cost steps, more than this search has.
+     */
+    @Test
+    public void testLongPageOfDividedRowsThatMatch() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int, c int)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        for (int id = 0; id < 4000; id++)
+            execute("INSERT INTO %s (id, a, c) VALUES (?, ?, 1)", id, id);
+        flush();
+        for (int id = 0; id < 4000; id++)
+            execute("UPDATE %s SET b = 1 WHERE id = ?", id);
+        flush();
+        DividedRows.minMatches = 600;
+        search("{\"sort\": {\"a\": -1}}");
+        try (WithProperties ignored = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT, 6_500_000))
+        {
+            for (String filter : new String[]{ "{\"c\": 1}", "{\"a\": {\"$gte\": 0}}" })
+                assertThat(execute("SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 1000", "{\"filter\": " + filter + ", \"sort\": {\"a\": -1}}").size()).as(filter).isEqualTo(1000);
+        }
+    }
+
+    /**
+     * The rows of each SSTable are few enough to look up those that match, and all together aren't. To look them up takes more steps than this search has.
+     */
+    @Test
+    public void testDividedRowsOfManySSTables() throws Throwable
+    {
+        for (boolean isCompacted : new boolean[]{ false, true })
+        {
+            createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int, c int, d int, e int, t text)");
+            disableCompaction();
+            index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "' WITH OPTIONS = {'text_paths': 't'}");
+            for (int id = 0; id < 4000; id++)
+            {
+                execute("INSERT INTO %s (id, a, c, d, e, t) VALUES (?, ?, 1, ?, ?, ?)", id, id, id % 8, id / 1000, id == 9 ? "red" : "blue");
+                if (id % 500 == 499)
+                    flush();
+            }
+            if (isCompacted)
+                compact();
+            for (int id = 0; id < 4000; id++)
+                execute("UPDATE %s SET b = 1 WHERE id = ?", id);
+            DividedRows.minMatches = 600;
+            beforeAndAfterFlush(() -> {
+                // compares the rows of the memtable, which counts as well
+                search("{\"sort\": {\"a\": -1}}");
+                try (WithProperties ignored = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT, 1_000_000))
+                {
+                    String select = "SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 3";
+                    assertRows(executeLocalSearch(select, "{\"filter\": {\"c\": 1}, \"sort\": {\"a\": -1}}"), row(3999), row(3998), row(3997));
+                    assertRows(executeLocalSearch(select, "{\"filter\": {\"c\": 1}, \"sort\": {\"$search\": {\"query\": \"red\", \"path\": \"t\"}}}"), row(9));
+                    // each member matches few
+                    assertRows(executeLocalSearch(select, "{\"filter\": {\"$or\": [{\"d\": 1}, {\"d\": 2}, {\"d\": 3}, {\"d\": 4}, {\"d\": 5}, {\"d\": 6}]}, \"sort\": {\"a\": -1}}"),
+                               row(3998), row(3997), row(3996));
+                }
+                // these are looked up
+                long read = rowsRead();
+                assertRows(execute("SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 3", "{\"filter\": {\"d\": 0}, \"sort\": {\"a\": -1}}"), row(3992), row(3984), row(3976));
+                assertThat(rowsRead() - read).isLessThan(8);
+                // all that match come after the others, so they are looked up after some reads
+                read = rowsRead();
+                assertRows(execute("SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 3", "{\"filter\": {\"e\": 0}, \"sort\": {\"a\": -1}}"), row(999), row(998), row(997));
+                assertThat(rowsRead() - read).isLessThan(500);
+            });
+        }
+    }
+
     @Test
     public void testCountWithManyDividedRows() throws Throwable
     {
@@ -2259,8 +2367,37 @@ public class RowIndexTest extends JsonIndexTester
         DividedRows.minMatches = 200;
         long read = rowsRead();
         assertThat(execute("SELECT id FROM %s WHERE expr(" + index + ", '{\"filter\": {\"a\": 1}, \"sort\": {\"n\": -1}}') AND token(id) <= token(?) LIMIT 50", byToken.get(2499)).size()).isEqualTo(50);
-        // only those that match
-        assertThat(rowsRead() - read).isEqualTo(50);
+        // these and the others up to the last of them, a quarter of the rows
+        assertThat(rowsRead() - read).isLessThanOrEqualTo(67);
+    }
+
+    /**
+     * Many rows match in the table, but few in a 20th of the tokens. A node is asked for some of them, too.
+     */
+    @Test
+    public void testDividedRowsInAPartOfTheTokens() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int, n int)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        List<Integer> byToken = new ArrayList<>();
+        for (int id = 0; id < 5000; id++)
+        {
+            byToken.add(id);
+            execute("INSERT INTO %s (id, a, n) VALUES (?, ?, ?)", id, id % 4, -id);
+        }
+        byToken.sort(Comparator.comparing(id -> getCurrentColumnFamilyStore().decorateKey(Int32Type.instance.decompose(id))));
+        flush();
+        for (int id = 0; id < 5000; id++)
+            execute("UPDATE %s SET b = 1 WHERE id = ?", id);
+        flush();
+        DividedRows.minMatches = 200;
+        for (String filter : new String[]{ "{\"a\": 2}", "{\"$or\": [{\"a\": 2, \"b\": {\"$ne\": 0}}, {\"n\": 1}]}" })
+        {
+            long read = rowsRead();
+            assertThat(execute("SELECT id FROM %s WHERE expr(" + index + ", ?) AND token(id) <= token(?) LIMIT 20", "{\"filter\": " + filter + ", \"sort\": {\"n\": -1}}", byToken.get(249)).size()).isEqualTo(20);
+            assertThat(rowsRead() - read).as(filter).isEqualTo(20);
+        }
     }
 
     /**

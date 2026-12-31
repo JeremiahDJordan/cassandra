@@ -206,7 +206,15 @@ public final class SegmentCondition
      */
     public boolean isKnownFromParts()
     {
-        return !needsWholeValue && kind != Kind.NOT;
+        if (needsWholeValue || kind == Kind.NOT)
+            return false;
+        // one of all is enough, and of alternatives each has to
+        for (SegmentCondition member : members)
+        {
+            if (member.isKnownFromParts() == isIntersection())
+                return isIntersection();
+        }
+        return !isIntersection();
     }
 
     /**

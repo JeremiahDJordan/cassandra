@@ -71,6 +71,9 @@ abstract class BatchedEntries implements SortedEntries
     final JsonIndexView view;
     final ConditionChoice conditions;
     final FilterConditions filter;
+    /** Of the divided rows, see {@link DividedRows#readsBeforeLookUps}. */
+    private long readsBeforeLookUps;
+    long readsInVain;
 
     Queue<Found> found = new ArrayDeque<>();
     /** The documents that aren't indexed whole, by the places that their rows have. */
@@ -132,8 +135,9 @@ abstract class BatchedEntries implements SortedEntries
         }
         try
         {
-            filter = group.index.conditions(expression.query().filter(), view, group.index.pathOfPlace(expression.query().sort()), work);
+            filter = group.index.conditions(expression.query().filter(), view, group.index.pathOfPlace(expression.query().sort()), read, work);
             conditions = new ConditionChoice(view, filter.conditions, limit, read, work);
+            readsBeforeLookUps = filter.isAnyLeftOut() ? filter.divided().readsBeforeLookUps() : 0;
         }
         catch (IOException e)
         {
@@ -172,7 +176,7 @@ abstract class BatchedEntries implements SortedEntries
         {
             List<Found> all = isOver ? new ArrayList<>() : readNotWhole();
             if (!isOver && filter.divided() != null)
-                filter.divided().forEachWithoutPlace(columnsOfPlace(), hasPlace(), (source, row) -> addByRead(source, row, all));
+                readWithoutPlace(all);
             all.sort((left, right) -> order.compare(left.place, right.place));
             notWhole = new ArrayDeque<>(all);
         }
@@ -192,7 +196,7 @@ abstract class BatchedEntries implements SortedEntries
         Found next = found.poll();
         if (next != null && conditions.looksUpAll() && filter.isExact() && hasExactPlace(next.place))
             next.hash = next.source.hash(next.row);
-        if (next != null && conditions.read())
+        if (next != null && (conditions.read() | (areTooManyInVain() && lookUpAll())))
         {
             found.clear();
             isOver = false;
@@ -200,6 +204,35 @@ abstract class BatchedEntries implements SortedEntries
             startAgain();
         }
         return next;
+    }
+
+    /**
+     * If more rows would be read than it costs to find out which of them match, that is done before.
+     */
+    private void readWithoutPlace(List<Found> all) throws IOException
+    {
+        DividedRows.RowConsumer read = (source, row) -> addByRead(source, row, all);
+        if (filter.isAnyLeftOut())
+        {
+            if (filter.divided().forEachWithoutPlace(columnsOfPlace(), hasPlace(), readsBeforeLookUps, read))
+                return;
+            lookUpAll();
+        }
+        filter.divided().forEachWithoutPlace(columnsOfPlace(), hasPlace(), DividedRows.NO_LIMIT, read);
+    }
+
+    final boolean areTooManyInVain()
+    {
+        return filter.isAnyLeftOut() && readsInVain > readsBeforeLookUps;
+    }
+
+    /**
+     * @return whether the conditions have changed
+     */
+    final boolean lookUpAll() throws IOException
+    {
+        boolean isChanged = conditions.lookUpAll();
+        return isChanged | (filter.isAnyLeftOut() && filter.lookUpLeftOut());
     }
 
     abstract boolean hasExactPlace(SortedPlace place);
@@ -278,6 +311,7 @@ abstract class BatchedEntries implements SortedEntries
     @Override
     public void rejected(Entry entry, DeletionTime partitionDeletion, @Nullable Row row)
     {
+        readsInVain++;
         Found rejected = (Found) entry;
         RowDocument document = row == null ? null : documents.documentOf(entry.place.key.partitionKey, row);
         // otherwise it is the document of the entry, which has expired or doesn't match

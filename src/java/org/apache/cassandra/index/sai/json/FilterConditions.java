@@ -192,6 +192,14 @@ final class FilterConditions
     }
 
     /**
+     * @return whether {@link #lookUpLeftOut} can save reads
+     */
+    boolean isAnyLeftOut()
+    {
+        return divided != null && divided.isAnyLeftOut(place);
+    }
+
+    /**
      * Changes {@link #conditions} so that they rule out the divided rows that don't match, see {@link DividedRows#lookUpLeftOut}.
      *
      * @return whether they have changed

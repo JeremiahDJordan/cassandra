@@ -63,7 +63,7 @@ final class ConditionChoice
         /** A row that has its place by its words can be anywhere in the table, so nothing of the index of its SSTable and of its data may be in memory. */
         RANKED(4 * SearchSteps.ROW_READ, 3);
 
-        private final int steps;
+        final int steps;
         private final int pages;
 
         Read(int steps, int pages)

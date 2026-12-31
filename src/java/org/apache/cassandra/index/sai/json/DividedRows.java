@@ -75,13 +75,16 @@ import org.apache.lucene.search.DocIdSetIterator;
  */
 final class DividedRows
 {
-    /** A condition that matches more than one row of so many in a source is left to the read, as finding its rows would take longer than the search. */
+    /** A condition that matches more than one row of so many is left to the read, as finding its rows would take longer than the search. */
     private static final int ROWS_FOR_A_MATCH = 64;
     @VisibleForTesting
     static volatile int minMatches = 4096;
     /** Tested against a condition at first, which tells how many of all will match. */
     @VisibleForTesting
     static volatile int rowsAtOnce = 1024;
+    /** Whether {@link #lookUpLeftOut} ends as if its rows didn't fit the memory. */
+    @VisibleForTesting
+    static volatile boolean areLateLookUpsRefused;
     /** A search is ended before that limit if it will probably find so many times as many rows. */
     private static final int TIMES_OF_LIMIT = 2;
     /** To go through more of them for each row that is left costs more than to read it. */
@@ -91,6 +94,7 @@ final class DividedRows
     /** So few rows are read by their keys in any case. */
     private static final int MIN_ROWS_TO_COMPARE = 1000;
     private static final int ROWS_BETWEEN_CHECKS = 1024;
+    static final long NO_LIMIT = Long.MAX_VALUE;
     private static final int MAX_LOOKUPS_IN_MEMORY = 1000;
     private static final int LOOKUPS_AT_ONCE = 1024;
     /** Of new rows in a shard, for the lists. The next search goes on from there. */
@@ -164,6 +168,10 @@ final class DividedRows
     /** For each segment whether it shares rows with another one. */
     private final boolean[] isShared;
     private final boolean isEmpty;
+    /** How many rows of all sources together can match a condition that is looked up, or {@link #NO_LIMIT} if each segment has its own limit. */
+    private final long limitOfAll;
+    /** About how many divided rows match the condition with the fewest of those that were left out for that. */
+    private double fewestLeftOut = Double.MAX_VALUE;
     /** For each source the rows that may match, ascending, or {@code null} for all that are divided. */
     @Nullable
     private int[][] candidates;
@@ -171,11 +179,15 @@ final class DividedRows
     @Nullable
     private SegmentCondition leading;
     private boolean isAnyLeftOut;
-    /** About how many rows match one of the conditions among which the leading one was chosen. */
-    private final double matchesOfAll;
+    @Nullable
+    private LeadingCondition counts;
+    /** Of all rows, those that are divided and in the ranges of the search. Negative until somebody asks. */
+    private double share = -1;
+    /** Of {@link #lookUpLeftOut} at least, in rows that could be read instead. */
+    private final long costOfLookUps;
     /** Conditions that a candidate may not match. */
     private final List<SegmentCondition> leftOut = new ArrayList<>();
-    /** How many were left out so far, as too many rows match them or no part can decide them. */
+    /** How many were left out so far, as too many rows match them. */
     private int leftOutCount;
     /** The memory of what is held only until some rows are found is counted for it. */
     private final Object temporary = new Object();
@@ -194,13 +206,13 @@ final class DividedRows
      */
     DividedRows(JsonIndexView view, List<SegmentCondition> conditions, SearchLimit work) throws IOException
     {
-        this(view, conditions, false, work);
+        this(view, conditions, null, work);
     }
 
     /**
-     * @param isInNoOrder for a search that can find the divided rows when it gets to them, and doesn't need all their parts
+     * @param read how a search reads the rows of a page, or {@code null} if it needs all that match. Each row that a condition is left out for is read then
      */
-    DividedRows(JsonIndexView view, List<SegmentCondition> conditions, boolean isInNoOrder, SearchLimit work) throws IOException
+    DividedRows(JsonIndexView view, List<SegmentCondition> conditions, @Nullable ConditionChoice.Read read, SearchLimit work) throws IOException
     {
         this.view = view;
         this.work = work;
@@ -217,14 +229,17 @@ final class DividedRows
             hasRows |= hasRows(i);
         }
         isEmpty = !hasRows;
-        LeadingCondition choice = isEmpty || !isInNoOrder ? null : new LeadingCondition();
+        limitOfAll = read == null || read == ConditionChoice.Read.IN_NO_ORDER ? NO_LIMIT : limit(rowCount());
+        // such a search can find them when it gets to them
+        LeadingCondition choice = isEmpty || read != ConditionChoice.Read.IN_NO_ORDER ? null : counts();
         SegmentCondition first = choice == null ? null : choice.of(conditions);
         if (!isEmpty && (first == null || choice.areLookUpsBetter))
             findCandidates(conditions, true);
         // also if the look-ups found too many
         leading = candidates == null ? first : null;
-        isAnyLeftOut = leading != null && choice.isOneOfSeveral;
-        matchesOfAll = isAnyLeftOut ? choice.matchesOfAll() : 0;
+        isAnyLeftOut = leading != null ? choice.isOneOfSeveral : limitOfAll != NO_LIMIT && !leftOut.isEmpty();
+        // to go through the matches of several conditions leaves few to look up, and of one condition all are looked up
+        costOfLookUps = leading != null ? (long) (choice.matchesOfAll() / MATCHES_FOR_A_ROW) : isAnyLeftOut ? (long) (fewestLeftOut * askedForAKey() * SearchSteps.LOOKUP_IN_ORDER / read.steps) : 0;
         if (leading != null)
             Tracing.trace("Rows with columns in several SSTables or memtables are found by {} when the search gets to them", leading.paths());
         else if (!isEmpty)
@@ -256,21 +271,29 @@ final class DividedRows
     }
 
     /**
+     * @param place as {@link FilterConditions#addDividedRows}. A condition on it isn't left to the read
      * @return whether rows that some of the conditions rule out are read, and {@link #lookUpLeftOut} can find out which
      */
-    boolean isAnyLeftOut()
+    boolean isAnyLeftOut(@Nullable String place)
     {
-        return isAnyLeftOut;
+        if (!isAnyLeftOut || place == null)
+            return isAnyLeftOut;
+        for (SegmentCondition condition : leftOut)
+        {
+            if (!condition.isAt(place))
+                return true;
+        }
+        return false;
     }
 
     /**
-     * A condition is left out if it seems to match more than one row of so many, so a search should find its page among fewer than these.
+     * As many as the look-ups cost, so that a search never takes longer than about twice the better way.
      *
-     * @return how many rows a search should read in vain before it calls {@link #lookUpLeftOut}, no more than it costs to go through all matches
+     * @return how many rows a search should read in vain before it calls {@link #lookUpLeftOut}
      */
-    long readsBeforeLookUps(int wanted)
+    long readsBeforeLookUps()
     {
-        return Math.min((long) ROWS_FOR_A_MATCH * wanted, (long) (matchesOfAll / MATCHES_FOR_A_ROW));
+        return costOfLookUps;
     }
 
     /**
@@ -282,20 +305,25 @@ final class DividedRows
     boolean lookUpLeftOut(List<SegmentCondition> conditions) throws IOException
     {
         isAnyLeftOut = false;
-        leftOut.clear();
-        leftOutCount = 0;
-        try
+        if (candidates == null)
         {
-            findCandidates(conditions, false);
-            testCandidates();
+            leftOut.clear();
+            leftOutCount = 0;
+            try
+            {
+                findCandidates(conditions, false);
+                if (areLateLookUpsRefused)
+                    throw new FilterTooLargeException("For a test");
+            }
+            catch (FilterTooLargeException e)
+            {
+                // the search can go on as before
+                candidates = null;
+                work.release(temporary);
+                work.release(this, temporary);
+            }
         }
-        catch (FilterTooLargeException e)
-        {
-            // the search can go on as before
-            candidates = null;
-            work.release(temporary);
-            work.release(this, temporary);
-        }
+        testCandidates();
         Tracing.trace("After many were read, {} rows with columns in several SSTables or memtables can match", candidates == null ? "all" : count(candidates));
         if (candidates == null)
             return false;
@@ -304,6 +332,65 @@ final class DividedRows
             work.release(this, source);
         leading = null;
         return true;
+    }
+
+    /**
+     * @return the share of the rows of all sources that are divided, about
+     */
+    private double shareOfDivided()
+    {
+        long divided = 0;
+        for (int source = 0; source < sources.size(); source++)
+            divided += countInMemory(source) + (isShared[source] ? view.sharedRows().count(view.segments().get(source).segment) : 0);
+        return Math.min(1, (double) divided / Math.max(1, rowCount()));
+    }
+
+    /**
+     * @return the share of the rows of all sources that are in the ranges of the search, about
+     */
+    private double shareInRanges() throws IOException
+    {
+        long inRanges = 0;
+        for (JsonIndexView.Segment segment : view.segments())
+        {
+            int[] runs = segment.rowsIn(work);
+            for (int i = 0; i < runs.length; i += 2)
+                inRanges += runs[i + 1] - runs[i];
+        }
+        for (JsonIndexView.Shard shard : view.shards())
+            inRanges += view.canHaveRowsIn(shard.documents.bounds) ? shard.end : 0;
+        return (double) inRanges / Math.max(1, rowCount());
+    }
+
+    /**
+     * @return about how many divided rows in the ranges match a condition, 0 if nobody knows
+     */
+    private double expected(SegmentCondition condition) throws IOException
+    {
+        double matches = counts().matches(condition);
+        if (matches > rowCount())
+            return 0;
+        if (share < 0)
+            share = shareOfDivided() * shareInRanges();
+        return matches * share;
+    }
+
+    private LeadingCondition counts()
+    {
+        if (counts == null)
+            counts = new LeadingCondition();
+        return counts;
+    }
+
+    /**
+     * @return how many sources are asked for each key that is looked up
+     */
+    private int askedForAKey()
+    {
+        int asked = shardsOfKeys().size();
+        for (int source = 0; source < view.segments().size(); source++)
+            asked += hasRows(source) ? 1 : 0;
+        return asked;
     }
 
     private long rowCount()
@@ -327,11 +414,19 @@ final class DividedRows
     }
 
     /**
-     * @return how many rows of a segment can match a condition that is looked up
+     * @return how many of so many rows can match a condition that is looked up
      */
     private static long limit(long rows)
     {
         return Math.max(minMatches, rows / ROWS_FOR_A_MATCH);
+    }
+
+    /**
+     * @param before how many match in the sources before
+     */
+    private long limitOfSource(int source, long before)
+    {
+        return sources.get(source) instanceof JsonIndexView.Segment ? before + limit(rowCount(source)) : NO_LIMIT;
     }
 
     /**
@@ -509,7 +604,7 @@ final class DividedRows
             List<SegmentCondition> all = new ArrayList<>(conditions.size());
             for (SegmentCondition condition : conditions)
             {
-                if (canLead(condition))
+                if (condition.isKnownFromParts())
                     all.add(leading(condition));
             }
             if (all.size() <= 1)
@@ -533,19 +628,6 @@ final class DividedRows
             }
             areLookUpsBetter |= withFew > 1;
             return fewest;
-        }
-
-        private boolean canLead(SegmentCondition condition)
-        {
-            if (!condition.isKnownFromParts())
-                return false;
-            // one of all is enough, and of alternatives each has to
-            for (SegmentCondition member : condition.members())
-            {
-                if (canLead(member) == condition.isIntersection())
-                    return condition.isIntersection();
-            }
-            return !condition.isIntersection();
         }
 
         private SegmentCondition leading(SegmentCondition condition) throws IOException
@@ -595,15 +677,15 @@ final class DividedRows
         /**
          * Counts until it is clear that more than few rows match. Those seen stand for the others then.
          *
-         * @return about how many rows of all segments and shards match, all if nobody knows. A segment can have only some of the columns, so one of them isn't enough
+         * @return about how many rows of all segments and shards match, more than there are if nobody knows. A segment can have only some of the columns, so one of them isn't enough
          */
         private double matches(SegmentCondition condition) throws IOException
         {
             if (!condition.isKnownFromParts())
-                return allRows;
+                return allRows + 1;
             if (condition.isIntersection())
             {
-                double fewest = allRows;
+                double fewest = allRows + 1;
                 for (SegmentCondition member : condition.members())
                     fewest = Math.min(fewest, matches(member));
                 return fewest;
@@ -612,7 +694,12 @@ final class DividedRows
             {
                 double matches = 0;
                 for (SegmentCondition member : condition.members())
-                    matches += matches(member);
+                {
+                    double ofMember = matches(member);
+                    if (ofMember > allRows)
+                        return ofMember;
+                    matches += ofMember;
+                }
                 return Math.min(allRows, matches);
             }
             Double known = counted.get(condition);
@@ -620,7 +707,7 @@ final class DividedRows
                 return known;
             double matches = isCounted(condition) ? count(condition) : ConditionEstimate.UNKNOWN_ROWS;
             if (matches == ConditionEstimate.UNKNOWN_ROWS)
-                return allRows;
+                return allRows + 1;
             counted.put(condition, matches);
             return matches;
         }
@@ -932,9 +1019,15 @@ final class DividedRows
         {
             int before = leftOutCount;
             boolean isFirst = all == null;
-            Matches matches = matches(condition, all == null ? most : Math.min(most, MATCHES_FOR_A_ROW * all.tokens.size()), hasLimit);
-            if (matches == null)
+            // to go through its matches would only show that they are too many
+            double expected = hasLimit && limitOfAll != NO_LIMIT ? expected(condition) : 0;
+            Matches matches = expected > limitOfAll ? null : matches(condition, all == null ? most : Math.min(most, MATCHES_FOR_A_ROW * all.tokens.size()), hasLimit);
+            // the look-ups don't help with the others either
+            if (matches == null && condition.isKnownFromParts())
+            {
+                fewestLeftOut = Math.min(fewestLeftOut, Math.max(expected, limitOfAll));
                 leftOutCount++;
+            }
             // the tokens of the first ones are kept
             if (matches == null || !isFirst)
                 release(condition);
@@ -964,10 +1057,9 @@ final class DividedRows
     {
         if (conditions.size() <= 1)
             return conditions;
-        LeadingCondition counts = new LeadingCondition();
         Map<SegmentCondition, Double> matches = new IdentityHashMap<>();
         for (SegmentCondition condition : conditions)
-            matches.put(condition, counts.matches(condition));
+            matches.put(condition, counts().matches(condition));
         List<SegmentCondition> sorted = new ArrayList<>(conditions);
         sorted.sort(Comparator.comparingDouble(matches::get));
         return sorted;
@@ -989,74 +1081,102 @@ final class DividedRows
             for (SegmentCondition member : condition.members())
             {
                 Matches matches = matches(member, most, hasLimit);
-                if (matches == null)
+                if (matches == null || hasLimit && any.tokens.size() + matches.tokens.size() > limitOfAll)
                     return null;
                 any.addAll(matches);
             }
             return any;
         }
-        for (int i = 0; i < sources.size(); i++)
+        // the key pages are only read if there aren't too many in all of them
+        IntArrayList[] rows = new IntArrayList[sources.size()];
+        long found = 0;
+        for (int i = 0; i < rows.length; i++)
         {
-            if (!addMatches(i, condition, any, most, hasLimit))
+            rows[i] = matching(i, condition, found, most, !hasLimit ? NO_LIMIT : limitOfAll == NO_LIMIT ? limitOfSource(i, found) : limitOfAll);
+            if (rows[i] == null)
                 return null;
+            found += rows[i].size();
         }
+        for (int i = 0; i < rows.length; i++)
+            addAll(i, rows[i], any);
         return any;
     }
 
     /**
      * Adds the divided rows of a source that match.
      *
-     * @return false if too many rows match
+     * @return false if too many rows of a segment match
      */
-    private boolean addMatches(int source, SegmentCondition condition, Matches matches, long most, boolean hasLimit) throws IOException
+    private boolean addMatches(int source, SegmentCondition condition, Matches matches) throws IOException
     {
+        int found = matches.tokens.size();
+        IntArrayList rows = matching(source, condition, found, Long.MAX_VALUE, limitOfSource(source, found));
+        if (rows == null)
+            return false;
+        addAll(source, rows, matches);
+        return true;
+    }
+
+    private void addAll(int source, IntArrayList rows, Matches matches) throws IOException
+    {
+        for (int i = 0; i < rows.size(); i++)
+            matches.add(token(source, rows.get(i)), place(source, rows.get(i)));
+    }
+
+    /**
+     * @param before how many match in the sources before
+     * @return the divided rows of a source that match, {@code null} if there are too many together with those before
+     */
+    @Nullable
+    private IntArrayList matching(int source, SegmentCondition condition, long before, long most, long limit) throws IOException
+    {
+        IntArrayList rows = new IntArrayList();
         if (!hasRows(source))
-            return true;
+            return rows;
         if (sources.get(source) instanceof JsonIndexView.Shard)
         {
             MemtableDocuments.Shard documents = ((JsonIndexView.Shard) sources.get(source)).documents;
             if (!view.canHaveRowsIn(documents.bounds))
-                return true;
+                return rows;
             RowIterator found = view.searchedShard(source - view.segments().size()).rows(List.of(condition), true, work).iterator();
-            long passed = matches.tokens.size();
+            long passed = before;
             try (Walk divided = new Walk(source))
             {
                 for (int row = found.next(); row != RowIterator.END; row = found.next())
                 {
                     if (++passed > most)
-                        return false;
+                        return null;
                     if (!divided.contains(row) || !view.isInRanges(documents.key(row)))
                         continue;
-                    matches.add(token(source, row), place(source, row));
-                    if ((matches.tokens.size() & ROWS_BETWEEN_CHECKS - 1) == 0 && !work.tryHold(temporary, condition, (long) BYTES_OF_A_MATCH * (matches.tokens.size() + ROWS_BETWEEN_CHECKS)))
-                        return false;
+                    rows.add(row);
+                    if (before + rows.size() > limit)
+                        return null;
+                    if ((rows.size() & ROWS_BETWEEN_CHECKS - 1) == 0 && !work.tryHold(temporary, condition, BYTES_OF_A_MATCH * (before + rows.size() + ROWS_BETWEEN_CHECKS)))
+                        return null;
                 }
             }
-            return true;
+            return work.tryHold(temporary, condition, BYTES_OF_A_MATCH * (before + rows.size())) ? rows : null;
         }
 
         JsonIndexView.Segment segment = (JsonIndexView.Segment) sources.get(source);
         int[] ranges = segment.rowsIn(work);
         if (ranges.length == 0)
-            return true;
-        long limit = hasLimit ? Math.min(most, limit(segment.rowCount())) : most;
+            return rows;
+        long left = Math.min(most, limit) - before;
         int[] batch = new int[rowsAtOnce];
-        IntArrayList rows = new IntArrayList();
         try (ListedRows divided = listed(source); RowSearch search = search(segment, divided, condition, ranges))
         {
             for (int size = search.next(batch); size > 0; size = search.next(batch))
             {
-                if (rows.size() + size > limit || !work.tryHold(temporary, condition, (long) BYTES_OF_A_MATCH * (matches.tokens.size() + rows.size() + size)))
-                    return false;
-                if (hasLimit && search.projectedRows() > TIMES_OF_LIMIT * limit)
-                    return false;
+                if (rows.size() + size > left || !work.tryHold(temporary, condition, BYTES_OF_A_MATCH * (before + rows.size() + size)))
+                    return null;
+                if (limit != NO_LIMIT && search.projectedRows() > TIMES_OF_LIMIT * left)
+                    return null;
                 rows.add(batch, 0, size);
             }
         }
         work.spend(SearchSteps.ROW_TESTED * rows.size());
-        for (int i = 0; i < rows.size(); i++)
-            matches.add(token(source, rows.get(i)), place(source, rows.get(i)));
-        return true;
+        return rows;
     }
 
     /**
@@ -1298,12 +1418,35 @@ final class DividedRows
      *
      * @param columns those with the values that give the place, {@code null} if it is one value, which one part has
      * @param hasPlace a condition that one of the parts of each row with a place matches, or {@code null}
+     * @param most {@link #NO_LIMIT} for all, however many they are
+     * @return false if they are more than that, or can be, and none was given
      */
-    void forEachWithoutPlace(@Nullable List<String> columns, @Nullable SegmentCondition hasPlace, RowConsumer consumer) throws IOException
+    boolean forEachWithoutPlace(@Nullable List<String> columns, @Nullable SegmentCondition hasPlace, long most, RowConsumer consumer) throws IOException
     {
         try
         {
-            findWithoutPlace(columns, hasPlace, consumer);
+            int[][] rows;
+            try
+            {
+                rows = findWithoutPlace(columns, hasPlace, most);
+            }
+            catch (FilterTooLargeException e)
+            {
+                if (most == NO_LIMIT)
+                    throw e;
+                return false;
+            }
+            if (rows == null)
+            {
+                forEachCandidate(consumer);
+                return true;
+            }
+            for (int source = 0; source < sources.size(); source++)
+            {
+                for (int row : rows[source])
+                    acceptOnce(source, row, consumer);
+            }
+            return true;
         }
         finally
         {
@@ -1311,22 +1454,25 @@ final class DividedRows
         }
     }
 
-    private void findWithoutPlace(@Nullable List<String> columns, @Nullable SegmentCondition hasPlace, RowConsumer consumer) throws IOException
+    /**
+     * @return {@code null} for all candidates, if nobody knows which of them
+     */
+    @Nullable
+    private int[][] findWithoutPlace(@Nullable List<String> columns, @Nullable SegmentCondition hasPlace, long most) throws IOException
     {
         Matches withPlace = hasPlace == null ? null : new Matches();
         for (int source = 0; source < sources.size() && withPlace != null; source++)
         {
-            if (!addMatches(source, hasPlace, withPlace, Long.MAX_VALUE, true))
+            if (!addMatches(source, hasPlace, withPlace))
                 withPlace = null;
         }
         Matches wanted = new Matches();
         if (columns != null && !addInSeveral(hasPart(columns), wanted))
         {
+            if (withPlace == null && most != NO_LIMIT)
+                throw new FilterTooLargeException("Nobody knows how many rows have no place");
             if (withPlace == null)
-            {
-                forEachCandidate(consumer);
-                return;
-            }
+                return null;
             wanted = withPlace;
         }
         else
@@ -1335,14 +1481,10 @@ final class DividedRows
             if (withPlace != null)
                 wanted.retain(LongHashSet.from(withPlace.tokens.toArray()));
         }
-        if (wanted.tokens.isEmpty())
-            return;
-        int[][] rows = inAllSources(wanted);
-        for (int source = 0; source < sources.size(); source++)
-        {
-            for (int row : rows[source])
-                acceptOnce(source, row, consumer);
-        }
+        // several can be of one row
+        if (LongHashSet.from(wanted.tokens.toArray()).size() > most)
+            throw new FilterTooLargeException("More than " + most + " rows have no place");
+        return inAllSources(wanted);
     }
 
     /**
@@ -2435,14 +2577,17 @@ final class DividedRows
             return;
         // other sources have parts of the row, and a shard can have several versions of it
         RowKey key = sources.get(source).rowKey(row);
-        if (!given.add(key))
+        if (given.contains(key))
             return;
-        bytesOfGiven += JsonCount.BYTES_OF_A_KEY + key.partitionKey.getKey().remaining();
-        if (bytesOfGiven > bytesHeld)
+        long bytes = bytesOfGiven + JsonCount.BYTES_OF_A_KEY + key.partitionKey.getKey().remaining();
+        if (bytes > bytesHeld)
         {
-            bytesHeld = bytesOfGiven + ROWS_BETWEEN_CHECKS * JsonCount.BYTES_OF_A_KEY;
-            work.hold(this, given, bytesHeld);
+            long held = bytes + ROWS_BETWEEN_CHECKS * JsonCount.BYTES_OF_A_KEY;
+            work.hold(this, given, held);
+            bytesHeld = held;
         }
+        given.add(key);
+        bytesOfGiven = bytes;
         consumer.accept(sources.get(source), row);
     }
 
@@ -2468,7 +2613,7 @@ final class DividedRows
         for (int source = 0; source < sources.size(); source++)
         {
             Matches matches = new Matches();
-            if (!addMatches(source, condition, matches, Long.MAX_VALUE, true))
+            if (!addMatches(source, condition, matches))
             {
                 if (source >= view.segments().size())
                     return false;

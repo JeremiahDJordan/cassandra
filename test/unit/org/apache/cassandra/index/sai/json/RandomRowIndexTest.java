@@ -142,6 +142,7 @@ public class RandomRowIndexTest extends JsonIndexTester
     {
         DividedRows.minMatches = 4096;
         DividedRows.rowsAtOnce = 1024;
+        DividedRows.areLateLookUpsRefused = false;
         SharedRows.rowsOfAPart = 1 << 18;
         setBatches(false);
     }
@@ -180,7 +181,8 @@ public class RandomRowIndexTest extends JsonIndexTester
         // the ways for many rows
         // with a few at once it can be told from them that there are too many
         DividedRows.rowsAtOnce = random.nextBoolean() ? 2 : 1024;
-        DividedRows.minMatches = random.nextBoolean() ? 1 + random.nextInt(4) : 4096;
+        DividedRows.areLateLookUpsRefused = random.nextInt(4) == 0;
+        DividedRows.minMatches = random.nextBoolean() ? 1 + random.nextInt(random.nextBoolean() ? 4 : 60) : 4096;
         SharedRows.rowsOfAPart = random.nextBoolean() ? 2 : 1 << 18;
         setBatches(random.nextBoolean());
         create();

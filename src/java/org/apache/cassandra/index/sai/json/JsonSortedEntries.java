@@ -451,6 +451,9 @@ final class JsonSortedEntries extends BatchedEntries
                 rejected(hit.found(value), partition.partitionLevelDeletion(), row);
             else if (after == null || order.compare(place, after) > 0)
                 ofValue.add(hit.found(place.sortKey));
+            // the next search begins with the same string
+            if (areTooManyInVain() && lookUpAll())
+                return;
         }
         ofValue.sort((left, right) -> order.compare(left.place, right.place));
         found.addAll(ofValue);

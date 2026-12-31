@@ -50,6 +50,7 @@ import org.apache.cassandra.db.compaction.CompactionManager;
 import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.index.json.search.PageLimit;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.inject.Injections;
@@ -139,6 +140,7 @@ public class RandomPartsTest extends JsonIndexTester
     {
         DividedRows.minMatches = 4096;
         DividedRows.rowsAtOnce = 1024;
+        DividedRows.areLateLookUpsRefused = false;
         DividedRows.minLookUps = 1000;
         SharedRows.rowsOfAPart = 1 << 18;
         DividedRows.stepsOfWalkPerLookUp = 8;
@@ -209,7 +211,8 @@ public class RandomPartsTest extends JsonIndexTester
         }
         // with a few at once it can be told from them that there are too many
         DividedRows.rowsAtOnce = random.nextBoolean() ? 2 : 1024;
-        DividedRows.minMatches = random.nextBoolean() ? 1 + random.nextInt(4) : 4096;
+        DividedRows.areLateLookUpsRefused = random.nextInt(4) == 0;
+        DividedRows.minMatches = random.nextBoolean() ? 1 + random.nextInt(random.nextBoolean() ? 4 : 60) : 4096;
         // otherwise so few rows never ask for lists
         DividedRows.minLookUps = random.nextBoolean() ? 0 : 1000;
         SharedRows.rowsOfAPart = random.nextBoolean() ? 2 : 1 << 18;
@@ -391,14 +394,20 @@ public class RandomPartsTest extends JsonIndexTester
             // some combinations aren't supported
             return;
         }
-        String search = "seed " + seed + ": " + where + expression + " limit " + limit + " in pages of " + pageSize;
+        // of all queries of the node together, a few KiB to about 1 MiB for one
+        int memoryKiB = random.nextInt(4) == 0 ? 64 << random.nextInt(10) : 0;
+        String search = "seed " + seed + ": " + where + expression + " limit " + limit + " in pages of " + pageSize + (memoryKiB == 0 ? "" : " with " + memoryKiB + " KiB");
         List<Integer> found;
-        try
+        try (WithProperties memory = new WithProperties())
         {
+            if (memoryKiB > 0)
+                memory.set(CassandraRelevantProperties.JSON_INDEX_MAX_MEMORY_OF_FILTERS, memoryKiB + "KiB");
             found = ids(parts, index, where, expression, limit, pageSize);
         }
         catch (Throwable t)
         {
+            if (memoryKiB > 0 && t instanceof InvalidRequestException && t.getMessage().contains("too expensive"))
+                return;
             throw new AssertionError(search, t);
         }
         if (isRanked)
