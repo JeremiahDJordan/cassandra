@@ -1862,6 +1862,19 @@ abstract public class Plan
         {
             return (RowsIteration) super.limitIntersectedClauses(clauseLimit);
         }
+
+        /**
+         * Returns this plan with its {@link KeysSort} replaced by the ordered scan, or null if it has none or if that
+         * would skip an index that a hint includes.
+         */
+        @Nullable
+        final RowsIteration withSortThenFilter()
+        {
+            KeysSort sort = firstNodeOfType(KeysSort.class);
+            if (sort == null || sort.usesIncludedIndex())
+                return null;
+            return (RowsIteration) replaceNode(sort.id, sort.getSortThenFilterScan(sort.getOrderingRestriction()));
+        }
     }
 
     /**
