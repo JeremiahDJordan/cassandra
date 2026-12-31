@@ -84,6 +84,7 @@ import org.apache.cassandra.db.view.ViewUtils;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.exceptions.CasWriteTimeoutException;
 import org.apache.cassandra.exceptions.CasWriteUnknownResultException;
+import org.apache.cassandra.exceptions.InternalRequestExecutionException;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.exceptions.IsBootstrappingException;
 import org.apache.cassandra.exceptions.OverloadedException;
@@ -103,6 +104,8 @@ import org.apache.cassandra.gms.Gossiper;
 import org.apache.cassandra.gms.IFailureDetector;
 import org.apache.cassandra.hints.Hint;
 import org.apache.cassandra.hints.HintsService;
+import org.apache.cassandra.index.IndexBuildInProgressException;
+import org.apache.cassandra.index.IndexNotAvailableException;
 import org.apache.cassandra.index.sai.utils.AbortedOperationException;
 import org.apache.cassandra.locator.AbstractReplicationStrategy;
 import org.apache.cassandra.locator.DynamicEndpointSnitch;
@@ -115,6 +118,7 @@ import org.apache.cassandra.locator.ReplicaPlan;
 import org.apache.cassandra.locator.ReplicaPlans;
 import org.apache.cassandra.locator.Replicas;
 import org.apache.cassandra.metrics.CASClientRequestMetrics;
+import org.apache.cassandra.metrics.ClientRangeRequestMetrics;
 import org.apache.cassandra.metrics.ClientRequestSizeMetrics;
 import org.apache.cassandra.metrics.ClientRequestsMetrics;
 import org.apache.cassandra.metrics.ClientRequestsMetricsProvider;
@@ -151,6 +155,8 @@ import org.apache.cassandra.service.paxos.PaxosUtils;
 import org.apache.cassandra.service.paxos.PrepareResponse;
 import org.apache.cassandra.service.reads.AbstractReadExecutor;
 import org.apache.cassandra.service.reads.ReadCallback;
+import org.apache.cassandra.service.reads.RecordedPartitionIterator;
+import org.apache.cassandra.service.reads.range.RangeCommandIterator;
 import org.apache.cassandra.service.reads.range.RangeCommands;
 import org.apache.cassandra.service.reads.repair.ReadRepair;
 import org.apache.cassandra.tracing.Tracing;
@@ -2406,6 +2412,37 @@ public class StorageProxy implements StorageProxyMBean
                                          ClientState clientState,
                                          Dispatcher.RequestTime requestTime)
     {
+        return trackedRead(group, consistencyLevel, clientState,
+                           readTracker -> read(group, consistencyLevel, clientState, requestTime, readTracker));
+    }
+
+    /**
+     * Reads some partitions in another way than one after the other, with the checks and counts of any other read. All that is
+     * done for the rows is one read.
+     *
+     * @param read is called once the read is allowed. Its rows can be read while they are asked for
+     */
+    public static PartitionIterator read(SinglePartitionReadCommand.Group group,
+                                         ConsistencyLevel consistencyLevel,
+                                         ClientState clientState,
+                                         Dispatcher.RequestTime requestTime,
+                                         Function<QueryInfoTracker.ReadTracker, PartitionIterator> read)
+    {
+        return trackedRead(group, consistencyLevel, clientState, readTracker -> {
+            checkSinglePartitionReadGates(group, consistencyLevel);
+            ClientRequestsMetrics metrics = ClientRequestsMetricsProvider.instance.metrics(group.metadata().keyspace);
+            long start = nanoTime();
+            return new RecordedPartitionIterator(read, readTracker,
+                                                 failure -> recordReadFailure(metrics, group, consistencyLevel, failure),
+                                                 () -> recordReadLatency(metrics, group, consistencyLevel, requestTime, start));
+        });
+    }
+
+    private static PartitionIterator trackedRead(SinglePartitionReadCommand.Group group,
+                                                 ConsistencyLevel consistencyLevel,
+                                                 ClientState clientState,
+                                                 Function<QueryInfoTracker.ReadTracker, PartitionIterator> read)
+    {
         QueryInfoTracker.ReadTracker readTracker = StorageProxy.queryTracker().onRead(clientState,
                                                                                       group.metadata(),
                                                                                       group.queries,
@@ -2426,7 +2463,7 @@ public class StorageProxy implements StorageProxyMBean
             requestSensors.registerSensor(requestContext, Type.WRITE_COST); // covers the Paxos write work of SERIAL/LOCAL_SERIAL reads
         requestSensors.registerSensor(requestContext, Type.TOTAL_COST);
         RequestTracker.instance.set(requestSensors);
-        PartitionIterator partitions = read(group, consistencyLevel, clientState, requestTime, readTracker);
+        PartitionIterator partitions = read.apply(readTracker);
         partitions = PartitionIterators.filteredRowTrackingIterator(partitions, readTracker::onFilteredPartition, readTracker::onFilteredRow, readTracker::onFilteredRow);
 
         // Partition iteration is lazy: compute cost sensors once the iterator is fully consumed.
@@ -2443,15 +2480,11 @@ public class StorageProxy implements StorageProxyMBean
     }
 
     /**
-     * Performs the actual reading of a row out of the StorageService, fetching
-     * a specific set of column names from a given column family.
+     * Refuses a read that this node or its operator doesn't allow.
      */
-    public static PartitionIterator read(SinglePartitionReadCommand.Group group,
-                                         ConsistencyLevel consistencyLevel,
-                                         ClientState clientState,
-                                         Dispatcher.RequestTime requestTime,
-                                         QueryInfoTracker.ReadTracker readTracker)
-    throws UnavailableException, IsBootstrappingException, ReadFailureException, ReadTimeoutException, InvalidRequestException
+    public static void checkSinglePartitionReadGates(SinglePartitionReadCommand.Group group,
+                                                     ConsistencyLevel consistencyLevel)
+    throws IsBootstrappingException, InvalidRequestException
     {
         DseReadGuard.checkReadCommands(group.queries);
 
@@ -2472,10 +2505,31 @@ public class StorageProxy implements StorageProxyMBean
             for (SinglePartitionReadCommand command : group.queries)
                 checkReadDenylist(command.metadata(), command.partitionKey());
         }
+    }
 
-        return consistencyLevel.isSerialConsistency()
-             ? readWithPaxos(group, consistencyLevel, clientState, requestTime, readTracker)
-             : readRegular(group, consistencyLevel, requestTime, readTracker);
+    /**
+     * Performs the actual reading of a row out of the StorageService, fetching
+     * a specific set of column names from a given column family.
+     */
+    public static PartitionIterator read(SinglePartitionReadCommand.Group group,
+                                         ConsistencyLevel consistencyLevel,
+                                         ClientState clientState,
+                                         Dispatcher.RequestTime requestTime,
+                                         QueryInfoTracker.ReadTracker readTracker)
+    throws UnavailableException, IsBootstrappingException, ReadFailureException, ReadTimeoutException, InvalidRequestException
+    {
+        checkSinglePartitionReadGates(group, consistencyLevel);
+
+        try
+        {
+            return consistencyLevel.isSerialConsistency()
+                 ? readWithPaxos(group, consistencyLevel, clientState, requestTime, readTracker)
+                 : readRegular(group, consistencyLevel, requestTime, readTracker);
+        }
+        catch (ReadFailureException e)
+        {
+            throw group.explainFailure(e);
+        }
     }
 
     private static void checkReadDenylist(TableMetadata metadata, DecoratedKey key)
@@ -2786,56 +2840,65 @@ public class StorageProxy implements StorageProxyMBean
                 result = group.limits().filter(result, group.nowInSec(), group.selectsFullPartition(), enforceStrictLiveness);
             return result;
         }
-        catch (UnavailableException e)
+        catch (UnavailableException | ReadTimeoutException | ReadFailureException e)
         {
-            metrics.readMetrics.unavailables.mark();
-            metrics.readMetricsForLevel(consistencyLevel).unavailables.mark();
-            logRequestException(e, group.queries);
-            readTracker.onError(e);
-            throw e;
-        }
-        catch (ReadTimeoutException e)
-        {
-            metrics.readMetrics.timeouts.mark();
-            metrics.readMetricsForLevel(consistencyLevel).timeouts.mark();
-            logRequestException(e, group.queries);
-            readTracker.onError(e);
-            throw e;
-        }
-        catch (ReadAbortException e)
-        {
-            recordReadRegularAbort(consistencyLevel, e, metrics);
-            readTracker.onError(e);
-            throw e;
-        }
-        catch (ReadFailureException e)
-        {
-            metrics.readMetrics.failures.mark();
-            metrics.readMetricsForLevel(consistencyLevel).failures.mark();
+            recordReadFailure(metrics, group, consistencyLevel, e);
             readTracker.onError(e);
             throw e;
         }
         finally
         {
-            // We don't base latency tracking on the startedAtNanos of the RequestTime because queries which involve
-            // internal paging may be composed of multiple distinct reads, whereas RequestTime relates to the single
-            // client request. This is a measure of how long this specific individual read took, not total time since
-            // processing of the client began.
-            long endTime = nanoTime();
-            long latency = endTime - start;
-            long serviceLatency = endTime - requestTime.startedAtNanos();
-            metrics.readMetrics.executionTimeMetrics.addNano(latency);
-            metrics.readMetrics.serviceTimeMetrics.addNano(serviceLatency);
-            metrics.readMetricsForLevel(consistencyLevel).executionTimeMetrics.addNano(latency);
-            metrics.readMetricsForLevel(consistencyLevel).serviceTimeMetrics.addNano(serviceLatency);
-            // TODO avoid giving every command the same latency number.  Can fix this in CASSADRA-5329
-            for (ReadCommand command : group.queries)
-            {
-                // the table may have been dropped during the read
-                ColumnFamilyStore cfs = Keyspace.getStoreIfLoaded(command.metadata());
-                if (cfs != null)
-                    cfs.metric.coordinatorReadLatency.update(latency, TimeUnit.NANOSECONDS);
-            }
+            recordReadLatency(metrics, group, consistencyLevel, requestTime, start);
+        }
+    }
+
+    private static void recordReadFailure(ClientRequestsMetrics metrics, SinglePartitionReadCommand.Group group, ConsistencyLevel consistencyLevel,
+                                          RequestExecutionException e)
+    {
+        if (e instanceof UnavailableException)
+        {
+            metrics.readMetrics.unavailables.mark();
+            metrics.readMetricsForLevel(consistencyLevel).unavailables.mark();
+            logRequestException(e, group.queries);
+        }
+        else if (e instanceof ReadTimeoutException)
+        {
+            metrics.readMetrics.timeouts.mark();
+            metrics.readMetricsForLevel(consistencyLevel).timeouts.mark();
+            logRequestException(e, group.queries);
+        }
+        else if (e instanceof ReadAbortException)
+        {
+            recordReadRegularAbort(consistencyLevel, e, metrics);
+        }
+        else
+        {
+            metrics.readMetrics.failures.mark();
+            metrics.readMetricsForLevel(consistencyLevel).failures.mark();
+        }
+    }
+
+    private static void recordReadLatency(ClientRequestsMetrics metrics, SinglePartitionReadCommand.Group group, ConsistencyLevel consistencyLevel,
+                                          Dispatcher.RequestTime requestTime, long start)
+    {
+        // We don't base latency tracking on the startedAtNanos of the RequestTime because queries which involve
+        // internal paging may be composed of multiple distinct reads, whereas RequestTime relates to the single
+        // client request. This is a measure of how long this specific individual read took, not total time since
+        // processing of the client began.
+        long endTime = nanoTime();
+        long latency = endTime - start;
+        long serviceLatency = endTime - requestTime.startedAtNanos();
+        metrics.readMetrics.executionTimeMetrics.addNano(latency);
+        metrics.readMetrics.serviceTimeMetrics.addNano(serviceLatency);
+        metrics.readMetricsForLevel(consistencyLevel).executionTimeMetrics.addNano(latency);
+        metrics.readMetricsForLevel(consistencyLevel).serviceTimeMetrics.addNano(serviceLatency);
+        // TODO avoid giving every command the same latency number.  Can fix this in CASSADRA-5329
+        for (ReadCommand command : group.queries)
+        {
+            // the table may have been dropped during the read
+            ColumnFamilyStore cfs = Keyspace.getStoreIfLoaded(command.metadata());
+            if (cfs != null)
+                cfs.metric.coordinatorReadLatency.update(latency, TimeUnit.NANOSECONDS);
         }
     }
 
@@ -3064,11 +3127,17 @@ public class StorageProxy implements StorageProxyMBean
                     handler.onFailure(FBUtilities.getBroadcastAddressAndPort(), RequestFailureReason.READ_TOO_MANY_TOMBSTONES);
                     logger.error(t.getMessage());
                 }
+                else if (t instanceof IndexNotAvailableException || t instanceof IndexBuildInProgressException)
+                {
+                    handler.onFailure(FBUtilities.getBroadcastAddressAndPort(), RequestFailureReason.forException(t));
+                    NoSpamLogger.log(logger, NoSpamLogger.Level.ERROR, 1, TimeUnit.SECONDS, t.getMessage());
+                }
                 else
                 {
                     handler.onFailure(FBUtilities.getBroadcastAddressAndPort(), RequestFailureReason.forException(t));
                     // the site throwing AbortedOperationException is responsible for logging it
-                    if (!(t instanceof AbortedOperationException))
+                    if (!(t instanceof AbortedOperationException)
+                        && !(t instanceof InternalRequestExecutionException && ((InternalRequestExecutionException) t).report()))
                         throw t;
                 }
             }
@@ -3093,10 +3162,7 @@ public class StorageProxy implements StorageProxyMBean
         }
     }
 
-    public static PartitionIterator getRangeSlice(PartitionRangeReadCommand command,
-                                                  ConsistencyLevel consistencyLevel,
-                                                  Dispatcher.RequestTime requestTime,
-                                                  ClientState clientState)
+    public static void checkRangeReadGates(PartitionRangeReadCommand command) throws InvalidRequestException
     {
         DseReadGuard.checkReadCommand(command);
 
@@ -3117,38 +3183,68 @@ public class StorageProxy implements StorageProxyMBean
                                                                 tokens));
             }
         }
+    }
+
+    public static PartitionIterator getRangeSlice(PartitionRangeReadCommand command,
+                                                  ConsistencyLevel consistencyLevel,
+                                                  Dispatcher.RequestTime requestTime,
+                                                  ClientState clientState)
+    {
+        // a query of one partition that replicas may not filter strictly
+        if (consistencyLevel.isSerialConsistency() && command.isLimitedToOnePartition())
+            return trackedRangeRead(command, consistencyLevel, clientState,
+                                    readTracker -> {
+                                        RequestSensors sensors = RequestTracker.instance.get();
+                                        Context context = Context.from(command);
+                                        sensors.registerSensor(context, Type.WRITE_EXECUTION_TIME);
+                                        sensors.registerSensor(context, Type.WRITE_BYTES);
+                                        sensors.registerSensor(Context.from(sensors), Type.WRITE_COST);
+                                        return readInPaxosRound(command,
+                                                                (DecoratedKey) command.dataRange().startKey(),
+                                                                consistencyLevel,
+                                                                clientState,
+                                                                requestTime,
+                                                                readTracker,
+                                                                consistency -> RangeCommands.partitions(command, consistency, requestTime, readTracker));
+                                    });
+
+        return trackedRangeRead(command, consistencyLevel, clientState,
+                                readTracker -> RangeCommands.partitions(command, consistencyLevel, requestTime, readTracker));
+    }
+
+    /**
+     * Reads a range in another order than that of the tokens, with the checks and counts of any other range read. All that is
+     * done for the rows is one read.
+     *
+     * @param read is called once the read is allowed. Its rows can be read while they are asked for
+     */
+    public static PartitionIterator getRangeSlice(PartitionRangeReadCommand command,
+                                                  ConsistencyLevel consistencyLevel,
+                                                  Dispatcher.RequestTime requestTime,
+                                                  ClientState clientState,
+                                                  Function<QueryInfoTracker.ReadTracker, PartitionIterator> read)
+    {
+        return trackedRangeRead(command, consistencyLevel, clientState,
+                                readTracker -> {
+                                    ClientRangeRequestMetrics metrics = ClientRequestsMetricsProvider.instance.metrics(command.metadata().keyspace).rangeMetrics;
+                                    return new RecordedPartitionIterator(read, readTracker,
+                                                                         failure -> RangeCommandIterator.recordFailure(metrics, command, failure),
+                                                                         () -> RangeCommandIterator.recordLatency(metrics, command, requestTime));
+                                });
+    }
+
+    private static PartitionIterator trackedRangeRead(PartitionRangeReadCommand command,
+                                                      ConsistencyLevel consistencyLevel,
+                                                      ClientState clientState,
+                                                      Function<QueryInfoTracker.ReadTracker, PartitionIterator> read)
+    {
+        checkRangeReadGates(command);
         QueryInfoTracker.ReadTracker readTracker = queryTracker().onRangeRead(clientState,
                                                                               command.metadata(),
                                                                               command,
                                                                               consistencyLevel);
-        // Request sensors are utilized to track usages from replicas serving a range request
-        RequestSensors sensors = SensorsFactory.instance.createRequestSensors(Set.of(command.metadata().keyspace));
-        Context context = Context.from(command);
-        sensors.registerSensor(context, Type.READ_BYTES);
-        sensors.registerSensor(context, Type.READ_EXECUTION_TIME);
-        Context requestContext = Context.from(sensors);
-        sensors.registerSensor(requestContext, Type.READ_COST);
-        sensors.registerSensor(requestContext, Type.TOTAL_COST);
-        RequestTracker.instance.set(sensors);
-
-        // a query of one partition that replicas may not filter strictly
-        boolean usesPaxos = consistencyLevel.isSerialConsistency() && command.isLimitedToOnePartition();
-        if (usesPaxos)
-        {
-            sensors.registerSensor(context, Type.WRITE_EXECUTION_TIME);
-            sensors.registerSensor(context, Type.WRITE_BYTES);
-            sensors.registerSensor(requestContext, Type.WRITE_COST);
-        }
-
-        PartitionIterator partitions = usesPaxos
-                                       ? readInPaxosRound(command,
-                                                          (DecoratedKey) command.dataRange().startKey(),
-                                                          consistencyLevel,
-                                                          clientState,
-                                                          requestTime,
-                                                          readTracker,
-                                                          consistency -> RangeCommands.partitions(command, consistency, requestTime, readTracker))
-                                       : RangeCommands.partitions(command, consistencyLevel, requestTime, readTracker);
+        RequestSensors sensors = startRangeReadSensors(command);
+        PartitionIterator partitions = read.apply(readTracker);
         partitions = PartitionIterators.filteredRowTrackingIterator(partitions, readTracker::onFilteredPartition, readTracker::onFilteredRow, readTracker::onFilteredRow);
 
         // Range reads are lazy: compute cost sensors once the iterator is fully consumed.
@@ -3162,6 +3258,19 @@ public class StorageProxy implements StorageProxyMBean
                 readTracker.onDone();
             }
         });
+    }
+
+    public static RequestSensors startRangeReadSensors(PartitionRangeReadCommand command)
+    {
+        RequestSensors sensors = SensorsFactory.instance.createRequestSensors(Set.of(command.metadata().keyspace));
+        Context context = Context.from(command);
+        sensors.registerSensor(context, Type.READ_BYTES);
+        sensors.registerSensor(context, Type.READ_EXECUTION_TIME);
+        Context requestContext = Context.from(sensors);
+        sensors.registerSensor(requestContext, Type.READ_COST);
+        sensors.registerSensor(requestContext, Type.TOTAL_COST);
+        RequestTracker.instance.set(sensors);
+        return sensors;
     }
 
     public Map<String, List<String>> getSchemaVersions()

@@ -17,12 +17,15 @@
  */
 package org.apache.cassandra.cql3.restrictions;
 
+import java.util.List;
 import java.util.Objects;
 
 import org.apache.cassandra.cql3.*;
+import org.apache.cassandra.cql3.functions.Function;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.marshal.AbstractType;
 import org.apache.cassandra.index.Index;
+import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.TableMetadata;
 
 public class CustomIndexExpression implements ExternalRestriction
@@ -33,11 +36,28 @@ public class CustomIndexExpression implements ExternalRestriction
     public final Term.Raw valueRaw;
 
     private Term value;
+    /** Whether it is a filter in the plan of another index, which orders the rows. */
+    private final boolean isFilterOfOrdering;
 
     public CustomIndexExpression(QualifiedName targetIndex, Term.Raw value)
     {
+        this(targetIndex, value, false);
+    }
+
+    CustomIndexExpression(QualifiedName targetIndex, Term.Raw value, boolean isFilterOfOrdering)
+    {
+        this.isFilterOfOrdering = isFilterOfOrdering;
         this.targetIndex = targetIndex;
         this.valueRaw = value;
+    }
+
+    /**
+     * @param isFilterOfOrdering whether it is a filter in the plan of another index
+     * @return a copy to prepare, as the parsed statement can be prepared again
+     */
+    CustomIndexExpression copy(boolean isFilterOfOrdering)
+    {
+        return new CustomIndexExpression(targetIndex, valueRaw, isFilterOfOrdering);
     }
 
     public void prepareValue(TableMetadata table, AbstractType<?> expressionType, VariableSpecifications boundNames)
@@ -47,13 +67,24 @@ public class CustomIndexExpression implements ExternalRestriction
         value.collectMarkerSpecification(boundNames);
     }
 
+    boolean isFilterOfOrdering()
+    {
+        return isFilterOfOrdering;
+    }
+
+    @Override
     public void addToRowFilter(RowFilter.Builder filter, TableMetadata table, QueryOptions options)
     {
-        filter.addCustomIndexExpression(table,
-                                        table.indexes
-                                             .get(targetIndex.getName())
-                                             .orElseThrow(() -> IndexRestrictions.indexNotFound(targetIndex, table)),
-                                        value.bindAndGet(options));
+        IndexMetadata index = table.indexes
+                                   .get(targetIndex.getName())
+                                   .orElseThrow(() -> IndexRestrictions.indexNotFound(targetIndex, table));
+        filter.addCustomIndexExpression(table, index, value.bindAndGet(options));
+    }
+
+    @Override
+    public void addFunctionsTo(List<Function> functions)
+    {
+        value.addFunctionsTo(functions);
     }
 
     /**
@@ -64,6 +95,8 @@ public class CustomIndexExpression implements ExternalRestriction
      */
     public boolean needsFiltering(Index.Group indexGroup)
     {
+        if (isFilterOfOrdering)
+            return false;
         String indexName = targetIndex.getName();
         for (Index index : indexGroup.getIndexes())
         {

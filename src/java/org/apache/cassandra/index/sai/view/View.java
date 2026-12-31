@@ -88,7 +88,7 @@ public class View implements Iterable<SSTableIndex>
     {
         if (expression.getOp() == Expression.Op.ORDER_BY)
             throw new IllegalArgumentException("ORDER BY expression is not supported");
-        if (expression.getOp() == Expression.Op.BOUNDED_ANN || expression.getOp().isNonEquality())
+        if (expression.getOp() == Expression.Op.BOUNDED_ANN || expression.getOp().isNonEquality() || expression.getOp().isNullPredicate())
             return new HashSet<>(getIndexes());
         return termTree.search(expression);
     }

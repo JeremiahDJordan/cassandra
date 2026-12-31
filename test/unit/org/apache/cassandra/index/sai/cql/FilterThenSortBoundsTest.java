@@ -16,7 +16,12 @@
 
 package org.apache.cassandra.index.sai.cql;
 
+import java.util.ArrayList;
 import java.util.Collection;
+import java.util.List;
+
+import com.datastax.driver.core.ResultSet;
+import com.datastax.driver.core.Row;
 
 import org.junit.After;
 import org.junit.Test;
@@ -26,6 +31,7 @@ import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReadExecutionController;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.exceptions.ReadTimeoutException;
+import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.index.sai.SAIUtil;
@@ -41,6 +47,8 @@ import org.apache.cassandra.index.sai.disk.v1.SegmentBuilder;
 import org.apache.cassandra.index.sai.disk.v1.postings.PostingsReader;
 import org.apache.cassandra.index.sai.disk.v2.V2VectorIndexSearcher;
 import org.apache.cassandra.index.sai.disk.vector.CassandraDiskAnn;
+import org.apache.cassandra.index.sai.memory.CompactTextMemtableIndex;
+import org.apache.cassandra.index.sai.memory.MemtableIndex;
 import org.apache.cassandra.index.sai.memory.TrieMemtableIndex;
 import org.apache.cassandra.index.sai.metrics.TableQueryMetrics;
 import org.apache.cassandra.index.sai.plan.StorageAttachedIndexSearcher;
@@ -78,6 +86,7 @@ public class FilterThenSortBoundsTest extends SAITester
         CassandraRelevantProperties.SAI_MAX_FILTER_THEN_SORT_KEYS.reset();
         CassandraRelevantProperties.SAI_QUERY_PLAN_METRICS_ENABLED.reset();
         CassandraRelevantProperties.SAI_SORT_THEN_FILTER_FALLBACK.reset();
+        CassandraRelevantProperties.SAI_ENABLE_DEEP_PAGING.reset();
         SAIUtil.resetCurrentVersion();
     }
 
@@ -247,6 +256,29 @@ public class FilterThenSortBoundsTest extends SAITester
     }
 
     @Test
+    public void testSwitchKeepsEqualityOnFirstOrderingColumn()
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, val int, num int, str_val text, other int)");
+        createIndex("CREATE CUSTOM INDEX ON %s(val) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(num) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(str_val) USING 'StorageAttachedIndex'");
+        for (int pk = 0; pk < 100; pk++)
+            execute("INSERT INTO %s (pk, val, num, str_val, other) VALUES (?, ?, ?, ?, ?)", pk, pk % 2, pk / 10, "s" + pk / 10, pk);
+        flush();
+        CassandraRelevantProperties.SAI_MAX_FILTER_THEN_SORT_KEYS.setInt(2);
+
+        for (String ordering : new String[]{ "num = 8 ORDER BY num", "str_val = 's8' ORDER BY str_val" })
+        {
+            long keysFetched = perTableMetrics().totalKeysFetched.getCount();
+
+            // 5 matching keys; the ordered scan only reads the 10 rows with the value
+            assertSwitch(true, "SELECT pk FROM %s WHERE val = 0 AND " + ordering + ", other DESC LIMIT 3" + FILTER_THEN_SORT,
+                         row(88), row(86), row(84));
+            assertThat(perTableMetrics().totalKeysFetched.getCount() - keysFetched).isLessThan(20);
+        }
+    }
+
+    @Test
     public void testBm25SwitchAboveTheCap()
     {
         insertDocumentRows();
@@ -378,6 +410,24 @@ public class FilterThenSortBoundsTest extends SAITester
     }
 
     @Test
+    public void testFallBackToFilterThenSortFormatJA() throws Throwable
+    {
+        SAIUtil.setCurrentVersion(Version.JA);
+        insertCorrelatedRows();
+        Injections.Counter rowReads = countOrderedRowReads();
+
+        // With 1200 matching rows on format JA, the planner picks sort-then-filter, reads 1024 rows, and falls back
+        String query = "SELECT r FROM %s WHERE r < 1200 ORDER BY last LIMIT 5";
+        assertSwitch(false, query, row(0), row(1), row(2), row(1199), row(1198));
+        assertThat(rowReads.get()).isBetween(1024L, 1100L);
+
+        CassandraRelevantProperties.SAI_SORT_THEN_FILTER_FALLBACK.setBoolean(false);
+        rowReads.reset();
+        assertSwitch(true, query, row(0), row(1), row(2), row(1199), row(1198));
+        assertThat(rowReads.get()).isGreaterThan(1800);
+    }
+
+    @Test
     public void testFallBackWithDeletedAndUpdatedRows() throws Throwable
     {
         CassandraRelevantProperties.SAI_SORT_THEN_FILTER_FALLBACK.setBoolean(true);
@@ -421,9 +471,9 @@ public class FilterThenSortBoundsTest extends SAITester
         // the ordered scan reads the keys of the whole index
         assertSwitch(false, "SELECT spread FROM %s WHERE pk = 0 AND r < 1500 AND r2 < 1500 ORDER BY spread LIMIT 5", rows);
 
-        // the planner expects 800 of the 100 matching keys, so the ordered scan could not fall back
+        // the planner expects 800 of the 100 matching keys, more than a filter-then-sort may collect
         CassandraRelevantProperties.SAI_MAX_FILTER_THEN_SORT_KEYS.setInt(700);
-        assertSwitch(false, "SELECT r FROM %s WHERE r < 1500 AND r2 >= 1400 ORDER BY last LIMIT 2", row(1499), row(1498));
+        assertSwitch(true, "SELECT r FROM %s WHERE r < 1500 AND r2 >= 1400 ORDER BY last LIMIT 2", row(1499), row(1498));
     }
 
     @Test
@@ -471,6 +521,221 @@ public class FilterThenSortBoundsTest extends SAITester
         rowReads.reset();
         assertSwitch(true, "SELECT b, ck FROM %s WHERE a = 1 ORDER BY num LIMIT 1", row(300, 0));
         assertThat(rowReads.get()).isGreaterThan(12000);
+    }
+
+    @Test
+    public void testNoFallBackWithIncompleteLiteralWhereIndex() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, tag text, n int, PRIMARY KEY (pk, ck))");
+        createIndex("CREATE CUSTOM INDEX ON %s(tag) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(n) USING 'StorageAttachedIndex'");
+
+        String oversized = "a" + "x".repeat((int) IndexContext.MAX_STRING_TERM_SIZE + 64);
+        for (int i = 0; i < 3000; i++)
+        {
+            String tag = i == 0 ? oversized : (i >= 2700 ? "a" : "z");
+            execute("INSERT INTO %s (pk, ck, tag, n) VALUES (?, ?, ?, ?)", i / 1500, i % 1500, tag, i);
+        }
+
+        String query = "SELECT n FROM %s WHERE tag < 'b' ORDER BY n LIMIT 2";
+        beforeAndAfterFlush(() -> {
+            CassandraRelevantProperties.SAI_SORT_THEN_FILTER_FALLBACK.setBoolean(false);
+            assertSwitch(true, query, row(0), row(2700));
+            CassandraRelevantProperties.SAI_SORT_THEN_FILTER_FALLBACK.setBoolean(true);
+            assertSwitch(true, query, row(0), row(2700));
+        });
+
+        // Oversized row flushed alone produces an EmptyIndex SSTable alongside a normal SSTable
+        createTable("CREATE TABLE %s (pk int, ck int, tag text, n int, PRIMARY KEY (pk, ck))");
+        disableCompaction();
+        createIndex("CREATE CUSTOM INDEX ON %s(tag) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(n) USING 'StorageAttachedIndex'");
+        execute("INSERT INTO %s (pk, ck, tag, n) VALUES (0, 0, ?, 0)", oversized);
+        flush();
+        for (int i = 1; i < 3000; i++)
+        {
+            String tag = i >= 2700 ? "a" : "z";
+            execute("INSERT INTO %s (pk, ck, tag, n) VALUES (?, ?, ?, ?)", i / 1500, i % 1500, tag, i);
+        }
+        flush();
+
+        CassandraRelevantProperties.SAI_SORT_THEN_FILTER_FALLBACK.setBoolean(false);
+        assertSwitch(true, query, row(0), row(2700));
+        CassandraRelevantProperties.SAI_SORT_THEN_FILTER_FALLBACK.setBoolean(true);
+        assertSwitch(true, query, row(0), row(2700));
+    }
+
+    @Test
+    public void testNoFallBackWithCompactTextMemtableIndexExceededAnalyzedSize()
+    {
+        SAIUtil.setCurrentVersion(Version.JA);
+        createTable("CREATE TABLE %s (pk int, ck int, body text, n int, PRIMARY KEY (pk, ck))");
+        String bodyIndex = createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' " +
+                                       "WITH OPTIONS = {'index_analyzer': 'standard'}");
+        createIndex("CREATE CUSTOM INDEX ON %s(n) USING 'StorageAttachedIndex'");
+
+        String oversizedDoc = "needle " + "word ".repeat((int) (IndexContext.maxAnalyzedSize(Version.JA) / 4) + 100);
+        execute("INSERT INTO %s (pk, ck, body, n) VALUES (0, 0, ?, 0)", oversizedDoc);
+        for (int i = 1; i < 3000; i++)
+        {
+            String body = i >= 2700 ? "needle" : "other";
+            execute("INSERT INTO %s (pk, ck, body, n) VALUES (?, ?, ?, ?)", i / 1500, i % 1500, body, i);
+        }
+
+        Collection<MemtableIndex> liveMemtables = getIndexContext(bodyIndex).getLiveMemtables().values();
+        assertThat(liveMemtables).hasSize(1);
+        MemtableIndex live = liveMemtables.iterator().next();
+        assertThat(live).isInstanceOf(CompactTextMemtableIndex.class);
+        assertThat(((CompactTextMemtableIndex) live).hasSkippedTerms()).isTrue();
+
+        String query = "SELECT n FROM %s WHERE body : 'needle' ORDER BY n LIMIT 2";
+        CassandraRelevantProperties.SAI_SORT_THEN_FILTER_FALLBACK.setBoolean(false);
+        assertSwitch(true, query, row(0), row(2700));
+        CassandraRelevantProperties.SAI_SORT_THEN_FILTER_FALLBACK.setBoolean(true);
+        assertSwitch(true, query, row(0), row(2700));
+    }
+
+    @Test
+    public void testNoMultiPredicateOrderedScanWithOversizedLiteral() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, r int, r2 int, title text, PRIMARY KEY (pk, ck))");
+        createIndex("CREATE CUSTOM INDEX ON %s(r) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(r2) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex'");
+
+        String oversized = "0" + "a".repeat((int) IndexContext.MAX_STRING_TERM_SIZE + 64);
+        for (int i = 0; i < 3000; i++)
+        {
+            String title = i == 100 ? oversized : String.format("b_%04d", i);
+            execute("INSERT INTO %s (pk, ck, r, r2, title) VALUES (?, ?, ?, ?, ?)",
+                    i / 1500, i % 1500, i, i, title);
+        }
+
+        String query = "SELECT pk, ck FROM %s WHERE r < 1500 AND r2 < 1500 ORDER BY title LIMIT 1";
+        beforeAndAfterFlush(() -> assertSwitch(false, query, row(0, 100)));
+
+        // An EmptyIndex SSTable (sole row had an oversized literal) also prevents switching to an ordered scan
+        createTable("CREATE TABLE %s (pk int, ck int, r int, r2 int, title text, PRIMARY KEY (pk, ck))");
+        disableCompaction();
+        createIndex("CREATE CUSTOM INDEX ON %s(r) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(r2) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex'");
+        execute("INSERT INTO %s (pk, ck, r, r2, title) VALUES (1, 1499, 2999, 2999, ?)", oversized);
+        flush();
+        for (int i = 0; i < 2999; i++)
+            execute("INSERT INTO %s (pk, ck, r, r2, title) VALUES (?, ?, ?, ?, ?)",
+                    i / 1500, i % 1500, i, i, String.format("b_%04d", i));
+        flush();
+        assertSwitch(false, query, row(0, 0));
+    }
+
+    @Test
+    public void testNoSinglePredicateOrderedScanWithOversizedLiteral() throws Throwable
+    {
+        String query = "SELECT pk, ck FROM %s WHERE tag = 'x' ORDER BY title LIMIT 1";
+
+        // When the literal ordering index is complete (including legacy pre-ED SSTables without known skipped terms),
+        // the query chooses the ordered scan both before and after flush.
+        createTable("CREATE TABLE %s (pk int, ck int, tag text, title text, PRIMARY KEY (pk, ck))");
+        createIndex("CREATE CUSTOM INDEX ON %s(tag) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex'");
+        for (int i = 0; i < 3000; i++)
+            execute("INSERT INTO %s (pk, ck, tag, title) VALUES (?, ?, ?, ?)",
+                    i / 1500, i % 1500, i < 1500 ? "x" : "y", String.format("b_%04d", i));
+
+        beforeAndAfterFlush(() -> assertSwitch(true, query, row(0, 0)));
+
+        // When an oversized literal value is skipped, automatic leaf removal keeps KeysSort (both in memtable and
+        // on format >= ED SSTables which record exact term counts) so the oversized row is still returned.
+        if (!Version.current(KEYSPACE).onOrAfter(Version.ED))
+            SAIUtil.setCurrentVersion(Version.ED);
+        createTable("CREATE TABLE %s (pk int, ck int, tag text, title text, PRIMARY KEY (pk, ck))");
+        createIndex("CREATE CUSTOM INDEX ON %s(tag) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex'");
+
+        String oversized = "0" + "a".repeat((int) IndexContext.MAX_STRING_TERM_SIZE + 64);
+        for (int i = 0; i < 3000; i++)
+        {
+            String tag = i < 1500 ? "x" : "y";
+            String title = i == 100 ? oversized : String.format("b_%04d", i);
+            execute("INSERT INTO %s (pk, ck, tag, title) VALUES (?, ?, ?, ?)",
+                    i / 1500, i % 1500, tag, title);
+        }
+
+        beforeAndAfterFlush(() -> assertSwitch(false, query, row(0, 100)));
+    }
+
+    @Test
+    public void testNoFallBackForIsNullWithDroppedStaticColumn() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, s int static, tag text, last int, PRIMARY KEY (pk, ck))");
+        disableCompaction();
+        createIndex("CREATE CUSTOM INDEX ON %s(tag) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(last) USING 'StorageAttachedIndex'");
+
+        // SSTable 1 holds static rows and 3000 non-null rows sorting first
+        for (int pk = 0; pk < 2; pk++)
+            execute("INSERT INTO %s (pk, s) VALUES (?, ?)", pk, 1);
+        for (int i = 0; i < 3000; i++)
+            execute("INSERT INTO %s (pk, ck, tag, last) VALUES (?, ?, 'v', ?)", i / 1500, i % 1500, i);
+        flush();
+
+        // SSTable 2 holds static rows and 10 null-tag rows sorting after the 3000 non-null rows
+        for (int pk = 0; pk < 2; pk++)
+            execute("INSERT INTO %s (pk, s) VALUES (?, ?)", pk, 2);
+        for (int i = 0; i < 10; i++)
+            execute("INSERT INTO %s (pk, ck, last) VALUES (?, ?, ?)", i / 5, 1500 + (i % 5), 5000 + i);
+        flush();
+
+        execute("ALTER TABLE %s DROP s");
+        Injections.Counter rowReads = countOrderedRowReads();
+        assertSwitch(true, "SELECT pk, ck FROM %s WHERE tag IS NULL ORDER BY last LIMIT 5",
+                     row(0, 1500), row(0, 1501), row(0, 1502), row(0, 1503), row(0, 1504));
+        assertThat(rowReads.get()).isGreaterThan(2900);
+    }
+
+    @Test
+    public void testExactBudgetBoundaryPagingAndPerPartitionLimit() throws Throwable
+    {
+        insertCorrelatedRows();
+
+        // Put the 4th and 5th matching rows at sorted positions 1022 and 1023 (the 1024th key) to test the exact boundary
+        execute("UPDATE %s SET r = 249 WHERE pk = 1 AND ck = 480");
+        execute("UPDATE %s SET r = 250 WHERE pk = 1 AND ck = 479");
+        flush();
+
+        Injections.Counter rowReads = countOrderedRowReads();
+        assertSwitch(true, "SELECT r FROM %s WHERE r < 300 ORDER BY last LIMIT 5",
+                     row(0), row(1), row(2), row(249), row(250));
+        assertThat(rowReads.get()).isEqualTo(1024L);
+
+        rowReads.reset();
+        assertSwitch(false, "SELECT r FROM %s WHERE r < 300 ORDER BY last LIMIT 6",
+                     row(0), row(1), row(2), row(249), row(250), row(299));
+        assertThat(rowReads.get()).isBetween(1024L, 1060L);
+
+        // PER PARTITION LIMIT with fallback returns the same rows as without fallback
+        String perPartitionQuery = "SELECT pk, r FROM %s WHERE r < 300 ORDER BY last PER PARTITION LIMIT 4 LIMIT 6";
+        CassandraRelevantProperties.SAI_SORT_THEN_FILTER_FALLBACK.setBoolean(false);
+        Object[][] expectedPerPartition = getRows(execute(perPartitionQuery));
+        CassandraRelevantProperties.SAI_SORT_THEN_FILTER_FALLBACK.setBoolean(true);
+        assertSwitch(false, perPartitionQuery, expectedPerPartition);
+
+        // Paged ORDER BY stays sort-then-filter on page 1 and falls back on page 2 past the cursor
+        CassandraRelevantProperties.SAI_ENABLE_DEEP_PAGING.setBoolean(true);
+        TableQueryMetrics.PerTable.QueryPlanMetrics planMetrics = perTableMetrics().queryPlanMetrics;
+        long filterThenSortBefore = planMetrics.filterThenSortQueriesCompleted.getCount();
+        long sortThenFilterBefore = planMetrics.sortThenFilterQueriesCompleted.getCount();
+
+        ResultSet rs = executeNetWithPaging("SELECT r FROM %s WHERE r < 300 ORDER BY last", 3);
+        List<Integer> paged = new ArrayList<>();
+        for (Row row : rs)
+            paged.add(row.getInt("r"));
+
+        assertThat(paged).hasSize(302);
+        assertThat(paged.subList(0, 6)).containsExactly(0, 1, 2, 249, 250, 299);
+        assertThat(planMetrics.sortThenFilterQueriesCompleted.getCount() - sortThenFilterBefore).isGreaterThanOrEqualTo(1L);
+        assertThat(planMetrics.filterThenSortQueriesCompleted.getCount() - filterThenSortBefore).isGreaterThanOrEqualTo(1L);
     }
 
     @Test

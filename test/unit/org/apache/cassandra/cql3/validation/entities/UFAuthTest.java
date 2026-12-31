@@ -128,6 +128,26 @@ public class UFAuthTest extends CQLTester
     }
 
     @Test
+    public void functionInSelectNotEqualRestriction() throws Throwable
+    {
+        String functionName = createSimpleFunction();
+        String cql = String.format("SELECT * FROM %s WHERE k = 0 AND v1 != %s ALLOW FILTERING",
+                                   KEYSPACE + "." + currentTable(),
+                                   functionCall(functionName));
+        assertPermissionsOnFunction(cql, functionName);
+    }
+
+    @Test
+    public void functionInSelectNotInRestriction() throws Throwable
+    {
+        String functionName = createSimpleFunction();
+        String cql = String.format("SELECT * FROM %s WHERE k = 0 AND v1 NOT IN (1, %s) ALLOW FILTERING",
+                                   KEYSPACE + "." + currentTable(),
+                                   functionCall(functionName));
+        assertPermissionsOnFunction(cql, functionName);
+    }
+
+    @Test
     public void functionInSelectMultiColumnInRestriction() throws Throwable
     {
         setupTable("CREATE TABLE %s (k int, v1 int, v2 int, v3 int, PRIMARY KEY (k, v1, v2))");
@@ -135,6 +155,17 @@ public class UFAuthTest extends CQLTester
         String cql = String.format("SELECT * FROM %s WHERE k=0 AND (v1, v2) IN ((%s, %s))",
                                    KEYSPACE + "." + currentTable(),
                                    functionCall(functionName),
+                                   functionCall(functionName));
+        assertPermissionsOnFunction(cql, functionName);
+    }
+
+    @Test
+    public void functionInSelectMultiColumnNotInRestriction() throws Throwable
+    {
+        setupTable("CREATE TABLE %s (k int, v1 int, v2 int, v3 int, PRIMARY KEY (k, v1, v2))");
+        String functionName = createSimpleFunction();
+        String cql = String.format("SELECT * FROM %s WHERE k=0 AND (v1, v2) NOT IN ((%s, 1))",
+                                   KEYSPACE + "." + currentTable(),
                                    functionCall(functionName));
         assertPermissionsOnFunction(cql, functionName);
     }
@@ -159,6 +190,16 @@ public class UFAuthTest extends CQLTester
         String cql = String.format("SELECT * FROM %s WHERE k=0 AND (v1, v2) < (%s, %s)",
                                    KEYSPACE + "." + currentTable(),
                                    functionCall(functionName),
+                                   functionCall(functionName));
+        assertPermissionsOnFunction(cql, functionName);
+    }
+
+    @Test
+    public void functionInSelectTokenAndPKRestriction() throws Throwable
+    {
+        String functionName = createSimpleFunction();
+        String cql = String.format("SELECT * FROM %s WHERE k = 0 AND token(k) >= token(%s)",
+                                   KEYSPACE + "." + currentTable(),
                                    functionCall(functionName));
         assertPermissionsOnFunction(cql, functionName);
     }

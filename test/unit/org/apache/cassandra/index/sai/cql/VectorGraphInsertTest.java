@@ -25,6 +25,7 @@ import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
+import org.junit.BeforeClass;
 import org.junit.Test;
 
 import org.apache.cassandra.cql3.UntypedResultSet;
@@ -48,9 +49,11 @@ import static org.junit.Assert.assertNull;
  */
 public class VectorGraphInsertTest extends SAITester
 {
-    static
+    @BeforeClass
+    public static void setUpClass()
     {
         SAI_VECTOR_DEFERRED_GRAPH_INSERT_ENABLED.setBoolean(true);
+        SAITester.setUpClass();
     }
 
     private static final int WRITERS = 8;

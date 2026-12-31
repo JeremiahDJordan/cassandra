@@ -33,11 +33,14 @@ public class VectorColumnPositionsTest extends VectorTester.Versioned
     }
 
     @Test
-    public void testPartitionKey()
+    public void testPartitionKey() throws Throwable
     {
         createTable("CREATE TABLE %s (k vector<float, 2> PRIMARY KEY)");
-        assertInvalidMessage("Cannot create secondary index on the only partition key column k",
-                             "CREATE CUSTOM INDEX ON %s(k) USING 'StorageAttachedIndex'");
+        createVectorIndex("%s", "k");
+        execute("INSERT INTO %s (k) VALUES ([1, 0])");
+        execute("INSERT INTO %s (k) VALUES ([0, 1])");
+        beforeAndAfterFlush(() -> assertRows(execute("SELECT k FROM %s ORDER BY k ANN OF [1, 0] LIMIT 1"),
+                                             row(vector(1f, 0f))));
     }
 
     @Test

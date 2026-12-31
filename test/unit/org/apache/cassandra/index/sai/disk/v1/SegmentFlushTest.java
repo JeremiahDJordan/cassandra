@@ -55,6 +55,8 @@ import org.apache.cassandra.index.sai.disk.format.IndexComponentType;
 import org.apache.cassandra.index.sai.disk.format.IndexComponents;
 import org.apache.cassandra.index.sai.disk.format.IndexDescriptor;
 import org.apache.cassandra.index.sai.disk.format.Version;
+import org.apache.cassandra.index.sai.disk.v10.V10OnDiskFormat;
+import org.apache.cassandra.index.sai.disk.v10.dict.V10DictionaryReader;
 import org.apache.cassandra.index.sai.utils.NamedMemoryLimiter;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.index.sai.utils.SAICodecUtils;
@@ -283,6 +285,19 @@ public class SegmentFlushTest
 
     private void verifyStringIndex(IndexComponents.ForRead components, SegmentMetadata segmentMetadata) throws IOException
     {
+        if (version.onOrAfter(Version.JA))
+        {
+            try (PerIndexFiles indexFiles = new PerIndexFiles(components);
+                 V10DictionaryReader reader = V10OnDiskFormat.openDictionaryReader(components.context(), indexFiles, segmentMetadata))
+            {
+                verifyTermPostings(reader, minTerm, minSegmentRowId);
+                if (numRowsPerSegment > 1)
+                    verifyTermPostings(reader, maxTerm, maxSegmentRowId);
+                assertEquals(numRowsPerSegment, reader.meta().termCount);
+            }
+            return;
+        }
+
         FileHandle termsData = components.get(IndexComponentType.TERMS_DATA).createFileHandle();
         FileHandle postingLists = components.get(IndexComponentType.POSTING_LISTS).createFileHandle();
 
@@ -300,25 +315,39 @@ public class SegmentFlushTest
             assertEquals(minTerm, iterator.getMinTerm());
             assertEquals(maxTerm, iterator.getMaxTerm());
 
-            verifyTermPostings(iterator, minTerm, minSegmentRowId, minSegmentRowId);
+            verifyTermPostings(iterator, minTerm, minSegmentRowId);
 
             if (numRowsPerSegment > 1)
             {
-                verifyTermPostings(iterator, maxTerm, maxSegmentRowId, maxSegmentRowId);
+                verifyTermPostings(iterator, maxTerm, maxSegmentRowId);
             }
 
             assertFalse(iterator.hasNext());
         }
     }
 
-    private void verifyTermPostings(TermsIterator iterator, ByteBuffer expectedTerm, int minSegmentRowId, int maxSegmentRowId) throws IOException
+    private static void verifyTermPostings(V10DictionaryReader reader, ByteBuffer expectedTerm, int expectedRowId) throws IOException
+    {
+        byte[] term = ByteBufferUtil.getArray(expectedTerm);
+        try (PostingList postings = reader.exactMatch(term, 0, term.length, false, null))
+        {
+            assertEquals(1, postings.size());
+            assertEquals(expectedRowId, postings.nextPosting());
+            assertEquals(PostingList.END_OF_STREAM, postings.nextPosting());
+        }
+    }
+
+    private void verifyTermPostings(TermsIterator iterator, ByteBuffer expectedTerm, int expectedRowId) throws IOException
     {
         ByteComparable term = iterator.next();
-        PostingList postings = iterator.postings();
-
         ByteComparable.Version termsVersion = TypeUtil.byteComparableVersionForTermsData(version);
         assertEquals(0, ByteComparable.compare(term, ByteComparable.preencoded(termsVersion, expectedTerm), termsVersion));
-        assertEquals(minSegmentRowId == maxSegmentRowId ? 1 : 2, postings.size());
+        try (PostingList postings = iterator.postings())
+        {
+            assertEquals(1, postings.size());
+            assertEquals(expectedRowId, postings.nextPosting());
+            assertEquals(PostingList.END_OF_STREAM, postings.nextPosting());
+        }
     }
 
     private void verifySegmentMetadata(SegmentMetadata segmentMetadata)

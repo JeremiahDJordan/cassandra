@@ -327,6 +327,24 @@ public class VectorDistributedTest extends TestBaseImpl
     }
 
     @Test
+    public void testVectorSearchInSeveralPartitions()
+    {
+        cluster.schemaChange(formatQuery(String.format(CREATE_TABLE, 2)));
+        cluster.schemaChange(formatQuery(String.format(CREATE_INDEX, "val") + " WITH OPTIONS = {'similarity_function' : 'euclidean'}"));
+        SAIUtil.waitForIndexQueryableOnFirstNode(cluster, KEYSPACE);
+
+        for (int pk = 0; pk < 100; pk++)
+            execute("INSERT INTO %s (pk, val) VALUES (" + pk + ", [" + pk + ".0, 1.0])");
+
+        for (int i = 0; i < 2; i++)
+        {
+            assertRows(execute("SELECT pk FROM %s WHERE pk IN (90, 2, 71, 14, 35, 52) ORDER BY val ANN OF [0.0, 1.0] LIMIT 4"), row(2), row(14), row(35), row(52));
+            assertRows(execute("SELECT pk FROM %s WHERE pk IN (90, 2, 71, 14, 35, 52) ORDER BY val ANN OF [99.0, 1.0] LIMIT 4"), row(90), row(71), row(52), row(35));
+            cluster.forEach(n -> n.flush(KEYSPACE));
+        }
+    }
+
+    @Test
     public void testPagingWithoutSelectingOrderingColumn()
     {
         cluster.schemaChange(formatQuery(String.format(CREATE_TABLE, 2)));

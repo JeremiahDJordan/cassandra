@@ -34,6 +34,7 @@ public abstract class AbstractMemtableIndex implements MemtableIndex
     protected final PrimaryKey.Factory keyFactory;
 
     private final int flushThresholdMaxRows;
+    private volatile boolean hasCoveringDeletions;
 
     protected AbstractMemtableIndex(IndexContext indexContext, Memtable memtable, Version version)
     {
@@ -55,6 +56,18 @@ public abstract class AbstractMemtableIndex implements MemtableIndex
     public PrimaryKey.Factory keyFactory()
     {
         return keyFactory;
+    }
+
+    @Override
+    public boolean hasCoveringDeletions()
+    {
+        return hasCoveringDeletions;
+    }
+
+    @Override
+    public void markCoveringDeletion()
+    {
+        hasCoveringDeletions = true;
     }
 
     /**

@@ -31,6 +31,7 @@ import java.util.TreeMap;
 
 import org.apache.cassandra.cql3.statements.schema.IndexTarget;
 import org.apache.cassandra.io.util.File;
+import org.apache.cassandra.net.DseCompat;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.utils.Hex;
 
@@ -44,6 +45,10 @@ import org.apache.cassandra.utils.Hex;
  * {@link IndexMetadata#expandAliases}). Each string is written as the int length of its UTF-8 bytes followed by
  * them, and the number of options precedes them. Markers written before the digest are empty.
  * <p>
+ * Earlier versions accepted an analyzer on the entries of a map and ignored it, so the digest of an index that analyzes
+ * them ends with one more string ({@link #ANALYZED_MAP_ENTRIES}), and the components those versions built, which hold
+ * the whole values, don't match it.
+ * <p>
  * The per-index components written by Apache Cassandra (version {@link Version#APACHE_AA}) don't say which definition
  * they were built for either: their marker is a header, whether the index is empty, and a footer with the CRC32C of the
  * bytes before it, so there are exactly two valid ones ({@link #isApacheMarker}).
@@ -54,6 +59,8 @@ public final class IndexDefinitionDigest
 
     private static final int SIZE = 1 + 32;
 
+    private static final String ANALYZED_MAP_ENTRIES = "analyzed_map_entries";
+
     private static final byte[] APACHE_MARKER_OF_INDEX = Hex.hexToBytes("3fd76c1702616100c02893e80000000000000000af214a74");
     private static final byte[] APACHE_MARKER_OF_EMPTY_INDEX = Hex.hexToBytes("3fd76c1702616101c02893e800000000000000005b1f9c3c");
 
@@ -62,9 +69,10 @@ public final class IndexDefinitionDigest
     }
 
     /**
+     * @param isAnalyzedMapEntries whether the index analyzes the values of map entries
      * @return the content of the completion marker of the components built for the provided index
      */
-    public static byte[] markerContent(IndexMetadata index)
+    public static byte[] markerContent(IndexMetadata index, boolean isAnalyzedMapEntries)
     {
         Map<String, String> options = new TreeMap<>(index.options);
         String className = options.get(IndexTarget.CUSTOM_INDEX_OPTION_NAME);
@@ -81,6 +89,8 @@ public final class IndexDefinitionDigest
                 writeString(out, option.getKey());
                 writeString(out, option.getValue());
             }
+            if (isAnalyzedMapEntries)
+                writeString(out, ANALYZED_MAP_ENTRIES);
         }
         catch (IOException e)
         {
@@ -95,11 +105,15 @@ public final class IndexDefinitionDigest
 
     /**
      * @return whether the provided content of a completion marker is that of components built for the provided index,
-     * or of components built before the digest was written (an empty marker)
+     * or of components built before the digest was written (an empty marker), which can't hold analyzed map entries
+     * unless they are written for DSE 6, always with an empty marker
      */
-    public static boolean matches(byte[] markerContent, IndexMetadata index)
+    public static boolean matches(byte[] markerContent, IndexMetadata index, boolean isAnalyzedMapEntries)
     {
-        return markerContent.length == 0 || Arrays.equals(markerContent, markerContent(index));
+        if (markerContent.length == 0)
+            return !isAnalyzedMapEntries || DseCompat.writesForDse6();
+
+        return Arrays.equals(markerContent, markerContent(index, isAnalyzedMapEntries));
     }
 
     /**

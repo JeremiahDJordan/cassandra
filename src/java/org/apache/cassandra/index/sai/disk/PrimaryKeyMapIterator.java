@@ -25,6 +25,7 @@ import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.index.sai.SSTableContext;
+import org.apache.cassandra.index.sai.disk.v10.V10PresentRows;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.schema.TableMetadata;
@@ -56,6 +57,7 @@ public final class PrimaryKeyMapIterator extends KeyRangeIterator
 
     private final PrimaryKeyMap keys;
     private final KeyFilter filter;
+    private final V10PresentRows presentRows;
     private long currentRowId;
     private PrimaryKey lastKey;
     private PrimaryKey skipTarget;
@@ -70,9 +72,11 @@ public final class PrimaryKeyMapIterator extends KeyRangeIterator
                                   PrimaryKey min,
                                   PrimaryKey max,
                                   @Nullable PrimaryKey start,
-                                  KeyFilter filter)
+                                  KeyFilter filter,
+                                  @Nullable V10PresentRows presentRows)
     {
         super(min, max, keys.count());
+        this.presentRows = presentRows;
         this.keys = keys;
         this.filter = filter;
         this.skipTarget = start;
@@ -90,22 +94,35 @@ public final class PrimaryKeyMapIterator extends KeyRangeIterator
      */
     public static KeyRangeIterator create(SSTableContext ctx, AbstractBounds<PartitionPosition> keyRange, boolean staticKeys) throws IOException
     {
+        return create(ctx, keyRange, staticKeys, null);
+    }
+
+    public static KeyRangeIterator create(SSTableContext ctx, AbstractBounds<PartitionPosition> keyRange,
+                                          boolean staticKeys, @Nullable V10PresentRows presentRows) throws IOException
+    {
         KeyFilter filter;
         TableMetadata metadata = ctx.sstable().metadata();
         // if not row-aware, we don't have clustering
         var perSSTableComponents = ctx.usedPerSSTableComponents();
-        if (perSSTableComponents.onDiskFormat().indexFeatureSet().isRowAware() && metadata.hasStaticColumns())
+        if (perSSTableComponents.onDiskFormat().indexFeatureSet().isRowAware()
+            && (metadata.hasStaticColumns() || metadata.hasDroppedStaticColumns()))
             filter = staticKeys ? KeyFilter.STATIC_KEYS : KeyFilter.KEYS_WITH_CLUSTERING;
         else // the table doesn't consist anything we want to filter out, so let's use the cheap option
             filter = KeyFilter.ALL;
 
         if (perSSTableComponents.isEmpty())
+        {
+            if (presentRows != null)
+                presentRows.close();
             return KeyRangeIterator.empty();
+        }
 
         PrimaryKeyMap keys = ctx.primaryKeyMapFactory.newPerSSTablePrimaryKeyMap();
         long count = keys.count();
         if (keys.count() == 0)
         {
+            if (presentRows != null)
+                presentRows.close();
             keys.close();
             return KeyRangeIterator.empty();
         }
@@ -116,7 +133,7 @@ public final class PrimaryKeyMapIterator extends KeyRangeIterator
         PrimaryKey sstableMinKey = keys.primaryKeyFromRowId(0);
         PrimaryKey sstableMaxKey = keys.primaryKeyFromRowId(count - 1);
         PrimaryKey start = minKeyBound.compareTo(sstableMinKey) > 0 ? minKeyBound : null;
-        return new PrimaryKeyMapIterator(keys, sstableMinKey, sstableMaxKey, start, filter);
+        return new PrimaryKeyMapIterator(keys, sstableMinKey, sstableMaxKey, start, filter, presentRows);
     }
 
     @Override
@@ -148,6 +165,12 @@ public final class PrimaryKeyMapIterator extends KeyRangeIterator
         }
         while (currentRowId >= 0 && currentRowId < keys.count())
         {
+            if (presentRows != null)
+            {
+                currentRowId = presentRows.next(currentRowId);
+                if (currentRowId < 0 || currentRowId >= keys.count())
+                    return endOfData();
+            }
             PrimaryKey key = keys.primaryKeyFromRowId(currentRowId++, getMinimum(), getMaximum());
             if (filter == KeyFilter.KEYS_WITH_CLUSTERING && !key.hasClustering())
                 continue;
@@ -167,7 +190,15 @@ public final class PrimaryKeyMapIterator extends KeyRangeIterator
     @Override
     public void close() throws IOException
     {
-        keys.close();
+        try
+        {
+            keys.close();
+        }
+        finally
+        {
+            if (presentRows != null)
+                presentRows.close();
+        }
     }
 
 }

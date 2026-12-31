@@ -27,6 +27,7 @@ import java.util.Set;
 import com.google.common.collect.ListMultimap;
 
 import org.apache.cassandra.db.DecoratedKey;
+import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.index.sai.QueryContext;
@@ -34,7 +35,6 @@ import org.apache.cassandra.index.sai.SSTableIndex;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.ColumnMetadata.Kind;
-import org.apache.cassandra.utils.FBUtilities;
 
 import static org.apache.cassandra.index.sai.plan.Operation.OperationType;
 
@@ -58,6 +58,7 @@ public class FilterTree
     protected final List<FilterTree> children = new ArrayList<>();
     private final boolean isStrict;
     private final QueryContext context;
+    private final long nowInSec;
 
     /** The mutable columns of this node with expressions that aren't served by index scans */
     private final Set<ColumnMetadata> unindexedColumns;
@@ -71,6 +72,7 @@ public class FilterTree
      * @param isStrict whether the intersections can be strictly evaluated on local data
      * @param context the context of the query, which tells whether there are index matches on unrepaired data;
      *                it can only be {@code null} if {@code isStrict} is {@code true}
+     * @param nowInSec the time that the command evaluates the liveness of the cells at
      * @param unindexedColumns the mutable (non-primary key) columns in {@code expressions} with expressions that
      *                         aren't served by index scans; only used if {@code isStrict} is {@code false}
      */
@@ -78,6 +80,7 @@ public class FilterTree
                ListMultimap<ColumnMetadata, Expression> expressions,
                boolean isStrict,
                QueryContext context,
+               long nowInSec,
                Set<ColumnMetadata> unindexedColumns)
     {
         assert isStrict || context != null : "Non-strict filtering requires a query context";
@@ -85,6 +88,7 @@ public class FilterTree
         this.expressions = expressions;
         this.isStrict = isStrict;
         this.context = context;
+        this.nowInSec = nowInSec;
         this.unindexedColumns = unindexedColumns;
     }
 
@@ -110,7 +114,7 @@ public class FilterTree
         return isSatisfiedBy(key, staticRow, staticRow, true);
     }
 
-    private boolean isSatisfiedBy(DecoratedKey key, Unfiltered currentCluster, Row staticRow, boolean staticRowOnly)
+    boolean isSatisfiedBy(DecoratedKey key, Unfiltered currentCluster, Row staticRow, boolean staticRowOnly)
     {
         OperationType localOperator = localOperator();
 
@@ -146,7 +150,6 @@ public class FilterTree
         if (currentCluster == null || !currentCluster.isRow())
             return false;
 
-        final long now = FBUtilities.nowInSeconds();
         boolean result = localOperator == OperationType.AND;
 
         Iterator<ColumnMetadata> columnIterator = expressions.keySet().iterator();
@@ -165,7 +168,7 @@ public class FilterTree
             while(filterIterator.hasPrevious())
             {
                 Expression filter = filterIterator.previous();
-                result = localOperator.apply(result, !neverSatisfied(column, staticRowOnly) && isSatisfiedBy(key, row, column, filter, now));
+                result = localOperator.apply(result, !neverSatisfied(column, staticRowOnly) && isSatisfiedBy(key, row, column, filter, nowInSec));
 
                 if (shouldReturnNow(localOperator, result))
                     return result;
@@ -186,7 +189,6 @@ public class FilterTree
         if (currentCluster == null || !currentCluster.isRow())
             return false;
 
-        final long now = FBUtilities.nowInSeconds();
         boolean unindexedResult = false;
 
         for (ColumnMetadata column : expressions.keySet())
@@ -204,7 +206,7 @@ public class FilterTree
             while (filterIterator.hasPrevious())
             {
                 Expression filter = filterIterator.previous();
-                boolean matches = !neverSatisfied(column, staticRowOnly) && isSatisfiedBy(key, row, column, filter, now);
+                boolean matches = !neverSatisfied(column, staticRowOnly) && isSatisfiedBy(key, row, column, filter, nowInSec);
                 if (isUnindexed)
                 {
                     unindexedResult = matches;
@@ -272,9 +274,13 @@ public class FilterTree
 
     private static boolean isSatisfiedBy(DecoratedKey key, Row row, ColumnMetadata column, Expression filter, long now)
     {
+        if (filter.getOp().isNullPredicate())
+            return RowFilter.SimpleExpression.hasLiveValue(row, column, now) == (filter.getOp() == Expression.Op.IS_NOT_NULL);
         if (filter.unindexed != null)
         {
-            return row != null && filter.unindexed.isSatisfiedBy(filter.context.columnFamilyStore().metadata(), key, row, now);
+            if (row == null)
+                return filter.unindexed.operator().selectsNulls();
+            return filter.unindexed.isSatisfiedBy(filter.context.columnFamilyStore().metadata(), key, row, now);
         }
         else if (TypeUtil.isNonFrozenCollection(column.type))
         {

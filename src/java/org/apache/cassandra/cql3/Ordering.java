@@ -18,12 +18,23 @@
 
 package org.apache.cassandra.cql3;
 
+import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.List;
+import javax.annotation.Nullable;
+
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.cql3.restrictions.SingleColumnRestriction;
 import org.apache.cassandra.cql3.restrictions.SingleRestriction;
+import org.apache.cassandra.cql3.restrictions.StatementRestrictions;
+import org.apache.cassandra.db.marshal.FloatType;
+import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.utils.ByteBufferUtil;
+
+import static org.apache.cassandra.cql3.statements.RequestValidations.invalidRequest;
 
 /**
  * A single element of an ORDER BY clause.
@@ -51,9 +62,20 @@ public class Ordering
 
         ColumnMetadata getColumn();
 
+        /**
+         * @return whether the replicas send the score of each row in a synthetic column
+         */
         default boolean isScored()
         {
             return false;
+        }
+
+        /**
+         * @return whether the rows have a score, which the coordinator computes if {@link #isScored()} is false
+         */
+        default boolean hasScore()
+        {
+            return isScored();
         }
     }
 
@@ -65,23 +87,55 @@ public class Ordering
     {
         public final ColumnMetadata column;
         private final Ordering.Direction direction;
+        private final boolean normalized;
+        private final NullPlacement nulls;
 
         public SingleColumn(ColumnMetadata column, Ordering.Direction direction)
         {
+            this(column, direction, false, NullPlacement.DEFAULT);
+        }
+
+        private SingleColumn(ColumnMetadata column, Ordering.Direction direction, boolean normalized, NullPlacement nulls)
+        {
+            this.normalized = normalized;
             this.column = column;
             this.direction = direction;
+            this.nulls = nulls;
+            if (nulls != NullPlacement.DEFAULT && column.isPrimaryKeyColumn())
+                throw new InvalidRequestException(String.format("NULLS FIRST and NULLS LAST are not supported on PRIMARY KEY column %s", column));
         }
 
         @Override
         public boolean hasNonClusteredOrdering()
         {
-            return !column.isClusteringColumn();
+            return normalized || !column.isClusteringColumn();
         }
 
         @Override
         public SingleRestriction toRestriction()
         {
-            return new SingleColumnRestriction.OrderRestriction(column, direction == Direction.DESC ? Operator.ORDER_BY_DESC : Operator.ORDER_BY_ASC);
+            return toRestriction(List.of());
+        }
+
+        /**
+         * @param tieBreakers the orderings that follow this one in the {@code ORDER BY} clause
+         */
+        public SingleColumnRestriction.OrderRestriction toRestriction(List<Ordering> tieBreakers)
+        {
+            if (nulls != NullPlacement.DEFAULT && !column.isRegular())
+                throw new InvalidRequestException("NULLS FIRST and NULLS LAST require an indexed regular column");
+
+            List<SingleColumnRestriction.OrderRestriction> restrictions = new ArrayList<>(tieBreakers.size());
+            for (Ordering tieBreaker : tieBreakers)
+                restrictions.add(((SingleColumn) tieBreaker.expression).orderRestriction(List.of()));
+            return orderRestriction(restrictions);
+        }
+
+        private SingleColumnRestriction.OrderRestriction orderRestriction(List<SingleColumnRestriction.OrderRestriction> tieBreakers)
+        {
+            Operator operator = normalized ? (direction == Direction.DESC ? Operator.NORMALIZED_DESC : Operator.NORMALIZED_ASC)
+                                           : (direction == Direction.DESC ? Operator.ORDER_BY_DESC : Operator.ORDER_BY_ASC);
+            return new SingleColumnRestriction.OrderRestriction(column, operator, nulls, tieBreakers);
         }
 
         @Override
@@ -121,6 +175,15 @@ public class Ordering
             return CassandraRelevantProperties.SAI_ANN_USE_SYNTHETIC_SCORE.getBoolean(defaultValue);
         }
 
+        /**
+         * @param vectors a regular column
+         * @return the column by which the coordinator sorts the rows of the replicas
+         */
+        public static ColumnMetadata sortedColumn(ColumnMetadata vectors)
+        {
+            return useSyntheticScore(Version.current(vectors.ksName)) ? ColumnMetadata.syntheticScoreColumn(vectors, FloatType.instance) : vectors;
+        }
+
         @Override
         public boolean hasNonClusteredOrdering()
         {
@@ -143,6 +206,12 @@ public class Ordering
         public boolean isScored()
         {
             return useSyntheticScore;
+        }
+
+        @Override
+        public boolean hasScore()
+        {
+            return true;
         }
     }
 
@@ -188,6 +257,28 @@ public class Ordering
         }
     }
 
+    public enum NullPlacement
+    {
+        DEFAULT, FIRST, LAST;
+
+        public ByteBuffer encode()
+        {
+            return this == DEFAULT ? ByteBufferUtil.EMPTY_BYTE_BUFFER : ByteBufferUtil.bytes((byte) (this == FIRST ? 1 : 0));
+        }
+
+        public static NullPlacement decode(ByteBuffer value)
+        {
+            if (value == null || !value.hasRemaining())
+                return DEFAULT;
+            return value.get(value.position()) == 1 ? FIRST : LAST;
+        }
+
+        public String suffix()
+        {
+            return this == DEFAULT ? "" : " NULLS " + name();
+        }
+    }
+
     public enum Direction
     {ASC, DESC}
 
@@ -217,24 +308,68 @@ public class Ordering
             return new Ordering(expression.bind(table, boundNames, direction), direction);
         }
 
+        /**
+         * Returns the relation that selects the rows that this ordering does, or {@code null} if it selects none by
+         * itself. A query ordered by BM25 only returns the rows with all the terms that it searches.
+         */
+        @Nullable
+        public Relation selectingRelation()
+        {
+            return expression.selectingRelation();
+        }
+
+        public Expression expression()
+        {
+            return expression;
+        }
+
+        public boolean isDescending()
+        {
+            return direction == Direction.DESC;
+        }
+
         public interface Expression
         {
             Ordering.Expression bind(TableMetadata table, VariableSpecifications boundNames, Ordering.Direction direction);
+
+            @Nullable
+            default Relation selectingRelation()
+            {
+                return null;
+            }
         }
 
         public static class SingleColumn implements Expression
         {
             final ColumnIdentifier column;
 
-            SingleColumn(ColumnIdentifier column)
+            private final boolean normalized;
+            private final NullPlacement nulls;
+
+            SingleColumn(ColumnIdentifier column, boolean normalized, NullPlacement nulls)
             {
+                this.normalized = normalized;
                 this.column = column;
+                this.nulls = nulls;
+            }
+
+            public ColumnIdentifier column()
+            {
+                return column;
+            }
+
+            /**
+             * @return whether it has nothing beside the column and its direction
+             */
+            public boolean isPlain()
+            {
+                return !normalized && nulls == NullPlacement.DEFAULT;
             }
 
             @Override
             public Ordering.Expression bind(TableMetadata table, VariableSpecifications boundNames, Ordering.Direction direction)
             {
-                return new Ordering.SingleColumn(table.getExistingColumn(column), direction);
+                return new Ordering.SingleColumn(table.getExistingColumn(column), direction, normalized, nulls);
             }
         }
 
@@ -253,7 +388,9 @@ public class Ordering
             public Ordering.Expression bind(TableMetadata table, VariableSpecifications boundNames, Direction direction)
             {
                 ColumnMetadata column = table.getExistingColumn(columnId);
-                Term value = vectorValue.prepare(table.keyspace, column);
+                // The marker isn't the value of the column, so it must not be reported as a partition key bind index.
+                ColumnSpecification receiver = new ColumnSpecification(column.ksName, column.cfName, column.name, column.type);
+                Term value = vectorValue.prepare(table.keyspace, receiver);
                 value.collectMarkerSpecification(boundNames);
                 return new Ordering.Ann(column, value, direction);
             }
@@ -274,10 +411,19 @@ public class Ordering
             public Ordering.Expression bind(TableMetadata table, VariableSpecifications boundNames, Direction direction)
             {
                 ColumnMetadata column = table.getExistingColumn(columnId);
+                if (column.type.unwrap().isCollection())
+                    throw invalidRequest(StatementRestrictions.BM25_ORDERING_ON_COLLECTION_MESSAGE, column);
                 Term value = queryValue.prepare(table.keyspace, column);
                 value.collectMarkerSpecification(boundNames);
                 return new Ordering.Bm25(column, value, direction);
             }
+
+            @Override
+            public Relation selectingRelation()
+            {
+                return new SingleColumnRelation(columnId, Operator.ANALYZER_MATCHES, queryValue);
+            }
         }
+
     }
 }

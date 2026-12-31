@@ -597,6 +597,30 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
         }
     }
 
+    @Override
+    public void checkCompleteForImport(Descriptor descriptor)
+    {
+        Set<IndexContext> contexts = new HashSet<>();
+        for (StorageAttachedIndex index : indices)
+            contexts.add(index.getIndexContext());
+
+        IndexDescriptor indexDescriptor = IndexDescriptor.load(descriptor, baseCfs.metadata(), contexts);
+        if (!indexDescriptor.perSSTableComponents().isComplete())
+            throw new IllegalStateException(String.format("Missing SAI index to import for SSTable %s on %s.%s",
+                                                          descriptor,
+                                                          baseCfs.getKeyspaceName(),
+                                                          baseCfs.getTableName()));
+
+        for (IndexContext context : contexts)
+        {
+            if (!indexDescriptor.perIndexComponents(context).isComplete())
+                throw new IllegalStateException(String.format("Missing SAI index to import for index %s on %s.%s",
+                                                              context.getIndexName(),
+                                                              baseCfs.getKeyspaceName(),
+                                                              baseCfs.getTableName()));
+        }
+    }
+
     /**
      * Checks that every index of this group includes the specified SSTables, just added by a stream or import that
      * built the missing indexes first (see {@link #buildMissingSSTableAttachedIndexes}). An index created after that
@@ -815,6 +839,7 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
 
         Map<StorageAttachedIndex, Set<SSTableReader>> unloadable = new HashMap<>();
         Set<StorageAttachedIndex> incomplete = new HashSet<>();
+        boolean invalidPerSstable = false;
         synchronized (contextsLock)
         {
             // The last index was dropped, which released the contexts (see removeIndex): no view is updated
@@ -826,25 +851,31 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
             {
                 // This means at least one sstable had invalid per-sstable components, so mark all indexes non-queryable.
                 indices.forEach(StorageAttachedIndex::makeIndexNonQueryable);
-                return indexes;
+                invalidPerSstable = true;
             }
-
-            for (StorageAttachedIndex index : indexes)
+            else
             {
-                // An SSTable that is loaded again, for example because a compaction of it was stopped, can have lost its
-                // per-SSTable components to the rebuild of another index. An index that still has the SSTable in its view
-                // goes on serving it from the files it has open.
-                Set<SSTableReader> toRemove = new HashSet<>(removed);
-                toRemove.removeAll(unloadable.getOrDefault(index, Collections.emptySet()));
-                Set<SSTableContext> invalid = index.getIndexContext().onSSTableChanged(toRemove, optValid.get(), validate);
-
-                if (!invalid.isEmpty())
+                for (StorageAttachedIndex index : indexes)
                 {
-                    // Mark the index non-queryable, as its view may be compromised, and incomplete, for our callers.
-                    index.makeIndexNonQueryable();
-                    incomplete.add(index);
+                    // An SSTable that is loaded again, for example because a compaction of it was stopped, can have lost its
+                    // per-SSTable components to the rebuild of another index. An index that still has the SSTable in its view
+                    // goes on serving it from the files it has open.
+                    Set<SSTableReader> toRemove = new HashSet<>(removed);
+                    toRemove.removeAll(unloadable.getOrDefault(index, Collections.emptySet()));
+                    Set<SSTableContext> invalid = index.getIndexContext().onSSTableChanged(toRemove, optValid.get(), validate);
+
+                    if (!invalid.isEmpty())
+                    {
+                        // Mark the index non-queryable, as its view may be compromised, and incomplete, for our callers.
+                        index.makeIndexNonQueryable();
+                        incomplete.add(index);
+                    }
                 }
             }
+        }
+        if (invalidPerSstable)
+        {
+            return indexes;
         }
 
         // An index that doesn't have such an SSTable in its view can't serve it, so it can't stay queryable. Its rebuild
@@ -1128,26 +1159,13 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
      */
     static void deleteFilesWhenNotStreamed(SSTableReader sstable, String indexName, Set<Component> components)
     {
-        if (sstable.streamRebuildState().tryBeginRebuild())
-        {
-            try
+        sstable.streamRebuildState().runWhenReserved(ScheduledExecutors.optionalTasks, () -> {
+            synchronized (StorageAttachedIndex.SAME_NAME_FILES_LOCK)
             {
-                synchronized (StorageAttachedIndex.SAME_NAME_FILES_LOCK)
-                {
-                    if (!StorageAttachedIndex.hasStorageAttachedIndexNamed(sstable.metadata(), indexName))
-                        deleteFiles(sstable, components);
-                }
+                if (!StorageAttachedIndex.hasStorageAttachedIndexNamed(sstable.metadata(), indexName))
+                    deleteFiles(sstable, components);
             }
-            finally
-            {
-                sstable.streamRebuildState().endRebuild();
-            }
-        }
-        else
-        {
-            sstable.streamRebuildState().runWhenNormal(() -> ScheduledExecutors.optionalTasks.execute(
-                () -> deleteFilesWhenNotStreamed(sstable, indexName, components)));
-        }
+        });
     }
 
     private static void deleteFiles(SSTableReader sstable, Set<Component> components)
@@ -1451,7 +1469,7 @@ public class StorageAttachedIndexGroup implements Index.Group, INotificationCons
                     logger.info("Table {} now uses SAI on-disk format version {} instead of the configured {}, " +
                                 "which can't write its {}; {} is the newest version {}",
                                 table, decided, selected, selected.firstUnwritableIndex(table, indexes), decided,
-                                decided.equals(Version.LATEST) ? "this release writes" : "of its existing SAI components");
+                                decided.onOrAfter(Version.LATEST) ? "this release writes" : "of its existing SAI components");
                 version = decided;
             }
             return decided;

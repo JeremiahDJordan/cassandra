@@ -726,6 +726,27 @@ public abstract class ReadCommand extends AbstractReadQuery
                                   // iterators created inside the try as long as we do close the original resultIterator), or by closing the result.
     public UnfilteredPartitionIterator executeLocally(ReadExecutionController executionController)
     {
+        return executeLocally(executionController, true);
+    }
+
+    /**
+     * Executes a part of another read on the local host, without metrics and limits. The other read has those of the rows it takes by {@link #countAsRead}.
+     */
+    public UnfilteredPartitionIterator executePartLocally(ReadExecutionController executionController)
+    {
+        return executeLocally(executionController, false);
+    }
+
+    /**
+     * Applies the metrics and limits of one local read of this command to rows that are read in parts.
+     */
+    public UnfilteredPartitionIterator countAsRead(UnfilteredPartitionIterator rows)
+    {
+        return withMetricsRecording(withQuerySizeTracking(rows), Keyspace.openAndGetStore(metadata()).metric, nanoTime());
+    }
+
+    private UnfilteredPartitionIterator executeLocally(ReadExecutionController executionController, boolean isWholeRead)
+    {
         long startTimeNanos = nanoTime();
 
         COMMAND.set(this);
@@ -773,12 +794,14 @@ public abstract class ReadCommand extends AbstractReadQuery
 
             try
             {
-                iterator = withQuerySizeTracking(iterator);
+                if (isWholeRead)
+                    iterator = withQuerySizeTracking(iterator);
                 iterator = maybeSlowDownForTesting(iterator);
                 iterator = withQueryCancellation(iterator);
                 iterator = withReadObserver(iterator);
                 iterator = RTBoundValidator.validate(withoutPurgeableTombstones(iterator, cfs, executionController), Stage.PURGED, false);
-                iterator = withMetricsRecording(iterator, cfs.metric, startTimeNanos);
+                if (isWholeRead)
+                    iterator = withMetricsRecording(iterator, cfs.metric, startTimeNanos);
                 if (executionInfo != null)
                     iterator = executionInfo.countFetched(iterator, nowInSec());
 

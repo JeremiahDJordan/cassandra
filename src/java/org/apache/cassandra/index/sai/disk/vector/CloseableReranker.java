@@ -19,6 +19,7 @@
 package org.apache.cassandra.index.sai.disk.vector;
 
 import java.io.Closeable;
+import javax.annotation.Nullable;
 
 import io.github.jbellis.jvector.graph.ImmutableGraphIndex;
 import io.github.jbellis.jvector.graph.similarity.ScoreFunction;
@@ -33,9 +34,23 @@ public class CloseableReranker implements ScoreFunction.ExactScoreFunction, Clos
 {
     private final ImmutableGraphIndex.ScoringView view;
     private final ExactScoreFunction scoreFunction;
+    @Nullable
+    final CassandraDiskAnn.VectorReads reads;
+
+    public CloseableReranker(VectorSimilarityFunction similarityFunction, VectorFloat<?> queryVector, CassandraDiskAnn graph)
+    {
+        this(similarityFunction, queryVector, graph.getView(), graph.vectorReads);
+    }
 
     public CloseableReranker(VectorSimilarityFunction similarityFunction, VectorFloat<?> queryVector, ImmutableGraphIndex.ScoringView view)
     {
+        this(similarityFunction, queryVector, view, null);
+    }
+
+    private CloseableReranker(VectorSimilarityFunction similarityFunction, VectorFloat<?> queryVector, ImmutableGraphIndex.ScoringView view,
+                              @Nullable CassandraDiskAnn.VectorReads reads)
+    {
+        this.reads = reads;
         this.view = view;
         this.scoreFunction = view.rerankerFor(queryVector, similarityFunction);
     }

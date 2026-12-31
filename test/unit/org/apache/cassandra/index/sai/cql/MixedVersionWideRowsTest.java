@@ -37,8 +37,8 @@ import org.apache.cassandra.index.sai.disk.format.Version;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * Wide tables with SSTables or memtables of versions BA to FB and of version GA, whose primary key maps encode keys and
- * designate static rows differently: intersections that skip between them return the same rows as filtering without
+ * Wide tables with SSTables or memtables of versions BA to GA paired with GA or JA, whose primary key maps encode keys
+ * and designate static rows differently: intersections that skip between them return the same rows as filtering without
  * indexes.
  */
 @RunWith(Parameterized.class)
@@ -47,13 +47,24 @@ public class MixedVersionWideRowsTest extends SAITester
     // Sorts the filtered rows without the graph, which a flush that changes the version builds from the rows.
     private static final String BRUTE_FORCE = " WITH optimizer_options = {'hybrid_sort_order': 'filter_then_sort'}";
 
-    @Parameterized.Parameter
+    @Parameterized.Parameter(0)
     public Version older;
 
-    @Parameterized.Parameters(name = "older={0}")
-    public static List<Version> parameters()
+    @Parameterized.Parameter(1)
+    public Version newer;
+
+    @Parameterized.Parameters(name = "older={0}, newer={1}")
+    public static List<Object[]> parameters()
     {
-        return List.of(Version.BA, Version.CA, Version.EC, Version.FB);
+        return List.of(new Object[]{ Version.BA, Version.GA },
+                       new Object[]{ Version.CA, Version.GA },
+                       new Object[]{ Version.EC, Version.GA },
+                       new Object[]{ Version.FB, Version.GA },
+                       new Object[]{ Version.BA, Version.JA },
+                       new Object[]{ Version.CA, Version.JA },
+                       new Object[]{ Version.EC, Version.JA },
+                       new Object[]{ Version.FB, Version.JA },
+                       new Object[]{ Version.GA, Version.JA });
     }
 
     @After
@@ -63,25 +74,25 @@ public class MixedVersionWideRowsTest extends SAITester
     }
 
     @Test
-    public void testGaWithOlderVersions() throws Throwable
+    public void testNewerWithOlderVersions() throws Throwable
     {
-        assertSameRowsAsFiltering(List.of(Version.GA, older, Version.GA, older), true, false, 0, older.hashCode());
-        assertSameRowsAsFiltering(List.of(older, Version.GA, older), true, true, 0, older.hashCode() + 1);
+        assertSameRowsAsFiltering(List.of(newer, older, newer, older), true, false, 0, older.hashCode() + newer.hashCode());
+        assertSameRowsAsFiltering(List.of(older, newer, older), true, true, 0, older.hashCode() + newer.hashCode() + 1);
     }
 
     // Negative partition keys, whose bytes sort after every token.
     @Test
-    public void testGaWithOlderVersionsNegativePartitionKeys() throws Throwable
+    public void testNewerWithOlderVersionsNegativePartitionKeys() throws Throwable
     {
-        assertSameRowsAsFiltering(List.of(Version.GA, older, Version.GA, older), true, false, -14, older.hashCode());
+        assertSameRowsAsFiltering(List.of(newer, older, newer, older), true, false, -14, older.hashCode() + newer.hashCode());
     }
 
-    // The rows written at GA stay in the memtable.
+    // The rows written at the newer version stay in the memtable.
     @Test
-    public void testGaMemtableWithOlderVersions() throws Throwable
+    public void testNewerMemtableWithOlderVersions() throws Throwable
     {
         for (int firstPk : new int[]{ 0, -14 })
-            assertSameRowsAsFiltering(List.of(older, older, Version.GA), false, false, firstPk, older.hashCode());
+            assertSameRowsAsFiltering(List.of(older, older, newer), false, false, firstPk, older.hashCode() + newer.hashCode());
     }
 
     // An index keeps the version it was created at, and a flush writes the current version: the indexes are created at
@@ -92,7 +103,7 @@ public class MixedVersionWideRowsTest extends SAITester
     {
         Assume.assumeTrue(older.onOrAfter(Version.JVECTOR_EARLIEST));
 
-        for (Version[] versions : new Version[][]{ { older, Version.GA }, { Version.GA, older } })
+        for (Version[] versions : new Version[][]{ { older, newer }, { newer, older } })
         {
             createTableWithIndexes(versions[0], "CREATE TABLE %s (pk int PRIMARY KEY, v int, vec vector<float, 2>)");
             SAIUtil.setVersionSelector(new SAIUtil.CustomVersionSelector(versions[1], Map.of()));
@@ -116,7 +127,7 @@ public class MixedVersionWideRowsTest extends SAITester
     {
         Assume.assumeTrue(older.onOrAfter(Version.JVECTOR_EARLIEST));
 
-        for (Version[] versions : new Version[][]{ { older, Version.GA }, { Version.GA, older } })
+        for (Version[] versions : new Version[][]{ { older, newer }, { newer, older } })
         {
             createTableWithIndexes(versions[0], "CREATE TABLE %s (pk int, ck int, s int static, v int, " +
                                                 "vec vector<float, 2>, PRIMARY KEY (pk, ck))");
@@ -165,9 +176,9 @@ public class MixedVersionWideRowsTest extends SAITester
         assertRows(execute(annQuery), nearest);
     }
 
-    // Vectors in SSTables of the older version, rows selected by a column rewritten at GA, sorted after filtering.
+    // Vectors in SSTables of the older version, rows selected by a column rewritten at the newer version, sorted after filtering.
     @Test
-    public void testAnnFilteredByGaRows() throws Throwable
+    public void testAnnFilteredByNewerRows() throws Throwable
     {
         Assume.assumeTrue(older.onOrAfter(Version.JVECTOR_EARLIEST));
 
@@ -183,7 +194,7 @@ public class MixedVersionWideRowsTest extends SAITester
                 execute("INSERT INTO %s (pk, ck, f, v) VALUES (?, ?, 0, ?)", pk, ck, vector((float) pk + 1, (float) ck + 1));
         flush();
 
-        SAIUtil.setCurrentVersion(Version.GA);
+        SAIUtil.setCurrentVersion(newer);
         List<Object[]> expected = new ArrayList<>();
         for (int pk = 0; pk < 14; pk++)
         {

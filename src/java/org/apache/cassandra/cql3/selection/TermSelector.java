@@ -87,6 +87,12 @@ public class TermSelector extends Selector
             {
                 return true;
             }
+
+            @Override
+            public boolean ignoresOrder()
+            {
+                return true;
+            }
         };
     }
 

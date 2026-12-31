@@ -28,10 +28,10 @@ import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.rows.RangeTombstoneMarker;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.tries.InMemoryTrie;
-import org.apache.cassandra.utils.AbstractGuavaIterator;
 import org.apache.cassandra.db.tries.TrieSpaceExhaustedException;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
+import org.apache.cassandra.utils.AbstractGuavaIterator;
 import org.apache.cassandra.utils.Pair;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 
@@ -44,7 +44,7 @@ import org.apache.cassandra.utils.bytecomparable.ByteComparable;
  */
 public class RowMapping
 {
-    public static final RowMapping DUMMY = new RowMapping(null)
+    public static final RowMapping DUMMY = new RowMapping(null, TypeUtil.BYTE_COMPARABLE_VERSION)
     {
         @Override
         public Iterator<Pair<ByteComparable.Preencoded, List<RowIdWithFrequency>>> merge(MemtableIndex index) { return Collections.emptyIterator(); }
@@ -69,8 +69,8 @@ public class RowMapping
     };
 
     private final PrimaryKey.Factory keyFactory;
-    private final InMemoryTrie<Integer> rowMapping = InMemoryTrie.shortLivedOrdered(TypeUtil.BYTE_COMPARABLE_VERSION);
-    private final InMemoryTrie<Integer>.Mutator<Integer> rowMappingMutator = rowMapping.mutator((ex, ne) -> ne, Predicates.alwaysFalse());
+    private final InMemoryTrie<Integer> rowMapping;
+    private final InMemoryTrie<Integer>.Mutator<Integer> rowMappingMutator;
 
     private volatile boolean complete = false;
 
@@ -81,30 +81,40 @@ public class RowMapping
 
     public int count;
 
-    private RowMapping(PrimaryKey.Factory keyFactory)
+    private RowMapping(PrimaryKey.Factory keyFactory, ByteComparable.Version byteComparableVersion)
     {
         this.keyFactory = keyFactory;
+        this.rowMapping = InMemoryTrie.shortLivedOrdered(byteComparableVersion);
+        this.rowMappingMutator = rowMapping.mutator((ex, ne) -> ne, Predicates.alwaysFalse());
     }
 
     /**
      * Create row mapping for FLUSH operation only.
      *
      * @param keyFactory the factory of the keys added to the mapping
+     * @param byteComparableVersion the byte-comparable version used for the flush
      */
-    public static RowMapping create(OperationType opType, PrimaryKey.Factory keyFactory)
+    public static RowMapping create(OperationType opType, PrimaryKey.Factory keyFactory, ByteComparable.Version byteComparableVersion)
     {
         if (opType == OperationType.FLUSH)
-            return new RowMapping(keyFactory);
+            return new RowMapping(keyFactory, byteComparableVersion);
         return DUMMY;
     }
 
     public static class RowIdWithFrequency {
         public final int rowId;
         public final int frequency;
+        public final int[] positions;
 
         public RowIdWithFrequency(int rowId, int frequency) {
+            this(rowId, frequency, null);
+        }
+
+        RowIdWithFrequency(int rowId, int frequency, int[] positions)
+        {
             this.rowId = rowId;
             this.frequency = frequency;
+            this.positions = positions;
         }
     }
 
@@ -140,7 +150,7 @@ public class RowMapping
                         if (segmentRowId != null)
                         {
                             postings = postings == null ? new ArrayList<>() : postings;
-                            postings.add(new RowIdWithFrequency(segmentRowId, pkWithFreq.frequency));
+                            postings.add(new RowIdWithFrequency(segmentRowId, pkWithFreq.frequency, pkWithFreq.positions));
                         }
                     }
                     if (postings != null && !postings.isEmpty())
@@ -196,7 +206,7 @@ public class RowMapping
     // was created) can be encoded differently: re-create them with the factory of the flush.
     private PrimaryKey withOwnEncoding(PrimaryKey key)
     {
-        if (minKey == null || key.getClass() == minKey.getClass())
+        if (keyFactory == null || keyFactory.hasCompatibleEncoding(key))
             return key;
         return keyFactory.create(key.partitionKey(), key.clustering());
     }

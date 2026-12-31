@@ -132,6 +132,11 @@ public class Segment implements Closeable
         return index == null ? 0 : index.indexFileCacheSize();
     }
 
+    public IndexSearcher indexSearcher()
+    {
+        return index;
+    }
+
     /**
      * Search on-disk index synchronously
      *
@@ -144,6 +149,11 @@ public class Segment implements Closeable
     public KeyRangeIterator search(Expression expression, AbstractBounds<PartitionPosition> keyRange, QueryContext context, boolean defer) throws IOException
     {
         return index.search(expression, keyRange, context, defer);
+    }
+
+    public long getMatchingRowsCount(Expression expression, AbstractBounds<PartitionPosition> keyRange, QueryContext context) throws IOException
+    {
+        return index.getMatchingRowsCount(expression, keyRange, context);
     }
 
     /**
@@ -221,10 +231,8 @@ public class Segment implements Closeable
             return limit;
 
         // Note: it is tempting to think that we should max out results for the first segment
-        // since that's where we're establishing our rerank floor.  This *does* reduce the number
+        // since its rows count for the rerank floor of the next ones.  This *does* reduce the number
         // of calls to resume, but it's 10-15% slower overall, so don't do it.
-        // if (context.getAnnRerankFloor() == 0 && V3OnDiskFormat.ENABLE_RERANK_FLOOR)
-        //    return limit;
 
         // We expect the number of top results found in each segment to be proportional to its number of rows.
         // (We don't pad this number more because resuming a search if we guess too low is very very inexpensive.)

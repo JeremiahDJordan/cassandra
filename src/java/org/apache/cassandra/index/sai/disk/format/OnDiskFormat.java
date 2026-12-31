@@ -22,7 +22,11 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.EnumMap;
+import java.util.HashSet;
+import java.util.Map;
 import java.util.Set;
+import javax.annotation.Nullable;
 
 import org.apache.cassandra.db.ClusteringComparator;
 import org.apache.cassandra.db.lifecycle.LifecycleNewTracker;
@@ -35,12 +39,14 @@ import org.apache.cassandra.index.sai.disk.PerSSTableWriter;
 import org.apache.cassandra.index.sai.disk.PrimaryKeyMap;
 import org.apache.cassandra.index.sai.disk.SearchableIndex;
 import org.apache.cassandra.index.sai.disk.v1.IndexSearcher;
+import org.apache.cassandra.index.sai.disk.v1.MetadataSource;
 import org.apache.cassandra.index.sai.disk.v1.PerIndexFiles;
 import org.apache.cassandra.index.sai.disk.v1.SegmentMetadata;
 import org.apache.cassandra.index.sai.memory.RowMapping;
 import org.apache.cassandra.index.sai.memory.TrieMemtableIndex;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.util.FileHandle;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 
 /**
@@ -171,6 +177,16 @@ public interface OnDiskFormat
     public Set<IndexComponentType> perIndexComponentTypes(AbstractType<?> validator);
 
     /**
+     * Returns whether a component listed by {@link #perIndexComponentTypes} may legitimately be absent
+     * on disk for the given component group (for example, format JA {@code POSTING_POSITIONS} when no
+     * external or multi-occurrence inline list in the SSTable writes positions there).
+     */
+    default boolean isOptionalComponent(IndexComponents.ForRead components, IndexComponentType component)
+    {
+        return false;
+    }
+
+    /**
      * Return the number of open per-SSTable files that can be open during a query.
      * This is a static indication of the files that can be held open by an index
      * for queries. It is not a dynamic calculation.
@@ -198,6 +214,30 @@ public interface OnDiskFormat
      * @return The {@link ByteOrder} for the file associated with the {@link IndexComponentType}
      */
     public ByteOrder byteOrderFor(IndexComponentType component, IndexContext context);
+
+    /**
+     * Opens the per-index component file handles for a generation-scoped {@link IndexComponents.ForRead}.
+     */
+    default Map<IndexComponentType, FileHandle> openPerIndexFiles(IndexComponents.ForRead perIndexComponents,
+                                                                  @Nullable MetadataSource metadataSource)
+    {
+        Map<IndexComponentType, FileHandle> files = new EnumMap<>(IndexComponentType.class);
+        Set<IndexComponentType> toOpen = new HashSet<>(perIndexComponents.expectedComponentsForVersion());
+        toOpen.remove(IndexComponentType.META);
+        toOpen.remove(IndexComponentType.COLUMN_COMPLETION_MARKER);
+        for (IndexComponentType component : toOpen)
+        {
+            try
+            {
+                files.put(component, perIndexComponents.get(component).createFileHandle());
+            }
+            catch (UncheckedIOException e)
+            {
+                // leave logging until we're done
+            }
+        }
+        return files;
+    }
 
     /**
      * Encode the given {@link ByteBuffer} into a {@link ByteComparable} object based on the provided {@link AbstractType}

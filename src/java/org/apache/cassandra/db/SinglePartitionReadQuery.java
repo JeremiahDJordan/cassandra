@@ -19,6 +19,7 @@ package org.apache.cassandra.db;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Iterator;
 import java.util.List;
 import java.util.stream.Collectors;
 
@@ -36,6 +37,7 @@ import org.apache.cassandra.db.marshal.Redaction;
 import org.apache.cassandra.db.partitions.PartitionIterator;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterators;
+import org.apache.cassandra.db.transform.MorePartitions;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.pager.MultiPartitionPager;
@@ -253,10 +255,30 @@ public interface SinglePartitionReadQuery extends ReadQuery
             // Note that the only difference between the queries in a group must be the partition key on which
             // they applied.
             boolean enforceStrictLiveness = queries.get(0).metadata().enforceStrictLiveness();
-            return limits.filter(UnfilteredPartitionIterators.filter(executeLocally(controller, false), nowInSec),
+            UnfilteredPartitionIterator partitions = isTopK ? executeOneByOne(controller) : executeLocally(controller, false);
+            return limits.filter(postReconciliationProcessing(UnfilteredPartitionIterators.filter(partitions, nowInSec)),
                                  nowInSec,
                                  selectsFullPartitions,
                                  enforceStrictLiveness);
+        }
+
+        /**
+         * Processes the rows of all the queries of the group, before its limits are applied to them.
+         */
+        public PartitionIterator postReconciliationProcessing(PartitionIterator result)
+        {
+            return result;
+        }
+
+        /**
+         * Starts each query after the rows of the ones before it have been read. A query that reaches its limit doesn't
+         * end the others, as a top-K query needs the rows of all of them.
+         */
+        private UnfilteredPartitionIterator executeOneByOne(ReadExecutionController controller)
+        {
+            Iterator<T> remaining = queries.iterator();
+            MorePartitions<UnfilteredPartitionIterator> next = () -> remaining.hasNext() ? remaining.next().executeLocally(controller) : null;
+            return MorePartitions.extend(EmptyIterators.unfilteredPartition(metadata()), next);
         }
 
         public UnfilteredPartitionIterator executeLocally(ReadExecutionController executionController)

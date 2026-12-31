@@ -38,6 +38,24 @@ import static org.junit.Assert.assertTrue;
 public class LikePatternsTest
 {
     @Test
+    public void testNormalizeLiteralRuns()
+    {
+        ByteBuffer pattern = LikePatterns.normalize(utf8Buffer("A\\_B%％读_\\\\"),
+                                                    s -> s.replace("A_B", "a_b").replace('％', '%'));
+        CompiledAutomaton automaton = LikePatterns.forPatternOperator(Operator.LIKE_MATCHES, pattern, "body");
+        assertAccepts(automaton, "a_b%读😀\\", "a_bx%读a\\");
+        assertRejects(automaton, "axb%读a\\", "a_b读a\\", "a_b%读ab\\");
+    }
+
+    @Test
+    public void testNormalizeTrailingEscape()
+    {
+        assertThatThrownBy(() -> LikePatterns.normalize(utf8Buffer("ab\\"), s -> s))
+            .isInstanceOf(IllegalArgumentException.class)
+            .hasMessageContaining("ends with an escape");
+    }
+
+    @Test
     public void likePrefixPattern()
     {
         CompiledAutomaton a = LikePatterns.patternAutomaton("abc%");
@@ -293,7 +311,7 @@ public class LikePatternsTest
         assertTrue(Operator.LIKE_MATCHES.isSatisfiedBy(UTF8Type.instance, ByteBuffer.wrap(utf8("quick")), exact));
         assertFalse(Operator.LIKE_MATCHES.isSatisfiedBy(UTF8Type.instance, ByteBuffer.wrap(utf8("quicker")), exact));
 
-        // NOT_LIKE_MATCHES (not reachable from CQL) is defined as the negation and flips accordingly
+        // NOT_LIKE_MATCHES is the negation
         assertFalse(Operator.NOT_LIKE_MATCHES.isSatisfiedBy(UTF8Type.instance, ByteBuffer.wrap(utf8("quick")), pattern));
         assertTrue(Operator.NOT_LIKE_MATCHES.isSatisfiedBy(UTF8Type.instance, ByteBuffer.wrap(utf8("qu%ck!")), pattern));
         assertTrue(Operator.NOT_LIKE_MATCHES.isSatisfiedBy(UTF8Type.instance, ByteBuffer.wrap(utf8("quicker")), exact));
@@ -364,6 +382,41 @@ public class LikePatternsTest
 
             assertFalse(LikePatterns.accepts(automaton, utf8Buffer("abcd")));
         }
+    }
+
+    @Test
+    public void tokenRegexAndTokenFuzzyExcludeEmptyString()
+    {
+        // REGEX accepts "" when the pattern matches it, whereas TOKEN_REGEX never accepts ""
+        CompiledAutomaton wholeAny = LikePatterns.forPatternOperator(Operator.REGEX, utf8Buffer(".*"), "v");
+        CompiledAutomaton tokenAny = LikePatterns.forPatternOperator(Operator.TOKEN_REGEX, utf8Buffer(".*"), "v");
+        assertAccepts(wholeAny, "", "a", "abc", "é");
+        assertRejects(tokenAny, "");
+        assertAccepts(tokenAny, "a", "abc", "é");
+        assertTrue(LikePatterns.acceptsAll(LikePatterns.regexAutomaton(".*")));
+        assertTrue(LikePatterns.acceptsAll(LikePatterns.regexAutomaton(".+")));
+
+        CompiledAutomaton wholeOpt = LikePatterns.forPatternOperator(Operator.REGEX, utf8Buffer("a?"), "v");
+        CompiledAutomaton tokenOpt = LikePatterns.forPatternOperator(Operator.TOKEN_REGEX, utf8Buffer("a?"), "v");
+        assertAccepts(wholeOpt, "", "a");
+        assertRejects(tokenOpt, "", "b");
+        assertAccepts(tokenOpt, "a");
+        assertEquals(CompiledAutomaton.AUTOMATON_TYPE.SINGLE, tokenOpt.type);
+
+        CompiledAutomaton tokenEmpty = LikePatterns.forPatternOperator(Operator.TOKEN_REGEX, utf8Buffer(""), "v");
+        assertEquals(CompiledAutomaton.AUTOMATON_TYPE.NONE, tokenEmpty.type);
+        assertRejects(tokenEmpty, "", "a");
+
+        CompiledAutomaton tokenUnsat = LikePatterns.forPatternOperator(Operator.TOKEN_REGEX, utf8Buffer("[^\\w\\W]"), "v");
+        assertEquals(CompiledAutomaton.AUTOMATON_TYPE.NONE, tokenUnsat.type);
+
+        // Whole-value FUZZY 'a'~1 accepts "", whereas TOKEN_FUZZY 'a'~1 excludes ""
+        ByteBuffer fuzzyA1 = LikePatterns.fuzzyValue(Operator.FUZZY, utf8Buffer("a"), 1, "v");
+        CompiledAutomaton wholeFuzzy = LikePatterns.forPatternOperator(Operator.FUZZY, fuzzyA1, "v");
+        CompiledAutomaton tokenFuzzy = LikePatterns.forPatternOperator(Operator.TOKEN_FUZZY, fuzzyA1, "v");
+        assertAccepts(wholeFuzzy, "", "a", "b", "ab");
+        assertRejects(tokenFuzzy, "");
+        assertAccepts(tokenFuzzy, "a", "b", "ab");
     }
 
     private static String unescape(String pattern)

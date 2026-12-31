@@ -78,7 +78,9 @@ public class MemtableKeyRangeIterator extends KeyRangeIterator
     }
 
     // Keys can be written to the memtable while it is read, so the bounds are those of the queried range and not the
-    // first and last key of the memtable. The first write adds its partition before it raises the operation count.
+    // first and last key of the memtable. Rows with only deletions of whole multi-cell columns, such as collections,
+    // aren't in the operation count of a trie memtable, which can be 0 for a memtable with data, but KeyRangeIterator
+    // takes a count of 0 for an empty range.
     private MemtableKeyRangeIterator(Memtable memtable,
                                      PrimaryKey.Factory pkFactory,
                                      AbstractBounds<PartitionPosition> keyRange,
@@ -87,7 +89,7 @@ public class MemtableKeyRangeIterator extends KeyRangeIterator
     {
         super(isEmpty ? null : minKey(pkFactory, keyRange),
               isEmpty ? null : maxKey(pkFactory, keyRange),
-              isEmpty ? 0 : Math.max(1, memtable.operationCount()));
+              isEmpty ? 0 : Math.max(1L, Math.max(memtable.operationCount(), memtable.partitionCount())));
 
         TableMetadata metadata = memtable.metadata();
         this.memtable = memtable;
