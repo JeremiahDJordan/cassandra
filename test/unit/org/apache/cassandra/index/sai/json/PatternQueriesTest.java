@@ -294,6 +294,23 @@ public class PatternQueriesTest extends JsonCQLTester
     /**
      * A client learns which pattern is too expensive, and what helps.
      */
+    /**
+     * The first page doesn't go over all strings, also where a row has several of them.
+     */
+    @Test
+    public void testFirstPageOfManyMatches()
+    {
+        createTableWithIndex();
+        for (int i = 0; i < 20_000; i++)
+            insert("k" + i, "{\"items\": [{\"a\": \"other" + i + "\"}, {\"a\": \"running" + i + "\"}], \"b\": \"running" + i + "\"}");
+        flush();
+        try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT, 100_000))
+        {
+            for (String path : List.of("b", "items.0.a", "items.1.a"))
+                assertThat(executeLocalSearch("SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 10", "{\"filter\": {\"" + path + "\": {\"$like\": \"" + (path.contains("0") ? "o" : "r") + "%\"}}}").size()).as(path).isEqualTo(10);
+        }
+    }
+
     @Test
     public void testPatternThatIsTooExpensive()
     {

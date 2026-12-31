@@ -16,7 +16,11 @@
 
 package org.apache.cassandra.index.sai.json;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Random;
@@ -27,17 +31,25 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
+import org.junit.After;
+import org.junit.Before;
 import org.junit.Test;
 
 import org.apache.cassandra.cql3.UntypedResultSet;
+import org.apache.cassandra.db.DataRange;
 import org.apache.cassandra.db.RowUpdateBuilder;
+import org.apache.cassandra.index.json.FilteredKeys;
+import org.apache.cassandra.index.json.JsonExpression;
 import org.apache.cassandra.index.json.JsonSAITester;
 import org.apache.cassandra.index.json.JsonTableModel;
 import org.apache.cassandra.index.json.JsonTableModel.Query;
 import org.apache.cassandra.index.json.JsonTableModel.Row;
 import org.apache.cassandra.index.json.JsonTableModel.Write;
 import org.apache.cassandra.index.json.RandomJsonTable;
+import org.apache.cassandra.index.json.RowKey;
 import org.apache.cassandra.index.json.query.SortOrder;
+import org.apache.cassandra.index.json.search.NarrowSearches;
+import org.apache.cassandra.index.sai.disk.json.PatternWalks;
 import org.apache.cassandra.utils.ByteBufferUtil;
 
 import static com.google.common.util.concurrent.Uninterruptibles.sleepUninterruptibly;
@@ -50,9 +62,9 @@ public class RandomPathsTest extends JsonSAITester
 {
     private static final int SEEDS = 8;
     private static final String[] FIRST = { "address", "address", "items", "items", "tags", "price", "name", "stock" };
-    /** Those of the members of the random objects, positions, and names that are neither. */
-    private static final String[] NEXT = { "a", "b", "c&.d", "&&e", "0", "1", "2", "00", "first", "" };
-    private static final String[] LITERALS = { "null", "null", "0", "1", "2.5", "\"ant\"", "\"bee\"", "true", "false", "{\"$date\": 1700000000000}", "[]", "{}", "[null]", "[1]", "{\"a\": 1}" };
+    /** Those of the members of the random objects, positions, digits that are one or the other, and names that are neither. */
+    private static final String[] NEXT = { "a", "b", "c&.d", "&&e", "0", "1", "2", "&0", "&1", "&2", "&=0", "&=1", "00", "first", "" };
+    private static final String[] LITERALS = { "null", "null", "0", "1", "2.5", "\"ant\"", "\"bee\"", "true", "false", "{\"$date\": 1700000000000}", "[]", "{}", "[null]", "[1]", "{\"a\": 1}", "[{}]", "[[]]", "{\"b\": null}" };
 
     /** Makes a document one that the index doesn't have all values of. */
     private static final String LONG_NAME = "{\"" + "p".repeat(1100) + "\": 1, ";
@@ -64,17 +76,18 @@ public class RandomPathsTest extends JsonSAITester
     /** That of the last write. */
     private long timestamp;
     private final Set<String> written = new HashSet<>();
+    private int maxRowsCounted;
 
     private void createTableWithIndex(int keys)
     {
-        createTableWithIndex(keys, "");
+        createTableWithIndex(keys, "", "{}");
     }
 
-    private void createTableWithIndex(int keys, String options)
+    private void createTableWithIndex(int keys, String options, String indexOptions)
     {
         createTable("CREATE TABLE %s " + JsonTableModel.COLUMNS + options);
         disableCompaction();
-        index = createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + JsonIndex.class.getName() + '\'');
+        index = createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + JsonIndex.class.getName() + "' WITH OPTIONS = " + indexOptions);
         table = new RandomJsonTable(random, keys);
         model = new JsonTableModel();
         // as the table does it
@@ -120,13 +133,29 @@ public class RandomPathsTest extends JsonSAITester
         }
     }
 
+    @Before
+    public void countFewRows()
+    {
+        maxRowsCounted = JsonFilteredKeys.maxRowsCounted;
+        JsonFilteredKeys.maxRowsCounted = 3;
+    }
+
+    @After
+    public void reset()
+    {
+        PatternWalks.reset();
+        NarrowSearches.reset();
+        JsonFilteredKeys.maxRowsCounted = maxRowsCounted;
+    }
+
     @Test
     public void testRandomPaths()
     {
         for (int seed = 0; seed < SEEDS; seed++)
         {
             random = new Random(seed);
-            createTableWithIndex(60);
+            createTableWithIndex(60, "", seed % 4 < 2 ? "{}" : "{'text_paths': 'status', 'pattern_paths': 'items, items.a, items.b, lines.a, tags, price, name.first, address.a'}");
+            PatternWalks.keepRows(seed % 2 == 0 ? 1 : 1024);
             for (int round = 0; round < 6; round++)
             {
                 writeSome(60, seed % 2 == 1);
@@ -142,6 +171,13 @@ public class RandomPathsTest extends JsonSAITester
                     String message = "seed " + seed + ", round " + round + ", pages of " + pageSize + ", " + query;
                     List<Row> expected = model.select(query);
                     JsonTableModel.assertSameRows(message, expected, select(query, pageSize, () -> {}));
+                    assertThat(executeSearch(query.cql(index).replace("id, doc, note", "count(*)")).one().getLong("count")).as(message).isEqualTo(expected.size());
+                    if (query.filter != null)
+                    {
+                        assertFilterOfVectors(message, query.filter, expected);
+                        if (seed % 4 >= 2)
+                            assertRanked(message, query.filter, expected);
+                    }
 
                     long after = random.nextLong();
                     long last = after + (random.nextLong() >>> 1 + random.nextInt(6));
@@ -156,6 +192,59 @@ public class RandomPathsTest extends JsonSAITester
     }
 
     /**
+     * A search by score asks for the keys that the filter keeps first, and reads their rows or looks for their words.
+     */
+    private void assertRanked(String message, String filter, List<Row> expected)
+    {
+        if (random.nextBoolean())
+            NarrowSearches.readRows();
+        else
+            NarrowSearches.reset();
+        Set<String> found = new HashSet<>();
+        for (UntypedResultSet.Row row : executeSearch("SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 1000", "{\"filter\": " + filter + ", \"sort\": {\"$search\": {\"query\": \"new\", \"path\": \"status\"}}}"))
+            found.add(row.getString("id"));
+        Set<String> wanted = new HashSet<>();
+        for (Row row : expected)
+        {
+            if (row.doc.contains("\"status\": \"new\""))
+                wanted.add(row.id);
+        }
+        assertThat(found).as(message + ", ranked").isEqualTo(wanted);
+    }
+
+    /**
+     * The search for the nearest vectors asks for the keys that the filter may keep, and about some whether it does. With more rows than are counted it asks for a better estimate.
+     */
+    private void assertFilterOfVectors(String message, String filter, List<Row> expected)
+    {
+        JsonIndex json = (JsonIndex) getCurrentColumnFamilyStore().indexManager.getIndexByName(index);
+        JsonExpression expression = json.customExpressionFor(currentTableMetadata(), ByteBufferUtil.bytes("{\"filter\": " + filter + '}'));
+        List<RowKey> all = new ArrayList<>();
+        for (Row row : model.select(new Query(null, null, 0)))
+            all.add(RowKey.of(currentTableMetadata().partitioner.decorateKey(ByteBufferUtil.bytes(row.id))));
+        Collections.sort(all);
+        Set<ByteBuffer> listed = new HashSet<>();
+        Set<ByteBuffer> retained = new HashSet<>();
+        try (FilteredKeys keys = json.filteredKeys(expression, List.of(DataRange.allData(currentTableMetadata().partitioner).keyRange()), steps -> {}))
+        {
+            keys.expected();
+            for (RowKey key : keys.retain(all))
+                retained.add(key.partitionKey.getKey());
+            for (RowKey key = keys.next(); key != null; key = keys.next())
+                listed.add(key.partitionKey.getKey());
+        }
+        catch (IOException e)
+        {
+            throw new UncheckedIOException(e);
+        }
+        for (Row row : expected)
+        {
+            assertThat(listed).as(message).contains(ByteBufferUtil.bytes(row.id));
+            assertThat(retained).as(message).contains(ByteBufferUtil.bytes(row.id));
+        }
+    }
+
+    /**
      * A search wants few of the rows of a memtable, which has only one shard.
      */
     @Test
@@ -164,7 +253,7 @@ public class RandomPathsTest extends JsonSAITester
         for (int seed = 0; seed < 3; seed++)
         {
             random = new Random(seed);
-            createTableWithIndex(3000, " WITH memtable = 'skiplist'");
+            createTableWithIndex(3000, " WITH memtable = 'skiplist'", "{}");
             for (int round = 0; round < 3; round++)
             {
                 writeSome(2000, false);
@@ -231,7 +320,7 @@ public class RandomPathsTest extends JsonSAITester
         rows.removeIf(row -> row.doc.length() < 3);
         List<Query> queries = new ArrayList<>();
         for (int i = 0; i < 100; i++)
-            queries.add(i % 2 == 0 ? new Query(null, new SortOrder(i % 4 == 0 ? "price" : path(), random.nextBoolean()), 0) : query());
+            queries.add(i % 2 == 0 ? new Query(null, new SortOrder(i % 4 == 0 ? "price" : sortPath(), random.nextBoolean()), 0) : query());
         for (Query query : queries)
             JsonTableModel.assertSameRows(query.toString(), model.select(query), select(query, 100, () -> {}));
         AtomicBoolean isOver = new AtomicBoolean();
@@ -311,10 +400,26 @@ public class RandomPathsTest extends JsonSAITester
 
     private String path()
     {
+        // each of the digits can be a position or a member, so there are more ways than are looked up
+        if (random.nextInt(20) == 0)
+        {
+            StringBuilder digits = new StringBuilder("items");
+            for (int i = 2 + random.nextInt(4); i > 0; i--)
+                digits.append('.').append(random.nextInt(2));
+            return digits.toString();
+        }
         StringBuilder path = new StringBuilder(FIRST[random.nextInt(FIRST.length)]);
         for (int i = random.nextInt(3); i > 0; i--)
             path.append('.').append(NEXT[random.nextInt(NEXT.length)]);
         return path.toString();
+    }
+
+    /**
+     * An order is only possible by the first element of an array.
+     */
+    private String sortPath()
+    {
+        return path().replaceAll("\\.&?[1-9]\\b", ".&0");
     }
 
     private String literal()
@@ -324,8 +429,14 @@ public class RandomPathsTest extends JsonSAITester
 
     private String condition()
     {
+        if (random.nextInt(6) == 0)
+            return table.elementCondition();
+        // an index with pattern_paths looks up patterns with three letters in a row
+        if (random.nextInt(8) == 0)
+            return "{\"lines." + (random.nextBoolean() ? "1" : "&1") + ".a\": {\"$like\": \"" + (random.nextBoolean() ? "%ant%" : "%bee%") + "\"}}";
+        String path = random.nextInt(6) == 0 ? "lines." + NEXT[random.nextInt(8) + 4] + (random.nextBoolean() ? ".a" : ".b") : path();
         String operand;
-        switch (random.nextInt(12))
+        switch (random.nextInt(17))
         {
             case 0:
                 operand = "{\"$ne\": " + literal() + '}';
@@ -344,7 +455,7 @@ public class RandomPathsTest extends JsonSAITester
                 operand = "{\"$exists\": " + random.nextBoolean() + '}';
                 break;
             case 6:
-                operand = "{\"$size\": " + random.nextInt(4) + '}';
+                operand = "{\"$size\": " + (random.nextBoolean() ? random.nextInt(4) + "}" : "{\"$gte\": " + random.nextInt(3) + ", \"$lt\": 3}}");
                 break;
             case 7:
                 operand = "{\"$gt\": 0}";
@@ -352,10 +463,24 @@ public class RandomPathsTest extends JsonSAITester
             case 8:
                 operand = "{\"$lte\": \"bee\"}";
                 break;
+            case 9:
+                operand = "{\"$hasValue\": " + random.nextBoolean() + '}';
+                break;
+            case 10:
+                operand = "{\"$exists\": true, \"$null\": false}";
+                break;
+            case 11:
+                String[] ofElement = { "\"$eq\": " + literal(), "\"$in\": [" + literal() + ", " + literal() + ']', "\"$gte\": 0, \"$lt\": 5", "\"$gt\": \"b\"" };
+                operand = "{\"$elemMatch\": {" + ofElement[random.nextInt(ofElement.length)] + "}}";
+                break;
+            case 12:
+                String[] patterns = { "b%", "%e%", "%bee%", "%ant%", "ant%" };
+                operand = random.nextInt(4) == 0 ? "{\"$fuzzy\": \"bea\"}" : "{\"$like\": \"" + patterns[random.nextInt(patterns.length)] + "\"}";
+                break;
             default:
                 operand = literal();
         }
-        return '{' + "\"" + path() + "\": " + operand + '}';
+        return '{' + "\"" + path + "\": " + operand + '}';
     }
 
     private Query query()
@@ -378,7 +503,10 @@ public class RandomPathsTest extends JsonSAITester
             default:
                 filter = condition();
         }
-        SortOrder sort = filter != null && random.nextInt(3) == 0 ? null : new SortOrder(path(), random.nextBoolean());
+        // the shared ones have some that these haven't, such as areas
+        if (random.nextInt(8) == 0)
+            filter = table.filter();
+        SortOrder sort = filter != null && random.nextInt(3) == 0 ? null : new SortOrder(sortPath(), random.nextBoolean());
         return new Query(filter, sort, 0);
     }
 }

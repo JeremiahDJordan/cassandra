@@ -864,6 +864,25 @@ public final class ColumnValues
     }
 
     /**
+     * @param columnType of the column at the start of the path
+     * @param segments the path
+     * @return the path in which each segment of digits is only a member or only a position, as the type at this place has the one or the other
+     */
+    public static List<String> membersAndPositions(AbstractType<?> columnType, List<String> segments)
+    {
+        List<String> steps = new ArrayList<>(segments);
+        AbstractType<?> type = columnType.unwrap();
+        for (int i = 1; i < steps.size() && type != null; i++)
+        {
+            String segment = steps.get(i);
+            if (EscapedPaths.isEither(segment) && (type.isCollection() || type instanceof TupleType))
+                steps.set(i, type instanceof MapType || type instanceof UserType ? EscapedPaths.member(segment) : EscapedPaths.position(EscapedPaths.arrayPosition(segment)));
+            type = memberType(type, segment);
+        }
+        return steps;
+    }
+
+    /**
      * @return {@code null} if the column can't have a value there
      */
     @Nullable
@@ -880,15 +899,16 @@ public final class ColumnValues
     {
         AbstractType<?> member = null;
         int position = EscapedPaths.arrayPosition(name);
+        String memberName = EscapedPaths.memberName(name);
         if (type instanceof MapType)
-            member = ((MapType<?, ?>) type).getValuesType();
+            member = memberName == null ? null : ((MapType<?, ?>) type).getValuesType();
         else if (type instanceof ListType)
             member = position < 0 ? null : ((ListType<?>) type).getElementsType();
         else if (type instanceof SetType)
             member = position < 0 ? null : ((SetType<?>) type).getElementsType();
         else if (type instanceof TupleType)
         {
-            int field = type instanceof UserType ? ((UserType) type).fieldNames().indexOf(FieldIdentifier.forInternalString(name)) : position;
+            int field = !(type instanceof UserType) ? position : memberName == null ? -1 : ((UserType) type).fieldNames().indexOf(FieldIdentifier.forInternalString(memberName));
             member = field < 0 || field >= ((TupleType) type).size() ? null : ((TupleType) type).type(field);
         }
         return member == null ? null : member.unwrap();

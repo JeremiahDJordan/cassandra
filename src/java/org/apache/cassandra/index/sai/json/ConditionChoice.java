@@ -38,7 +38,10 @@ import org.apache.cassandra.index.sai.disk.json.SegmentReader;
  * the other conditions keep can be just those that don't match. So the index is asked after all when as many rows were read as that costs.
  * <p>
  * A page in no order leaves the strings of a pattern to the documents if the index has other keys for it, as nearly all rows with these match, and to look up a string can take
- * several reads after each other. The strings are looked up after all when the page has read more rows than that explains. Used by one thread.
+ * several reads after each other. The strings are looked up after all when the page has read more rows than that explains.
+ * <p>
+ * All rows of a range at a path through arrays are collected before the first one is known. If that costs more than to read the rows of a page, the documents decide until as
+ * many more rows were read as it costs. Used by one thread.
  */
 final class ConditionChoice
 {
@@ -107,25 +110,45 @@ final class ConditionChoice
         }
         if (!dear.isEmpty())
             choose(view, dear, wanted, read, work);
-        if (lookedUp == all && read == Read.IN_NO_ORDER)
-            leaveStrings(wanted);
+        if (lookedUp == all)
+            leaveToDocuments(view, wanted, read, work);
     }
 
-    private void leaveStrings(long wanted)
+    private void leaveToDocuments(JsonIndexView view, long wanted, Read read, SearchLimit work) throws IOException
     {
-        List<SegmentCondition> withoutStrings = new ArrayList<>(all.size());
+        long matching = Math.min(wanted, MAX_ROWS_WITHOUT_STRINGS);
+        long mostSteps = matching * read.steps;
+        long refused = 0;
+        List<SegmentCondition> others = new ArrayList<>(all.size());
         boolean isAnyLeft = false;
         for (SegmentCondition condition : all)
         {
-            SegmentCondition other = condition.withoutStrings();
-            withoutStrings.add(other);
+            SegmentCondition other = read == Read.IN_NO_ORDER ? condition.withoutStrings() : condition;
+            if (other != condition)
+                refused = Math.max(refused, matching / STRINGS_FOR_A_READ + MIN_REFUSED);
+            long steps = stepsOfRangesInArrays(view, condition, mostSteps, work);
+            if (steps > mostSteps)
+            {
+                other = other.withoutRangesInArrays();
+                refused += steps / read.steps;
+            }
+            others.add(other);
             isAnyLeft |= other != condition;
         }
         if (!isAnyLeft)
             return;
-        lookedUp = withoutStrings;
-        long matching = Math.min(wanted, MAX_ROWS_WITHOUT_STRINGS);
-        readsLeft = matching + matching / STRINGS_FOR_A_READ + MIN_REFUSED;
+        lookedUp = others;
+        readsLeft = matching + refused;
+    }
+
+    private static long stepsOfRangesInArrays(JsonIndexView view, SegmentCondition condition, long mostSteps, SearchLimit work) throws IOException
+    {
+        long steps = 0;
+        for (JsonIndexView.Segment segment : view.segments())
+            steps += ConditionEstimate.stepsOfRangesInArrays(segment.reader, condition, work);
+        for (int i = 0; i < view.shards().size(); i++)
+            steps += ConditionEstimate.stepsOfRangesInArrays(view.searchedShard(i), condition, mostSteps, work);
+        return steps;
     }
 
     private void choose(JsonIndexView view, List<SegmentCondition> dear, long wanted, Read read, SearchLimit work) throws IOException

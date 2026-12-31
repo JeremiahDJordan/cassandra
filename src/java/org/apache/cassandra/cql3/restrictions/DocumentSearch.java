@@ -855,6 +855,7 @@ public final class DocumentSearch extends CustomIndexExpression
             if (ordering.expression() instanceof Ordering.Raw.DocumentField)
             {
                 Ordering.Raw.DocumentField field = (Ordering.Raw.DocumentField) ordering.expression();
+                field.path.checkCanOrder();
                 fields[2 * i] = SearchWriter.path(field.path.names());
                 fields[2 * i + 1] = SearchWriter.order(ordering.isDescending(), field.nulls != Ordering.NullPlacement.FIRST);
                 continue;

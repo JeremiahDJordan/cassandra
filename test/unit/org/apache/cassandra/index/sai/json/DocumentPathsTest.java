@@ -123,7 +123,9 @@ public class DocumentPathsTest extends JsonCQLTester
             assertFinds("doc.tags NOT CONTAINS 'walk'", "night", "maps", "empty");
             assertFinds("doc.sizes CONTAINS > 40", "walk");
             assertFinds("doc.tags[0] = 'walk'", "walk");
-            assertFinds("doc.tags['0'] = 'walk'", "walk");
+            assertFinds("doc.tags['0'] = 'walk'");
+            assertFinds("doc.tags[1] = 'river'", "walk");
+            assertFinds("doc.tags[1] = 'walk'", "odd");
             assertFinds("doc.edition.year = 2025", "walk");
             assertFinds("doc.edition = {'year': 2025, 'pages': 96}", "walk");
             assertFinds("doc.edition = {'pages': 96, 'year': 2025}");
@@ -318,6 +320,69 @@ public class DocumentPathsTest extends JsonCQLTester
         assertThatThrownBy(() -> ids("doc.at = (map<text, bigint>) ?", java.util.Map.of("$date", 1L))).hasMessageContaining("begins with $");
         assertInvalid("doc.at < {'$date': 1700000000000}", "begins with $");
         assertThatThrownBy(() -> ids("doc.price = (double) ?", Double.NaN)).hasMessageContaining("A document has no value like NaN");
+    }
+
+    /**
+     * Conditions on elements at a place, among arrays that have the value somewhere else and objects with a member of the same name.
+     */
+    @Test
+    public void testPlacesInArrays() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id text PRIMARY KEY, doc text)");
+        createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + JsonIndex.class.getName() + "' WITH OPTIONS = {'pattern_paths': 'v.x'}");
+        insert("a", "{\"v\": [{\"x\": 1}, {\"x\": 2}, {\"x\": 3}]}");
+        insert("b", "{\"v\": [{\"x\": 3}, {\"x\": [2, 5]}, 7]}");
+        insert("c", "{\"v\": {\"0\": {\"x\": 1}, \"1\": {\"x\": 2}, \"2\": 7}}");
+        insert("d", "{\"v\": [2, null, {\"x\": null}, {}]}");
+        insert("e", "{\"v\": []}");
+        insert("f", "{\"v\": [[{\"x\": 1}, {\"x\": 2}], [3, 4]]}");
+        insert("g", "{\"v\": [{\"x\": \"first\"}, {\"x\": \"second\"}]}");
+        insert("h", "{}");
+        allIds = List.of("a", "b", "c", "d", "e", "f", "g", "h");
+        beforeAndAfterFlush(() -> {
+            assertFinds("doc.v[0].x = 1", "a");
+            assertFinds("doc.v['0'].x = 1", "c");
+            assertFinds("doc.v[1].x = 2", "a", "b");
+            assertFinds("doc.v['1'].x = 2", "c");
+            assertFinds("doc.v[1].x = 1");
+            assertFinds("doc.v[2] = 7", "b");
+            assertFinds("doc.v['2'] = 7", "c");
+            assertFinds("doc.v[0] = 2", "d");
+            // = looks into an array at the end of a path
+            assertFinds("doc.v[1] = 4", "f");
+            assertFinds("doc.v[1][1] = 4", "f");
+            assertFinds("doc.v[1][0] = 4");
+            assertFinds("doc.v[0][1].x = 2", "f");
+            assertFinds("doc.v[1].x IN (2, 5)", "a", "b");
+            assertFinds("doc.v[1].x > 1", "a");
+            assertFinds("doc.v[1].x > 1 AND doc.v[2].x < 9", "a");
+            assertFinds("doc.v[1].x CONTAINS 5", "b");
+            assertFinds("collection_count(doc.v[1].x) = 2", "b");
+            assertFinds("collection_count(doc.v[1]) = 2", "f");
+            assertFinds("doc.v[1].x LIKE 's%'", "g");
+            assertFinds("doc.v[1].x LIKE '%econ%'", "g");
+            assertFinds("doc.v[0].x LIKE '%econ%'");
+            assertFinds("doc.v[1] = null", "d");
+            assertFinds("doc.v[2].x = null", "d");
+            assertFinds("doc.v[2].x IS NULL", "b", "c", "d", "e", "f", "g", "h");
+            assertFinds("doc.v[2].x IS MISSING", "b", "c", "e", "f", "g", "h");
+            assertFinds("doc.v[2].x IS NOT NULL", "a");
+            assertFinds("doc.v[1] IS NOT MISSING", "a", "b", "d", "f", "g");
+            assertFinds("doc.v[1].x != 2", "g");
+            assertFinds("NOT (doc.v[1].x = 2)", "c", "d", "e", "f", "g", "h");
+            assertFinds("doc.v[0] = {'x': 1}", "a");
+            assertFinds("doc.v[1] = {'x': 2}", "a");
+            assertFinds("doc.v = [[{'x': 1}, {'x': 2}], [3, 4]]", "f");
+            assertFinds("doc.v CONTAINS {'x': 3}", "a", "b");
+            assertFinds("doc.v CONTAINS {'x': [2, 5]}", "b");
+            assertFinds("doc.v CONTAINS [3, 4]", "f");
+            assertFinds("doc.v CONTAINS [4, 3]");
+            assertFinds("doc.v CONTAINS {}", "d");
+            assertFinds("NOT (doc.v CONTAINS {'x': 3})", "c", "d", "e", "f", "g", "h");
+            assertThat(ids("doc.v[0].x > 0 ORDER BY doc.v[0].x DESC")).containsExactly("b", "a");
+        });
+        for (String path : List.of("doc.v[1].x", "doc.v[0][1]", "doc.v[12]"))
+            assertInvalid("doc.v[0].x > 0 ORDER BY " + path, "ORDER BY " + path + " isn't supported. An order by an element is only possible for the first one, as in " + path.replaceAll("\\[\\d+]", "[0]"));
     }
 
     /**

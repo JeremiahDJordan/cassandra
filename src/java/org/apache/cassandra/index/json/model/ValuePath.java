@@ -35,6 +35,10 @@ public final class ValuePath
     private final int names;
     private final int length;
     private String escaped;
+    private String ofAny;
+    @Nullable
+    private String ofFirst;
+    private String ofNames;
 
     private ValuePath(@Nullable ValuePath parent,
                       @Nullable String name,
@@ -133,6 +137,55 @@ public final class ValuePath
         }
         escaped = path.toString();
         return escaped;
+    }
+
+    /**
+     * @return whether the value is in an array, at any depth
+     */
+    public boolean isInArray()
+    {
+        return !isRoot() && (isElement() || parent.isInArray());
+    }
+
+    /**
+     * @return the path in the form of {@link EscapedPaths} that this value has in common with those at the same names in all elements of the arrays on the way
+     */
+    public String ofAny()
+    {
+        if (ofAny == null)
+            ofAny = isRoot() ? "" : step(parent.ofAny(), isElement() ? EscapedPaths.ANY : name);
+        return ofAny;
+    }
+
+    /**
+     * @return the path in the form of {@link EscapedPaths}, which addresses only this value, or {@code null} if it isn't in the first element of each array on the way
+     */
+    @Nullable
+    public String ofFirst()
+    {
+        if (ofFirst != null || position > 0)
+            return ofFirst;
+        if (isRoot())
+            return "";
+        String ofParent = parent.ofFirst();
+        ofFirst = ofParent == null ? null : step(ofParent, isElement() ? EscapedPaths.position(0) : name);
+        return ofFirst;
+    }
+
+    /**
+     * @return the path in the form of {@link EscapedPaths} without the positions in arrays
+     */
+    public String ofNames()
+    {
+        if (ofNames == null)
+            ofNames = isRoot() ? "" : isElement() ? parent.ofNames() : step(parent.ofNames(), name);
+        return ofNames;
+    }
+
+    private String step(String ofParent, String segment)
+    {
+        String last = EscapedPaths.escape(segment);
+        return parent.isRoot() ? last : ofParent + '.' + last;
     }
 
     @Override

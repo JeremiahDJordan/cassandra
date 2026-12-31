@@ -115,7 +115,8 @@ Names after the column name keep their capital letters, whether or not they are 
 Put double quotes or single-quoted brackets around names that contain a dot, a dash, a space, or another special character, or that start with a digit or an underscore, as in `doc."a.b"`, `doc."_code"`, or `doc['a b']`.
 
 Array positions must use non-negative integers in brackets starting at 0 without leading zeros, as in `doc.tags[0]` (writing `doc.tags.0` is an error).
-The path `doc.tags[0]` matches the same place as `doc.tags['0']`.
+The path `doc.tags[0]` is the first element of an array, and `doc.tags['0']` is a member of an object with the name `0`.
+The index has keys for the first element of an array. For a later one it finds the documents that have such an element at any position, and each is read to compare its position, also for a count.
 
 Some paths are refused or not supported yet:
 
@@ -490,6 +491,7 @@ Clustering columns sort ascending for `ASC` regardless of their storage order.
 Sorting first by a primary key column requires named partitions with `=` or `IN`.
 
 Missing paths, `null`, objects, and arrays sort last in either direction unless `NULLS FIRST` is written.
+Of the elements of an array, only the first one can be in an order, as in `ORDER BY doc.tags[0]`. A later position is refused. In a whole-row index this also goes for a later field of a tuple and a later element of a list, frozen or not.
 Strings sort by their first 256 UTF-8 bytes.
 Different non-null scalar types sort in a fixed order: numbers, strings, UUIDs, object ids, booleans, dates.
 
@@ -877,6 +879,7 @@ LIMIT 5;
 
 Top-level keys are `"filter"` and `"sort"`.
 Escape a dot in a field name with `&.` and an ampersand with `&&`.
+Digits such as `2` in `scores.2` are a position in an array or the name of a member. Write `scores.&2` for only the position and `scores.&=2` for only the member.
 The field `_id` refers to a single-column partition key, cannot be sorted, and does not accept `$size`, `$all`, `null`, or container values.
 The `"sort"` object takes `1` or `-1` per path (up to eight paths), or `"$vector"` alone.
 
@@ -943,7 +946,7 @@ Some filters and sorts differ from the Data API itself:
 | String ranges compare only strings, and `$uuid` and `$objectId` are distinct types from strings.
 
 | Sorting
-| Ties follow token and key order, strings sort by their first 256 UTF-8 bytes instead of UTF-16, and objects sort before arrays in ascending order.
+| A sort by an array position is only possible for the first element, as `tags.0`, which is never a member with the name `0`. Ties follow token and key order, strings sort by their first 256 UTF-8 bytes instead of UTF-16, and objects sort before arrays in ascending order.
 
 | Unsupported operators
 | `$lexical` and `$vectorize` are not supported.

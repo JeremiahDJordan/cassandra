@@ -45,6 +45,7 @@ import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.json.JsonCQLTester;
+import org.apache.cassandra.index.json.search.NarrowSearches;
 import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.plan.KeyFilter;
@@ -600,5 +601,37 @@ public class JsonFilterOfVectorsTest extends JsonCQLTester
         assertThatThrownBy(() -> execute(select(5), "{\"filter\": 1}", vector)).isInstanceOf(InvalidRequestException.class);
         assertThat(execute(select(5), "{\"filter\": {\"kind\": 2}}", vector)).isEmpty();
         assertThat(execute("SELECT id FROM %s WHERE expr(" + index + ", '{}')")).hasSize(1);
+    }
+
+    /**
+     * A row can have several strings in the elements of an array, or an array of them in one element.
+     */
+    @Test
+    public void testPatternsInArrays() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id text PRIMARY KEY, doc text, embedding vector<float, " + DIMENSION + ">)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + JsonIndex.class.getName() + "' WITH OPTIONS = {'pattern_paths': 'items.name, t', 'text_paths': 'title'}");
+        createIndex("CREATE CUSTOM INDEX ON %s (embedding) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function': 'cosine'}");
+        int before = JsonFilteredKeys.maxRowsCounted;
+        JsonFilteredKeys.maxRowsCounted = 5;
+        try
+        {
+            for (int i = 0; i < 40; i++)
+                execute("INSERT INTO %s (id, doc, embedding) VALUES (?, ?, ?)", "k" + i, "{\"items\": [{\"name\": \"other\"}, {\"name\": " + (i % 2 == 0 ? "\"running" + i + '"' : "[\"walking\", \"running" + i + "\"]") + "}], \"t\": " + (i % 2 == 0 ? "[[\"second\"], [\"x\", \"second\"]]" : "[[\"first\"], \"second\"]") + ", \"title\": \"shoe\"}", cqlVector(randomVector()));
+            Map<String, Integer> expected = Map.of("doc.items[1].name LIKE '%%unnin%%'", 40, "doc.items[0].name LIKE '%%unnin%%'", 0, "doc.t[1][1] LIKE '%%econ%%'", 20, "doc.t[1] LIKE '%%econ%%'", 40, "doc.t[0] LIKE '%%econ%%'", 20);
+            beforeAndAfterFlush(() -> expected.forEach((condition, rows) -> {
+                assertThat(execute("SELECT id FROM %s WHERE " + condition + " ORDER BY embedding ANN OF ? LIMIT 100", cqlVector(randomVector())).size()).as(condition).isEqualTo(rows);
+                NarrowSearches.readRows();
+                assertThat(execute("SELECT id FROM %s WHERE " + condition + " ORDER BY doc.title BM25 OF 'shoe' LIMIT 100").size()).as(condition).isEqualTo(rows);
+                NarrowSearches.reset();
+                assertThat(execute("SELECT id FROM %s WHERE " + condition + " ORDER BY doc.title BM25 OF 'shoe' LIMIT 100").size()).as(condition).isEqualTo(rows);
+            }));
+        }
+        finally
+        {
+            JsonFilteredKeys.maxRowsCounted = before;
+            NarrowSearches.reset();
+        }
     }
 }

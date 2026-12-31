@@ -96,7 +96,8 @@ public class RandomPartsTest extends JsonIndexTester
     private static final String[] TEXTS = { "s", "c", "u.y", "g.y", "t.1", "w.j", "w.k", "lt.0", "lt.1", "wf.j", "nt.2.y", "lu.0.y", "mt.k.1" };
     private static final String[] CONTAINERS = { "u", "g", "f", "fl", "mm", "mm.k", "ml", "ml.k", "nums", "tags", "t", "w", "wf", "lt", "attr", "u.m", "g.m", "lm", "lm.0", "lm.1", "sm", "sm.0", "nt", "nt.1", "nt.2", "lu", "lu.0", "mt", "mt.k" };
     private static final String[] INT_LISTS = { "fl", "ml.k", "nums", "tags" };
-    private static final String[] OBJECTS = { "u.m", "g.m", "f", "mm.k", "attr" };
+    private static final String[] OBJECTS = { "u.m", "g.m", "f", "mm.k", "attr", "lm.0", "lm.1", "sm.0", "sm.1" };
+    private static final String[] OBJECT_LISTS = { "lm", "sm" };
     private static final String[] TEXT_PATHS = { "s", "c", "lt", "w.j", "w.k", "u.y", "wf.j", "wf.k" };
     private static final String[] WORDS = { "red", "fox", "blue", "dog" };
 
@@ -730,7 +731,10 @@ public class RandomPartsTest extends JsonIndexTester
     {
         Map<String, String> fields = new TreeMap<>();
         for (int i = random.nextInt(4); i > 0; i--)
-            fields.put(anyOf(anyOf(INTS, true), anyOf(INTS, true), anyOf(TEXTS, true), anyOf(PATHS_OF_OTHERS, true)), anyOf("1", "-1", "{\"order\": \"asc\", \"missing\": \"_last\"}", "{\"order\": \"desc\", \"missing\": \"_first\"}"));
+        {
+            // an order is only possible by the first element of an array
+            fields.put(anyOf(anyOf(INTS, true), anyOf(INTS, true), anyOf(TEXTS, true), anyOf(PATHS_OF_OTHERS, true)).replaceAll("\\.[1-9]\\b", ".0"), anyOf("1", "-1", "{\"order\": \"asc\", \"missing\": \"_last\"}", "{\"order\": \"desc\", \"missing\": \"_first\"}"));
+        }
         if (fields.isEmpty())
             return null;
         List<String> all = new ArrayList<>();
@@ -760,7 +764,7 @@ public class RandomPartsTest extends JsonIndexTester
         {
             case 0:
             case 1:
-                return of(anyPath(), "{\"$exists\": " + anyOf("true", "false", "false") + '}');
+                return of(anyPath(), "{\"" + anyOf("$exists", "$exists", "$hasValue") + "\": " + anyOf("true", "false", "false") + '}');
             case 2:
                 return of(anyOf(INTS, true), "{\"" + anyOf("$eq", "$ne", "$lt", "$lte", "$gt", "$gte") + "\": " + number() + '}');
             case 3:
@@ -775,6 +779,8 @@ public class RandomPartsTest extends JsonIndexTester
             case 7:
                 return of(anyOf(INT_LISTS, true), anyOf(list(), "{\"$ne\": " + list() + '}', "{\"$in\": [" + list() + ", " + list() + "]}"));
             case 8:
+                if (random.nextInt(3) == 0)
+                    return of(anyOf(OBJECT_LISTS, true), "{\"$elemMatch\": {\"" + anyOf("$eq\": " + map(), "$in\": [" + map() + ", " + map() + ']').replace('\'', '"') + "}}");
                 return of(anyOf(OBJECTS, true), anyOf(map(), "{\"$ne\": " + map() + '}', "{\"$in\": [" + map() + ", " + map() + "]}").replace('\'', '"'));
             case 13:
                 String nullable = anyPath();

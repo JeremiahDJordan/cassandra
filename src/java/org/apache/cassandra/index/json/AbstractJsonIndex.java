@@ -282,8 +282,9 @@ public abstract class AbstractJsonIndex implements Index
                     if (segment.equals("*"))
                         throw new InvalidRequestException("A path in " + name + " can't have a wildcard" + (name.equals(PATTERN_PATHS_OPTION) ? "" : " other than after a dot at its end") +
                                                           ": " + EscapedPaths.quote(path));
-                    if (EscapedPaths.isAllDigits(segment) || segment.startsWith("$") || segments.get(0).equals(SpecialNames.ID))
-                        throw new InvalidRequestException("A path in " + name + " can't have the segment " + EscapedPaths.quote(segment));
+                    String member = EscapedPaths.memberName(segment);
+                    if (member == null || EscapedPaths.isAllDigits(member) || segment.startsWith("$") || segments.get(0).equals(SpecialNames.ID))
+                        throw new InvalidRequestException("A path in " + name + " can't have the segment " + EscapedPaths.quote(EscapedPaths.escape(segment)));
                 }
                 paths.add(path);
             }
