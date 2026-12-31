@@ -1137,9 +1137,10 @@ bc(syntax)..
 <term-tuple> ::= '(' <term> (',' <term>)* ')'
 
 <select-options> ::= <select-option> ( AND <select-option> )*
-<select-option> ::= ann_options '=' <map-literal>
+<select-option> ::= ann_options '=' '{' ( <ann-option> ( ',' <ann-option> )* )? '}'
                   | included_indexes  '=' <index-names>
                   | excluded_indexes  '=' <index-names>
+<ann-option> ::= <string> ':' ( <integer> | <boolean> | <string> | <variable> )
 <index-names> ::= '{' <identifier> ( ',' <identifier> )* '}'
 p. 
 __Sample:__
@@ -1163,6 +1164,12 @@ SELECT COUNT(*) AS user_count FROM users;
 
 p. 
 The @SELECT@ statements reads one or more columns for one or more rows in a table. It returns a result-set of rows, where each row contains the collection of columns corresponding to the query.  If the @JSON@ keyword is used, the results for each row will contain only a single column named "json".  See the section on "@SELECT JSON@":#selectJson for more details.
+
+In @ann_options@, you can mix literals with positional or named bind markers for @rerank_k@ (@int@) and @use_pruning@ (@boolean@).
+
+bc(sample). 
+SELECT * FROM embeddings ORDER BY vector ANN OF :v LIMIT 10
+WITH ann_options = {'rerank_k': :k, 'use_pruning': true};
 
 h4(#selectSelection). @<select-clause>@
 

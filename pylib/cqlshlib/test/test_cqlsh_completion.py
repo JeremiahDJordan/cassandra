@@ -379,7 +379,7 @@ class TestCqlshCompletion(CqlshCompletionCase):
         self.trycompletions("UPDATE empty_table SET lonelycol = 'eggs' WHERE lonel",
                             immediate='ykey ')
         self.trycompletions("UPDATE empty_table SET lonelycol = 'eggs' WHERE lonelykey ",
-                            choices=['=', '<=', '>=', '>', '<', 'CONTAINS', 'IN', '['])
+                            choices=['=', '<=', '>=', '>', '<', 'CONTAINS', 'IN', '[', 'BETWEEN'])
         self.trycompletions("UPDATE empty_table SET lonelycol = 'eggs' WHERE lonelykey = 0.0 ",
                             choices=['AND', 'IF', ';'])
         self.trycompletions("UPDATE empty_table SET lonelycol = 'eggs' WHERE lonelykey = 0.0 AND ",
@@ -462,7 +462,7 @@ class TestCqlshCompletion(CqlshCompletionCase):
                             choices=['a', 'b', 'TOKEN('])
 
         self.trycompletions('DELETE FROM twenty_rows_composite_table USING TIMESTAMP 0 WHERE a ',
-                            choices=['<=', '>=', 'CONTAINS', 'IN', '[', '=', '<', '>'])
+                            choices=['<=', '>=', 'CONTAINS', 'IN', '[', '=', '<', '>', 'BETWEEN'])
 
         self.trycompletions('DELETE FROM twenty_rows_composite_table USING TIMESTAMP 0 WHERE TOKEN(',
                             immediate='a ')
@@ -667,6 +667,7 @@ class TestCqlshCompletion(CqlshCompletionCase):
                             immediate='ITH ')
         self.trycompletions(prefix + ' new_table (col_a int PRIMARY KEY) WITH ',
                             choices=['allow_auto_snapshot',
+                                     'allow_multi_column_bm25',
                                      'bloom_filter_fp_chance', 'compaction',
                                      'compression',
                                      'default_time_to_live', 'gc_grace_seconds',
@@ -679,6 +680,7 @@ class TestCqlshCompletion(CqlshCompletionCase):
                                      'min_index_interval', 'speculative_retry', 'additional_write_policy', 'cdc', 'read_repair'])
         self.trycompletions(prefix + ' new_table (col_a int PRIMARY KEY) WITH ',
                             choices=['allow_auto_snapshot',
+                                     'allow_multi_column_bm25',
                                      'bloom_filter_fp_chance', 'compaction',
                                      'compression',
                                      'default_time_to_live', 'gc_grace_seconds',
@@ -693,6 +695,10 @@ class TestCqlshCompletion(CqlshCompletionCase):
                             immediate='= ')
         self.trycompletions(prefix + ' new_table (col_a int PRIMARY KEY) WITH bloom_filter_fp_chance = ',
                             choices=['<float_between_0_and_1>'])
+        self.trycompletions(prefix + ' new_table (col_a int PRIMARY KEY) WITH allow_multi_column_bm25 ',
+                            immediate='= ')
+        self.trycompletions(prefix + ' new_table (col_a int PRIMARY KEY) WITH allow_multi_column_bm25 = ',
+                            choices=['<boolean>'])
 
         self.trycompletions(prefix + ' new_table (col_a int PRIMARY KEY) WITH compaction ',
                             immediate="= {'class': '")
@@ -729,7 +735,7 @@ class TestCqlshCompletion(CqlshCompletionCase):
                             choices=[';', 'AND'])
         self.trycompletions(prefix + " new_table (col_a int PRIMARY KEY) WITH compaction = "
                             + "{'class': 'SizeTieredCompactionStrategy'} AND ",
-                            choices=['allow_auto_snapshot', 'bloom_filter_fp_chance', 'compaction',
+                            choices=['allow_auto_snapshot', 'allow_multi_column_bm25', 'bloom_filter_fp_chance', 'compaction',
                                      'compression',
                                      'default_time_to_live', 'gc_grace_seconds',
                                      'incremental_backups',
@@ -773,6 +779,17 @@ class TestCqlshCompletion(CqlshCompletionCase):
         self.trycompletions('CREATE MATERIALIZED VIEW AS SELECT * FROM system.peers WHERE host_id IS NOT NULL PRIMARY KEY (host_id) ', choices=[';','WITH'])
         self.trycompletions('CREATE MATERIALIZED VIEW AS SELECT * FROM system.peers WHERE host_id IS NOT NULL PRIMARY KEY (a, b) ', choices=[';','WITH'])
         self.trycompletions('CREATE MATERIALIZED VIEW AS SELECT * FROM system.peers WHERE host_id IS NOT NULL PRIMARY KEY ((a,b), c) ', choices=[';','WITH'])
+        self.trycompletions('CREATE MATERIALIZED VIEW mv AS SELECT * FROM system.peers WHERE host_id IS NOT NULL PRIMARY KEY (host_id) WITH ',
+                            choices=['allow_auto_snapshot',
+                                     'bloom_filter_fp_chance', 'compaction',
+                                     'compression',
+                                     'incremental_backups',
+                                     'max_index_interval',
+                                     'memtable',
+                                     'memtable_flush_period_in_ms',
+                                     'CLUSTERING',
+                                     'COMPACT', 'caching', 'comment',
+                                     'min_index_interval', 'speculative_retry', 'additional_write_policy', 'cdc', 'read_repair'])
 
     def test_complete_in_create_table(self):
         self.trycompletions('CREATE T', choices=['TRIGGER', 'TABLE', 'TYPE'])
@@ -1079,6 +1096,30 @@ class TestCqlshCompletion(CqlshCompletionCase):
     def test_complete_in_tracing(self):
         self.trycompletions('TRACING ', choices=[';', '<enter>', 'OFF', 'ON', 'FULL', 'COMPACT'])
 
+    def test_complete_in_select_patterns(self):
+        self.trycompletions('SELECT * FROM empty_table WHERE lonelykey ',
+                            choices=['=', '<=', '>=', '>', '<', 'CONTAINS', 'IN', '[', 'BETWEEN', 'REGEX', 'RLIKE',
+                                     'TOKEN_REGEX', 'TOKEN_RLIKE', 'FUZZY', 'TOKEN_FUZZY', 'LIKE', 'TOKEN_LIKE', 'NOT'])
+        self.trycompletions('SELECT * FROM empty_table WHERE lonelykey BETWEEN 1 ', immediate='AND ')
+        self.trycompletions("SELECT * FROM empty_table WHERE lonelycol FUZZY 'abc'~1 LI", immediate='MIT ')
+        self.trycompletions("SELECT * FROM empty_table WHERE lonelycol TOKEN_FUZZY 'abc'~1 LI", immediate='MIT ')
+        self.trycompletions("SELECT * FROM empty_table WHERE lonelycol TOKEN_REGEX 'a.*' LI", immediate='MIT ')
+        self.trycompletions("SELECT * FROM empty_table WHERE lonelycol TOKEN_RLIKE 'a.*' LI", immediate='MIT ')
+        self.trycompletions('SELECT * FROM empty_table WHERE lonelycol NOT ', immediate='LIKE ')
+        self.trycompletions("SELECT * FROM empty_table WHERE lonelycol NOT LIKE 'a!%' ES", immediate="CAPE ")
+        self.trycompletions('SELECT * FROM empty_table WHERE NOT (', immediate='lonelycol ')
+        self.trycompletions('SELECT * FROM users WHERE NOT (', immediate='name ')
+        self.trycompletions('SELECT * FROM undefined_values_table WHERE NOT (', choices=['c', 'notthere'])
+        self.trycompletions('SELECT * FROM has_all_types WHERE NOT (',
+                            choices=['asciicol', 'textcol', 'varcharcol'])
+        self.trycompletions('SELECT * FROM empty_table WHERE NOT (lonelycol ',
+                            choices=['LIKE', 'TOKEN_LIKE', 'REGEX', 'RLIKE', 'TOKEN_REGEX', 'TOKEN_RLIKE', 'FUZZY',
+                                     'TOKEN_FUZZY'])
+        self.trycompletions("SELECT * FROM empty_table WHERE NOT (lonelycol REGEX 'a.*') LI", immediate='MIT ')
+        self.trycompletions("SELECT * FROM empty_table WHERE NOT (lonelycol TOKEN_REGEX 'a.*') LI", immediate='MIT ')
+        self.trycompletions("SELECT * FROM empty_table WHERE NOT (lonelycol TOKEN_RLIKE 'a.*') LI", immediate='MIT ')
+        self.trycompletions("SELECT * FROM empty_table WHERE NOT (lonelycol TOKEN_FUZZY 'abc'~1) LI", immediate='MIT ')
+
     def test_complete_in_select_limit_clause(self):
         self.trycompletions('SELECT * FROM system.peers LI', immediate='MIT ')
         self.trycompletions('SELECT * FROM system.peers LIMIT ', choices=['<wholenumber>'])
@@ -1088,14 +1129,21 @@ class TestCqlshCompletion(CqlshCompletionCase):
         self.trycompletions('SELECT * FROM system.peers LIMIT 1 OFFSET 1 ', choices=[';', 'ALLOW', 'WITH'])
 
     def test_complete_in_select_order_by_ann_of(self):
-        self.trycompletions('SELECT * FROM system.peers ORDER BY vectorcol ', choices=[',', ';', 'ALLOW', 'ANN', 'ASC', 'DESC', 'LIMIT', 'PER', 'WITH'])
+        self.trycompletions('SELECT * FROM system.peers ORDER BY vectorcol ', choices=[',', ';', 'ALLOW', 'ANN', 'ASC', 'BM25', 'DESC', 'LIMIT', 'PER', 'WITH'])
         self.trycompletions('SELECT * FROM system.peers ORDER BY vectorcol ANN ', immediate='OF [ ')
         self.trycompletions('SELECT * FROM system.peers ORDER BY vectorcol ANN OF [ 1.2, ', choices=['<float>'])
         self.trycompletions('SELECT * FROM system.peers ORDER BY vectorcol ANN OF [ 1.0, 2.0] LIMIT 100 ', choices=[';', 'ALLOW', 'OFFSET', 'WITH'])
-        self.trycompletions('SELECT * FROM system.peers ORDER BY vectorcol ANN OF [ 1.0, 2.0] LIMIT 100 WITH ', choices=['ann_options', 'included_indexes', 'excluded_indexes'])
+        self.trycompletions('SELECT * FROM system.peers ORDER BY vectorcol ANN OF [ 1.0, 2.0] LIMIT 100 WITH ', choices=['ann_options', 'bm25_options', 'included_indexes', 'excluded_indexes'])
         self.trycompletions('SELECT * FROM system.peers ORDER BY vectorcol ANN OF [ 1.0, 2.0] LIMIT 100 WITH a', immediate='nn_options = { ',)
         self.trycompletions('SELECT * FROM system.peers ORDER BY vectorcol ANN OF [ 1.0, 2.0] LIMIT 100 WITH i', immediate='ncluded_indexes = { ',)
         self.trycompletions('SELECT * FROM system.peers ORDER BY vectorcol ANN OF [ 1.0, 2.0] LIMIT 100 WITH e', immediate='xcluded_indexes = { ',)
+
+    def test_complete_in_select_order_by_bm25_of(self):
+        self.trycompletions('SELECT * FROM system.peers ORDER BY col B', immediate='M25 OF ')
+        self.trycompletions("SELECT * FROM system.peers ORDER BY col BM25 OF 'red green' LIMIT 10 ", choices=[';', 'ALLOW', 'OFFSET', 'WITH'])
+        self.trycompletions("SELECT * FROM system.peers ORDER BY col BM25 OF 'red green' LIMIT 10 WITH ", choices=['ann_options', 'bm25_options', 'included_indexes', 'excluded_indexes'])
+        self.trycompletions("SELECT * FROM system.peers ORDER BY col BM25 OF 'red green' LIMIT 10 WITH b", immediate='m25_options = { ')
+        self.trycompletions("SELECT * FROM system.peers ORDER BY col BM25 OF 'red green' LIMIT 10 WITH bm25_options = { 'operator': 'OR' } ", choices=[';', 'AND'])
 
 
 class FakeUsersSession(object):
@@ -1117,11 +1165,12 @@ class TestCqlshUserNameCompletion(BaseTestCase):
     def test_complete_in_alter_and_drop_user(self):
         # user names can't be quoted names, and no keyword, such as user, is an identifier there, so the names that
         # aren't plain identifiers or are keywords complete as string literals
-        cass = FakeUsersConnection(['jane', 'Jane Doe', "o'brien", 'user', 'ann', 'like', 'per', 'true'])
+        cass = FakeUsersConnection(['jane', 'Jane Doe', "o'brien", 'user', 'ann', 'like', 'per', 'true', 'normalized',
+                                    'last', 'fuzzy'])
         for statement, keywords in (('ALTER USER ', ['IF']), ('DROP USER IF EXISTS ', [])):
             self.assertCountEqual(CqlRuleSet.cql_complete(statement, '', cassandra_conn=cass),
                                   keywords + ['jane', "'Jane Doe'", "'o''brien'", "'user'", "'ann'", "'like'", "'per'",
-                                              "'true'"])
+                                              "'true'", "'normalized'", "'last'", "'fuzzy'"])
             # a single completion comes with what follows it, a space or the closing ;
             for prefix, name in (('ja', 'jane'), ("'Jane", "'Jane Doe'"), ("'us", "'user'")):
                 completions = CqlRuleSet.cql_complete(statement, prefix, cassandra_conn=cass)
