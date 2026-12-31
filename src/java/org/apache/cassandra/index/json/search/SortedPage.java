@@ -70,6 +70,7 @@ import org.apache.cassandra.service.reads.range.RangeCommands;
 import org.apache.cassandra.service.reads.repair.ReadRepair;
 import org.apache.cassandra.service.reads.sorted.RowKey;
 import org.apache.cassandra.service.reads.sorted.SortedPlace;
+import org.apache.cassandra.service.reads.sorted.TooManyDifferencesException;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.utils.FBUtilities;
@@ -229,7 +230,7 @@ final class SortedPage
     private final PageRequests requests;
     /** What each node was asked for at last. */
     private final Map<InetAddressAndPort, Future<?>> lastAsked = new HashMap<>();
-    private final int maxDifferences = CassandraRelevantProperties.JSON_INDEX_MAX_READS_OF_DIFFERENCES.getInt();
+    private final int maxDifferences = CassandraRelevantProperties.SORTED_READS_MAX_READS_OF_DIFFERENCES.getInt();
     /** Whether one node has everything, so that it can send the rows with their places. */
     private final boolean isOneReplica;
     /** A replacement can start several lists on the same node, one for each range. */

@@ -1239,7 +1239,7 @@ JSON indexes require `Murmur3Partitioner` and count toward the `sai_indexes_per_
 | CPU cores
 | Concurrent ranked search slots on a node (one slot per 1,000 open lists).
 
-| `cassandra.index.json.max_reads_of_differences`
+| `cassandra.sorted_reads.max_reads_of_differences`
 | `1000`
 | Key reads per token range for replica differences during sorted paging before switching replicas and failing.
 
