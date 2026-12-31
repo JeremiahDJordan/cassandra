@@ -19,25 +19,31 @@ package org.apache.cassandra.cql3;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
+import java.util.function.UnaryOperator;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.primitives.Ints;
 
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 
 import org.apache.cassandra.exceptions.InvalidPatternException;
 import org.apache.cassandra.utils.ByteBufferUtil;
-import org.apache.lucene.util.BytesRef;
+import org.apache.cassandra.utils.FBUtilities;
 import org.apache.lucene.util.automaton.Automata;
 import org.apache.lucene.util.automaton.Automaton;
 import org.apache.lucene.util.automaton.CompiledAutomaton;
+import org.apache.lucene.util.automaton.LevenshteinAutomata;
 import org.apache.lucene.util.automaton.Operations;
 import org.apache.lucene.util.automaton.TooComplexToDeterminizeException;
+import org.apache.lucene.util.automaton.Transition;
+import org.apache.lucene.util.automaton.UTF32ToUTF8;
 
 /**
- * The CQL {@code LIKE} pattern engine: compiles the patterns of the {@code LIKE} operators into Lucene
- * {@link CompiledAutomaton}s and runs them over values.
+ * The CQL pattern engine: compiles the patterns of the {@code LIKE}, {@code REGEX} and {@code FUZZY} operators into
+ * Lucene {@link CompiledAutomaton}s and runs them over values.
  * <p>
  * CQL LIKE semantics (see {@code SingleColumnRestriction.LikeRestriction#makeSpecific}): {@code %} matches any
  * (possibly empty) character sequence and {@code _} any single character, wherever they appear in the pattern. The
@@ -72,19 +78,22 @@ public final class LikePatterns
      */
     // Weight-bounded rather than entry-bounded: a near-determinize-limit pattern
     // can retain several MB of RunAutomaton transition tables, so 128 arbitrary entries could otherwise pin
-    // hundreds of MB of untracked static heap. The weigher approximates retained bytes from the automaton
-    // state count; typical patterns weigh a few KB, so the budget still caches thousands of them.
-    private static final long COMPILE_CACHE_MAX_WEIGHT_BYTES = 32 << 20;
+    // hundreds of MB of untracked static heap. Typical patterns weigh a few KB, so the budget still caches
+    // thousands of them, and it has room for two of the largest FUZZY terms, of about 30 MB each.
+    private static final long COMPILE_CACHE_MAX_WEIGHT_BYTES = 64 << 20;
 
     private static final Cache<CacheKey, CompiledAutomaton> COMPILE_CACHE =
         Caffeine.newBuilder()
                 .maximumWeight(COMPILE_CACHE_MAX_WEIGHT_BYTES)
                 .<CacheKey, CompiledAutomaton>weigher((key, automaton) -> {
-                    // ~ >=160 bytes per state across the automaton + run-automaton transition tables, floored
-                    // so ALL/NONE/SINGLE simplifications (no automaton) still weigh something, plus the key's
-                    // copy of the pattern
-                    int states = automaton.automaton == null ? 0 : automaton.automaton.getNumStates();
-                    return Math.max(256, states * 160) + key.value.remaining();
+                    // the run automaton holds the automaton too; ALL, NONE and SINGLE have neither, and SINGLE has
+                    // the bytes of its term instead. 256 bytes stand for the objects around them.
+                    long weight = 256 + key.value.remaining();
+                    if (automaton.runAutomaton != null)
+                        weight += automaton.runAutomaton.ramBytesUsed();
+                    if (automaton.term != null)
+                        weight += automaton.term.bytes.length;
+                    return Ints.saturatedCast(weight);
                 })
                 .build();
 
@@ -93,6 +102,12 @@ public final class LikePatterns
      * {@code _} or itself, it stands for that character literally. It is never followed by anything else.
      */
     public static final char ESCAPE = '\\';
+
+    public static final int MAX_EDITS = LevenshteinAutomata.MAXIMUM_SUPPORTED_DISTANCE;
+    static final int MAX_STATES = Operations.DEFAULT_DETERMINIZE_WORK_LIMIT;
+    private static final int MAX_FUZZY_TERM_LENGTH = 255;
+    // a term of 255 characters with 2 edits can take almost 100,000 states, if its characters have four bytes
+    private static final int MAX_FUZZY_STATES = 120_000;
 
     private LikePatterns()
     {
@@ -130,6 +145,51 @@ public final class LikePatterns
             pattern.append(c);
         }
         return pattern.toString();
+    }
+
+    /** Normalizes the literal runs of a pattern in internal form without introducing new wildcards. */
+    public static ByteBuffer normalize(ByteBuffer value, UnaryOperator<String> normalizer)
+    {
+        String pattern = utf8(value);
+        StringBuilder result = new StringBuilder(pattern.length());
+        StringBuilder literal = new StringBuilder();
+        boolean lastWasPercent = false;
+        for (int i = 0; i <= pattern.length(); i++)
+        {
+            if (i < pattern.length())
+            {
+                char c = pattern.charAt(i);
+                if (c != '%' && c != '_')
+                {
+                    if (c == ESCAPE)
+                    {
+                        if (++i == pattern.length())
+                            throw new IllegalArgumentException("LIKE pattern ends with an escape: " + pattern);
+                        c = pattern.charAt(i);
+                    }
+                    literal.append(c);
+                    continue;
+                }
+            }
+            if (literal.length() > 0)
+            {
+                String normalized = normalizer.apply(literal.toString());
+                if (!normalized.isEmpty())
+                {
+                    result.append(escape(normalized));
+                    lastWasPercent = false;
+                }
+                literal.setLength(0);
+            }
+            if (i < pattern.length())
+            {
+                char wildcard = pattern.charAt(i);
+                if (wildcard != '%' || !lastWasPercent)
+                    result.append(wildcard);
+                lastWasPercent = wildcard == '%';
+            }
+        }
+        return ByteBufferUtil.bytes(result.toString());
     }
 
     /**
@@ -261,7 +321,7 @@ public final class LikePatterns
         return accepts(automaton, ByteBufferUtil.getArray(value));
     }
 
-    private static boolean accepts(CompiledAutomaton automaton, byte[] valueBytes, int offset, int length)
+    public static boolean accepts(CompiledAutomaton automaton, byte[] valueBytes, int offset, int length)
     {
         switch (automaton.type)
         {
@@ -270,7 +330,8 @@ public final class LikePatterns
             case ALL:
                 return true;
             case SINGLE:
-                return automaton.term.bytesEquals(new BytesRef(valueBytes, offset, length));
+                return Arrays.equals(automaton.term.bytes, automaton.term.offset, automaton.term.offset + automaton.term.length,
+                                     valueBytes, offset, offset + length);
             case NORMAL:
                 return automaton.runAutomaton.run(valueBytes, offset, length);
             default:
@@ -313,7 +374,13 @@ public final class LikePatterns
      *       without inner wildcards; it is matched literally;</li>
      *   <li>{@link Operator#LIKE_MATCHES}: the value is a pattern in internal form (see {@link #ESCAPE}), either
      *       wildcard-free (exact match) or the whole pattern of a LIKE with an inner wildcard (including any
-     *       leading/trailing ones), see {@link #patternAutomaton}.</li>
+     *       leading/trailing ones), see {@link #patternAutomaton};</li>
+     *   <li>{@link Operator#TOKEN_LIKE}: the same as {@link Operator#LIKE_MATCHES}, whose cache entries it shares;</li>
+     *   <li>{@link Operator#REGEX}: the value is a regular expression matching whole values, see
+     *       {@link RegexAutomaton};</li>
+     *   <li>{@link Operator#TOKEN_REGEX}: as {@link Operator#REGEX}, excluding the empty string;</li>
+     *   <li>{@link Operator#FUZZY} / {@link Operator#TOKEN_FUZZY}: the value is an edit limit and a term, see
+     *       {@link #fuzzyValue}.</li>
      * </ul>
      *
      * @param operator the pattern operator
@@ -327,7 +394,8 @@ public final class LikePatterns
         // Zero-copy, lock-free probe: this runs per candidate row from the Operator#isSatisfiedBy post-filters,
         // so it must neither copy the pattern buffer nor contend on a shared monitor. ByteBuffer#equals/hashCode
         // compare content, so the caller's buffer can key the lookup directly.
-        CacheKey probe = new CacheKey(operator, value);
+        Operator cacheOperator = operator.isTokenPattern() && operator != Operator.TOKEN_LIKE ? operator : operator.termOperator();
+        CacheKey probe = new CacheKey(cacheOperator, value);
         CompiledAutomaton cached = COMPILE_CACHE.getIfPresent(probe);
         if (cached != null)
             return cached;
@@ -335,7 +403,7 @@ public final class LikePatterns
         CompiledAutomaton automaton;
         try
         {
-            automaton = buildForPatternOperator(operator, value);
+            automaton = buildForPatternOperator(cacheOperator, value);
         }
         catch (TooComplexToDeterminizeException | IllegalArgumentException e)
         {
@@ -346,7 +414,7 @@ public final class LikePatterns
         // Store under a defensive copy of the pattern bytes: the static cache must not retain (and potentially
         // pin) a buffer owned by the caller. A concurrent compile of the same pattern just replaces the entry
         // with an equivalent value.
-        COMPILE_CACHE.put(new CacheKey(operator, ByteBufferUtil.clone(value)), automaton);
+        COMPILE_CACHE.put(new CacheKey(cacheOperator, ByteBufferUtil.clone(value)), automaton);
         return automaton;
     }
 
@@ -354,6 +422,13 @@ public final class LikePatterns
     {
         switch (operator)
         {
+            case REGEX:
+                return compileRegex(regexAutomaton(utf8(value)));
+            case TOKEN_REGEX:
+                return compileRegex(regexAutomaton(utf8(value)), "");
+            case FUZZY:
+            case TOKEN_FUZZY:
+                return compileFuzzy(operator, utf8(fuzzyTerm(value)), maxEdits(value), "");
             case LIKE_SUFFIX:
                 return suffixAutomaton(utf8(value));
             case LIKE_CONTAINS:
@@ -363,6 +438,148 @@ public final class LikePatterns
             default:
                 throw new AssertionError("Not a pattern operator: " + operator);
         }
+    }
+
+    /**
+     * @param operator FUZZY, or TOKEN_FUZZY to leave out the empty string
+     * @param edits from 0 to {@link #MAX_EDITS}
+     * @param before what each string has before the part that has to match
+     * @throws IllegalArgumentException if the term is too long
+     * @throws TooComplexToDeterminizeException if the automaton is too large
+     */
+    public static CompiledAutomaton compileFuzzy(Operator operator, String term, int edits, String before)
+    {
+        // The Levenshtein construction visits every distinct character for every state, before determinization.
+        int limit = edits == 0 ? MAX_STATES - 1 : MAX_FUZZY_TERM_LENGTH;
+        if (term.codePointCount(0, term.length()) > limit)
+            throw new IllegalArgumentException(operator + " term exceeds " + limit + " characters");
+        Automaton fuzzy = new LevenshteinAutomata(term, true).toAutomaton(edits);
+        if (operator == Operator.TOKEN_FUZZY)
+            fuzzy = nonEmpty(fuzzy);
+        return boundedCompile(before.isEmpty() ? fuzzy : Operations.concatenate(Automata.makeString(before), fuzzy), true, MAX_FUZZY_STATES);
+    }
+
+    /** FUZZY and TOKEN_FUZZY store the edit limit in the first byte of the row filter value, followed by the UTF-8 term. */
+    public static ByteBuffer fuzzyValue(Operator operator, ByteBuffer term, int edits, Object column)
+    {
+        if (edits < 0 || edits > MAX_EDITS)
+            throw new InvalidPatternException(operator, column, "The edit limit must be between 0 and " + MAX_EDITS);
+        // read commands serialize the value with an unsigned short length
+        if (term.remaining() >= FBUtilities.MAX_UNSIGNED_SHORT)
+            throw new InvalidPatternException(operator, column, "The term exceeds " + (FBUtilities.MAX_UNSIGNED_SHORT - 1) + " bytes");
+        return ByteBuffer.allocate(1 + term.remaining()).put((byte) edits).put(term.duplicate()).flip();
+    }
+
+    public static int maxEdits(ByteBuffer value)
+    {
+        if (!value.hasRemaining() || Byte.toUnsignedInt(value.get(value.position())) > MAX_EDITS)
+            throw new IllegalArgumentException("Invalid FUZZY edit limit");
+        return value.get(value.position());
+    }
+
+    public static ByteBuffer fuzzyTerm(ByteBuffer value)
+    {
+        if (!value.hasRemaining())
+            throw new IllegalArgumentException("Invalid FUZZY term");
+        return value.duplicate().position(value.position() + 1);
+    }
+
+    /**
+     * @param pattern as of {@link Operator#REGEX}
+     * @return the deterministic automaton, on characters
+     * @throws IllegalArgumentException if the pattern is invalid or too large
+     * @throws TooComplexToDeterminizeException if the pattern is too large
+     */
+    public static Automaton regexAutomaton(String pattern)
+    {
+        return RegexAutomaton.build(pattern);
+    }
+
+    /**
+     * @param pattern that {@link #regexAutomaton} accepts
+     * @return a pattern in internal form that matches all strings that this one does, and maybe others
+     */
+    public static String regexToLike(String pattern)
+    {
+        return RegexAutomaton.toLike(pattern);
+    }
+
+    /**
+     * @param automaton of {@link #regexAutomaton}
+     * @throws IllegalArgumentException if the automaton is too large
+     * @throws TooComplexToDeterminizeException if the automaton is too large
+     */
+    public static CompiledAutomaton compileRegex(Automaton automaton)
+    {
+        // Lucene would compute the finiteness by a recursive walk that gives up past 1000 states. It is only
+        // used to optimize the automata of infinite languages.
+        return boundedCompile(automaton, false, MAX_STATES);
+    }
+
+    /**
+     * For a search that has more in its index than the strings themselves.
+     *
+     * @param automaton of {@link #regexAutomaton}. The empty string is left out
+     * @param before what each string has before the part that has to match
+     * @throws IllegalArgumentException if the automaton is too large
+     * @throws TooComplexToDeterminizeException if the automaton is too large
+     */
+    public static CompiledAutomaton compileRegex(Automaton automaton, String before)
+    {
+        Automaton matching = acceptsAll(automaton) ? nonEmptyAnyString() : nonEmpty(automaton);
+        return compileRegex(before.isEmpty() ? matching : Operations.concatenate(Automata.makeString(before), matching));
+    }
+
+    private static Automaton nonEmpty(Automaton automaton)
+    {
+        if (automaton.getNumStates() == 0 || !automaton.isAccept(0))
+            return automaton;
+        return Operations.intersection(automaton, nonEmptyAnyString());
+    }
+
+    private static Automaton nonEmptyAnyString()
+    {
+        Automaton notEmpty = new Automaton();
+        int start = notEmpty.createState();
+        int end = notEmpty.createState();
+        notEmpty.setAccept(end, true);
+        notEmpty.addTransition(start, end, Character.MIN_CODE_POINT, Character.MAX_CODE_POINT);
+        notEmpty.addTransition(end, end, Character.MIN_CODE_POINT, Character.MAX_CODE_POINT);
+        notEmpty.finishState();
+        return notEmpty;
+    }
+
+    /**
+     * @param automaton of {@link #regexAutomaton}
+     * @return whether it accepts all strings, maybe without the empty one
+     */
+    public static boolean acceptsAll(Automaton automaton)
+    {
+        Transition transition = new Transition();
+        for (int state = 0; state < automaton.getNumStates(); state++)
+        {
+            int next = Character.MIN_CODE_POINT;
+            int count = automaton.initTransition(state, transition);
+            for (int i = 0; i < count; i++)
+            {
+                automaton.getNextTransition(transition);
+                if (transition.min > next || !automaton.isAccept(transition.dest))
+                    return false;
+                next = transition.max + 1;
+            }
+            if (next <= Character.MAX_CODE_POINT)
+                return false;
+        }
+        return automaton.getNumStates() > 0;
+    }
+
+    private static CompiledAutomaton boundedCompile(Automaton automaton, boolean finite, int maxStates)
+    {
+        // CompiledAutomaton would do this conversion too, but build the transition table before the size is known
+        Automaton utf8 = Operations.determinize(new UTF32ToUTF8().convert(automaton), maxStates);
+        if (utf8.getNumStates() > maxStates)
+            throw new IllegalArgumentException("UTF-8 pattern exceeds " + maxStates + " states");
+        return new CompiledAutomaton(utf8, finite, true, maxStates, true);
     }
 
     private static String utf8(ByteBuffer value)

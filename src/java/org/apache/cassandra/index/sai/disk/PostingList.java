@@ -19,7 +19,10 @@ package org.apache.cassandra.index.sai.disk;
 
 import java.io.Closeable;
 import java.io.IOException;
+import javax.annotation.Nullable;
 import javax.annotation.concurrent.NotThreadSafe;
+
+import org.apache.cassandra.index.sai.QueryContext;
 
 /**
  * Interface for advancing on and consuming a posting list.
@@ -50,6 +53,41 @@ public interface PostingList extends Closeable
         return 1;
     }
 
+    /** Token positions in the current row, when requested by a phrase query or index writer. */
+    default int[] positions() throws IOException
+    {
+        throw new IllegalStateException("Posting list has no token positions");
+    }
+
+    /**
+     * Reads all token positions of the current row into {@code dst[0..freq)} and returns {@code freq}.
+     */
+    default int readPositions(int[] dst) throws IOException
+    {
+        int[] pos = positions();
+        if (dst.length < pos.length)
+            throw new IllegalArgumentException("Destination buffer length " + dst.length + " is smaller than frequency " + pos.length);
+        System.arraycopy(pos, 0, dst, 0, pos.length);
+        return pos.length;
+    }
+
+    /**
+     * Reads up to {@code maxCount} remaining token positions of the current row into
+     * {@code dst[off .. off + n)}, returning the count read or {@code 0} when exhausted.
+     */
+    default int readPositions(int[] dst, int off, int maxCount) throws IOException
+    {
+        throw new IllegalStateException("Posting list does not support streaming token positions");
+    }
+
+    /**
+     * Reads and returns the next token position of the current row, or {@code -1} when exhausted.
+     */
+    default int nextPosition() throws IOException
+    {
+        throw new IllegalStateException("Posting list does not support streaming token positions");
+    }
+
     int size();
 
     /**
@@ -74,6 +112,28 @@ public interface PostingList extends Closeable
      */
     int advance(int targetRowID) throws IOException;
 
+    /**
+     * Marks rows from this posting list in {@code [firstRow, endRow)} into {@code bits}, where bit
+     * {@code row - bitBase} represents {@code row}. {@code firstRow} is the current unconsumed row already
+     * returned by {@link #advance(int)} or a previous {@code markInto} call.
+     *
+     * @return the first segment row ID {@code >= endRow}, or {@link #END_OF_STREAM} if exhausted
+     */
+    default int markInto(int firstRow, int endRow, long[] bits, int bitBase, @Nullable QueryContext queryContext) throws IOException
+    {
+        int row = firstRow;
+        int marked = 0;
+        while (row < endRow)
+        {
+            if (queryContext != null)
+                queryContext.checkpointPeriodically(marked++);
+            int bit = row - bitBase;
+            bits[bit >>> 6] |= 1L << bit;
+            row = nextPosting();
+        }
+        return row;
+    }
+
     class EmptyPostingList implements PostingList
     {
         @Override
@@ -90,6 +150,12 @@ public interface PostingList extends Closeable
 
         @Override
         public int advance(int targetRowID) throws IOException
+        {
+            return END_OF_STREAM;
+        }
+
+        @Override
+        public int markInto(int firstRow, int endRow, long[] bits, int bitBase, @Nullable QueryContext queryContext)
         {
             return END_OF_STREAM;
         }
@@ -140,6 +206,12 @@ public interface PostingList extends Closeable
         public int nextPosting() throws IOException
         {
             return delegate.nextPosting();
+        }
+
+        @Override
+        public int markInto(int firstRow, int endRow, long[] bits, int bitBase, @Nullable QueryContext queryContext) throws IOException
+        {
+            return delegate.markInto(firstRow, endRow, bits, bitBase, queryContext);
         }
 
         @Override
