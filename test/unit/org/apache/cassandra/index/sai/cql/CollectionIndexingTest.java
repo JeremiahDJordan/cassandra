@@ -335,6 +335,26 @@ public class CollectionIndexingTest extends SAITester.Versioned
         }});
     }
 
+    /**
+     * The last partition of an SSTable has a later row in the memtable, the only one with v = 1.
+     */
+    @Test
+    public void testNotContainsAndEqualityWithPartitionInMemtableAndSSTable() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int, c int, v int, m map<text, int>, PRIMARY KEY (k, c))");
+        createIndex("CREATE CUSTOM INDEX ON %s(KEYS(m)) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex'");
+        disableCompaction();
+        execute("INSERT INTO %s (k, c, v, m) VALUES (1, 1, 0, {'b': 1})");
+        execute("INSERT INTO %s (k, c, v, m) VALUES (0, 1, 0, {'b': 1})");
+        flush();
+        execute("INSERT INTO %s (k, c, v, m) VALUES (0, 9, 1, {'b': 1})");
+
+        beforeAndAfterFlush(() -> assertRows(execute("SELECT c FROM %s WHERE token(k) = token(0) AND m NOT CONTAINS KEY 'a' AND v = 1 " +
+                                                     "WITH optimizer_options = {'query_optimization_level': '0'}"),
+                                             row(9)));
+    }
+
     private void createPopulatedFrozenMap()
     {
         createTable("CREATE TABLE %s (pk int primary key, value frozen<map<int, text>>)");
