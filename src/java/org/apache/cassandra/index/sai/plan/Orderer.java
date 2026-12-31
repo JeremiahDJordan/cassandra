@@ -220,6 +220,14 @@ public class Orderer
     }
 
     /**
+     * @return the order that a sorted read by the values of the column has on each node
+     */
+    public ColumnOrder columnOrder()
+    {
+        return new ColumnOrder(context, !isAscending());
+    }
+
+    /**
      * Compares two terms of the ordered column. The numeric terms of an sstable index are padded with zeros to the
      * width of its tree, those of a memtable or a cell aren't, so numeric terms compare without their padding.
      */
