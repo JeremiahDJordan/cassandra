@@ -19,7 +19,9 @@ package org.apache.cassandra.index.json.search;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.UUID;
 
+import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReadCommandVerbHandler;
@@ -28,6 +30,9 @@ import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.db.TypeSizes;
 import org.apache.cassandra.db.filter.ColumnFilter;
 import org.apache.cassandra.exceptions.IncompatibleMessagingVersionException;
+import org.apache.cassandra.index.Index;
+import org.apache.cassandra.index.SecondaryIndexManager;
+import org.apache.cassandra.index.json.AbstractJsonIndex;
 import org.apache.cassandra.index.json.CheckedInput;
 import org.apache.cassandra.index.json.RowKey;
 import org.apache.cassandra.io.IVersionedSerializer;
@@ -35,9 +40,11 @@ import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.net.IVerbHandler;
 import org.apache.cassandra.net.MessagingService;
+import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.utils.UUIDSerializer;
 
 /**
  * Asks a node for the rows of some keys of a sorted query, as its hits have them.
@@ -55,6 +62,8 @@ public final class RowsRequest
     };
 
     final TableMetadata table;
+    /** Of the search that needs the rows. */
+    private final UUID index;
     private final ColumnFilter columns;
     private final long nowInSec;
     final long page;
@@ -66,13 +75,14 @@ public final class RowsRequest
 
     RowsRequest(PartitionRangeReadCommand command, List<RowKey> keys, long page, long usedSteps)
     {
-        this(command.metadata(), command.columnFilter(), command.nowInSec(), keys, page, usedSteps);
+        this(command.metadata(), AbstractJsonIndex.expression(command).getTargetIndex().id, command.columnFilter(), command.nowInSec(), keys, page, usedSteps);
         isTrackingWarnings = command.isTrackingWarnings();
     }
 
-    private RowsRequest(TableMetadata table, ColumnFilter columns, long nowInSec, List<RowKey> keys, long page, long usedSteps)
+    private RowsRequest(TableMetadata table, UUID index, ColumnFilter columns, long nowInSec, List<RowKey> keys, long page, long usedSteps)
     {
         this.table = table;
+        this.index = index;
         this.columns = columns;
         this.nowInSec = nowInSec;
         this.page = page;
@@ -88,6 +98,18 @@ public final class RowsRequest
         return read;
     }
 
+    /**
+     * Counts the rows for the index as well, if it hasn't been dropped since the search.
+     */
+    void onRowsFetched(long rows)
+    {
+        SecondaryIndexManager indexes = Keyspace.openAndGetStore(table).indexManager;
+        IndexMetadata definition = table.indexes.get(index).orElse(null);
+        Index found = definition == null ? null : indexes.getIndex(definition);
+        if (found instanceof AbstractJsonIndex)
+            ((AbstractJsonIndex) found).onRowsFetched(rows);
+    }
+
     boolean isTrackingWarnings()
     {
         return isTrackingWarnings;
@@ -101,6 +123,7 @@ public final class RowsRequest
             if (!MessagingService.supportsDataStax23Features(version))
                 throw new IncompatibleMessagingVersionException("A node on messaging version " + version + " has no searches of a JSON index");
             request.table.id.serialize(out);
+            UUIDSerializer.serializer.serialize(request.index, out, version);
             ColumnFilter.serializer.serialize(request.columns, out, version);
             out.writeUnsignedVInt(request.nowInSec);
             out.writeUnsignedVInt(request.page);
@@ -114,6 +137,7 @@ public final class RowsRequest
         public RowsRequest deserialize(DataInputPlus in, int version) throws IOException
         {
             TableMetadata table = Schema.instance.getExistingTableMetadata(TableId.deserialize(in));
+            UUID index = UUIDSerializer.serializer.deserialize(in, version);
             ColumnFilter columns = ColumnFilter.serializer.deserialize(in, version, table);
             long nowInSec = in.readUnsignedVInt();
             long page = in.readUnsignedVInt();
@@ -121,13 +145,14 @@ public final class RowsRequest
             List<RowKey> keys = new ArrayList<>();
             for (int i = 0; i < count; i++)
                 keys.add(SearchBatch.readKey(in));
-            return new RowsRequest(table, columns, nowInSec, keys, page, in.readUnsignedVInt());
+            return new RowsRequest(table, index, columns, nowInSec, keys, page, in.readUnsignedVInt());
         }
 
         @Override
         public long serializedSize(RowsRequest request, int version)
         {
             long size = request.table.id.serializedSize()
+                        + UUIDSerializer.serializer.serializedSize(request.index, version)
                         + ColumnFilter.serializer.serializedSize(request.columns, version)
                         + TypeSizes.sizeofUnsignedVInt(request.nowInSec)
                         + TypeSizes.sizeofUnsignedVInt(request.page)

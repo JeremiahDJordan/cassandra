@@ -15,6 +15,11 @@
  */
 package org.apache.cassandra.index.json.text;
 
+import org.apache.cassandra.db.Keyspace;
+import org.apache.cassandra.db.partitions.ImmutableBTreePartition;
+import org.apache.cassandra.db.ReadExecutionController;
+import org.apache.cassandra.db.SinglePartitionReadCommand;
+
 /**
  * The time, the work and the memory that a query may use.
  */
@@ -45,19 +50,21 @@ public interface SearchLimit
     }
 
     /**
-     * For rows that are read from the table.
-     */
-    default void readRows(int rows)
-    {
-        spend(SearchSteps.ROW_READ * rows);
-        countRowsRead(rows);
-    }
-
-    /**
-     * As {@link #readRows}, for rows whose steps are spent by the caller.
+     * To be called for rows that were read from the table in another way than by {@link #read}.
      */
     default void countRowsRead(int rows)
     {
+    }
+
+    /**
+     * Reads a row from the table, for which the caller spends the {@link SearchSteps#ROW_READ steps}. The search counts it whether or not it matches.
+     */
+    default ImmutableBTreePartition read(SinglePartitionReadCommand read)
+    {
+        try (ReadExecutionController controller = read.executionController())
+        {
+            return read.readMerged(Keyspace.openAndGetStore(read.metadata()), controller);
+        }
     }
 
     /**
@@ -255,6 +262,12 @@ public interface SearchLimit
         public void countRowsRead(int rows)
         {
             limit.countRowsRead(rows);
+        }
+
+        @Override
+        public ImmutableBTreePartition read(SinglePartitionReadCommand read)
+        {
+            return limit.read(read);
         }
 
         @Override
