@@ -196,7 +196,7 @@ public final class JsonExpression extends RowFilter.CustomExpression
         TextQuery search = query().sort() == null ? null : query().sort().search();
         if (search == null || !rankedText.isOf(search))
             throw new InvalidRequestException("The weights of the words are not those of this search");
-        return new JsonExpression(this, parsed(), rankedText);
+        return new JsonExpression(this, parsed(), rankedText.withPhrases(search));
     }
 
     /**

@@ -202,7 +202,8 @@ final class TextOperands
     SortOrder search(JsonValue operand, ValuePath position) throws InvalidExpressionException
     {
         boolean isWritten = operand.kind() == Kind.OBJECT && ((ObjectValue) operand).get(WORD) != null;
-        ObjectValue members = isWritten ? (ObjectValue) operand : members(operand, SEARCH_KEYS, "Not an object with a " + QUERY + " and a " + PATH, position);
+        boolean isPhrase = operand.kind() == Kind.OBJECT && ((ObjectValue) operand).get("phrase") != null;
+        ObjectValue members = isWritten || isPhrase ? (ObjectValue) operand : members(operand, SEARCH_KEYS, "Not an object with a " + QUERY + " and a " + PATH, position);
         JsonValue path = members.get(PATH);
         if (path == null)
             throw InvalidExpressionException.at(position, "No " + PATH);
@@ -232,6 +233,18 @@ final class TextOperands
         {
             text(members.get(WORD), position.member(WORD));
             return new SortOrder(wordsAsWritten(members, WORD_SEARCH_KEYS, weights, position), weights.keySet());
+        }
+        if (isPhrase)
+        {
+            checkKeys(members, Set.of("phrase", PATH, SLOP), position);
+            try
+            {
+                return new SortOrder(paths.rankedPhrase(text(members.get("phrase"), position.member("phrase")), weights, integer(members, SLOP, 0, position)), weights.keySet());
+            }
+            catch (InvalidTextQueryException e)
+            {
+                throw InvalidExpressionException.at(position, e.getMessage());
+            }
         }
         TextQuery search = query(members, weights, true, position);
         // the defaults are lowered, down to one word for each

@@ -279,6 +279,8 @@ public final class SearchWriter
         for (int i = 0; path.isContainer() && i < path.size(); i++)
             paths.add(path.kind() == JsonValue.Kind.OBJECT ? ((ObjectValue) path).name(i) : ((TextValue) ((ArrayValue) path).element(i)).text());
 
+        if (search.get("phrase") != null)
+            return condition(textPaths(paths), "$phrase", object("query", member(search, "phrase"), "slop", member(search, "slop")));
         if (search.get("word") != null)
             return condition(textPaths(paths), "$match", object("word", value(search.get("word"))));
 

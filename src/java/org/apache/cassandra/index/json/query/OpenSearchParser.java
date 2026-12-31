@@ -591,14 +591,9 @@ final class OpenSearchParser extends SearchParser
             int max = prefix && edits == 0 ? TextQuery.MAX_EXPANSIONS : TextQuery.MAX_EXPANSIONS_OF_FUZZY;
             expansions = Integer.toString(integer(body, "max_expansions", at, 0, 1, max));
         }
-        if (phrase)
-        {
-            // A phrase needs the number of matching positions to rank.
-            if (rank)
-                throw unsupported(at, "Ranking by a phrase");
-            int slop = integer(body, "slop", at, 0, 0, TextPhrase.MAX_SLOP);
-            return condition(SearchWriter.textPaths(new ArrayList<>(paths.keySet())), "$phrase", object("query", string(words), "slop", Integer.toString(slop)));
-        }
+        String slop = phrase ? Integer.toString(integer(body, "slop", at, 0, 0, TextPhrase.MAX_SLOP)) : null;
+        if (phrase && !rank)
+            return condition(SearchWriter.textPaths(new ArrayList<>(paths.keySet())), "$phrase", object("query", string(words), "slop", slop));
 
         boolean perField = type.equals("best_fields") || most;
         if (multi && !sameAnalyzers && (type.equals("cross_fields") || !perField && (prefix || all || body.get("minimum_should_match") != null)))
@@ -618,9 +613,13 @@ final class OpenSearchParser extends SearchParser
                 weights[i++] = entry.getKey();
                 weights[i++] = entry.getValue().toString();
             }
-            sort = object("$search", object("query", string(words), "path", multi ? object(weights) : string(names),
-                                            "matchCriteria", criteria, "minimumShouldMatch", least, "fuzzy", fuzzy, "prefix", start,
-                                            "maxExpansions", expansions, "type", multi ? string(most ? "most_fields" : type) : null, "tie_breaker", tie));
+            String path = multi ? object(weights) : string(names);
+            if (phrase)
+                sort = object("$search", object("phrase", string(words), "path", path, "slop", slop));
+            else
+                sort = object("$search", object("query", string(words), "path", path,
+                                                "matchCriteria", criteria, "minimumShouldMatch", least, "fuzzy", fuzzy, "prefix", start,
+                                                "maxExpansions", expansions, "type", multi ? string(most ? "most_fields" : type) : null, "tie_breaker", tie));
             return ALL;
         }
         String match = object("query", string(words), "matchCriteria", criteria, "minimumShouldMatch", least, "fuzzy", fuzzy, "prefix", start,

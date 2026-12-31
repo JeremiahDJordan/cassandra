@@ -115,6 +115,33 @@ public class PhraseSearchTest
     }
 
     /**
+     * A filter stops at the first match, so a long phrase takes no more of the limit on work with slop than without.
+     */
+    @Test
+    public void testWorkOfLongPhrases() throws Exception
+    {
+        TextPaths paths = Texts.paths("whitespace", "title");
+        MemoryText text = new MemoryText(paths);
+        for (int row = 0; row < 3; row++)
+            text.add(paths.document(document("{\"title\": \"" + "red ".repeat(2000) + "\"}")));
+        try (TextSegment flushed = write(paths, 3, List.of(text), List.of(row -> row)))
+        {
+            for (boolean isFlushed : new boolean[]{ false, true })
+            {
+                long[] steps = new long[2];
+                for (int slop = 0; slop < 2; slop++)
+                {
+                    int place = slop;
+                    TextQuery phrase = paths.phrase("red ".repeat(200), "title", slop).exact();
+                    SearchLimit counted = spent -> steps[place] += spent;
+                    checkRows(() -> isFlushed ? flushed.rows(phrase, counted) : text.rows(phrase, counted), List.of(0, 1, 2), isFlushed ? "on disk" : "in memory");
+                }
+                assertThat(steps[1]).isLessThan(2 * steps[0]);
+            }
+        }
+    }
+
+    /**
      * Phrases inside arrays of objects match within one element and never across two elements.
      */
     @Test

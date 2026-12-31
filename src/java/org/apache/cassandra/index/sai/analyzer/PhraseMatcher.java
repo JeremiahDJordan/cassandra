@@ -40,6 +40,11 @@ public final class PhraseMatcher
         this.slop = slop;
     }
 
+    public int size()
+    {
+        return termIds.size();
+    }
+
     public int slop()
     {
         return slop;
@@ -97,8 +102,17 @@ public final class PhraseMatcher
      */
     public boolean matches(int[][] positions, int[] counts)
     {
+        return frequency(positions, counts, true) > 0;
+    }
+
+    /** Each match counts less the further the shifts are apart. */
+    public float frequency(int[][] positions, int[] counts, boolean firstOnly)
+    {
         if (termIds.isEmpty())
-            return false;
+            return 0;
+        if (!firstOnly && slop > 0 && termIds.size() > 1)
+            return sloppyFrequency(positions, counts);
+
         // Each token takes its earliest occurrence from the start on. If that is too far from the start, all starts
         // fail until it's within the slop, so the start and the cursors only move forward. Earlier tokens only need
         // rechecking when one of them falls behind the new start. Without slop this looks for a start that all tokens
@@ -107,13 +121,14 @@ public final class PhraseMatcher
         int[] cursors = new int[termIds.size()];
         long start = -offsets.getInt(offsets.size() - 1);
         long minShift = Long.MAX_VALUE;
+        int matches = 0;
         int i = 0;
-        while (i < cursors.length)
+        while (true)
         {
             int termId = termIds.getInt(i);
             int count = counts[termId];
             if (cursors[i] >= count)
-                return false;
+                return matches;
             int[] occurrences = positions[termId];
             int offset = offsets.getInt(i);
             long minimum = start + offset;
@@ -124,7 +139,7 @@ public final class PhraseMatcher
             {
                 cursors[i]++;
                 if (cursors[i] == count)
-                    return false;
+                    return matches;
             }
             long shift = (long) occurrences[cursors[i]] - offset;
             long earliestStart = shift - slop;
@@ -139,8 +154,66 @@ public final class PhraseMatcher
                 }
             }
             minShift = Math.min(minShift, shift);
-            i++;
+            if (++i < cursors.length)
+                continue;
+            if (firstOnly)
+                return 1;
+            matches++;
+            start = minShift + 1;
+            minShift = Long.MAX_VALUE;
+            i = 0;
         }
-        return true;
+    }
+
+    /** As in Lucene's SloppyPhraseMatcher, advance the least shifted token past the next one, counting the shortest match on the way. */
+    private float sloppyFrequency(int[][] positions, int[] counts)
+    {
+        int[] cursors = new int[termIds.size()];
+        long[] shifts = new long[cursors.length];
+        int lead = -1;
+        long next = Long.MAX_VALUE;
+        long distance = Long.MAX_VALUE;
+        float sum = 0;
+        while (true)
+        {
+            long end = Long.MIN_VALUE;
+            for (int i = 0; i < cursors.length; i++)
+            {
+                int term = termIds.getInt(i);
+                int previous = repeated.getInt(i);
+                // Each repetition needs a later occurrence, even when several terms share a position.
+                if (previous >= 0)
+                {
+                    int[] places = positions[term];
+                    while (cursors[i] < counts[term] && places[cursors[i]] <= places[cursors[previous]])
+                        cursors[i]++;
+                }
+                if (cursors[i] == counts[term])
+                    return distance <= slop ? sum + 1f / (1 + distance) : sum;
+                shifts[i] = (long) positions[term][cursors[i]] - offsets.getInt(i);
+                end = Math.max(end, shifts[i]);
+            }
+            if (lead < 0 || shifts[lead] > next)
+            {
+                if (distance <= slop)
+                    sum += 1f / (1 + distance);
+                lead = 0;
+                next = Long.MAX_VALUE;
+                for (int i = 1; i < shifts.length; i++)
+                {
+                    if (shifts[i] < shifts[lead])
+                    {
+                        next = shifts[lead];
+                        lead = i;
+                    }
+                    else
+                        next = Math.min(next, shifts[i]);
+                }
+                distance = end - shifts[lead];
+            }
+            else
+                distance = Math.min(distance, end - shifts[lead]);
+            cursors[lead]++;
+        }
     }
 }

@@ -715,8 +715,8 @@ Every query clause also accepts `_name` and `boost` of `1`.
 
 | `match_phrase`
 | `query` (or shorthand), `slop` (`0` to `100`), `zero_terms_query` (`none`)
-| No
-| Phrase search on `text_paths`. Cannot rank. Move it to `filter` or add a `sort`.
+| Yes
+| Phrase search on `text_paths`.
 
 | `match_bool_prefix`
 | `query` (or shorthand), `operator`, `minimum_should_match`, `fuzziness`, `prefix_length`, `max_expansions`, `fuzzy_transpositions` (`true`)
@@ -726,7 +726,7 @@ Every query clause also accepts `_name` and `boost` of `1`.
 | `multi_match`
 | `query`, `fields` (up to 16, optional `^weight`), `type` (`best_fields`, `most_fields`, `cross_fields`, `best_fields_per_word`, `phrase`, `bool_prefix`), `tie_breaker`, `operator`, `minimum_should_match`, `slop`, `fuzziness`, `prefix_length`, `max_expansions`, `prefix` (with `best_fields_per_word`), `fuzzy_transpositions`, `lenient`, `zero_terms_query`, `auto_generate_synonyms_phrase_query`
 | Yes
-| The type `phrase` cannot rank. `fuzziness` is refused with `cross_fields` and `phrase`.
+| `fuzziness` is refused with `cross_fields` and `phrase`.
 
 | `term`
 | `value` or `term` (or shorthand), `case_insensitive` (`false`)
@@ -803,7 +803,8 @@ In `match` and `multi_match`, `operator` is `or` by default, as in OpenSearch. I
 In `expr()`, `minimum_should_match` can also be `0` or negative, as in `-1` or `-50%` for all words but one or half. A document always needs at least one word.
 In `expr()`, `tie_breaker` is also allowed with `most_fields` and `bool_prefix`, overriding their default of `1.0`.
 
-At most one clause can rank: `match`, `match_bool_prefix`, `multi_match`, `term` on a text path, or `knn`.
+At most one clause can rank: `match`, `match_phrase`, `match_bool_prefix`, `multi_match`, `term` on a text path, or `knn`.
+Ranking by a phrase requires stored positions (`phrase_paths`) and a word span plus slop under 256.
 `sort` accepts `order` (`asc` or `desc`), `missing` (`_last` by default or `_first`), and `_score` descending alone.
 
 The same search finds the same documents in `SELECT id` and in `SELECT count(*)`, but only the first one ranks them.
@@ -848,8 +849,8 @@ Some queries differ from OpenSearch itself:
 
 [source,cql]
 ----
-SELECT id FROM books
-WHERE expr(books_by_doc, '{"query": {"bool": {"filter": {"match_phrase": {"title": "night trains"}}}}}')
+SELECT id, score() FROM books
+WHERE expr(books_by_doc, '{"query": {"match_phrase": {"title": "night trains"}}}')
 LIMIT 5;
 -- night
 
@@ -1149,7 +1150,7 @@ JSON indexes require `Murmur3Partitioner` and count toward the `sai_indexes_per_
 
 | Phrase slop
 | 0 to 100
-| Span plus slop of 256 or more reads documents.
+| Span plus slop of 256 or more reads documents and cannot rank.
 
 | Text query words and paths
 | 512 words, 16 paths

@@ -292,6 +292,7 @@ public final class TextPaths implements AutoCloseable
     private final int[] typing;
     @Nullable
     private final boolean[] searched;
+    private final boolean ranksPhrase;
 
     private TextPaths(TextPaths index, QueryExpression query)
     {
@@ -299,6 +300,7 @@ public final class TextPaths implements AutoCloseable
         hasSources = index.hasSources;
         typing = index.typing;
         searched = new boolean[fields.size()];
+        ranksPhrase = query.sort() != null && query.sort().search() != null && !query.sort().search().rankedPhrases.isEmpty();
         include(query.filter());
         if (query.sort() != null && query.sort().search() != null)
             include(query.sort().search());
@@ -334,6 +336,7 @@ public final class TextPaths implements AutoCloseable
     {
         this.fields = new ArrayList<>();
         this.searched = null;
+        ranksPhrase = false;
         for (Definition definition : definitions)
             fields.add(new Field(definition));
         hasSources = collectingPaths() > 0;
@@ -606,7 +609,7 @@ public final class TextPaths implements AutoCloseable
             Field field = fields.get(i);
             if (field.sources != null)
                 continue;
-            words.start(i, field, count, field.definition.hasPositions && searched == null);
+            words.start(i, field, count, field.definition.hasPositions && (searched == null || ranksPhrase));
             if (!field.isOfMembers)
                 field.lookup.anyMatch(document, words.analyzeValue);
             else
@@ -623,7 +626,7 @@ public final class TextPaths implements AutoCloseable
             Field field = fields.get(i);
             if (field.sources == null || searched != null && !searched[i])
                 continue;
-            words.start(i, field, count, field.definition.hasPositions && searched == null);
+            words.start(i, field, count, field.definition.hasPositions && (searched == null || ranksPhrase));
             for (Source source : field.sources)
                 source.lookup.anyMatch(document, source.isOfMembers ? words.analyzeSourceMembers : words.analyzeSourceValue);
             if (words.collector.size() == 0)
@@ -1022,6 +1025,37 @@ public final class TextPaths implements AutoCloseable
             ofPlace.add(bytesOf(word));
         });
         return terms.isEmpty() ? null : new TextPhrase(place, member(path, place), hasPositions(place), terms, offsets, slop, new TextQuery.Options(true, 0, 0, false, null));
+    }
+
+    public TextQuery rankedPhrase(String text, Map<String, Float> weights, int slop) throws InvalidTextQueryException
+    {
+        checkCount(weights.size());
+        int[] paths = new int[weights.size()];
+        float[] weightOf = new float[paths.length];
+        int[] fields = new int[paths.length];
+        List<TextQuery.Word> words = new ArrayList<>();
+        List<TextPhrase> phrases = new ArrayList<>();
+        int i = 0;
+        for (Map.Entry<String, Float> entry : weights.entrySet())
+        {
+            String path = entry.getKey();
+            paths[i] = placeOf(path);
+            fields[i] = i;
+            weightOf[i] = checkedWeight(entry);
+            if (!hasPositions(paths[i]))
+                throw new InvalidTextQueryException("To rank by a phrase, include " + EscapedPaths.quote(path(paths[i])) + " in phrase_paths");
+            TextPhrase phrase = phrase(text, path, slop);
+            if (phrase != null)
+            {
+                if (phrase.exact() == null)
+                    throw new InvalidTextQueryException("The phrase with its slop is too wide to rank across separate values");
+                phrases.add(phrase);
+                for (TextQuery.Word word : phrase.words().words())
+                    words.add(word.at(1L << i));
+            }
+            i++;
+        }
+        return new TextQuery(paths, weightOf, fields, words, true, 1, 0, false, 0, null, null, phrases);
     }
 
     /**

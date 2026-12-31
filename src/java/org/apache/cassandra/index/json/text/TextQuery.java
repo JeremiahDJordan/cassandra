@@ -535,12 +535,14 @@ public final class TextQuery
     private final int[] minWordsOfField;
     @Nullable
     private final TextPhrase phrase;
+    /** One per path for an order by a phrase. The statistics request needs only the words. */
+    final List<TextPhrase> rankedPhrases;
     /** Of the defaults, so that a client that has given no number gets no error for too many lists. */
     private final double shareOfDefaults;
 
     TextQuery(int[] paths, float[] weights, List<Word> words, boolean isAll, int maxExpansions)
     {
-        this(paths, weights, new int[paths.length], words, isAll, 1, maxExpansions, false, 0, null, null);
+        this(paths, weights, new int[paths.length], words, isAll, 1, maxExpansions, false, 0, null, null, List.of());
     }
 
     /**
@@ -548,19 +550,20 @@ public final class TextQuery
      */
     TextQuery(int path, List<Word> words, @Nullable TextPhrase phrase)
     {
-        this(new int[]{ path }, new float[]{ 1 }, new int[1], words, true, 1, 0, false, 0, null, phrase);
+        this(new int[]{ path }, new float[]{ 1 }, new int[1], words, true, 1, 0, false, 0, null, phrase, List.of());
     }
 
     TextQuery(int[] paths, float[] weights, int[] fields, List<Word> words, boolean isAll, int minWords, int maxExpansions, boolean isCrossFields, float shareOfOtherPaths,
               @Nullable int[] minWordsOfField)
     {
-        this(paths, weights, fields, words, isAll, minWords, maxExpansions, isCrossFields, shareOfOtherPaths, minWordsOfField, null);
+        this(paths, weights, fields, words, isAll, minWords, maxExpansions, isCrossFields, shareOfOtherPaths, minWordsOfField, null, List.of());
     }
 
-    private TextQuery(int[] paths, float[] weights, int[] fields, List<Word> words, boolean isAll, int minWords, int maxExpansions, boolean isCrossFields, float shareOfOtherPaths,
-                      @Nullable int[] minWordsOfField, @Nullable TextPhrase phrase)
+    TextQuery(int[] paths, float[] weights, int[] fields, List<Word> words, boolean isAll, int minWords, int maxExpansions, boolean isCrossFields, float shareOfOtherPaths,
+              @Nullable int[] minWordsOfField, @Nullable TextPhrase phrase, List<TextPhrase> rankedPhrases)
     {
         this.phrase = phrase;
+        this.rankedPhrases = rankedPhrases;
         this.paths = paths;
         this.weights = weights;
         this.fields = fields;
@@ -668,7 +671,7 @@ public final class TextQuery
 
     public TextQuery copy()
     {
-        return new TextQuery(paths, weights, fields, words, isAll, minWords, maxExpansions, isCrossFields, shareOfOtherPaths, minWordsOfField, phrase);
+        return new TextQuery(paths, weights, fields, words, isAll, minWords, maxExpansions, isCrossFields, shareOfOtherPaths, minWordsOfField, phrase, rankedPhrases);
     }
 
     /**

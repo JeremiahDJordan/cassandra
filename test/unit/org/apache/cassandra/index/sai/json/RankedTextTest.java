@@ -224,6 +224,35 @@ public class RankedTextTest extends JsonSAITester
             return frequency / (frequency + 1.2 * (0.25 + 0.75 * text.length / average));
         }
 
+        private double phrase(String[] text, double[] idfs, double average, int slop)
+        {
+            double frequency = 0;
+            // Scan the two words side by side with the second one place ahead. At a tie Lucene takes the
+            // word it was following first, leaving the other available for an overlapping match.
+            boolean lastWasFirst = !words[1].equals(text[0]);
+            for (int i = 0; i + 1 < text.length; i++)
+            {
+                boolean first = words[0].equals(text[i]);
+                boolean second = words[1].equals(text[i + 1]);
+                if (first && second)
+                {
+                    frequency++;
+                    lastWasFirst = !lastWasFirst;
+                }
+                else if (first || second)
+                    lastWasFirst = first;
+                if (slop == 1 && first && lastWasFirst && !words[0].equals(text[i + 1]) && i + 2 < text.length && words[1].equals(text[i + 2]))
+                    frequency += 0.5;
+            }
+            return (idfs[0] + idfs[1]) * frequency / (frequency + 1.2 * (0.25 + 0.75 * text.length / average));
+        }
+
+        private double phrase(Document document, int slop)
+        {
+            return Math.max(titleWeight * phrase(document.title, idfsInTitles, averageTitle, slop),
+                            phrase(document.body, idfsInBodies, averageBody, slop));
+        }
+
         private double score(Document document)
         {
             double score = 0;
@@ -240,6 +269,56 @@ public class RankedTextTest extends JsonSAITester
     private static long token(String id)
     {
         return (long) Murmur3Partitioner.instance.getToken(UTF8Type.instance.decompose(id)).getTokenValue();
+    }
+
+    @Test
+    public void testRandomRankedPhrases() throws Throwable
+    {
+        Random random = new Random(27);
+        createTable("CREATE TABLE %s (id text PRIMARY KEY, doc text)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + JsonIndex.class.getName() + "' WITH OPTIONS = {'text_paths': 'title, body'}");
+        Map<String, Document> documents = new TreeMap<>();
+        List<String> vocabulary = List.of("river", "walk", "blue", "park", "tree");
+        for (int i = 0; i < 900; i++)
+        {
+            String id = "d" + i;
+            String[] title = random.ints(1 + random.nextInt(8), 0, 4).mapToObj(vocabulary::get).toArray(String[]::new);
+            String[] body = random.ints(1 + random.nextInt(30), 0, 5).mapToObj(vocabulary::get).toArray(String[]::new);
+            Document doc = new Document(id, title, body, random.nextInt(5));
+            documents.put(id, doc);
+            execute("INSERT INTO %s (id, doc) VALUES (?, ?)", id, "{\"title\": \"" + String.join(" ", title) + "\", \"body\": \"" + String.join(" ", body) + "\", \"kind\": " + doc.kind + '}');
+            if (i == 299 || i == 599)
+                flush();
+        }
+        beforeAndAfterFlush(() -> {
+            for (String query : List.of("river walk", "river river"))
+            {
+                Scan scan = new Scan(documents.values(), query.split(" "), 1.5, false, 0);
+                for (int slop : new int[]{ 0, 1 })
+                {
+                    String expression = "{\"filter\":{\"kind\":{\"$lt\":4}},\"sort\":{\"$search\":{\"phrase\":\"" + query +
+                                        "\",\"slop\":" + slop + ",\"path\":{\"title\":1.5,\"body\":1}}}}";
+                    String where = " FROM %s WHERE expr(" + index + ", ?)";
+                    List<Double> expected = documents.values().stream().filter(doc -> doc.kind < 4).map(doc -> scan.phrase(doc, slop))
+                                                     .filter(score -> score > 0).sorted(Comparator.reverseOrder()).collect(Collectors.toList());
+                    assertRows(executeSearch("SELECT count(*)" + where, expression), row((long) expected.size()));
+                    Set<String> found = new HashSet<>();
+                    int limit = 100;
+                    for (UntypedResultSet.Row row : searchRows("SELECT id, score()" + where + " LIMIT " + limit, 11, expression))
+                    {
+                        String id = row.getString("id");
+                        Document doc = documents.get(id);
+                        assertThat(doc.kind).isLessThan(4);
+                        double score = scan.phrase(doc, slop);
+                        assertThat(Math.abs(score - expected.get(found.size()))).as(expression).isLessThan(1e-5);
+                        assertThat(Math.abs(score - row.getFloat("score()"))).as(id).isLessThan(1e-5);
+                        assertThat(found.add(id)).as(id).isTrue();
+                    }
+                    assertThat(found).hasSize(Math.min(limit, expected.size()));
+                }
+            }
+        });
     }
 
     /**
@@ -1193,6 +1272,8 @@ public class RankedTextTest extends JsonSAITester
         String groups = "\"group\": {\"$in\": " + IntStream.range(0, 400).mapToObj(i -> "\"in" + i + '"').collect(Collectors.joining(", ", "[", "]")) + '}';
         for (int state = 0; state < 3; state++)
         {
+            String phrase = "{\"filter\":{\"group\":\"in38\"},\"sort\":{\"$search\":{\"phrase\":\"red blue\",\"path\":\"title\"}}}";
+            assertThat(ids(phrase, 1)).containsExactlyInAnyOrder("r38", "r438");
             assertPassingRowsInOrder('{' + groups + '}', inGroups);
             assertPassingRowsInOrder('{' + groups + ", \"stock\": {\"$gt\": 0}}", inStock);
             if (state == 0)

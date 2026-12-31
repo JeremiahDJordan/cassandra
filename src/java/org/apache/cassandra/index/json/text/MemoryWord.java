@@ -22,8 +22,6 @@ import java.util.Arrays;
 import java.util.List;
 import javax.annotation.Nullable;
 
-import com.google.common.primitives.Ints;
-
 import org.apache.cassandra.index.sai.disk.json.RowSet;
 
 /**
@@ -62,7 +60,9 @@ final class MemoryWord
 
         void spend()
         {
-            int spent = Ints.saturatedCast(unspent);
+            for (; unspent > Integer.MAX_VALUE; unspent -= Integer.MAX_VALUE)
+                work.spend(Integer.MAX_VALUE);
+            int spent = (int) unspent;
             unspent = 0;
             work.spend(spent);
         }
@@ -192,16 +192,23 @@ final class MemoryWord
         isReadByRow = true;
     }
 
+    void count(TextPhrase.Positions positions, int word) throws IOException
+    {
+        for (Term term : terms)
+            if (term.rows.row() == row)
+                positions.count(word, term.rows);
+    }
+
     /**
      * @param word the place of this one in the phrase, of which the current row has a term
      */
-    void addPositions(TextPhrase.Positions positions, int word) throws IOException
+    void addPositions(TextPhrase.Positions positions, int word, boolean firstOnly) throws IOException
     {
         for (Term term : terms)
         {
             if (term.rows.row() != row)
                 continue;
-            steps.add(positions.steps(word, term.rows));
+            steps.add(positions.steps(word, term.rows, firstOnly));
             positions.add(word, term.rows);
         }
     }

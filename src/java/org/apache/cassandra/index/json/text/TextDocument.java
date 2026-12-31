@@ -152,14 +152,20 @@ public final class TextDocument
          */
         public int frequency(byte[] word)
         {
+            int i = find(word);
+            return i < 0 ? 0 : frequencies[i];
+        }
+
+        int find(byte[] word)
+        {
             if (sorted == null && looks++ < MAX_LOOKS)
             {
                 for (int i = 0; i < hashes.length; i++)
                 {
                     if (Arrays.equals(bytes, offsets[i], offsets[i + 1], word, 0, word.length))
-                        return frequencies[i];
+                        return i;
                 }
-                return 0;
+                return -1;
             }
             int[] order = sorted();
             int from = 0;
@@ -170,13 +176,13 @@ public final class TextDocument
                 int i = order[middle];
                 int compared = Arrays.compareUnsigned(bytes, offsets[i], offsets[i + 1], word, 0, word.length);
                 if (compared == 0)
-                    return frequencies[i];
+                    return i;
                 if (compared < 0)
                     from = middle + 1;
                 else
                     to = middle;
             }
-            return 0;
+            return -1;
         }
 
         /**

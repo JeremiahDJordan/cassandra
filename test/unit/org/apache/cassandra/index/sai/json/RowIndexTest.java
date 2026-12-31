@@ -1273,6 +1273,16 @@ public class RowIndexTest extends JsonIndexTester
                     assertPhrase(path, new int[]{ 2, 5 }, new int[]{ 1, 3, 4 });
                 assertPhrase("title", new int[]{ 4, 5 }, new int[]{ 1, 2, 3 });
                 assertPhrase("title, tags", new int[]{ 2, 4, 5 }, new int[]{ 1, 3 });
+                String ranked = "{\"sort\":{\"$search\":{\"phrase\":\"red shoes\",\"path\":[\"title\",\"tags\"]}}}";
+                String query = "SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 10";
+                if (option.isEmpty())
+                {
+                    assertRowsIgnoringOrder(executeSearch(query, ranked), row(2), row(4), row(5));
+                    String list = "{\"sort\":{\"$search\":{\"phrase\":\"red shoes\",\"path\":\"list\"}}}";
+                    assertThat(searchRows(query, 1, list)).extracting(row -> row.getInt("id")).containsExactly(5, 2);
+                }
+                else
+                    assertThatThrownBy(() -> executeSearch(query, ranked)).hasMessageContaining("phrase_paths");
             });
         }
     }

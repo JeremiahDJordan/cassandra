@@ -24,6 +24,23 @@ import java.util.stream.IntStream;
 
 import org.junit.Test;
 
+import org.apache.lucene.analysis.standard.StandardAnalyzer;
+import org.apache.lucene.document.Document;
+import org.apache.lucene.document.Field;
+import org.apache.lucene.document.TextField;
+import org.apache.lucene.index.DirectoryReader;
+import org.apache.lucene.index.FieldInvertState;
+import org.apache.lucene.index.IndexWriter;
+import org.apache.lucene.index.IndexWriterConfig;
+import org.apache.lucene.index.Term;
+import org.apache.lucene.search.CollectionStatistics;
+import org.apache.lucene.search.IndexSearcher;
+import org.apache.lucene.search.PhraseQuery;
+import org.apache.lucene.search.ScoreDoc;
+import org.apache.lucene.search.TermStatistics;
+import org.apache.lucene.search.similarities.Similarity;
+import org.apache.lucene.store.ByteBuffersDirectory;
+
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
@@ -72,6 +89,87 @@ public class PhraseMatcherTest
                 assertEquals(phrase + " with slop " + slop + " in " + words, expected, matcher.matches(positions));
                 assertEquals(phrase + " reusable buffer with slop " + slop + " in " + words, expected, matcher.matches(oversized, counts));
             }
+        }
+    }
+
+    @Test
+    public void testFrequencyAgainstLucene() throws Exception
+    {
+        Random random = new Random(326);
+        List<String> vocabulary = List.of("river", "walk", "park");
+        List<List<String>> texts = new ArrayList<>();
+        try (ByteBuffersDirectory directory = new ByteBuffersDirectory();
+             StandardAnalyzer analyzer = new StandardAnalyzer();
+             IndexWriter writer = new IndexWriter(directory, new IndexWriterConfig(analyzer)))
+        {
+            for (int i = 0; i < 100; i++)
+            {
+                List<String> words = new ArrayList<>();
+                for (int n = 1 + random.nextInt(15); n > 0; n--)
+                    words.add(vocabulary.get(random.nextInt(vocabulary.size())));
+                texts.add(words);
+                Document document = new Document();
+                document.add(new TextField("text", String.join(" ", words), Field.Store.NO));
+                writer.addDocument(document);
+            }
+            try (DirectoryReader reader = DirectoryReader.open(writer))
+            {
+                IndexSearcher searcher = new IndexSearcher(reader);
+                searcher.setSimilarity(new Frequency());
+                for (int trial = 0; trial < 200; trial++)
+                {
+                    int slop = random.nextInt(5);
+                    PhraseMatcher matcher = new PhraseMatcher(slop);
+                    PhraseQuery.Builder builder = new PhraseQuery.Builder().setSlop(slop);
+                    List<String> terms = new ArrayList<>();
+                    int offset = 0;
+                    for (int n = 2 + random.nextInt(4); n > 0; n--)
+                    {
+                        String word = vocabulary.get(random.nextInt(vocabulary.size()));
+                        if (!terms.contains(word))
+                            terms.add(word);
+                        matcher.add(terms.indexOf(word), offset);
+                        builder.add(new Term("text", word), offset);
+                        offset += 1 + random.nextInt(2);
+                    }
+                    PhraseQuery query = builder.build();
+                    float[] expected = new float[texts.size()];
+                    for (ScoreDoc hit : searcher.search(query, texts.size()).scoreDocs)
+                        expected[hit.doc] = hit.score;
+                    for (int i = 0; i < texts.size(); i++)
+                    {
+                        List<String> words = texts.get(i);
+                        int[][] positions = new int[terms.size()][];
+                        int[] counts = new int[terms.size()];
+                        for (int j = 0; j < terms.size(); j++)
+                        {
+                            String term = terms.get(j);
+                            positions[j] = IntStream.range(0, words.size()).filter(k -> term.equals(words.get(k))).toArray();
+                            counts[j] = positions[j].length;
+                        }
+                        assertEquals(query + " in " + words, expected[i], matcher.frequency(positions, counts, false), 1e-6f);
+                    }
+                }
+            }
+        }
+    }
+
+    private static class Frequency extends Similarity
+    {
+        public long computeNorm(FieldInvertState state)
+        {
+            return 1;
+        }
+
+        public SimScorer scorer(float boost, CollectionStatistics collection, TermStatistics... terms)
+        {
+            return new SimScorer()
+            {
+                public float score(float frequency, long norm)
+                {
+                    return frequency;
+                }
+            };
         }
     }
 

@@ -40,6 +40,18 @@ public final class TextScorer
     {
         if (document == null || best != null && !Float.isNaN(best.score(document)))
             return Float.NaN;
+        if (!ranked.phrases.isEmpty())
+        {
+            float score = 0;
+            for (int i = 0; i < ranked.phrases.size(); i++)
+            {
+                TextPhrase phrase = ranked.phrases.get(i);
+                TextDocument.Text text = document.text(phrase.path());
+                if (text != null)
+                    score = Math.max(score, ranked.phraseScore(i, phrase.frequency(text), text.encodedLength()));
+            }
+            return score > 0 ? score : Float.NaN;
+        }
         if (ranked.isOfOnePath())
             return scoreOfPaths(document);
 

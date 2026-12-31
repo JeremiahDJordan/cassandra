@@ -72,7 +72,9 @@ final class TextReader
 
     void step(long steps)
     {
-        step((int) Math.min(MAX_STEPS_AT_ONCE, steps));
+        for (; steps > MAX_STEPS_AT_ONCE; steps -= MAX_STEPS_AT_ONCE)
+            step(MAX_STEPS_AT_ONCE);
+        step((int) steps);
     }
 
     void step(int steps)

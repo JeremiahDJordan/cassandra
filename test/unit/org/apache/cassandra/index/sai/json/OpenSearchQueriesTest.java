@@ -21,6 +21,7 @@ import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -32,6 +33,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.junit.Test;
 
+import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.json.JsonCQLTester;
 import org.apache.cassandra.utils.JsonUtils;
@@ -102,6 +104,8 @@ public class OpenSearchQueriesTest extends JsonCQLTester
         for (Row row : executeNetWithPaging(query, page && !vector ? 1 : 100, body))
             ids.add(row.getString("id"));
         String[] expected = JsonUtils.JSON_OBJECT_MAPPER.convertValue(test.get("ids"), String[].class);
+        if (test.has("tied"))
+            Collections.sort(ids.subList(0, test.get("tied").asInt()));
         if (test.path("ordered").asBoolean())
             assertThat(ids).containsExactly(expected);
         else
@@ -123,6 +127,8 @@ public class OpenSearchQueriesTest extends JsonCQLTester
         String select = "SELECT id" + where;
         String match = "{\"query\":{\"match\":{\"title\":\"river\"}}}";
         String phrase = "{\"query\":{\"match_phrase\":{\"title\":\"river walk\"}}}";
+        String should = "{\"query\":{\"bool\":{\"should\":{\"match_phrase\":{\"title\":\"river walk\"}}}}}";
+        assertThat(execute("SELECT score() AS s" + where + " LIMIT 10", should).one().getFloat("s")).isPositive();
         assertRows(execute(select + " AND doc.price > 1 LIMIT 10", match), row("a"));
         assertRows(execute(select + " ORDER BY doc.price", match), row("b"), row("a"));
         assertRows(execute(select + " ORDER BY doc.price", phrase), row("a"));
@@ -393,6 +399,49 @@ public class OpenSearchQueriesTest extends JsonCQLTester
                 assertThat(r3.get("p29")).isEqualTo(r0.get("p29")).isEqualTo(r1.get("p29")).isLessThan(r3.get("p28"));
             }
         });
+    }
+
+    @Test
+    public void testRankedPhrasesByPath() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id text PRIMARY KEY, doc text)");
+        index = createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + JsonIndex.class.getName() + "' WITH OPTIONS = " +
+                            "{'text_paths': 'title, body, attrs.*, all, other.*', 'index_analyzer.title': 'english', " +
+                            "'sources.all': 'title, body', 'phrase_paths': 'title, body, attrs.*, all'}");
+        execute("INSERT INTO %s (id, doc) VALUES ('a', '{\"title\":\"river river walk\",\"attrs\":{\"name\":\"river walk\"}}')");
+        execute("INSERT INTO %s (id, doc) VALUES ('b', '{\"title\":\"river blue walk\",\"attrs\":{\"tag\":\"river walk\"}}')");
+        execute("INSERT INTO %s (id, doc) VALUES ('c', '{\"body\":\"river of walk\"}')");
+        execute("INSERT INTO %s (id, doc) VALUES ('d', '{\"title\":\"river\",\"body\":\"walk\"}')");
+        String query = "SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 10";
+        beforeAndAfterFlush(() -> {
+            // English leaves a gap at "of". Both occurrences of "river" in a are close enough.
+            String gap = "{\"query\":{\"match_phrase\":{\"title\":{\"query\":\"river of walk\",\"slop\":1}}}}";
+            Iterator<UntypedResultSet.Row> scores = execute("SELECT id, score() AS s FROM %s WHERE expr(" + index + ", ?) LIMIT 10", gap).iterator();
+            assertThat(scores.next().getFloat("s")).isGreaterThan(scores.next().getFloat("s"));
+            assertRows(execute(query, gap), row("a"), row("b"));
+            String fields = "{\"query\":{\"multi_match\":{\"query\":\"river of walk\",\"type\":\"phrase\",\"fields\":[\"title\",\"body\"]}}}";
+            assertRowsIgnoringOrder(execute(query, fields), row("a"), row("b"), row("c"));
+            assertRows(execute(query, "{\"query\":{\"match_phrase\":{\"body\":\"of\"}}}"), row("c"));
+            assertRows(execute(query, "{\"query\":{\"match_phrase\":{\"attrs.name\":\"river walk\"}}}"), row("a"));
+            assertRows(execute(query, "{\"query\":{\"match_phrase\":{\"all\":\"river walk\"}}}"), row("a"));
+            assertInvalidMessage("include 'other.*' in phrase_paths", query, "{\"query\":{\"match_phrase\":{\"other.name\":\"river walk\"}}}");
+        });
+    }
+
+    /**
+     * One occurrence of a word that the phrase has several times belongs to several matches.
+     */
+    @Test
+    public void testRankedPhraseWithRepeatedWord() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id text PRIMARY KEY, doc text)");
+        index = createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + JsonIndex.class.getName() + "' WITH OPTIONS = {'text_paths': 'title', 'index_analyzer.title': 'english'}");
+        String insert = "INSERT INTO %s (id, doc) VALUES (?, ?)";
+        for (int i = 0; i < 20; i++)
+            execute(insert, "short" + i, "{\"title\": \"" + "river ".repeat(18) + "\"}");
+        execute(insert, "long", "{\"title\": \"" + "river ".repeat(32) + "\"}");
+        String phrase = "{\"query\":{\"match_phrase\":{\"title\":{\"query\":\"river of river of river of river of river of river\",\"slop\":3}}}}";
+        beforeAndAfterFlush(() -> assertRows(execute("SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 1", phrase), row("long")));
     }
 
     @Test

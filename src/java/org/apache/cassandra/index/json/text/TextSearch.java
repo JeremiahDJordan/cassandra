@@ -150,12 +150,18 @@ final class TextSearch implements RankedSegment
 
     private void search(int first, int end, @Nullable RowFilter filter, BestRows best, SearchLimit work) throws IOException
     {
-        TextReader reader = segment.reader(end, work, SearchSteps.RANKED_ENTRY);
-        Map<Long, float[]> computed = new HashMap<>();
+        boolean byWords = ranked.phrases.isEmpty();
+        TextReader reader = byWords ? segment.reader(end, work, SearchSteps.RANKED_ENTRY) : null;
+        Map<Long, float[]> computed = byWords ? new HashMap<>() : null;
         // each row is in the answer with the best of the scores that it is found with
         Pass pass;
         boolean isInPasses = true;
-        if (ranked.isOfAllStartedWords())
+        if (!byWords)
+        {
+            pass = (allowed, found) -> searchEach(List.of(), first, end, allowed, found, reader, computed, work);
+            isInPasses = ranked.phrases.size() > 1;
+        }
+        else if (ranked.isOfAllStartedWords())
             pass = (allowed, found) -> searchStartedWords(first, end, allowed, found, reader, computed, work);
         else
         {
@@ -199,7 +205,8 @@ final class TextSearch implements RankedSegment
                                Map<Long, float[]> computed, SearchLimit work) throws IOException
     {
         boolean isSearched = false;
-        for (RankedText.PathSearch path : searches)
+        int paths = ranked.phrases.isEmpty() ? searches.size() : ranked.phrases.size();
+        for (int i = 0; i < paths; i++)
         {
             if (isSearched)
             {
@@ -207,7 +214,8 @@ final class TextSearch implements RankedSegment
                 if (filter != null)
                     filter.startAgain();
             }
-            List<List<FoundTerm>> found = lookedUpTerms(path.words, path.isAll, limitOf(path.words), Math.nextDown(best.needed()), reader);
+            RankedText.PathSearch path = ranked.phrases.isEmpty() ? searches.get(i) : null;
+            List<List<FoundTerm>> found = path == null ? null : lookedUpTerms(path.words, path.isAll, limitOf(path.words), Math.nextDown(best.needed()), reader);
             if (searches.size() == 1)
                 return search(found, path.isAll, path.minWords, first, end, filter, best, reader, computed, work);
             // what is read of these lists isn't needed for the next path
@@ -215,7 +223,8 @@ final class TextSearch implements RankedSegment
             chunks.startRead();
             try
             {
-                isSearched = search(found, path.isAll, path.minWords, first, end, filter, best, reader, computed, work);
+                isSearched = path == null ? searchPhrase(i, first, end, filter, best, work)
+                                          : search(found, path.isAll, path.minWords, first, end, filter, best, reader, computed, work);
             }
             finally
             {
@@ -224,6 +233,50 @@ final class TextSearch implements RankedSegment
             }
         }
         return isSearched;
+    }
+
+    private boolean searchPhrase(int path, int first, int end, @Nullable RowFilter filter, BestRows best, SearchLimit work) throws IOException
+    {
+        if (ranked.phraseLimit(path) < best.needed())
+            return false;
+        TextQuery query = ranked.phrases.get(path).exact();
+        TextMatches matches = new TextMatches(segment, query, work);
+        try
+        {
+            RowIterator opened = openRows(segment, query, matches, work);
+            if (opened == NO_ROWS)
+                return false;
+            RowsOfPhrase phrase = (RowsOfPhrase) opened;
+            TextLengths.Reader lengths = phrase.reader.lengths(query.path(0));
+            RowIterator allowed = filter != null && filter.costOfRows() <= (end - first) / ROWS_FOR_ONE_OF_LIST ? filter.rows() : null;
+            int accepted = -1;
+            for (int row = phrase.rows.advance(first); row < end; row = phrase.rows.advance(row + 1))
+            {
+                if (allowed != null && accepted < row)
+                    accepted = allowed.advance(row);
+                if (accepted >= end)
+                    break;
+                if (accepted > row)
+                {
+                    row = accepted - 1;
+                    continue;
+                }
+                byte length = lengths.length(row);
+                float score = ranked.phraseScore(path, phrase.bound(row), length);
+                if (score < best.needed())
+                    continue;
+                if (!query.phrase().isSingleTerm())
+                    score = ranked.phraseScore(path, phrase.frequency(row, false), length);
+                if (score > 0 && best.canHave(row, score) && (filter == null || filter.matches(row)))
+                    best.add(row, score);
+            }
+            phrase.reader.spend();
+            return true;
+        }
+        finally
+        {
+            matches.forget();
+        }
     }
 
     private static final class FoundField
@@ -1175,13 +1228,13 @@ final class TextSearch implements RankedSegment
     {
         // of a mapped file it has only a place
         if (segment.bytesOfReader() == 0)
-            return openRows(segment, query, found, work);
+            return segment.checked(openRows(segment, query, found, work));
         TextInput.ListChunks chunks = new TextInput.ListChunks();
         RowIterator rows;
         chunks.startRead();
         try
         {
-            rows = openRows(segment, query, found, work);
+            rows = segment.checked(openRows(segment, query, found, work));
         }
         catch (Throwable t)
         {
@@ -1234,8 +1287,7 @@ final class TextSearch implements RankedSegment
         {
             // one reader for the rows and one for the lengths, or two for the word and two for its list
             new HeldTerms(segment, query, work).add(4L * segment.bytesOfReader() * query.pathCount());
-            RowIterator rows = new RowsWithText(query, segment, segment.rows(), work);
-            return segment.checked(rows);
+            return new RowsWithText(query, segment, segment.rows(), work);
         }
         boolean isOneList = query.words().size() == 1 && query.words().get(0).pattern() == null && query.words().get(0).terms().size() == 1
                             && query.pathCount() == 1;
@@ -1278,7 +1330,7 @@ final class TextSearch implements RankedSegment
             }
             else
             {
-                words.add(openLists(reader, terms, held, phrase != null));
+                words.add(openLists(reader, terms, held, phrase));
             }
         }
         if (words.isEmpty() || words.size() < query.minWords())
@@ -1286,7 +1338,7 @@ final class TextSearch implements RankedSegment
 
         List<CostedRows> places = phrase == null ? null : new ArrayList<>(words);
         RowIterator ofWords = words.size() == 1 ? words.get(0).iterator : query.isAll() || words.size() == query.minWords() ? new AllRows(words) : new RowsOfSeveral(words, query.minWords());
-        return segment.checked(phrase == null ? ofWords : new RowsOfPhrase(ofWords, places, phrase, reader, held, ahead));
+        return phrase == null ? ofWords : new RowsOfPhrase(ofWords, places, phrase, reader, held, ahead);
     }
 
     private static void addTerms(TextSegment segment, TextQuery query, TextQuery.Word word, TextReader reader,
@@ -1299,7 +1351,7 @@ final class TextSearch implements RankedSegment
                 if (!word.isAt(i))
                     continue;
                 reader.step(SearchSteps.LOOKUP);
-                V10SectionB.Entry entry = reader.find(query.path(i), bytes, query.phrase() != null);
+                V10SectionB.Entry entry = reader.find(query.path(i), bytes, query.phrase() != null && !query.phrase().isSingleTerm());
                 if (entry == null)
                     continue;
                 terms.add(entry);
@@ -1308,13 +1360,13 @@ final class TextSearch implements RankedSegment
         }
     }
 
-    private static CostedRows openLists(TextReader reader, List<V10SectionB.Entry> terms, HeldTerms held, boolean hasPositions) throws IOException
+    private static CostedRows openLists(TextReader reader, List<V10SectionB.Entry> terms, HeldTerms held, @Nullable TextPhrase phrase) throws IOException
     {
         if (terms.size() == 1)
         {
             V10SectionB.Entry only = terms.get(0);
             held.addList(only);
-            TextReader.Rows list = openList(reader, only, held, hasPositions);
+            TextReader.Rows list = openList(reader, only, held, phrase);
             return new CostedRows(list, list.cost(), list);
         }
         TextReader.Rows[] lists = new TextReader.Rows[terms.size()];
@@ -1323,16 +1375,16 @@ final class TextSearch implements RankedSegment
         {
             V10SectionB.Entry entry = terms.get(i);
             held.addList(entry);
-            lists[i] = openList(reader, entry, held, hasPositions);
+            lists[i] = openList(reader, entry, held, phrase);
             cost += entry.docFreq;
         }
         return new CostedRows(new AnyRows(lists), Math.min(cost, reader.maxDoc()), lists);
     }
 
-    private static TextReader.Rows openList(TextReader reader, V10SectionB.Entry entry, HeldTerms held, boolean hasPositions) throws IOException
+    private static TextReader.Rows openList(TextReader reader, V10SectionB.Entry entry, HeldTerms held, @Nullable TextPhrase phrase) throws IOException
     {
-        if (!hasPositions)
-            return reader.countedRows(entry, false);
+        if (phrase == null || phrase.isSingleTerm())
+            return reader.countedRows(entry, phrase != null);
         held.addPositions(entry);
         return reader.countedPositions(entry);
     }
@@ -1373,6 +1425,8 @@ final class TextSearch implements RankedSegment
             this.rows = rows;
             this.places = places;
             this.positions = phrase.new Positions(held);
+            if (phrase.isSingleTerm())
+                return;
             for (CostedRows place : places)
             {
                 TextAhead.Search.Positions[] ofLists = new TextAhead.Search.Positions[place.lists.length];
@@ -1396,14 +1450,24 @@ final class TextSearch implements RankedSegment
 
         private int firstWithPhrase(int row) throws IOException
         {
-            while (row != END && !hasPhrase(row))
+            while (row != END && !ahead.isEmpty() && frequency(row, true) == 0)
                 row = rows.next();
             if (row == END)
                 reader.spend();
             return row;
         }
 
-        private boolean hasPhrase(int row) throws IOException
+        private float bound(int row) throws IOException
+        {
+            positions.startRow();
+            for (int i = 0; i < places.size(); i++)
+                for (TextReader.Rows list : places.get(i).lists)
+                    if (list.row() == row)
+                        positions.count(i, list);
+            return positions.bound();
+        }
+
+        private float frequency(int row, boolean firstOnly) throws IOException
         {
             for (int i = 0; i < places.size(); i++)
             {
@@ -1421,11 +1485,11 @@ final class TextSearch implements RankedSegment
                 {
                     if (list.row() != row)
                         continue;
-                    reader.step(positions.steps(i, list));
+                    reader.step(positions.steps(i, list, firstOnly));
                     positions.add(i, list);
                 }
             }
-            return positions.havePhrase();
+            return positions.frequency(firstOnly);
         }
     }
 

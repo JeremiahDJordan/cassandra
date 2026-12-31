@@ -26,14 +26,14 @@ import org.apache.cassandra.index.json.pattern.Expansions;
 import org.apache.cassandra.index.sai.disk.json.RowSet;
 
 /**
- * The rows in memory that match a query, without a score.
+ * The rows in memory that match a query.
  */
 final class MemoryMatches implements RowIterator
 {
     /** Of a word with more rows the list is read, and not the rows at once. */
     private static final int MAX_ROWS_OF_RARE = 64;
 
-    private final List<MemoryWord> words;
+    final List<MemoryWord> words;
     private final boolean isAll;
     private final int minWords;
     private final MemoryWord.Steps steps;
@@ -47,7 +47,12 @@ final class MemoryMatches implements RowIterator
 
     MemoryMatches(MemoryText text, TextQuery query, SearchLimit work) throws IOException
     {
-        this.steps = new MemoryWord.Steps(work);
+        this(text, query, work, new MemoryWord.Steps(work));
+    }
+
+    MemoryMatches(MemoryText text, TextQuery query, SearchLimit work, MemoryWord.Steps steps) throws IOException
+    {
+        this.steps = steps;
         this.isAll = query.isAll();
         this.minWords = query.minWords();
         int rows = text.rows();
@@ -132,18 +137,31 @@ final class MemoryMatches implements RowIterator
     {
         if (row != END)
             row = MemoryWord.advance(words, isAll, minWords, target);
-        while (positions != null && row != END && !hasPhrase())
+        while (positions != null && row != END && frequency(true) == 0)
             row = MemoryWord.advance(words, isAll, minWords, row + 1);
         if (row == END)
             steps.spend();
         return row;
     }
 
-    private boolean hasPhrase() throws IOException
+    float score(RankedText ranked, int path, byte length, float needed) throws IOException
     {
         positions.startRow();
         for (int i = 0; i < places.size(); i++)
-            places.get(i).addPositions(positions, i);
-        return positions.havePhrase();
+            places.get(i).count(positions, i);
+        float bound = ranked.phraseScore(path, positions.bound(), length);
+        if (bound < needed)
+            return 0;
+        if (ranked.phrases.get(path).isSingleTerm())
+            return bound;
+        return ranked.phraseScore(path, frequency(false), length);
+    }
+
+    private float frequency(boolean firstOnly) throws IOException
+    {
+        positions.startRow();
+        for (int i = 0; i < places.size(); i++)
+            places.get(i).addPositions(positions, i, firstOnly);
+        return positions.frequency(firstOnly);
     }
 }

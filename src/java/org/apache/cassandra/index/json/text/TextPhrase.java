@@ -28,6 +28,7 @@ import javax.annotation.Nullable;
 
 import org.agrona.collections.IntArrayList;
 import org.apache.cassandra.index.sai.analyzer.PhraseMatcher;
+import org.apache.lucene.store.ByteArrayDataInput;
 
 /**
  * Words in the order of a phrase at one analyzed path, as {@link TextPaths#phrase} finds them in the text of a client. The analyzer can have several words at one place, as
@@ -135,6 +136,47 @@ public final class TextPhrase
         return exact;
     }
 
+    int repetitions(int word)
+    {
+        return repetitions[word];
+    }
+
+    boolean isSingleTerm()
+    {
+        return isOneWord && words.words().get(0).terms().size() == 1;
+    }
+
+    float frequency(TextDocument.Text text)
+    {
+        if (isSingleTerm())
+            return text.frequency(words.words().get(0).terms().get(0));
+
+        int[][] all = new int[placeCount][];
+        int[] counts = new int[placeCount];
+        WordPositions places = text.positions();
+        for (int word = 0; word < placeCount; word++)
+        {
+            IntArrayList found = new IntArrayList();
+            for (byte[] term : words.words().get(word).terms())
+            {
+                int i = text.find(term);
+                if (i < 0)
+                    continue;
+                ByteArrayDataInput in = new ByteArrayDataInput(places.bytes, places.offsets[i], places.offsets[i + 1] - places.offsets[i]);
+                int position = 0;
+                while (!in.eof())
+                    found.addInt(position += in.readVInt());
+            }
+            if (found.isEmpty())
+                return 0;
+            all[word] = found.toIntArray();
+            counts[word] = found.size();
+            if (words.words().get(word).terms().size() > 1)
+                Arrays.sort(all[word]);
+        }
+        return matcher.frequency(all, counts, false);
+    }
+
     /** The rows with a word, whose current one has the positions. */
     interface RowsOfWord
     {
@@ -178,6 +220,24 @@ public final class TextPhrase
             Arrays.fill(areMixed, false);
         }
 
+        void count(int word, RowsOfWord rows) throws IOException
+        {
+            counts[word] = Math.addExact(counts[word], rows.frequency());
+        }
+
+        /** With slop one occurrence can belong to several matches, and to one for each time that the phrase has the word. */
+        float bound()
+        {
+            long sum = 0;
+            int least = Integer.MAX_VALUE;
+            for (int word = 0; word < counts.length; word++)
+            {
+                sum += (long) counts[word] * repetitions[word];
+                least = Math.min(least, counts[word]);
+            }
+            return matcher.slop() == 0 ? least : sum;
+        }
+
         /**
          * @param word in {@link #words}
          * @param rows with one of its terms
@@ -201,22 +261,22 @@ public final class TextPhrase
         /**
          * After {@link #add} for all terms that the row has.
          */
-        boolean havePhrase()
+        float frequency(boolean firstOnly)
         {
             for (int word = 0; word < placeCount; word++)
             {
                 if (areMixed[word])
                     Arrays.sort(positions[word], 0, counts[word]);
             }
-            return matcher.matches(positions, counts);
+            return matcher.frequency(positions, counts, firstOnly);
         }
 
         /**
-         * @return for {@link #havePhrase}, which can go over the positions once for each time that the phrase has the word
+         * @return for {@link #frequency}, which can go over the positions once for each time that the phrase has the word. To count the matches with slop it looks at all words for each of them
          */
-        long steps(int word, RowsOfWord rows) throws IOException
+        long steps(int word, RowsOfWord rows, boolean firstOnly) throws IOException
         {
-            return (long) SearchSteps.ENTRY * rows.frequency() * repetitions[word];
+            return (long) SearchSteps.ENTRY * rows.frequency() * repetitions[word] * (firstOnly || matcher.slop() == 0 ? 1 : matcher.size());
         }
     }
 

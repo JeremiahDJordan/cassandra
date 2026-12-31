@@ -555,6 +555,30 @@ public class JsonTextIndexDistributedTest extends JsonIndexTestBase
         assertThat(ids(select(stale, query, ConsistencyLevel.ONE, 1))).containsExactlyInAnyOrder("changed", "reversed");
         assertThat(ids(select(current, query, ConsistencyLevel.ONE, 1))).containsExactly("reversed");
         assertThat(ids(select(stale, query, ConsistencyLevel.ALL, 1))).containsExactly("reversed");
+        String ranked = searchFor("{\"sort\":{\"$search\":{\"phrase\":\"red shoes\",\"path\":\"title\"}}}");
+        assertThat(ids(select(stale, ranked, ConsistencyLevel.ALL, 1))).containsExactlyInAnyOrder("ordered", "changed");
+    }
+
+    @Test
+    public void testRankedPhrasePages()
+    {
+        createTable("{'text_paths': 'title'}");
+        String insert = "INSERT INTO " + table + " (id, doc) VALUES (?, ?)";
+        cluster.coordinator(1).execute(insert, ConsistencyLevel.ALL, "once", "{\"title\":\"river walk blue\"}");
+        cluster.coordinator(1).execute(insert, ConsistencyLevel.ALL, "twice", "{\"title\":\"river walk river\"}");
+        String phrase = "{\"query\":{\"match_phrase\":{\"title\":{\"query\":\"river walk\",\"slop\":2}}}}";
+        String where = " FROM " + table + " WHERE expr(" + index() + ", '" + phrase + "') LIMIT 10";
+        Object[][] scores = cluster.coordinator(1).execute("SELECT id, score()" + where, ConsistencyLevel.ALL);
+        assertThat(scores).hasNumberOfRows(2);
+        assertThat(scores[0][0]).isEqualTo("twice");
+        assertThat((Float) scores[0][1]).isGreaterThan((Float) scores[1][1]);
+
+        String cql = "SELECT JSON id, score()" + where;
+        List<String> rows = (List<String>) SortedJsonQueryTester.page(cluster, 1, cql, ConsistencyLevel.ALL, 10, null)[0];
+        Object[] first = SortedJsonQueryTester.page(cluster, 2, cql, ConsistencyLevel.ALL, 1, null);
+        Object[] second = SortedJsonQueryTester.page(cluster, 3, cql, ConsistencyLevel.ALL, 1, (byte[]) first[1]);
+        assertThat(first[0]).isEqualTo(rows.subList(0, 1));
+        assertThat(second[0]).isEqualTo(rows.subList(1, 2));
     }
 
     /**

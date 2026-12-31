@@ -77,11 +77,33 @@ final class MemoryRanking implements RankedSegment
     @Override
     public ScoredRows best(int limit, @Nullable RowFilter filter, @Nullable After after, WorstScore worst, SearchLimit work) throws IOException
     {
+        try
+        {
+            return best(limit, filter, after, worst, work, new ArrayList<>(ranked.phrases.size()));
+        }
+        finally
+        {
+            for (TextPhrase phrase : ranked.phrases)
+                work.release(text, phrase.exact());
+        }
+    }
+
+    private ScoredRows best(int limit, @Nullable RowFilter filter, @Nullable After after, WorstScore worst, SearchLimit work, List<MemoryMatches> phrases) throws IOException
+    {
         int rows = text.rows();
         MemoryWord.Steps steps = new MemoryWord.Steps(work);
         // more than one if each path needs its own words
         List<MemoryField> searches = new ArrayList<>(1);
-        if (ranked.isOfAllStartedWords())
+        if (!ranked.phrases.isEmpty())
+        {
+            for (TextPhrase phrase : ranked.phrases)
+            {
+                MemoryMatches matches = new MemoryMatches(text, phrase.exact(), work, steps);
+                phrases.add(matches);
+                searches.add(new MemoryField(matches.words, true, 1));
+            }
+        }
+        else if (ranked.isOfAllStartedWords())
         {
             MemoryWord word = new MemoryWord(text, rows, ranked, false, SearchSteps.RANKED_ENTRY, steps);
             text.addStartedWords(ranked, rows, worst.get(), word, work);
@@ -125,7 +147,7 @@ final class MemoryRanking implements RankedSegment
         int accepted = -1;
         while (limit > 0)
         {
-            if (searches.size() == 1 && searches.get(0).words.size() == 1)
+            if (phrases.isEmpty() && searches.size() == 1 && searches.get(0).words.size() == 1)
                 searches.get(0).words.get(0).needsPart(best.size() < limit ? worst.get() : Math.max(worst.get(), best.last().score));
             int row = RowIterator.END;
             for (int i = 0; i < searches.size(); i++)
@@ -146,8 +168,8 @@ final class MemoryRanking implements RankedSegment
                     continue;
                 }
             }
-            float score = (float) score(searches, row);
-            if (score < worst.get() || after != null && (score > after.score() || score == after.score() && !after.isAfter(row)))
+            float score = (float) score(searches, phrases, row, worst.get());
+            if (score == 0 || score < worst.get() || after != null && (score > after.score() || score == after.score() && !after.isAfter(row)))
                 continue;
             Hit hit = new Hit(row, score);
             boolean isFull = best.size() == limit;
@@ -169,7 +191,7 @@ final class MemoryRanking implements RankedSegment
     /**
      * @return the exact sum, see {@link RankedText}
      */
-    private double score(List<MemoryField> searches, int row)
+    private double score(List<MemoryField> searches, List<MemoryMatches> phrases, int row, float needed) throws IOException
     {
         double best = 0;
         double total = 0;
@@ -184,7 +206,8 @@ final class MemoryRanking implements RankedSegment
             {
                 if (words.get(j).row() == row)
                 {
-                    sum += words.get(j).part();
+                    if (phrases.isEmpty())
+                        sum += words.get(j).part();
                     found += words.get(j).isShare() ? 0 : 1;
                 }
                 else
@@ -192,6 +215,8 @@ final class MemoryRanking implements RankedSegment
             }
             if (field.isAll ? hasAll : found >= field.minWords)
             {
+                if (!phrases.isEmpty())
+                    sum = phrases.get(i).score(ranked, i, text.encodedLength(ranked.phrases.get(i).path(), row), Math.max(needed, (float) best));
                 best = Math.max(best, sum);
                 total += sum;
             }

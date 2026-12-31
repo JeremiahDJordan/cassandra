@@ -256,14 +256,16 @@ public final class RankedText
     private final RankedText best;
     /** By path and encoded length: what a frequency is multiplied with. */
     private final float[][] lengthFactors;
+    final List<TextPhrase> phrases;
+    private final float[] phraseWeights;
 
     private RankedText(int[] paths, float[] averageLengths, List<Word> words, boolean isAll, int minWords, float shareOfOtherPaths, @Nullable int[] minWordsOfField)
     {
-        this(paths, averageLengths, words, isAll, minWords, shareOfOtherPaths, minWordsOfField, null);
+        this(paths, averageLengths, words, isAll, minWords, shareOfOtherPaths, minWordsOfField, null, List.of());
     }
 
     private RankedText(int[] paths, float[] averageLengths, List<Word> words, boolean isAll, int minWords, float shareOfOtherPaths, @Nullable int[] minWordsOfField,
-                       @Nullable RankedText best)
+                       @Nullable RankedText best, List<TextPhrase> phrases)
     {
         this.best = best;
         this.paths = paths;
@@ -286,6 +288,37 @@ public final class RankedText
         lengthFactors = new float[last + 1][];
         for (int i = 0; i < paths.length; i++)
             lengthFactors[paths[i]] = lengthFactors(averageLengths[i]);
+        this.phrases = phrases;
+        phraseWeights = new float[phrases.size()];
+        int next = 0;
+        for (int i = 0; i < phrases.size(); i++)
+        {
+            TextPhrase phrase = phrases.get(i);
+            double weight = 0;
+            for (int word = 0; word < phrase.words().words().size(); word++)
+                weight += words.get(next++).weights[0] * phrase.repetitions(word);
+            phraseWeights[i] = (float) weight;
+        }
+    }
+
+    /** The request and paging state carry the weights. The expression gives the positions of the words. */
+    public RankedText withPhrases(TextQuery query)
+    {
+        return query.rankedPhrases.isEmpty() && phrases.isEmpty() ? this
+               : new RankedText(paths, averageLengths, words, isAll, minWords, shareOfOtherPaths, minWordsOfField, best, query.rankedPhrases);
+    }
+
+    /**
+     * @return at least what the phrase can add to a score
+     */
+    double phraseLimit(int i)
+    {
+        return phraseWeights[i] + TextSearch.ROUNDING;
+    }
+
+    float phraseScore(int i, float frequency, byte length)
+    {
+        return frequency == 0 ? 0 : part(phrases.get(i).path(), phraseWeights[i], frequency, length);
     }
 
     /**
@@ -346,7 +379,7 @@ public final class RankedText
             List<Word> words = new ArrayList<>(found.size());
             for (Found word : found)
                 words.add(weighted(query, word, paths, documents));
-            RankedText ranked = new RankedText(paths, averageLengths, Collections.unmodifiableList(words), query.isAll(), query.minWords(), query.shareOfOtherPaths(), query.minWordsOfField());
+            RankedText ranked = new RankedText(paths, averageLengths, Collections.unmodifiableList(words), query.isAll(), query.minWords(), query.shareOfOtherPaths(), query.minWordsOfField(), null, query.rankedPhrases);
             if (serializer.serializedSize(ranked, MessagingService.current_version) <= MAX_BYTES
                 && stateSerializer.serializedSize(ranked, MessagingService.current_version) <= MAX_BYTES)
                 return ranked;
@@ -573,7 +606,7 @@ public final class RankedText
         List<Word> all = new ArrayList<>(words.size());
         for (Word word : words)
             all.add(new Word(word.word, word.paths, word.fields, word.weights, word.otherWeights, null, null));
-        return new RankedText(paths, averageLengths, Collections.unmodifiableList(all), isAll, minWords, shareOfOtherPaths, minWordsOfField, this);
+        return new RankedText(paths, averageLengths, Collections.unmodifiableList(all), isAll, minWords, shareOfOtherPaths, minWordsOfField, this, List.of());
     }
 
     /**
