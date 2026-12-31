@@ -103,6 +103,7 @@ import org.apache.cassandra.io.util.RandomAccessReader;
 import org.apache.cassandra.io.util.ReadPattern;
 import org.apache.cassandra.io.util.SliceDescriptor;
 import org.apache.cassandra.metrics.RestorableMeter;
+import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.TableMetadataRef;
 import org.apache.cassandra.service.ActiveRepairService;
@@ -660,6 +661,14 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
     public SSTableStreamRebuildState streamRebuildState()
     {
         return tidy.global.streamRebuildState;
+    }
+
+    /**
+     * Returns a reader of the cells that rows of this sstable have in the given simple column.
+     */
+    public CellReader cellReader(ColumnMetadata column)
+    {
+        return new CellReader.OfRows(this, column);
     }
 
     public void setReplaced()

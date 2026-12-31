@@ -173,6 +173,14 @@ public class InMemoryTrie<T> extends InMemoryBaseTrie<T> implements Trie<T>
         return new InMemoryTrie<>(byteComparableVersion, bufferType, ExpectedLifetime.LONG, opOrder, false);
     }
 
+    /** As {@link #longLivedOrdered(ByteComparable.Version, BufferType, OpOrder)}, with content in the trie's own cells. */
+    public static <T> InMemoryTrie<T> longLivedOrdered(ByteComparable.Version byteComparableVersion, BufferType bufferType, OpOrder opOrder, ContentSerializer<T> contentSerializer)
+    {
+        BufferManagerMultibuf bufferManager = new BufferManagerMultibuf(bufferType, ExpectedLifetime.LONG, opOrder);
+        ContentManager<T> contentManager = new ContentManagerBytes<>(contentSerializer, bufferManager);
+        return new InMemoryTrie<>(byteComparableVersion, false, bufferManager, contentManager);
+    }
+
     public InMemoryCursor<T> makeCursor(Direction direction)
     {
         return new InMemoryCursor<>(this, direction, root);

@@ -30,6 +30,7 @@ import static org.apache.cassandra.net.MessagingService.VERSION_DS_11;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_12;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_20;
 import static org.apache.cassandra.net.MessagingService.VERSION_DS_22;
+import static org.apache.cassandra.net.MessagingService.VERSION_DS_23;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
@@ -52,7 +53,10 @@ public class RequestFailureReasonTest
     { 501, "UNKNOWN_TABLE" },
     { 502, "REMOTE_STORAGE_FAILURE" },
     { 503, "INDEX_BUILD_IN_PROGRESS" },
-    { 504, "FEATURE_NEEDS_INDEX_REBUILD" }
+    { 504, "FEATURE_NEEDS_INDEX_REBUILD" },
+    { 505, "INDEX_SEARCH_TOO_EXPENSIVE" },
+    { 506, "INDEX_TOO_MANY_SEARCHES" },
+    { 507, "INDEX_COMPARING_SSTABLES" }
     };
     @Test
     public void testEnumCodesAndNames()
@@ -100,7 +104,7 @@ public class RequestFailureReasonTest
             assertEquals(RequestFailureReason.INCOMPATIBLE_SCHEMA, roundTrip(RequestFailureReason.UNKNOWN_TABLE, version));
             assertEquals(RequestFailureReason.INDEX_BUILD_IN_PROGRESS, roundTrip(RequestFailureReason.INDEX_BUILD_IN_PROGRESS, version));
         }
-        for (int version : new int[]{ VERSION_DS_10, VERSION_DS_11, VERSION_DS_12, VERSION_DS_20, VERSION_DS_22 })
+        for (int version : new int[]{ VERSION_DS_10, VERSION_DS_11, VERSION_DS_12, VERSION_DS_20, VERSION_DS_22, VERSION_DS_23 })
         {
             assertEquals(RequestFailureReason.UNKNOWN_COLUMN, roundTrip(RequestFailureReason.UNKNOWN_COLUMN, version));
             assertEquals(RequestFailureReason.UNKNOWN_TABLE, roundTrip(RequestFailureReason.UNKNOWN_TABLE, version));

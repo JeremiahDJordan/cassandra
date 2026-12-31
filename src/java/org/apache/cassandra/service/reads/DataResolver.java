@@ -79,7 +79,12 @@ public class DataResolver<E extends Endpoints<E>, P extends ReplicaPlan.ForRead<
 
     public DataResolver(ReadCommand command, Supplier<? extends P> replicaPlan, ReadRepair<E, P> readRepair, Dispatcher.RequestTime requestTime, boolean trackRepairedStatus, QueryInfoTracker.ReadTracker readTracker)
     {
-        super(command, replicaPlan, requestTime);
+        this(command, replicaPlan, readRepair, requestTime, trackRepairedStatus, readTracker, replicaPlan.get().readCandidates().size());
+    }
+
+    public DataResolver(ReadCommand command, Supplier<? extends P> replicaPlan, ReadRepair<E, P> readRepair, Dispatcher.RequestTime requestTime, boolean trackRepairedStatus, QueryInfoTracker.ReadTracker readTracker, int maxResponses)
+    {
+        super(command, replicaPlan, requestTime, maxResponses);
         this.enforceStrictLiveness = command.metadata().enforceStrictLiveness();
         this.readRepair = readRepair;
         this.trackRepairedStatus = trackRepairedStatus;
