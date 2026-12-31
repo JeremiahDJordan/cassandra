@@ -109,6 +109,20 @@ public final class AggregationQueryPager implements QueryPager
         return new AggregationPartitionIterator(subPageSize, consistency, clientState, requestTime);
     }
 
+    /**
+     * Throws a {@link ReadTimeoutException} if the aggregation that started at {@code queryStartNanoTime} takes longer
+     * than its timeout.
+     */
+    public static void checkTimeout(long queryStartNanoTime, long timeoutNanos, ConsistencyLevel consistency)
+    {
+        long elapsed = Clock.Global.nanoTime() - queryStartNanoTime;
+        if (elapsed > timeoutNanos)
+        {
+            logger.debug("Aggregation query timeout triggered: elapsed={} ns, timeout={} ns", elapsed, timeoutNanos);
+            throw new ReadTimeoutException(consistency);
+        }
+    }
+
     @Override
     public ReadExecutionController executionController()
     {
@@ -290,12 +304,7 @@ public final class AggregationQueryPager implements QueryPager
             if (consistency == null)
                 return;
 
-            long elapsed = Clock.Global.nanoTime() - queryStartNanoTime;
-            if (elapsed > AggregationQueryPager.this.timeoutNanos)
-            {
-                logger.debug("Aggregation query timeout triggered: elapsed={} ns, timeout={} ns", elapsed, AggregationQueryPager.this.timeoutNanos);
-                throw new ReadTimeoutException(consistency);
-            }
+            AggregationQueryPager.checkTimeout(queryStartNanoTime, timeoutNanos, consistency);
         }
 
         /**
