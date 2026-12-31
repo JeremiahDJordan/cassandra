@@ -24,6 +24,7 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -61,6 +62,7 @@ import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReadExecutionController;
+import org.apache.cassandra.db.ReplicatedRanges;
 import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.db.filter.ClusteringIndexFilter;
 import org.apache.cassandra.db.filter.ClusteringIndexNamesFilter;
@@ -79,6 +81,7 @@ import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.db.transform.Transformation;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.dht.Bounds;
+import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.QueryContext;
@@ -187,6 +190,9 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
 
     private final Map<IndexContext, QueryView> queryViews = new HashMap<>();
 
+    /** The answers of {@link #isInRanges} for a query of several ranges, which asks again for each expression. */
+    private final Map<SSTableReader, Boolean> sstablesInRanges = new IdentityHashMap<>();
+
     static
     {
         logger.info(String.format("Query plan optimization is %s (level = %d)",
@@ -229,10 +235,16 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         this.keyFactory = PrimaryKey.factory(cfs.metadata().comparator, indexFeatureSet);
         this.firstPrimaryKey = keyFactory.createTokenOnly(mergeRange.left.getToken());
         this.nextClusterings = new InsertionOrderedNavigableSet<>(cfs.metadata().comparator);
-        var tableMetrics = new Plan.TableMetrics(estimateTotalAvailableRows(ranges),
+        List<SSTableReader> sstables = new ArrayList<>();
+        for (SSTableReader sstable : cfs.getLiveSSTables())
+        {
+            if (isInRanges(sstable))
+                sstables.add(sstable);
+        }
+        var tableMetrics = new Plan.TableMetrics(estimateTotalAvailableRows(sstables),
                                                  avgCellsPerRow(),
                                                  avgRowSizeInBytes(),
-                                                 cfs.getLiveSSTables().size());
+                                                 sstables.size());
         this.planFactory = new Plan.Factory(cfs.metadata.keyspace, tableMetrics, this, command.rowFilter().indexHints);
         this.optimizerOptions = command.rowFilter().optimizerOptions;
     }
@@ -281,6 +293,34 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     AbstractBounds<PartitionPosition> mergeRange()
     {
         return mergeRange;
+    }
+
+    /**
+     * @return whether an SSTable can have rows of a token range that this node is asked for, by its first and last token
+     */
+    private boolean isInRanges(SSTableReader sstable)
+    {
+        return ranges.size() == 1 ? intersectsRanges(sstable) : sstablesInRanges.computeIfAbsent(sstable, this::intersectsRanges);
+    }
+
+    private boolean intersectsRanges(SSTableReader sstable)
+    {
+        Token first = sstable.first.getToken();
+        Token last = sstable.last.getToken();
+        ReplicatedRanges replicatedRanges = command instanceof PartitionRangeReadCommand
+                                            ? ((PartitionRangeReadCommand) command).replicatedRanges()
+                                            : null;
+        if (replicatedRanges != null && !replicatedRanges.intersects(first, last))
+            return false;
+
+        Token.KeyBound minKeyBound = first.minKeyBound();
+        Token.KeyBound maxKeyBound = last.maxKeyBound();
+        for (DataRange range : ranges)
+        {
+            if (RangeUtil.intersects(minKeyBound, maxKeyBound, range.keyRange()))
+                return true;
+        }
+        return false;
     }
 
     /**
@@ -647,7 +687,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     QueryView getQueryView(IndexContext context) throws QueryView.Builder.MissingIndexException
     {
         return queryViews.computeIfAbsent(context,
-                                          c -> new QueryView.Builder(c, mergeRange).build());
+                                          c -> new QueryView.Builder(c, mergeRange, this::isInRanges).build());
     }
 
     private float avgCellsPerRow()
@@ -1231,20 +1271,18 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     }
 
     /**
-     * Returns the total count of rows in the sstables which overlap with any of the given ranges
+     * Returns the total count of rows in the given sstables
      * and the rows in the memtables restricted to the queried token ranges. Token ranges are
      * approximated to full shards, according to the way how TrieMemtableIndex shards the indexes.
      */
-    private long estimateTotalAvailableRows(List<DataRange> ranges)
+    private long estimateTotalAvailableRows(List<SSTableReader> sstables)
     {
         long rows = 0;
         for (Memtable memtable : cfs.getAllMemtables())
             rows += Memtable.estimateRowCount(memtable);
 
-        for (SSTableReader sstable : cfs.getLiveSSTables())
-            for (DataRange range : ranges)
-                if (RangeUtil.intersects(sstable, range.keyRange()))
-                    rows += sstable.getTotalRows();
+        for (SSTableReader sstable : sstables)
+            rows += sstable.getTotalRows();
 
         return rows;
     }
