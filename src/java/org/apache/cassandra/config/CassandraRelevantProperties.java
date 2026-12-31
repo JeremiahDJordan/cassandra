@@ -756,6 +756,8 @@ public enum CassandraRelevantProperties
      * Whether to enable the use of {@link EndpointGroupingRangeCommandIterator}
      */
     RANGE_READ_ENDPOINT_GROUPING_ENABLED("cassandra.range_read_endpoint_grouping_enabled", "true"),
+    /** Execute the local replica's grouped ranges on the read stage without sending them through messaging. */
+    RANGE_READ_LOCAL_GROUPING_ENABLED("cassandra.range_read_local_grouping_enabled", "false"),
     READS_THRESHOLDS_COORDINATOR_DEFENSIVE_CHECKS_ENABLED("cassandra.reads.thresholds.coordinator.defensive_checks_enabled"),
     /**
      * For reads that use prefetching (sequential ones), how much data is prefetced in kilobytes. If the value set is <= 0, then
