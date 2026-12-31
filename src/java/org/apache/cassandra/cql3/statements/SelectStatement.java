@@ -124,6 +124,7 @@ import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.RowIterator;
 import org.apache.cassandra.db.view.View;
 import org.apache.cassandra.dht.AbstractBounds;
+import org.apache.cassandra.dht.Bounds;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.exceptions.ReadFailureException;
 import org.apache.cassandra.exceptions.ReadSizeAbortException;
@@ -1402,12 +1403,13 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
         ReadQuery sliceQuery = getSliceCommands(options, state, columnFilter, rowFilter, limit, nowInSec, indexRegistry, potentialTxnConflicts);
         if (isSinglePartitionRead(sliceQuery) && (restrictions.usesSecondaryIndexing() || hasIndexQueryPlan(sliceQuery)))
         {
-            // The range has a single partition, so its per-partition limit is a row limit. It reads the clusterings
-            // of the slice read, so that the clustering restrictions aren't evaluated, and their guardrails checked,
-            // a second time.
-            ClusteringIndexFilter clusteringIndexFilter = ((SinglePartitionReadQuery.Group<?>) sliceQuery).queries.get(0).clusteringIndexFilter();
-            ReadQuery query = getRangeCommand(options, columnFilter, rowFilter, limit, nowInSec, clusteringIndexFilter, potentialTxnConflicts);
-            if (query instanceof PartitionRangeReadCommand && ((PartitionRangeReadCommand) query).isLimitedToOnePartition())
+            // The range has a single partition, so its per-partition limit is a row limit. It reads the partition and the
+            // clusterings of the slice read, as an IN can name other partitions that a token restriction leaves out, and
+            // so that the clustering restrictions aren't evaluated, and their guardrails checked, a second time.
+            SinglePartitionReadQuery slice = ((SinglePartitionReadQuery.Group<?>) sliceQuery).queries.get(0);
+            DataRange dataRange = new DataRange(new Bounds<>(slice.partitionKey(), slice.partitionKey()), slice.clusteringIndexFilter());
+            ReadQuery query = PartitionRangeReadQuery.create(table, nowInSec, columnFilter, rowFilter, limit, dataRange, potentialTxnConflicts);
+            if (query instanceof PartitionRangeReadCommand)
             {
                 DataLimits rowLimit = perPartitionLimitAsRowLimit(limit);
                 if (rowLimit != limit)
@@ -1548,13 +1550,6 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement,
         if (clusteringIndexFilter == null)
             return ReadQuery.empty(table, limit);
 
-        return getRangeCommand(options, columnFilter, rowFilter, limit, nowInSec, clusteringIndexFilter, potentialTxnConflicts);
-    }
-
-    private ReadQuery getRangeCommand(QueryOptions options, ColumnFilter columnFilter, RowFilter rowFilter, DataLimits limit,
-                                      long nowInSec, ClusteringIndexFilter clusteringIndexFilter,
-                                      PotentialTxnConflicts potentialTxnConflicts)
-    {
         // The LIMIT provided by the user is the number of CQL row he wants returned.
         // We want to have getRangeSlice to count the number of columns, not the number of keys.
         AbstractBounds<PartitionPosition> keyBounds = restrictions.getPartitionKeyBounds(options);

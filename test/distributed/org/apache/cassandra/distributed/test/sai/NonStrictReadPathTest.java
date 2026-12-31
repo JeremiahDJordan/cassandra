@@ -134,6 +134,20 @@ public class NonStrictReadPathTest extends TestBaseImpl
                                                        "READ_REQ data index nonstrict", "READ_REQ data index nonstrict");
     }
 
+    /**
+     * The token restriction leaves only the last partition of the IN.
+     */
+    @Test
+    public void testPartitionLeftByTokenRestriction()
+    {
+        String query = "SELECT k, c FROM " + TABLE + " WHERE k IN (" + key0 + ", " + key1 + ") AND token(k) = token(" + key1 + ") AND " + NESTED;
+
+        assertThat(reads(query, row(key1, 1))).containsExactly("READ_REQ data index", "READ_REQ digest index");
+
+        SAIUtil.setNonStrictReplicaFiltering(CLUSTER.get(1), true);
+        assertThat(reads(query, row(key1, 1))).containsExactly("RANGE_REQ data index nonstrict", "RANGE_REQ data index nonstrict");
+    }
+
     @Test
     public void testFullPrimaryKey()
     {
