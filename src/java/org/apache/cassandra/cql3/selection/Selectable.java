@@ -459,7 +459,7 @@ public interface Selectable extends AssignmentTestable
             if (fun == null)
             {
                     throw new InvalidRequestException(String.format("%s cannot be cast to %s",
-                                                                    defs.get(0).name,
+                                                                    arg,
                                                                     type));
             }
             return AbstractFunctionSelector.newFactory(fun, factories);
