@@ -27,7 +27,14 @@ import java.util.Random;
 import java.util.TreeMap;
 import java.util.concurrent.TimeUnit;
 
+import com.google.common.collect.HashMultimap;
+import com.google.common.collect.Multimap;
+import org.junit.After;
+
 import org.apache.cassandra.cql3.UntypedResultSet;
+import org.apache.cassandra.db.marshal.Int32Type;
+import org.apache.cassandra.dht.Murmur3Partitioner;
+import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.index.json.JsonCQLTester;
 import org.apache.cassandra.index.json.JsonTableModel;
 import org.apache.cassandra.index.json.JsonTableModel.Query;
@@ -38,6 +45,10 @@ import org.apache.cassandra.index.json.query.SortOrder;
 import org.apache.cassandra.io.sstable.Component;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.File;
+import org.apache.cassandra.locator.InetAddressAndPort;
+import org.apache.cassandra.locator.TokenMetadata;
+import org.apache.cassandra.service.StorageService;
+import org.apache.cassandra.utils.FBUtilities;
 
 import static com.google.common.util.concurrent.Uninterruptibles.sleepUninterruptibly;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -50,6 +61,41 @@ public abstract class JsonIndexTester extends JsonCQLTester
     protected static final int[] PAGE_SIZES = { 1, 3, 7, 20, 5000 };
 
     protected String index;
+    private Multimap<InetAddressAndPort, Token> tokensBefore;
+
+    @After
+    public void restoreTokens()
+    {
+        if (tokensBefore == null)
+            return;
+        StorageService.instance.getTokenMetadata().clearUnsafe();
+        StorageService.instance.getTokenMetadata().updateNormalTokens(tokensBefore);
+        tokensBefore = null;
+    }
+
+    /**
+     * Gives the ring other tokens until the end of the test.
+     *
+     * @param others the tokens of another node
+     */
+    protected void setTokens(long ofThisNode, long... others) throws Exception
+    {
+        TokenMetadata tokens = StorageService.instance.getTokenMetadata();
+        if (tokensBefore == null)
+        {
+            tokensBefore = HashMultimap.create();
+            tokens.getNormalAndBootstrappingTokenToEndpointMap().forEach((token, node) -> tokensBefore.put(node, token));
+        }
+        tokens.clearUnsafe();
+        tokens.updateNormalToken(new Murmur3Partitioner.LongToken(ofThisNode), FBUtilities.getBroadcastAddressAndPort());
+        for (long token : others)
+            tokens.updateNormalToken(new Murmur3Partitioner.LongToken(token), InetAddressAndPort.getByName("127.0.0.2"));
+    }
+
+    protected long tokenOf(int id)
+    {
+        return getCurrentColumnFamilyStore().decorateKey(Int32Type.instance.decompose(id)).getToken().getLongValue();
+    }
 
     protected String indexClass()
     {

@@ -220,6 +220,24 @@ public final class SharedRows<S extends SharedRows.Source<S>> implements Closeab
         private final Map<S, Run[]> runs = new IdentityHashMap<>();
 
         /**
+         * @return whether this was made for these segments, and perhaps others
+         */
+        boolean hasAll(List<S> segments)
+        {
+            for (S segment : segments)
+            {
+                if (!runs.containsKey(segment))
+                    return false;
+            }
+            return true;
+        }
+
+        Set<S> segments()
+        {
+            return runs.keySet();
+        }
+
+        /**
          * @return whether no other segment has a part of any row
          */
         public boolean isEmpty(S segment)

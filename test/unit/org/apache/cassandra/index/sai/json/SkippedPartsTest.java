@@ -312,6 +312,91 @@ public class SkippedPartsTest extends JsonIndexTester
         assertAllWithoutValue();
     }
 
+    private Descriptor writeOfOtherNode(String column)
+    {
+        Set<Descriptor> before = live();
+        for (int id = 0; id < 100; id++)
+        {
+            if (tokenOf(id) > 0)
+                execute("UPDATE %s SET " + column + " = 1 WHERE id = ?", id);
+        }
+        flush();
+        Set<Descriptor> written = live();
+        written.removeAll(before);
+        assertThat(written).hasSize(1);
+        return written.iterator().next();
+    }
+
+    /**
+     * These have no part of a row in the lists.
+     */
+    @Test
+    public void testCompactionsOfSSTablesOfOtherNode() throws Throwable
+    {
+        setTokens(0, Long.MAX_VALUE);
+        execute("TRUNCATE %s");
+        for (String column : new String[]{ "a", "b" })
+        {
+            for (int id = 0; id < 100; id++)
+            {
+                if (tokenOf(id) <= 0)
+                    execute("UPDATE %s SET " + column + " = 1 WHERE id = ?", id);
+            }
+            flush();
+        }
+        Descriptor first = writeOfOtherNode("a");
+        Descriptor second = writeOfOtherNode("b");
+        Injections.Hold hold = Injections.newHold("made_lists")
+                                         .add(InvokePointBuilder.newInvokePoint().onClass(DividedRows.class.getName()).onMethod("findWithoutPlaceOnDisk").atExit())
+                                         .build();
+        Injections.Counter walks = Injections.newCounter("walks")
+                                             .add(InvokePointBuilder.newInvokePoint().onClass(DividedRows.class.getName()).onMethod("findWithoutPlaceOnDisk").atEntry())
+                                             .build();
+        Injections.inject(hold, walks);
+        group.withoutPlace.get(BY_A).want();
+        group.findSkippedParts();
+        hold.awaitHeld();
+        FBUtilities.waitOnFuture(compactAndPurge(List.of(first, second)));
+        hold.release();
+        Util.spinAssertEquals(true, () -> lists() != null, 30);
+        assertThat(walks.get()).isEqualTo(1);
+
+        Set<Descriptor> ofOtherNode = new HashSet<>();
+        ofOtherNode.add(writeOfOtherNode("b"));
+        ofOtherNode.add(writeOfOtherNode("b"));
+        FBUtilities.waitOnFuture(compactAndPurge(ofOtherNode));
+        assertThat(lists()).isNotNull();
+        assertThat(walks.get()).isEqualTo(1);
+    }
+
+    /**
+     * Only the other node has the row, but the sstables with the other parts of it are in the lists.
+     */
+    @Test
+    public void testPurgedDeletionOfOtherNode() throws Throwable
+    {
+        assertThat(tokenOf(1)).isNegative();
+        assertThat(tokenOf(3)).isPositive();
+        setTokens(0, Long.MAX_VALUE);
+        Set<Descriptor> compacted = live();
+        updateB();
+        flush();
+        makeLists();
+        Set<Descriptor> before = live();
+        execute("DELETE a FROM %s USING TIMESTAMP 50 WHERE id = 3");
+        flush();
+        for (Descriptor sstable : live())
+        {
+            if (!before.contains(sstable))
+                compacted.add(sstable);
+        }
+        assertThat(compacted).hasSize(2);
+        assertRows(firstByA(), row(3), row(0), row(1));
+        FBUtilities.waitOnFuture(compactAndPurge(compacted));
+        assertThat(live()).hasSize(2);
+        assertRows(firstByA(), row(3), row(0), row(1));
+    }
+
     /**
      * A search has the lists of a sort from before they were dropped, and asks for new ones.
      */

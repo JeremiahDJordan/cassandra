@@ -2298,7 +2298,7 @@ final class DividedRows
     }
 
     /**
-     * Brings the lists up to the segments of this view, which has to be one of all ranges without conditions and memtables.
+     * Brings the lists up to the segments of this view, which has to have all rows of them, without conditions and memtables.
      *
      * @param open the segments of the table, also those of sstables that aren't in it yet
      * @param flushed the shards of the memtable that one of the segments is written from
