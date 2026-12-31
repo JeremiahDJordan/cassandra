@@ -287,6 +287,7 @@ public final class MultiColumnBM25Executor
     {
         List<PrimaryKey> sortedCandidates = candidates == null ? null : sortCopy(candidates);
         List<CloseableIterator<PrimaryKeyWithSortKey>> iterators = new ArrayList<>();
+        long totalRows = view.getTotalSStableRows();
         try
         {
             for (SSTableIndex index : view.sstableIndexes)
@@ -306,6 +307,7 @@ public final class MultiColumnBM25Executor
                                 queryContext,
                                 null,
                                 softLimit,
+                                totalRows,
                                 sortedCandidates,
                                 iterators);
             }
@@ -673,9 +675,11 @@ public final class MultiColumnBM25Executor
         List<SSTableReader> allSstables = new ArrayList<>(consistentView.sstables);
         List<SSTableReader> jaFastSstables = new ArrayList<>(allSstables.size());
         List<SSTableReader> fallbackSstables = new ArrayList<>();
+        long totalRows = 0;
         for (int i = 0; i < allSstables.size(); i++)
         {
             SSTableReader reader = allSstables.get(i);
+            totalRows += reader.getTotalRows();
             if (isCleanJaFastSstable(reader, indexBySstable))
                 jaFastSstables.add(reader);
             else
@@ -789,6 +793,7 @@ public final class MultiColumnBM25Executor
                                 queryContext,
                                 executionController,
                                 softLimit,
+                                totalRows,
                                 sortedCandidates,
                                 cleanIterators);
 
@@ -1010,6 +1015,7 @@ public final class MultiColumnBM25Executor
                                         QueryContext queryContext,
                                         @Nullable ReadExecutionController executionController,
                                         int softLimit,
+                                        long totalRows,
                                         @Nullable List<PrimaryKey> candidates,
                                         List<CloseableIterator<PrimaryKeyWithSortKey>> out) throws IOException
     {
@@ -1122,13 +1128,22 @@ public final class MultiColumnBM25Executor
                 pkm = pkmFactory.newPerSSTablePrimaryKeyMap();
                 SparseFixedBitSet filter = null;
                 int effectiveLimit = softLimit;
+                int firstLimit = softLimit;
+                for (int f = 0; f < fieldCount; f++)
+                {
+                    if (activeSegs[f] != null)
+                        firstLimit = Math.min(firstLimit, activeSegs[f].proportionalAnnLimit(softLimit, totalRows));
+                }
                 if (candidates != null)
                 {
                     filter = buildSubRangeFilter(candidates, pkm, rangeStart, rangeEnd, queryContext);
                     if (filter == null)
                         continue;
                     effectiveLimit = Math.min(softLimit, candidates.size());
+                    firstLimit = Math.max(firstLimit, (int) Math.ceil((double) softLimit * filter.cardinality() / candidates.size()));
                 }
+                // the merge of the segments reads one row more than it takes
+                firstLimit = Math.min(firstLimit, effectiveLimit - 1) + 1;
 
                 for (int f = 0; f < fieldCount; f++)
                 {
@@ -1173,6 +1188,7 @@ public final class MultiColumnBM25Executor
                                                                   fieldWordPostings,
                                                                   prepared,
                                                                   queryContext,
+                                                                  firstLimit,
                                                                   effectiveLimit,
                                                                   filter,
                                                                   exclusion,
@@ -1187,6 +1203,7 @@ public final class MultiColumnBM25Executor
                                                           wordPostings,
                                                           prepared,
                                                           queryContext,
+                                                          firstLimit,
                                                           effectiveLimit,
                                                           filter,
                                                           exclusion,
