@@ -54,6 +54,7 @@ import org.apache.cassandra.db.ClusteringBound;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.filter.ANNOptions;
+import org.apache.cassandra.db.filter.BM25Options;
 import org.apache.cassandra.db.filter.IndexHints;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.filter.OptimizerOptions;
@@ -132,6 +133,8 @@ public class StatementRestrictions
 
     public static final String GEO_DISTANCE_REQUIRES_INDEX_MESSAGE = "GEO_DISTANCE requires the vector column to be indexed";
     public static final String BM25_ORDERING_REQUIRES_ANALYZED_INDEX_MESSAGE = "BM25 ordering on column %s requires an analyzed index";
+    public static final String MULTI_COLUMN_BM25_NOT_ALLOWED_MESSAGE =
+    "Multi-column BM25 queries require allow_multi_column_bm25 = true on table %s. Enable it with: ALTER TABLE %s WITH allow_multi_column_bm25 = true";
     public static final String BM25_ORDERING_ON_COLLECTION_MESSAGE = "BM25 ordering on collection column %s is not supported";
     public static final String BM25_ORDERING_REQUIRES_REGULAR_COLUMN_MESSAGE = "BM25 ordering on %s column %s is not supported. " +
                                                                                "Only regular columns are supported.";
@@ -982,6 +985,8 @@ public class StatementRestrictions
                 if (ordering.direction != Ordering.Direction.ASC && ordering.expression instanceof Ordering.Bm25)
                     throw new InvalidRequestException("Descending BM25 ordering is not supported");
                 // TODO remove the instanceof with Ordering.Ann.USE_SYNTHETIC_SCORE.
+                if (ordering.direction != Ordering.Direction.ASC && ordering.expression instanceof Ordering.MultiColumnBm25)
+                    throw new InvalidRequestException("Descending BM25 ordering is not supported");
                 if (ordering.direction != Ordering.Direction.ASC && (ordering.expression.isScored() || ordering.expression instanceof Ordering.Ann))
                     throw new InvalidRequestException("Descending ANN ordering is not supported");
                 if (!ENABLE_SAI_GENERAL_ORDER_BY && ordering.expression instanceof Ordering.SingleColumn)
@@ -990,6 +995,25 @@ public class StatementRestrictions
                 SingleRestriction restriction = tieBreakers.isEmpty()
                                                 ? ordering.expression.toRestriction()
                                                 : ((Ordering.SingleColumn) ordering.expression).toRestriction(tieBreakers);
+
+                if (ordering.expression instanceof Ordering.MultiColumnBm25)
+                {
+                    MultiColumnBm25Restriction multiBm25 = (MultiColumnBm25Restriction) restriction;
+                    for (ColumnMetadata col : ((Ordering.MultiColumnBm25) ordering.expression).getColumns())
+                    {
+                        if (!col.isRegular())
+                            throw new InvalidRequestException(String.format(BM25_ORDERING_REQUIRES_REGULAR_COLUMN_MESSAGE,
+                                                                            col.kind.name().toLowerCase().replace("_", " "),
+                                                                            col.name));
+                    }
+                    ColumnMetadata missing = multiBm25.firstUnsupportedColumn(indexRegistry, indexHints);
+                    if (missing != null)
+                        throw new InvalidRequestException(String.format(BM25_ORDERING_REQUIRES_ANALYZED_INDEX_MESSAGE, missing));
+                    if (!table.params.allowMultiColumnBm25())
+                        throw new InvalidRequestException(String.format(MULTI_COLUMN_BM25_NOT_ALLOWED_MESSAGE, table, table));
+                    receiver.addRestriction(restriction, false);
+                    return;
+                }
 
                 ColumnMetadata column = restriction.getFirstColumn();
 
@@ -1118,6 +1142,29 @@ public class StatementRestrictions
             if (restriction instanceof SingleColumnRestriction.AnnRestriction)
                 return true;
         return false;
+    }
+
+    private boolean hasBm25Ordering()
+    {
+        for (SingleRestriction restriction : nonPrimaryKeyRestrictions.restrictions())
+            if (restriction instanceof SingleColumnRestriction.Bm25Restriction
+                || restriction instanceof MultiColumnBm25Restriction)
+                return true;
+        return false;
+    }
+
+    private boolean hasMultiColumnBm25Ordering()
+    {
+        return multiColumnBm25Columns() != null;
+    }
+
+    @Nullable
+    public List<ColumnMetadata> multiColumnBm25Columns()
+    {
+        for (SingleRestriction restriction : nonPrimaryKeyRestrictions.restrictions())
+            if (restriction instanceof MultiColumnBm25Restriction)
+                return restriction.getColumnDefs();
+        return null;
     }
 
     public boolean hasIndexBasedOrdering()
@@ -1515,6 +1562,8 @@ public class StatementRestrictions
                                   SelectOptions selectOptions,
                                   boolean guardFilters)
     {
+        if (selectOptions.hasProperty(SelectOptions.BM25_OPTIONS) && !hasBm25Ordering())
+            throw new InvalidRequestException("bm25_options requires ORDER BY ... BM25 OF ...");
 
         boolean hasAnnOptions = selectOptions.hasANNOptions();
 
@@ -1535,10 +1584,13 @@ public class StatementRestrictions
                                       && Keyspace.open(table.keyspace).getReplicationStrategy().getReplicationFactor().allReplicas > 1;
 
         ANNOptions annOptions = selectOptions.parseANNOptions();
+        BM25Options bm25Options = selectOptions.parseBM25Options();
+        bm25Options.validateForColumns(hasMultiColumnBm25Ordering());
         OptimizerOptions optimizerOptions = selectOptions.parseOptimizerOptions();
 
         RowFilter.Builder filterBuilder = new RowFilter.Builder(needsReconciliation, indexRegistry, indexHints, optimizerOptions);
         return filterBuilder.buildFromRestrictions(this, table, options, clientState, annOptions, guardFilters)
+                            .withBM25Options(bm25Options)
                             .withReplicaFilteringStrictness(table.keyspace, options.getConsistency());
     }
 

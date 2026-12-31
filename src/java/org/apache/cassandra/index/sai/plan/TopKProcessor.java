@@ -523,6 +523,23 @@ public class TopKProcessor
         }
 
         IndexHints hints = command.rowFilter().indexHints;
+        if (e instanceof RowFilter.MultiColumnBm25Expression)
+        {
+            List<ColumnMetadata> columns = ((RowFilter.MultiColumnBm25Expression) e).columns();
+            StorageAttachedIndex primary = null;
+            for (int i = 0; i < columns.size(); i++)
+            {
+                StorageAttachedIndex idx = sim.getBestIndexFor(columns.get(i), Operator.BM25, hints)
+                                              .filter(StorageAttachedIndex.class::isInstance)
+                                              .map(StorageAttachedIndex.class::cast)
+                                              .orElse(null);
+                if (idx == null)
+                    return null;
+                if (i == 0)
+                    primary = idx;
+            }
+            return primary;
+        }
         return sim.getBestIndexFor(e, hints, StorageAttachedIndex.class).orElse(null);
     }
 }

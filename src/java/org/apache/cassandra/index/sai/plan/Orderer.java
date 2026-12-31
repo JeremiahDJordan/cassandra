@@ -37,6 +37,7 @@ import io.github.jbellis.jvector.vector.types.VectorTypeSupport;
 import org.apache.cassandra.cql3.Operator;
 import org.apache.cassandra.cql3.Ordering.NullPlacement;
 import org.apache.cassandra.db.filter.ANNOptions;
+import org.apache.cassandra.db.filter.BM25Options;
 import org.apache.cassandra.db.filter.IndexHints;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.marshal.Redaction;
@@ -44,14 +45,17 @@ import org.apache.cassandra.db.marshal.RedactionUtil;
 import org.apache.cassandra.index.SecondaryIndexManager;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
+import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.vector.VectorCompression;
 import org.apache.cassandra.index.sai.utils.DocBm25Stats;
 import org.apache.cassandra.index.sai.utils.BM25Utils;
+import org.apache.cassandra.index.sai.utils.MultiColumnBM25Query;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithByteComparable;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithScore;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithSortKey;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
+import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.service.pager.SortedPagingState;
 import org.apache.cassandra.utils.ByteBufferUtil;
@@ -92,7 +96,13 @@ public class Orderer
     private final ANNOptions annOptions;
 
     // BM25 search parameter
+    public final BM25Options bm25Options;
+    @Nullable
+    private final List<IndexContext> bm25Contexts;
+    @Nullable
+    private final float[] bm25Weights;
     private volatile List<ByteBuffer> queryTerms;
+    private volatile MultiColumnBM25Query multiColumnBM25Query;
 
     // BM25 aggregated statistics of the latest search, as a command can be executed more than once
     public volatile DocBm25Stats bm25stats = new DocBm25Stats();
@@ -106,12 +116,29 @@ public class Orderer
      */
     public Orderer(IndexContext context, Operator operator, ByteBuffer term, ANNOptions annOptions)
     {
-        this(context, operator, term, annOptions, false, null, List.of());
+        this(context, operator, term, annOptions, BM25Options.NONE);
     }
 
-    private Orderer(IndexContext context, Operator operator, ByteBuffer term, ANNOptions annOptions, boolean paged,
-                    @Nullable SortedPagingState cursor, List<RowFilter.Expression> tieBreakers)
+    public Orderer(IndexContext context, Operator operator, ByteBuffer term, ANNOptions annOptions, BM25Options bm25Options)
     {
+        this(context, operator, term, annOptions, bm25Options, false, null, List.of());
+    }
+
+    private Orderer(IndexContext context, Operator operator, ByteBuffer term, ANNOptions annOptions, BM25Options bm25Options,
+                    boolean paged, @Nullable SortedPagingState cursor, List<RowFilter.Expression> tieBreakers)
+    {
+        this(context, operator, term, annOptions, bm25Options, paged, cursor, tieBreakers, null, null);
+    }
+
+    private Orderer(IndexContext context, Operator operator, ByteBuffer term, ANNOptions annOptions, BM25Options bm25Options,
+                    boolean paged, @Nullable SortedPagingState cursor, List<RowFilter.Expression> tieBreakers,
+                    @Nullable List<IndexContext> bm25Contexts, @Nullable float[] bm25Weights)
+    {
+        this.bm25Options = bm25Options;
+        this.bm25Contexts = bm25Contexts;
+        this.bm25Weights = bm25Weights;
+        if (operator == Operator.BM25)
+            bm25Options.validateForColumns(bm25Contexts != null);
         this.paged = paged;
         this.resumeKey = cursor == null ? null : context.keyFactory().create(cursor.partition, cursor.clustering);
         this.resumeValue = cursor == null ? null : context.sortKey(cursor.value);
@@ -283,9 +310,60 @@ public class Orderer
         return operator == Operator.BM25;
     }
 
+    public boolean isMultiColumnBM25()
+    {
+        return bm25Contexts != null;
+    }
+
+    /**
+     * @return whether this is a BM25 query with fuzziness or prefix
+     */
+    public boolean isPatternBM25()
+    {
+        return isBM25() && bm25Options.hasPatternOptions();
+    }
+
+    public boolean usesMultiColumnBM25Engine()
+    {
+        return isMultiColumnBM25() || isPatternBM25();
+    }
+
+    /**
+     * @return whether this is a BM25 query for whole words of one column that also finds rows without all of the terms
+     */
+    public boolean isDisjunctiveBM25()
+    {
+        return isBM25() && !usesMultiColumnBM25Engine() && bm25Options.isDisjunctive() && !getMultiColumnBM25Query().needsAllTerms();
+    }
+
+    /**
+     * @return the earliest version that an index needs for a BM25 query with these options
+     */
+    public static Version minimumBM25Version(BM25Options options, boolean isMultiColumn)
+    {
+        if (options.hasPatternOptions())
+            return Version.JA;
+        return isMultiColumn ? Version.ED : Version.BM25_EARLIEST;
+    }
+
+    public List<IndexContext> bm25Contexts()
+    {
+        return bm25Contexts != null ? bm25Contexts : Collections.singletonList(context);
+    }
+
+    public MultiColumnBM25Query getMultiColumnBM25Query()
+    {
+        if (multiColumnBM25Query != null)
+            return multiColumnBM25Query;
+        float[] weights = bm25Weights != null ? bm25Weights : new float[]{ 1.0f };
+        MultiColumnBM25Query analyzed = MultiColumnBM25Query.analyze(bm25Contexts(), weights, term, bm25Options);
+        multiColumnBM25Query = analyzed;
+        return analyzed;
+    }
+
     public int queryTermCount()
     {
-        return getQueryTerms().size();
+        return usesMultiColumnBM25Engine() ? getMultiColumnBM25Query().wordCount() : getQueryTerms().size();
     }
 
     @Nullable
@@ -300,6 +378,23 @@ public class Orderer
         if (expressions.isEmpty())
             return null;
         RowFilter.Expression orderExpression = expressions.get(0);
+        if (orderExpression instanceof RowFilter.MultiColumnBm25Expression)
+        {
+            RowFilter.MultiColumnBm25Expression multi = (RowFilter.MultiColumnBm25Expression) orderExpression;
+            List<ColumnMetadata> cols = multi.columns();
+            List<IndexContext> contexts = new ArrayList<>(cols.size());
+            for (int i = 0; i < cols.size(); i++)
+            {
+                ColumnMetadata col = cols.get(i);
+                StorageAttachedIndex idx = indexManager.getBestIndexFor(col, Operator.BM25, filter.indexHints)
+                                                       .filter(StorageAttachedIndex.class::isInstance)
+                                                       .map(StorageAttachedIndex.class::cast)
+                                                       .orElseThrow(() -> new IllegalStateException("No index found for order by clause on column " + col.name));
+                contexts.add(idx.getIndexContext());
+            }
+            return new Orderer(contexts.get(0), Operator.BM25, multi.getIndexValue(), filter.annOptions(), filter.bm25Options,
+                               false, null, List.of(), Collections.unmodifiableList(contexts), multi.weights());
+        }
         StorageAttachedIndex index = indexManager.getBestIndexFor(orderExpression, filter.indexHints, StorageAttachedIndex.class)
                                                  .orElseThrow(() -> new IllegalStateException("No index found for order by clause"));
 
@@ -308,7 +403,7 @@ public class Orderer
         SortedPagingState state = cursor == null || !cursor.hasRemaining()
                                   ? null
                                   : SortedPagingState.decode(cursor, context.columnFamilyStore().metadata(), orderExpression);
-        return new Orderer(context, orderExpression.operator(), orderExpression.getIndexValue(), filter.annOptions(),
+        return new Orderer(context, orderExpression.operator(), orderExpression.getIndexValue(), filter.annOptions(), filter.bm25Options,
                            cursor != null, state, orderExpression.tieBreakers());
     }
 
@@ -353,7 +448,24 @@ public class Orderer
         if (isANN())
             return context.getColumnName() + " ANN OF " + getVectorTermAsString(redaction) + ' ' + direction + annOptionsString;
         if (isBM25())
-            return context.getColumnName() + " BM25 OF " + context.getValidator().toCQLString(term, redaction) + ' ' + direction;
+        {
+            if (isMultiColumnBM25())
+            {
+                StringBuilder sb = new StringBuilder("(");
+                for (int i = 0; i < bm25Contexts.size(); i++)
+                {
+                    if (i > 0)
+                        sb.append(", ");
+                    sb.append(bm25Contexts.get(i).getColumnName());
+                    if (bm25Weights[i] != 1.0f)
+                        sb.append(" ^ ").append(bm25Weights[i]);
+                }
+                sb.append(") BM25 OF ").append(context.getValidator().toCQLString(term, redaction))
+                  .append(' ').append(direction).append(bm25Options.toCQLString());
+                return sb.toString();
+            }
+            return context.getColumnName() + " BM25 OF " + context.getValidator().toCQLString(term, redaction) + ' ' + direction + bm25Options.toCQLString();
+        }
         StringBuilder sb = new StringBuilder();
         sb.append(operator.isNormalized() ? "NORMALIZED(" + context.getColumnName() + ')' : context.getColumnName())
           .append(' ').append(direction).append(nulls.suffix());
@@ -396,14 +508,16 @@ public class Orderer
      */
     public int minimumTerms()
     {
-        return getQueryTerms().size();
+        return isDisjunctiveBM25() ? 1 : getQueryTerms().size();
     }
 
     /**
-     * @return whether a document has the words of a search of one column for whole words
+     * @return whether a document has enough of the words of a search of one column for whole words
      */
     public boolean matches(BM25Utils.DocTF document)
     {
+        if (isDisjunctiveBM25())
+            return getMultiColumnBM25Query().matches(document);
         List<ByteBuffer> terms = getQueryTerms();
         for (int i = 0; i < terms.size(); i++)
         {
@@ -417,6 +531,13 @@ public class Orderer
     {
         if (queryTerms != null)
             return queryTerms;
+
+        // the terms of the words that the minimum counts
+        if (isBM25() && !usesMultiColumnBM25Engine() && bm25Options.isDisjunctive())
+        {
+            queryTerms = new ArrayList<>(getMultiColumnBM25Query().fieldTerms(0));
+            return queryTerms;
+        }
 
         var queryAnalyzer = context.getQueryAnalyzerFactory().create();
         // Split query into unique terms in query order

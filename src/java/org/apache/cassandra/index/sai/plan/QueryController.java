@@ -118,6 +118,7 @@ import org.apache.cassandra.index.sai.memory.MemtableIndex;
 import org.apache.cassandra.index.sai.memory.TrieMemtableIndex;
 import org.apache.cassandra.index.sai.utils.AbortedOperationException;
 import org.apache.cassandra.index.sai.utils.DocBm25Stats;
+import org.apache.cassandra.index.sai.utils.MultiColumnBM25Query;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithByteComparable;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithSortKey;
@@ -258,6 +259,10 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     @Nullable
     private ReadExecutionController executionController;
 
+    // Whether MultiColumnBM25Executor scores the rows, null before the first use
+    @Nullable
+    private Boolean usesMultiColumnBM25Executor;
+
     void setExecutionController(ReadExecutionController executionController)
     {
         this.executionController = executionController;
@@ -301,7 +306,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         if (orderer != null && (orderer.isANN() || orderer.isBM25()) && !indexFeatureSet.isRowAware() && cfs.metadata().hasClustering())
         {
             Version required = orderer.isBM25()
-                               ? Version.BM25_EARLIEST
+                               ? Orderer.minimumBM25Version(orderer.bm25Options, orderer.isMultiColumnBM25())
                                : Version.JVECTOR_EARLIEST;
             throw new FeatureNeedsIndexRebuildException(String.format(ORDERING_NEEDS_ROW_AWARE_INDEXES, orderer.getIndexName(), required));
         }
@@ -643,7 +648,19 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         closeKeyFilter();
 
         if (orderer != null && orderer.isBM25())
-            validateBM25Support(orderer.context, getOrderingQueryView(), Version.BM25_EARLIEST);
+        {
+            Version requiredVersion = Orderer.minimumBM25Version(orderer.bm25Options, orderer.isMultiColumnBM25());
+            if (orderer.isMultiColumnBM25())
+            {
+                List<IndexContext> contexts = orderer.bm25Contexts();
+                for (int i = 0; i < contexts.size(); i++)
+                    validateBM25Support(contexts.get(i), getOrderingQueryView(contexts.get(i)), requiredVersion);
+            }
+            else
+            {
+                validateBM25Support(orderer.context, getOrderingQueryView(), requiredVersion);
+            }
+        }
 
         Plan.KeysIteration keysIterationPlan = buildKeysIterationPlan();
         Plan.RowsIteration rowsIteration = planFactory.fetch(keysIterationPlan);
@@ -769,7 +786,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         Plan.KeysIteration keysIterationPlan = whereKeysPlan;
         if (orderer != null)
         {
-            if (orderer.isBM25())
+            if (orderer.isBM25() && !orderer.usesMultiColumnBM25Engine() && !orderer.isDisjunctiveBM25())
                 whereKeysPlan = intersectWhereClauseWithBM25Terms(whereKeysPlan);
             keysIterationPlan = planFactory.sort(whereKeysPlan, orderer);
         }
@@ -931,6 +948,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         int rowLimit = command.limits().rows();
         if (orderer == null
             || !orderer.isBM25()
+            || orderer.usesMultiColumnBM25Engine()
             || QueryView.Builder.isSingleKey(mergeRange)
             || rowLimit <= 0
             || rowLimit == Integer.MAX_VALUE)
@@ -1366,7 +1384,10 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
 
     public FilterTree buildFilter()
     {
-        return Operation.Node.buildTree(this, filterOperation()).analyzeTree(this).filterTree(this, usesStrictFiltering());
+        RowFilter.FilterElement filterElement = orderer != null && orderer.isMultiColumnBM25()
+                                                ? filterOperation().filter(e -> !(e instanceof RowFilter.MultiColumnBm25Expression))
+                                                : filterOperation();
+        return Operation.Node.buildTree(this, filterElement).analyzeTree(this).filterTree(this, usesStrictFiltering());
     }
 
     private Plan.KeysIteration buildHalfRangeFromInequality(Expression originPredicate, Operator op, Plan.DataScope scope)
@@ -1503,12 +1524,13 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         ColumnFilter selected = command.columnFilter();
         RowFilter.CustomExpression expression = command.rowFilter().customExpression;
         Index index = expression == null ? null : cfs.indexManager.getIndex(expression.getTargetIndex());
-        if (index == null)
+        boolean multiBm25 = orderer != null && orderer.usesMultiColumnBM25Engine();
+        if (index == null && !multiBm25)
             return selected;
         ColumnFilter.Builder builder = null;
         for (ColumnMetadata column : command.metadata().regularAndStaticColumns())
         {
-            boolean isRead = index.dependsOn(column) || isOrderedColumn(orderer, column);
+            boolean isRead = (index != null && index.dependsOn(column)) || isOrderedColumn(orderer, column);
             if (!isRead || selected.fetchedColumnIsQueried(column))
                 continue;
             if (builder == null)
@@ -1526,6 +1548,16 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     {
         if (orderer == null)
             return false;
+        if (orderer.isMultiColumnBM25())
+        {
+            List<IndexContext> contexts = orderer.bm25Contexts();
+            for (int i = 0; i < contexts.size(); i++)
+            {
+                if (contexts.get(i).getDefinition().equals(column))
+                    return true;
+            }
+            return false;
+        }
         return orderer.context.getDefinition().equals(column);
     }
 
@@ -1770,6 +1802,8 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     @Override
     public CloseableIterator<PrimaryKeyWithSortKey> getTopKRows(Expression predicate, int softLimit)
     {
+        if (usesMultiColumnBM25Executor())
+            return MultiColumnBM25Executor.execute(this, cfs, command, orderer, mergeRange, queryContext, executionController, softLimit, null);
         // these select no range of the terms, so only the filter of the rows checks them
         boolean isSlice = predicate != null && !predicate.getOp().isNullPredicate() && predicate.getOp() != Expression.Op.NOT_MATCH;
         Expression slice = isSlice ? toSlice(predicate) : null;
@@ -2042,7 +2076,9 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
             if (wholePartition && !indexFeatureSet.isRowAware())
                 throw new FeatureNeedsIndexRebuildException(String.format(ORDERING_NEEDS_ROW_AWARE_INDEXES,
                                                                           orderer.getIndexName(),
-                                                                          Version.ROW_AWARE_EARLIEST));
+                                                                          orderer.usesMultiColumnBM25Engine()
+                                                                          ? Orderer.minimumBM25Version(orderer.bm25Options, orderer.isMultiColumnBM25())
+                                                                          : Version.ROW_AWARE_EARLIEST));
 
             if (wholePartition && expanded == null)
             {
@@ -2077,7 +2113,13 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
 
     private List<ColumnMetadata> orderedColumns()
     {
-        return List.of(orderer.context.getDefinition());
+        if (!orderer.isMultiColumnBM25())
+            return List.of(orderer.context.getDefinition());
+        List<IndexContext> contexts = orderer.bm25Contexts();
+        List<ColumnMetadata> cols = new ArrayList<>(contexts.size());
+        for (int i = 0; i < contexts.size(); i++)
+            cols.add(contexts.get(i).getDefinition());
+        return cols;
     }
 
     private boolean selectsRowsWithoutCell(List<ColumnMetadata> orderedColumns)
@@ -2168,6 +2210,9 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     {
         Tracing.logAndTrace(logger, "SAI predicates produced {} keys", sourceKeys.size());
 
+        if (usesMultiColumnBM25Executor())
+            return MultiColumnBM25Executor.execute(this, cfs, command, orderer, mergeRange, queryContext, executionController, softLimit, sourceKeys);
+
         List<PrimaryKey> keys = orderer.context.getDefinition().isStatic() ? toStaticRowKeys(sourceKeys) : sourceKeys;
         MemtableSearcher memtableSearcher = index -> List.of(index.orderResultsBy(queryContext,
                                                                                   keys,
@@ -2180,6 +2225,19 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
                                                                                      totalRows);
         startAnnSearch(softLimit);
         return searchTopKRows(memtableSearcher, ssTableSearcher, keys);
+    }
+
+    /**
+     * Decided once for all sources of the query, as {@link MultiColumnBM25Executor} gives other scores than the searchers
+     * of a single column.
+     */
+    boolean usesMultiColumnBM25Executor()
+    {
+        if (usesMultiColumnBM25Executor == null)
+            usesMultiColumnBM25Executor = Boolean.valueOf(orderer.usesMultiColumnBM25Engine()
+                                                          || (orderer.isDisjunctiveBM25()
+                                                              && MultiColumnBM25Executor.canScoreDirectly(orderer.context, getOrderingQueryView())));
+        return usesMultiColumnBM25Executor.booleanValue();
     }
 
     QueryView getOrderingQueryView()
@@ -2276,6 +2334,9 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
             QueryView view = getOrderingQueryView();
             if (orderer.isBM25())
             {
+                if (orderer.isDisjunctiveBM25() && !orderer.getMultiColumnBM25Query().hasAnyMatchableField())
+                    return CloseableIterator.emptyIterator();
+
                 // Pre-calculate term expressions
                 List<Pair<ByteBuffer, Expression>> termAndExpressions = new ArrayList<>();
                 for (ByteBuffer term : orderer.getQueryTerms())
@@ -3039,9 +3100,17 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         if (totalRows == 0 || queryViewsClosed)
             return 0.0;
 
-        double result = 1.0;
-        for (ByteBuffer term : ordering.getQueryTerms())
-            result *= estimateTermSelectivity(ordering.context, term, totalRows);
+        double result;
+        if (ordering.usesMultiColumnBM25Engine() || ordering.isDisjunctiveBM25())
+        {
+            result = estimateMultiColumnBM25Selectivity(ordering, totalRows);
+        }
+        else
+        {
+            result = 1.0;
+            for (ByteBuffer term : ordering.getQueryTerms())
+                result *= estimateTermSelectivity(ordering.context, term, totalRows);
+        }
         if (ordering == orderer)
             cachedBm25Selectivity = result;
         return result;
@@ -3058,10 +3127,85 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         return ranges.size() == 1 && RangeUtil.coversFullRing(mergeRange);
     }
 
+    private double estimateMultiColumnBM25Selectivity(Orderer orderer, long totalRows)
+    {
+        MultiColumnBM25Query query = orderer.getMultiColumnBM25Query();
+        if (!query.hasAnyMatchableField())
+            return 0.0;
+
+        // Per-field scoring modes need enough words in one field, the others in all fields together.
+        int fieldsTogether = query.isPerFieldMode() ? 1 : query.fieldCount();
+        double missesAll = 1.0;
+        for (int from = 0; from < query.fieldCount(); from += fieldsTogether)
+        {
+            if (!query.isFieldMatchable(from))
+                continue;
+            double[] words = new double[query.fieldWordCount(from)];
+            for (int w = 0; w < words.length; w++)
+            {
+                double missesWord = 1.0;
+                for (int f = from; f < from + fieldsTogether; f++)
+                    missesWord *= 1.0 - estimateFormSelectivity(query.context(f), query.form(f, w), totalRows);
+                words[w] = 1.0 - missesWord;
+            }
+            missesAll *= 1.0 - combineWordSelectivities(query, from, words);
+        }
+        return 1.0 - missesAll;
+    }
+
+    /**
+     * Estimates the rows with enough of the words as if these were independent. If not all are needed, the estimate isn't
+     * above the sum of those of the words, divided by how many a row needs.
+     */
+    private static double combineWordSelectivities(MultiColumnBM25Query query, int field, double[] words)
+    {
+        int minimum = query.fieldMinimumShouldMatch(field);
+        boolean needsAll = minimum == query.typedWordCount(field);
+        double hasAll = 1.0;
+        double missesAll = 1.0;
+        double sum = 0.0;
+        for (int w = 0; w < words.length; w++)
+        {
+            hasAll *= words[w];
+            missesAll *= 1.0 - words[w];
+            sum += words[w] * query.multiplicity(field, w);
+        }
+        return needsAll ? hasAll : Math.min(1.0 - missesAll, sum / minimum);
+    }
+
+    /**
+     * Estimates the rows with one of the terms of a word. For a pattern, these are the rows with a term that begins like
+     * all of its matches, as only a search in the dictionary finds the matches.
+     */
+    private double estimateFormSelectivity(IndexContext context, @Nullable MultiColumnBM25Query.Form form, long totalRows)
+    {
+        if (form == null)
+            return 0.0;
+        if (form.hasPattern() && !form.pattern().isOneString())
+            return estimatePrefixSelectivity(context, form.pattern().prefix(), totalRows);
+        double missesAll = 1.0;
+        List<ByteBuffer> terms = form.terms();
+        for (int t = 0; t < terms.size(); t++)
+            missesAll *= 1.0 - estimateTermSelectivity(context, terms.get(t), totalRows);
+        return 1.0 - missesAll;
+    }
+
     private double estimateTermSelectivity(IndexContext context, ByteBuffer term, long totalRows)
     {
         Expression expression = new Expression(context).add(Operator.ANALYZER_MATCHES, term);
         return Math.min(1.0, (double) estimateMatchingRowCount(expression, Plan.DataScope.ALL) / totalRows);
+    }
+
+    /**
+     * Uses the terms histograms whatever {@code use_term_statistics} says, as the other way of estimating searches the
+     * dictionary. Without histograms or a prefix, all rows are assumed to match.
+     */
+    private double estimatePrefixSelectivity(IndexContext context, byte[] prefix, long totalRows)
+    {
+        if (prefix.length == 0 || !hasTermsHistograms(context, Plan.DataScope.ALL))
+            return 1.0;
+        Expression expression = new Expression(context).add(Operator.LIKE_PREFIX, ByteBuffer.wrap(prefix));
+        return Math.min(1.0, (double) estimateMatchingRowCountUsingHistograms(expression, Plan.DataScope.ALL) / totalRows);
     }
 
     @Override

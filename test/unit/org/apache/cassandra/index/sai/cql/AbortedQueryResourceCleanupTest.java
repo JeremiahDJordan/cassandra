@@ -23,11 +23,15 @@ import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.ReadExecutionController;
 import org.apache.cassandra.db.SinglePartitionReadCommand;
+import org.apache.cassandra.exceptions.ReadTimeoutException;
 import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.SAITester;
+import org.apache.cassandra.index.sai.SAIUtil;
 import org.apache.cassandra.index.sai.disk.PostingListKeyRangeIterator;
+import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.plan.QueryController;
 import org.apache.cassandra.index.sai.plan.StorageAttachedIndexSearcher;
 import org.apache.cassandra.inject.ActionBuilder;
@@ -35,6 +39,7 @@ import org.apache.cassandra.inject.Injection;
 import org.apache.cassandra.inject.Injections;
 import org.apache.cassandra.inject.InvokePointBuilder;
 import org.apache.cassandra.io.util.RandomAccessReader;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.inject.InvokePointBuilder.newInvokePoint;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -127,6 +132,44 @@ public class AbortedQueryResourceCleanupTest extends SAITester
         assertThat(partitionsRead.get()).isEqualTo(1);
         assertPartitionsClosed();
         assertReadersClosed();
+    }
+
+    /**
+     * The query times out after a partition was read to score its row.
+     */
+    @Test
+    public void testAbortAfterPartitionReadForScoreClosesPartition() throws Throwable
+    {
+        StorageCompatibilityMode savedMode = DatabaseDescriptor.getStorageCompatibilityMode();
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
+        SAIUtil.setCurrentVersion(Version.JA);
+        try
+        {
+            createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text) WITH allow_multi_column_bm25 = true");
+            createIndex("CREATE CUSTOM INDEX ON %s(title) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+            createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+            disableCompaction();
+            execute("INSERT INTO %s (k, title) VALUES (1, 'red')");
+            flush();
+            execute("INSERT INTO %s (k, body) VALUES (1, 'blue')");
+            flush();
+
+            String query = "SELECT k FROM %s ORDER BY (title, body) BM25 OF 'red blue' LIMIT 1";
+            assertRows(execute(query), row(1));
+            resetCounters();
+            abortAtNextCheckpointAfter(newInvokePoint().onClass(StorageAttachedIndexSearcher.class.getPackageName() + ".CountFetchedTransformation")
+                                                       .onMethod("apply")
+                                                       .atEntry());
+
+            assertThatThrownBy(() -> execute(query)).isInstanceOf(ReadTimeoutException.class);
+            assertThat(partitionsRead.get()).isZero();
+            assertThat(partitionsClosed.get()).isEqualTo(1);
+        }
+        finally
+        {
+            SAIUtil.resetCurrentVersion();
+            DatabaseDescriptor.setStorageCompatibilityMode(savedMode);
+        }
     }
 
     /**
