@@ -345,7 +345,7 @@ public class InvalidDeletionDifferentialCompactionTest extends DifferentialCompa
                 .partition(0, liveRow(cfs, 0),
                            DirectSSTableWriter.row(1, LivenessInfo.EMPTY, INVALID_LDT, complex(m, INVALID_LDT, liveElement(m, TS + 1, 1, 1))))
                 .write();
-            return List.of(CursorReadRecords.rowRecord(clustering(1), LivenessInfo.EMPTY, INVALID_LDT, false),
+            return List.of(CursorReadRecords.rowRecord(clustering(1), LivenessInfo.EMPTY, INVALID_LDT),
                            complexRecord(m, INVALID_LDT, 1));
         }, REJECTED, REJECTED, 1, 2);
     }
@@ -462,7 +462,7 @@ public class InvalidDeletionDifferentialCompactionTest extends DifferentialCompa
                                DirectSSTableWriter.row(1, LivenessInfo.EMPTY, rowDeletion, tombstone(v, cellTimestamp, Cell.INVALID_DELETION_TIME)))
                     .write();
                 List<String> records = new ArrayList<>();
-                records.add(CursorReadRecords.rowRecord(clustering(1), LivenessInfo.EMPTY, rowDeletion, false));
+                records.add(CursorReadRecords.rowRecord(clustering(1), LivenessInfo.EMPTY, rowDeletion));
                 if (!dropped)
                     records.add(cellRecord(v, "-", cellTimestamp, 0, Cell.INVALID_DELETION_TIME, ""));
                 return records;
@@ -488,7 +488,7 @@ public class InvalidDeletionDifferentialCompactionTest extends DifferentialCompa
                                                        complex(m, DeletionTime.LIVE, elementTombstone(m, cellTimestamp, Cell.INVALID_DELETION_TIME, 1))))
                     .write();
                 List<String> records = new ArrayList<>();
-                records.add(CursorReadRecords.rowRecord(clustering(1), LivenessInfo.EMPTY, rowDeletion, false));
+                records.add(CursorReadRecords.rowRecord(clustering(1), LivenessInfo.EMPTY, rowDeletion));
                 if (!dropped)
                     records.add(complexRecord(m, DeletionTime.LIVE, 1));
                 return records;
@@ -606,7 +606,7 @@ public class InvalidDeletionDifferentialCompactionTest extends DifferentialCompa
             new DirectSSTableWriter(cfs)
                 .partition(0, liveRow(cfs, 0), DirectSSTableWriter.row(1, LivenessInfo.withExpirationTime(TS, 100, 5), DeletionTime.LIVE, live(column(cfs, "v"), TS, 1)))
                 .write();
-            return List.of(CursorReadRecords.rowRecord(clustering(1), LivenessInfo.withExpirationTime(TS, 100, Cell.INVALID_DELETION_TIME), DeletionTime.LIVE, false));
+            return List.of(CursorReadRecords.rowRecord(clustering(1), LivenessInfo.withExpirationTime(TS, 100, Cell.INVALID_DELETION_TIME), DeletionTime.LIVE));
         }, COMPLETED, COMPLETED, 0, 0);
     }
 
@@ -832,7 +832,7 @@ public class InvalidDeletionDifferentialCompactionTest extends DifferentialCompa
                            liveRow(cfs, 20))
                 .write();
             return List.of(partitionRecord(ByteBufferUtil.bytes(0), DeletionTime.build(TS - 1, NOW_LDT)),
-                           CursorReadRecords.rowRecord(clustering(1), LivenessInfo.EMPTY, DeletionTime.build(TS, NOW_LDT), false),
+                           CursorReadRecords.rowRecord(clustering(1), LivenessInfo.EMPTY, DeletionTime.build(TS, NOW_LDT)),
                            complexRecord(m, DeletionTime.build(TS, NOW_LDT), 1),
                            cellRecord(v, "-", TS, 0, Cell.INVALID_DELETION_TIME, ""),
                            cellRecord(v, "-", TS, 0, NOW_LDT, ""),
@@ -1075,7 +1075,7 @@ public class InvalidDeletionDifferentialCompactionTest extends DifferentialCompa
             .partition(0, liveRow(cfs, 0), DirectSSTableWriter.row(1, LivenessInfo.EMPTY, INVALID_LDT))
             .partition(1, liveRow(cfs, 0), DirectSSTableWriter.row(1, LivenessInfo.EMPTY, INVALID_LDT))
             .write();
-        String record = CursorReadRecords.rowRecord(clustering(1), LivenessInfo.EMPTY, INVALID_LDT, false);
+        String record = CursorReadRecords.rowRecord(clustering(1), LivenessInfo.EMPTY, INVALID_LDT);
         return List.of(record, record);
     }
 
@@ -1237,7 +1237,7 @@ public class InvalidDeletionDifferentialCompactionTest extends DifferentialCompa
                     break;
                 case ROW_DELETION:
                     rows.add(DirectSSTableWriter.row(1, LivenessInfo.EMPTY, deletion));
-                    record = CursorReadRecords.rowRecord(clustering(1), LivenessInfo.EMPTY, deletion, false);
+                    record = CursorReadRecords.rowRecord(clustering(1), LivenessInfo.EMPTY, deletion);
                     break;
                 case CELL_TOMBSTONE:
                     rows.add(DirectSSTableWriter.row(1, LivenessInfo.create(TS), DeletionTime.LIVE, tombstone(v, TS, ldt)));
@@ -1490,6 +1490,6 @@ public class InvalidDeletionDifferentialCompactionTest extends DifferentialCompa
 
     private static String rowRecord(int ck, long timestamp)
     {
-        return CursorReadRecords.rowRecord(clustering(ck), LivenessInfo.create(timestamp), DeletionTime.LIVE, false);
+        return CursorReadRecords.rowRecord(clustering(ck), LivenessInfo.create(timestamp), DeletionTime.LIVE);
     }
 }

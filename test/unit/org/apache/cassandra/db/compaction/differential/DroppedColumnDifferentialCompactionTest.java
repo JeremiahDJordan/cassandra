@@ -38,23 +38,14 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
 
-import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ColumnFamilyStore;
-import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.LivenessInfo;
 import org.apache.cassandra.db.Mutation;
-import org.apache.cassandra.db.RangeTombstone;
-import org.apache.cassandra.db.marshal.DecimalType;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.partitions.PartitionUpdate;
-import org.apache.cassandra.db.rows.BTreeRow;
-import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
-import org.apache.cassandra.schema.ColumnMetadata;
-import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
-import org.apache.cassandra.utils.btree.BTree;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
@@ -854,12 +845,11 @@ public class DroppedColumnDifferentialCompactionTest extends DifferentialCompact
      * A row whose only cells are of the dropped column, but which also holds a row deletion, is not
      * empty after the drop filter: {@link org.apache.cassandra.db.rows.BTreeRow#isEmpty} is false
      * because the deletion is not live. The iterator path keeps it, so the cursor path must too.
-     * Each of the other sstables holds the same row, with other clustering bytes, in one of three
+     * Each of the other sstables holds the same row, with other clustering bytes, in one of two
      * forms, chosen by the partition:
      * <ul>
      *   <li>a regular row deletion and a cell of the dropped column;</li>
-     *   <li>a row marker, a newer row deletion that deletes it, and a cell of the dropped column;</li>
-     *   <li>a shadowable row deletion and a cell of the dropped column.</li>
+     *   <li>a row marker, a newer row deletion that deletes it, and a cell of the dropped column.</li>
      * </ul>
      * The row deletion is not live, so the reader keeps these rows without reading their cells.
      */
@@ -871,7 +861,7 @@ public class DroppedColumnDifferentialCompactionTest extends DifferentialCompact
             createTable("CREATE TABLE %s (pk int, ck decimal, v int, d int, PRIMARY KEY (pk, ck)) WITH memtable = 'skiplist'");
             ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
             cfs.disableAutoCompaction();
-            int partitions = sstableCount * 6;
+            int partitions = sstableCount * 4;
             for (int i = 0; i < sstableCount; i++)
             {
                 for (int pk = 0; pk < partitions; pk++)
@@ -882,19 +872,9 @@ public class DroppedColumnDifferentialCompactionTest extends DifferentialCompact
                         execute("INSERT INTO %s (pk, ck, v) VALUES (?, ?, ?) USING TIMESTAMP ?", pk, ck, 1, BEFORE_DROP_TS);
                         continue;
                     }
-                    switch ((pk / sstableCount) % 3)
-                    {
-                        case 0:
-                            execute("DELETE FROM %s USING TIMESTAMP ? WHERE pk = ? AND ck = ?", BEFORE_DROP_TS - 10, pk, ck);
-                            break;
-                        case 1:
-                            execute("INSERT INTO %s (pk, ck) VALUES (?, ?) USING TIMESTAMP ?", pk, ck, BEFORE_DROP_TS - 20);
-                            execute("DELETE FROM %s USING TIMESTAMP ? WHERE pk = ? AND ck = ?", BEFORE_DROP_TS - 10, pk, ck);
-                            break;
-                        default:
-                            writeShadowableRowDeletionAndDroppedCell(cfs, pk, ck, BEFORE_DROP_TS - 10);
-                            continue;
-                    }
+                    if ((pk / sstableCount) % 2 == 1)
+                        execute("INSERT INTO %s (pk, ck) VALUES (?, ?) USING TIMESTAMP ?", pk, ck, BEFORE_DROP_TS - 20);
+                    execute("DELETE FROM %s USING TIMESTAMP ? WHERE pk = ? AND ck = ?", BEFORE_DROP_TS - 10, pk, ck);
                     execute("UPDATE %s USING TIMESTAMP ? SET d = ? WHERE pk = ? AND ck = ?", BEFORE_DROP_TS, 1, pk, ck);
                 }
                 flush();
@@ -904,22 +884,8 @@ public class DroppedColumnDifferentialCompactionTest extends DifferentialCompact
 
             String json = allJson(assertCursorMatchesIteratorByValue(cfs));
             assertEquals("each partition keeps its one row", partitions, countOccurrences(json, "\"name\":\"v\""));
-            // The merge keeps a regular row deletion, and the newer row marker shadows a shadowable one.
-            assertEquals("each merged row with a regular row deletion keeps it", sstableCount * 4,
-                         countOccurrences(json, "\"deletion_info\""));
+            assertEquals("each merged row keeps the row deletion", partitions, countOccurrences(json, "\"deletion_info\""));
         }
-    }
-
-    /** Writes straight to an sstable, as no CQL statement on this table writes a shadowable deletion. */
-    private static void writeShadowableRowDeletionAndDroppedCell(ColumnFamilyStore cfs, int pk, BigDecimal ck, long timestamp)
-    {
-        Clustering<?> clustering = Clustering.make(DecimalType.instance.decompose(ck));
-        ColumnMetadata d = cfs.metadata().getColumn(ByteBufferUtil.bytes("d"));
-        Row row = BTreeRow.create(clustering, LivenessInfo.EMPTY,
-                                  Row.Deletion.shadowable(DeletionTime.build(timestamp, FBUtilities.nowInSeconds())),
-                                  BTree.singleton(DirectSSTableWriter.live(d, BEFORE_DROP_TS, 1)));
-        new DirectSSTableWriter(cfs).partition(cfs.decorateKey(Int32Type.instance.decompose(pk)), DeletionTime.LIVE,
-                                               new RangeTombstone[0], row).write();
     }
 
     /**

@@ -274,11 +274,6 @@ public class SkipEmptyDataCursor implements SSTableCursor
         return wrapped.rowLevelDeletion();
     }
 
-    public boolean rowLevelDeletionIsShadowable()
-    {
-        return wrapped.rowLevelDeletionIsShadowable();
-    }
-
     public DeletionTime activeRangeDeletion()
     {
         return wrapped.activeRangeDeletion();

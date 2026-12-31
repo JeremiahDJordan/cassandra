@@ -54,7 +54,7 @@ import org.apache.cassandra.utils.btree.BTree;
  * Writes rows straight to an sstable, with no memtable and no CQL.  This writes values that CQL cannot:
  * a complex deletion at {@code Long.MIN_VALUE}, which {@link Row.Builder} drops, and local deletion times
  * that do not come from the server clock, on partition deletions, range tombstones, rows, complex columns
- * and cells.  It also keeps a shadowable row deletion, which a trie memtable stores as a regular one.
+ * and cells.
  * <p>
  * The tables have {@code int} partition and clustering keys, and {@code map<int, int>} collections.
  */

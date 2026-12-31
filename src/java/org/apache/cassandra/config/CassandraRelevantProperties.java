@@ -820,6 +820,8 @@ public enum CassandraRelevantProperties
      * Whether to enable the use of {@link EndpointGroupingRangeCommandIterator}
      */
     RANGE_READ_ENDPOINT_GROUPING_ENABLED("cassandra.range_read_endpoint_grouping_enabled", "true"),
+    /** Execute the local replica's grouped ranges on the read stage without sending them through messaging. */
+    RANGE_READ_LOCAL_GROUPING_ENABLED("cassandra.range_read_local_grouping_enabled", "false"),
     READS_THRESHOLDS_COORDINATOR_DEFENSIVE_CHECKS_ENABLED("cassandra.reads.thresholds.coordinator.defensive_checks_enabled"),
     /**
      * For reads that use prefetching (sequential ones), how much data is prefetced in kilobytes. If the value set is <= 0, then
@@ -1077,6 +1079,13 @@ public enum CassandraRelevantProperties
     SAI_READ_APACHE_FORMAT("cassandra.sai.read_apache_format", "true"),
 
     SAI_REDUCE_TOPK_ACROSS_SSTABLES("cassandra.sai.reduce_topk_across_sstables", "true"),
+
+    /**
+     * Whether an ORDER BY query planned as an ordered scan of the ordering index falls back to filter-then-sort when it
+     * reads many more rows than planned. The planner then also chooses the ordered scan for more queries with several
+     * indexed conditions. ANN and BM25 ordering never fall back.
+     */
+    SAI_SORT_THEN_FILTER_FALLBACK("cassandra.sai.sort_then_filter_fallback", "true"),
 
     /**
      * Whether to enable SAI table state metrics such as disk usage, queryable index count, and index build progress.

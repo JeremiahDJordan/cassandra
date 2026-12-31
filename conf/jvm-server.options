@@ -172,6 +172,9 @@
 # directory behind "cassandra.logdir" property, into "async-profiler" sub-directory
 #-Dcassandra.logdir.async_profiler=/tmp/cassandra-profiling
 
+# Read the coordinator's own part of a grouped SAI range read without sending a message to the same node.
+-Dcassandra.range_read_local_grouping_enabled=true
+
 ### Debug options
 
 # uncomment to enable flight recorder

@@ -297,6 +297,10 @@ cluster that mixes it with this version. All but the last affect which schemas a
 
 New features
 ------------
+    - With -Dcassandra.range_read_local_grouping_enabled=true, the local replica's part of a grouped SAI range
+      read runs on the read stage without a message to the same node. The jvm-server.options of new installations
+      sets this. Without the option it is off, so add it there when upgrading with an existing file. Requests to
+      other replicas and top-k searches are unchanged.
     - Compaction threads run at a lower priority than the threads serving requests again, as they did before Apache
       Cassandra 4.1, so that requests take precedence when the CPUs are busy. This covers compactions, repair
       validations, materialized view builds, cache cleanups and secondary index builds. The new cassandra.yaml setting
@@ -2081,6 +2085,20 @@ Upgrading
       last row can be returned; BM25 on indexes before version ED averages document lengths over different documents. By
       default the cap is an eighth of the heap at 1 KiB per key divided by concurrent_reads (32768 keys for 8 GiB and 32
       reads); 0 or a negative value turns the switch off.
+    - An SAI ORDER BY query planned as an ordered scan of the ordering index, post-filtered by the WHERE clause, falls
+      back to filter-then-sort on a replica if the matching rows sort late. It does so once it has read the rows of at
+      least 1024 keys, 8 times as many as planned, and as many as cost the same as the filter-then-sort. The query is
+      then counted as filter-then-sort in the metrics, and other rows with the same ordering value as the last row can
+      be returned. As with any filter-then-sort, rows with an empty value in a restricted column of a non-literal type
+      aren't found through its index, which doesn't hold them. There is no fallback for ANN and BM25 ordering, with
+      hybrid_sort_order: sort_then_filter, with an index hint that includes the ordering index, if the
+      filter-then-sort is expected to exceed cassandra.sai.max_filter_then_sort_keys, or for indexes whose keys can
+      stand for whole partitions: indexes on static columns, and those on partition key columns of a table that has or
+      had static columns. Set the new system property cassandra.sai.sort_then_filter_fallback to false to turn this
+      off.
+      Unless the property is false, a query over several partitions with several indexed conditions can also be
+      planned as an ordered scan where it was planned as filter-then-sort, if the planner expects the ordered scan to
+      cost less.
     - SAI indexes hold the zero-byte values of DESC clustering columns of string and boolean types, and of the frozen
       types that accept a zero-byte value, such as tuples, which they skipped. The =, != and NOT IN restrictions find
       them, and for strings and booleans the ranges too. The SSTable indexes written before don't hold them: rebuild
@@ -2107,11 +2125,6 @@ Upgrading
       the bound that the table doesn't set, with a warning. It also starts if such a table has a tab or
       line break next to 'every' in scaling_parameters. Before, it didn't start. The adaptive controller still ignores
       the time buckets of scaling_parameters, and logs a warning.
-    - Compaction no longer loses values of materialized views that Cassandra 3.0 before 3.0.15, Cassandra 3.11.0, DSE
-      5.0 before 5.0.10 or DSE 5.1 before 5.1.3 wrote. Earlier releases with compaction by cursors, which HCD 1.1 and
-      1.2 use by default, could drop values of such views that the base table still has. Compaction can't restore
-      them, so drop and create a view again if one of these releases compacted it and it lacks values. Views with a
-      regular column of the base table in their primary key are not affected.
     - Storage-attached indexes (SAI) on DESC clustering columns of type inet, varint or decimal index their values in
       ascending order, as Apache Cassandra 5.0 does (CASSANDRA-20100). Before, range queries on inet and varint ones
       missed rows and flushing them failed. Flushing a decimal one wrote wrong terms, or failed when the encoded term of

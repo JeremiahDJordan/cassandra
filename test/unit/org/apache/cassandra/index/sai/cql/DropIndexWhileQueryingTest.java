@@ -178,6 +178,30 @@ public class DropIndexWhileQueryingTest extends VectorTester.Versioned
         assertTrue("The query should have released the index", index.isReleased());
     }
 
+    /**
+     * The index is dropped after the ordered scan, which has the rows of 2700 other keys first, used its budget.
+     */
+    @Test
+    public void testDropOrderingIndexBeforeFallback() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, x int, y int)");
+        String filterIndexName = createIndex("CREATE CUSTOM INDEX ON %s(x) USING 'StorageAttachedIndex'");
+        String indexName = createIndex("CREATE CUSTOM INDEX ON %s(y) USING 'StorageAttachedIndex'");
+        for (int i = 0; i < 3000; i++)
+            execute("INSERT INTO %s (pk, x, y) VALUES (?, ?, ?)", i, i, 3000 - i);
+        flush();
+        SSTableIndex filterIndex = getIndexContext(filterIndexName).getView().getIndexes().iterator().next();
+        SSTableIndex index = getIndexContext(indexName).getView().getIndexes().iterator().next();
+
+        injectIndexDrop("drop_index_before_fallback", indexName, "fallBackToFilterThenSort", true);
+        String query = "SELECT pk FROM %s WHERE x < 300 ORDER BY y LIMIT 2";
+        assertThatThrownBy(() -> executeInternal(query)).hasMessage(TopKProcessor.INDEX_MAY_HAVE_BEEN_DROPPED);
+        assertTrue("The query should have released the index", index.isReleased());
+
+        dropIndex("DROP INDEX %s." + filterIndexName);
+        assertTrue("The query should have released the index", filterIndex.isReleased());
+    }
+
     private static void injectIndexDrop(String injectionName, String indexName, String methodName, boolean atEntry) throws Throwable
     {
         injectIndexDrop(injectionName, indexName, QueryController.class, methodName, atEntry);

@@ -378,11 +378,6 @@ public class UnfilteredRowIteratorsMergeTest
                 return rowLevelDeletion;
             }
 
-            public boolean rowLevelDeletionIsShadowable()
-            {
-                return ((Row) current).deletion().isShadowable();
-            }
-
             public DeletionTime activeRangeDeletion()
             {
                 return activeRangeDeletion;

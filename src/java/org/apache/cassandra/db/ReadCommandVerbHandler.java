@@ -85,6 +85,25 @@ public class ReadCommandVerbHandler implements IVerbHandler<ReadCommand>
         return response;
     }
 
+    public static void checkReadiness(TableMetadata metadata)
+    {
+        if (metadata.isVirtual())
+        {
+            if (StorageService.instance.isBootstrapMode())
+            {
+                throw new RuntimeException("Cannot service reads while bootstrapping!");
+            }
+        }
+        else
+        {
+            ColumnFamilyStore cfs = Keyspace.openAndGetStore(metadata);
+            if (!cfs.isReadyToServeData())
+            {
+                throw new RuntimeException("Cannot service reads while bootstrapping!");
+            }
+        }
+    }
+
     public void doVerb(Message<ReadCommand> message)
     {
         if (message.epoch().isAfter(Epoch.EMPTY))
@@ -95,22 +114,7 @@ public class ReadCommandVerbHandler implements IVerbHandler<ReadCommand>
             metadata = checkTokenOwnership(metadata, message);
         }
 
-        TableMetadata table = message.payload.metadata();
-        if (table.isVirtual())
-        {
-            if (StorageService.instance.isBootstrapMode())
-            {
-                throw new RuntimeException("Cannot service reads while bootstrapping!");
-            }
-        }
-        else
-        {
-            ColumnFamilyStore cfs = Keyspace.openAndGetStore(table);
-            if (!cfs.isReadyToServeData())
-            {
-                throw new RuntimeException("Cannot service reads while bootstrapping!");
-            }
-        }
+        checkReadiness(message.payload.metadata());
 
         MessageParams.reset();
 

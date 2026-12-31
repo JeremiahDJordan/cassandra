@@ -23,7 +23,6 @@ import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.LivenessInfo;
 import org.apache.cassandra.db.rows.Cell;
-import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.schema.ColumnMetadata;
 
 /**
@@ -110,12 +109,6 @@ public interface SSTableCursor extends AutoCloseable
     DeletionTime rowLevelDeletion();
 
     /**
-     * Whether the row level deletion is shadowable (see {@link Row.Deletion}). Only valid within a row that has a
-     * row level deletion.
-     */
-    boolean rowLevelDeletionIsShadowable();
-
-    /**
      * Currently open range deletion. This tracks the last set range deletion, LIVE if none has been seen.
      * If positioned on a range tombstone marker, this will report the _previous_ deletion.
      */
@@ -192,11 +185,6 @@ public interface SSTableCursor extends AutoCloseable
             public DeletionTime rowLevelDeletion()
             {
                 return null;
-            }
-
-            public boolean rowLevelDeletionIsShadowable()
-            {
-                return false;
             }
 
             public DeletionTime activeRangeDeletion()

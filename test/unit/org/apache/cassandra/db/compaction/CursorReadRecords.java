@@ -63,7 +63,7 @@ import static org.junit.Assert.fail;
  * <pre>
  *   P key=&lt;hex&gt; del=&lt;ts&gt;,&lt;ldt&gt;                                     a partition
  *   SR live=&lt;ts&gt;,&lt;ttl&gt;,&lt;ldt&gt; del=&lt;ts&gt;,&lt;ldt&gt;                            a static row that is not empty
- *   R ck=&lt;hex:...&gt; live=&lt;ts&gt;,&lt;ttl&gt;,&lt;ldt&gt; del=&lt;ts&gt;,&lt;ldt&gt;[ shadowable]     a row
+ *   R ck=&lt;hex:...&gt; live=&lt;ts&gt;,&lt;ttl&gt;,&lt;ldt&gt; del=&lt;ts&gt;,&lt;ldt&gt;     a row
  *   TM &lt;kind&gt; ck=&lt;hex:...&gt; del=&lt;ts&gt;,&lt;ldt&gt;[ open=&lt;ts&gt;,&lt;ldt&gt;]          a range tombstone marker
  *   CPLX &lt;col&gt; del=&lt;ts&gt;,&lt;ldt&gt; n=&lt;count&gt;                                the header of a complex column
  *   CELL &lt;col&gt; path=&lt;hex|-&gt; live=&lt;ts&gt;,&lt;ttl&gt;,&lt;ldt&gt; v=&lt;hex&gt;             one cell
@@ -350,7 +350,7 @@ public final class CursorReadRecords
         if (skipEmpty && cells.isEmpty() && row.primaryKeyLivenessInfo().isEmpty() && row.deletion().isLive())
             return;
         out.add(row.isStatic() ? staticRowRecord(row.primaryKeyLivenessInfo(), row.deletion().time())
-                               : rowRecord(row.clustering(), row.primaryKeyLivenessInfo(), row.deletion().time(), row.deletion().isShadowable()));
+                               : rowRecord(row.clustering(), row.primaryKeyLivenessInfo(), row.deletion().time()));
         out.addAll(cells);
     }
 
@@ -403,11 +403,11 @@ public final class CursorReadRecords
         return "P key=" + ByteBufferUtil.bytesToHex(key) + " del=" + deletion(deletion);
     }
 
-    public static String rowRecord(ClusteringPrefix<?> clustering, LivenessInfo liveness, DeletionTime deletion, boolean shadowable)
+    public static String rowRecord(ClusteringPrefix<?> clustering, LivenessInfo liveness, DeletionTime deletion)
     {
         return "R ck=" + clustering(clustering) +
                " live=" + liveness.timestamp() + ',' + liveness.ttl() + ',' + liveness.localExpirationTime() +
-               " del=" + deletion(deletion) + (shadowable ? " shadowable" : "");
+               " del=" + deletion(deletion);
     }
 
     public static String staticRowRecord(LivenessInfo liveness, DeletionTime deletion)
