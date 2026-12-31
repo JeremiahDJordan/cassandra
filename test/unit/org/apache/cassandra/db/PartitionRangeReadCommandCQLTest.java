@@ -104,6 +104,12 @@ public class PartitionRangeReadCommandCQLTest extends ReadCommandCQLTester<Parti
         assertToCQLString("SELECT * FROM %s WHERE c < 0 AND v = 1 ALLOW FILTERING", "SELECT * FROM %s WHERE c < 0 AND v = 1 ALLOW FILTERING", "SELECT * FROM %s WHERE c < ? AND v = ? ALLOW FILTERING");
         assertToCQLString("SELECT * FROM %s WHERE c >= 0 AND v = 1 ALLOW FILTERING", "SELECT * FROM %s WHERE c >= 0 AND v = 1 ALLOW FILTERING", "SELECT * FROM %s WHERE c >= ? AND v = ? ALLOW FILTERING");
         assertToCQLString("SELECT * FROM %s WHERE c <= 0 AND v = 1 ALLOW FILTERING", "SELECT * FROM %s WHERE c <= 0 AND v = 1 ALLOW FILTERING", "SELECT * FROM %s WHERE c <= ? AND v = ? ALLOW FILTERING");
+        assertToCQLString("SELECT * FROM %s WHERE v = 0 OR v = 1 ALLOW FILTERING",
+                          "SELECT * FROM %s WHERE (v = 0 OR v = 1) ALLOW FILTERING",
+                          "SELECT * FROM %s WHERE (v = ? OR v = ?) ALLOW FILTERING");
+        assertToCQLString("SELECT * FROM %s WHERE c > 0 AND (c = 5 OR c = 7) ALLOW FILTERING",
+                          "SELECT * FROM %s WHERE c > 0 AND (c = 5 OR c = 7) ALLOW FILTERING",
+                          "SELECT * FROM %s WHERE c > ? AND (c = ? OR c = ?) ALLOW FILTERING");
 
         // test with token restrictions
         IPartitioner partitioner = DatabaseDescriptor.getPartitioner();
@@ -135,6 +141,21 @@ public class PartitionRangeReadCommandCQLTest extends ReadCommandCQLTester<Parti
         createTable("CREATE TABLE %s (k int, c int, n int, PRIMARY KEY (k, c))");
         createIndex("CREATE CUSTOM INDEX ON %s(n) USING 'StorageAttachedIndex'");
         createIndex("CREATE CUSTOM INDEX ON %s(c) USING 'StorageAttachedIndex'");
+        assertToCQLString("SELECT * FROM %s WHERE c > 0 AND (c > 0 OR c = 5)",
+                          "SELECT * FROM %s WHERE c > 0 AND (c > 0 OR c = 5) ALLOW FILTERING",
+                          "SELECT * FROM %s WHERE c > ? AND (c > ? OR c = ?) ALLOW FILTERING");
+        assertToCQLString("SELECT * FROM %s WHERE c >= 5 AND c != 5",
+                          "SELECT * FROM %s WHERE c > 5 ALLOW FILTERING",
+                          "SELECT * FROM %s WHERE c > ? ALLOW FILTERING");
+        assertToCQLString("SELECT * FROM %s WHERE c > 5 AND c < 9 AND c NOT IN (5, 9, 12)",
+                          "SELECT * FROM %s WHERE c > 5 AND c < 9 ALLOW FILTERING",
+                          "SELECT * FROM %s WHERE c > ? AND c < ? ALLOW FILTERING");
+        assertToCQLString("SELECT * FROM %s WHERE c >= 5 AND c <= 5 AND c != 7",
+                          "SELECT * FROM %s WHERE c = 5 ALLOW FILTERING",
+                          "SELECT * FROM %s WHERE c = ? ALLOW FILTERING");
+        assertToCQLString("SELECT * FROM %s WHERE c >= 5 AND c <= 5",
+                          "SELECT * FROM %s WHERE c = 5 ALLOW FILTERING",
+                          "SELECT * FROM %s WHERE c = ? ALLOW FILTERING");
         assertToCQLString("SELECT * FROM %s ORDER BY n LIMIT 10",
                           "SELECT * FROM %s ORDER BY n ASC LIMIT 10 ALLOW FILTERING",
                           "SELECT * FROM %s ORDER BY n ASC LIMIT 10 ALLOW FILTERING");
