@@ -269,7 +269,7 @@ final class JsonFilteredKeys implements FilteredKeys
 
         if (rows.length < isRetained.length)
             rows = new int[isRetained.length];
-        RowsOfKeys found = RowsOfKeys.find(view, keys, segment -> true, key -> !isRetained[key], this, work);
+        RowsOfKeys found = RowsOfKeys.find(view, keys, segment -> true, key -> !isRetained[key], false, this, work);
         int[] positions = new int[isRetained.length];
         int pair = 0;
         for (int i = 0; i < view.segments().size(); i++)
