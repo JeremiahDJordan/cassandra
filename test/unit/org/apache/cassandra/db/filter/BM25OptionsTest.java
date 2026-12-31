@@ -101,7 +101,6 @@ public class BM25OptionsTest extends SAITester
         assertThat(mostMsm.type()).isEqualTo(BM25Options.Type.MOST_FIELDS);
         assertThat(mostMsm.minimum()).isEqualTo(2);
 
-        // tie_breaker allowed on best_fields_per_word, best_fields, cross_fields; refused on most_fields
         for (String t : new String[]{ "best_fields_per_word", "best_fields", "cross_fields" })
         {
             BM25Options opts = BM25Options.fromMap(Map.of("type", t, "tie_breaker", "0.3"));
@@ -117,12 +116,16 @@ public class BM25OptionsTest extends SAITester
         BM25Options one = BM25Options.fromMap(Map.of("tie_breaker", "1.0"));
         assertThat(one.tieBreaker()).isEqualTo(1.0f);
 
-        assertThatThrownBy(() -> BM25Options.fromMap(Map.of("type", "most_fields", "tie_breaker", "0.3")))
+        // most_fields with a tie_breaker is best_fields with it
+        for (String tieBreaker : new String[]{ "0.0", "0.3", "1.0" })
+        {
+            BM25Options most = BM25Options.fromMap(Map.of("type", "most_fields", "tie_breaker", tieBreaker));
+            assertThat(most).isEqualTo(BM25Options.fromMap(Map.of("type", "best_fields", "tie_breaker", tieBreaker)));
+            assertThat(most.toCQLString()).contains("'type': 'best_fields'");
+        }
+        assertThatThrownBy(() -> BM25Options.fromMap(Map.of("type", "most_fields", "tie_breaker", "1.1")))
             .isInstanceOf(InvalidRequestException.class)
-            .hasMessageContaining("Cannot combine tie_breaker with type most_fields");
-        assertThatThrownBy(() -> BM25Options.fromMap(Map.of("type", "most_fields", "tie_breaker", "0.0")))
-            .isInstanceOf(InvalidRequestException.class)
-            .hasMessageContaining("Cannot combine tie_breaker with type most_fields");
+            .hasMessageContaining("tie_breaker must be a number between 0.0 and 1.0");
         for (String badTb : new String[]{ "-0.1", "1.1", "NaN", "Infinity", "-Infinity", "0.5f", "0.5d", "", "abc",
                                           " 0.5", "0.5 ", "+0.5", "0x1p-1", "0X1P-1" })
         {

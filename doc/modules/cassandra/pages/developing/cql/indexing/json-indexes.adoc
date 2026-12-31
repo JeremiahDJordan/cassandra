@@ -538,8 +538,8 @@ Pass `WITH bm25_options` to control how a ranked search matches and scores words
 
 | `tie_breaker`
 | `0.0` to `1.0`
-| `0.0`
-| Share of non-best path scores added beside the best path. Refused with `most_fields`.
+| `0.0`, or `1.0` with `most_fields`
+| Share of non-best path scores added beside the best path. With `most_fields`, another value than `1.0` makes it `best_fields` with that share.
 
 | `fuzziness`
 | `AUTO`, `0`, `1`, `2`

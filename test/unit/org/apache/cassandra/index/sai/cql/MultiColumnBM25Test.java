@@ -1457,8 +1457,6 @@ public class MultiColumnBM25Test extends SAITester
                              "SELECT pk FROM %s ORDER BY (title, body) BM25 OF 'hello' DESC LIMIT 5");
         assertInvalidMessage("bm25_options type must be best_fields_per_word, best_fields, most_fields, or cross_fields",
                              "SELECT pk FROM %s ORDER BY (title, body) BM25 OF 'hello' LIMIT 5 WITH bm25_options = {'type': 'phrase'}");
-        assertInvalidMessage("Cannot combine tie_breaker with type most_fields",
-                             "SELECT pk FROM %s ORDER BY (title, body) BM25 OF 'hello' LIMIT 5 WITH bm25_options = {'type': 'most_fields', 'tie_breaker': '0.3'}");
         assertInvalidMessage("bm25_options type is only supported for multi-column BM25 ordering",
                              "SELECT pk FROM %s ORDER BY title BM25 OF 'hello' LIMIT 5 WITH bm25_options = {'type': 'cross_fields'}");
         assertInvalidMessage("bm25_options tie_breaker is only supported for multi-column BM25 ordering",
@@ -3029,6 +3027,37 @@ public class MultiColumnBM25Test extends SAITester
     }
 
     @Test
+    public void testTieBreakerWithMostFields() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text) WITH allow_multi_column_bm25 = true");
+        createTitleAndBodyIndexes();
+        execute("INSERT INTO %s (k, title, body) VALUES (1, 'red', 'filler one two')");
+        execute("INSERT INTO %s (k, title, body) VALUES (2, 'red filler', 'red one two')");
+        execute("INSERT INTO %s (k, title, body) VALUES (3, 'filler', 'red red')");
+        String query = "SELECT k, score() FROM %s ORDER BY (title, body) BM25 OF 'red' LIMIT 10 WITH bm25_options = ";
+        beforeAndAfterFlush(() -> {
+            for (String share : new String[]{ "0", "0.4", "1" })
+            {
+                assertRows(execute(query + "{'type': 'most_fields', 'tie_breaker': '" + share + "'}"),
+                           getRows(execute(query + "{'type': 'best_fields', 'tie_breaker': '" + share + "'}")));
+            }
+            assertRows(execute(query + "{'type': 'most_fields', 'tie_breaker': '0'}"), getRows(execute(query + "{'type': 'best_fields'}")));
+            assertRows(execute(query + "{'type': 'most_fields', 'tie_breaker': '1'}"), getRows(execute(query + "{'type': 'most_fields'}")));
+        });
+
+        // The scores of the two rows differ by less than they are rounded to.
+        createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text) WITH allow_multi_column_bm25 = true");
+        createTitleAndBodyIndexes();
+        execute("INSERT INTO %s (k, title, body) VALUES (1, 'red', 'blue')");
+        execute("INSERT INTO %s (k, title, body) VALUES (2, 'blue', 'red')");
+        String close = "SELECT k FROM %s ORDER BY (title ^ 0.01, body ^ 0.01000001) BM25 OF 'red' LIMIT 10 WITH bm25_options = ";
+        beforeAndAfterFlush(() -> {
+            assertRows(execute(close + "{'type': 'most_fields'}"), row(1), row(2));
+            assertRows(execute(close + "{'type': 'most_fields', 'tie_breaker': '1'}"), row(1), row(2));
+        });
+    }
+
+    @Test
     public void testRepeatedWordsCountEachTime() throws Throwable
     {
         createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text) WITH allow_multi_column_bm25 = true");
@@ -3456,7 +3485,7 @@ public class MultiColumnBM25Test extends SAITester
         assertRows(execute(single + "{'operator': 'OR', 'fuzziness': '1', 'max_expansions': '200'}", distinctWords(40)), row(1));
         assertInvalidMessage(tooManyTerms, single + "{'operator': 'OR', 'fuzziness': '1', 'max_expansions': '200'}", distinctWords(41));
         assertInvalidMessage(tooManyTerms, single + "{'operator': 'OR', 'fuzziness': '1', 'prefix': 'true', 'max_expansions': '1000'}", distinctWords(37));
-        for (String type : new String[]{ "best_fields_per_word", "best_fields" })
+        for (String type : new String[]{ "best_fields_per_word", "best_fields", "most_fields" })
         {
             String options = "{'operator': 'OR', 'type': '" + type + "', 'fuzziness': '1', 'max_expansions': '200'}";
             assertRows(execute(multi + options, distinctWords(20)), row(1));

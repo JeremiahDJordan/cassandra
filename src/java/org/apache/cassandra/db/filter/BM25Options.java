@@ -159,9 +159,10 @@ public final class BM25Options
         float tieBreaker = 0.0f;
         if (explicitTieBreaker)
         {
-            if (type == Type.MOST_FIELDS)
-                throw new InvalidRequestException("Cannot combine tie_breaker with type most_fields");
             tieBreaker = parseTieBreaker(tieBreakerValue);
+            // The tie_breaker takes the place of the 1 by which most_fields counts the other columns, as in OpenSearch.
+            if (type == Type.MOST_FIELDS)
+                type = Type.BEST_FIELDS;
         }
 
         String operator = options.get(OPERATOR);

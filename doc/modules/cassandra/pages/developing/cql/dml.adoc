@@ -365,8 +365,8 @@ column independently and sums the BM25 scores of all matching columns). Column w
 `CREATE TABLE` or `ALTER TABLE`. `type` is refused on single-column BM25 queries, and `FACET BY` is refused on
 multi-column BM25 queries. Multi-column BM25 requires messaging version `DS_24` across contacted nodes.
 * `tie_breaker`: for multi-column BM25 queries, a float in `[0.0, 1.0]` (default `0.0`) that adds that share of the
-other matching columns' scores alongside the best column. Allowed with `best_fields_per_word`, `cross_fields`, and
-`best_fields`, and refused with `most_fields` or on single-column BM25 queries.
+other matching columns' scores alongside the best column. With `most_fields` it takes the place of the `1.0` by which
+the other columns count, so the query is the same as with `best_fields`. Refused on single-column BM25 queries.
 * `fuzziness`: for single-column and multi-column BM25 queries on SAI format `JA` indexes, allows Damerau-Levenshtein
 edit matching on analyzed query words (`0`, `1`, `2`, or `AUTO`, which allows 0 edits for 1-2 code points, 1 edit for
 3-5, and 2 edits for 6 or more). A word of more than 64 code points only matches exactly. Requires
@@ -379,8 +379,8 @@ and messaging version `DS_24` across contacted nodes.
 * `max_expansions`: maximum number of expanded index terms per pattern word (`1` to `200` for fuzzy-only queries, `1` to
 `1000` when `prefix` is `'true'`; defaults are `50` for fuzzy and `200` for prefix). When `prefix` is `'true'`, the
 fuzzy words before the last one still have at most `200`. The expansions of all words, times the columns that are
-searched for them, can't be more than `8000`, and count twice if a `tie_breaker` or `most_fields` makes a search read
-them twice. A query that sets a larger `max_expansions` is refused, and the defaults are lowered to fit. Requires
+searched for them, can't be more than `8000`, and count twice if a `tie_breaker` makes a search with `best_fields_per_word` or
+`cross_fields` read them twice. A query that sets a larger `max_expansions` is refused, and the defaults are lowered to fit. Requires
 `fuzziness` or `prefix`. `FACET BY` is refused with `fuzziness` or `prefix`.
 
 A query on several columns, for any or some of the words, or with `fuzziness` or `prefix`, can have at most `512` words. Each replica chooses the

@@ -26,7 +26,6 @@ import java.util.List;
 import javax.annotation.Nullable;
 import javax.annotation.concurrent.NotThreadSafe;
 
-import org.apache.cassandra.db.filter.BM25Options;
 import org.apache.cassandra.index.json.text.RankedText;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.QueryContext;
@@ -473,7 +472,7 @@ public final class V10MultiColumnBm25Scorer
         // Per-field scoring modes apply tie_breaker to the scores of whole fields instead.
         boolean hasShare = !prepared.isPerFieldMode() && prepared.hasShare();
         boolean hasBest = !hasShare || prepared.hasBestPart();
-        boolean usePart27 = hasShare || prepared.type() == BM25Options.Type.MOST_FIELDS;
+        boolean usePart27 = prepared.hasShare();
         float tieBreaker = hasShare ? prepared.tieBreaker() : 0.0f;
         List<WordGroup> words = new ArrayList<>(wordPostings.length);
         for (int w = 0; w < wordPostings.length; w++)
@@ -1232,7 +1231,7 @@ public final class V10MultiColumnBm25Scorer
     private static final class PerFieldMultiColumnIterator extends BatchIterator
     {
         private final FieldGroup[] allFields;
-        private final boolean isBestFieldsZeroTieBreaker;
+        private final boolean countsBestFieldOnly;
 
         // Reusable per-row scratch arrays
         private final double[] rowFieldScores;
@@ -1268,7 +1267,7 @@ public final class V10MultiColumnBm25Scorer
                   rowExclusion,
                   stats);
             this.allFields = allFields;
-            this.isBestFieldsZeroTieBreaker = prepared.type() == BM25Options.Type.BEST_FIELDS && !prepared.hasShare();
+            this.countsBestFieldOnly = !prepared.hasShare();
             this.rowFieldScores = new double[contexts.size()];
             this.scratchCombineUppers = new double[contexts.size()];
         }
@@ -1521,7 +1520,7 @@ public final class V10MultiColumnBm25Scorer
                     continue;
 
                 boolean dead = false;
-                if (localFirstEss > 0 && !isBestFieldsZeroTieBreaker)
+                if (localFirstEss > 0 && !countsBestFieldOnly)
                 {
                     for (int i = localFirstEss - 1; i >= 0; i--)
                     {

@@ -1206,7 +1206,7 @@ public class MultiColumnBM25FuzzTest extends SAITester
                 if (frequency == null)
                     continue;
                 found += word.getValue();
-                float part = isMostFields ? RankedText.partWithShare(weight, frequency, lengthFactor) : RankedText.part(weight, frequency, lengthFactor);
+                float part = isMostFields || tieBreaker > 0.0f ? RankedText.partWithShare(weight, frequency, lengthFactor) : RankedText.part(weight, frequency, lengthFactor);
                 ofColumn += (double) part * word.getValue();
             }
             if (found >= minimumShouldMatch)

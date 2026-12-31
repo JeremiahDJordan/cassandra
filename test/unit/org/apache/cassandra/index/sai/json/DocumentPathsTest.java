@@ -272,6 +272,8 @@ public class DocumentPathsTest extends JsonCQLTester
             float mostAll = execute("SELECT score() AS s FROM %s ORDER BY (doc.title, doc.body) BM25 OF 'the river' LIMIT 1 WITH bm25_options = {'type': 'most_fields'}").one().getFloat("s");
             assertThat(execute("SELECT id FROM %s ORDER BY (doc.title, doc.body) BM25 OF 'the river' LIMIT 1 WITH bm25_options = {'type': 'best_fields', 'tie_breaker': '0.3'}").one().getString("id")).isEqualTo("both");
             assertThat(bestTied).isGreaterThan(bestOnly).isLessThan(mostAll);
+            // most_fields with tie_breaker is the same as best_fields with it
+            assertThat(execute("SELECT score() AS s FROM %s ORDER BY (doc.title, doc.body) BM25 OF 'the river' LIMIT 1 WITH bm25_options = {'type': 'most_fields', 'tie_breaker': '0.3'}").one().getFloat("s")).isEqualTo(bestTied);
             // title (english) has only one word for "the river", so minimum_should_match 2 disqualifies title and scores only body
             for (String type : List.of("best_fields", "most_fields"))
             {

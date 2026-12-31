@@ -393,14 +393,7 @@ public final class MultiColumnBM25Query
                     countsWords = true;
             }
         }
-        float shareOfOtherPaths;
-        if (contexts.size() <= 1 || options.type() == BM25Options.Type.BEST_FIELDS)
-            shareOfOtherPaths = 0.0f;
-        else if (options.type() == BM25Options.Type.MOST_FIELDS)
-            shareOfOtherPaths = 1.0f;
-        else
-            shareOfOtherPaths = options.tieBreaker();
-        int listsOfTerm = TextQuery.listsOfTerm(countsWords, shareOfOtherPaths, false);
+        int listsOfTerm = TextQuery.listsOfTerm(countsWords, contexts.size() > 1 ? tieBreaker() : 0.0f, isPerFieldMode());
         long ofPatterns = ofFuzzy * TextQuery.defaultExpansions(false) + ofPrefixes * TextQuery.defaultExpansions(true);
         this.shareOfDefaults = TextQuery.shareOfDefaults(listsOfTerm, ofTerms, ofPatterns);
         this.maxLists = listsOfTerm * (ofTerms + ofFuzzy * maxExpansions(WordKind.FUZZY) + ofPrefixes * maxExpansions(WordKind.PREFIX));
@@ -633,14 +626,12 @@ public final class MultiColumnBM25Query
         return placed;
     }
 
-    public BM25Options.Type type()
-    {
-        return options.type();
-    }
-
+    /**
+     * @return which part of the score of a column that isn't the best one counts too
+     */
     public float tieBreaker()
     {
-        return options.tieBreaker();
+        return options.type() == BM25Options.Type.MOST_FIELDS ? 1.0f : options.tieBreaker();
     }
 
     public boolean hasAnyPattern()
@@ -1169,11 +1160,6 @@ public final class MultiColumnBM25Query
             }
         }
 
-        public BM25Options.Type type()
-        {
-            return query.type();
-        }
-
         public float tieBreaker()
         {
             return query.tieBreaker();
@@ -1268,7 +1254,7 @@ public final class MultiColumnBM25Query
 
         public float partForPerField(float weight, int tf, float lengthFactor)
         {
-            return query.type() == BM25Options.Type.MOST_FIELDS
+            return hasShare()
                    ? RankedText.partWithShare(weight, tf, lengthFactor)
                    : RankedText.part(weight, tf, lengthFactor);
         }
@@ -1301,17 +1287,15 @@ public final class MultiColumnBM25Query
          */
         public double combineFieldScores(double[] fieldScores, int count)
         {
+            if (count == 0)
+                return 0.0;
+
             int best = 0;
-            double sum = 0.0;
-            for (int i = 0; i < count; i++)
+            for (int i = 1; i < count; i++)
             {
-                sum += fieldScores[i];
                 if (fieldScores[i] > fieldScores[best])
                     best = i;
             }
-            if (count == 0 || query.type() == BM25Options.Type.MOST_FIELDS)
-                return sum;
-
             double others = 0.0;
             for (int i = 0; i < count; i++)
             {

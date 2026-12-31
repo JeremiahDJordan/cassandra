@@ -795,8 +795,9 @@ New features
       best matching column's score for the whole query), or `'most_fields'` (evaluating each column independently and
       summing the BM25 scores of all matching columns). `'tie_breaker'` is a float in `[0.0, 1.0]` (default `0.0`)
       that adds that fraction of non-best columns' scores in `'best_fields_per_word'`, `'cross_fields'`, and
-      `'best_fields'`, and is refused with `'most_fields'`. `'type'` and `'tie_breaker'` are rejected on single-column
-      BM25 queries, and `FACET BY` is refused on multi-column BM25 queries and on BM25 queries using `'fuzziness'` or
+      `'best_fields'`. With `'most_fields'` it takes the place of the 1 by which the other columns count, so the
+      query is the same as with `'best_fields'`. `'type'` and `'tie_breaker'` are rejected on single-column BM25
+      queries, and `FACET BY` is refused on multi-column BM25 queries and on BM25 queries using `'fuzziness'` or
       `'prefix'`. Single-column and multi-column BM25 queries also accept `'fuzziness'` (`'AUTO'`, `'0'`, `'1'`, or
       `'2'`), `'prefix_length'` (from `0` to `20`, requiring non-zero `'fuzziness'`), `'prefix'` (`'true'` or
       `'false'`, matching the last analyzed query term as a prefix), and `'max_expansions'` (`1` to `200` for
