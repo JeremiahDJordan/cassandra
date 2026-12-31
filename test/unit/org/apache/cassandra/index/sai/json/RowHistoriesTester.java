@@ -253,6 +253,7 @@ public abstract class RowHistoriesTester extends JsonIndexTester
     public void restore()
     {
         DividedRows.minMatches = 4096;
+        DividedRows.lookUps = DividedRows.LookUpsOfOrder.BY_PRICE;
         DividedRows.rowsAtOnce = 1024;
     }
 
@@ -270,6 +271,7 @@ public abstract class RowHistoriesTester extends JsonIndexTester
         {
             // with few matches of a condition among the rows in parts, and with any number
             DividedRows.rowsAtOnce = tables % 2 == 0 ? 1024 : 32;
+            DividedRows.lookUps = DividedRows.LookUpsOfOrder.values()[tables % 3];
             DividedRows.minMatches = tables++ % 3 == 2 ? 64 : 4096;
             check(all.subList(from, Math.min(all.size(), from + ROWS_OF_A_TABLE)), steps, schedule);
         }
