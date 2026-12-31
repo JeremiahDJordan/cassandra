@@ -169,6 +169,8 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
     private final Set<Descriptor> builtInBackground = ConcurrentHashMap.newKeySet();
     /** Whether the documents that were in a memtable before the index have left it. */
     private volatile boolean hasFlushed;
+    /** Whether the first build is still to come or runs, which goes on until no sstable is without a segment. */
+    private volatile boolean isFirstBuildDue = true;
     /** Whether the rows that some search needs are looked for in the background. */
     private final AtomicBoolean isFindingRows = new AtomicBoolean();
     private final AtomicBoolean isFindingSkippedParts = new AtomicBoolean();
@@ -515,10 +517,25 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
         {
             flushDocumentsBeforeIndex();
             hasFlushed = true;
+            isFirstBuildDue = false;
             openAllIfPossible(segments.sstables());
             return;
         }
 
+        try
+        {
+            buildAllMissing();
+        }
+        finally
+        {
+            isFirstBuildDue = false;
+        }
+        // those that came after the last look
+        openAll(segments.sstables(), true);
+    }
+
+    private void buildAllMissing()
+    {
         StorageAttachedIndex.stopCompactionsAndFlush(cfs);
         hasFlushed = true;
 
@@ -550,6 +567,7 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
         if (!buildsMissingSegments() || !StorageAttachedIndex.isCompleteAtStart(cfs, this::openAll) || areMerged() && !areCompared())
             return false;
         hasFlushed = true;
+        isFirstBuildDue = false;
         cfs.indexManager.makeIndexQueryable(index, Index.Status.BUILD_SUCCEEDED);
         return true;
     }
@@ -921,10 +939,11 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
 
     /**
      * Until this is done, queries that need the segment fail on this node. If the build is stopped, the next one of them starts another.
+     * The first build does it itself, unless it is left to others.
      */
     private void buildInBackground(SSTableReader sstable)
     {
-        if (segments.isRefused(sstable) || !builtInBackground.add(sstable.descriptor))
+        if ((isFirstBuildDue && buildsMissingSegments()) || segments.isRefused(sstable) || !builtInBackground.add(sstable.descriptor))
             return;
         logger.info("Building the segment of {} for the JSON index {}, see nodetool compactionstats", sstable.descriptor, name);
         CompactionManager.instance.submitIndexBuild(new JsonIndexBuilder(cfs, this, segments, Collections.singleton(sstable), false, false, () -> countBuilds(Collections.singleton(sstable)))

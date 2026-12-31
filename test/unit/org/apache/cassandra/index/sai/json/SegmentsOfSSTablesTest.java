@@ -59,12 +59,14 @@ import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.IndexStatusManager;
+import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.disk.format.ComponentsBuildId;
 import org.apache.cassandra.index.sai.disk.json.SegmentFiles;
 import org.apache.cassandra.index.sai.disk.json.SegmentHeads;
 import org.apache.cassandra.index.sai.disk.json.SegmentReader;
 import org.apache.cassandra.index.sai.disk.json.SegmentWriter;
 import org.apache.cassandra.inject.ActionBuilder;
+import org.apache.cassandra.inject.Expression;
 import org.apache.cassandra.inject.Injections;
 import org.apache.cassandra.inject.InvokePointBuilder;
 import org.apache.cassandra.io.sstable.Component;
@@ -478,6 +480,36 @@ public class SegmentsOfSSTablesTest extends SegmentsOfSSTablesTester
             dropIndex("DROP INDEX %s." + index);
         }
         assertThat(files()).isEmpty();
+    }
+
+    /**
+     * The first build has ended before its flush, and an operator starts another one.
+     */
+    @Test
+    public void testDamageAfterAFirstBuildThatFailedAndARebuild() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id text PRIMARY KEY, doc text, other text)");
+        disableCompaction();
+        write(0, 1);
+        flush();
+        Injections.inject(Injections.newCustom("no_flush")
+                                    .add(InvokePointBuilder.newInvokePoint().onClass(StorageAttachedIndex.class).onMethod("stopCompactionsAndFlush"))
+                                    .add(ActionBuilder.newActionBuilder().actions().doThrow(IllegalStateException.class, Expression.quote("no flush")))
+                                    .build());
+        try
+        {
+            index = createIndexAsync("CREATE CUSTOM INDEX ON %s (doc) USING '" + JsonIndex.class.getName() + "' WITH OPTIONS = " + indexOptions());
+            waitForAssert(() -> assertThat(getCurrentColumnFamilyStore().indexManager.isIndexBuilding(index)).isFalse());
+        }
+        finally
+        {
+            Injections.deleteAll();
+        }
+        getCurrentColumnFamilyStore().indexManager.rebuildIndexesBlocking(Set.of(index));
+        assertThat(sorted()).isEqualTo(expected());
+        damageBlocks("Keys.db");
+        assertThatThrownBy(this::sorted).isInstanceOf(DriverException.class);
+        assertAnswersInTheEnd("after the build");
     }
 
     @Test

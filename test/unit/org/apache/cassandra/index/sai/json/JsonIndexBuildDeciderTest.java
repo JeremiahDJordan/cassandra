@@ -29,6 +29,7 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -147,6 +148,40 @@ public class JsonIndexBuildDeciderTest extends JsonCQLTester
         }
         waitForIndexQueryable(index);
         assertThat(found(index)).isEqualTo(1);
+    }
+
+    /**
+     * The node is asked to build the index of an sstable before it has flushed the documents from before the index.
+     */
+    @Test
+    public void testSSTableAddedDuringTheFlushOfDocumentsBeforeTheIndex() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id text PRIMARY KEY, doc text)");
+        disableCompaction();
+        execute("INSERT INTO %s (id, doc) VALUES ('a', '{\"n\": 1}')");
+        flush();
+        SSTableReader sstable = Iterables.getOnlyElement(getCurrentColumnFamilyStore().getLiveSSTables());
+        execute("INSERT INTO %s (id, doc) VALUES ('b', '{\"n\": 2}')");
+        Injections.Barrier holdFlush = Injections.newBarrier("hold_flush_" + UUID.randomUUID(), 2, false)
+                                                 .add(InvokePointBuilder.newInvokePoint()
+                                                                        .onClass(JsonIndexGroup.class)
+                                                                        .onMethod("getFlushObserver"))
+                                                 .build();
+        Injections.inject(holdFlush);
+        String index;
+        try
+        {
+            index = createIndexAsync("CREATE CUSTOM INDEX ON %s (doc) USING '" + JsonIndex.class.getName() + "'");
+            waitForAssert(() -> assertThat(holdFlush.getCount()).isEqualTo(1));
+            getCurrentColumnFamilyStore().getTracker().notifyAdded(Set.of(sstable), OperationType.STREAM, false);
+        }
+        finally
+        {
+            holdFlush.countDown();
+            holdFlush.disable();
+        }
+        waitForIndexQueryable(index);
+        waitForAssert(() -> assertThat(found(index)).isEqualTo(2));
     }
 
     /**

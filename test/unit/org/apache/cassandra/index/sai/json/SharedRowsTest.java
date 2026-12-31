@@ -43,7 +43,9 @@ import org.apache.cassandra.db.compaction.CompactionManager;
 import org.apache.cassandra.index.json.search.RowsNotComparedException;
 import org.apache.cassandra.index.json.text.SearchLimit;
 import org.apache.cassandra.index.sai.disk.json.RowKeysReader;
+import org.apache.cassandra.index.IndexNotAvailableException;
 import org.apache.cassandra.inject.ActionBuilder;
+import org.apache.cassandra.inject.Expression;
 import org.apache.cassandra.inject.Injection;
 import org.apache.cassandra.inject.Injections;
 import org.apache.cassandra.inject.InvokePointBuilder;
@@ -116,6 +118,60 @@ public class SharedRowsTest extends JsonIndexTester
     {
         Injection pause = Injections.newPause("slow_comparison_" + UUID.randomUUID(), millis).add(in(SharedRows.class, "compareAll", List.class, SearchLimit.class)).build();
         Injections.inject(pause);
+    }
+
+    private static Injections.Counter countBuilds() throws Throwable
+    {
+        Injections.Counter builds = Injections.newCounter("builds_" + UUID.randomUUID()).add(in(JsonIndexBuilder.class, "build", SSTableReader.class, long.class)).build();
+        Injections.inject(builds);
+        return builds;
+    }
+
+    private static void waitForBuilds()
+    {
+        Util.spinAssertEquals(0, () -> CompactionManager.instance.getPendingTasks() + CompactionManager.instance.active.getTableOperations().size(), 60);
+    }
+
+    /**
+     * The comparison of the segments asks for those that are missing, while the first build goes on.
+     */
+    @Test
+    public void testFirstBuildReadsEachSSTableOnce() throws Throwable
+    {
+        for (int sstables : new int[]{ 1, 2, 5 })
+        {
+            createTableOfRows();
+            for (int i = 0; i < sstables; i++)
+                write(i % 2 == 0 ? "a" : "b", 0, 2000, 1 + i / 2);
+            Injections.Counter builds = countBuilds();
+            // long enough for the comparison to come
+            Injections.inject(Injections.newPause("slow_build_" + UUID.randomUUID(), 500).add(in(JsonIndexBuilder.class, "scan", SSTableReader.class, SSTableSegmentWriter.class, long.class)).build());
+            createRowIndex();
+            waitForBuilds();
+            assertThat(builds.get()).isEqualTo(sstables);
+            assertThat(find(BOTH)).isEqualTo(sstables == 1 ? 0 : 2000);
+            Injections.deleteAll();
+        }
+    }
+
+    @Test
+    public void testBuildAfterAStoppedFirstBuild() throws Throwable
+    {
+        createTableOfRows();
+        write("a", 0, 1000, 1);
+        write("b", 0, 1000, 2);
+        Injection stop = Injections.newCustom("stop_" + UUID.randomUUID()).add(in(JsonIndexBuilder.class, "build", SSTableReader.class, long.class))
+                                   .add(ActionBuilder.newActionBuilder().actions().doThrow(IllegalStateException.class, Expression.quote("stopped"))).build();
+        Injections.inject(stop);
+        index = createIndexAsync("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        ColumnFamilyStore table = getCurrentColumnFamilyStore();
+        waitForAssert(() -> assertThat(table.indexManager.isIndexBuilding(index)).isFalse());
+        waitForBuilds();
+        assertThatThrownBy(() -> find(BOTH)).isInstanceOf(IndexNotAvailableException.class);
+        Injections.deleteAll();
+
+        table.indexManager.rebuildIndexesBlocking(Set.of(index));
+        assertThat(find(BOTH)).isEqualTo(500);
     }
 
     @Test
