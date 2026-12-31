@@ -30,6 +30,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.function.IntFunction;
 import java.util.function.IntPredicate;
 
+import org.awaitility.Awaitility;
 import org.junit.BeforeClass;
 import org.junit.Test;
 import org.slf4j.Logger;
@@ -40,6 +41,9 @@ import org.apache.cassandra.distributed.api.IInvokableInstance;
 import org.apache.cassandra.metrics.AccordReplicaMetrics;
 
 import static java.lang.String.format;
+import static org.apache.cassandra.distributed.shared.AssertUtils.assertRows;
+import static org.apache.cassandra.distributed.shared.AssertUtils.row;
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 
 /**
@@ -215,6 +219,50 @@ public class AccordReplicaExecutionTest extends AccordTestBase
                                                            .writes.forToken(key.getToken()).get().endpoints()
                                                            .contains(org.apache.cassandra.utils.FBUtilities.getBroadcastAddressAndPort());
         });
+    }
+
+    /**
+     * A LET whose restrictions exclude every row, as the only read of a transaction, is that of a row that doesn't exist.
+     */
+    @Test
+    public void writesByLetThatCannotMatchRF3()
+    {
+        String table = RF3_KEYSPACE + '.' + createTable(RF3_KEYSPACE);
+        String[] restrictions = { "k = -1", "k IN ()", "k = 0 AND token(k) > token(0)" };
+        String[] writes = { "  IF row1 IS NULL THEN\n    INSERT INTO %s (k, v) VALUES (%d, 1);\n  END IF\n",
+                            "  IF row1 IS NOT NULL THEN\n    INSERT INTO %s (k, v) VALUES (%d, 1);\n  END IF\n",
+                            "  IF row1.v = 1 THEN\n    INSERT INTO %s (k, v) VALUES (%d, 1);\n  END IF\n",
+                            "  INSERT INTO %s (k, v) VALUES (%d, row1.v);\n" };
+        for (int write = 0 ; write < writes.length ; ++write)
+        {
+            for (int i = 0 ; i < restrictions.length ; ++i)
+            {
+                // replicas only evaluate the writes of a transaction that returns nothing
+                String let = format("  LET row1 = (SELECT * FROM %s WHERE %s);\n", table, restrictions[i]);
+                SHARED_CLUSTER.coordinator(1 + i).execute("BEGIN TRANSACTION\n" + let +
+                                                          format(writes[write], table, 10 * write + i) +
+                                                          "COMMIT TRANSACTION", ConsistencyLevel.ANY);
+                assertRows(SHARED_CLUSTER.coordinator(1 + i).execute("BEGIN TRANSACTION\n" + let + "  SELECT row1.v;\n" +
+                                                                     format(writes[write], table, 100 + 10 * write + i) +
+                                                                     "COMMIT TRANSACTION", ConsistencyLevel.ANY), row((Object) null));
+            }
+        }
+
+        for (int write = 0 ; write < writes.length ; ++write)
+        {
+            Object[][] expected = SHARED_CLUSTER.coordinator(1).execute(format("SELECT v FROM %s WHERE k = %d", table, 10 * write), ConsistencyLevel.SERIAL);
+            assertEquals(write == 0 || write == 3 ? 1 : 0, expected.length);
+            for (int i = 0 ; i < restrictions.length ; ++i)
+            {
+                for (int key : new int[]{ 10 * write + i, 100 + 10 * write + i })
+                {
+                    String select = format("SELECT v FROM %s WHERE k = %d", table, key);
+                    assertRows(SHARED_CLUSTER.coordinator(1).execute(select, ConsistencyLevel.SERIAL), expected);
+                    for (IInvokableInstance instance : SHARED_CLUSTER)
+                        Awaitility.await().atMost(60, TimeUnit.SECONDS).untilAsserted(() -> assertRows(instance.executeInternal(select), expected));
+                }
+            }
+        }
     }
 
     @Test
