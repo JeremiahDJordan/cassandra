@@ -885,7 +885,6 @@ public final class SharedRows<S extends SharedRows.Source<S>> implements Closeab
     /**
      * Compares all segments with each other that weren't yet. What is done stays so if it is stopped.
      */
-    @SuppressWarnings("unchecked")
     public void compareAll(List<S> segments, SearchLimit work) throws IOException
     {
         boolean isFirst = !isLoaded;
@@ -899,22 +898,7 @@ public final class SharedRows<S extends SharedRows.Source<S>> implements Closeab
         if (isFirst)
             logger.info("Comparing the rows of {} SSTables, for which there are no lists {}* in {}. Searches on this node wait for it", missing.size(), prefix, directory);
         for (Map.Entry<S, List<S>> ofSegment : missing.entrySet())
-        {
-            S key = ofSegment.getKey();
-            if (key instanceof SSTableSegment)
-                compare((SSTableSegment) key, (Collection<SSTableSegment>) (Collection<?>) ofSegment.getValue(), work);
-            else
-                compareSource(key, ofSegment.getValue(), work);
-        }
-    }
-
-    /**
-     * Compares an {@link SSTableSegment} with others.
-     */
-    @SuppressWarnings("unchecked")
-    void compare(SSTableSegment segment, Collection<SSTableSegment> others, SearchLimit work) throws IOException
-    {
-        compareSource((S) segment, (Collection<S>) (Collection<?>) others, work);
+            compare(ofSegment.getKey(), ofSegment.getValue(), work);
     }
 
     /**
@@ -922,7 +906,7 @@ public final class SharedRows<S extends SharedRows.Source<S>> implements Closeab
      *
      * @param work can be called by several threads
      */
-    public void compareSource(S segment, Collection<S> others, SearchLimit work) throws IOException
+    public void compare(S segment, Collection<S> others, SearchLimit work) throws IOException
     {
         if (segment.rowCount() == 0 && !anyHasExtraComparisons(segment, others))
             return;

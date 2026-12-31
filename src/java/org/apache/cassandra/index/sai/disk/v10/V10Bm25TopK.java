@@ -19,20 +19,20 @@ package org.apache.cassandra.index.sai.disk.v10;
 import java.util.Arrays;
 
 /**
- * Shared top-K ordering, heap, and full-drain helpers for format JA single-column and multi-column
- * BM25 scorers.
+ * Shared top-K ordering, batch sizes, heap, and full-drain helpers for format JA single-column and
+ * multi-column BM25 searches.
  */
-final class V10Bm25TopK
+public final class V10Bm25TopK
 {
     static final int MAX_WAND_REFILL_PASSES = 3;
-    static final int MIN_REFILL_BATCH = 64;
-    static final int MAX_WAND_BATCH = 4096;
+    public static final int MIN_REFILL_BATCH = 64;
+    public static final int MAX_WAND_BATCH = 4096;
 
     private V10Bm25TopK()
     {
     }
 
-    static int nextRefillBatchK(int currentBatchK)
+    public static int nextRefillBatchK(int currentBatchK)
     {
         long grown = Math.max((long) currentBatchK * 4L, MIN_REFILL_BATCH);
         return (int) Math.min(grown, MAX_WAND_BATCH);

@@ -296,7 +296,7 @@ public class SharedRowsTest extends JsonIndexTester
         write("a", 0, 100, 1);
         write("b", 0, 50, 1);
         ColumnFamilyStore table = getCurrentColumnFamilyStore();
-        Injections.Hold comparison = Injections.newHold("comparison_beside_truncation").add(in(SharedRows.class, "compare", SSTableSegment.class, Collection.class, SearchLimit.class)).build();
+        Injections.Hold comparison = Injections.newHold("comparison_beside_truncation").add(in(SharedRows.class, "compare", SharedRows.Source.class, Collection.class, SearchLimit.class)).build();
         Injections.inject(comparison);
         AtomicReference<CompletableFuture<Void>> truncation = new AtomicReference<>();
         table.runUnlessTruncated(System.nanoTime(), () -> {
@@ -399,7 +399,7 @@ public class SharedRowsTest extends JsonIndexTester
         }
         assertThat(find(BOTH)).isEqualTo(1000);
         slowDownBackground(3000);
-        Injections.inject(Injections.newBarrier("together", 2, false).add(in(SharedRows.class, "compare", SSTableSegment.class, Collection.class, SearchLimit.class)).build());
+        Injections.inject(Injections.newBarrier("together", 2, false).add(in(SharedRows.class, "compare", SharedRows.Source.class, Collection.class, SearchLimit.class)).build());
         List<Future<?>> ends = new ArrayList<>();
         for (List<Descriptor> inputs : compactions)
             ends.add(CompactionManager.instance.submitUserDefined(table, inputs, CompactionManager.NO_GC));

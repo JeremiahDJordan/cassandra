@@ -70,6 +70,7 @@ import org.apache.cassandra.index.sai.disk.PrimaryKeyMap;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.disk.v1.DocLengthsReader;
 import org.apache.cassandra.index.sai.disk.v1.Segment;
+import org.apache.cassandra.index.sai.disk.v10.V10Bm25TopK;
 import org.apache.cassandra.index.sai.disk.v10.V10LiteralIndexSearcher;
 import org.apache.cassandra.index.sai.disk.v10.V10MultiColumnBm25Scorer;
 import org.apache.cassandra.index.sai.disk.v10.V10MultiColumnBm25Scorer.FieldPosting;
@@ -98,6 +99,8 @@ import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.util.SparseFixedBitSet;
 
 import static org.apache.cassandra.index.sai.disk.v1.SegmentMetadata.INVALID_TOTAL_TERM_COUNT;
+import static org.apache.cassandra.index.sai.disk.v10.V10Bm25TopK.MAX_WAND_BATCH;
+import static org.apache.cassandra.index.sai.disk.v10.V10Bm25TopK.MIN_REFILL_BATCH;
 
 /**
  * Executes multi-column weighted BM25 queries across participating SAI indexes.
@@ -111,10 +114,7 @@ import static org.apache.cassandra.index.sai.disk.v1.SegmentMetadata.INVALID_TOT
  */
 public final class MultiColumnBM25Executor
 {
-    private static final int MIN_RECONCILED_BATCH = 64;
-    private static final int MAX_RECONCILED_BATCH = 4096;
     private static final int PARTITION_READ_BATCH = 256;
-    private static final int DIVIDED_READ_BATCH = 32;
 
     private MultiColumnBM25Executor()
     {
@@ -600,8 +600,6 @@ public final class MultiColumnBM25Executor
                 if (hasSharedExclusions)
                 {
                     ExcludedJaSstable excluded = prepareExcludedJaSstable(sstable, fieldIndexes, sharedSnapshot, prepared, mergeRange);
-                    if (excluded == null)
-                        return null;
                     if (excluded.hasAnySegment())
                         excludedJaSstables.add(excluded);
                 }
@@ -1166,9 +1164,7 @@ public final class MultiColumnBM25Executor
 
     /**
      * Collects intersecting segments with at least one excluded row ID for one Format JA SSTable.
-     * Returns {@code null} if a segment row ID exceeds {@link Integer#MAX_VALUE}.
      */
-    @Nullable
     @SuppressWarnings("unchecked")
     private static ExcludedJaSstable prepareExcludedJaSstable(SSTableReader sstable,
                                                               SSTableIndex[] fieldIndexes,
@@ -1198,8 +1194,6 @@ public final class MultiColumnBM25Executor
                     Segment seg = segs.get(s);
                     if (!seg.intersects(mergeRange))
                         continue;
-                    if (seg.metadata.maxSSTableRowId >= Integer.MAX_VALUE)
-                        return null;
                     int firstEx = probe.firstFrom((int) seg.metadata.minSSTableRowId);
                     if (firstEx == DocIdSetIterator.NO_MORE_DOCS || firstEx > seg.metadata.maxSSTableRowId)
                         continue;
@@ -2268,7 +2262,7 @@ public final class MultiColumnBM25Executor
             this.hasClustering = cfs.metadata().hasClustering();
             this.contexts = query.contexts();
             this.primaryContext = contexts.get(0);
-            this.currentBatchK = Math.min(Math.max(softLimit, MIN_RECONCILED_BATCH), MAX_RECONCILED_BATCH);
+            this.currentBatchK = Math.min(Math.max(softLimit, MIN_REFILL_BATCH), MAX_WAND_BATCH);
         }
 
         void fillInitialBatch()
@@ -2288,7 +2282,7 @@ public final class MultiColumnBM25Executor
             {
                 if (exhausted)
                     return endOfData();
-                currentBatchK = (int) Math.min(Math.max((long) currentBatchK * 4L, MIN_RECONCILED_BATCH), MAX_RECONCILED_BATCH);
+                currentBatchK = V10Bm25TopK.nextRefillBatchK(currentBatchK);
                 runBatch(currentBatchK);
                 if (batchPos >= batch.size())
                     return endOfData();
@@ -2565,35 +2559,26 @@ public final class MultiColumnBM25Executor
                 // Materialize divided candidates only while their upper bound can beat or tie the best ready score.
                 while (!dividedHeap.isEmpty() && (bestReady < 0.0f || dividedHeap.peek().upperBound >= bestReady))
                 {
-                    int popped = 0;
-                    while (!dividedHeap.isEmpty() && popped < DIVIDED_READ_BATCH
-                           && (bestReady < 0.0f || dividedHeap.peek().upperBound >= bestReady))
+                    DividedCandidate cand = dividedHeap.poll();
+                    queryContext.checkpoint();
+                    if (!controller.selects(cand.primaryKey))
+                        continue;
+                    float liveScore = readAndScoreLiveRow(controller,
+                                                          cfs,
+                                                          consistentView,
+                                                          bm25Columns,
+                                                          prepared,
+                                                          docAnalyzers,
+                                                          nowInSec,
+                                                          enforceStrictLiveness,
+                                                          executionController,
+                                                          cand.primaryKey);
+                    if (!Float.isNaN(liveScore))
                     {
-                        DividedCandidate cand = dividedHeap.poll();
-                        popped++;
-                        queryContext.checkpoint();
-                        if (!controller.selects(cand.primaryKey))
-                            continue;
-                        float liveScore = readAndScoreLiveRow(controller,
-                                                              cfs,
-                                                              consistentView,
-                                                              bm25Columns,
-                                                              prepared,
-                                                              docAnalyzers,
-                                                              nowInSec,
-                                                              enforceStrictLiveness,
-                                                              executionController,
-                                                              cand.primaryKey);
-                        if (!Float.isNaN(liveScore))
-                        {
-                            reconciledHeap.offer(new PrimaryKeyWithMultiColumnScore(primaryContext, contexts, cand.primaryKey, liveScore, prepared));
-                            if (liveScore > bestReady)
-                                bestReady = liveScore;
-                        }
+                        reconciledHeap.offer(new PrimaryKeyWithMultiColumnScore(primaryContext, contexts, cand.primaryKey, liveScore, prepared));
+                        if (liveScore > bestReady)
+                            bestReady = liveScore;
                     }
-                    reconciled = reconciledHeap.peek();
-                    if (reconciled != null && reconciled.indexScore > bestReady)
-                        bestReady = reconciled.indexScore;
                 }
 
                 clean = peekClean();
@@ -2674,7 +2659,7 @@ public final class MultiColumnBM25Executor
 
     /**
      * Base iterator for bounded-memory top-K reconciled scoring with lazy bounded refill batches.
-     * Each pass retains at most {@code currentBatchK <= MAX_RECONCILED_BATCH} candidates strictly
+     * Each pass retains at most {@code currentBatchK <= MAX_WAND_BATCH} candidates strictly
      * worse than the last emitted {@code (ceilingScore, ceilingKey)} boundary.
      */
     private abstract static class BoundedTopKIterator extends AbstractIterator<PrimaryKeyWithSortKey>
@@ -2730,8 +2715,8 @@ public final class MultiColumnBM25Executor
             this.contexts = query.contexts();
             this.primaryContext = contexts.get(0);
             this.currentBatchK = (softLimit <= 0 || softLimit == Integer.MAX_VALUE)
-                                 ? MAX_RECONCILED_BATCH
-                                 : Math.min(Math.max(softLimit, MIN_RECONCILED_BATCH), MAX_RECONCILED_BATCH);
+                                 ? MAX_WAND_BATCH
+                                 : Math.min(Math.max(softLimit, MIN_REFILL_BATCH), MAX_WAND_BATCH);
         }
 
         void fillInitialBatch()
@@ -2751,8 +2736,7 @@ public final class MultiColumnBM25Executor
             {
                 if (exhausted)
                     return endOfData();
-                long grown = Math.max((long) currentBatchK * 4L, MIN_RECONCILED_BATCH);
-                currentBatchK = (int) Math.min(grown, MAX_RECONCILED_BATCH);
+                currentBatchK = V10Bm25TopK.nextRefillBatchK(currentBatchK);
                 runBoundedPass(currentBatchK);
                 if (batchPos >= batch.size())
                     return endOfData();
