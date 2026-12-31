@@ -1292,6 +1292,12 @@ Upgrading
       node. The node logs this as an error with the names of the table and its views. If other replicas have the right
       rows, run nodetool repair --full for the views on all nodes, within their gc_grace_seconds, otherwise drop them and
       create them again. A repair of the table doesn't help. Tables that don't use Accord still refuse the write.
+    - SELECT, UPDATE and DELETE with an IN on a partition key column reach each partition that it names, also when two
+      values are equal for their type but have different bytes, such as the decimals 1.1 and 1.10. Earlier releases read
+      or changed only one of these partitions. Each of them counts for the guardrail partition_keys_in_select. Without
+      paging, such a SELECT at SERIAL or LOCAL_SERIAL is refused on tables that use Paxos, which reads one partition
+      only. A paged one can end early, or skip or repeat rows, without an error if nodes of both versions serve its
+      pages during a rolling upgrade, and has to be started again from its first page.
     - native_transport_max_message_size_in_bytes, the 4.0 name of native_transport_max_message_size, is accepted as a
       deprecated name and read in bytes. 4.0 does not accept native_transport_max_message_size, so keep the old name
       while a rollback to 4.0 is possible. (CASSANDRA-21956)

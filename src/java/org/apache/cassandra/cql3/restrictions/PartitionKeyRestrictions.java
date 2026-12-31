@@ -31,6 +31,7 @@ import com.google.common.collect.RangeSet;
 
 import org.apache.cassandra.cql3.QueryOptions;
 import org.apache.cassandra.cql3.functions.Function;
+import org.apache.cassandra.db.Clusterable;
 import org.apache.cassandra.db.ClusteringComparator;
 import org.apache.cassandra.db.ClusteringPrefix;
 import org.apache.cassandra.db.MultiCBuilder;
@@ -222,7 +223,19 @@ final class PartitionKeyRestrictions extends RestrictionSetWrapper
             if (builder.hasMissingElements())
                 break;
         }
-        return toByteBuffers(builder.build());
+        return toByteBuffers(restrictions.hasIN() ? builder.build(comparator.thenComparing(PartitionKeyRestrictions::compareEqualKeys))
+                                                  : builder.build());
+    }
+
+    /**
+     * Values that are equal in different bytes, as the decimals 1.1 and 1.10, are different partitions. They are in the
+     * order of the serialized key.
+     */
+    private static int compareEqualKeys(Clusterable key1, Clusterable key2)
+    {
+        ClusteringPrefix<?> prefix1 = key1.clustering();
+        ClusteringPrefix<?> prefix2 = key2.clustering();
+        return prefix1.equals(prefix2) ? 0 : prefix1.serializeAsPartitionKey().compareTo(prefix2.serializeAsPartitionKey());
     }
 
     private ByteBuffer serializeAsPartitionKey(ClusteringElements elements)
