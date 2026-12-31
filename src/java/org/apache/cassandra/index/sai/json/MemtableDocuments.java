@@ -103,11 +103,12 @@ final class MemtableDocuments
         boolean hasClusterings = cfs.metadata().comparator.size() > 0;
         boundaries = cfs.localRangeSplits(AbstractShardedMemtable.getDefaultShardCount());
         shards = new Shard[boundaries.shardCount()];
+        AtomicInteger rowCount = new AtomicInteger();
         texts = textPaths == null ? new MemtableTexts[0] : MemtableTexts.of(textPaths, shards.length);
         for (int i = 0; i < shards.length; i++)
         {
             MemtableTexts part = textPaths == null ? null : texts[MemtableTexts.part(i, shards.length, texts.length)];
-            shards[i] = new Shard(i, boundaries.getBounds(i), hasClusterings, cfs.readOrdering, clock, patternPaths, textPaths, part, areMerged);
+            shards[i] = new Shard(i, boundaries.getBounds(i), hasClusterings, cfs.readOrdering, clock, patternPaths, textPaths, part, areMerged, rowCount);
         }
     }
 
@@ -213,6 +214,7 @@ final class MemtableDocuments
     static final class Shard implements SegmentSource
     {
         private static final int CHUNK_SHIFT = 9;
+        /** Of all shards together. */
         private static final int ROWS_BETWEEN_COMPARISONS = 4096;
         private static final int CHUNK_ROWS = 1 << CHUNK_SHIFT;
         /** Of a row on the heap, with the objects of its key but without the bytes of that. */
@@ -256,13 +258,16 @@ final class MemtableDocuments
         private final boolean areMerged;
         /** Whether so many rows were added that the next search shouldn't have to compare them with the segments. */
         private volatile boolean isComparisonDue;
+        /** How many rows all shards of the memtable have. */
+        private final AtomicInteger rowsOfAll;
         private long rowBytes;
         private volatile long markedOnHeap;
         private volatile long markedOffHeap;
 
         private Shard(int position, AbstractBounds<PartitionPosition> bounds, boolean hasClusterings, OpOrder readOrder, AtomicLong clock, Set<String> patternPaths,
-                      @Nullable TextPaths textPaths, @Nullable MemtableTexts texts, boolean areMerged)
+                      @Nullable TextPaths textPaths, @Nullable MemtableTexts texts, boolean areMerged, AtomicInteger rowsOfAll)
         {
+            this.rowsOfAll = rowsOfAll;
             this.areMerged = areMerged;
             this.partitions = hasClusterings ? new PartitionRows() : null;
             this.position = position;
@@ -346,7 +351,7 @@ final class MemtableDocuments
         synchronized void add(DecoratedKey key, @Nullable byte[] clustering, long timestamp, JsonIndex.PreparedRow prepared, Memtable memtable, OpOrder.Group group)
         {
             int row = segment.nextRow();
-            if (areMerged && (row + 1 & ROWS_BETWEEN_COMPARISONS - 1) == 0)
+            if (areMerged && (rowsOfAll.incrementAndGet() & ROWS_BETWEEN_COMPARISONS - 1) == 0)
                 isComparisonDue = true;
             Chunk chunk = chunkForWrite(row >>> CHUNK_SHIFT);
             int place = row & CHUNK_ROWS - 1;
