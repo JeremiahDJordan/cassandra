@@ -1263,11 +1263,11 @@ final class DividedRows
     /**
      * @return the rows of the keys in the segments with divided rows
      */
-    private RowsOfKeys find(List<RowKey> keys) throws IOException
+    private RowsOfKeys find(List<RowKey> keys, boolean findsDeletions) throws IOException
     {
         for (int source = 0; source < view.segments().size(); source++)
             work.spend(hasRows(source) ? SearchSteps.LOOKUP_IN_ORDER * keys.size() : 0);
-        return RowsOfKeys.find(view, keys, this::hasRows, key -> true, temporary, work);
+        return RowsOfKeys.find(view, keys, this::hasRows, key -> true, findsDeletions, temporary, work);
     }
 
     /**
@@ -1294,7 +1294,7 @@ final class DividedRows
             for (RowKey key : keys)
                 bytesOfKeys += JsonCount.BYTES_OF_A_KEY + key.partitionKey.getKey().remaining();
             work.hold(temporary, byToken, bytesOfKeys);
-            RowsOfKeys found = find(keys);
+            RowsOfKeys found = find(keys, false);
             for (int i = 0; i < found.size(); i++)
             {
                 int source = found.segment(i);
@@ -1729,7 +1729,7 @@ final class DividedRows
         Map<RowKey, IntArrayList> positions = new LinkedHashMap<>();
         for (int i = 0; i < keys.size(); i++)
             positions.computeIfAbsent(keys.get(i), key -> new IntArrayList()).add(i);
-        RowsOfKeys onDisk = find(new ArrayList<>(positions.keySet()));
+        RowsOfKeys onDisk = find(new ArrayList<>(positions.keySet()), true);
         List<IntArrayList> positionsOfKeys = new ArrayList<>(positions.values());
         int pair = 0;
         BitSet[][] matching = new BitSet[conditions.size()][sources.size()];
@@ -2340,7 +2340,7 @@ final class DividedRows
             Arrays.fill(rows[source], -1);
             deletions[source] = new BitSet();
         }
-        RowsOfKeys all = find(keys);
+        RowsOfKeys all = find(keys, true);
         for (int i = 0; i < all.size(); i++)
         {
             rows[all.segment(i)][all.key(i)] = all.row(i);
