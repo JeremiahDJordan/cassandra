@@ -289,13 +289,14 @@ public class JsonIndex extends AbstractJsonIndex implements AttachedIndex, KeyFi
      */
     FilterConditions conditions(Filter filter, JsonIndexView view, @Nullable String place, SearchLimit work) throws IOException
     {
-        return conditions(filter, view, place, null, work);
+        return conditions(filter, view, place, null, 0, work);
     }
 
     /**
      * @param read as for {@link DividedRows}
+     * @param wanted as for {@link DividedRows}
      */
-    FilterConditions conditions(Filter filter, JsonIndexView view, @Nullable String place, @Nullable ConditionChoice.Read read, SearchLimit work) throws IOException
+    FilterConditions conditions(Filter filter, JsonIndexView view, @Nullable String place, @Nullable ConditionChoice.Read read, int wanted, SearchLimit work) throws IOException
     {
         filter = withWays(filter, view, work);
         FilterConditions conditions = new FilterConditions(filter, setOfPatternPaths, documents.areMerged() ? this : null, work);
@@ -304,7 +305,7 @@ public class JsonIndex extends AbstractJsonIndex implements AttachedIndex, KeyFi
             List<String> missing = missingPaths(filter);
             // which of the divided rows have a value there is looked up for those that can match
             ConditionChoice.Read ofParts = read == ConditionChoice.Read.IN_NO_ORDER && !missing.isEmpty() ? null : read;
-            conditions.addDividedRows(new DividedRows(view, conditions.conditions, ofParts, work), place, missing);
+            conditions.addDividedRows(new DividedRows(view, conditions.conditions, ofParts, wanted, work), place, missing);
         }
         return conditions;
     }
