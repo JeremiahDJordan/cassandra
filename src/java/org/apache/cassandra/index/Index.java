@@ -80,6 +80,7 @@ import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.pager.PagingState;
 import org.apache.cassandra.service.pager.QueryPager;
+import org.apache.cassandra.service.reads.sorted.SortedOrder;
 import org.apache.cassandra.transport.Dispatcher;
 
 /**
@@ -1517,6 +1518,14 @@ public interface Index
         default boolean isTopK()
         {
             return false;
+        }
+
+        /**
+         * @return the order that {@link #searcherFor} gives the rows of a {@link org.apache.cassandra.db.SortedReadCommand}
+         */
+        default SortedOrder sortedOrder()
+        {
+            throw new UnsupportedOperationException();
         }
         
         /**

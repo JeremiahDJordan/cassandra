@@ -17,7 +17,9 @@
 package org.apache.cassandra.index.sai.cql;
 
 import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.List;
 
 import com.datastax.driver.core.ResultSet;
@@ -27,8 +29,15 @@ import org.junit.After;
 import org.junit.Test;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.db.DecoratedKey;
+import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReadExecutionController;
+import org.apache.cassandra.db.RepairedDataInfo;
+import org.apache.cassandra.db.SortedReadCommand;
+import org.apache.cassandra.db.SortedReadResponse;
+import org.apache.cassandra.db.filter.ClusteringIndexFilter;
+import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.exceptions.ReadTimeoutException;
 import org.apache.cassandra.index.sai.IndexContext;
@@ -474,6 +483,37 @@ public class FilterThenSortBoundsTest extends SAITester
         // the planner expects 800 of the 100 matching keys, more than a filter-then-sort may collect
         CassandraRelevantProperties.SAI_MAX_FILTER_THEN_SORT_KEYS.setInt(700);
         assertSwitch(true, "SELECT r FROM %s WHERE r < 1500 AND r2 >= 1400 ORDER BY last LIMIT 2", row(1499), row(1498));
+    }
+
+    /**
+     * The ordered scan reads the keys of the whole index, and the plan is costed as if the partitions had all rows.
+     */
+    @Test
+    public void testSortedReadOfNamedPartitions()
+    {
+        CassandraRelevantProperties.SAI_SORT_THEN_FILTER_FALLBACK.setBoolean(true);
+        insertCorrelatedRows();
+        PartitionRangeReadCommand query = (PartitionRangeReadCommand) parseReadCommand("SELECT spread FROM %s WHERE r < 1500 AND r2 < 1500 ORDER BY spread LIMIT 5");
+        List<DecoratedKey> partitions = new ArrayList<>();
+        for (int pk = 0; pk < 2; pk++)
+            partitions.add(query.metadata().partitioner.decorateKey(Int32Type.instance.decompose(pk)));
+        Collections.sort(partitions);
+        ClusteringIndexFilter filter = query.clusteringIndexFilter(partitions.get(0));
+
+        long filterThenSort = perTableMetrics().queryPlanMetrics.filterThenSortQueriesCompleted.getCount();
+        assertThat(hits(SortedReadCommand.hitsOfRanges(query, query.dataRange(), null, null, 5, null, 0, 0, 0))).isEqualTo(5);
+        assertThat(perTableMetrics().queryPlanMetrics.filterThenSortQueriesCompleted.getCount()).isEqualTo(filterThenSort);
+        assertThat(hits(SortedReadCommand.hitsOfPartitions(query, partitions, filter, new BitSet(), 5, null, 0, 0, 0))).isEqualTo(5);
+        assertThat(perTableMetrics().queryPlanMetrics.filterThenSortQueriesCompleted.getCount()).isEqualTo(filterThenSort + 1);
+    }
+
+    private static int hits(SortedReadCommand command)
+    {
+        try (ReadExecutionController controller = command.executionController();
+             UnfilteredPartitionIterator partitions = command.executeLocally(controller))
+        {
+            return ((SortedReadResponse) command.createResponse(partitions, RepairedDataInfo.NO_OP_REPAIRED_DATA_INFO)).hits.size();
+        }
     }
 
     @Test

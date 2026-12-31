@@ -46,6 +46,7 @@ import org.slf4j.LoggerFactory;
 
 import io.netty.util.concurrent.FastThreadLocal;
 import org.apache.cassandra.config.CassandraRelevantProperties;
+import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.CellSourceIdentifier;
 import org.apache.cassandra.db.Clustering;
 import org.apache.cassandra.db.ClusteringBound;
@@ -56,11 +57,11 @@ import org.apache.cassandra.db.DecoratedKey;
 import org.apache.cassandra.db.DeletionTime;
 import org.apache.cassandra.db.MessageParams;
 import org.apache.cassandra.db.PartitionPosition;
-import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReadExecutionController;
 import org.apache.cassandra.db.ReplicatedRanges;
 import org.apache.cassandra.db.Slices;
+import org.apache.cassandra.db.SortedReadCommand;
 import org.apache.cassandra.db.filter.ClusteringIndexFilter;
 import org.apache.cassandra.db.filter.ClusteringIndexNamesFilter;
 import org.apache.cassandra.db.filter.ClusteringIndexSliceFilter;
@@ -69,6 +70,7 @@ import org.apache.cassandra.db.guardrails.Guardrails;
 import org.apache.cassandra.db.marshal.FloatType;
 import org.apache.cassandra.db.memtable.Memtable;
 import org.apache.cassandra.db.monitoring.Monitorable;
+import org.apache.cassandra.db.partitions.ImmutableBTreePartition;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.db.rows.AbstractUnfilteredRowIterator;
 import org.apache.cassandra.db.rows.BTreeComplexColumn;
@@ -106,6 +108,9 @@ import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.net.ParamType;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.service.reads.sorted.RowKey;
+import org.apache.cassandra.service.reads.sorted.SortedOrder;
+import org.apache.cassandra.service.reads.sorted.SortedPlace;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.utils.AbstractIterator;
 import org.apache.cassandra.utils.Clock;
@@ -116,6 +121,8 @@ import org.apache.cassandra.utils.bytecomparable.ByteComparable;
 public class StorageAttachedIndexSearcher implements Index.Searcher
 {
     protected static final Logger logger = LoggerFactory.getLogger(StorageAttachedIndexSearcher.class);
+
+    private static final Comparator<SortedPlace> PLACES = SortedPlace.comparator(false);
 
     private static final int PARTITION_ROW_BATCH_SIZE = CassandraRelevantProperties.SAI_PARTITION_ROW_BATCH_SIZE.getInt();
 
@@ -146,9 +153,7 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
         this.queryContext = new QueryContext(command);
         this.controller = new QueryController(cfs, command, orderer, indexFeatureSet, queryContext, tableQueryMetrics);
         this.tableQueryMetrics = tableQueryMetrics;
-        this.replicatedRanges = command instanceof PartitionRangeReadCommand
-                                ? ((PartitionRangeReadCommand) command).replicatedRanges()
-                                : null;
+        this.replicatedRanges = command.replicatedRanges();
     }
 
     private boolean isReplicated(DecoratedKey key)
@@ -210,6 +215,10 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
                     assert keysIterator instanceof KeyRangeIterator;
                     result = new ResultRetriever((KeyRangeIterator) keysIterator, filterTree, executionController);
                 }
+                else if (command instanceof SortedReadCommand)
+                {
+                    result = new SortedRows(keysIterator, filterTree, executionController, ordering, keyBudget);
+                }
                 else
                 {
                     // Created once, because its constructor fails if the ordering index has been dropped since
@@ -224,7 +233,8 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
                         FileUtils.closeQuietly((CloseableIterator<?>) keysIterator);
                         throw t;
                     }
-                    ScoreOrderedResultRetriever retriever = scoreOrderedRetriever(keysIterator, filterTree, executionController, ordering, keyBudget);
+                    ScoreOrderedResultRetriever retriever = scoreOrderedRetriever(keysIterator, filterTree, executionController, ordering,
+                                                                                  command.limits().count(), command.limits().perPartitionCount(), keyBudget);
                     result = processor.filter(retriever);
                     if (retriever.exceededKeyBudget)
                     {
@@ -233,7 +243,8 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
                         Tracing.logAndTrace(logger, "SAI sort-then-filter found fewer than {} rows in {} keys, falling back to filter-then-sort",
                                             command.limits().count(), keyBudget);
                         keysIterator = controller.fallBackToFilterThenSort();
-                        retriever = scoreOrderedRetriever(keysIterator, filterTree, executionController, ordering, Long.MAX_VALUE);
+                        retriever = scoreOrderedRetriever(keysIterator, filterTree, executionController, ordering,
+                                                          command.limits().count(), command.limits().perPartitionCount(), Long.MAX_VALUE);
                         result = processor.filter(retriever);
                     }
                 }
@@ -272,6 +283,8 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
                                                               FilterTree filterTree,
                                                               ReadExecutionController executionController,
                                                               Orderer ordering,
+                                                              int limit,
+                                                              int maxRowsPerPartition,
                                                               long keyBudget)
     {
         assert !(keysIterator instanceof KeyRangeIterator);
@@ -281,7 +294,8 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
             return new ScoreOrderedResultRetriever(scoredKeysIterator, filterTree, controller,
                                                    executionController, queryContext,
                                                    command.nowInSec(),
-                                                   command.limits().count(),
+                                                   limit,
+                                                   maxRowsPerPartition,
                                                    ordering.context.getDefinition(),
                                                    keyBudget);
         }
@@ -289,6 +303,145 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
         {
             FileUtils.closeQuietly(scoredKeysIterator);
             throw t;
+        }
+    }
+
+    /**
+     * The rows of a {@link SortedReadCommand} in the order of their places, each as a partition of its own.
+     */
+    private final class SortedRows extends AbstractIterator<UnfilteredRowIterator> implements UnfilteredPartitionIterator
+    {
+        private final class SortedRow
+        {
+            private final SortedPlace place;
+            private final ImmutableBTreePartition partition;
+
+            private SortedRow(SortedPlace place, ImmutableBTreePartition partition)
+            {
+                this.place = place;
+                this.partition = partition;
+            }
+        }
+
+        private static final int FIRST_BATCH = 32;
+
+        private final SortedReadCommand sorted = (SortedReadCommand) command;
+        private final FilterTree filterTree;
+        private final ReadExecutionController executionController;
+        private final Orderer ordering;
+        private final SortedOrder order;
+        private final Queue<SortedRow> rows = new ArrayDeque<>();
+        /** The rows of a batch are all in memory, so there are fewer of them if they are large. */
+        private final long maxBatchBytes = DatabaseDescriptor.getInternodeMaxMessageSizeInBytes() / 8;
+        private int lastBatch = FIRST_BATCH / 2;
+        /** Starts with a row of the mean size of the table. */
+        private long readRows = 1;
+        private long readBytes = (long) controller.planFactory.tableMetrics.avgBytesPerRow;
+        private int givenRows;
+        private ScoreOrderedResultRetriever retriever;
+        private boolean isExhausted;
+        @Nullable
+        private SortedPlace last;
+
+        /**
+         * Reads the first rows already, as the search can find then that an index was dropped.
+         */
+        private SortedRows(Iterator<? extends PrimaryKey> keys, FilterTree filterTree, ReadExecutionController executionController, Orderer ordering, long keyBudget)
+        {
+            this.filterTree = filterTree;
+            this.executionController = executionController;
+            this.ordering = ordering;
+            this.last = sorted.after();
+            this.retriever = retriever(keys, keyBudget);
+            try
+            {
+                this.order = ordering.columnOrder();
+                read();
+            }
+            catch (Throwable t)
+            {
+                FileUtils.closeQuietly(this.retriever);
+                throw t;
+            }
+        }
+
+        /**
+         * The coordinator applies the limit for each partition, as a row of a list can turn out to be old.
+         */
+        private ScoreOrderedResultRetriever retriever(Iterator<? extends PrimaryKey> keys, long keyBudget)
+        {
+            return scoreOrderedRetriever(keys, filterTree, executionController, ordering, sorted.rowLimit(), Integer.MAX_VALUE, keyBudget);
+        }
+
+        private int nextBatch()
+        {
+            long fitting = maxBatchBytes * readRows / Math.max(1, readBytes);
+            long batch = Math.min(Math.min(fitting, 2L * lastBatch), sorted.rowLimit() - givenRows);
+            return (int) Math.max(1, batch);
+        }
+
+        /**
+         * The retriever gives the rows of a batch in the order of their keys. More of them, which are needed if one
+         * isn't live any more, come one by one in the order of their places.
+         */
+        private void read()
+        {
+            int count = nextBatch();
+            lastBatch = count;
+            retriever.startBatch(count);
+            List<SortedRow> read = new ArrayList<>(count);
+            while (read.size() < count && retriever.hasNext())
+            {
+                ImmutableBTreePartition partition;
+                try (UnfilteredRowIterator next = retriever.next())
+                {
+                    partition = ImmutableBTreePartition.create(next);
+                }
+                Row row = partition.lastRow();
+                readRows++;
+                readBytes += row.dataSize();
+                SortedPlace place = order.place(RowKey.of(partition.partitionKey(), row.clustering(), partition.metadata().comparator), row, command.nowInSec());
+                // a write during the search can move a row to before the ones that were given
+                if (place != null && (last == null || PLACES.compare(place, last) > 0))
+                    read.add(new SortedRow(place, partition));
+            }
+            if (retriever.exceededKeyBudget)
+            {
+                Tracing.logAndTrace(logger, "SAI sort-then-filter found too few rows in the keys that it can read, falling back to filter-then-sort");
+                retriever.close();
+                retriever = null;
+                retriever = retriever(controller.fallBackToFilterThenSort(), Long.MAX_VALUE);
+                read();
+                return;
+            }
+            isExhausted = read.size() < count;
+            read.sort((left, right) -> PLACES.compare(left.place, right.place));
+            rows.addAll(read);
+        }
+
+        @Override
+        protected UnfilteredRowIterator computeNext()
+        {
+            if (rows.isEmpty() && !isExhausted)
+                read();
+            SortedRow row = rows.poll();
+            if (row == null)
+                return endOfData();
+            last = row.place;
+            givenRows++;
+            return sorted.withRow(row.partition.unfilteredIterator(), row.partition.lastRow());
+        }
+
+        @Override
+        public TableMetadata metadata()
+        {
+            return command.metadata();
+        }
+
+        @Override
+        public void close()
+        {
+            FileUtils.closeQuietly(retriever);
         }
     }
 
@@ -801,6 +954,8 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
         // at a time.
         private final int softLimit;
         private int returnedRowCount = 0;
+        // As softLimit, but for the rows of the current batch, if the caller takes them in several ones
+        private int batchEnd = Integer.MAX_VALUE;
 
         // The limit, or the per-partition limit (PER PARTITION LIMIT, or 1 for SELECT DISTINCT) if lower
         private final int maxRowsPerPartition;
@@ -826,6 +981,7 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
                                             QueryContext queryContext,
                                             long nowInSec,
                                             int limit,
+                                            int maxRowsPerPartition,
                                             ColumnMetadata orderedColumn,
                                             long keyBudget)
         {
@@ -846,7 +1002,7 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
             this.overwrittenRows = MinMaxPriorityQueue.<PrimaryKeyIterator>orderedBy((a, b) -> comparator.compare(a.sortKey, b.sortKey))
                                                       .create();
             this.softLimit = limit;
-            this.maxRowsPerPartition = Math.min(limit, controller.command().limits().perPartitionCount());
+            this.maxRowsPerPartition = Math.min(limit, maxRowsPerPartition);
             this.keyBudget = keyBudget;
 
             // When +score is added on the coordinator side, it's represented as a PrecomputedColumnFilter
@@ -861,6 +1017,14 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
             this.rowsByPartition = !keySelectsPartition && maxRowsPerPartition < softLimit ? new HashMap<>() : null;
             this.oneKeyAtATime = keySelectsPartition || rowsByPartition != null || controller.getOrderer().includesNulls();
             this.candidates = controller.filteredCandidates(this::nextSelectedKeyInRange, softLimit);
+        }
+
+        /**
+         * Starts a batch when all rows of the one before were taken.
+         */
+        private void startBatch(int rows)
+        {
+            batchEnd = returnedRowCount + rows;
         }
 
         @Override
@@ -901,7 +1065,7 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
             // Group PKs by source sstable/memtable
             var groupedKeys = new HashMap<PrimaryKey, List<PrimaryKeyWithSortKey>>();
             // We always want to get at least 1.
-            int rowsToRetrieve = Math.max(1, softLimit - returnedRowCount);
+            int rowsToRetrieve = Math.max(1, Math.min(softLimit, batchEnd) - returnedRowCount);
             // We want to get the first unique `rowsToRetrieve` keys to materialize
             // Don't pass the priority queue here because it is more efficient to add keys in bulk
             fillKeys(groupedKeys, rowsToRetrieve, null);

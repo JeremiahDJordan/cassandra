@@ -19,11 +19,14 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.BitSet;
+import java.util.Collections;
+import java.util.Iterator;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 import javax.annotation.Nullable;
 
 import com.google.common.base.Preconditions;
+import com.google.common.collect.Iterators;
 
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CqlBuilder;
@@ -33,10 +36,24 @@ import org.apache.cassandra.db.filter.DataLimits;
 import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.lifecycle.View;
 import org.apache.cassandra.db.marshal.Redaction;
+import org.apache.cassandra.db.partitions.AbstractUnfilteredPartitionIterator;
+import org.apache.cassandra.db.partitions.ImmutableBTreePartition;
 import org.apache.cassandra.db.partitions.PartitionIterator;
+import org.apache.cassandra.db.partitions.SingletonUnfilteredPartitionIterator;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
+import org.apache.cassandra.db.partitions.UnfilteredPartitionIterators;
+import org.apache.cassandra.db.rows.AbstractUnfilteredRowIterator;
+import org.apache.cassandra.db.rows.BTreeRow;
+import org.apache.cassandra.db.rows.Cell;
+import org.apache.cassandra.db.rows.ColumnData;
+import org.apache.cassandra.db.rows.ComplexColumnData;
+import org.apache.cassandra.db.rows.Row;
+import org.apache.cassandra.db.rows.Rows;
+import org.apache.cassandra.db.rows.Unfiltered;
+import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.dht.Bounds;
 import org.apache.cassandra.exceptions.IncompatibleMessagingVersionException;
+import org.apache.cassandra.exceptions.QueryCancelledException;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.CheckedInput;
@@ -50,6 +67,7 @@ import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.service.pager.PagingState;
 import org.apache.cassandra.service.pager.QueryPager;
 import org.apache.cassandra.service.reads.sorted.RowKey;
+import org.apache.cassandra.service.reads.sorted.SortedOrder;
 import org.apache.cassandra.service.reads.sorted.SortedPlace;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.transport.ProtocolVersion;
@@ -410,6 +428,242 @@ public final class SortedReadCommand extends ReadCommand implements MultiPartiti
     public ReadResponse createEmptyResponse()
     {
         return SortedReadResponse.EMPTY;
+    }
+
+    /**
+     * @return the hits in the order of their places, each as a partition of its own, or a partition for each of the row
+     * keys, in their order and empty if there is nothing
+     */
+    @Override
+    public UnfilteredPartitionIterator executeLocally(ReadExecutionController executionController)
+    {
+        if (form != Form.ROWS)
+            return super.executeLocally(executionController);
+        RowsByKey rows = new RowsByKey(executionController);
+        return countAsRead(rows, rows::withoutPurgeable);
+    }
+
+    @Override
+    public ReadResponse createResponse(UnfilteredPartitionIterator iterator, RepairedDataInfo rdi)
+    {
+        return createResponse(iterator, false);
+    }
+
+    @Override
+    public ReadResponse createLocalResponse(UnfilteredPartitionIterator iterator, RepairedDataInfo rdi)
+    {
+        return createResponse(iterator, true);
+    }
+
+    private SortedReadResponse createResponse(UnfilteredPartitionIterator iterator, boolean isLocal)
+    {
+        return form == Form.ROWS ? rows(iterator, isLocal) : hits(iterator, isLocal);
+    }
+
+    private SortedReadResponse hits(UnfilteredPartitionIterator partitions, boolean isLocal)
+    {
+        SortedOrder order = indexQueryPlan().sortedOrder();
+        List<SortedReadResponse.Hit> found = new ArrayList<>();
+        long rowBytes = 0;
+        // places can have long texts, so a list also ends with the hit that makes them too large for a message
+        long placeBytes = 0;
+        long maxPlaceBytes = DatabaseDescriptor.getInternodeMaxMessageSizeInBytes() / 8;
+        while (found.size() < hits && placeBytes < maxPlaceBytes)
+        {
+            if (!partitions.hasNext())
+                return SortedReadResponse.ofHits(found, true);
+
+            try (UnfilteredRowIterator partition = partitions.next())
+            {
+                Row row = (Row) partition.next();
+                SortedPlace place = order.place(RowKey.of(partition.partitionKey(), row.clustering(), metadata().comparator), row, nowInSec());
+                boolean hasRow = rowBytes < maxRowBytes && wantsRow(partition.partitionKey());
+                if (hasRow)
+                {
+                    rowBytes += sizeOf(partition.partitionKey(), partition.staticRow(), row);
+                    // no row after one that doesn't fit, as the bytes only grow
+                    hasRow = rowBytes <= maxRowBytes;
+                }
+                found.add(new SortedReadResponse.Hit(place, digestVersion() == 0 ? null : digest(partition, row), hasRow ? response(withRow(partition, row), isLocal) : null));
+                placeBytes += place.serializedSize();
+            }
+        }
+        return SortedReadResponse.ofHits(found, false);
+    }
+
+    private SortedReadResponse rows(UnfilteredPartitionIterator partitions, boolean isLocal)
+    {
+        List<ReadResponse> rows = new ArrayList<>(rowKeys.size());
+        // the first one always fits, or the coordinator would never get it
+        for (long bytes = 0; partitions.hasNext() && (rows.isEmpty() || bytes < maxRowBytes);)
+        {
+            ImmutableBTreePartition partition = materialize(partitions);
+            bytes += sizeOf(partition.partitionKey(), partition.staticRow(), partition.lastRow());
+            rows.add(response(partition.unfilteredIterator(), isLocal));
+        }
+        return SortedReadResponse.ofRows(rows);
+    }
+
+    private static ImmutableBTreePartition materialize(UnfilteredPartitionIterator partitions)
+    {
+        try (UnfilteredRowIterator partition = partitions.next())
+        {
+            return ImmutableBTreePartition.create(partition);
+        }
+    }
+
+    private static long sizeOf(DecoratedKey key, Row staticRow, @Nullable Row row)
+    {
+        return key.getKey().remaining() + staticRow.dataSize() + (row == null ? 0 : row.dataSize());
+    }
+
+    private ReadResponse response(UnfilteredRowIterator partition, boolean isLocal)
+    {
+        UnfilteredPartitionIterator data = new SingletonUnfilteredPartitionIterator(partition);
+        return isLocal ? ReadResponse.createInMemoryDataResponse(data, this, RepairedDataInfo.NO_OP_REPAIRED_DATA_INFO, false)
+                       : ReadResponse.createDataResponse(data, this, RepairedDataInfo.NO_OP_REPAIRED_DATA_INFO);
+    }
+
+    private static Row withoutDeletion(Row row)
+    {
+        if (row.deletion().isLive())
+            return row;
+
+        Row.Builder builder = BTreeRow.sortedBuilder();
+        builder.newRow(row.clustering());
+        builder.addPrimaryKeyLivenessInfo(row.primaryKeyLivenessInfo());
+        for (ColumnData data : row)
+        {
+            if (data.column().isSimple())
+            {
+                builder.addCell((Cell<?>) data);
+                continue;
+            }
+            ComplexColumnData complex = (ComplexColumnData) data;
+            if (!complex.complexDeletion().isLive())
+                builder.addComplexDeletion(complex.column(), complex.complexDeletion());
+            for (Cell<?> cell : complex)
+                builder.addCell(cell);
+        }
+        return builder.build();
+    }
+
+    /**
+     * @param partition with one row, or with none if the row doesn't exist
+     * @return the digest that a hit with this row has
+     */
+    public ByteBuffer digest(ImmutableBTreePartition partition)
+    {
+        try (UnfilteredRowIterator header = partition.unfilteredIterator())
+        {
+            return digest(header, partition.lastRow());
+        }
+    }
+
+    private ByteBuffer digest(UnfilteredRowIterator partition, @Nullable Row row)
+    {
+        return ReadResponse.createDigestResponse(new SingletonUnfilteredPartitionIterator(withRow(partition, row)), this).digest(this);
+    }
+
+    /**
+     * Leaves out the deletions of the partition, of ranges and of the row. What is left of the row is newer, and whether
+     * a replica finds an older deletion depends on the sstables that it reads.
+     *
+     * @return a partition with this row alone
+     */
+    public UnfilteredRowIterator withRow(UnfilteredRowIterator partition, @Nullable Row row)
+    {
+        Iterator<Unfiltered> rows = row == null ? Collections.emptyIterator() : Iterators.singletonIterator(withoutDeletion(row));
+        Row staticRow = withoutDeletion(partition.staticRow());
+        return new AbstractUnfilteredRowIterator(metadata(), partition.partitionKey(), DeletionTime.LIVE,
+                                                 columnFilter().fetchedColumns(), staticRow.isEmpty() ? Rows.EMPTY_STATIC_ROW : staticRow, false, partition.stats())
+        {
+            @Override
+            protected Unfiltered computeNext()
+            {
+                return rows.hasNext() ? rows.next() : endOfData();
+            }
+        };
+    }
+
+    /**
+     * Reads the row keys one after the other. Together they are one read of the table.
+     */
+    private final class RowsByKey extends AbstractUnfilteredPartitionIterator
+    {
+        private final ColumnFamilyStore cfs = Keyspace.openAndGetStore(SortedReadCommand.this.metadata());
+        private final ReadExecutionController executionController;
+        private final Iterator<RowKey> keys = rowKeys.iterator();
+        private SinglePartitionReadCommand read;
+
+        private RowsByKey(ReadExecutionController executionController)
+        {
+            this.executionController = executionController;
+        }
+
+        @Override
+        public TableMetadata metadata()
+        {
+            return SortedReadCommand.this.metadata();
+        }
+
+        @Override
+        public boolean hasNext()
+        {
+            return keys.hasNext();
+        }
+
+        @Override
+        public UnfilteredRowIterator next()
+        {
+            checkAborted();
+            RowKey key = keys.next();
+            read = SinglePartitionReadCommand.create(metadata(), nowInSec(), key.partitionKey, columnFilter(), key.filter(metadata().comparator));
+            ImmutableBTreePartition partition = read.readMerged(cfs, executionController);
+            checkAborted();
+            return partition.unfilteredIterator();
+        }
+
+        private void checkAborted()
+        {
+            if (isAborted())
+                throw new QueryCancelledException(SortedReadCommand.this);
+        }
+
+        /**
+         * @param merged this, in the steps of a read
+         * @return the same number of partitions, as the coordinator knows them by their order
+         */
+        private UnfilteredPartitionIterator withoutPurgeable(UnfilteredPartitionIterator merged)
+        {
+            return new AbstractUnfilteredPartitionIterator()
+            {
+                @Override
+                public TableMetadata metadata()
+                {
+                    return merged.metadata();
+                }
+
+                @Override
+                public boolean hasNext()
+                {
+                    return merged.hasNext();
+                }
+
+                @Override
+                public UnfilteredRowIterator next()
+                {
+                    UnfilteredPartitionIterator partition = new SingletonUnfilteredPartitionIterator(merged.next());
+                    return UnfilteredPartitionIterators.getOnlyElement(withoutPurgeableTombstones(partition, cfs, executionController), read);
+                }
+
+                @Override
+                public void close()
+                {
+                    merged.close();
+                }
+            };
+        }
     }
 
     @Override
