@@ -23,6 +23,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
@@ -33,6 +34,8 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import org.junit.After;
 import org.junit.Before;
@@ -87,6 +90,8 @@ import org.apache.cassandra.utils.concurrent.OpOrder;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 /**
@@ -353,7 +358,7 @@ public class CompactTextMemtableIndexTest extends SAITester
     @Test
     public void testDecimalClusteringHybridFilteredBm25() throws Throwable
     {
-        // Exercise comparator-based posting filtering (selective query) and cell-based scoring (broad OR query).
+        // Equal clusterings of the filter and of the memtable have different bytes, for a rare and for a common term.
         String trieTable = null;
         String compactTable = null;
         for (Version version : new Version[]{ Version.GA, Version.JA })
@@ -1576,7 +1581,50 @@ public class CompactTextMemtableIndexTest extends SAITester
     {
         UntypedResultSet expectedRows = execute(queryTemplate.replace("%s", KEYSPACE + '.' + trieTable));
         UntypedResultSet actualRows = execute(queryTemplate.replace("%s", KEYSPACE + '.' + compactTable));
-        assertBm25ResultSetsMatch(expectedRows, actualRows, label + ": " + queryTemplate);
+        if (queryTemplate.contains("bm25_options"))
+            assertBm25ScoresClose(expectedRows, actualRows, limitOf(queryTemplate), label + ": " + queryTemplate);
+        else
+            assertBm25ResultSetsMatch(expectedRows, actualRows, label + ": " + queryTemplate);
+    }
+
+    /**
+     * Searches for some of the terms round the part of each term in format JA, so scores can differ from those of older
+     * formats in the last bits, and rows with nearly equal scores can change places.
+     */
+    private void assertBm25ScoresClose(UntypedResultSet expectedRows, UntypedResultSet actualRows, int limit, String label)
+    {
+        Map<String, Float> expected = scoresByKey(expectedRows, label);
+        Map<String, Float> actual = scoresByKey(actualRows, label);
+        assertEquals(label, expected.size(), actual.size());
+        List<Float> expectedScores = new ArrayList<>(expected.values());
+        List<Float> actualScores = new ArrayList<>(actual.values());
+        for (int i = 0; i < expectedScores.size(); i++)
+            assertEquals(label + " score " + i, expectedScores.get(i), actualScores.get(i), 1e-6f * expectedScores.get(i));
+
+        for (Map.Entry<String, Float> row : actual.entrySet())
+        {
+            // rows with the score at the cut can be others
+            Float score = expected.get(row.getKey());
+            if (score == null && expected.size() == limit)
+                score = expectedScores.get(limit - 1);
+            assertNotNull(label + " unexpected row " + row.getKey(), score);
+            assertEquals(label + " score of " + row.getKey(), score, row.getValue(), 1e-6f * score);
+        }
+    }
+
+    private static int limitOf(String query)
+    {
+        Matcher matcher = Pattern.compile(" LIMIT (\\d+)").matcher(query);
+        assertTrue(query, matcher.find());
+        return Integer.parseInt(matcher.group(1));
+    }
+
+    private static Map<String, Float> scoresByKey(UntypedResultSet rows, String label)
+    {
+        Map<String, Float> scores = new LinkedHashMap<>();
+        for (UntypedResultSet.Row r : rows)
+            assertNull(label + " row twice " + rowKey(r), scores.put(rowKey(r), r.getFloat("score()")));
+        return scores;
     }
 
     private void assertBm25ResultSetsMatch(UntypedResultSet expectedRows, UntypedResultSet actualRows, String label)

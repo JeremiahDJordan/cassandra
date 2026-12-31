@@ -77,6 +77,8 @@ import org.apache.cassandra.exceptions.IsBootstrappingException;
 import org.apache.cassandra.exceptions.ReadFailureException;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.SAITester;
+import org.apache.cassandra.index.sai.SAIUtil;
+import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.io.sstable.DefaultStorageHandler;
 import org.apache.cassandra.io.sstable.SSTable;
 import org.apache.cassandra.io.sstable.StorageHandler;
@@ -359,6 +361,12 @@ public class TrieSaiReadTest extends SAITester
     @Test
     public void testDisjunctiveBm25TopK() throws Throwable
     {
+        testDisjunctiveBm25TopK(Version.GA);
+        testDisjunctiveBm25TopK(Version.JA);
+    }
+
+    private void testDisjunctiveBm25TopK(Version version) throws Throwable
+    {
         String keys = "SELECT pk, ck FROM %s ORDER BY v BM25 OF 'apple banana cherry' LIMIT ";
         String values = "SELECT pk, ck, v FROM %s ORDER BY v BM25 OF 'apple banana cherry' LIMIT ";
         String or = " WITH bm25_options = {'operator': 'OR'}";
@@ -366,6 +374,7 @@ public class TrieSaiReadTest extends SAITester
         SSTableFormat<?, ?> previousFormat = DatabaseDescriptor.getSelectedSSTableFormat();
         try
         {
+            SAIUtil.setCurrentVersion(version);
             for (SSTableFormat<?, ?> format : Arrays.asList(BtiFormat.getInstance(), TrieTableFormat.getInstance()))
             {
                 DatabaseDescriptor.setSelectedSSTableFormat(format);
@@ -410,6 +419,7 @@ public class TrieSaiReadTest extends SAITester
         }
         finally
         {
+            SAIUtil.resetCurrentVersion();
             DatabaseDescriptor.setSelectedSSTableFormat(previousFormat);
         }
     }

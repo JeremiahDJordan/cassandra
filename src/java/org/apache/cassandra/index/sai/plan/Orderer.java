@@ -349,6 +349,14 @@ public class Orderer
     }
 
     /**
+     * @return whether this is a BM25 query for whole words of one column that doesn't need all of them
+     */
+    public boolean isDisjunctiveBM25()
+    {
+        return isBM25() && !usesMultiColumnBM25Engine() && minimumShouldMatch() < getQueryTerms().size();
+    }
+
+    /**
      * @return the earliest version that an index needs for a BM25 query with these options
      */
     public static Version minimumBM25Version(BM25Options options, boolean isMultiColumn)

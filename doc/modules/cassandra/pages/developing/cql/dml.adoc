@@ -381,7 +381,7 @@ searched for them, can't be more than `8000`, and count twice if a `tie_breaker`
 them twice. A query that sets a larger `max_expansions` is refused, and the defaults are lowered to fit. Requires
 `fuzziness` or `prefix`. `FACET BY` is refused with `fuzziness` or `prefix`.
 
-A query on several columns, or with `fuzziness` or `prefix`, can have at most `512` words. Each replica chooses the
+A query on several columns, for any or some of the words, or with `fuzziness` or `prefix`, can have at most `512` words. Each replica chooses the
 expansions and counts the documents and terms for the scores from its own data, so the same row can have another score
 on another replica.
 

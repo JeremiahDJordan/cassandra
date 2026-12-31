@@ -105,6 +105,7 @@ public final class CompactTextMemtableIndex extends AbstractMemtableIndex
     private final AbstractType<?> validator;
     private final boolean tableHasClustering;
     private final boolean canProbePrimaryKeys;
+    private final boolean hasExactKeys;
     private final LongAdder writeCount = new LongAdder();
     private final LongAdder estimatedOnHeapMemoryUsed = new LongAdder();
     private final AtomicBoolean isFlushRequested = new AtomicBoolean();
@@ -140,7 +141,8 @@ public final class CompactTextMemtableIndex extends AbstractMemtableIndex
         this.validator = indexContext.getValidator();
         TableMetadata tableMetadata = indexContext.columnFamilyStore().metadata();
         this.tableHasClustering = !tableMetadata.clusteringColumns().isEmpty();
-        this.canProbePrimaryKeys = canProbePrimaryKeys(memtable, tableMetadata);
+        this.hasExactKeys = hasExactKeys(tableMetadata);
+        this.canProbePrimaryKeys = hasExactKeys || memtable instanceof TrieMemtable;
         this.sensorContext = Context.from(indexContext);
         this.requestTracker = RequestTracker.instance;
         this.boundaries = indexContext.columnFamilyStore().localRangeSplits(shardCount);
@@ -164,10 +166,11 @@ public final class CompactTextMemtableIndex extends AbstractMemtableIndex
         }
     }
 
-    private static boolean canProbePrimaryKeys(@Nullable Memtable memtable, TableMetadata metadata)
+    /**
+     * @return whether equal keys have the same bytes, whatever source they come from
+     */
+    private static boolean hasExactKeys(TableMetadata metadata)
     {
-        if (metadata.clusteringColumns().isEmpty() || memtable instanceof TrieMemtable)
-            return true;
         for (ColumnMetadata col : metadata.clusteringColumns())
         {
             if (!TrieDecodedForm.decodesExactly(col.type))
@@ -791,7 +794,8 @@ public final class CompactTextMemtableIndex extends AbstractMemtableIndex
         int minimum = orderer.minimumShouldMatch();
         List<BM25Utils.DocTF> docs = new ArrayList<>();
         for (int p = startPart; p <= endPart; p++)
-            parts[p].collectBm25Matches(queryContext, queryTerms, queryTermBytes, minimum, keyRange, sortedAllowedKeys, docs);
+            forEachPartRowMatch(p, partVisibleRows(p), queryContext, queryTermBytes, minimum, keyRange, sortedAllowedKeys,
+                                (pk, tfs, docLength) -> docs.add(new IndexedDocTF(pk, docLength, queryTerms, tfs)));
 
         return BM25Utils.computeScores(queryContext,
                                        docs.iterator(),
@@ -809,6 +813,14 @@ public final class CompactTextMemtableIndex extends AbstractMemtableIndex
     public interface TermMatchConsumer
     {
         void accept(PrimaryKey primaryKey, int termFrequency, int docLength);
+    }
+
+    /**
+     * Consumer of the rows that match several terms, with the frequency of each term in the order of the terms.
+     */
+    public interface RowMatchConsumer
+    {
+        void accept(PrimaryKey primaryKey, int[] termFrequencies, int docLength);
     }
 
     public int partCount()
@@ -866,6 +878,18 @@ public final class CompactTextMemtableIndex extends AbstractMemtableIndex
                                      TermMatchConsumer consumer)
     {
         parts[part].forEachTermMatch(visibleRows, queryContext, termBytes, keyRange, sortedAllowedKeys, consumer);
+    }
+
+    public void forEachPartRowMatch(int part,
+                                    int visibleRows,
+                                    QueryContext queryContext,
+                                    byte[][] termBytes,
+                                    int minimumShouldMatch,
+                                    @Nullable AbstractBounds<PartitionPosition> keyRange,
+                                    @Nullable List<PrimaryKey> sortedAllowedKeys,
+                                    RowMatchConsumer consumer)
+    {
+        parts[part].forEachRowMatch(visibleRows, queryContext, termBytes, minimumShouldMatch, keyRange, sortedAllowedKeys, hasExactKeys, consumer);
     }
 
     @Override

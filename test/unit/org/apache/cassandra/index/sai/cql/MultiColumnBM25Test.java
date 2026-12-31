@@ -3028,6 +3028,37 @@ public class MultiColumnBM25Test extends SAITester
         assertThat(dirty).isEqualTo(2);
     }
 
+    /**
+     * The new value is in the same memtable as the one that was ranked.
+     */
+    @Test
+    public void testRowOverwrittenBetweenRankingAndRead() throws Throwable
+    {
+        for (String options : new String[]{ "{'prefix': 'true'}", "{'fuzziness': '1'}" })
+        {
+            createTable("CREATE TABLE %s (k int PRIMARY KEY, body text)");
+            createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+            execute("INSERT INTO %s (k, body) VALUES (1, 'apple')");
+            execute("INSERT INTO %s (k, body) VALUES (2, 'apple filler one two three')");
+
+            String query = "SELECT k FROM %s ORDER BY body BM25 OF 'appl' LIMIT 1 WITH bm25_options = " + options;
+            assertRows(execute(query), row(1));
+
+            Injections.Hold hold = Injections.newHold("ranked_row")
+                                             .add(InvokePointBuilder.newInvokePoint()
+                                                                    .onClass("org.apache.cassandra.index.sai.plan.StorageAttachedIndexSearcher$ScoreOrderedResultRetriever")
+                                                                    .onMethod("readAndValidatePartition")
+                                                                    .atEntry())
+                                             .build();
+            Injections.inject(hold);
+            CompletableFuture<UntypedResultSet> results = CompletableFuture.supplyAsync(() -> execute(query));
+            hold.awaitHeld();
+            execute("INSERT INTO %s (k, body) VALUES (1, 'pear')");
+            hold.release();
+            assertRows(results.get(60, TimeUnit.SECONDS), row(2));
+        }
+    }
+
     @Test
     public void testSingleColumnFuzzyAndPrefixRankedTextParity() throws Throwable
     {
@@ -3409,6 +3440,13 @@ public class MultiColumnBM25Test extends SAITester
         assertRows(execute(multi + "{'operator': 'OR'}", distinctWords(512)), row(1));
         assertInvalidMessage("can't have more than 512 words", multi + "{'operator': 'OR'}", distinctWords(513));
         assertInvalidMessage("can't have more than 512 words", single + "{'operator': 'OR', 'prefix': 'true'}", distinctWords(513));
+        assertRows(execute(single + "{'operator': 'OR'}", distinctWords(512)), row(1));
+        assertInvalidMessage("can't have more than 512 words", single + "{'operator': 'OR'}", distinctWords(513));
+        assertInvalidMessage("can't have more than 512 words", single + "{'minimum_should_match': '2'}", distinctWords(513));
+        // A search of one column for all words has no limit.
+        execute("INSERT INTO %s (k, title) VALUES (2, ?)", distinctWords(600));
+        assertRows(execute("SELECT k FROM %s ORDER BY title BM25 OF ? LIMIT 5", distinctWords(600)), row(2));
+        assertRows(execute(single + "{'minimum_should_match': '100%%'}", distinctWords(600)), row(2));
         // The last letter counts, although the search leaves it out.
         assertInvalidMessage("can't have more than 512 words", single + "{'operator': 'OR', 'prefix': 'true'}", distinctWords(512) + 'z');
     }

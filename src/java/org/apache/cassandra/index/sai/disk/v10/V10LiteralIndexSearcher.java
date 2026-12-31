@@ -1162,7 +1162,7 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
         boolean isOldFormat = metadata.totalTermCount == INVALID_TOTAL_TERM_COUNT
                               || orderer.bm25stats.hasOldFormatIndex();
         double avgDocLength = orderer.bm25stats.getAvgDocLength();
-        if (isOldFormat || limit <= 0 || limit == Integer.MAX_VALUE || avgDocLength <= 0.0 || !Double.isFinite(avgDocLength))
+        if (minimum < queryTerms.size() || isOldFormat || limit <= 0 || limit == Integer.MAX_VALUE || avgDocLength <= 0.0 || !Double.isFinite(avgDocLength))
         {
             if (keys != null)
                 return InvertedIndexSearcher.orderResultsByBM25(sstable, indexContext, metadata, docLengthsMeta, queryContext, keys, orderer);
@@ -1189,8 +1189,6 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
         try
         {
             boolean anyBlockImpacts = false;
-            List<ByteBuffer> presentTerms = minimum < termCount ? new ArrayList<>(termCount) : null;
-            int opened = 0;
             for (int i = 0; i < termCount; i++)
             {
                 queryContext.checkpointPeriodically(i);
@@ -1198,21 +1196,11 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
                 if (postings == null || postings.isEmpty())
                 {
                     FileUtils.closeQuietly(postings);
-                    if (opened + termCount - i - 1 < minimum)
-                        return CloseableIterator.emptyIterator();
-                    continue;
+                    return CloseableIterator.emptyIterator();
                 }
-                postingLists[opened++] = postings;
-                if (presentTerms != null)
-                    presentTerms.add(queryTerms.get(i));
+                postingLists[i] = postings;
                 if (postings instanceof V10PostingList && ((V10PostingList) postings).hasBlockImpacts())
                     anyBlockImpacts = true;
-            }
-
-            if (opened < termCount)
-            {
-                postingLists = Arrays.copyOf(postingLists, opened);
-                queryTerms = presentTerms;
             }
 
             if (!anyBlockImpacts && keys == null)
@@ -1250,7 +1238,6 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
                                                                                   docLengthsReader,
                                                                                   postingLists,
                                                                                   queryTerms,
-                                                                                  minimum,
                                                                                   orderer.bm25stats,
                                                                                   queryContext,
                                                                                   limit,

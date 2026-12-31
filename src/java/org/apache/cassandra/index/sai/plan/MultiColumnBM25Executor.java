@@ -208,6 +208,18 @@ public final class MultiColumnBM25Executor
             prepared = query.prepare(docCounts, totalTermCounts, fieldTermDfs);
         }
 
+        if (fieldCount == 1 && canScoreDirectly(query.context(0), views[0]))
+        {
+            try
+            {
+                return scoreDirectly(controller, cfs, command, views[0], orderer, query, prepared, mergeRange, queryContext, softLimit, candidates);
+            }
+            catch (IOException e)
+            {
+                throw new UncheckedIOException(e);
+            }
+        }
+
         ColumnFamilyStore.ViewFragment consistentView = consistentViewFragment(views);
         if (consistentView != null && softLimit > 0 && softLimit != Integer.MAX_VALUE)
         {
@@ -240,6 +252,187 @@ public final class MultiColumnBM25Executor
                                      executionController,
                                      softLimit,
                                      candidates);
+    }
+
+    /**
+     * @return whether the SSTable indexes of the view have all that the scores of a search of this column alone depend on
+     */
+    static boolean canScoreDirectly(IndexContext context, QueryView view)
+    {
+        if (!context.getDefinition().isRegular())
+            return false;
+        for (SSTableIndex index : view.sstableIndexes)
+        {
+            if (!hasDirectScores(index))
+                return false;
+        }
+        return true;
+    }
+
+    /**
+     * Scores each index of a single column by itself. The reader drops a row without a live cell of the column, or with
+     * one from another source. A cell that is overwritten in the same memtable after it was scored is from the same source,
+     * so {@link PrimaryKeyWithMultiColumnScore} scores the rows of searches with fuzziness or prefix again.
+     */
+    private static CloseableIterator<PrimaryKeyWithSortKey> scoreDirectly(QueryController controller,
+                                                                          ColumnFamilyStore cfs,
+                                                                          ReadCommand command,
+                                                                          QueryView view,
+                                                                          Orderer orderer,
+                                                                          MultiColumnBM25Query query,
+                                                                          MultiColumnBM25Query.Prepared prepared,
+                                                                          AbstractBounds<PartitionPosition> mergeRange,
+                                                                          QueryContext queryContext,
+                                                                          int softLimit,
+                                                                          @Nullable List<PrimaryKey> candidates) throws IOException
+    {
+        List<PrimaryKey> sortedCandidates = candidates == null ? null : sortCopy(candidates);
+        List<CloseableIterator<PrimaryKeyWithSortKey>> iterators = new ArrayList<>();
+        try
+        {
+            for (SSTableIndex index : view.sstableIndexes)
+            {
+                scoreV10Sstable(controller,
+                                cfs,
+                                command,
+                                view.viewFragment,
+                                index.getSSTable(),
+                                new SSTableIndex[]{ index },
+                                null,
+                                false,
+                                Collections.emptyList(),
+                                query,
+                                prepared,
+                                mergeRange,
+                                queryContext,
+                                null,
+                                softLimit,
+                                sortedCandidates,
+                                iterators);
+            }
+            for (MemtableIndex index : view.memtableIndexes)
+            {
+                if (index.isEmpty())
+                    continue;
+                if (!(index instanceof CompactTextMemtableIndex))
+                {
+                    iterators.add(scoreCells(command, index, query, prepared, mergeRange, queryContext, sortedCandidates));
+                    continue;
+                }
+                DirtyMemtableSource source = prepareDirtyMemtableSource(index.getMemtable(), new MemtableIndex[]{ index }, null, query, prepared, mergeRange);
+                addMemtableRows(controller,
+                                cfs,
+                                command,
+                                source,
+                                Collections.emptySet(),
+                                Collections.emptySet(),
+                                query,
+                                prepared,
+                                mergeRange,
+                                queryContext,
+                                softLimit,
+                                sortedCandidates,
+                                iterators);
+            }
+            return merge(iterators, orderer);
+        }
+        catch (Throwable t)
+        {
+            FileUtils.closeQuietly(iterators);
+            throw t;
+        }
+    }
+
+    private static void addMemtableRows(QueryController controller,
+                                        ColumnFamilyStore cfs,
+                                        ReadCommand command,
+                                        DirtyMemtableSource source,
+                                        Set<PrimaryKey> sharedKeys,
+                                        Set<PrimaryKey> multiMemtableExcluded,
+                                        MultiColumnBM25Query query,
+                                        MultiColumnBM25Query.Prepared prepared,
+                                        AbstractBounds<PartitionPosition> mergeRange,
+                                        QueryContext queryContext,
+                                        int softLimit,
+                                        @Nullable List<PrimaryKey> sortedCandidates,
+                                        List<CloseableIterator<PrimaryKeyWithSortKey>> out)
+    {
+        CompactMemtableIterator iterator = new CompactMemtableIterator(controller,
+                                                                       cfs,
+                                                                       command,
+                                                                       source.memtable,
+                                                                       source.compact,
+                                                                       source.visibleRowsByField,
+                                                                       source.wordTerms,
+                                                                       source.startPart,
+                                                                       source.endPart,
+                                                                       sharedKeys,
+                                                                       multiMemtableExcluded,
+                                                                       query,
+                                                                       prepared,
+                                                                       mergeRange,
+                                                                       queryContext,
+                                                                       softLimit,
+                                                                       sortedCandidates);
+        iterator.fillInitialBatch();
+        if (iterator.hasBufferedRows())
+            out.add(iterator);
+        else
+            FileUtils.closeQuietly(iterator);
+    }
+
+    private static CloseableIterator<PrimaryKeyWithSortKey> merge(List<CloseableIterator<PrimaryKeyWithSortKey>> iterators, Orderer orderer)
+    {
+        if (iterators.isEmpty())
+            return CloseableIterator.emptyIterator();
+        return iterators.size() == 1 ? iterators.get(0) : MergeIterator.getNonReducingCloseable(iterators, orderer.getComparator());
+    }
+
+    /**
+     * Scores the matches in a memtable index without frequencies, or the given rows, by their cells.
+     */
+    private static CloseableIterator<PrimaryKeyWithSortKey> scoreCells(ReadCommand command,
+                                                                       MemtableIndex index,
+                                                                       MultiColumnBM25Query query,
+                                                                       MultiColumnBM25Query.Prepared prepared,
+                                                                       AbstractBounds<PartitionPosition> mergeRange,
+                                                                       QueryContext queryContext,
+                                                                       @Nullable List<PrimaryKey> candidates)
+    {
+        KeyRangeIterator matches = null;
+        if (candidates == null)
+        {
+            List<KeyRangeIterator> ofTerms = new ArrayList<>();
+            for (int w = 0; w < prepared.fieldWordCount(0); w++)
+            {
+                for (WeightedTerm term : prepared.wordTerms(0, w))
+                    ofTerms.add(index.search(queryContext, new Expression(query.context(0)).add(Operator.ANALYZER_MATCHES, term.term), mergeRange));
+            }
+            matches = KeyRangeUnionIterator.build(ofTerms);
+        }
+        try
+        {
+            Memtable memtable = index.getMemtable();
+            AbstractAnalyzer[] docAnalyzers = prepared.createDocAnalyzers();
+            List<PrimaryKeyWithSortKey> scored = new ArrayList<>();
+            Iterator<? extends PrimaryKey> keys = matches == null ? candidates.iterator() : matches;
+            while (keys.hasNext())
+            {
+                queryContext.checkpoint();
+                PrimaryKey pk = keys.next();
+                Partition partition = memtable.getPartition(pk.partitionKey());
+                Row row = partition == null ? null : partition.getRow(pk.clustering());
+                float score = row == null ? Float.NaN : prepared.scoreRow(pk.partitionKey(), row, command.nowInSec(), docAnalyzers);
+                if (!Float.isNaN(score))
+                    scored.add(new PrimaryKeyWithMultiColumnScore(query.context(0), query.contexts(), memtable, pk, score, prepared));
+            }
+            Collections.sort(scored);
+            return CloseableIterator.wrap(scored.iterator());
+        }
+        finally
+        {
+            FileUtils.closeQuietly(matches);
+        }
     }
 
     private static MultiColumnBM25Query.Prepared prepareWithExpansions(MultiColumnBM25Query query,
@@ -661,41 +854,25 @@ public final class MultiColumnBM25Executor
             Set<PrimaryKey> multiMemtableExcluded = memtableOverlap == null ? Collections.emptySet() : memtableOverlap.excluded;
             for (int m = 0; m < memtableSources.size(); m++)
             {
-                DirtyMemtableSource source = memtableSources.get(m);
-                CompactMemtableIterator iter = new CompactMemtableIterator(controller,
-                                                                           cfs,
-                                                                           command,
-                                                                           source.memtable,
-                                                                           source.compact,
-                                                                           source.visibleRowsByField,
-                                                                           source.wordTerms,
-                                                                           source.startPart,
-                                                                           source.endPart,
-                                                                           memtableSharedKeys,
-                                                                           multiMemtableExcluded,
-                                                                           query,
-                                                                           prepared,
-                                                                           mergeRange,
-                                                                           queryContext,
-                                                                           softLimit,
-                                                                           sortedCandidates);
-                iter.fillInitialBatch();
-                if (iter.hasBufferedRows())
-                    cleanIterators.add(iter);
-                else
-                    FileUtils.closeQuietly(iter);
+                addMemtableRows(controller,
+                                cfs,
+                                command,
+                                memtableSources.get(m),
+                                memtableSharedKeys,
+                                multiMemtableExcluded,
+                                query,
+                                prepared,
+                                mergeRange,
+                                queryContext,
+                                softLimit,
+                                sortedCandidates,
+                                cleanIterators);
             }
 
             // Build upper-bound max-heap for divided/TTL rows that can reach minimumShouldMatch.
             PriorityQueue<DividedCandidate> dividedHeap = buildDividedHeap(dividedUpperBounds);
 
-            CloseableIterator<PrimaryKeyWithSortKey> cleanMerged;
-            if (cleanIterators.isEmpty())
-                cleanMerged = CloseableIterator.emptyIterator();
-            else if (cleanIterators.size() == 1)
-                cleanMerged = cleanIterators.get(0);
-            else
-                cleanMerged = MergeIterator.getNonReducingCloseable(cleanIterators, orderer.getComparator());
+            CloseableIterator<PrimaryKeyWithSortKey> cleanMerged = merge(cleanIterators, orderer);
 
             if (dividedHeap.isEmpty())
             {
@@ -749,19 +926,26 @@ public final class MultiColumnBM25Executor
             if (index == null)
                 continue;
             hasAnyIndex = true;
-            if (!index.getVersion().onOrAfter(Version.JA) || index.hasTruncatedTerms())
+            if (!hasDirectScores(index))
                 return false;
-            List<Segment> segments = index.getSegments();
-            for (int s = 0; s < segments.size(); s++)
-            {
-                Segment seg = segments.get(s);
-                if (seg.metadata.totalTermCount == INVALID_TOTAL_TERM_COUNT
-                    || !(seg.indexSearcher() instanceof V10LiteralIndexSearcher)
-                    || ((V10LiteralIndexSearcher) seg.indexSearcher()).hasTruncatedTerms())
-                    return false;
-            }
         }
         return hasAnyIndex;
+    }
+
+    private static boolean hasDirectScores(SSTableIndex index)
+    {
+        if (!index.getVersion().onOrAfter(Version.JA) || index.hasTruncatedTerms())
+            return false;
+        List<Segment> segments = index.getSegments();
+        for (int s = 0; s < segments.size(); s++)
+        {
+            Segment seg = segments.get(s);
+            if (seg.metadata.totalTermCount == INVALID_TOTAL_TERM_COUNT
+                || !(seg.indexSearcher() instanceof V10LiteralIndexSearcher)
+                || ((V10LiteralIndexSearcher) seg.indexSearcher()).hasTruncatedTerms())
+                return false;
+        }
+        return true;
     }
 
     private static boolean allCompactCompatible(MemtableIndex[] indexes)
@@ -956,7 +1140,8 @@ public final class MultiColumnBM25Executor
                     docLengthsReaders[f] = ((V10LiteralIndexSearcher) seg.indexSearcher()).openDocLengthsReader();
                 }
 
-                boolean sstableNeedsTombstoneRescore = sstable.mayHaveTombstones()
+                boolean sstableNeedsTombstoneRescore = fieldCount > 1
+                                                       && sstable.mayHaveTombstones()
                                                        && (cfs.metadata().enforceStrictLiveness()
                                                            || anyFieldSegmentMayHaveShadowedRows(activeSegs));
                 if (hasSharedExclusions || !dirtyMemtables.isEmpty() || sstableNeedsTombstoneRescore)
@@ -2215,6 +2400,7 @@ public final class MultiColumnBM25Executor
         private final IndexContext primaryContext;
         @Nullable
         private AbstractAnalyzer[] docAnalyzers;
+        private final boolean scoresRowByRow;
 
         private int currentBatchK;
         private boolean hasCeiling;
@@ -2262,6 +2448,7 @@ public final class MultiColumnBM25Executor
             this.hasClustering = cfs.metadata().hasClustering();
             this.contexts = query.contexts();
             this.primaryContext = contexts.get(0);
+            this.scoresRowByRow = contexts.size() == 1 && !query.hasAnyPattern();
             this.currentBatchK = Math.min(Math.max(softLimit, MIN_REFILL_BATCH), MAX_WAND_BATCH);
         }
 
@@ -2303,6 +2490,11 @@ public final class MultiColumnBM25Executor
             for (int p = startPart; p <= endPart; p++)
             {
                 queryContext.checkpoint();
+                if (scoresRowByRow)
+                {
+                    truncated |= scoreRows(p, heap, batchK);
+                    continue;
+                }
                 Map<PrimaryKey, RowAccumulator> rows = new HashMap<>();
                 if (prepared.isPerFieldMode())
                 {
@@ -2330,6 +2522,45 @@ public final class MultiColumnBM25Executor
             batch = drained;
             batchPos = 0;
             exhausted = !truncated;
+        }
+
+        /**
+         * Scores the matches of a search for whole words of one column.
+         *
+         * @return whether a row didn't fit in the heap
+         */
+        private boolean scoreRows(int p, PriorityQueue<ScoredPrimaryKey> heap, int batchK)
+        {
+            WeightedTerm[][] ofWords = wordTerms[0];
+            List<WeightedTerm> terms = new ArrayList<>(ofWords.length);
+            List<Integer> words = new ArrayList<>(ofWords.length);
+            for (int w = 0; w < ofWords.length; w++)
+            {
+                for (int t = 0; t < ofWords[w].length; t++)
+                {
+                    terms.add(ofWords[w][t]);
+                    words.add(Integer.valueOf(w));
+                }
+            }
+            byte[][] termBytes = new byte[terms.size()][];
+            for (int t = 0; t < termBytes.length; t++)
+                termBytes[t] = terms.get(t).bytes;
+
+            boolean[] truncated = new boolean[1];
+            compact[0].forEachPartRowMatch(p, visibleRowsByField[0][p], queryContext, termBytes, prepared.minimumShouldMatch(), mergeRange, sortedAllowedKeys, (pk, tfs, docLen) -> {
+                if (isExcludedFromClean(pk))
+                    return;
+                RowAccumulator accumulator = new RowAccumulator(prepared);
+                for (int t = 0; t < tfs.length; t++)
+                {
+                    if (tfs[t] > 0)
+                        accumulator.add(0, words.get(t).intValue(), terms.get(t).weight, tfs[t], docLen);
+                }
+                float score = accumulator.score();
+                if (!Float.isNaN(score) && offerCandidate(pk, score, heap, batchK))
+                    truncated[0] = true;
+            });
+            return truncated[0];
         }
 
         /**
@@ -2417,6 +2648,9 @@ public final class MultiColumnBM25Executor
 
         private float verifyMemtableRowScore(PrimaryKey pk, float indexScore)
         {
+            // The reader drops a row whose only cell is gone.
+            if (contexts.size() == 1)
+                return indexScore;
             Partition part = memtable.getPartition(pk.partitionKey());
             if (part == null)
                 return Float.NaN;

@@ -258,6 +258,10 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     @Nullable
     private ReadExecutionController executionController;
 
+    // Whether MultiColumnBM25Executor scores the rows, null before the first use
+    @Nullable
+    private Boolean usesMultiColumnBM25Executor;
+
     void setExecutionController(ReadExecutionController executionController)
     {
         this.executionController = executionController;
@@ -1707,7 +1711,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     @Override
     public CloseableIterator<PrimaryKeyWithSortKey> getTopKRows(Expression predicate, int softLimit)
     {
-        if (orderer.usesMultiColumnBM25Engine())
+        if (usesMultiColumnBM25Executor())
             return MultiColumnBM25Executor.execute(this, cfs, command, orderer, mergeRange, queryContext, executionController, softLimit, null);
         // these select no range of the terms, so only the filter of the rows checks them
         boolean isSlice = predicate != null && !predicate.getOp().isNullPredicate() && predicate.getOp() != Expression.Op.NOT_MATCH;
@@ -2115,7 +2119,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
     {
         Tracing.logAndTrace(logger, "SAI predicates produced {} keys", sourceKeys.size());
 
-        if (orderer.usesMultiColumnBM25Engine())
+        if (usesMultiColumnBM25Executor())
             return MultiColumnBM25Executor.execute(this, cfs, command, orderer, mergeRange, queryContext, executionController, softLimit, sourceKeys);
 
         List<PrimaryKey> keys = orderer.context.getDefinition().isStatic() ? toStaticRowKeys(sourceKeys) : sourceKeys;
@@ -2130,6 +2134,19 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
                                                                                      totalRows);
         startAnnSearch(softLimit);
         return searchTopKRows(memtableSearcher, ssTableSearcher, keys);
+    }
+
+    /**
+     * Decided once for all sources of the query, as {@link MultiColumnBM25Executor} gives other scores than the searchers
+     * of a single column.
+     */
+    private boolean usesMultiColumnBM25Executor()
+    {
+        if (usesMultiColumnBM25Executor == null)
+            usesMultiColumnBM25Executor = Boolean.valueOf(orderer.usesMultiColumnBM25Engine()
+                                                          || (orderer.isDisjunctiveBM25()
+                                                              && MultiColumnBM25Executor.canScoreDirectly(orderer.context, getOrderingQueryView())));
+        return usesMultiColumnBM25Executor.booleanValue();
     }
 
     private QueryView getOrderingQueryView()

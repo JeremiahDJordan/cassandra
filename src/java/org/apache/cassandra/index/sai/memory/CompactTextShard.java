@@ -59,7 +59,6 @@ import org.apache.cassandra.index.sai.analyzer.ByteLimitedMaterializer;
 import org.apache.cassandra.index.sai.analyzer.LuceneAnalyzer;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
-import org.apache.cassandra.index.sai.utils.BM25Utils;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.io.sstable.SSTableReadsListener;
 import org.apache.cassandra.io.util.FileUtils;
@@ -1390,19 +1389,20 @@ final class CompactTextShard
         }
     }
 
-    void collectBm25Matches(QueryContext queryContext,
-                            List<ByteBuffer> queryTerms,
-                            byte[][] queryTermBytes,
-                            int minimumShouldMatch,
-                            @Nullable AbstractBounds<PartitionPosition> keyRange,
-                            @Nullable List<PrimaryKey> sortedAllowedKeys,
-                            List<BM25Utils.DocTF> out)
+    /**
+     * Calls the consumer for each row with at least {@code minimumShouldMatch} of the terms.
+     */
+    void forEachRowMatch(int visibleRows,
+                         QueryContext queryContext,
+                         byte[][] queryTermBytes,
+                         int minimumShouldMatch,
+                         @Nullable AbstractBounds<PartitionPosition> keyRange,
+                         @Nullable List<PrimaryKey> sortedAllowedKeys,
+                         boolean hasExactKeys,
+                         CompactTextMemtableIndex.RowMatchConsumer consumer)
     {
         MemoryText current = text;
-        if (current == null || minimumShouldMatch <= 0)
-            return;
-        int visibleRows = current.rows();
-        if (visibleRows == 0)
+        if (current == null || visibleRows <= 0 || minimumShouldMatch <= 0)
             return;
 
         int termCount = queryTermBytes.length;
@@ -1450,6 +1450,8 @@ final class CompactTextShard
         }
 
         boolean unbounded = keyRange == null || (keyRange.left.isMinimum() && keyRange.right.isMinimum());
+        int[] allowedRows = sortedAllowedKeys == null || !hasExactKeys ? null : rowsOf(sortedAllowedKeys, visibleRows);
+        int nextAllowed = 0;
         int iterCount = 0;
 
         while (true)
@@ -1473,6 +1475,15 @@ final class CompactTextShard
 
             queryContext.checkpointPeriodically(iterCount++);
 
+            if (allowedRows != null)
+            {
+                while (nextAllowed < allowedRows.length && allowedRows[nextAllowed] < pivot)
+                    nextAllowed++;
+                if (nextAllowed == allowedRows.length)
+                    break;
+                pivot = allowedRows[nextAllowed];
+            }
+
             if (currentRows[order[0]] < pivot)
             {
                 for (int k = 0; k < activeCount && currentRows[order[k]] < pivot; k++)
@@ -1491,7 +1502,7 @@ final class CompactTextShard
             {
                 PrimaryKey pk = primaryKey(pivot);
                 if ((unbounded || keyRange.contains(pk.partitionKey()))
-                    && (sortedAllowedKeys == null || Collections.binarySearch(sortedAllowedKeys, pk) >= 0))
+                    && (sortedAllowedKeys == null || allowedRows != null || Collections.binarySearch(sortedAllowedKeys, pk) >= 0))
                 {
                     int[] tfs = new int[termCount];
                     for (int k = 0; k < matchEnd; k++)
@@ -1499,7 +1510,7 @@ final class CompactTextShard
                         int idx = order[k];
                         tfs[activeOrigIdx[idx]] = activeLists[idx].frequency();
                     }
-                    out.add(new CompactTextMemtableIndex.IndexedDocTF(pk, docLength(pivot), queryTerms, tfs));
+                    consumer.accept(pk, tfs, docLength(pivot));
                 }
             }
 
@@ -1509,6 +1520,31 @@ final class CompactTextShard
                 currentRows[idx] = activeLists[idx].next();
             }
         }
+    }
+
+    /**
+     * @return the rows of those of the keys that are in this shard, in ascending order, or null if one of them was written
+     * again after the visible rows
+     */
+    @Nullable
+    private int[] rowsOf(List<PrimaryKey> keys, int visibleRows)
+    {
+        int[] rows = new int[keys.size()];
+        int count = 0;
+        for (int i = 0; i < keys.size(); i++)
+        {
+            PrimaryKey key = keys.get(i);
+            if (!keyBounds.contains(key.partitionKey()))
+                continue;
+            int row = findRow(key);
+            if (row >= visibleRows)
+                return null;
+            if (row >= 0)
+                rows[count++] = row;
+        }
+        rows = Arrays.copyOf(rows, count);
+        Arrays.sort(rows);
+        return rows;
     }
 
     @Nullable

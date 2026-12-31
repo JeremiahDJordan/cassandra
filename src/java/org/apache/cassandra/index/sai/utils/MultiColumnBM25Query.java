@@ -491,7 +491,7 @@ public final class MultiColumnBM25Query
 
     private static InvalidRequestException tooManyWords()
     {
-        return new InvalidRequestException("A BM25 query on several columns, or with fuzziness or prefix, can't have more than " + TextQuery.MAX_WORDS + " words");
+        return new InvalidRequestException("A BM25 query on several columns, for any or some of the words, or with fuzziness or prefix, can't have more than " + TextQuery.MAX_WORDS + " words");
     }
 
     private static List<Word> distinct(List<Word> words)
@@ -1119,6 +1119,14 @@ public final class MultiColumnBM25Query
         public int minimumShouldMatch()
         {
             return minimumShouldMatch;
+        }
+
+        /**
+         * @return whether the search has fuzziness or prefix
+         */
+        public boolean hasPatternOptions()
+        {
+            return query.options.hasPatternOptions();
         }
 
         /**

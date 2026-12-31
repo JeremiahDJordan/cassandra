@@ -118,7 +118,11 @@ public class FormatJABm25WandParityTest extends SAITester
             "SELECT pk, score() FROM %s ORDER BY body BM25 OF 'alpha beta gamma' LIMIT 10",
             "SELECT pk, score() FROM %s ORDER BY body BM25 OF 'alpha beta gamma delta epsilon' LIMIT 10",
             "SELECT pk, score() FROM %s ORDER BY body BM25 OF 'alpha beta gamma delta epsilon' LIMIT 50",
-            "SELECT pk, score() FROM %s ORDER BY body BM25 OF 'alpha rareterm' LIMIT 10"
+            "SELECT pk, score() FROM %s ORDER BY body BM25 OF 'alpha rareterm' LIMIT 10",
+            "SELECT pk, score() FROM %s ORDER BY body BM25 OF 'alpha rareterm' LIMIT 10 WITH bm25_options = {'operator': 'OR'}",
+            "SELECT pk, score() FROM %s ORDER BY body BM25 OF 'alpha beta gamma' LIMIT 50 WITH bm25_options = {'operator': 'OR'}",
+            "SELECT pk, score() FROM %s ORDER BY body BM25 OF 'alpha beta gamma delta epsilon' LIMIT 50 WITH bm25_options = {'minimum_should_match': '2'}",
+            "SELECT pk, score() FROM %s ORDER BY body BM25 OF 'alpha beta missing rareterm' LIMIT 1000 WITH bm25_options = {'operator': 'OR'}"
         };
 
         for (String q : queries)

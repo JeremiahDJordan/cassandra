@@ -20,6 +20,7 @@ import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 
+import org.apache.cassandra.Util;
 import org.apache.cassandra.cache.ChunksInUse;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.db.RowUpdateBuilder;
@@ -140,6 +141,44 @@ public class BM25DisjunctiveTest extends SAITester
         execute("INSERT INTO %s (k, body, category) VALUES (7, 'red green', 1)");
         assertFiltered("red green", TWO, row(7));
         assertRows(execute(query.replace("LIMIT 10", "LIMIT 1") + OR), row(7));
+    }
+
+    @Test
+    public void testStaleRowsInOtherSources() throws Throwable
+    {
+        SAIUtil.setCurrentVersion(Version.JA);
+        for (String positions : new String[]{ "false", "true" })
+        {
+            createTable("CREATE TABLE %s (k int PRIMARY KEY, body text, category int)");
+            disableCompaction();
+            createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'english', 'positions': '" + positions + "'}");
+            createIndex("CREATE CUSTOM INDEX ON %s(category) USING 'StorageAttachedIndex'");
+            // rows 1 to 5 have the best scores as long as their first values are used
+            for (int k = 1; k <= 5; k++)
+                execute("INSERT INTO %s (k, body, category) VALUES (?, 'red green blue', 1)", k);
+            execute("INSERT INTO %s (k, body, category) VALUES (6, 'red green black white', 1)");
+            execute("INSERT INTO %s (k, body, category) VALUES (7, 'red black white yellow', 1)");
+            execute("INSERT INTO %s (k, body, category) VALUES (8, 'red green blue', 1) USING TTL 1");
+            flush();
+
+            execute("UPDATE %s SET body = 'blue black white yellow brown purple orange' WHERE k = 1");
+            execute("DELETE FROM %s WHERE k = 2");
+            execute("DELETE body FROM %s WHERE k = 3");
+            execute("UPDATE %s USING TTL 1 SET body = 'red green' WHERE k = 4");
+            execute("UPDATE %s SET body = 'black' WHERE k = 5");
+            Util.spinAssertEquals(0, () -> execute("SELECT k FROM %s WHERE k IN (4, 8) AND body : 'red' ALLOW FILTERING").size(), 10);
+
+            String query = SELECT.replace("SELECT k", "SELECT k, score()");
+            beforeAndAfterFlush(() -> {
+                Object[][] any = getRows(execute(query + OR));
+                assertRowsIgnoringOrder(execute(SELECT + OR), row(1), row(6), row(7));
+                assertRows(execute(SELECT.replace("LIMIT 10", "LIMIT 1") + OR), row(6));
+                assertRows(execute(SELECT + TWO), row(6));
+                assertRows(execute(query + TWO), any[0]);
+                assertFiltered("red green blue", OR, row(1), row(6), row(7));
+                assertFiltered("red green blue", TWO, row(6));
+            });
+        }
     }
 
     @Test

@@ -83,6 +83,10 @@ public final class PrimaryKeyWithMultiColumnScore extends PrimaryKeyWithScore
     @Override
     public boolean isIndexDataValid(Row row, long nowInSecs)
     {
+        // As for other searches of one column, a cell from the source is taken for the scored one.
+        if (contexts.size() == 1 && sourceTable != null && !prepared.hasPatternOptions())
+            return super.isIndexDataValid(row, nowInSecs);
+
         if (row.isStatic())
             return true;
 
