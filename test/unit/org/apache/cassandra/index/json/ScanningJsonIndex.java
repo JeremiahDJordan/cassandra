@@ -88,6 +88,8 @@ import org.apache.cassandra.index.sai.plan.QueryController;
 import org.apache.cassandra.index.transactions.IndexTransaction;
 import org.apache.cassandra.io.sstable.SSTableReadsListener;
 import org.apache.cassandra.schema.IndexMetadata;
+import org.apache.cassandra.service.reads.sorted.RowKey;
+import org.apache.cassandra.service.reads.sorted.SortedPlace;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.memory.HeapCloner;

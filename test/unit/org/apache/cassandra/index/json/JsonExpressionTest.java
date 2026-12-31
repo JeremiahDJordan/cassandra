@@ -47,6 +47,8 @@ import org.apache.cassandra.index.json.text.TextStatistics;
 import org.apache.cassandra.index.json.text.Texts;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.service.reads.sorted.RowKey;
+import org.apache.cassandra.service.reads.sorted.SortedPlace;
 import org.apache.cassandra.utils.ByteBufferUtil;
 
 import static org.assertj.core.api.Assertions.assertThat;

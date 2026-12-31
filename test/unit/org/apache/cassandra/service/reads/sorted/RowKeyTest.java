@@ -13,7 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-package org.apache.cassandra.index.json;
+package org.apache.cassandra.service.reads.sorted;
 
 import java.math.BigDecimal;
 import java.math.BigInteger;

@@ -37,19 +37,19 @@ import org.apache.cassandra.db.partitions.ImmutableBTreePartition;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.index.json.AbstractJsonIndex;
-import org.apache.cassandra.index.json.CheckedInput;
 import org.apache.cassandra.index.json.FilteredKeys;
 import org.apache.cassandra.index.json.JsonExpression;
-import org.apache.cassandra.index.json.RowKey;
 import org.apache.cassandra.index.json.SortedEntries;
-import org.apache.cassandra.index.json.SortedPlace;
 import org.apache.cassandra.index.json.query.Filter;
 import org.apache.cassandra.index.json.text.RankedText;
 import org.apache.cassandra.index.json.text.SearchLimit;
 import org.apache.cassandra.index.json.text.SearchSteps;
 import org.apache.cassandra.index.json.text.TextQuery;
+import org.apache.cassandra.io.util.CheckedInput;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
+import org.apache.cassandra.service.reads.sorted.RowKey;
+import org.apache.cassandra.service.reads.sorted.SortedPlace;
 import org.apache.cassandra.tracing.Tracing;
 
 /**

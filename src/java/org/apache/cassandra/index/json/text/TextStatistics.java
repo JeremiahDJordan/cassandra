@@ -27,10 +27,10 @@ import java.util.TreeMap;
 import javax.annotation.Nullable;
 
 import org.apache.cassandra.db.TypeSizes;
-import org.apache.cassandra.index.json.CheckedInput;
 import org.apache.cassandra.index.json.pattern.Expansions.Expansion;
 import org.apache.cassandra.index.json.pattern.Words;
 import org.apache.cassandra.io.IVersionedSerializer;
+import org.apache.cassandra.io.util.CheckedInput;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.net.MessagingService;

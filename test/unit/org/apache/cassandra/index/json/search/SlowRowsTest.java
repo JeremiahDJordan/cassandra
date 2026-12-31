@@ -30,11 +30,11 @@ import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.index.json.JsonCQLTester;
-import org.apache.cassandra.index.json.RowKey;
 import org.apache.cassandra.index.json.ScanningJsonIndex;
 import org.apache.cassandra.index.json.text.SearchSteps;
 import org.apache.cassandra.index.sai.utils.AbortedOperationException;
 import org.apache.cassandra.inject.Injections;
+import org.apache.cassandra.service.reads.sorted.RowKey;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 

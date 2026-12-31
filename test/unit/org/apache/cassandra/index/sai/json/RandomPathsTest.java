@@ -46,10 +46,10 @@ import org.apache.cassandra.index.json.JsonTableModel.Query;
 import org.apache.cassandra.index.json.JsonTableModel.Row;
 import org.apache.cassandra.index.json.JsonTableModel.Write;
 import org.apache.cassandra.index.json.RandomJsonTable;
-import org.apache.cassandra.index.json.RowKey;
 import org.apache.cassandra.index.json.query.SortOrder;
 import org.apache.cassandra.index.json.search.NarrowSearches;
 import org.apache.cassandra.index.sai.disk.json.PatternWalks;
+import org.apache.cassandra.service.reads.sorted.RowKey;
 import org.apache.cassandra.utils.ByteBufferUtil;
 
 import static com.google.common.util.concurrent.Uninterruptibles.sleepUninterruptibly;

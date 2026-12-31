@@ -21,8 +21,8 @@ import java.util.concurrent.ConcurrentHashMap;
 import javax.annotation.Nullable;
 
 import org.apache.cassandra.index.json.KeyColumns;
-import org.apache.cassandra.index.json.RowKey;
 import org.apache.cassandra.index.json.query.SortOrder;
+import org.apache.cassandra.service.reads.sorted.RowKey;
 
 /**
  * Where some documents of a segment are in the order of the paths that queries sorted by. A document doesn't change, so this is known from its first read on.

@@ -33,9 +33,8 @@ import org.apache.cassandra.exceptions.IncompatibleMessagingVersionException;
 import org.apache.cassandra.index.Index;
 import org.apache.cassandra.index.SecondaryIndexManager;
 import org.apache.cassandra.index.json.AbstractJsonIndex;
-import org.apache.cassandra.index.json.CheckedInput;
-import org.apache.cassandra.index.json.RowKey;
 import org.apache.cassandra.io.IVersionedSerializer;
+import org.apache.cassandra.io.util.CheckedInput;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.net.IVerbHandler;
@@ -44,6 +43,7 @@ import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.TableId;
 import org.apache.cassandra.schema.TableMetadata;
+import org.apache.cassandra.service.reads.sorted.RowKey;
 import org.apache.cassandra.utils.UUIDSerializer;
 
 /**
@@ -129,7 +129,7 @@ public final class RowsRequest
             out.writeUnsignedVInt(request.page);
             out.writeUnsignedVInt32(request.keys.size());
             for (RowKey key : request.keys)
-                SearchBatch.writeKey(key, out);
+                key.serialize(out);
             out.writeUnsignedVInt(request.usedSteps);
         }
 
@@ -144,7 +144,7 @@ public final class RowsRequest
             int count = CheckedInput.readCount(in, Integer.MAX_VALUE);
             List<RowKey> keys = new ArrayList<>();
             for (int i = 0; i < count; i++)
-                keys.add(SearchBatch.readKey(in));
+                keys.add(RowKey.deserialize(in));
             return new RowsRequest(table, index, columns, nowInSec, keys, page, in.readUnsignedVInt());
         }
 
@@ -159,7 +159,7 @@ public final class RowsRequest
                         + TypeSizes.sizeofUnsignedVInt(request.keys.size())
                         + TypeSizes.sizeofUnsignedVInt(request.usedSteps);
             for (RowKey key : request.keys)
-                size += SearchBatch.sizeOfKey(key);
+                size += key.serializedSize();
             return size;
         }
     }

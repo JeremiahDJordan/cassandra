@@ -22,8 +22,8 @@ import java.util.List;
 
 import org.apache.cassandra.db.ReadResponse;
 import org.apache.cassandra.db.TypeSizes;
-import org.apache.cassandra.index.json.CheckedInput;
 import org.apache.cassandra.io.IVersionedSerializer;
+import org.apache.cassandra.io.util.CheckedInput;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
 
