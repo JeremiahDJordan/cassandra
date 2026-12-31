@@ -197,7 +197,6 @@ class JsonIndexBuilder extends SecondaryIndexBuilder
                 @Override
                 public void row(Row row)
                 {
-                    // of static columns that the table had before the index
                     if (!row.isStatic())
                         writer.nextUnfilteredCluster(row);
                     if (++rows % SSTableSegment.ROWS_BETWEEN_CHECKS == 0)

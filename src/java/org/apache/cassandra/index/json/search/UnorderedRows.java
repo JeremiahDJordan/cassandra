@@ -41,7 +41,6 @@ import org.apache.cassandra.db.partitions.AbstractUnfilteredPartitionIterator;
 import org.apache.cassandra.db.partitions.ImmutableBTreePartition;
 import org.apache.cassandra.db.rows.AbstractUnfilteredRowIterator;
 import org.apache.cassandra.db.rows.Row;
-import org.apache.cassandra.db.rows.Rows;
 import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.db.rows.UnfilteredRowIterator;
 import org.apache.cassandra.index.json.RowDocument;
@@ -56,8 +55,8 @@ import static org.apache.cassandra.utils.MonotonicClock.Global.approxTime;
  * expression of the command decides afterwards which of them match.
  * <p>
  * Each partition comes once, with its rows in the order of their clusterings. In a table with clustering columns each row
- * is read by its name, and has the newest deletion that covers it as its own. Such a read needn't see an older deletion
- * of the partition, and a later one can see a newer one, so the partition itself doesn't name any.
+ * is read by its name, and has the newest deletion that covers it as its own. The first read gives the static row
+ * and the partition deletion needed to reconcile it with other replicas.
  */
 public abstract class UnorderedRows extends AbstractUnfilteredPartitionIterator
 {
@@ -264,7 +263,8 @@ public abstract class UnorderedRows extends AbstractUnfilteredPartitionIterator
     {
         private Partition(ImmutableBTreePartition first)
         {
-            super(first.metadata(), first.partitionKey(), DeletionTime.LIVE, command.columnFilter().fetchedColumns(), Rows.EMPTY_STATIC_ROW, false, first.stats());
+            super(first.metadata(), first.partitionKey(), command.columnFilter().queriedColumns().statics.isEmpty() ? DeletionTime.LIVE : first.partitionLevelDeletion(),
+                  command.columnFilter().fetchedColumns(), first.staticRow(), false, first.stats());
         }
 
         @Override

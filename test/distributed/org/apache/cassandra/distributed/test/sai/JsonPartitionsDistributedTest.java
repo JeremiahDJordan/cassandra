@@ -365,6 +365,24 @@ public class JsonPartitionsDistributedTest extends SortedJsonQueryTester
         }
     }
 
+    /** Only one replica has the partition deletion, and all have a newer document. */
+    @Test
+    public void testDeletedStaticColumn()
+    {
+        createClusteringsTable("statics", "NONE", indexClass());
+        cluster.schemaChange("ALTER TABLE " + table + " ADD (s int static, t int static)");
+        cluster.get(1).coordinator().execute("UPDATE " + table + " USING TIMESTAMP 1 SET s = 1 WHERE k = 0", ConsistencyLevel.ALL);
+        cluster.get(1).coordinator().execute(write(0, 1, 1, "new", 3), ConsistencyLevel.ALL);
+        int node = replicas(0).get(0);
+        cluster.get(node).executeInternal("DELETE FROM " + table + " USING TIMESTAMP 2 WHERE k = 0");
+        cluster.get(node).executeInternal("UPDATE " + table + " USING TIMESTAMP 3 SET t = 2 WHERE k = 0");
+        String select = "SELECT c, s, t FROM " + table + " WHERE k = 0";
+        Object[][] expected = cluster.get(1).coordinator().execute(select, ConsistencyLevel.ALL);
+        assertThat(expected).isEqualTo(new Object[][]{ { 1, null, 2 } });
+        for (String expression : List.of("{}", BY_PRICE))
+            assertThat(cluster.get(1).coordinator().execute(select + " AND expr(statics_idx, '" + expression + "')", ConsistencyLevel.ALL)).isEqualTo(expected);
+    }
+
     /**
      * One replica has missed the later writes, and returns rows that the others have deleted or replaced, the first ones among them.
      */

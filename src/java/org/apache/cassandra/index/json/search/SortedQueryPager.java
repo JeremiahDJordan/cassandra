@@ -499,7 +499,7 @@ public final class SortedQueryPager implements QueryPager
             {
                 fitting++;
                 if (bytes != Integer.MAX_VALUE)
-                    bytes -= row.rowIterator().next().dataSize();
+                    bytes -= row.rowIterator().next().dataSize() + (command.columnFilter().queriedColumns().statics.isEmpty() ? 0 : RowReads.staticRowBytes(row));
             }
         }
 

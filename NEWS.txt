@@ -1034,9 +1034,11 @@ New features
       towards the limit of a document. If a document has a member with the name of the path, it is compared by its value,
       and its words can't be searched. Such a path can't be a source itself, be in typing_paths or end with a wildcard. A
       wildcard in its sources can't cover another one of them or a path that collects texts.
-      In a table with clustering columns each row has its document. A query goes over the whole table, a range of tokens
-      or the partitions that it names with = or IN. In such a table it can't have DISTINCT, GROUP BY, PER PARTITION
-      LIMIT, a condition on a clustering column or the path _id.
+      In a table with clustering columns each regular row can have a document. A JSON index on a regular text column
+      allows static columns in the table. A query can select them, but it can't filter on them. A partition with
+      only a static row has no documents. A query goes over the whole table, a range of tokens or the partitions
+      that it names with = or IN. In such a table it can't have DISTINCT, GROUP BY, PER PARTITION LIMIT, a condition
+      on a clustering column or the path _id.
     - SELECT count(*) with only expr(...) can count from a JSON index at ONE and LOCAL_ONE. One replica counts
       each token range. The index counts equality, ranges, $match (including prefixes and word patterns),
       $phrase and combinations it can decide. Tables with clustering columns, data with TTLs, $like, $regexp, $fuzzy,

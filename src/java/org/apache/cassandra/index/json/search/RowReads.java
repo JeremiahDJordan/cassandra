@@ -87,6 +87,12 @@ class RowReads
         SinglePartitionReadCommand next() throws IOException;
     }
 
+    static int staticRowBytes(ImmutableBTreePartition partition)
+    {
+        Row row = partition.staticRow();
+        return row.isEmpty() ? 0 : row.dataSize();
+    }
+
     private static final class Table
     {
         // several threads can lose a read of one of them, which doesn't matter
@@ -528,6 +534,7 @@ class RowReads
             try
             {
                 ImmutableBTreePartition partition = read(read.command);
+                read.bytes = staticRowBytes(partition);
                 for (Iterator<Row> rows = partition.rowIterator(); rows.hasNext(); )
                     read.bytes += rows.next().dataSize();
                 onRead(read);

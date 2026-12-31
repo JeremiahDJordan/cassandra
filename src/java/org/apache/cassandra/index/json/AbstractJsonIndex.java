@@ -231,11 +231,10 @@ public abstract class AbstractJsonIndex implements Index
     @Nullable
     private static ColumnMetadata target(Map<String, String> options, TableMetadata table)
     {
-        if (!table.staticColumns().isEmpty())
-            throw new InvalidRequestException("A JSON index needs a table without static columns");
-
         if (options.get(IndexTarget.TARGET_OPTION_NAME).isEmpty())
         {
+            if (table.hasStaticColumns())
+                throw new InvalidRequestException("A JSON index of whole rows needs a table without static columns");
             if (!CassandraRelevantProperties.JSON_INDEX_ROWS.getBoolean())
                 throw new InvalidRequestException("A JSON index needs a column");
             if (!table.clusteringColumns().isEmpty())
@@ -254,6 +253,8 @@ public abstract class AbstractJsonIndex implements Index
         Pair<ColumnMetadata, IndexTarget.Type> target = TargetParser.parse(table, options.get(IndexTarget.TARGET_OPTION_NAME));
         if (target == null)
             throw new InvalidRequestException("Failed to retrieve target column for: " + options.get(IndexTarget.TARGET_OPTION_NAME));
+        if (target.left.isStatic())
+            throw new InvalidRequestException("A JSON index can't index the static column " + target.left.name);
         if (!target.left.isRegular() || !(target.left.type instanceof UTF8Type))
             throw new InvalidRequestException("A JSON index needs a regular column of type text, unlike " + target.left.name);
         return target.left;

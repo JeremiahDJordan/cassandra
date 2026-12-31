@@ -54,6 +54,7 @@ import org.apache.cassandra.db.PartitionRangeReadCommand;
 import org.apache.cassandra.db.ReadExecutionController;
 import org.apache.cassandra.db.RowUpdateBuilder;
 import org.apache.cassandra.db.compaction.CompactionManager;
+import org.apache.cassandra.db.guardrails.Guardrails;
 import org.apache.cassandra.db.lifecycle.LifecycleTransaction;
 import org.apache.cassandra.db.marshal.Int32Type;
 import org.apache.cassandra.db.marshal.TupleType;
@@ -869,13 +870,164 @@ public class JsonClusteringsTest extends JsonClusteringsTester
         assertRefused(select(partition, "{\"filter\": {\"_id\": \"t\"}}"), "_id");
         assertRefused(selectAll("{\"filter\": {\"_id\": \"t\"}}"), "_id");
 
-        assertRefused("ALTER TABLE %s ADD s text static", "without static columns");
         createTable("CREATE TABLE %s (k int, c int, body text, s text static, PRIMARY KEY (k, c))");
-        assertRefused("CREATE CUSTOM INDEX ON %s (body) USING '" + indexClass() + '\'', "without static columns");
+        assertRefused("CREATE CUSTOM INDEX ON %s (s) USING '" + indexClass() + '\'', "static column s");
+        try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_ROWS, true))
+        {
+            String rows = "CREATE CUSTOM INDEX ON %s () USING '" + indexClass() + '\'';
+            assertRefused(rows, "without static columns");
+            createTable("CREATE TABLE %s (k int PRIMARY KEY, body text)");
+            createIndex(rows);
+            assertRefused("ALTER TABLE %s ADD s text static", "at least one clustering column");
+        }
         createTable("CREATE TABLE %s (k int, c int, body text, PRIMARY KEY (k, c)) WITH COMPACT STORAGE");
         assertRefused("CREATE CUSTOM INDEX ON %s (body) USING '" + indexClass() + '\'', "not supported on compact value column");
         createTable("CREATE TABLE %s (k int PRIMARY KEY, body text) WITH COMPACT STORAGE");
-        assertRefused("CREATE CUSTOM INDEX ON %s (body) USING '" + indexClass() + '\'', "without static columns");
+        assertRefused("CREATE CUSTOM INDEX ON %s (body) USING '" + indexClass() + '\'', "static column body");
+    }
+
+    @Test
+    public void testStaticColumns()
+    {
+        String create = "CREATE CUSTOM INDEX ON %s (body) USING '" + indexClass() + "' WITH OPTIONS = {'text_paths': 'title'}";
+        for (boolean build : new boolean[]{ false, true })
+        {
+            createTable("CREATE TABLE %s (k int, c int, body text, s int static, PRIMARY KEY (k, c))");
+            disableCompaction();
+            if (!build)
+                index = createIndex(create);
+            for (int c = 1; c <= 3; c++)
+                execute("INSERT INTO %s (k, c, body, s) VALUES (1, ?, ?, 1)", c, "{\"price\": " + c + ", \"title\": \"red" + " shoe".repeat(c) + "\"}");
+            execute("UPDATE %s SET s = 3 WHERE k = 3");
+            if (build)
+                flush();
+            execute("INSERT INTO %s (k, c, body, s) VALUES (2, 4, '{\"price\": 4, \"title\": \"red shoe shoe shoe shoe\"}', 2)");
+            execute("INSERT INTO %s (k, c, body, s) VALUES (4, 5, null, 4)");
+            if (build)
+                index = createIndex(create);
+            else
+            {
+                checkStaticRows();
+                flush();
+            }
+            checkStaticRows();
+
+            execute("UPDATE %s SET s = 11 WHERE k = 1");
+            execute("DELETE s FROM %s WHERE k = 2");
+            checkStaticRows();
+            flush();
+            checkStaticRows();
+            compact();
+            checkStaticRows();
+
+            execute("DELETE FROM %s WHERE k = 1");
+            assertRowsNet(executeNet("SELECT k, c, s FROM %s WHERE expr(" + index + ", '{}')"), row(2, 4, null));
+            flush();
+            assertRowsNet(executeNet("SELECT count(*) FROM %s WHERE expr(" + index + ", '{}')"), row(1L));
+        }
+    }
+
+    private void checkStaticRows()
+    {
+        String select = "SELECT k, c, s FROM %s WHERE ";
+        Object[][] expected = getRows(execute(select + "body IS NOT NULL ALLOW FILTERING"));
+        assertThat(expected).hasNumberOfRows(4);
+        String filter = "expr(" + index + ", '{\"filter\": {\"$not\": {\"price\": 0}}}')";
+        assertRowsNet(executeNet("SELECT count(*) FROM %s WHERE " + filter), row(4L));
+        for (int size : new int[]{ 1, 2, 10 })
+            assertRowsNet(executeNetWithPaging(select + filter, size), expected);
+
+        // Higher prices have longer titles with a single occurrence of red.
+        Arrays.sort(expected, (a, b) -> Integer.compare((int) a[1], (int) b[1]));
+        String byWords = "{\"sort\": {\"$search\": {\"query\": \"red\", \"path\": \"title\"}}}";
+        for (String order : List.of(BY_PRICE, byWords))
+        {
+            for (String where : List.of("", "k IN (1, 2, 3, 4) AND "))
+            {
+                for (int size : new int[]{ 1, 2, 10 })
+                    assertRowsNet(executeNetWithPaging(select + where + "expr(" + index + ", '" + order + "') LIMIT 10", size), expected);
+            }
+        }
+        assertRowsNet(executeNetWithPaging(select + "k = 1 AND " + filter, 1), Arrays.copyOf(expected, 3));
+        assertRowsNet(executeNet(select + "k = 3 AND " + filter));
+    }
+
+    @Test
+    public void testAddedStaticColumn()
+    {
+        createTable("CREATE TABLE %s (k int, c int, body text, PRIMARY KEY (k, c))");
+        createTenantsIndex();
+        execute("INSERT INTO %s (k, c, body) VALUES (1, 1, '{\"price\": 1}')");
+        flush();
+        execute("ALTER TABLE %s ADD s int static");
+        execute("UPDATE %s SET s = 1 WHERE k = 1");
+        String from = " FROM %s WHERE expr(" + index + ", '" + PRICE_1 + "')";
+        assertRowsNet(executeNet("SELECT k, c, s" + from), row(1, 1, 1));
+        assertRefused("SELECT k, c" + from + " AND s = 1 ALLOW FILTERING", "another restriction beside the expression");
+        assertRefused("SELECT DISTINCT k, s" + from, "DISTINCT");
+        assertRefused("SELECT k, s" + from + " PER PARTITION LIMIT 1", "PER PARTITION LIMIT");
+        flush();
+        execute("ALTER TABLE %s DROP s");
+        assertRowsNet(executeNet("SELECT *" + from), row(1, 1, "{\"price\": 1}"));
+    }
+
+    @Test
+    public void testStaticColumnThatChangesBetweenPages()
+    {
+        createTable("CREATE TABLE %s (k int, c int, body text, s int static, PRIMARY KEY (k, c))");
+        createTenantsIndex();
+        for (int c = 1; c <= 3; c++)
+            execute("INSERT INTO %s (k, c, body, s) VALUES (1, ?, ?, 1)", c, "{\"price\": " + c + '}');
+        for (String expression : List.of("{}", BY_PRICE))
+        {
+            execute("UPDATE %s SET s = 1 WHERE k = 1");
+            ResultSet rows = executeNetWithPaging("SELECT s FROM %s WHERE expr(" + index + ", '" + expression + "')", 1);
+            assertThat(rows.one().getInt("s")).isEqualTo(1);
+            execute("UPDATE %s SET s = 2 WHERE k = 1");
+            // the driver can have asked for the second page already
+            rows.one();
+            assertThat(rows.one().getInt("s")).isEqualTo(2);
+            assertThat(rows.isExhausted()).isTrue();
+        }
+    }
+
+    @Test
+    public void testStaticColumnBesideVector()
+    {
+        createTable("CREATE TABLE %s (k int, c int, body text, v vector<float, 2>, s int static, PRIMARY KEY (k, c))");
+        createTenantsIndex();
+        createIndex("CREATE CUSTOM INDEX ON %s (v) USING 'StorageAttachedIndex'");
+        for (int k = 1; k <= 3; k++)
+            execute("INSERT INTO %s (k, c, body, v, s) VALUES (?, 1, ?, [1.0, " + k + ".0], ?)", k, "{\"price\": " + k % 2 + '}', 10 * k);
+        execute("UPDATE %s SET s = 4 WHERE k = 4");
+        for (int i = 0; i < 2; i++)
+        {
+            assertRowsNet(executeNet("SELECT k, s FROM %s WHERE expr(" + index + ", '" + PRICE_1 + "') ORDER BY v ANN OF [1.0, 3.0] LIMIT 5"), row(3, 30), row(1, 10));
+            flush();
+        }
+    }
+
+    @Test
+    public void testStaticColumnPageWeight()
+    {
+        createTable("CREATE TABLE %s (k int, c int, body text, s text static, other set<text> static, PRIMARY KEY (k, c))");
+        createTenantsIndex();
+        execute("UPDATE %s SET s = ?, other = {'" + "y".repeat(2048) + "'} WHERE k = 1", "x".repeat(2048));
+        for (int c = 1; c <= 3; c++)
+            execute("INSERT INTO %s (k, c, body) VALUES (1, ?, '{\"price\": 1}')", c);
+        try
+        {
+            Guardrails.instance.setPageWeightThreshold(null, "1KiB");
+            ResultSet result = executeNetWithPaging("SELECT c, s FROM %s WHERE expr(" + index + ", '" + BY_PRICE + "')", 10);
+            assertThat(result.getAvailableWithoutFetching()).isEqualTo(1);
+            assertThat(result.all()).hasSize(3);
+            // the ones that aren't selected don't count
+            assertThat(executeNetWithPaging("SELECT c FROM %s WHERE expr(" + index + ", '" + BY_PRICE + "')", 10).getAvailableWithoutFetching()).isEqualTo(3);
+        }
+        finally
+        {
+            Guardrails.instance.setPageWeightThreshold(null, null);
+        }
     }
 
     /**

@@ -220,7 +220,7 @@ final class ReplicaSearch
                 hitKeys.add(key);
                 counted.countHit(partition);
                 boolean isWanted = hasAllRows || !areRowsOver && request.wantsRow(key);
-                long size = isWanted ? rows.row.dataSize() : 0;
+                long size = isWanted ? (long) rows.row.dataSize() + RowReads.staticRowBytes(partition) : 0;
                 areRowsOver |= !hasAllRows && bytes + size > request.maxRowBytes;
                 boolean hasRow = isWanted && !areRowsOver;
                 ReadResponse data = hasRow ? response(partition, rows.read, isLocal, hasAllRows) : null;
@@ -289,6 +289,7 @@ final class ReplicaSearch
                 ImmutableBTreePartition partition = reads.next(wanted(request.keys.size(), rows.size(), bytes));
                 counted.count(partition);
                 Row row = partition.getRow(key.clustering(table.comparator));
+                bytes += RowReads.staticRowBytes(partition);
                 bytes += row == null ? 0 : row.dataSize();
                 found += row == null ? 0 : 1;
                 rows.add(response(partition, reads.command(), isLocal, false));
