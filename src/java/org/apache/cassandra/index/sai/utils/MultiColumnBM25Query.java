@@ -363,7 +363,7 @@ public final class MultiColumnBM25Query
         {
             for (int w = 0; w < fieldWordCount(f); w++)
             {
-                Form form = fieldWords == null ? words.get(w).formForField(f) : fieldWords.get(f).get(w).form;
+                Form form = form(f, w);
                 if (form == null)
                     continue;
                 int multiplicity = fieldWords == null ? words.get(w).multiplicity : fieldWords.get(f).get(w).multiplicity;
@@ -708,6 +708,15 @@ public final class MultiColumnBM25Query
     public int fieldWordCount(int fieldIndex)
     {
         return fieldWords == null ? words.size() : fieldWords.get(fieldIndex).size();
+    }
+
+    /**
+     * @return {@code null} if the word has no form in the field
+     */
+    @Nullable
+    public Form form(int fieldIndex, int wordIndex)
+    {
+        return fieldWords == null ? words.get(wordIndex).formForField(fieldIndex) : fieldWords.get(fieldIndex).get(wordIndex).form;
     }
 
     /**

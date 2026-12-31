@@ -56,6 +56,8 @@ import org.apache.cassandra.index.sai.StorageAttachedIndexGroup;
 import org.apache.cassandra.index.sai.disk.format.IndexFeatureSet;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.index.sai.metrics.TableQueryMetrics;
+import org.apache.cassandra.inject.Injections;
+import org.apache.cassandra.inject.InvokePointBuilder;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.service.ClientState;
 import org.apache.cassandra.utils.ByteBufferUtil;
@@ -615,6 +617,72 @@ public class QueryControllerTest extends SAITester
         finally
         {
             DatabaseDescriptor.setStorageCompatibilityMode(savedMode);
+        }
+    }
+
+    @Test
+    public void testBm25SelectivityOfPatterns() throws Throwable
+    {
+        StorageCompatibilityMode savedMode = DatabaseDescriptor.getStorageCompatibilityMode();
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
+        SAIUtil.setCurrentVersion(Version.JA);
+        try
+        {
+            createTable("CREATE TABLE %s (pk int PRIMARY KEY, body text)");
+            createIndex("CREATE CUSTOM INDEX ON %s(body) USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard'}");
+            for (int pk = 0; pk < 100; pk++)
+                execute("INSERT INTO %s (pk, body) VALUES (?, ?)", pk, (pk < 10 ? "alpha" : pk < 30 ? "alpine" : "beta") + (pk % 20 == 0 ? " ab" : pk % 20 == 1 ? " abc" : ""));
+
+            Injections.Counter searches = Injections.newCounter("dictionary_searches")
+                                                    .add(InvokePointBuilder.newInvokePoint()
+                                                                           .onClass(QueryController.class)
+                                                                           .onMethod("estimateMatchingRowCountUsingIndex"))
+                                                    .build();
+            Injections.inject(searches);
+            for (boolean isFlushed : new boolean[]{ false, true })
+            {
+                if (isFlushed)
+                    flush();
+                for (boolean usesStatistics : new boolean[]{ false, true })
+                {
+                    CassandraRelevantProperties.SAI_QUERY_OPTIMIZATION_USE_TERM_STATISTICS.setBoolean(usesStatistics);
+                    searches.reset();
+                    // all rows without a prefix, and those with a term that has it otherwise
+                    assertEquals(1.0, bm25Selectivity("alpha", "'fuzziness': '1'"), 0.0);
+                    assertEquals(0.3, bm25Selectivity("alpha", "'fuzziness': '1', 'prefix_length': '2'"), 0.01);
+                    assertEquals(0.3, bm25Selectivity("alp", "'prefix': 'true'"), 0.01);
+                    assertEquals(0.0, bm25Selectivity("gamma", "'fuzziness': '1', 'prefix_length': '2'"), 0.01);
+                    // one word can't be two
+                    assertEquals(0.0, bm25Selectivity("alpha", "'fuzziness': '1', 'minimum_should_match': '2'"), 0.0);
+                    assertEquals("Patterns must not be searched in the dictionary", 0, searches.get());
+
+                    assertEquals(0.1, bm25Selectivity("alpha", "'operator': 'OR'"), 0.01);
+                    // words this short have no edits
+                    assertEquals(0.05, bm25Selectivity("ab", "'fuzziness': 'AUTO'"), 0.01);
+                    assertEquals(0.79, bm25Selectivity("beta alp", "'prefix': 'true', 'operator': 'OR'"), 0.02);
+                    assertEquals(0.21, bm25Selectivity("beta alp", "'prefix': 'true'"), 0.02);
+                }
+            }
+        }
+        finally
+        {
+            DatabaseDescriptor.setStorageCompatibilityMode(savedMode);
+        }
+    }
+
+    private double bm25Selectivity(String words, String options)
+    {
+        ColumnFamilyStore cfs = getCurrentColumnFamilyStore();
+        ReadCommand command = parseReadCommand("SELECT pk FROM %s ORDER BY body BM25 OF '" + words + "' LIMIT 5 WITH bm25_options = {" + options + '}');
+        Orderer orderer = Orderer.from(cfs.indexManager, command.rowFilter());
+        QueryController controller = new QueryController(cfs, command, orderer, Version.JA.onDiskFormat().indexFeatureSet(), new QueryContext(), null);
+        try
+        {
+            return controller.estimateBM25Selectivity(orderer);
+        }
+        finally
+        {
+            controller.finish();
         }
     }
 

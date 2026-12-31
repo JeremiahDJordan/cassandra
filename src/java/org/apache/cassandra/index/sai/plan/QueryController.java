@@ -2735,9 +2735,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
             case PREFIX:
             case AUTOMATON:
             case GEO:
-                if (optimizerOptions.useTermStatistics()
-                    && (indexFeatureSet.hasTermsHistogram()
-                        || getQueryView(predicate.context).forScope(scope).sstableIndexes.isEmpty()))
+                if (optimizerOptions.useTermStatistics() && hasTermsHistograms(predicate.context, scope))
                     return estimateMatchingRowCountUsingHistograms(predicate, scope);
                 if (isPrefixlessAutomaton(predicate))
                 {
@@ -2752,6 +2750,11 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
             default:
                 return estimateMatchingRowCountUsingIndex(predicate, scope);
         }
+    }
+
+    private boolean hasTermsHistograms(IndexContext context, Plan.DataScope scope)
+    {
+        return indexFeatureSet.hasTermsHistogram() || getQueryView(context).forScope(scope).sstableIndexes.isEmpty();
     }
 
     private boolean allSSTablesSupportAutomatonSampling(QueryView queryView)
@@ -3022,11 +3025,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         {
             result = 1.0;
             for (ByteBuffer term : ordering.getQueryTerms())
-            {
-                Expression termExpression = new Expression(ordering.context).add(Operator.ANALYZER_MATCHES, term);
-                long termMatchingRows = estimateMatchingRowCount(termExpression, Plan.DataScope.ALL);
-                result *= Math.min(1.0, (double) termMatchingRows / totalRows);
-            }
+                result *= estimateTermSelectivity(ordering.context, term, totalRows);
         }
         if (ordering == orderer)
             cachedBm25Selectivity = result;
@@ -3050,87 +3049,79 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         if (!query.hasAnyMatchableField())
             return 0.0;
 
-        // A union is estimated by the probability of missing every word. The sum of the word counts divided by the
-        // required number of matches also bounds the number of matching rows.
-        if (query.isPerFieldMode())
+        // Per-field scoring modes need enough words in one field, the others in all fields together.
+        int fieldsTogether = query.isPerFieldMode() ? 1 : query.fieldCount();
+        double missesAll = 1.0;
+        for (int from = 0; from < query.fieldCount(); from += fieldsTogether)
         {
-            double missAll = 1.0;
-            double fieldSum = 0.0;
-            for (int f = 0; f < query.fieldCount(); f++)
+            if (!query.isFieldMatchable(from))
+                continue;
+            double[] words = new double[query.fieldWordCount(from)];
+            for (int w = 0; w < words.length; w++)
             {
-                if (!query.isFieldMatchable(f))
-                    continue;
-                int wordCount = query.fieldWordCount(f);
-                int minimum = query.fieldMinimumShouldMatch(f);
-                boolean union = minimum < query.typedWordCount(f);
-                double fieldSel = 1.0;
-                double wordSum = 0.0;
-                for (int w = 0; w < wordCount; w++)
-                {
-                    MultiColumnBM25Query.FieldWord fw = query.fieldWord(f, w);
-                    double wordSelectivity = estimateFieldTermsSelectivity(query.context(f), fw.terms(), fw.kind(), totalRows);
-                    fieldSel *= union ? 1.0 - wordSelectivity : wordSelectivity;
-                    wordSum += wordSelectivity * query.multiplicity(f, w);
-                }
-                double effFieldSel = union ? Math.min(1.0 - fieldSel, wordSum / minimum) : Math.min(1.0, fieldSel);
-                missAll *= 1.0 - Math.min(1.0, effFieldSel);
-                fieldSum += effFieldSel;
+                double missesWord = 1.0;
+                for (int f = from; f < from + fieldsTogether; f++)
+                    missesWord *= 1.0 - estimateFormSelectivity(query.context(f), query.form(f, w), totalRows);
+                words[w] = 1.0 - missesWord;
             }
-            return Math.min(1.0 - missAll, Math.min(1.0, fieldSum));
+            missesAll *= 1.0 - combineWordSelectivities(query, from, words);
         }
-
-        int wordCount = query.wordCount();
-        int minimum = query.minimumShouldMatch();
-        boolean union = minimum < query.typedWordCount(0);
-        double selectivity = 1.0;
-        double sum = 0.0;
-        for (int w = 0; w < wordCount; w++)
-        {
-            MultiColumnBM25Query.Word word = query.word(w);
-            double missWord = 1.0;
-            double wordSum = 0.0;
-            for (int f = 0; f < query.fieldCount(); f++)
-            {
-                MultiColumnBM25Query.Form form = word.formForField(f);
-                if (form == null)
-                    continue;
-                double fieldWordSel = estimateFieldTermsSelectivity(query.context(f), form.terms(), form.kind(), totalRows);
-                missWord *= 1.0 - Math.min(1.0, fieldWordSel);
-                wordSum += fieldWordSel;
-            }
-            double wordSelectivity = Math.min(1.0 - missWord, Math.min(1.0, wordSum));
-            selectivity *= union ? 1.0 - wordSelectivity : wordSelectivity;
-            sum += wordSelectivity * query.multiplicity(0, w);
-        }
-        return union ? Math.min(1.0 - selectivity, sum / minimum) : Math.min(1.0, selectivity);
+        return 1.0 - missesAll;
     }
 
-    private double estimateFieldTermsSelectivity(IndexContext context,
-                                                 List<ByteBuffer> terms,
-                                                 MultiColumnBM25Query.WordKind kind,
-                                                 long totalRows)
+    /**
+     * Estimates the rows with enough of the words as if these were independent. If not all are needed, the estimate isn't
+     * above the sum of those of the words, divided by how many a row needs.
+     */
+    private static double combineWordSelectivities(MultiColumnBM25Query query, int field, double[] words)
     {
-        if (terms.isEmpty())
+        int minimum = query.fieldMinimumShouldMatch(field);
+        boolean needsAll = minimum == query.typedWordCount(field);
+        double hasAll = 1.0;
+        double missesAll = 1.0;
+        double sum = 0.0;
+        for (int w = 0; w < words.length; w++)
+        {
+            hasAll *= words[w];
+            missesAll *= 1.0 - words[w];
+            sum += words[w] * query.multiplicity(field, w);
+        }
+        return needsAll ? hasAll : Math.min(1.0 - missesAll, sum / minimum);
+    }
+
+    /**
+     * Estimates the rows with one of the terms of a word. For a pattern, these are the rows with a term that begins like
+     * all of its matches, as only a search in the dictionary finds the matches.
+     */
+    private double estimateFormSelectivity(IndexContext context, @Nullable MultiColumnBM25Query.Form form, long totalRows)
+    {
+        if (form == null)
             return 0.0;
-        if (kind == MultiColumnBM25Query.WordKind.PREFIX)
-        {
-            Expression prefixExpr = new Expression(context).add(Operator.LIKE_PREFIX, terms.get(0));
-            return Math.min(1.0, (double) estimateMatchingRowCount(prefixExpr, Plan.DataScope.ALL) / totalRows);
-        }
-        double missWord = 1.0;
-        double termSum = 0.0;
+        if (form.hasPattern() && !form.pattern().isOneString())
+            return estimatePrefixSelectivity(context, form.pattern().prefix(), totalRows);
+        double missesAll = 1.0;
+        List<ByteBuffer> terms = form.terms();
         for (int t = 0; t < terms.size(); t++)
-        {
-            Expression expr = new Expression(context).add(Operator.ANALYZER_MATCHES, terms.get(t));
-            double fraction = (double) estimateMatchingRowCount(expr, Plan.DataScope.ALL) / totalRows;
-            missWord *= 1.0 - Math.min(1.0, fraction);
-            termSum += fraction;
-        }
-        double exact = Math.min(1.0 - missWord, Math.min(1.0, termSum));
-        if (kind == MultiColumnBM25Query.WordKind.EXACT)
-            return exact;
-        // Fuzzy queries can match neighboring terms even when the exact term has zero hits.
-        return Math.min(1.0, Math.max(exact, Math.max(0.05, exact * 4.0)));
+            missesAll *= 1.0 - estimateTermSelectivity(context, terms.get(t), totalRows);
+        return 1.0 - missesAll;
+    }
+
+    private double estimateTermSelectivity(IndexContext context, ByteBuffer term, long totalRows)
+    {
+        Expression expression = new Expression(context).add(Operator.ANALYZER_MATCHES, term);
+        return Math.min(1.0, (double) estimateMatchingRowCount(expression, Plan.DataScope.ALL) / totalRows);
+    }
+
+    /**
+     * Uses the terms histograms whatever {@code use_term_statistics} says, as the other way of estimating searches the
+     * dictionary. Without histograms or a prefix, all rows are assumed to match.
+     */
+    private double estimatePrefixSelectivity(IndexContext context, byte[] prefix, long totalRows)
+    {
+        if (prefix.length == 0 || !hasTermsHistograms(context, Plan.DataScope.ALL))
+            return 1.0;
+        Expression expression = new Expression(context).add(Operator.LIKE_PREFIX, ByteBuffer.wrap(prefix));
+        return Math.min(1.0, (double) estimateMatchingRowCountUsingHistograms(expression, Plan.DataScope.ALL) / totalRows);
     }
 
     @Override
