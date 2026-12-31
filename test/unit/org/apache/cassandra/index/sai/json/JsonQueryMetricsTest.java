@@ -20,6 +20,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import javax.management.ObjectName;
 
 import org.junit.Before;
 import org.junit.Test;
@@ -103,6 +104,38 @@ public class JsonQueryMetricsTest extends SegmentsOfSSTablesTester
         for (String histogram : new String[]{ "QueryLatency", "RowsFetched", "RowsReturned", "SSTableIndexesHit" })
             assertThat(getMBeanAttribute(objectName(histogram, KEYSPACE, currentTable(), index, "PerQuery"), "Count")).as(histogram).isEqualTo(3L);
         assertThat(getMBeanAttribute(objectName("SSTableIndexesHit", KEYSPACE, currentTable(), index, "PerQuery"), "Max")).isEqualTo(2L);
+    }
+
+    /**
+     * The counters stay without the histograms.
+     */
+    @Test
+    public void testHistogramsEnabledAndDisabled() throws Exception
+    {
+        for (boolean histograms : new boolean[]{ true, false })
+        {
+            for (boolean latency : new boolean[]{ true, false })
+            {
+                String as = "histograms " + histograms + ", latency " + latency;
+                try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.SAI_HISTOGRAMS_ENABLED, histograms)
+                                                                     .set(CassandraRelevantProperties.SAI_ALL_QUERIES_LATENCY_HISTOGRAM_ENABLED, latency))
+                {
+                    createTableWithSegments(1);
+                    assertThat(ids("{\"filter\": {\"kind\": 1}}")).hasSize(KIND);
+                }
+                assertThat(total("TotalQueriesCompleted")).as(as).isEqualTo(1);
+                assertThat(total("TotalRowsFetched")).as(as).isEqualTo(KIND);
+                assertThat(total("TotalRowsReturned")).as(as).isEqualTo(KIND);
+                for (String name : new String[]{ "SSTableIndexesHit", "RowsFetched", "RowsReturned", "QueryLatency" })
+                {
+                    ObjectName histogram = objectName(name, KEYSPACE, currentTable(), index, "PerQuery");
+                    boolean isThere = histograms || latency && name.equals("QueryLatency");
+                    assertThat(isMetricPresent(histogram)).as(name + " with " + as).isEqualTo(isThere);
+                    if (isThere)
+                        assertThat(getMBeanAttribute(histogram, "Count")).as(name + " with " + as).isEqualTo(1L);
+                }
+            }
+        }
     }
 
     /**

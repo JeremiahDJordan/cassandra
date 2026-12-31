@@ -1241,6 +1241,7 @@ Sorted searches are also recorded in the slow query log.
 | Query metrics (per index)
 | `QueryLatency`, `RowsFetched`, `RowsReturned`, `SSTableIndexesHit`, `TotalRowsFetched`, `TotalRowsReturned`, `TotalQueriesCompleted`, `TotalQueryTimeouts`, `CountedFromLists`, `CountedByReading`
 | `CountedFromLists` and `CountedByReading` track `SELECT count(*)` execution paths.
+  `RowsFetched`, `RowsReturned`, and `SSTableIndexesHit` are histograms, which are only kept while the system property `cassandra.sai.metrics.histograms.enabled` is `true`, the default. The timer `QueryLatency` is kept while this property or `cassandra.sai.metrics.histograms.all_queries.enabled` is `true`, also the default.
 
 | `JsonSearch` (node-wide)
 | `EndedByLimit`, `EndedLate`, `TurnedAway`, `NotCompared`, `UnusedRows`, `BestWordsOfPrefix`, `BestWordsOfFuzzy`
