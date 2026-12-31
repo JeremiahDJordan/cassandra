@@ -37,8 +37,12 @@ final class JsonQueryMetrics extends AbstractMetrics
 {
     @Nullable
     final Timer queryLatency;
+    /** The three are {@code null} if {@link CassandraRelevantProperties#SAI_HISTOGRAMS_ENABLED} is false. */
+    @Nullable
     final Histogram sstablesHit;
+    @Nullable
     final Histogram rowsFetched;
+    @Nullable
     final Histogram rowsReturned;
     final Counter totalRowsFetched;
     final Counter totalRowsReturned;
@@ -51,12 +55,13 @@ final class JsonQueryMetrics extends AbstractMetrics
     {
         super(keyspace, table, index, TableQueryMetrics.PerQuery.METRIC_TYPE);
 
-        queryLatency = CassandraRelevantProperties.SAI_HISTOGRAMS_ENABLED.getBoolean() || CassandraRelevantProperties.SAI_ALL_QUERIES_LATENCY_HISTOGRAM_ENABLED.getBoolean()
+        boolean hasHistograms = CassandraRelevantProperties.SAI_HISTOGRAMS_ENABLED.getBoolean();
+        queryLatency = hasHistograms || CassandraRelevantProperties.SAI_ALL_QUERIES_LATENCY_HISTOGRAM_ENABLED.getBoolean()
                        ? Metrics.timer(createMetricName("QueryLatency"))
                        : null;
-        sstablesHit = Metrics.histogram(createMetricName("SSTableIndexesHit"), false);
-        rowsFetched = Metrics.histogram(createMetricName("RowsFetched"), false);
-        rowsReturned = Metrics.histogram(createMetricName("RowsReturned"), false);
+        sstablesHit = hasHistograms ? Metrics.histogram(createMetricName("SSTableIndexesHit"), false) : null;
+        rowsFetched = hasHistograms ? Metrics.histogram(createMetricName("RowsFetched"), false) : null;
+        rowsReturned = hasHistograms ? Metrics.histogram(createMetricName("RowsReturned"), false) : null;
 
         totalRowsFetched = Metrics.counter(createMetricName("TotalRowsFetched", TableQueryMetrics.PerTable.METRIC_TYPE));
         totalRowsReturned = Metrics.counter(createMetricName("TotalRowsReturned", TableQueryMetrics.PerTable.METRIC_TYPE));
@@ -70,9 +75,12 @@ final class JsonQueryMetrics extends AbstractMetrics
     {
         if (queryLatency != null)
             queryLatency.update(search.elapsedNanos, TimeUnit.NANOSECONDS);
-        sstablesHit.update(search.sstables);
-        rowsFetched.update(search.rowsRead);
-        rowsReturned.update(search.rowsFound);
+        if (sstablesHit != null)
+        {
+            sstablesHit.update(search.sstables);
+            rowsFetched.update(search.rowsRead);
+            rowsReturned.update(search.rowsFound);
+        }
 
         totalRowsFetched.inc(search.rowsRead);
         totalRowsReturned.inc(search.rowsFound);
