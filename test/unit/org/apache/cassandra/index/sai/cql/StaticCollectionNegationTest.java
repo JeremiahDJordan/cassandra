@@ -77,6 +77,27 @@ public class StaticCollectionNegationTest extends SAITester.Versioned
         requireNetwork();
     }
 
+    /**
+     * The last partition of the second SSTable has a later row in the first one, the only one with v = 1.
+     */
+    @Test
+    public void testNegationAndLaterRowInOtherSSTable()
+    {
+        createTable("CREATE TABLE %s (k int, c int, v int, ss set<int> static, PRIMARY KEY (k, c))");
+        createIndex("CREATE CUSTOM INDEX ON %s(ss) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex'");
+        disableCompaction();
+        execute("INSERT INTO %s (k, c, v, ss) VALUES (0, 9, 1, {1})");
+        flush();
+        execute("INSERT INTO %s (k, c, v, ss) VALUES (1, 1, 0, {2})");
+        execute("INSERT INTO %s (k, c, v, ss) VALUES (0, 1, 0, {2})");
+        flush();
+
+        assertRows(execute("SELECT k, c FROM %s WHERE ss NOT CONTAINS 1 AND v = 1 " +
+                           "WITH optimizer_options = {'query_optimization_level': '0'}"),
+                   row(0, 9));
+    }
+
     @Test
     public void testNegationsOnStaticCollections() throws Throwable
     {
