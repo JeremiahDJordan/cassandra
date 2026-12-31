@@ -18,6 +18,7 @@
 package org.apache.cassandra.io.util;
 
 import java.nio.ByteBuffer;
+import javax.annotation.Nullable;
 import javax.annotation.concurrent.NotThreadSafe;
 
 /**
@@ -48,8 +49,7 @@ public class TailOverridingRebufferer extends WrappingRebufferer
         if (position < cutoff)
         {
             super.rebuffer(position);
-            if (offset + buffer.limit() > cutoff)
-                buffer.limit((int) (cutoff - offset));
+            cut();
         }
         else
         {
@@ -57,6 +57,24 @@ public class TailOverridingRebufferer extends WrappingRebufferer
             offset = cutoff;
         }
         return this;
+    }
+
+    @Override
+    @Nullable
+    public Rebufferer.BufferHolder rebufferIfLoaded(long position)
+    {
+        if (position >= cutoff)
+            return rebuffer(position);
+        if (super.rebufferIfLoaded(position) == null)
+            return null;
+        cut();
+        return this;
+    }
+
+    private void cut()
+    {
+        if (offset + buffer.limit() > cutoff)
+            buffer.limit((int) (cutoff - offset));
     }
 
     @Override
