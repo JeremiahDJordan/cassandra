@@ -42,10 +42,12 @@ final class KeyPath
 
     /**
      * @return the paths that together have all values at the path of the filter, of which a step of digits can be a member or a position. None if they are more than a search
-     * looks up
+     * looks up, or if it goes through objects or arrays
      */
     static List<KeyPath> of(String path, List<String> segments)
     {
+        if (segments.contains(EscapedPaths.EACH))
+            return Collections.emptyList();
         boolean hasPosition = false;
         for (String segment : segments)
             hasPosition |= EscapedPaths.arrayPosition(segment) >= 0;

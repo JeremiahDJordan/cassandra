@@ -391,7 +391,7 @@ SELECT id FROM products WHERE doc.sizes CONTAINS (>= 38 AND < 41);
 * `[*]` and `CONTAINS (..)` can be nested, as in `doc.items[*].tags[*] = 'sale'` or `doc.items CONTAINS (color = 'red' AND sizes[*].stock > 0)`.
 * A condition in the parentheses can not begin with a position, and one element can not have conditions on its members and on itself.
 * `NOT CONTAINS (..)` is refused. Write `NOT (doc.items CONTAINS (..))`.
-* Words can not be searched in one element. A word search on `doc.items.name` finds them in all elements.
+* `doc.items[*].name : 'red shoe'` finds both words in the name of one element. `doc.items.name : 'red shoe'` finds them in the names of all elements together. Both need `items.name` in `text_paths`.
 * `ORDER BY` can not have `[*]`.
 
 The index knows the values of the elements, but not which ones belong to the same element.
@@ -831,6 +831,11 @@ Every query clause also accepts `_name` and `boost` of `1`.
 | Yes (vector similarity)
 | Requires CQL `LIMIT` at most `k` (and at most 1,000); refused with `count(*)` and `FACET`.
 
+| `nested`
+| `path`, `query`, `score_mode`, `ignore_unmapped`
+| No
+| One object of the array at `path`, or the object there, matches the whole `query`. Field names begin with the path, as in `items.color`. It can't rank, so words in it need `filter` or a `score_mode` of `none`. `inner_hits` is refused.
+
 | `match_all`, `match_none`
 | None
 | No
@@ -850,6 +855,8 @@ To read some rows of a search in no order, put the clause into `filter`.
 
 Paths in `text_paths` act as analyzed text while other strings act as keywords.
 Use `<path>.keyword` on a text path for whole-value equality, ranges, and sorting.
+A field name such as `items.color` goes through an object and through each object of an array, and each clause is by itself. For several conditions on the same object use `nested`.
+Digits in a field name are a position in an array or the name of a member, so `items.0.color` is the color of the first item. OpenSearch has no positions.
 OpenSearch's language in `expr()` splits field names on every dot and cannot reach a member whose name contains a dot. Use CQL or the Data API's `&.` escape for such fields.
 The server sends a client warning if `term` or a pattern on a text path cannot match analyzed tokens.
 Additions to OpenSearch are `$date`, `$uuid`, and `$objectId` values, and `best_fields_per_word` with `prefix` in `multi_match`.
@@ -863,8 +870,8 @@ Some queries differ from OpenSearch itself:
 | Values and dates
 | Values are never coerced, string dates compare as strings, and `0.0` equals `-0.0`.
 
-| Nested arrays
-| Dotted paths go through arrays of objects only for word searches and never through arrays inside arrays.
+| Arrays of objects
+| `items.color` and `nested` need no mapping, so a dotted name also finds what `nested` finds. Neither goes through an array directly inside an array.
 
 | Document points
 | Bare `[lon, lat]` arrays in documents are not treated as geographic points.

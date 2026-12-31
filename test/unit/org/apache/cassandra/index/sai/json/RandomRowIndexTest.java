@@ -708,7 +708,19 @@ public class RandomRowIndexTest extends JsonIndexTester
                 filter = "{\"h\": " + other + '}';
         }
         Predicate<Row> hasOne = row -> row.has("parts") && ((List<?>) row.get("parts")).stream().anyMatch(part -> isRight.test((Map<?, ?>) part));
-        return new Condition("{\"parts\": {\"$elemMatch\": " + filter + "}}", hasOne, hasOne.negate());
+        // a list always has the elements
+        String path = random.nextBoolean() ? "parts" : "parts.&+";
+        if (random.nextInt(4) == 0)
+        {
+            Predicate<Row> hasOther = row -> row.has("parts") && ((List<?>) row.get("parts")).stream().anyMatch(part -> isOther.test((Map<?, ?>) part));
+            return new Condition("{\"parts.&+.h\": " + other + '}', hasOther, hasOther.negate());
+        }
+        if (random.nextInt(4) == 0)
+        {
+            Predicate<Row> isInMap = row -> Integer.valueOf(least).equals(row.get("attr.w"));
+            return new Condition("{\"attr.&+.w\": " + least + '}', isInMap, isInMap.negate());
+        }
+        return new Condition("{\"" + path + "\": {\"$elemMatch\": " + filter + "}}", hasOne, hasOne.negate());
     }
 
     private Object anyValue(String path)

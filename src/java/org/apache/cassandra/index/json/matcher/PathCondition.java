@@ -91,7 +91,16 @@ final class PathCondition
 
     boolean matches(JsonValue document)
     {
-        JsonValue value = path.find(document);
+        if (!path.hasSeveral())
+            return matches(path.find(document), operator);
+        // a negation is for the documents in which no value matches
+        boolean isNegation = operator.isNegation();
+        Operator positive = isNegation ? operator.negation() : operator;
+        return path.anyMatch(document, value -> matches(value, positive)) != isNegation;
+    }
+
+    private boolean matches(@Nullable JsonValue value, Operator operator)
+    {
         switch (operator)
         {
             case GT:

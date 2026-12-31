@@ -346,7 +346,7 @@ public abstract class JsonValue
             super(elements);
         }
 
-        static ArrayValue of(Collection<JsonValue> elements)
+        public static ArrayValue of(Collection<JsonValue> elements)
         {
             return elements.isEmpty() ? EMPTY : new ArrayValue(elements.toArray(new JsonValue[0]));
         }

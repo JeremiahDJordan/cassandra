@@ -16,6 +16,7 @@
 
 package org.apache.cassandra.index.sai.json;
 
+import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.util.ArrayList;
@@ -34,8 +35,16 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.junit.Test;
 
 import org.apache.cassandra.cql3.UntypedResultSet;
+import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.exceptions.InvalidRequestException;
+import org.apache.cassandra.index.json.AbstractJsonIndex;
 import org.apache.cassandra.index.json.JsonCQLTester;
+import org.apache.cassandra.index.json.matcher.JsonMatcher;
+import org.apache.cassandra.index.json.query.IdConditions;
+import org.apache.cassandra.index.json.query.IdType;
+import org.apache.cassandra.index.json.query.QueryExpression;
+import org.apache.cassandra.index.json.query.QueryExpressionParser;
+import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.JsonUtils;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -160,6 +169,214 @@ public class OpenSearchQueriesTest extends JsonCQLTester
         assertInvalidMessage("knn.filter", select + " LIMIT 1", "{\"query\":{\"bool\":{\"should\":{\"knn\":{\"embedding\":{\"vector\":[1,2,3,4],\"k\":2}}}," +
                                                                "\"must_not\":{\"term\":{\"price\":1}}}}}");
         assertInvalidMessage("vector column", select + " LIMIT 2", knn.replace("embedding", "other"));
+    }
+
+    /**
+     * The fields go through objects, arrays of objects and arrays of arrays, of which a table has only some at each place. What matches is known from the documents alone.
+     */
+    @Test
+    public void testRandomShapes() throws Throwable
+    {
+        for (int seed = 0; seed < 40; seed++)
+        {
+            Random random = new Random(seed);
+            createTable("CREATE TABLE %s (id text PRIMARY KEY, doc text)");
+            index = createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + JsonIndex.class.getName() + "' WITH OPTIONS = " +
+                                "{'text_paths': 'a.t, a.u, a.b.t, a.b.u, a.b.c.t, a.b.c.u, a.b.c.d.t, a.b.c.d.u'" + (seed % 2 == 0 ? "" : ", 'pattern_paths': 'a.s, a.b.s, a.b.c.s, a.b.c.d.s'") + '}');
+            JsonIndex json = (JsonIndex) getCurrentColumnFamilyStore().indexManager.getIndexByName(index);
+            int[] shapes = { 1 + random.nextInt(7), 1 + random.nextInt(7), 1 + random.nextInt(7), 1 + random.nextInt(7) };
+            Map<String, String> documents = new LinkedHashMap<>();
+            for (int phase = 0; phase < 3; phase++)
+            {
+                for (int i = 0; phase < 2 && i < 25; i++)
+                {
+                    String id = "k" + random.nextInt(60);
+                    String document = '{' + (random.nextInt(8) == 0 ? "" : "\"a\": " + container(random, shapes, 0)) + '}';
+                    execute("INSERT INTO %s (id, doc) VALUES (?, ?)", id, document);
+                    documents.put(id, document);
+                }
+                for (int i = 0; i < 40; i++)
+                {
+                    String body = "{\"query\": {\"bool\": {\"" + (random.nextBoolean() ? "filter" : "must_not") + "\": " + clause(random, List.of(), 3) + "}}}";
+                    String where = random.nextInt(4) == 0 ? wordsOfElements(random) : "expr(" + index + ", '" + body + "')";
+                    String message = "seed " + seed + ", phase " + phase + ", " + where;
+                    ByteBuffer translated = AbstractJsonIndex.expression(parseReadCommand("SELECT id FROM %s WHERE " + where)).getValue();
+                    QueryExpression expression = QueryExpressionParser.parseStatement(translated, 100, json.textPaths());
+                    JsonMatcher matcher = new JsonMatcher(new IdConditions(expression, new IdType(UTF8Type.instance, 100)), json.textPaths().forQuery(expression));
+                    List<String> expected = new ArrayList<>();
+                    documents.forEach((id, document) -> {
+                        if (matcher.matches(ByteBufferUtil.bytes(id), ByteBufferUtil.bytes(document)))
+                            expected.add(id);
+                    });
+                    List<String> found = new ArrayList<>();
+                    for (UntypedResultSet.Row row : execute("SELECT id FROM %s WHERE " + where))
+                        found.add(row.getString("id"));
+                    assertThat(found).as(message).containsExactlyInAnyOrderElementsOf(expected);
+                    assertRows(execute("SELECT count(*) FROM %s WHERE " + where), row((long) expected.size()));
+                }
+                flush();
+            }
+        }
+    }
+
+    private static String wordsOfElements(Random random)
+    {
+        String array = either(random, "doc.a", "doc.a.b", "doc.a[*].b", "doc.a[*][*].b", "doc.a[0].b", "doc.a.b[*].c");
+        String words = " : '" + either(random, "red", "shoe", "red shoe", "hat", "\"red shoe\"") + '\'';
+        String condition = either(random, array + "[*].t" + words, array + "[*][*].t" + words, array + ".t[*]" + words, array + "[*].u[*]" + words, array + ".u[*][*]" + words,
+                                  array + " CONTAINS (t : 'red' AND u : 'shoe')", array + " CONTAINS (t" + words + " OR n = 1)", array + " CONTAINS (t" + words + " AND NOT (u : 'hat'))");
+        return random.nextBoolean() ? condition : "NOT (" + condition + ')';
+    }
+
+    private static final String[] SHAPE_NAMES = { "a", "b", "c", "d" };
+
+    /**
+     * @param shapes a bit for each kind of container that the documents have at a level
+     */
+    private static String container(Random random, int[] shapes, int level)
+    {
+        int kind;
+        do
+        {
+            kind = random.nextInt(3);
+        } while ((shapes[level] & 1 << kind) == 0);
+        if (kind == 0)
+            return object(random, shapes, level);
+        List<String> elements = new ArrayList<>();
+        for (int i = random.nextInt(4); i > 0; i--)
+        {
+            String object = object(random, shapes, level);
+            elements.add(kind == 1 ? object : '[' + object + ']');
+        }
+        return elements.toString();
+    }
+
+    private static String object(Random random, int[] shapes, int level)
+    {
+        List<String> members = new ArrayList<>();
+        if (random.nextInt(3) > 0)
+            members.add("\"n\": " + either(random, "0", "1", "2", "null", "[0, 2]", "[[1]]"));
+        if (random.nextInt(3) > 0)
+            members.add("\"s\": " + either(random, "\"sale\"", "\"salt\"", "\"old\"", "[\"sale\", \"new\"]", "[[\"sale\"]]"));
+        if (random.nextInt(3) > 0)
+            members.add("\"t\": " + either(random, "\"red\"", "\"red shoe\"", "\"blue\"", "[[\"red shoe\"]]", "[\"red\", [\"shoe\"]]"));
+        if (random.nextInt(3) > 0)
+            members.add("\"u\": " + either(random, "\"shoe\"", "\"red hat\"", "[\"shoe\", \"hat\"]", "[[\"shoe\"], \"red\"]"));
+        if (level < 3 && random.nextInt(4) > 0)
+            members.add('"' + SHAPE_NAMES[level + 1] + "\": " + container(random, shapes, level + 1));
+        return '{' + String.join(", ", members) + '}';
+    }
+
+    private static String either(Random random, String... all)
+    {
+        return all[random.nextInt(all.length)];
+    }
+
+    /**
+     * @param nested the path of the nested query that the clause is in
+     */
+    private static String clause(Random random, List<String> nested, int depth)
+    {
+        int kind = depth == 0 ? 9 : random.nextInt(10);
+        if (kind < 2)
+            return "{\"bool\": {\"must_not\": " + clause(random, nested, depth - 1) + "}}";
+        if (kind < 5)
+            return "{\"bool\": {\"" + either(random, "filter", "filter", "should", "must_not") + "\": [" + clause(random, nested, depth - 1) + ", " + clause(random, nested, depth - 1) + "]}}";
+        long names = nested.stream().filter(name -> !name.equals("0")).count();
+        if (kind < 8 && names < SHAPE_NAMES.length)
+        {
+            boolean isOfTwoWords = !nested.contains("0") && random.nextInt(3) == 0;
+            List<String> path = path(random, nested, isOfTwoWords);
+            String field = "{\"match\": {\"" + String.join(".", path);
+            String query = isOfTwoWords ? "{\"bool\": {\"filter\": [" + field + ".t\": \"red\"}}, " + field + ".u\": \"shoe\"}}]}}" : clause(random, path, depth - 1);
+            return "{\"nested\": {\"path\": \"" + String.join(".", path) + "\", \"query\": " + query + "}}";
+        }
+        // the words of a text path have no positions in arrays
+        boolean canHaveWords = !nested.contains("0");
+        boolean isOfWords = canHaveWords && random.nextInt(3) == 0;
+        List<String> path = names == SHAPE_NAMES.length || !nested.isEmpty() && random.nextBoolean() ? nested : path(random, nested, isOfWords);
+        String field = '"' + String.join(".", path) + '.';
+        if (isOfWords)
+            return "{\"" + either(random, "match", "match_phrase") + "\": {" + field + either(random, "t", "u") + "\": \"" + either(random, "red", "shoe", "red shoe", "hat") + "\"}}";
+        switch (random.nextInt(9))
+        {
+            case 0:
+                return "{\"exists\": {\"field\": " + field + either(random, "n", "s", "b") + "\"}}";
+            case 1:
+                return "{\"wildcard\": {" + field + "s\": \"" + either(random, "sale", "sal*", "*al*", "old") + "\"}}";
+            case 2:
+                return "{\"regexp\": {" + field + "s\": \"" + either(random, "sale", "sal.", "o.*") + "\"}}";
+            case 3:
+                return "{\"terms\": {" + field + "s\": [\"sale\", \"new\"]}}";
+            case 4:
+                return "{\"range\": {" + field + "n\": {" + either(random, "\"gte\": 1", "\"gte\": 1, \"lt\": 2", "\"lt\": 1") + "}}}";
+            case 5:
+                return "{\"term\": {" + field + "s\": \"" + either(random, "sale", "old") + "\"}}";
+            default:
+                return "{\"term\": {" + field + "n\": " + random.nextInt(3) + "}}";
+        }
+    }
+
+    /**
+     * @return a longer path, sometimes with a position in an array
+     */
+    private static List<String> path(Random random, List<String> outer, boolean isOfWords)
+    {
+        List<String> path = new ArrayList<>(outer);
+        int names = (int) outer.stream().filter(name -> !name.equals("0")).count();
+        int end = names + 1 + random.nextInt(SHAPE_NAMES.length - names);
+        for (int i = names; i < end; i++)
+        {
+            path.add(SHAPE_NAMES[i]);
+            if (!isOfWords && random.nextInt(8) == 0)
+                path.add("0");
+        }
+        return path;
+    }
+
+    /**
+     * Each name can stand for an object or an array, so there are more ways than can be looked up.
+     */
+    @Test
+    public void testFieldsWithManyNames() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id text PRIMARY KEY, doc text)");
+        index = createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + JsonIndex.class.getName() + "'");
+        String where = " FROM %s WHERE expr(" + index + ", ?)";
+        String moreNames = "{\"query\": {\"bool\": {\"filter\": {\"term\": {\"" + "x.".repeat(40) + "n\": 1}}}}}";
+        assertRows(execute("SELECT count(*)" + where, moreNames), row(0L));
+        // each name is an object in some documents and an array in others, in every combination
+        for (int names : new int[]{ 2, 3, 4, 7 })
+        {
+            execute("TRUNCATE %s");
+            for (int kinds = 0; kinds < 1 << names; kinds++)
+            {
+                for (int n = 1; n <= 2; n++)
+                {
+                    String document = "{\"n\": " + n + '}';
+                    for (int i = 0; i < names; i++)
+                        document = "{\"x\": " + ((kinds >> i & 1) == 0 ? document : "[{}, " + document + ']') + '}';
+                    execute("INSERT INTO %s (id, doc) VALUES (?, ?)", n + "/" + kinds, document.substring(0, document.length() - 1) + ", \"order\": " + kinds + '}');
+                }
+            }
+            String field = "x.".repeat(names) + 'n';
+            String term = "{\"term\": {\"" + field + "\": 1}}";
+            String nested = "{\"nested\": {\"path\": \"" + field.substring(0, field.length() - 2) + "\", \"query\": ";
+            long half = 1 << names;
+            // those whose last name is an array also have an empty object
+            Map<String, Long> expected = Map.of(term, half, nested + term + "}}", half, nested + "{\"match_all\": {}}}}", 2 * half, nested + "{\"bool\": {\"must_not\": {\"term\": {\"" + field + "\": 2}}}}}}", half + half / 2);
+            beforeAndAfterFlush(() -> expected.forEach((clause, rows) -> {
+                for (boolean isNegated : new boolean[]{ false, true })
+                {
+                    String body = "{\"query\": {\"bool\": {\"" + (isNegated ? "must_not" : "filter") + "\": " + clause + "}}";
+                    long found = isNegated ? 2 * half - rows : rows;
+                    String message = names + " names, " + body;
+                    assertThat(execute("SELECT id" + where, body + '}').size()).as(message).isEqualTo((int) found);
+                    assertThat(execute("SELECT id" + where + " LIMIT 1000", body + ", \"sort\": [{\"order\": \"asc\"}]}").size()).as(message + ", sorted").isEqualTo((int) found);
+                    assertThat(execute("SELECT count(*)" + where, body + '}').one().getLong("count")).as(message).isEqualTo(found);
+                }
+            }));
+        }
     }
 
     /**

@@ -40,6 +40,8 @@ public final class EscapedPaths
     private static final Pattern MARKED = Pattern.compile("\\.&(=)?(\\*|\\d+)(?=\\.|$)");
     /** Any position in an array. */
     public static final String ANY = POSITION + "*";
+    /** After the step to a value that is an object or an array: the object itself, or each object in the array. */
+    public static final String EACH = POSITION + "+";
 
     private EscapedPaths()
     {
@@ -192,6 +194,8 @@ public final class EscapedPaths
         String text = path.substring(from, end < 0 ? path.length() : end);
         if (text.equals("*"))
             return ANY;
+        if (text.equals("+"))
+            return EACH;
         boolean isName = !text.isEmpty() && text.charAt(0) == ESCAPED_NAME;
         String digits = isName ? text.substring(1) : text;
         return arrayPosition(digits) < 0 ? null : (isName ? NAME : POSITION) + digits;
@@ -204,7 +208,7 @@ public final class EscapedPaths
     public static String quote(String path)
     {
         if (path.indexOf(ESCAPE) >= 0)
-            path = MARKED.matcher(path).replaceAll(marked -> marked.group(1) == null ? '[' + marked.group(2) + ']' : "['" + marked.group(2) + "']");
+            path = MARKED.matcher(path.replace(".&+", "")).replaceAll(marked -> marked.group(1) == null ? '[' + marked.group(2) + ']' : "['" + marked.group(2) + "']");
         int length = path.length();
         if (length > MAX_QUOTED)
             length = Character.isHighSurrogate(path.charAt(MAX_QUOTED - 1)) ? MAX_QUOTED - 1 : MAX_QUOTED;
