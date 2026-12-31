@@ -417,6 +417,41 @@ public class JsonIndexOnRemoteStorageTest
         }
 
         /**
+         * The index of each SSTable is opened with a read, and a start doesn't make them one after the other.
+         */
+        @Test
+        public void testOpeningOfManySSTables() throws Exception
+        {
+            int sstables = 40;
+            createTable("CREATE TABLE %s (id int PRIMARY KEY, doc text)");
+            disableCompaction();
+            String index = createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + indexClass() + '\'');
+            for (int i = 0; i < sstables; i++)
+            {
+                execute("INSERT INTO %s (id, doc) VALUES (?, '{\"n\": 1}')", i);
+                flush();
+            }
+            NetworkFileSystem storage = NetworkStorageProvider.fileSystem();
+            storage.setReadTime(NetworkFileSystem.Layer.SLOW, 5, TimeUnit.MILLISECONDS);
+            try
+            {
+                StorageReads.Recording start = NetworkStorageProvider.readsOf(() -> {
+                    ReplacedJsonDocumentsTest.openAgain(getCurrentColumnFamilyStore(), index);
+                    return null;
+                });
+                List<StorageReads.Read> reads = new ArrayList<>(start.reads());
+                reads.removeIf(read -> !read.kind.equals("SAI JsonMeta.db"));
+                assertThat(reads.size()).isGreaterThanOrEqualTo(sstables);
+                assertThat(StorageReads.inSequence(reads)).as("%s", start).isLessThan(sstables);
+            }
+            finally
+            {
+                storage.setReadTime(NetworkFileSystem.Layer.SLOW, 0, TimeUnit.MILLISECONDS);
+            }
+            assertThat(executeLocalSearch("SELECT id FROM %s WHERE expr(" + index + ", '{\"filter\": {\"n\": 1}}')")).hasSize(sstables);
+        }
+
+        /**
          * Each request takes about as long as a read.
          */
         @Test

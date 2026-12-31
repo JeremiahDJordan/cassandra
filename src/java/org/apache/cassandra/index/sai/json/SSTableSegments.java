@@ -19,6 +19,7 @@ package org.apache.cassandra.index.sai.json;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
@@ -735,7 +736,7 @@ final class SSTableSegments
         }
         if (isLive && !comparesChecksums)
             return true;
-        SSTableSegment segment = isLive ? reference(sstable) : read(sstable).segment;
+        SSTableSegment segment = isLive ? reference(sstable) : read(sstable, null).segment;
         if (segment == null)
             // the index was dropped, or the sstable compacted
             return isLive;
@@ -844,6 +845,7 @@ final class SSTableSegments
             List<ReadSegment> opened = new ArrayList<>(remaining.size());
             List<SSTableSegment> discarded = new ArrayList<>();
             List<SSTableReader> retry = new ArrayList<>();
+            Opened[] files = new Opened[0];
             Snapshot old = null;
             try
             {
@@ -857,11 +859,15 @@ final class SSTableSegments
                             toRead.add(sstable);
                     }
                 }
-                for (SSTableReader sstable : toRead)
+                files = openFiles(toRead);
+                for (int i = 0; i < files.length; i++)
                 {
+                    SSTableReader sstable = toRead.get(i);
                     try
                     {
-                        opened.add(read(sstable));
+                        Opened ofSSTable = files[i];
+                        files[i] = null;
+                        opened.add(read(sstable, ofSSTable));
                     }
                     catch (RuntimeException | FSError e)
                     {
@@ -906,6 +912,8 @@ final class SSTableSegments
                     segment.release();
                 for (ReadSegment read : opened)
                     discard(read.segment);
+                for (Opened unused : files)
+                    discard(unused == null ? null : unused.segment);
                 if (old != null)
                     old.release();
             }
@@ -969,48 +977,124 @@ final class SSTableSegments
     }
 
     /**
+     * The open files of a segment, or why there are none.
+     */
+    private static final class Opened
+    {
+        /** As {@link #changes} before. */
+        private final int changes;
+        @Nullable
+        private IndexComponents.ForWrite build;
+        @Nullable
+        private SSTableSegment segment;
+        @Nullable
+        private CorruptSSTableException damage;
+        @Nullable
+        private Throwable failure;
+
+        private Opened(int changes)
+        {
+            this.changes = changes;
+        }
+    }
+
+    /**
+     * Opens the files of several segments at the same time, as each needs a read of its storage. This only reads. What the threads find is judged by the caller, who can have
+     * locks that they would wait for.
+     *
+     * @return {@code null} for those that the caller opens
+     */
+    private Opened[] openFiles(List<SSTableReader> sstables)
+    {
+        Opened[] opened = new Opened[sstables.size()];
+        if (opened.length < 2)
+            return opened;
+        SSTableSegment[] prepared = new SSTableSegment[opened.length];
+        synchronized (this)
+        {
+            for (int i = 0; i < opened.length; i++)
+            {
+                Descriptor descriptor = sstables.get(i).descriptor;
+                if (segments.containsKey(descriptor) || damaged.contains(descriptor) || refused.contains(descriptor))
+                    continue;
+                opened[i] = new Opened(changes(sstables.get(i)));
+                prepared[i] = this.prepared.get(descriptor);
+            }
+        }
+        // on the threads that SAI opens its indexes with
+        Arrays.parallelSetAll(opened, i -> {
+            if (opened[i] == null)
+                return null;
+            try
+            {
+                return open(sstables.get(i), prepared[i], opened[i]);
+            }
+            catch (Throwable t)
+            {
+                // the others go on, and the caller has to get what they open
+                opened[i].failure = t;
+                return opened[i];
+            }
+        });
+        return opened;
+    }
+
+    private Opened open(SSTableReader sstable, @Nullable SSTableSegment ofBuild, Opened opened)
+    {
+        try
+        {
+            opened.build = ofBuild != null ? ofBuild.files.indexComponents() : components.complete(sstable);
+            if (opened.build != null)
+                opened.segment = new SSTableSegment(sstable.descriptor, components.files(opened.build).forSearches(), saved, this::buildAgain);
+        }
+        catch (CorruptSSTableException e)
+        {
+            opened.damage = e;
+        }
+        catch (IOException | RuntimeException | FSError e)
+        {
+            opened.failure = e;
+        }
+        return opened;
+    }
+
+    /**
      * Opens the files of a segment. This is the only place that decides whether they can be used. Queries don't wait for it, so the segment can be replaced meanwhile, and then
      * whatever this has met says nothing. It begins again, and ends at the latest with the one that was opened in its place.
      *
+     * @param first the files if they are open already, which are closed if they aren't used
      * @return the opened segment, or one with {@code segment == null} if none can be used
      */
-    private ReadSegment read(SSTableReader sstable)
+    private ReadSegment read(SSTableReader sstable, @Nullable Opened first)
     {
+        Opened opened = first;
         while (true)
         {
-            int before;
-            SSTableSegment ofBuild;
-            synchronized (this)
+            if (opened == null)
             {
-                before = changes(sstable);
-                SSTableSegment opened = reference(sstable);
-                if (opened != null)
-                    return new ReadSegment(sstable, opened, before);
-                if (damaged.contains(sstable.descriptor) || refused.contains(sstable.descriptor))
+                SSTableSegment ofBuild;
+                int before;
+                synchronized (this)
                 {
-                    hideFor(sstable);
-                    return new ReadSegment(sstable, null, before);
+                    before = changes(sstable);
+                    SSTableSegment known = reference(sstable);
+                    if (known != null)
+                        return new ReadSegment(sstable, known, before);
+                    if (damaged.contains(sstable.descriptor) || refused.contains(sstable.descriptor))
+                    {
+                        hideFor(sstable);
+                        return new ReadSegment(sstable, null, before);
+                    }
+                    ofBuild = prepared.get(sstable.descriptor);
                 }
-                ofBuild = prepared.get(sstable.descriptor);
+                opened = open(sstable, ofBuild, new Opened(before));
             }
-            IndexComponents.ForWrite build = null;
-            SSTableSegment segment = null;
-            CorruptSSTableException damage = null;
-            Throwable failure = null;
-            try
-            {
-                build = ofBuild != null ? ofBuild.files.indexComponents() : components.complete(sstable);
-                if (build != null)
-                    segment = new SSTableSegment(sstable.descriptor, components.files(build).forSearches(), saved, this::buildAgain);
-            }
-            catch (CorruptSSTableException e)
-            {
-                damage = e;
-            }
-            catch (IOException | RuntimeException | FSError e)
-            {
-                failure = e;
-            }
+            int before = opened.changes;
+            IndexComponents.ForWrite build = opened.build;
+            SSTableSegment segment = opened.segment;
+            CorruptSSTableException damage = opened.damage;
+            Throwable failure = opened.failure;
+            opened = null;
             ReadSegment result = null;
             try
             {
