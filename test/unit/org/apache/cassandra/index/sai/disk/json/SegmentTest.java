@@ -486,6 +486,48 @@ public class SegmentTest
     }
 
     @Test
+    public void testAlternatingContainersInSecondPath() throws Exception
+    {
+        String[] documents = new String[10_000];
+        for (int row = 0; row < documents.length; row++)
+            documents[row] = row % 2 == 0 ? "{\"g\":1,\"p\":{}}" : "{\"g\":1,\"p\":[]}";
+        try (SegmentReader segment = segment(documents))
+        {
+            List<SortedSearch.Input> inputs = List.of(new SortedSearch.Input(segment, rows(documents.length), 0));
+            long[] steps = { 0 };
+            SearchLimit work = count -> steps[0] += count;
+            SortOrder sort = JsonTableModel.byFields("\"g\":1,\"p\":{\"missing\":\"_last\"}");
+            SortedFields fields = new SortedFields(sort, (input, row) -> null, work);
+            List<SortedSearch.Hit> page = new SortedSearch(inputs, "g", false, List.of(), null, 10, work).search(fields);
+            fields.finish();
+            assertThat(rowsOf(page)).containsExactly(0, 1, 2, 3, 4, 5, 6, 7, 8, 9);
+            assertThat(steps[0]).isLessThan((long) documents.length * SearchSteps.ROW_TESTED);
+        }
+    }
+
+    @Test
+    public void testSingleRowsWithContainersBetweenScalars() throws Exception
+    {
+        try (SegmentReader segment = segment("{\"p\":\"a\"}", "{\"p\":{}}", "{\"p\":[]}", "{\"p\":true}"))
+        {
+            List<SortedSearch.Input> inputs = List.of(new SortedSearch.Input(segment, rows(4), 0));
+            for (String direction : List.of("asc", "desc"))
+            {
+                SortOrder sort = JsonTableModel.byFields("\"p\":{\"order\":\"" + direction + "\",\"missing\":\"_last\"}");
+                boolean descending = direction.equals("desc");
+                SortedFields fields = new SortedFields(sort, (input, row) -> null, steps -> {});
+                List<SortedSearch.Hit> page = new SortedSearch(inputs, "p", descending, List.of(), null, 5).search(fields);
+                assertThat(rowsOf(page)).containsExactly(descending ? 3 : 0, descending ? 0 : 3, 1, 2);
+                SortedSearch.Hit first = page.get(0);
+                SortedSearch.Start start = SortedSearch.Start.afterFields(first.value, sort.split(first.sortKey), first.row, ByteBufferUtil.bytes(first.row), null);
+                page = new SortedSearch(inputs, "p", descending, List.of(), start, 5).search(fields);
+                fields.finish();
+                assertThat(rowsOf(page)).containsExactly(descending ? 0 : 3, 1, 2);
+            }
+        }
+    }
+
+    @Test
     public void testSecondPathWithinALargeTie() throws Exception
     {
         String[] first = { "", "null", "1", "{}", "[1, null]" };
@@ -565,14 +607,15 @@ public class SegmentTest
     }
 
     @Test
-    public void testCutSecondPathAmongMissingAndNull() throws Exception
+    public void testCutSecondPathAmongMissingValues() throws Exception
     {
         String prefix = "a".repeat(150);
         String[] documents = new String[10_000];
         for (int row = 0; row < documents.length; row++)
         {
             String name = row < 3 ? prefix + (row == 2 ? "a" : "b") : "z" + row;
-            documents[row] = "{\"name\":\"" + name + "\",\"n\":" + row + (row % 2 == 0 ? "}" : ",\"status\":null}");
+            String status = row % 4 == 0 ? "[]" : row % 4 == 1 ? "{}" : row % 4 == 2 ? "null" : null;
+            documents[row] = "{\"name\":\"" + name + "\",\"n\":" + row + (status == null ? "}" : ",\"status\":" + status + '}');
         }
         try (SegmentReader other = segment("{\"status\":1}");
              SegmentReader segment = segment(documents))

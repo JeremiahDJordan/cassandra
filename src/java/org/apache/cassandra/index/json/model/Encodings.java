@@ -40,8 +40,8 @@ public final class Encodings
     public static final byte SORT_NULL = 0x18;
     private static final byte SORT_NUMBER = 0x20;
     private static final byte SORT_STRING = 0x28;
-    private static final byte SORT_OBJECT = 0x30;
-    private static final byte SORT_ARRAY = 0x38;
+    public static final byte SORT_OBJECT = 0x30;
+    public static final byte SORT_ARRAY = 0x38;
     private static final byte SORT_UUID = 0x3C;
     private static final byte SORT_OBJECT_ID = 0x3E;
     private static final byte SORT_BOOLEAN = 0x40;
@@ -57,6 +57,12 @@ public final class Encodings
 
     private Encodings()
     {
+    }
+
+    /** Values that sort with absent paths when the field has a missing option. */
+    public static boolean hasNoOrder(byte type)
+    {
+        return type == SORT_NULL || type == SORT_OBJECT || type == SORT_ARRAY;
     }
 
     /**

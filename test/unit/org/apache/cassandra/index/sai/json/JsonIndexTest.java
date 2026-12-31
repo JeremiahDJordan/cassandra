@@ -850,10 +850,15 @@ public class JsonIndexTest extends JsonIndexTester
     public void testMissingAndNullTogether()
     {
         createTableWithIndex();
+        String prefix = "x".repeat(150);
+        insert("e", "{\"price\": []}");
+        insert("y", "{\"price\": \"" + prefix + "b\"}");
         insert("b", "{\"price\": null}");
         insert("c", "{}");
         insert("low", "{\"price\": 1}");
         flush();
+        insert("f", "{\"price\": {}}");
+        insert("z", "{\"price\": \"" + prefix + "a\"}");
         insert("a", "{}");
         insert("d", "{\"price\": null}");
         insert("high", "{\"price\": 2}");
@@ -861,9 +866,9 @@ public class JsonIndexTest extends JsonIndexTester
         SortOrder first = JsonTableModel.byFields("\"price\": {\"order\": \"desc\", \"missing\": \"_first\"}, \"$key.id\": -1");
         for (int i = 0; i < 3; i++)
         {
-            assertThat(ids(last, 1)).containsExactly("low", "high", "a", "b", "c", "d");
-            assertThat(ids(first, 1)).containsExactly("d", "c", "b", "a", "high", "low");
-            assertThat(ids(new Query("{\"price\": {\"$exists\": true}}", first, 0), 2)).containsExactly("d", "b", "high", "low");
+            assertThat(ids(last, 1)).containsExactly("low", "high", "z", "y", "a", "b", "c", "d", "e", "f");
+            assertThat(ids(first, 1)).containsExactly("f", "e", "d", "c", "b", "a", "y", "z", "high", "low");
+            assertThat(ids(new Query("{\"price\": {\"$exists\": true}}", first, 0), 2)).containsExactly("f", "e", "d", "b", "y", "z", "high", "low");
             assertThat(ids(new Query("{\"price\": {\"$gte\": 1}}", last, 0), 1)).containsExactly("low", "high");
             if (i == 0)
                 flush();
@@ -940,6 +945,56 @@ public class JsonIndexTest extends JsonIndexTester
             String sort = "{\"sort\":{\"price\":1,\"$key.k\":1,\"$key.tenant\":-1}}";
             String select = "SELECT id FROM %s WHERE expr(" + index + ", '" + sort + "')";
             beforeAndAfterFlush(() -> assertThat(executeNetWithPaging(select, 1).all()).extracting(row -> row.getInt(0)).containsExactly(0, 2, 1, 3));
+        }
+    }
+
+    @Test
+    public void testMissingValuesAndContainers()
+    {
+        String[] values = { "", "null", "{}", "{\"x\":1}", "[]", "[1,2]", "1", "2", "\"a\"", "true" };
+        for (int count : new int[]{ values.length, 350 })
+        {
+            createTableWithIndex();
+            JsonTableModel model = new JsonTableModel();
+            for (int i = 0; i < count + 6; i++)
+            {
+                String value = values[i % values.length];
+                String doc = "{\"group\":1,\"n\":" + i + (value.isEmpty() ? "" : ",\"price\":" + value) + '}';
+                Write write = Write.insert("k" + i, doc, null, 1000 + i);
+                execute(write.cql, write.values);
+                model.apply(write);
+                if (i + 1 == count)
+                {
+                    checkMissingValues(model);
+                    flush();
+                    checkMissingValues(model);
+                }
+            }
+            flush();
+            checkMissingValues(model);
+            compact();
+            checkMissingValues(model);
+        }
+    }
+
+    private void checkMissingValues(JsonTableModel model)
+    {
+        for (String direction : List.of("asc", "desc"))
+        {
+            for (String missing : List.of("_first", "_last"))
+            {
+                String price = "\"price\":{\"order\":\"" + direction + "\",\"missing\":\"" + missing + "\"}";
+                for (String fields : List.of(price, "\"group\":1," + price + ",\"n\":-1"))
+                {
+                    for (String filter : new String[]{ null, "{\"n\":{\"$lt\":9}}", "{\"price\":{\"$gte\":2}}" })
+                    {
+                        Query query = new Query(filter, JsonTableModel.byFields(fields), 0);
+                        List<Row> expected = model.select(query);
+                        for (int size : new int[]{ 1, 2, 5000 })
+                            JsonTableModel.assertSameRows(query + ", pages of " + size, expected, select(query, size));
+                    }
+                }
+            }
         }
     }
 

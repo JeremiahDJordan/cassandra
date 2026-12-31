@@ -63,8 +63,8 @@ public final class SegmentKeys
     /** The first byte of the typed value of a null, a string, an object and an array. */
     static final byte NULL = Encodings.SORT_NULL;
     static final byte STRING = 0x28;
-    static final byte OBJECT = 0x30;
-    static final byte ARRAY = 0x38;
+    static final byte OBJECT = Encodings.SORT_OBJECT;
+    static final byte ARRAY = Encodings.SORT_ARRAY;
 
     /** Of the hash of an object or an array in another array. The document has to be looked at after a match anyway. */
     private static final int ELEMENT_HASH_BYTES = 8;

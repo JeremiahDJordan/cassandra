@@ -424,7 +424,11 @@ public class RandomRowIndexTest extends JsonIndexTester
         // the paths with their operands
         Map<String, String> sort = new LinkedHashMap<>();
         for (int fields = Math.max(0, random.nextInt(6) - 2); fields > 0; fields--)
-            sort.put(anyOf(SCALARS), anyOf("1", "-1", "{\"order\": \"asc\", \"missing\": \"_last\"}", "{\"order\": \"desc\", \"missing\": \"_first\"}", "{\"order\": \"desc\", \"missing\": \"_last\"}"));
+        {
+            String order = anyOf("1", "-1", "{\"order\": \"asc\", \"missing\": \"_last\"}", "{\"order\": \"desc\", \"missing\": \"_first\"}", "{\"order\": \"desc\", \"missing\": \"_last\"}");
+            String path = order.contains("missing") && random.nextInt(3) == 0 ? anyOf("tags", "attr", "fixed", "pair", "nums", "deep.a") : anyOf(SCALARS);
+            sort.put(path, order);
+        }
         int limit = random.nextInt(3) == 0 ? 1 + random.nextInt(10) : Integer.MAX_VALUE;
         int pageSize = PAGE_SIZES[random.nextInt(PAGE_SIZES.length)];
         String expression = "{\"filter\": " + condition.filter + (sort.isEmpty() ? "" : sort.entrySet().stream().map(field -> "\"" + field.getKey() + "\": " + field.getValue()).collect(Collectors.joining(", ", ", \"sort\": {", "}"))) + '}';
@@ -461,7 +465,10 @@ public class RandomRowIndexTest extends JsonIndexTester
             boolean isDescending = operand.contains("desc") || operand.equals("-1");
             boolean isMissingFirst = operand.contains("missing") ? operand.contains("_first") : !isDescending;
             Comparator<Object> ofValue = isDescending ? (left, right) -> compareValues(right, left) : RandomRowIndexTest::compareValues;
-            order = order.thenComparing(row -> row.get(field.getKey()), isMissingFirst ? Comparator.nullsFirst(ofValue) : Comparator.nullsLast(ofValue));
+            order = order.thenComparing(row -> {
+                Object value = row.get(field.getKey());
+                return operand.contains("missing") && (value instanceof Map || value instanceof Collection) ? null : value;
+            }, isMissingFirst ? Comparator.nullsFirst(ofValue) : Comparator.nullsLast(ofValue));
         }
         expected.sort(order);
         assertThat(found).as(message).isEqualTo(expected.stream().map(row -> row.key).limit(limit).collect(Collectors.toList()));

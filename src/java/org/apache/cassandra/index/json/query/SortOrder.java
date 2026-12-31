@@ -60,10 +60,10 @@ public final class SortOrder
             missingKey = missing == null ? null : new byte[]{ (missing == Missing.FIRST) == isDescending ? Encodings.SORT_MISSING_LAST : Encodings.SORT_MISSING };
         }
 
-        /** With a missing option, null and an absent path have the same place, even in a tie. */
+        /** With a missing option, only non-null scalars have their own place. */
         public byte[] value(byte[] value)
         {
-            return missingKey != null && (value[0] == Encodings.SORT_MISSING || value[0] == Encodings.SORT_NULL) ? missingKey : value;
+            return missingKey != null && (value[0] == Encodings.SORT_MISSING || Encodings.hasNoOrder(value[0])) ? missingKey : value;
         }
     }
 

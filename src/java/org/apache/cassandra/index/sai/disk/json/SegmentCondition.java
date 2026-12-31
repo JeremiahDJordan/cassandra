@@ -441,12 +441,17 @@ public final class SegmentCondition
     }
 
     /** A sort compares the value at the path, never an element of an array there. */
-    static SegmentCondition atRank(byte[] prefix, @Nullable byte[] value, boolean withNull)
+    static SegmentCondition atRank(byte[] prefix, @Nullable byte[] value, boolean withUnordered)
     {
         if (value == null)
         {
             SegmentCondition absent = not(new SegmentCondition(Kind.EXISTS, prefix, null, null, List.of()));
-            return withNull ? union(List.of(absent, atRank(prefix, SortedFields.NULL, false))) : absent;
+            if (!withUnordered)
+                return absent;
+            SegmentCondition unordered = new SegmentCondition(Kind.ANY_OF, prefix, null, null, List.of());
+            for (byte[] key : SortedKeys.UNORDERED)
+                unordered.keys.add(SegmentKeys.key(prefix, key));
+            return union(List.of(absent, unordered));
         }
         SegmentCondition condition = new SegmentCondition(Kind.ANY_OF, prefix, null, null, List.of());
         condition.keys.add(SegmentKeys.key(prefix, value));

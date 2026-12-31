@@ -32,6 +32,7 @@ import javax.annotation.Nullable;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.primitives.Ints;
 
+import org.apache.cassandra.index.json.model.Encodings;
 import org.apache.cassandra.index.json.query.SortOrder;
 import org.apache.cassandra.index.json.search.FilterTooLargeException;
 import org.apache.cassandra.index.json.text.RowIterator;
@@ -441,6 +442,8 @@ public final class SortedSearch
         keys.add(SegmentMatches.withKind(prefix, SegmentKeys.PATH));
         SortedKeys range = SortedKeys.of(prefix, conditions);
         keys.add(isDescending ? range.end : range.from);
+        if (missing != null && (start == null ? missingFirst : startsAtMissing()))
+            keys.addAll(range.unordered());
         if (start != null && start.value != null)
             keys.add(SegmentKeys.key(prefix, start.value));
         KeyLookups.askFor(segments, keys, work);
@@ -801,8 +804,8 @@ public final class SortedSearch
         {
             for (Searched segment : group)
             {
-                if (value == null && missing != null && segment.hasNull())
-                    streams.add(new GroupRows(segment, segment.cursor.postingList(), isStart && byToken));
+                if (value == null && missing != null)
+                    segment.findUnordered(streams, isStart && byToken);
                 PostingList rows = value != null ? segment.cursor.postingList() : needsPath ? PostingList.EMPTY : segment.missingRows();
                 if (value == null)
                     segment.cursor.release();
@@ -895,7 +898,7 @@ public final class SortedSearch
         for (GroupRows stream : streams)
         {
             tied += stream.rows.size();
-            // Null and absent can have separate lists in the same segment.
+            // Several lists in one segment can have the same place.
             if (previous != stream.segment)
                 segments++;
             previous = stream.segment;
@@ -1619,7 +1622,6 @@ public final class SortedSearch
         @Nullable
         private byte[] bound;
         private int bestRow;
-        private byte[] firstValue;
         private byte[] bestValue;
         private byte[] bestKey;
         private SortedFields.Rows sortedRows;
@@ -1663,27 +1665,51 @@ public final class SortedSearch
             return matching > 0;
         }
 
-        private boolean hasNull() throws IOException
+        /** A bound needs only the first such key. A walk merges all their lists. */
+        private boolean findUnordered(@Nullable List<GroupRows> streams, boolean isStart) throws IOException
         {
-            if (!keys.hasValue(SortedFields.NULL))
-                return false;
-            work.spend(SearchSteps.LOOKUP);
-            byte[] key = SegmentKeys.key(prefix, SortedFields.NULL);
-            return cursor.find(key, key.length);
+            boolean found = false;
+            List<byte[]> unordered = keys.unordered();
+            for (int i = 0; i < unordered.size(); i++)
+            {
+                work.spend(i == 0 ? SearchSteps.LOOKUP : SearchSteps.LOOKUP_IN_ORDER);
+                if (!cursor.findNext(unordered.get(i), i == 0))
+                {
+                    if (!cursor.hasPrefix(prefix))
+                        break;
+                    continue;
+                }
+                if (streams == null)
+                    return true;
+                streams.add(new GroupRows(this, cursor.postingList(), isStart));
+                found = true;
+            }
+            return found;
         }
 
         /** Whether any row can be after the start. */
         private boolean findBound() throws IOException
         {
-            work.spend(SearchSteps.LOOKUP);
-            byte[] path = SegmentMatches.withKind(prefix, SegmentKeys.PATH);
-            boolean hasMissing = !needsPath && reader.documents() > (cursor.find(path, path.length) ? cursor.count() : 0);
-            hasMissing |= missing != null && hasNull();
-            boolean isBeforeValues = missingFirst && (start == null || startsAtMissing());
-            if (hasMissing && isBeforeValues || !missingFirst && startsAtMissing() || !startWalk())
-                return hasMissing && (isBeforeValues || !missingFirst);
-            bound = currentValue();
-            return true;
+            if (missingFirst && (start == null || startsAtMissing()) && hasMissing())
+                return true;
+            if ((missingFirst || !startsAtMissing()) && startWalk())
+            {
+                bound = currentValue();
+                return true;
+            }
+            return !missingFirst && hasMissing();
+        }
+
+        private boolean hasMissing() throws IOException
+        {
+            if (!needsPath)
+            {
+                work.spend(SearchSteps.LOOKUP);
+                byte[] path = SegmentMatches.withKind(prefix, SegmentKeys.PATH);
+                if (!cursor.find(path, path.length) || reader.documents() > cursor.count())
+                    return true;
+            }
+            return missing != null && findUnordered(null, false);
         }
 
         /**
@@ -1727,11 +1753,10 @@ public final class SortedSearch
 
         private boolean startWalk() throws IOException
         {
-            firstValue = missing == null ? keys.from : keys.afterNull();
             if (!isDescending)
             {
-                byte[] from = start != null && start.value != null ? SortedKeys.greater(firstValue, SegmentKeys.key(prefix, start.value)) : firstValue;
-                return cursor.seek(from, from.length) && isInRange();
+                byte[] from = start != null && start.value != null ? SortedKeys.greater(keys.from, SegmentKeys.key(prefix, start.value)) : keys.from;
+                return cursor.seek(from, from.length) && atValue();
             }
             // after the values of the path or of the range
             byte[] startKey = start == null || startsAtMissing() ? null : SegmentKeys.key(prefix, start.value);
@@ -1740,11 +1765,11 @@ public final class SortedSearch
             if (!cursor.seek(end, end.length))
             {
                 cursor.moveToLast();
-                return isInRange();
+                return atValue();
             }
             if (isStart && Arrays.equals(cursor.key(), 0, cursor.length(), end, 0, end.length))
-                return isInRange();
-            return cursor.previous() && isInRange();
+                return atValue();
+            return cursor.previous() && atValue();
         }
 
         /**
@@ -1754,7 +1779,7 @@ public final class SortedSearch
         {
             if (!cursor.hasPrefix(prefix))
                 return false;
-            return isDescending ? Arrays.compareUnsigned(cursor.key(), 0, cursor.length(), firstValue, 0, firstValue.length) >= 0
+            return isDescending ? Arrays.compareUnsigned(cursor.key(), 0, cursor.length(), keys.from, 0, keys.from.length) >= 0
                                 : Arrays.compareUnsigned(cursor.key(), 0, cursor.length(), keys.end, 0, keys.end.length) < 0;
         }
 
@@ -1768,7 +1793,19 @@ public final class SortedSearch
 
         private boolean nextValue() throws IOException
         {
-            return (isDescending ? cursor.previous() : cursor.advance()) && isInRange();
+            return (isDescending ? cursor.previous() : cursor.advance()) && atValue();
+        }
+
+        private boolean atValue() throws IOException
+        {
+            while (isInRange())
+            {
+                if (missing == null || !Encodings.hasNoOrder(cursor.key()[prefix.length]))
+                    return true;
+                if (!(isDescending ? cursor.previous() : cursor.advance()))
+                    break;
+            }
+            return false;
         }
 
         private void expectTests(double rows)
@@ -1837,6 +1874,7 @@ public final class SortedSearch
         {
             WalkedRows taken = new WalkedRows(this, false, false);
             int direction = isDescending ? -1 : 1;
+            byte type = cursor.key()[prefix.length];
             int left = cursor.keysLeft(isDescending);
             int most = Math.min(max, left);
             reserve(most);
@@ -1849,14 +1887,15 @@ public final class SortedSearch
                 if (more == 0)
                     break;
                 cursor.goTo(taken.entry + direction * (size + more - 1));
-                if (!isInRange() || other != null && compareCurrentValues(this, other) >= 0)
+                // A batch that crosses types could jump over a key of the missing group.
+                if (!isInRange() || missing != null && cursor.key()[prefix.length] != type || other != null && compareCurrentValues(this, other) >= 0)
                     break;
                 size += more;
             }
             batchSize += size;
             taken.end = batchSize;
             cursor.goTo(taken.entry + direction * Math.min(size, left - 1));
-            isInWalk = size < left ? isInRange() : nextValue();
+            isInWalk = size < left ? atValue() : nextValue();
             return taken;
         }
 
@@ -2047,7 +2086,7 @@ public final class SortedSearch
         {
             if (fields != null)
             {
-                fields().collect(collectedRows, collectedCount, ranksAsked, start, limit - hits.size());
+                fields().collect(collectedRows, collectedCount, ranksAsked, keys, start, limit - hits.size());
                 return isLastRead;
             }
             int[] ranks = column.ranks(collectedRows, collectedCount, ranksAsked);

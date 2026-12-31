@@ -380,12 +380,17 @@ public final class RandomJsonTable
         for (String path : paths)
         {
             if (path.equals("value") && random.nextBoolean())
-                sort.add(quote(path) + ": {\"order\": \"" + (random.nextBoolean() ? "asc" : "desc") +
-                         "\", \"missing\": \"" + (random.nextBoolean() ? "_first" : "_last") + "\"}");
+                sort.add(withMissing(path, random));
             else
                 sort.add(quote(path) + (random.nextBoolean() ? ": 1" : ": -1"));
         }
         return new Query(null, JsonTableModel.byFields(String.join(", ", sort)), 0);
+    }
+
+    private static String withMissing(String path, Random random)
+    {
+        return quote(path) + ": {\"order\": \"" + (random.nextBoolean() ? "asc" : "desc") +
+               "\", \"missing\": \"" + (random.nextBoolean() ? "_first" : "_last") + "\"}";
     }
 
     public Query query()
@@ -413,7 +418,10 @@ public final class RandomJsonTable
         Collections.shuffle(paths, random);
         List<String> fields = new ArrayList<>();
         for (int i = 2 + random.nextInt(2); i > 0; i--)
-            fields.add(quote(paths.get(i - 1)) + (random.nextBoolean() ? ": 1" : ": -1"));
+        {
+            String path = paths.get(i - 1);
+            fields.add(random.nextBoolean() ? withMissing(path, random) : quote(path) + (random.nextBoolean() ? ": 1" : ": -1"));
+        }
         return JsonTableModel.byFields(String.join(", ", fields));
     }
 

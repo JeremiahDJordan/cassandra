@@ -16,6 +16,7 @@
 
 package org.apache.cassandra.index.sai.disk.json;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import javax.annotation.Nullable;
@@ -27,6 +28,8 @@ import org.apache.cassandra.index.json.query.SortOrder;
  */
 final class SortedKeys
 {
+    static final byte[][] UNORDERED = { { SegmentKeys.NULL }, { SegmentKeys.OBJECT }, { SegmentKeys.ARRAY } };
+
     private final byte[] prefix;
     /** The first key that can be there, and the first one after them. */
     byte[] from;
@@ -106,11 +109,14 @@ final class SortedKeys
         return missing == SortOrder.Missing.FIRST ? Boolean.compare(a != null, b != null) : Boolean.compare(b != null, a != null);
     }
 
-    /** The walk visits null with the rows without the path. */
-    byte[] afterNull()
+    /** The keys of the missing group within the range. */
+    List<byte[]> unordered()
     {
-        byte[] key = SegmentKeys.key(prefix, SortedFields.NULL);
-        return greater(from, Arrays.copyOf(key, key.length + 1));
+        List<byte[]> keys = new ArrayList<>(UNORDERED.length);
+        for (byte[] value : UNORDERED)
+            if (hasValue(value))
+                keys.add(SegmentKeys.key(prefix, value));
+        return keys;
     }
 
     static byte[] greater(byte[] a, byte[] b)

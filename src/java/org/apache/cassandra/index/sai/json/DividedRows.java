@@ -1379,7 +1379,7 @@ final class DividedRows
         for (int i = 0; i < values.length; i++)
         {
             boolean isGiven = given.contains(keys.get(i));
-            // Several parts of a divisible place would have to be read together. A part with a value never tells of itself that it isn't at its place, as it can be a null.
+            // Several parts of a divisible place would have to be read together. A part with null, an object or an array can itself give the row its missing place.
             boolean hasPlace = values[i].isSure && !values[i].isInPart && !(values[i].source == Values.SEVERAL && isDivisible);
             elsewhere.set(i, isGiven || hasPlace);
         }

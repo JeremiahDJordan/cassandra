@@ -401,8 +401,8 @@ public final class JsonTableModel
 
     private static boolean absent(Row row, String path)
     {
-        byte kind = sortKey(row, path)[0];
-        return kind == Encodings.SORT_MISSING || kind == Encodings.SORT_NULL;
+        JsonValue value = value(row, path);
+        return value == null || value.kind() == JsonValue.Kind.NULL || value.isContainer() || value.kind() == JsonValue.Kind.BINARY;
     }
 
     static byte[] sortKey(Row row, SortOrder sort)
@@ -411,6 +411,12 @@ public final class JsonTableModel
     }
 
     private static byte[] sortKey(Row row, String path)
+    {
+        return Encodings.sortKey(value(row, path), SORT_KEY_BYTES);
+    }
+
+    @Nullable
+    private static JsonValue value(Row row, String path)
     {
         try
         {
@@ -423,7 +429,7 @@ public final class JsonTableModel
                 else
                     value = value instanceof JsonValue.ObjectValue ? ((JsonValue.ObjectValue) value).get(segment) : null;
             }
-            return Encodings.sortKey(value, SORT_KEY_BYTES);
+            return value;
         }
         catch (InvalidJsonException e)
         {
