@@ -158,6 +158,8 @@ public final class MemorySearch
             // the caller tests those of its own
             List<ValuesInRange> tested = wide == null && areFewWanted ? new ArrayList<>() : wide;
             boolean isWantedListed = false;
+            // most are few, and the others leave out more
+            List<RowSet> excluded = new ArrayList<>();
             for (SegmentCondition condition : SegmentMatches.cheapestFirst(conditions))
             {
                 if (!isExact && SegmentMatches.isLeftToRows(condition, fewest))
@@ -178,6 +180,11 @@ public final class MemorySearch
                     condition.wasSkipped = true;
                     continue;
                 }
+                if (condition.kind == SegmentCondition.Kind.NOT)
+                {
+                    excluded.add(rows(condition.members.get(0), isExact, steps));
+                    continue;
+                }
                 RowSet rows = null;
                 if (tested != null && condition.kind == SegmentCondition.Kind.RANGE)
                 {
@@ -196,6 +203,12 @@ public final class MemorySearch
                 sets.add(rows);
                 fewest = Math.min(fewest, rows.size());
             }
+            // these have rows without a document, and no range has
+            if (sets.isEmpty() && !excluded.isEmpty())
+            {
+                sets.add(documents(steps));
+                fewest = sets.get(0).size();
+            }
             // one that asks for a filter can do without the list if there is no other one
             boolean isNeeded = sets.isEmpty() ? wide == null : fewest > Math.max(MAX_ROWS_WITHOUT_WANTED, this.rows / ROWS_LOOKED_AT_FOR_ONE);
             if (areFewWanted && !isWantedListed && isNeeded)
@@ -206,6 +219,8 @@ public final class MemorySearch
             RowSet matching = sets.get(0);
             for (int i = 1; i < sets.size(); i++)
                 matching.retainAll(sets.get(i));
+            for (RowSet rows : excluded)
+                matching.removeAll(rows);
             // without a condition nothing has left out the rows without a document, which are none most of the time
             if (conditions.isEmpty() && count(SegmentKeys.prefix("", SegmentKeys.PATH)) < this.rows)
                 matching.retainAll(documents(steps));

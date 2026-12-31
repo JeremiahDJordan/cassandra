@@ -1732,6 +1732,29 @@ public class RowIndexTest extends JsonIndexTester
         }
     }
 
+    /**
+     * To go through all rows of the memtable takes more steps than this count has.
+     */
+    @Test
+    public void testCountOfRareValueInLargeMemtable() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        for (int id = 0; id < 20; id++)
+            execute("INSERT INTO %s (id, a) VALUES (?, ?)", id, id % 2);
+        flush();
+        execute("UPDATE %s SET b = 1 WHERE id = 3");
+        for (int id = 100; id < 20000; id++)
+            execute("INSERT INTO %s (id, a) VALUES (?, ?)", id, id < 105 ? 1 : 2);
+        assertCount(15, true, "{\"a\": 1}");
+        try (WithProperties ignored = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT, 40_000))
+        {
+            assertCount(15, true, "{\"a\": 1}");
+            assertCount(15, true, "{\"a\": 1, \"b\": {\"$ne\": 7}}");
+        }
+    }
+
     @Test
     public void testCountWithManyDividedRows() throws Throwable
     {
