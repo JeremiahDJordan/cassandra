@@ -54,6 +54,8 @@ public final class SearchSteps
     public static final int WORD_SEARCHED = 1700;
     /** Of a row that is read from the table and judged. */
     public static final int ROW_READ = 5000;
+    /** The same if all rows are read, one after the other. */
+    public static final int ROW_READ_IN_ORDER = ROW_READ / 2;
     /** Of a page that is read from a disk. */
     public static final int PAGE_READ = 30_000;
     /** Of a word of such a row, if its texts are cut into words. */

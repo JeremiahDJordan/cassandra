@@ -93,8 +93,6 @@ final class DividedRows
     private static final int TIMES_OF_LIMIT = 2;
     /** To go through more of them for each row that is left costs more than to read it. */
     private static final long MATCHES_FOR_A_ROW = SearchSteps.ROW_READ / SearchSteps.ROW_TESTED;
-    /** To read a row by its key takes so many times as long as in a read of all rows, about. */
-    private static final int COST_OF_READ_BY_KEY = 4;
     /** So few rows are read by their keys in any case. */
     private static final int MIN_ROWS_TO_COMPARE = 1000;
     private static final int ROWS_BETWEEN_CHECKS = 1024;
@@ -1799,7 +1797,15 @@ final class DividedRows
     {
         BitSet deleted = new BitSet();
         BitSet[][] parts = matchingParts(keys, conditionsOfValues.computeIfAbsent(paths, key -> List.of(hasValue(key), canTakeAway(key))), deleted);
-        Values[] values = new Values[keys.size()];
+        return values(parts, deleted, keys.size(), sourceOfKey);
+    }
+
+    /**
+     * @param parts for each source the rows with a part that has a value, and those with one that can take values away
+     */
+    private Values[] values(BitSet[][] parts, BitSet deleted, int count, @Nullable List<JsonIndexView.Source> sourceOfKey)
+    {
+        Values[] values = new Values[count];
         for (int i = 0; i < values.length; i++)
         {
             values[i] = new Values();
@@ -1825,6 +1831,14 @@ final class DividedRows
      * @return for each of the conditions and each source the keys with a part there that matches
      */
     private BitSet[][] matchingParts(List<RowKey> keys, List<SegmentCondition> conditions, BitSet deleted) throws IOException
+    {
+        return matchingParts(keys, conditions, deleted, null);
+    }
+
+    /**
+     * @param seen gets the row of each part by its source, {@code null} if nobody asks for them
+     */
+    private BitSet[][] matchingParts(List<RowKey> keys, List<SegmentCondition> conditions, BitSet deleted, @Nullable BitSet[] seen) throws IOException
     {
         Map<RowKey, IntArrayList> positions = new LinkedHashMap<>();
         for (int i = 0; i < keys.size(); i++)
@@ -1863,6 +1877,8 @@ final class DividedRows
                 }
             }
             int[] rows = Ints.toArray(byRow.keySet());
+            for (int i = 0; seen != null && i < rows.length; i++)
+                seen[source].set(rows[i]);
             for (int i = 0; i < matching.length; i++)
             {
                 IntArrayList found = matching(source, conditions.get(i), rows);
@@ -2719,26 +2735,106 @@ final class DividedRows
     }
 
     /**
+     * For a search for all rows. A row is there if a part has a row marker or a value and no other part deletes something.
+     *
+     * @param columns the paths of all columns that can have values
+     * @param most how many rows can be read
+     * @param rest gets a part of each row that only a read can decide
+     * @return how many rows are there for sure, or -1 if too many would have to be read
+     */
+    long countWithoutRead(Collection<String> columns, long most, RowConsumer rest) throws IOException
+    {
+        // a read asks the same sources for the row and costs more in each, so only the reads count
+        long mostToRead = Math.min(most, mostToRead());
+        List<SegmentCondition> conditions = List.of(SegmentCondition.not(SegmentCondition.hasNoValue()), SegmentCondition.hasDeletion(columns), SegmentCondition.hasNoValue());
+        // of the rows that were looked up from a part in a source before
+        BitSet[] seen = new BitSet[sources.size()];
+        Arrays.setAll(seen, source -> new BitSet());
+        work.hold(this, seen, rowCount() / Byte.SIZE);
+        long found = 0;
+        long left = 0;
+        for (int source = 0; source < sources.size(); source++)
+        {
+            if (!hasRows(source))
+                continue;
+            int[] rows = allInRanges(source, seen[source]);
+            for (int start = 0; start < rows.length; start += LOOKUPS_AT_ONCE)
+            {
+                int[] some = Arrays.copyOfRange(rows, start, Math.min(rows.length, start + LOOKUPS_AT_ONCE));
+                RowKey[] keys = new RowKey[some.length];
+                JsonIndexView.Source ofRows = sources.get(source);
+                view.lookUp(keys.length, i -> keys[i] = ofRows.rowKey(some[i]), work);
+                BitSet deleted = new BitSet();
+                BitSet[][] parts = matchingParts(Arrays.asList(keys), conditions, deleted, seen);
+                Values[] values = values(parts, deleted, keys.length, null);
+                for (int i = 0; i < keys.length; i++)
+                {
+                    if (!hasDocument(parts, i))
+                        continue;
+                    if (values[i].isSure)
+                    {
+                        found++;
+                        continue;
+                    }
+                    if (++left > mostToRead)
+                        return -1;
+                    rest.accept(ofRows, some[i]);
+                }
+            }
+        }
+        return found;
+    }
+
+    private static boolean hasDocument(BitSet[][] parts, int row)
+    {
+        for (int source = 0; source < parts[0].length; source++)
+        {
+            if (parts[0][source].get(row) || parts[2][source].get(row))
+                return true;
+        }
+        return false;
+    }
+
+    private int[] allInRanges(int source, BitSet seen) throws IOException
+    {
+        IntArrayList rows = new IntArrayList();
+        if (sources.get(source) instanceof JsonIndexView.Segment)
+        {
+            work.hold(this, sources.get(source), (long) Integer.BYTES * view.sharedRows().count(view.segments().get(source).segment));
+            forEachInRanges(source, row -> {
+                if (!seen.get(row))
+                    rows.add(row);
+            });
+            return rows.toArray();
+        }
+        JsonIndexView.Shard shard = (JsonIndexView.Shard) sources.get(source);
+        shard.documents.waitForMarks();
+        for (int row : allOfShard(source))
+        {
+            if (!seen.get(row) && view.isInRanges(shard.documents.key(row)) && shard.isLast(row))
+                rows.add(row);
+        }
+        return rows.toArray();
+    }
+
+    /**
      * @param most how many rows can be read
      * @return false if there can be more candidates than that, or so many that it takes less time to read all rows. If too many match or no part can tell, all divided rows are
      * candidates
      */
     boolean canBeRead(long most) throws IOException
     {
-        long parts = 0;
-        long rows = 0;
-        for (int source = 0; source < sources.size(); source++)
-        {
-            JsonIndexView.Segment segment = source < view.segments().size() ? view.segments().get(source) : null;
-            rows += segment == null ? view.shards().get(source - view.segments().size()).end : segment.rowCount();
-            parts += countInMemory(source);
-            if (isShared[source])
-                parts += view.sharedRows().count(segment.segment);
-        }
-        // a row has at least two parts, and a list can have more rows than there are, which only gives up sooner
-        long divided = parts / 2;
-        long read = candidates == null ? divided : count(candidates) / 2;
-        return read <= Math.min(most, Math.max(MIN_ROWS_TO_COMPARE, (rows - divided) / COST_OF_READ_BY_KEY));
+        long mostToRead = Math.min(most, mostToRead());
+        return (candidates == null ? countDivided() : count(candidates) / 2) <= mostToRead;
+    }
+
+    /**
+     * @return how many rows can be read by their keys in less time than all rows
+     */
+    private long mostToRead() throws IOException
+    {
+        view.askForEdges(work);
+        return Math.max(MIN_ROWS_TO_COMPARE, countRows() * SearchSteps.ROW_READ_IN_ORDER / SearchSteps.ROW_READ);
     }
 
     /**
