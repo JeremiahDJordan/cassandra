@@ -19,22 +19,21 @@ package org.apache.cassandra.index.sai.plan;
 
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.ListIterator;
-import java.util.Set;
+import java.util.Map;
 
 import com.google.common.collect.ListMultimap;
 
 import org.apache.cassandra.db.DecoratedKey;
+import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.db.rows.Unfiltered;
 import org.apache.cassandra.index.sai.SSTableIndex;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.ColumnMetadata.Kind;
-import org.apache.cassandra.utils.FBUtilities;
 
 import static org.apache.cassandra.index.sai.plan.Operation.OperationType;
 
@@ -51,12 +50,13 @@ public class FilterTree
     protected final OperationType op;
     protected final ListMultimap<ColumnMetadata, Expression> expressions;
     protected final List<FilterTree> children = new ArrayList<>();
+    private final long nowInSec;
 
-    FilterTree(OperationType operation,
-               ListMultimap<ColumnMetadata, Expression> expressions)
+    FilterTree(OperationType operation, ListMultimap<ColumnMetadata, Expression> expressions, long nowInSec)
     {
         this.op = operation;
         this.expressions = expressions;
+        this.nowInSec = nowInSec;
     }
 
     void addChild(FilterTree child)
@@ -64,29 +64,63 @@ public class FilterTree
         children.add(child);
     }
 
+    public boolean isAlwaysSatisfied()
+    {
+        return op == OperationType.AND && expressions.isEmpty() && children.isEmpty();
+    }
+
+    /// Returns true if this filter tree contains at most `ORDER_BY` existence checks on `sortColumn`.
+    public boolean hasOnlyOrderingFor(ColumnMetadata sortColumn)
+    {
+        if (op != OperationType.AND || !children.isEmpty())
+            return false;
+        for (Map.Entry<ColumnMetadata, Expression> entry : expressions.entries())
+        {
+            if (entry.getKey().compareTo(sortColumn) != 0 || entry.getValue().getOp() != Expression.Op.ORDER_BY)
+                return false;
+        }
+        return true;
+    }
+
     public boolean isSatisfiedBy(DecoratedKey key, Unfiltered currentCluster, Row staticRow)
     {
-        boolean result = localSatisfiedBy(key, currentCluster, staticRow);
+        return isSatisfiedBy(key, currentCluster, staticRow, false);
+    }
 
-        if (shouldReturnNow(result))
+    /**
+     * Whether the static row of a partition without other matching rows satisfies this tree, as the only row of the
+     * partition: an expression on a regular or clustering column is never satisfied, since that row has no value for
+     * them. Evaluated on the static row, a negation on such a column, like {@code l NOT CONTAINS 1} on a collection,
+     * would be satisfied by the missing value, and the partition would be returned for its static row although none of
+     * its rows matches.
+     */
+    public boolean isSatisfiedByStaticRow(DecoratedKey key, Row staticRow)
+    {
+        return isSatisfiedBy(key, staticRow, staticRow, true);
+    }
+
+    boolean isSatisfiedBy(DecoratedKey key, Unfiltered currentCluster, Row staticRow, boolean staticRowOnly)
+    {
+        boolean result = localSatisfiedBy(key, currentCluster, staticRow, staticRowOnly);
+
+        if (shouldReturnNow(op, result))
             return result;
 
         for (FilterTree child : children)
         {
-            result = op.apply(result, child.isSatisfiedBy(key, currentCluster, staticRow));
-            if (shouldReturnNow(result))
+            result = op.apply(result, child.isSatisfiedBy(key, currentCluster, staticRow, staticRowOnly));
+            if (shouldReturnNow(op, result))
                 return result;
         }
 
         return result;
     }
 
-    private boolean localSatisfiedBy(DecoratedKey key, Unfiltered currentCluster, Row staticRow)
+    private boolean localSatisfiedBy(DecoratedKey key, Unfiltered currentCluster, Row staticRow, boolean staticRowOnly)
     {
         if (currentCluster == null || !currentCluster.isRow())
             return false;
 
-        final long now = FBUtilities.nowInSeconds();
         boolean result = op == OperationType.AND;
 
         Iterator<ColumnMetadata> columnIterator = expressions.keySet().iterator();
@@ -105,50 +139,88 @@ public class FilterTree
             while(filterIterator.hasPrevious())
             {
                 Expression filter = filterIterator.previous();
+                result = op.apply(result, !neverSatisfied(column, staticRowOnly) && isSatisfiedBy(key, row, column, filter, nowInSec));
 
-                if (TypeUtil.isNonFrozenCollection(column.type))
-                {
-                    Iterator<ByteBuffer> valueIterator = filter.context.getValuesOf(row, now);
-                    result = op.apply(result, filter.isSatisfiedBy(valueIterator));
-                }
-                else
-                {
-                    ByteBuffer value = filter.context.getValueOf(key, row, now);
-                    result = op.apply(result, filter.isSatisfiedBy(value));
-                }
-
-                if (shouldReturnNow(result))
+                if (shouldReturnNow(op, result))
                     return result;
             }
         }
         return result;
     }
 
+    private static boolean neverSatisfied(ColumnMetadata column, boolean staticRowOnly)
+    {
+        return staticRowOnly && (column.kind == Kind.REGULAR || column.kind == Kind.CLUSTERING);
+    }
+
+    private static boolean isSatisfiedBy(DecoratedKey key, Row row, ColumnMetadata column, Expression filter, long now)
+    {
+        if (filter.getOp().isNullPredicate())
+            return RowFilter.SimpleExpression.hasLiveValue(row, column, now) == (filter.getOp() == Expression.Op.IS_NOT_NULL);
+        if (filter.unindexed != null)
+        {
+            if (row == null)
+                return filter.unindexed.operator().selectsNulls();
+            return filter.unindexed.isSatisfiedBy(filter.context.columnFamilyStore().metadata(), key, row, now);
+        }
+        else if (TypeUtil.isNonFrozenCollection(column.type))
+        {
+            Iterator<ByteBuffer> valueIterator = filter.context.getValuesOf(row, now);
+            return filter.isSatisfiedBy(valueIterator);
+        }
+        else if (filter.context.isFrozenCollectionElements())
+        {
+            return filter.isSatisfiedBy(filter.context.getFrozenCollectionElementsOf(key, row, now));
+        }
+        else
+        {
+            ByteBuffer value = filter.context.getValueOf(key, row, now);
+            return filter.isSatisfiedBy(value);
+        }
+    }
+
     /**
      * When evaluating an AND expression, if the current result is false, we can return immediately.
      * When evaluating an OR expression, if the current result is true, we can return immediately.
+     * @param operator the operation being evaluated
      * @param result the current result
      * @return true if it is valid to return the current result
      */
-    private boolean shouldReturnNow(boolean result) {
-        return (op == OperationType.AND && !result) || (op == OperationType.OR && result);
+    private static boolean shouldReturnNow(OperationType operator, boolean result)
+    {
+        return (operator == OperationType.AND && !result) || (operator == OperationType.OR && result);
     }
 
     /**
-     * @return the number of unique SSTable indexes that are referenced by the expressions in this filter tree.
+     * Returns the highest number of SSTable indexes that a single indexed expression of this filter tree searches: those
+     * whose key range overlaps the key range of the query, which {@link QueryView.Builder} puts in the query view of
+     * the column and {@link org.apache.cassandra.index.sai.iterators.KeyRangeTermIterator} searches. This includes the
+     * expressions that order the results (ANN, BM25, ORDER BY), which search every index in the key range.
+     * <p>
+     * This is what the {@code sai_sstable_indexes_per_query} guardrail limits: how many SSTable indexes a single
+     * column search touches, not how many indexed columns the query has.
+     *
+     * @param controller the controller of the query, which tells whether an index is in the key range of the query
+     * @return the highest number of SSTable indexes searched for an expression of this tree, or 0 if there are none
      */
-    public int numSSTableIndexes()
+    public int maxSSTableIndexesPerExpression(QueryController controller)
     {
-        Set<SSTableIndex> referencedIndexes = new HashSet<>();
-        sstableIndexes(referencedIndexes);
-        return referencedIndexes.size();
-    }
-
-    private void sstableIndexes(Set<SSTableIndex> indexes)
-    {
+        int max = 0;
         for (Expression expression : expressions.values())
-            indexes.addAll(expression.context.getView().getIndexes());
+        {
+            if (!expression.context.isIndexed())
+                continue;
+
+            int count = 0;
+            for (SSTableIndex index : expression.context.getView().getIndexes())
+            {
+                if (controller.indexInRange(index))
+                    count++;
+            }
+            max = Math.max(max, count);
+        }
         for (FilterTree child : children)
-            child.sstableIndexes(indexes);
+            max = Math.max(max, child.maxSSTableIndexesPerExpression(controller));
+        return max;
     }
 }

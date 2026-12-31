@@ -241,4 +241,10 @@ public class ReversedType<T> extends AbstractType<T>
     {
         return baseType.getMaskedValue();
     }
+
+    @Override
+    public boolean hasExactByteComparableOrder()
+    {
+        return false; // empty values can be before the others, as they are for the base type
+    }
 }

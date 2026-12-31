@@ -724,4 +724,10 @@ public class DynamicCompositeType extends AbstractCompositeType
             throw new UnsupportedOperationException();
         }
     }
+
+    @Override
+    public boolean hasExactByteComparableOrder()
+    {
+        return false; // the components can be of any type
+    }
 }

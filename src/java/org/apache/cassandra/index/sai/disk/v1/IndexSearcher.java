@@ -19,35 +19,36 @@ package org.apache.cassandra.index.sai.disk.v1;
 
 import java.io.Closeable;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.util.List;
+import javax.annotation.Nullable;
 
 import com.google.common.util.concurrent.Runnables;
 
 import org.apache.cassandra.db.PartitionPosition;
-import org.apache.cassandra.db.RegularAndStaticColumns;
-import org.apache.cassandra.db.Slice;
-import org.apache.cassandra.db.Slices;
-import org.apache.cassandra.db.filter.ColumnFilter;
-import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.dht.AbstractBounds;
+import org.apache.cassandra.dht.Range;
+import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.index.sai.IndexContext;
 import org.apache.cassandra.index.sai.QueryContext;
 import org.apache.cassandra.index.sai.disk.IndexSearcherContext;
 import org.apache.cassandra.index.sai.disk.PostingList;
 import org.apache.cassandra.index.sai.disk.PostingListKeyRangeIterator;
 import org.apache.cassandra.index.sai.disk.PrimaryKeyMap;
+import org.apache.cassandra.index.sai.disk.v1.postings.LazyMergePostingList;
 import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
 import org.apache.cassandra.index.sai.iterators.RowIdToPrimaryKeyWithSortKeyIterator;
 import org.apache.cassandra.index.sai.plan.Expression;
 import org.apache.cassandra.index.sai.plan.Orderer;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithByteComparable;
+import org.apache.cassandra.index.sai.utils.PrimaryKeyWithDistance;
 import org.apache.cassandra.index.sai.utils.PrimaryKeyWithSortKey;
 import org.apache.cassandra.index.sai.utils.RowIdWithMeta;
 import org.apache.cassandra.index.sai.utils.SegmentOrdering;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
-import org.apache.cassandra.io.sstable.SSTableReadsListener;
+import org.apache.cassandra.io.sstable.format.CellReader;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.utils.CloseableIterator;
@@ -68,8 +69,6 @@ public abstract class IndexSearcher implements Closeable, SegmentOrdering
     protected final SegmentMetadata metadata;
     protected final IndexContext indexContext;
 
-    protected final ColumnFilter columnFilter;
-
     protected IndexSearcher(PrimaryKeyMap.Factory primaryKeyMapFactory,
                             PerIndexFiles perIndexFiles,
                             SegmentMetadata segmentMetadata,
@@ -79,7 +78,6 @@ public abstract class IndexSearcher implements Closeable, SegmentOrdering
         this.indexFiles = perIndexFiles;
         this.metadata = segmentMetadata;
         this.indexContext = indexContext;
-        columnFilter = ColumnFilter.selection(RegularAndStaticColumns.of(indexContext.getDefinition()));
     }
 
     /**
@@ -99,6 +97,32 @@ public abstract class IndexSearcher implements Closeable, SegmentOrdering
     public abstract KeyRangeIterator search(Expression expression, AbstractBounds<PartitionPosition> keyRange, QueryContext queryContext, boolean defer) throws IOException;
 
     /**
+     * @return {@code true} if {@link #searchSegmentPosting} is supported on this searcher for segment-level union
+     */
+    public boolean supportsPostingSearch()
+    {
+        return false;
+    }
+
+    /**
+     * Searches this segment and returns the matching {@link PostingList}, or {@code null} when unsupported or
+     * when no rows match. Callers must check {@link #supportsPostingSearch()} first.
+     */
+    @Nullable
+    public PostingList searchSegmentPosting(Expression expression, AbstractBounds<PartitionPosition> keyRange, QueryContext queryContext) throws IOException
+    {
+        return null;
+    }
+
+    public long getMatchingRowsCount(Expression expression, AbstractBounds<PartitionPosition> keyRange, QueryContext queryContext) throws IOException
+    {
+        try (KeyRangeIterator iterator = search(expression, keyRange, queryContext, false))
+        {
+            return iterator.getMaxKeys();
+        }
+    }
+
+    /**
      * Order the rows by the given Orderer.  Used for ORDER BY clause when
      * (1) the WHERE predicate is either a partition restriction or a range restriction on the index,
      * (2) there is no WHERE predicate, or
@@ -113,6 +137,20 @@ public abstract class IndexSearcher implements Closeable, SegmentOrdering
      */
     public abstract CloseableIterator<PrimaryKeyWithSortKey> orderBy(Orderer orderer, Expression slice, AbstractBounds<PartitionPosition> keyRange, QueryContext queryContext, int limit) throws IOException;
 
+    /** First segment row to consider for the cursor term. The cursor row itself is excluded after the merge. */
+    protected int resumeRow(Orderer orderer) throws IOException
+    {
+        if (orderer.resumeKey == null || orderer.resumeKey.compareTo(metadata.minKey) <= 0)
+            return 0;
+        if (orderer.resumeKey.compareTo(metadata.maxKey) > 0)
+            return Integer.MAX_VALUE;
+        try (PrimaryKeyMap map = primaryKeyMapFactory.newPerSSTablePrimaryKeyMap())
+        {
+            long row = map.ceiling(orderer.resumeKey);
+            return row < 0 ? Integer.MAX_VALUE : (int) Math.min(Integer.MAX_VALUE, Math.max(0, row - metadata.segmentRowIdOffset));
+        }
+    }
+
     /**
      * Order the rows by the given Orderer.  Used for ORDER BY clause when the WHERE predicates
      * have been applied first, yielding a list of primary keys.  Again, `limit` is a planner hint for ANN to determine
@@ -121,33 +159,28 @@ public abstract class IndexSearcher implements Closeable, SegmentOrdering
     @Override
     public CloseableIterator<PrimaryKeyWithSortKey> orderResultsBy(SSTableReader reader, QueryContext context, List<PrimaryKey> keys, Orderer orderer, int limit) throws IOException
     {
-        return SortingIterator.createCloseable(
-            orderer.getComparator(),
-            keys,
-            key ->
-            {
-                // Each key costs an SSTable read, so check the query timeout before each one.
-                context.checkpoint();
-                var slices = Slices.with(indexContext.comparator(), Slice.make(key.clustering()));
-                // TODO if we end up needing to read the row still, is it better to store offset and use reader.unfilteredAt?
-                try (var iter = reader.rowIterator(key.partitionKey(), slices, columnFilter, false, SSTableReadsListener.NOOP_LISTENER))
+        try (CellReader cells = reader.cellReader(indexContext.getDefinition()))
+        {
+            // This reads the cells of all the keys.
+            return SortingIterator.createCloseable(
+                orderer.getComparator(),
+                keys,
+                key ->
                 {
-                    if (iter.hasNext())
-                    {
-                        var row = (Row) iter.next();
-                        assert !iter.hasNext();
-                        var cell = row.getCell(indexContext.getDefinition());
-                        if (cell == null)
-                            return null;
-                        // We encode the bytes to make sure they compare correctly.
-                        var byteComparable = encode(cell.buffer());
-                        return new PrimaryKeyWithByteComparable(indexContext, reader.descriptor.id, key, byteComparable);
-                    }
-                }
-                return null;
-            },
-            Runnables.doNothing()
-        );
+                    // Each key costs an SSTable read, so check the query timeout before each one.
+                    context.checkpoint();
+                    ByteBuffer sortKey = indexContext.sortKey(cells.read(key.partitionKey(), key.clustering()));
+                    if (sortKey == null)
+                        return null;
+                    if (orderer.isGeo())
+                        return PrimaryKeyWithDistance.create(indexContext, reader.descriptor.id, key, orderer.geoOrder(), sortKey);
+                    // We encode the bytes to make sure they compare correctly.
+                    ByteComparable byteComparable = encode(sortKey);
+                    return new PrimaryKeyWithByteComparable(indexContext, reader.descriptor.id, key, byteComparable);
+                },
+                Runnables.doNothing()
+            );
+        }
     }
 
     private ByteComparable encode(ByteBuffer input)
@@ -156,7 +189,86 @@ public abstract class IndexSearcher implements Closeable, SegmentOrdering
                                         : v -> TypeUtil.asComparableBytes(input, indexContext.getValidator(), v);
     }
 
-    protected KeyRangeIterator toPrimaryKeyIterator(PostingList postingList, QueryContext queryContext) throws IOException
+    /**
+     * The rows of this segment that the key range can select, bounds of the rows that the iterator of a search reads:
+     * from the first row of the left token of the range to the last row of its right token. They are looked up in the
+     * primary key map once, when a merge of more than {@code max_lazy_posting_lists} lists asks for them.
+     */
+    protected class SegmentRows implements LazyMergePostingList.Rows
+    {
+        private final AbstractBounds<PartitionPosition> keyRange;
+        private boolean found;
+        private int firstRow;
+        private int lastRow;
+
+        public SegmentRows(AbstractBounds<PartitionPosition> keyRange)
+        {
+            this.keyRange = keyRange;
+        }
+
+        @Override
+        public int firstRow()
+        {
+            find();
+            return firstRow;
+        }
+
+        @Override
+        public int lastRow()
+        {
+            find();
+            return lastRow;
+        }
+
+        @Override
+        public int lastSegmentRow()
+        {
+            return (int) Math.min(metadata.maxSSTableRowId - metadata.segmentRowIdOffset, Integer.MAX_VALUE - 1);
+        }
+
+        private void find()
+        {
+            if (found)
+                return;
+            found = true;
+            firstRow = 0;
+            lastRow = lastSegmentRow();
+            if (keyRange == null || keyRange instanceof Range && ((Range<?>) keyRange).isTrulyWrapAround())
+                return;
+
+            // a right token at or after the last key of the segment, such as the largest token, ends past its rows
+            Token right = keyRange.right.getToken();
+            Token after = keyRange.right.isMinimum() || right.compareTo(metadata.maxKey.token()) >= 0
+                          ? null
+                          : right.nextValidToken();
+            if (keyRange.left.isMinimum() && after == null)
+                return;
+            try (PrimaryKeyMap primaryKeyMap = primaryKeyMapFactory.newPerSSTablePrimaryKeyMap())
+            {
+                if (!keyRange.left.isMinimum())
+                {
+                    long sstableRowId = primaryKeyMap.ceiling(indexContext.keyFactory().createTokenOnly(keyRange.left.getToken()));
+                    // no row of the segment is at or after the left token if there is none in the sstable
+                    firstRow = sstableRowId < 0
+                               ? lastSegmentRow() + 1
+                               : (int) Math.max(0, sstableRowId - metadata.segmentRowIdOffset);
+                }
+                if (after != null)
+                {
+                    // the rows of the right token end before the first row of the token after it
+                    long sstableRowId = primaryKeyMap.ceiling(indexContext.keyFactory().createTokenOnly(after));
+                    if (sstableRowId >= 0)
+                        lastRow = (int) Math.max(-1, Math.min(lastRow, sstableRowId - 1 - metadata.segmentRowIdOffset));
+                }
+            }
+            catch (IOException e)
+            {
+                throw new UncheckedIOException(e);
+            }
+        }
+    }
+
+    public KeyRangeIterator toPrimaryKeyIterator(PostingList postingList, QueryContext queryContext) throws IOException
     {
         if (postingList == null || postingList.size() == 0)
         {

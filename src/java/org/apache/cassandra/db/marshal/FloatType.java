@@ -223,4 +223,10 @@ public class FloatType extends NumberType<Float>
     {
         return MASKED_VALUE;
     }
+
+    @Override
+    public boolean hasExactByteComparableOrder()
+    {
+        return false; // all NaNs are equal and after the other values
+    }
 }

@@ -546,4 +546,18 @@ public final class AggregationQueryPager implements QueryPager
             return initialMaxRemaining;
         }
     }
+
+    /**
+     * Throws a {@link ReadTimeoutException} if the aggregation that started at {@code queryStartNanoTime} takes longer
+     * than its timeout.
+     */
+    public static void checkTimeout(long queryStartNanoTime, long timeoutNanos, ConsistencyLevel consistency)
+    {
+        long elapsed = Clock.Global.nanoTime() - queryStartNanoTime;
+        if (elapsed > timeoutNanos)
+        {
+            logger.debug("Aggregation query timeout triggered: elapsed={} ns, timeout={} ns", elapsed, timeoutNanos);
+            throw new ReadTimeoutException(consistency);
+        }
+    }
 }

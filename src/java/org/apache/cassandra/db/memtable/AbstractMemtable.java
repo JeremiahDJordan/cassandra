@@ -268,4 +268,13 @@ public abstract class AbstractMemtable implements Memtable
             return AbstractMemtable.this.columns();
         }
     }
+
+    // Whether some data of this memtable has a TTL
+    protected volatile boolean hasExpiringData;
+
+    @Override
+    public boolean hasExpiringData()
+    {
+        return hasExpiringData;
+    }
 }

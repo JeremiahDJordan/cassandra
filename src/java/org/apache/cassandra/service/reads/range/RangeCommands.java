@@ -18,7 +18,9 @@
 
 package org.apache.cassandra.service.reads.range;
 
+import java.util.Iterator;
 import com.google.common.annotations.VisibleForTesting;
+import org.apache.cassandra.locator.ReplicaPlan;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -52,7 +54,7 @@ public class RangeCommands
      * don't want a burst of range requests that will back up, hurting all other queries. At the same time,
      * we want to give range queries a chance to run if resources are available.
      */
-    private static final int MAX_CONCURRENT_RANGE_REQUESTS = Math.max(1, CassandraRelevantProperties.MAX_CONCURRENT_RANGE_REQUESTS.getInt(FBUtilities.getAvailableProcessors() * 10));
+    public static final int MAX_CONCURRENT_RANGE_REQUESTS = Math.max(1, CassandraRelevantProperties.MAX_CONCURRENT_RANGE_REQUESTS.getInt(FBUtilities.getAvailableProcessors() * 10));
 
     public static PartitionIterator partitions(PartitionRangeReadCommand command,
                                                ConsistencyLevel consistencyLevel,
@@ -81,7 +83,7 @@ public class RangeCommands
                                                                    keyspace,
                                                                    consistencyLevel);
         if (command.isTopK())
-            return new ScanAllRangesCommandIterator(keyspace, replicaPlans, command, replicaPlans.size(), requestTime, readTracker);
+            return new ScanAllRangesCommandIterator(replicaPlans, command, replicaPlans.size(), requestTime, readTracker);
 
         int maxConcurrencyFactor = Math.min(replicaPlans.size(), MAX_CONCURRENT_RANGE_REQUESTS);
         int concurrencyFactor = maxConcurrencyFactor;
@@ -161,5 +163,16 @@ public class RangeCommands
         {
             return false;
         }
+    }
+
+    public static Iterator<ReplicaPlan.ForRangeRead> rangePlans(PartitionRangeReadCommand command,
+                                                              ConsistencyLevel consistencyLevel)
+    {
+        Keyspace keyspace = Keyspace.open(command.metadata().keyspace);
+        ReplicaPlanIterator replicaPlans = new ReplicaPlanIterator(command.dataRange().keyRange(),
+                                                                   command.indexQueryPlan(),
+                                                                   keyspace,
+                                                                   consistencyLevel);
+        return new ReplicaPlanMerger(replicaPlans, keyspace, consistencyLevel);
     }
 }

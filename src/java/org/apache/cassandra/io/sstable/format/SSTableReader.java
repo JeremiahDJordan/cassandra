@@ -45,6 +45,7 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.Iterables;
 import com.google.common.util.concurrent.RateLimiter;
+import org.apache.cassandra.schema.ColumnMetadata;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -637,6 +638,23 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
         {
             return task.apply(descriptor);
         }
+    }
+
+    /**
+     * @return the thread-safe, per-descriptor coordination status between index rebuilds and entire-SSTable streaming
+     */
+    public SSTableStreamRebuildState streamRebuildState()
+    {
+        return tidy.global.streamRebuildState;
+    }
+
+    /**
+     * Returns a reader of the cells that rows of this sstable have in the given simple column. It is cheaper than
+     * {@link #rowIterator} if only that column is needed, and if it is used for many rows.
+     */
+    public CellReader cellReader(ColumnMetadata column)
+    {
+        return new CellReader.OfRows(this, column);
     }
 
     public void setReplaced()
@@ -1857,6 +1875,8 @@ public abstract class SSTableReader extends SSTable implements UnfilteredSource,
         private WeakReference<ScheduledFuture<?>> readMeterSyncFuture = NULL;
         // shared state managing if the logical sstable has been compacted; this is used in cleanup
         private volatile AbstractLogTransaction.ReaderTidier obsoletion;
+        // Coordination state for index rebuilds and entire-SSTable streams of this SSTable
+        final SSTableStreamRebuildState streamRebuildState = new SSTableStreamRebuildState();
 
         GlobalTidy(Descriptor descriptor)
         {

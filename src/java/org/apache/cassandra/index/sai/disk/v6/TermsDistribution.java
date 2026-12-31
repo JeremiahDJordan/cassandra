@@ -21,6 +21,8 @@ package org.apache.cassandra.index.sai.disk.v6;
 import java.io.IOException;
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.math.MathContext;
+import java.math.RoundingMode;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -536,6 +538,44 @@ public class TermsDistribution
             }
         }
 
+        /**
+         * Adds a pre-encoded fixed-length term, copying {@code termBytes} only when the term is kept
+         * in the most-frequent table, a histogram bucket, or the final segment bound.
+         */
+        public void addFixedTerm(byte[] termBytes, int len, long rowCount, boolean isLast)
+        {
+            boolean keepMft = mostFrequentTermsTableSize > 0
+                              && (mostFrequentTerms.size() < mostFrequentTermsTableSize
+                                  || rowCount > mostFrequentTerms.peek().rowCount);
+            cumulativePointCount += 1;
+            cumulativeRowCount += rowCount;
+            boolean keepBucket = buckets.isEmpty()
+                                 || cumulativeRowCount > buckets.get(buckets.size() - 1).cumulativeRowCount + maxRowsPerBucket;
+
+            ByteComparable term = (keepMft || keepBucket || isLast)
+                                  ? ByteComparable.preencoded(byteComparableVersion, Arrays.copyOf(termBytes, len))
+                                  : null;
+            if (keepMft)
+            {
+                mostFrequentTerms.add(new Point(term, rowCount));
+                if (mostFrequentTerms.size() > mostFrequentTermsTableSize)
+                    mostFrequentTerms.poll();
+            }
+
+            if (keepBucket)
+            {
+                buckets.add(new Bucket(term, cumulativePointCount, cumulativeRowCount));
+                lastTerm = null;
+
+                if (buckets.size() > histogramSize * 2)
+                    shrink();
+            }
+            else if (isLast)
+            {
+                lastTerm = term;
+            }
+        }
+
         public TermsDistribution build()
         {
             if (lastTerm != null)
@@ -620,4 +660,70 @@ public class TermsDistribution
         }
     }
 
+
+    /**
+     * Returns the difference of big decimals rounded in a context returned by {@link #subtractionContext}. Unlike
+     * {@link BigDecimal#subtract(BigDecimal, MathContext)}, this doesn't fail when an operand is zero and the scale of
+     * the rounded difference is far from the zero's, nor on operands whose scales are close to Integer.MAX_VALUE: a
+     * zero operand isn't subtracted, and operands whose scales are close are subtracted exactly and then rounded.
+     */
+    public static BigDecimal subtract(BigDecimal minuend, BigDecimal subtrahend, MathContext mc)
+    {
+        if (subtrahend.signum() == 0)
+            return minuend.round(mc);
+        if (minuend.signum() == 0)
+            return subtrahend.negate(mc);
+        if (Math.abs((long) minuend.scale() - subtrahend.scale()) <= MAX_EXACT_SUBTRACTION_SCALE_GAP)
+            return minuend.subtract(subtrahend).round(mc);
+        return minuend.subtract(subtrahend, mc);
+    }
+
+    /**
+     * Returns the context in which to subtract the given big decimals from each other. Big decimals whose scales are
+     * close are subtracted exactly. Otherwise, the exact difference would have as many digits as the scales are apart,
+     * so it is rounded to the precision of {@link MathContext#DECIMAL64}, or to the greater precision that keeps the
+     * scale of the rounded difference within the range of an int. All the differences of an estimate are computed in
+     * the same context with {@link #subtract}, so that rounding keeps their order.
+     */
+    public static MathContext subtractionContext(BigDecimal a, BigDecimal b, BigDecimal c, BigDecimal d)
+    {
+        long minScale = Math.min(Math.min(a.scale(), b.scale()), Math.min(c.scale(), d.scale()));
+        long maxScale = Math.max(Math.max(a.scale(), b.scale()), Math.max(c.scale(), d.scale()));
+        if (maxScale - minScale <= MAX_EXACT_SUBTRACTION_SCALE_GAP)
+            return MathContext.UNLIMITED;
+
+        long maxExponent = Math.max(Math.max(exponent(a), exponent(b)), Math.max(exponent(c), exponent(d)));
+
+        // A difference is below 10^(maxExponent + 1), so rounding it to this many digits gives it a scale of at least
+        // Integer.MIN_VALUE.
+        long precision = Math.max(MathContext.DECIMAL64.getPrecision(), maxExponent + 1 + Integer.MIN_VALUE);
+        return new MathContext((int) precision, RoundingMode.HALF_EVEN);
+    }
+
+    /**
+     * Divides a non-negative big decimal by a positive one that is not smaller, to the precision of a double. Big
+     * decimals are divided rather than doubles: the distances between the values standing for infinite and NaN
+     * floating point values, between the largest finite ones, or between decimals with far-apart exponents, overflow
+     * a double.
+     */
+    public static double divide(BigDecimal dividend, BigDecimal divisor)
+    {
+        // A quotient below 1E-325 is 0 as a double, and dividing big decimals with exponents that far apart can
+        // overflow the scale of the quotient.
+        if (dividend.signum() == 0 || exponent(divisor) - exponent(dividend) > 325)
+            return 0.0;
+        return dividend.divide(divisor, MathContext.DECIMAL64).doubleValue();
+    }
+
+    /**
+     * Returns the exponent {@code e} of the value such that {@code 10^(e-1) <= |value| < 10^e}.
+     */
+    private static long exponent(BigDecimal value)
+    {
+        return (long) value.precision() - value.scale();
+    }
+
+    // Big decimals whose scales are at most this far apart are subtracted exactly: their difference then has at most
+    // this many more digits than the longest of them, plus one.
+    private static final int MAX_EXACT_SUBTRACTION_SCALE_GAP = 100;
 }

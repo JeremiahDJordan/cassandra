@@ -20,7 +20,9 @@ package org.apache.cassandra.db;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
@@ -39,6 +41,7 @@ import com.google.common.collect.Sets;
 
 import io.netty.util.concurrent.FastThreadLocal;
 
+import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -542,6 +545,27 @@ public abstract class ReadCommand extends AbstractReadQuery
                                   // iterators created inside the try as long as we do close the original resultIterator), or by closing the result.
     public UnfilteredPartitionIterator executeLocally(ReadExecutionController executionController)
     {
+        return executeLocally(executionController, true);
+    }
+
+    /**
+     * Executes a part of another read on the local host, without metrics and limits. The other read has those of the rows it takes by {@link #countAsRead}.
+     */
+    public UnfilteredPartitionIterator executePartLocally(ReadExecutionController executionController)
+    {
+        return executeLocally(executionController, false);
+    }
+
+    /**
+     * Applies the metrics and limits of one local read of this command to rows that are read in parts.
+     */
+    public UnfilteredPartitionIterator countAsRead(UnfilteredPartitionIterator rows)
+    {
+        return withMetricsRecording(withQuerySizeTracking(rows), Keyspace.openAndGetStore(metadata()).metric, nanoTime());
+    }
+
+    private UnfilteredPartitionIterator executeLocally(ReadExecutionController executionController, boolean isWholeRead)
+    {
         long startTimeNanos = nanoTime();
 
         COMMAND.set(this);
@@ -578,12 +602,14 @@ public abstract class ReadCommand extends AbstractReadQuery
 
             try
             {
-                iterator = withQuerySizeTracking(iterator);
+                if (isWholeRead)
+                    iterator = withQuerySizeTracking(iterator);
                 iterator = maybeSlowDownForTesting(iterator);
                 iterator = withQueryCancellation(iterator);
                 iterator = withReadObserver(iterator);
                 iterator = RTBoundValidator.validate(withoutPurgeableTombstones(iterator, cfs, executionController), Stage.PURGED, false);
-                iterator = withMetricsRecording(iterator, cfs.metric, startTimeNanos);
+                if (isWholeRead)
+                    iterator = withMetricsRecording(iterator, cfs.metric, startTimeNanos);
                 if (executionInfo != null)
                     iterator = executionInfo.countFetched(iterator, nowInSec());
 
@@ -1478,5 +1504,25 @@ public abstract class ReadCommand extends AbstractReadQuery
         ReadCommandExecutionInfo commandExecutionInfo = new ReadCommandExecutionInfo();
         executionInfoSupplier = () -> commandExecutionInfo;
         return commandExecutionInfo;
+    }
+
+    /**
+     * Whether the replicas filter this read with SAI: they build their index query plan from the index that the read
+     * names (see Serializer#serialize).
+     */
+    public boolean isFilteredBySAI()
+    {
+        return indexQueryPlan != null && indexQueryPlan.getFirst() instanceof StorageAttachedIndex;
+    }
+
+    protected static <T> Message<T> withCustomParam(Message<T> message, Map<String, byte[]> params)
+    {
+        Map<String, byte[]> existing = message.header.customParams();
+        if (existing == null || existing.isEmpty())
+            return message.withParam(ParamType.CUSTOM_MAP, params);
+
+        Map<String, byte[]> customParams = new HashMap<>(existing);
+        customParams.putAll(params);
+        return message.withParam(ParamType.CUSTOM_MAP, customParams);
     }
 }

@@ -38,6 +38,7 @@ import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
@@ -59,6 +60,7 @@ import com.google.common.util.concurrent.Futures;  //checkstyle: permit this imp
 import com.google.common.util.concurrent.ListenableFuture;  //checkstyle: permit this import
 import com.google.common.util.concurrent.SettableFuture;
 import org.apache.cassandra.index.sai.StorageAttachedIndex;
+import org.apache.cassandra.utils.Throwables;
 import org.apache.commons.lang3.StringUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -269,6 +271,9 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
         // some may not have been created here yet, only added to schema
         for (IndexMetadata tableIndex : tableIndexes)
             addIndex(tableIndex, false);
+
+        for (Index.Group group : indexGroups.values())
+            group.onTableMetadataChanged();
     }
 
     private Future<?> reloadIndex(IndexMetadata indexDef)
@@ -1347,18 +1352,13 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
         if (indexes.isEmpty() || rowFilter.isEmpty())
             return null;
 
-        for (RowFilter.Expression expression : rowFilter.expressions())
+        RowFilter.CustomExpression customExpression = rowFilter.customExpression;
+        if (customExpression != null)
         {
-            if (expression.isCustom())
-            {
-                // Only a single custom expression is allowed per query and, if present,
-                // we want to always favour the index specified in such an expression
-                RowFilter.CustomExpression customExpression = (RowFilter.CustomExpression) expression;
-                logger.trace("Command contains a custom index expression, using target index {}", customExpression.getTargetIndex().name);
-                Tracing.trace("Command contains a custom index expression, using target index {}", customExpression.getTargetIndex().name);
-                Index.Group group = getIndexGroup(customExpression.getTargetIndex());
-                return group == null ? null : group.queryPlanFor(rowFilter);
-            }
+            logger.trace("Command contains a custom index expression, using target index {}", customExpression.getTargetIndex().name);
+            Tracing.trace("Command contains a custom index expression, using target index {}", customExpression.getTargetIndex().name);
+            Index.Group group = getIndexGroup(customExpression.getTargetIndex());
+            return group == null ? null : group.queryPlanFor(rowFilter);
         }
 
         Set<Index.QueryPlan> queryPlans = new HashSet<>(indexGroups.size());
@@ -1441,13 +1441,13 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
 
     public Optional<Index> getBestIndexFor(ColumnMetadata column, Operator operator)
     {
-        return IndexHints.NONE.getBestIndexFor(indexes.values(), i -> i.supportsExpression(column, operator), operator.isAnyContains());
+        return IndexHints.NONE.getBestIndexFor(indexes.values(), i -> i.supportsExpression(column, operator), operator.prefersUnanalyzedIndex());
     }
 
     @Override
     public Optional<Index> getBestIndexFor(ColumnMetadata column, Operator operator, IndexHints hints)
     {
-        return hints.getBestIndexFor(indexes.values(), i -> i.supportsExpression(column, operator), operator.isAnyContains());
+        return hints.getBestIndexFor(indexes.values(), i -> i.supportsExpression(column, operator), operator.prefersUnanalyzedIndex());
     }
 
     public boolean isSaiIndexed(RowFilter.Expression expression, IndexHints hints)
@@ -1459,7 +1459,7 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
     {
         return hints.getBestIndexFor(indexes.values(),
                                      i -> i.supportsExpression(expression) && indexType.isInstance(i),
-                                     expression.isAnyContains())
+                                     expression.operator().prefersUnanalyzedIndex())
                          .map(indexType::cast);
     }
 
@@ -1689,8 +1689,7 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
 
         Index.Indexer[] indexers = listIndexGroups().stream()
                                                     .map(g -> g.indexerFor(writableIndexSelector(),
-                                                                           update.partitionKey(),
-                                                                           update.columns(),
+                                                                           update,
                                                                            nowInSec,
                                                                            ctx,
                                                                            IndexTransaction.Type.UPDATE,
@@ -1751,6 +1750,10 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
     private static final class WriteTimeTransaction implements UpdateTransaction
     {
         private final Index.Indexer[] indexers;
+        /// The events for the indexers that [require atomic updates][Index.Indexer#requiresAtomicUpdates], which get them
+        /// in [#commit], or null if there are no such indexers.
+        @Nullable
+        private final List<Runnable> heldEvents;
         final Row.Builder toRemove = BTreeRow.sortedBuilder();
         final Row.Builder toInsert = BTreeRow.sortedBuilder();
         boolean rowUpdated = false;
@@ -1761,6 +1764,27 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
             // don't allow null indexers, if we don't need any use a NullUpdater object
             for (Index.Indexer indexer : indexers) assert indexer != null;
             this.indexers = indexers;
+            boolean holdsEvents = false;
+            for (Index.Indexer indexer : indexers)
+                holdsEvents |= indexer.requiresAtomicUpdates();
+            this.heldEvents = holdsEvents ? new ArrayList<>() : null;
+        }
+
+        @Override
+        public boolean requiresAtomicApply()
+        {
+            return heldEvents != null;
+        }
+
+        private void deliver(Consumer<Index.Indexer> event)
+        {
+            for (Index.Indexer indexer : indexers)
+            {
+                if (heldEvents != null && indexer.requiresAtomicUpdates())
+                    heldEvents.add(() -> event.accept(indexer));
+                else
+                    event.accept(indexer);
+            }
         }
 
         public void start()
@@ -1772,22 +1796,19 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
         public void onPartitionDeletion(DeletionTime deletionTime)
         {
             maybeCompleteRow();
-            for (Index.Indexer indexer : indexers)
-                indexer.partitionDelete(deletionTime);
+            deliver(indexer -> indexer.partitionDelete(deletionTime));
         }
 
         public void onRangeTombstone(RangeTombstone tombstone)
         {
             maybeCompleteRow();
-            for (Index.Indexer indexer : indexers)
-                indexer.rangeTombstone(tombstone);
+            deliver(indexer -> indexer.rangeTombstone(tombstone));
         }
 
         public void onInserted(Row row)
         {
             maybeCompleteRow();
-            for (Index.Indexer indexer : indexers)
-                indexer.insertRow(row);
+            deliver(indexer -> indexer.insertRow(row));
         }
 
         public void onUpdated(Row existing, Row updated)
@@ -1826,14 +1847,20 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
                     Row oldRow = toRemove.build();
                     Row newRow = toInsert.build();
                     if (newRow != null && !newRow.isEmpty())
-                        for (Index.Indexer indexer : indexers)
-                            indexer.updateRow(oldRow, newRow);
+                    {
+                        deliver(indexer -> indexer.updateRow(oldRow, newRow));
+                    }
+                    else if (oldRow != null && oldRow.columnCount() > 0)
+                    {
+                        // The memtable removed data of the row and wrote nothing in its place: not an update of
+                        // the row, indexes only see it if they ask for it (see Index.Indexer#removeRowData).
+                        deliver(indexer -> indexer.removeRowData(oldRow));
+                    }
                 }
                 else
                 {
                     Row newRow = toInsert.build();
-                    for (Index.Indexer indexer : indexers)
-                        indexer.insertRow(newRow);
+                    deliver(indexer -> indexer.insertRow(newRow));
                 }
                 rowUpdated = false;
             }
@@ -1875,9 +1902,33 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
             toInsert.addComplexDeletion(column, deletionTime);
         }
 
+        @Override
+        public void afterPut()
+        {
+            Throwable failures = null;
+            for (Index.Indexer indexer : indexers)
+            {
+                try
+                {
+                    indexer.afterPut();
+                }
+                catch (Throwable t)
+                {
+                    failures = Throwables.merge(failures, t);
+                }
+            }
+            Throwables.maybeFail(failures);
+        }
+
         public void commit()
         {
             maybeCompleteRow();
+            if (heldEvents != null)
+            {
+                for (Runnable event : heldEvents)
+                    event.run();
+                heldEvents.clear();
+            }
             for (Index.Indexer indexer : indexers)
                 indexer.finish();
         }

@@ -238,7 +238,7 @@ public class RowAwarePrimaryKeyMap implements PrimaryKeyMap
         if (key instanceof PrimaryKeyWithSource)
         {
             var pkws = (PrimaryKeyWithSource) key;
-            if (pkws.getSourceSstableId().equals(sstableId))
+            if (pkws.hasRowIdsOf(this))
                 return pkws.getSourceRowId();
         }
 
@@ -260,7 +260,7 @@ public class RowAwarePrimaryKeyMap implements PrimaryKeyMap
         if (key instanceof PrimaryKeyWithSource)
         {
             var pkws = (PrimaryKeyWithSource) key;
-            if (pkws.getSourceSstableId().equals(sstableId))
+            if (pkws.hasRowIdsOf(this))
                 return pkws.getSourceRowId();
         }
 
@@ -280,13 +280,41 @@ public class RowAwarePrimaryKeyMap implements PrimaryKeyMap
     }
 
     @Override
+    public long ceilingOfToken(PrimaryKey key)
+    {
+        if (clusteringComparator.size() > 0 || hasRowIdOf(key))
+            return ceiling(key);
+
+        // The first row of the token, without reading the keys of its rows, which are in the order of their keys.
+        return rowIdToToken.ceilingIndex(key.token().getLongValue());
+    }
+
+    @Override
+    public boolean isBefore(long sstableRowId, PrimaryKey key)
+    {
+        if (clusteringComparator.size() > 0 || key.isTokenOnly())
+            return false;
+
+        if (hasRowIdOf(key))
+            return sstableRowId < ((PrimaryKeyWithSource) key).getSourceRowId();
+
+        return rowIdToToken.get(sstableRowId) == key.token().getLongValue()
+               && primaryKeyFromRowId(sstableRowId).compareTo(key) < 0;
+    }
+
+    private boolean hasRowIdOf(PrimaryKey key)
+    {
+        return key instanceof PrimaryKeyWithSource && ((PrimaryKeyWithSource) key).hasRowIdsOf(this);
+    }
+
+    @Override
     public long floor(PrimaryKey key)
     {
         return cursor.floor(withOwnEncoding(key)::asComparableBytesMaxPrefix);
     }
 
-    // Keys of other factories (V9's, used by GA) are encoded without the token: re-create them as ours before looking
-    // them up.
+    // Keys of other factories (V9's, used by GA and the Apache components) are encoded without the token: re-create
+    // them as ours before looking them up.
     private PrimaryKey withOwnEncoding(PrimaryKey key)
     {
         if (key instanceof PrimaryKeyWithSource)

@@ -222,4 +222,10 @@ public class DoubleType extends NumberType<Double>
     {
         return MASKED_VALUE;
     }
+
+    @Override
+    public boolean hasExactByteComparableOrder()
+    {
+        return false; // all NaNs are equal and after the other values
+    }
 }

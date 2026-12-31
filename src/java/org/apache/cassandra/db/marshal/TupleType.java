@@ -535,4 +535,10 @@ public class TupleType extends MultiCellCapableType<ByteBuffer>
 
         return serializer.serialize(buildValue(buffers));
     }
+
+    @Override
+    public boolean hasExactByteComparableOrder()
+    {
+        return false; // null and empty components can have different representations that are both read as null
+    }
 }

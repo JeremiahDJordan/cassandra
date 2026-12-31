@@ -79,7 +79,7 @@ public class NonTokenizingAnalyzer extends AbstractAnalyzer
                                                              ByteBufferUtil.bytesToHex(this.input), type));
                 }
 
-                String result = FilterPipelineExecutor.execute(filterPipeline, input);
+                String result = normalize(input);
                 
                 if (result == null)
                 {
@@ -105,6 +105,12 @@ public class NonTokenizingAnalyzer extends AbstractAnalyzer
         }
 
         return false;
+    }
+
+    @Override
+    public String normalize(String literal)
+    {
+        return FilterPipelineExecutor.execute(filterPipeline, literal);
     }
 
     @Override
@@ -150,5 +156,22 @@ public class NonTokenizingAnalyzer extends AbstractAnalyzer
                           .add("normalized", options.isNormalized())
                           .add("ascii", options.isAscii())
                           .toString();
+    }
+
+    /**
+     * The most times larger in bytes than the value its term can be: lower-casing makes a char at most 3 times larger
+     * in any locale (a Lithuanian I before an accent becomes i and a combining dot), NFC normalization a string at most
+     * 3 times (see UAX #15), and ASCII folding a char of 2 bytes or more at most 4 ASCII chars.
+     */
+    int maxExpansion()
+    {
+        int expansion = 1;
+        if (!options.isCaseSensitive())
+            expansion *= 3;
+        if (options.isNormalized())
+            expansion *= 3;
+        if (options.isAscii())
+            expansion *= 2;
+        return expansion;
     }
 }

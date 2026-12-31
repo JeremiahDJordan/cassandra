@@ -115,7 +115,7 @@ public class SegmentMetadata implements Comparable<SegmentMetadata>
      */
     public final ComponentMetadataMap componentMetadatas;
 
-    SegmentMetadata(long segmentRowIdOffset,
+    public SegmentMetadata(long segmentRowIdOffset,
                     long numRows,
                     long minSSTableRowId,
                     long maxSSTableRowId,

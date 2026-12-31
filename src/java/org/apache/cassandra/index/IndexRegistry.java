@@ -371,7 +371,7 @@ public interface IndexRegistry
         {
             if (index.supportsExpression(column, operator))
             {
-                Optional<Index.Analyzer> analyzer = index.getAnalyzer(value);
+                Optional<Index.Analyzer> analyzer = index.getAnalyzer(operator, value);
                 if (analyzer.isPresent())
                     return analyzer;
             }
@@ -381,7 +381,11 @@ public interface IndexRegistry
 
     default Optional<Index.Analyzer> getAnalyzerFor(ColumnMetadata column, Operator operator, ByteBuffer value, IndexHints hints)
     {
-        return getBestIndexFor(column, operator, hints).flatMap(i -> i.getAnalyzer(value));
+        // != is the negation of =, so it uses the analyzer of the indexes that serve = as a match (see getEqBehavior)
+        if (operator == Operator.NEQ)
+            return getNotEqualsAnalyzerIndex(column, hints).flatMap(i -> i.getAnalyzer(Operator.ANALYZER_MATCHES, value));
+
+        return getBestIndexFor(column, operator, hints).flatMap(i -> i.getAnalyzer(operator, value));
     }
 
     Optional<Index> getBestIndexFor(ColumnMetadata column, Operator operator);
@@ -507,5 +511,15 @@ public interface IndexRegistry
 
         // Otherwise return EQ
         return EqBehaviorIndexes.eq(eqOnlyIndexes);
+    }
+
+    /**
+     * Returns the index whose analyzer a != on the given column uses (see {@link #getAnalyzerFor}), if any.
+     */
+    default Optional<Index> getNotEqualsAnalyzerIndex(ColumnMetadata column, IndexHints hints)
+    {
+        if (column.isPrimaryKeyColumn() || getEqBehavior(column, hints).behavior != EqBehavior.MATCH)
+            return Optional.empty();
+        return getBestIndexFor(column, Operator.EQ, hints);
     }
 }

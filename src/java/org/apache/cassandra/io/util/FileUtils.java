@@ -1035,4 +1035,14 @@ public final class FileUtils
                                      prefixLen);
     }
 
+
+    /**
+     * Writes the buffer's remaining bytes to the channel at the given file position; one write can write only some of
+     * them.
+     */
+    public static void writeFully(FileChannel channel, ByteBuffer buffer, long position) throws IOException
+    {
+        while (buffer.hasRemaining())
+            position += channel.write(buffer, position);
+    }
 }

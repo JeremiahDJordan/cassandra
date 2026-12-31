@@ -17,6 +17,7 @@
  */
 package org.apache.cassandra.index.sai.utils;
 
+import java.util.Comparator;
 import java.util.function.Supplier;
 
 import io.github.jbellis.jvector.util.Accountable;
@@ -100,6 +101,14 @@ public interface PrimaryKey extends Comparable<PrimaryKey>, Accountable, ByteCom
          * @return a {@link PrimaryKey} contain the partition key and clustering
          */
         PrimaryKey create(DecoratedKey partitionKey, Clustering<?> clustering);
+
+        /**
+         * Returns whether {@code key} uses the same byte-comparable encoding as keys created by this factory.
+         */
+        default boolean hasCompatibleEncoding(PrimaryKey key)
+        {
+            return false;
+        }
     }
 
     /**
@@ -206,4 +215,16 @@ public interface PrimaryKey extends Comparable<PrimaryKey>, Accountable, ByteCom
      * @return the {@code ByteSource} max prefix byte comparable.
      */
     ByteSource asComparableBytesMaxPrefix(ByteComparable.Version version);
+
+    /**
+     * The natural order, but with the key of a static row before the row keys of its partition, which it otherwise
+     * compares equal to (hash collections don't merge the forms of a static key either). For collections that must
+     * tell them apart; token-only keys compare as in the natural order.
+     */
+    Comparator<PrimaryKey> STATIC_BEFORE_ROWS = (a, b) -> {
+        int cmp = a.compareTo(b);
+        if (cmp != 0 || a.isTokenOnly() || b.isTokenOnly())
+            return cmp;
+        return Boolean.compare(a.hasClustering(), b.hasClustering());
+    };
 }

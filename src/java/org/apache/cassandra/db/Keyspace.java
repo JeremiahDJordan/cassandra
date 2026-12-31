@@ -183,6 +183,15 @@ public class Keyspace
         return open(table.keyspace).getColumnFamilyStore(table);
     }
 
+    /**
+     * Returns the store of the given table, or null if it or its keyspace has been dropped.
+     */
+    public static ColumnFamilyStore getStoreIfLoaded(TableMetadata table)
+    {
+        Keyspace keyspace = Schema.instance.getKeyspaceInstance(table.keyspace);
+        return keyspace == null ? null : keyspace.getIfExists(table.id);
+    }
+
     public static ColumnFamilyStore openAndGetStoreIfExists(TableMetadata table)
     {
         Keyspace keyspace = open(table.keyspace);

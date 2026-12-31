@@ -1264,4 +1264,18 @@ public abstract class AbstractType<T> implements Comparator<ByteBuffer>, Assignm
                       .allMatch(Predicate.isEqual(true));
     }
 
+
+    /**
+     * Whether the byte-comparable representations of any two values compare exactly as {@link #compare} does. If not, some
+     * values that are equal for {@code compare} have different representations, whose order can also be another one.
+     */
+    public boolean hasExactByteComparableOrder()
+    {
+        for (AbstractType<?> subType : subTypes())
+        {
+            if (!subType.hasExactByteComparableOrder())
+                return false;
+        }
+        return true;
+    }
 }
