@@ -1994,9 +1994,10 @@ public class TextSegmentTest
     public void testEstimateEndsBeforeTheLastWord() throws Exception
     {
         int rows = 20_000;
-        try (TextSegment segment = segment(IntStream.range(0, rows).mapToObj(row -> "t" + row + " u" + row)))
+        try (TextSegment segment = segment(IntStream.range(0, rows).mapToObj(row -> "word" + row + " u" + row)))
         {
-            TextQuery query = paths.wordLike("t%", null, false, List.of("a"));
+            // the number of rows isn't stored for so many characters
+            TextQuery query = paths.wordLike("word%", null, false, List.of("a"));
             long[] spent = new long[1];
             assertThat(segment.matches(query, steps -> spent[0] += steps).expectedRows(rows)).isEqualTo(rows);
             long all = spent[0];
@@ -2386,7 +2387,7 @@ public class TextSegmentTest
     public void testEstimateOfDamagedWords() throws Exception
     {
         Random random = new Random(3);
-        TextBatch batch = batch(IntStream.range(0, 5000).mapToObj(row -> "t" + row + " t" + row % 7));
+        TextBatch batch = batch(IntStream.range(0, 5000).mapToObj(row -> "word" + row + " word" + row % 7));
         MemoryFiles files = new MemoryFiles();
         TextSegmentWriter.write(files, paths, batch.rows(), CheckedSources.of(List.of(batch), UNLIMITED), List.of(row -> row), UNLIMITED);
         for (String name : List.of(TextFiles.WORDS, TextFiles.TREE))
@@ -2405,12 +2406,17 @@ public class TextSegmentTest
                 {
                     try
                     {
-                        for (String pattern : List.of("t%", "%1%", "t%2"))
+                        for (String pattern : List.of("word%", "%1%", "w%2"))
                             segment.matches(paths.wordLike(pattern, null, false, List.of("a")), UNLIMITED).expectedRows(5000);
                     }
                     catch (CorruptTextException e)
                     {
                         failures++;
+                    }
+                    catch (AssertionError e)
+                    {
+                        // the trie has assertions of its own, which find some of the damage
+                        assertThat(e.getStackTrace()[0].getClassName()).startsWith("org.apache.cassandra.io.tries");
                     }
                 }
             }

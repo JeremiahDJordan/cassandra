@@ -157,7 +157,7 @@ public final class TextSegmentWriter
             words = closer.register(TextWordsWriter.open(files, paths.havePositions()));
             lengthsOut = closer.register(files.create(TextFiles.LENGTHS));
             startsOut = closer.register(files.create(TextFiles.STARTS));
-            starts = new StartCounts.Writer(startsOut);
+            starts = new StartCounts.Writer(startsOut, end - first);
             TextWordsWriter.writeDataHeader(lengthsOut);
         }
 
@@ -227,8 +227,10 @@ public final class TextSegmentWriter
                 rows.first = output.first;
                 rows.end = output.end;
                 rows.given = 0;
+                rows.starts = output.starts;
+                output.starts.startWord(path, word.bytes, word.offset, paths.isOfMembers(path) ? MemberWords.startOfWord(word.bytes, word.offset, word.offset + word.length) : word.offset, word.length);
                 output.words.add(path, word.bytes, word.offset, word.length, rows, paths.hasPositions(path));
-                output.starts.add(path, word.bytes, word.offset, paths.isOfMembers(path) ? MemberWords.startOfWord(word.bytes, word.offset, word.offset + word.length) : word.offset, word.length, rows.given);
+                output.starts.endWord(word.bytes, word.offset, word.length, rows.given);
             }
         }
     }
@@ -504,6 +506,7 @@ public final class TextSegmentWriter
         private int given;
         private int first;
         private int end;
+        private StartCounts.Writer starts;
 
         private MergedRows(int inputs)
         {
@@ -542,6 +545,7 @@ public final class TextSegmentWriter
             if (row >= end)
                 return END;
             given++;
+            starts.addRow(row - first);
             return row - first;
         }
 

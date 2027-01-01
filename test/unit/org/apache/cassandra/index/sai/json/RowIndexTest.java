@@ -1478,6 +1478,63 @@ public class RowIndexTest extends JsonIndexTester
     }
 
     /**
+     * The number of rows is stored for starts of one to three characters with many words. It holds beside rows in several parts, in several SSTables and in memory.
+     */
+    @Test
+    public void testCountsOfTypedWords() throws Throwable
+    {
+        long seed = System.nanoTime();
+        logger.info("The seed is {}", seed);
+        Random random = new Random(seed);
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, t text)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "' WITH OPTIONS = {'text_paths': 't', 'index_analyzer': 'whitespace'}");
+        for (int id = 0; id < 6000; id++)
+        {
+            execute("INSERT INTO %s (id, a, t) VALUES (?, ?, ?)", id, id % 5, words(random));
+            if (id == 3500)
+                flush();
+        }
+        assertTypedWords(random);
+        flush();
+        assertTypedWords(random);
+        String[] writes = { "UPDATE %s SET a = 7 WHERE id = ?", "UPDATE %s SET t = 'abca' WHERE id = ?", "UPDATE %s SET t = null WHERE id = ?", "DELETE FROM %s WHERE id = ?" };
+        for (int round = 0; round < 3; round++)
+        {
+            for (int i = 0; i < 30; i++)
+                execute(writes[random.nextInt(writes.length)], random.nextInt(6010));
+            assertTypedWords(random);
+            flush();
+            assertTypedWords(random);
+        }
+        compact();
+        assertTypedWords(random);
+    }
+
+    private static String words(Random random)
+    {
+        StringBuilder words = new StringBuilder();
+        // enough for most starts of up to three characters to be stored
+        for (int i = 5 + random.nextInt(25); i > 0; i--)
+            words.append(randomString(random, 1 + random.nextInt(6))).append(' ');
+        return words.toString();
+    }
+
+    private void assertTypedWords(Random random) throws Throwable
+    {
+        Map<String, Predicate<UntypedResultSet.Row>> filters = new LinkedHashMap<>();
+        for (int letters = 1; letters <= 4; letters++)
+        {
+            String start = randomString(random, letters);
+            String typed = "{\"t\": {\"$match\": {\"query\": \"" + start + "\", \"prefix\": true}}}";
+            Predicate<UntypedResultSet.Row> matches = row -> row.has("t") && (' ' + row.getString("t")).contains(' ' + start);
+            filters.put(typed, matches);
+            filters.put("{\"$and\": [{\"a\": 1}, " + typed + "]}", row -> isBetween(row, "a", 1, 1) && matches.test(row));
+        }
+        assertCounts(filters);
+    }
+
+    /**
      * The index knows which elements there are, but not in which of the arrays if it looks up a row or if they are many.
      */
     @Test
