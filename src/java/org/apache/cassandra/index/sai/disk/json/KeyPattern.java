@@ -45,6 +45,8 @@ final class KeyPattern
     private boolean isDoubtful;
     /** Of the part of the pattern that a string must have to match, or 0. */
     private final int partLength;
+    /** The last key of {@link #canMatchIn}. */
+    private byte[] scanned = new byte[SegmentKeys.MAX_STRING_BYTES];
     /** Where the part ends in the last key, 0 if it isn't there. */
     private int endOfPart;
 
@@ -236,6 +238,40 @@ final class KeyPattern
     boolean isOver()
     {
         return isOver;
+    }
+
+    /**
+     * Looks only for the part that all strings have that match, which takes less than to {@link #test} each key, and few blocks have it.
+     *
+     * @param block the keys as they are stored, each without what it shares with the one before
+     * @return whether one of them has to be tested
+     */
+    boolean canMatchIn(byte[] block, int length)
+    {
+        int keys = 0;
+        for (int place = 0, before = 0; place < length; keys++)
+        {
+            int shared = block[place++];
+            int rest = block[place++];
+            // the first one has all of its bytes
+            if (keys == 0 && shared >= 0)
+                shared = 0;
+            int end = shared + rest;
+            // the test of each key reads long lengths and cut strings, and tells if the block is damaged
+            if (shared < 0 || rest < 0 || shared > before || rest > length - place || end - stringAt >= SegmentKeys.MAX_STRING_BYTES)
+                return true;
+            before = end;
+            if (scanned.length < end)
+                scanned = Arrays.copyOf(scanned, 2 * end);
+            for (int i = shared; i < end; i++)
+                scanned[i] = block[place++];
+            if (shared < start.length && (end < start.length || !Arrays.equals(scanned, 0, start.length, start, 0, start.length)))
+                return true;
+            if (pattern.endOfPart(scanned, Math.max(stringAt, shared - partLength + 1), end) > 0)
+                return true;
+        }
+        steps.add((long) keys * SearchSteps.KEY_WALKED + (long) timesPerByte * (length - 2 * keys) / 4);
+        return false;
     }
 
     /**
