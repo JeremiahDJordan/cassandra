@@ -20,6 +20,7 @@ import java.util.Iterator;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledFuture;
 import java.util.function.IntConsumer;
 import java.util.function.Supplier;
@@ -43,6 +44,7 @@ import org.apache.cassandra.db.ReplicaRead;
 import org.apache.cassandra.exceptions.RequestFailureReason;
 import org.apache.cassandra.index.IndexBuildInProgressException;
 import org.apache.cassandra.index.IndexNotAvailableException;
+import org.apache.cassandra.index.json.text.SearchLimit;
 import org.apache.cassandra.index.sai.utils.AbortedOperationException;
 import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.net.Message;
@@ -272,6 +274,46 @@ final class NodeSearches
             return 0;
         takenPlaces += wanted;
         return wanted;
+    }
+
+    /**
+     * Gives some work of a search to half of the free threads, so that the others are there for the next search. They stop when one waits.
+     */
+    void shareWork(SearchLimit.SharedWork work)
+    {
+        int helpers;
+        synchronized (this)
+        {
+            helpers = waiting.isEmpty() ? Math.max(0, (places() - takenPlaces) / 2) : 0;
+            takenPlaces += helpers;
+        }
+        for (; helpers > 0; helpers--)
+        {
+            try
+            {
+                ranked.execute(() -> {
+                    try
+                    {
+                        while (!hasWaiting() && work.next(this::hasWaiting));
+                    }
+                    finally
+                    {
+                        leavePlaces(1);
+                    }
+                });
+            }
+            catch (RejectedExecutionException e)
+            {
+                // the search goes on alone
+                leavePlaces(helpers);
+                return;
+            }
+        }
+    }
+
+    private synchronized boolean hasWaiting()
+    {
+        return !waiting.isEmpty();
     }
 
     private synchronized boolean stopWaiting(Waiting search)

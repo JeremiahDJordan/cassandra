@@ -31,11 +31,14 @@ import com.google.common.annotations.VisibleForTesting;
 import org.agrona.collections.IntArrayList;
 import org.apache.cassandra.index.json.pattern.StringPattern;
 import org.apache.cassandra.index.json.text.RowIterator;
+import org.apache.cassandra.index.json.text.SearchLimit;
 import org.apache.cassandra.index.json.text.SearchSteps;
+import org.apache.cassandra.index.json.text.SharedWalk;
 import org.apache.cassandra.index.sai.disk.PostingList;
 import org.apache.cassandra.index.sai.postings.IntArrayPostingList;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.io.util.PageAware;
+import org.apache.cassandra.io.util.Prefetches;
 import org.apache.lucene.util.FixedBitSet;
 import org.apache.lucene.util.LSBRadixSorter;
 
@@ -44,7 +47,7 @@ import org.apache.lucene.util.LSBRadixSorter;
  * different strings it has, or the values of given rows are looked up one by one. As long as these are fewer than the blocks of the walk, the walk isn't made.
  * If the path has {@link SegmentKeys#GRAM} keys, only the rows with all of those of the pattern are looked up.
  */
-final class PatternMatches implements Closeable
+public final class PatternMatches implements Closeable
 {
     /** Of fewer blocks nobody asks how many matches there are before they are read. */
     private static final int MIN_BLOCKS_FOR_SAMPLE = 16;
@@ -62,6 +65,8 @@ final class PatternMatches implements Closeable
     private final SegmentReader segment;
     private final StringPattern pattern;
     private final StepCounter steps;
+    /** {@code null} for a thread that helps a search, which is the one that pays. */
+    @Nullable
     private final Set<Long> walked;
     /** The start of the keys of the values at the path. */
     private final byte[] prefix;
@@ -123,10 +128,15 @@ final class PatternMatches implements Closeable
      */
     PatternMatches(SegmentReader segment, SegmentCondition condition, SegmentCursor cursor, long rowsLeft) throws IOException
     {
+        this(segment, condition, cursor, rowsLeft, condition.work, condition.walked);
+    }
+
+    private PatternMatches(SegmentReader segment, SegmentCondition condition, SegmentCursor cursor, long rowsLeft, SearchLimit work, Set<Long> walked) throws IOException
+    {
         this.segment = segment;
         this.pattern = condition.pattern;
-        this.steps = new StepCounter(condition.work);
-        this.walked = condition.walked;
+        this.steps = new StepCounter(work);
+        this.walked = walked;
         this.prefix = condition.prefix;
         this.elements = SegmentMatches.withKind(prefix, SegmentKeys.ELEMENT);
 
@@ -313,22 +323,108 @@ final class PatternMatches implements Closeable
         return count * share + (double) blocks * PageAware.PAGE_SIZE / (isAnyRead ? 1 : BLOCKS_FOR_ONE_READ);
     }
 
+    /**
+     * Looks for the pattern of a count in all segments at once if free threads can help.
+     */
+    public static void findInAll(List<SegmentReader> segments, List<SegmentCondition> conditions, SearchLimit limit) throws IOException
+    {
+        find(segments, onlyPattern(conditions), limit);
+    }
+
+    /**
+     * The same in the other segments of a search for a page, if the page likely needs the rows of all of them, as the keys of the first segment were walked over and have few.
+     *
+     * @param first that the search has opened
+     */
+    public static void findInOthers(SegmentReader first, List<SegmentReader> others, List<SegmentCondition> conditions, SearchLimit limit) throws IOException
+    {
+        SegmentCondition only = onlyPattern(conditions);
+        Found found = only == null ? null : FoundPatterns.get(first, only.pattern, only.prefix);
+        if (found != null && found.count * (others.size() + 1) <= ROWS_FOR_A_PAGE)
+            find(others, only, limit);
+    }
+
+    /**
+     * @return the pattern if no other condition leaves only some of the rows, which would then be looked up. Otherwise {@code null}
+     */
+    @Nullable
+    private static SegmentCondition onlyPattern(List<SegmentCondition> conditions)
+    {
+        SegmentCondition only = null;
+        for (SegmentCondition condition : conditions)
+        {
+            if (condition.kind == SegmentCondition.Kind.NOT)
+                continue;
+            if (only != null || condition.kind != SegmentCondition.Kind.PATTERN || !condition.grams.isEmpty())
+                return null;
+            only = condition;
+        }
+        return only;
+    }
+
+    private static void find(List<SegmentReader> segments, @Nullable SegmentCondition pattern, SearchLimit limit) throws IOException
+    {
+        if (pattern == null)
+            return;
+        List<KeyWalk> walks = new ArrayList<>(segments.size());
+        for (SegmentReader segment : segments)
+            walks.add(new KeyWalk(segment, pattern));
+        walks.sort(Comparator.comparingInt(walk -> -walk.segment.rowCount()));
+        SharedWalk.start(walks, limit);
+    }
+
+    private static final class KeyWalk implements SharedWalk.Part
+    {
+        private final SegmentReader segment;
+        private final SegmentCondition condition;
+
+        private KeyWalk(SegmentReader segment, SegmentCondition condition)
+        {
+            this.segment = segment;
+            this.condition = condition;
+        }
+
+        @Override
+        public boolean isKnown()
+        {
+            return FoundPatterns.get(segment, condition.pattern, condition.prefix) != null;
+        }
+
+        @Override
+        public void walk(SearchLimit limit) throws IOException
+        {
+            try (Prefetches prefetches = segment.isAsking() ? new Prefetches() : null)
+            {
+                SegmentReader own = segment.forHelper(prefetches);
+                // the search pays for it when it uses what was found
+                try (SegmentCursor cursor = own.cursor(); PatternMatches matches = new PatternMatches(own, condition, cursor, 0, limit, null))
+                {
+                    if (matches.grams == null && matches.found == null)
+                        matches.walkOverKeys();
+                }
+            }
+        }
+    }
+
     private void walk() throws IOException
     {
-        found = FoundPatterns.get(segment, pattern, prefix);
-        if (found != null)
-        {
-            // so that a search ends in the same way whatever was looked for before
-            if (walked.add(segment.id()))
-                steps.addAgain(found.steps);
-            return;
-        }
+        found = walked == null ? null : FoundPatterns.get(segment, pattern, prefix);
+        if (found == null)
+            walkOverKeys();
+        // so that a search ends in the same way whatever was looked for before
+        else if (walked.add(segment.id()))
+            steps.addAgain(found.steps);
+    }
+
+    private void walkOverKeys() throws IOException
+    {
         try (SegmentCursor cursor = segment.cursor())
         {
             found = new Walk(cursor).found();
             steps.finish();
         }
-        walked.add(segment.id());
+        if (walked != null)
+            walked.add(segment.id());
         FoundPatterns.put(segment, pattern, prefix, found);
     }
 

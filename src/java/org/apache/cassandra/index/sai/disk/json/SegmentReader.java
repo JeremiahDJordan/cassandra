@@ -292,6 +292,15 @@ public final class SegmentReader implements Closeable
     }
 
     /**
+     * @param prefetches as of {@link #forSearch}
+     * @return the same for another thread that helps the search
+     */
+    SegmentReader forHelper(@Nullable Prefetches prefetches)
+    {
+        return new SegmentReader(origin == null ? this : origin, prefetches);
+    }
+
+    /**
      * Reads all of the files.
      *
      * @throws CorruptSSTableException if one of them isn't as it was written
