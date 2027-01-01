@@ -58,8 +58,6 @@ final class TextSearch implements RankedSegment
      * other, for the rows of the filter or for all.
      */
     static final int MAX_OPEN_TERMS = 8192;
-    /** For a word of a filter. The lists of more terms are read for a window of rows at a time. */
-    private static final int MAX_OPEN_TERMS_OF_WORD = 6;
 
     /** That begin with some letters, before the rows of a narrow filter are marked for the others. */
     private static final int WORDS_BEFORE_MARKS = 32;
@@ -1321,7 +1319,7 @@ final class TextSearch implements RankedSegment
                 continue;
             if (terms.isEmpty())
                 return NO_ROWS;
-            if (terms.size() > MAX_OPEN_TERMS_OF_WORD && phrase == null)
+            if (terms.size() > 1 && phrase == null)
             {
                 RowsOfWords ofTerms = new RowsOfWords(reader.maxDoc(), held);
                 for (V10SectionB.Entry term : terms)
