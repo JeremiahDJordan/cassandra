@@ -25,8 +25,11 @@ import java.util.Random;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
+import com.google.common.hash.HashCode;
+import com.google.common.hash.Hashing;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
@@ -573,6 +576,57 @@ public class JsonIndexFilterMemoryTest extends JsonCQLTester
         finally
         {
             FilterCache.instance.setCapacity(0);
+        }
+    }
+
+    /**
+     * The cache is full of rows that were used often, so it refuses those of the filter, and the search counts them itself.
+     */
+    @Test
+    public void testFilterWhoseRowsAreRefused() throws Exception
+    {
+        int rows = 4000;
+        createRowsOfOneSSTable(rows);
+        HeldBytes held = new HeldBytes();
+        FilterCache cache = FilterCache.instance;
+        cache.setCapacity(64 << 10);
+        try
+        {
+            long segmentOfOthers = FilterCache.nextSegment();
+            List<HashCode> others = IntStream.range(0, 72).mapToObj(Hashing.sha256()::hashInt).collect(Collectors.toList());
+            for (int use = 0; use < 20; use++)
+            {
+                for (HashCode other : others)
+                {
+                    if (cache.get(segmentOfOthers, other) == null)
+                        cache.put(segmentOfOthers, other, () -> 500);
+                }
+            }
+            onSegment("{\"title\": {\"$match\": {\"query\": \"shoe7 shoe8\", \"matchCriteria\": \"any\"}}}", held, (segment, conditions) -> {
+                int refused = 0;
+                for (int use = 0; use < 10; use++)
+                {
+                    conditions.forEach(SegmentCondition::use);
+                    long misses = cache.metrics().misses();
+                    try (SegmentFilter filter = new SegmentFilter(segment.reader, segment, conditions, new int[]{ 0, rows }, held))
+                    {
+                        int matching = 0;
+                        for (int row = 0; row < rows; row++)
+                            matching += filter.matches(row) ? 1 : 0;
+                        assertThat(matching).isEqualTo(rows / 25);
+                        // none of the others had to leave for them
+                        if (cache.metrics().misses() == misses || !others.stream().allMatch(other -> cache.has(segmentOfOthers, other)))
+                            continue;
+                        refused++;
+                        assertThat(held.sum()).isPositive();
+                    }
+                }
+                assertThat(refused).isPositive();
+            });
+        }
+        finally
+        {
+            cache.setCapacity(0);
         }
     }
 

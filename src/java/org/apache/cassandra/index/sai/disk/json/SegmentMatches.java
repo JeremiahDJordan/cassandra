@@ -218,8 +218,8 @@ final class SegmentMatches implements Closeable
             }
             kept = elements.isEmpty() && condition.kind == SegmentCondition.Kind.ANY_OF ? new KeptRows(all, firstKey, key) : new KeptRows(all, null, null);
             FilterCache.instance.put(segment.id(), id, kept);
-            // the cache counts them
-            if (work != null)
+            // the cache counts them, unless it has refused them
+            if (work != null && FilterCache.instance.has(segment.id(), id))
                 work.release(segment, wanted);
         }
         collected = kept.rows;

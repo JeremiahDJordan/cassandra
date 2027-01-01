@@ -78,11 +78,9 @@ public final class FilterCache implements CacheSize
                           .maximumWeight(capacity)
                           .weigher((Key key, Entry entry) -> (int) (BYTES_OF_ENTRY + entry.bytes()))
                           .removalListener((Key key, Entry entry, RemovalCause cause) -> {
-                              if (cause != RemovalCause.SIZE)
-                                  return;
-                              JsonSearchMetrics.evictedFilters.inc();
-                              // it would be found again for each search
-                              onRefusal(key.condition);
+                              // a new condition is refused until it was found as often as those that it would push out were used
+                              if (cause == RemovalCause.SIZE)
+                                  JsonSearchMetrics.evictedFilters.inc();
                           })
                           .executor(ImmediateExecutor.INSTANCE)
                           .build();
