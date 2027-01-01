@@ -1152,11 +1152,11 @@ JSON indexes require `Murmur3Partitioner` and count toward the `sai_indexes_per_
 | Validated on write (100 when indexing existing rows).
 
 | Object members per document
-| 2,000
+| 50,000
 | Validated on write. Option `max_members`.
 
 | Array length
-| 1,000 elements
+| 10,000 elements
 | Validated on write. Option `max_array_elements`.
 
 | Path length
@@ -1168,7 +1168,7 @@ JSON indexes require `Murmur3Partitioner` and count toward the `sai_indexes_per_
 | Validated on write.
 
 | Indexed values per document
-| 10,000
+| 100,000
 | Validated on write (1,000,000 when indexing existing rows). Option `max_values`. Objects and arrays count, too.
 
 | Parsed values per document
@@ -1300,7 +1300,7 @@ The metrics of the cache `JsonIndexUpdatedRowsCache` have its size and how often
 | Key reads per token range for replica differences during sorted paging before switching replicas and failing.
 
 | `cassandra.index.json.max_members`, `cassandra.index.json.max_array_elements`, `cassandra.index.json.max_values`
-| `2000`, `1000`, `10000`
+| `50000`, `10000`, `100000`
 | <<limits,Limits>> of a written document, if neither the index nor its keyspace has others.
 
 | `cassandra.index.json.search_step_limit`

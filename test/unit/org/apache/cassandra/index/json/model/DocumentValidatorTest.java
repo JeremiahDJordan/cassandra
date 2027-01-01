@@ -105,12 +105,12 @@ public class DocumentValidatorTest
     {
         assertThat(DocumentLimits.write().maxDocumentBytes).isEqualTo(4_000_000);
         assertThat(DocumentLimits.write().maxDepth).isEqualTo(16);
-        assertThat(DocumentLimits.write().maxMembers).isEqualTo(2_000);
-        assertThat(DocumentLimits.write().maxArrayElements).isEqualTo(1_000);
+        assertThat(DocumentLimits.write().maxMembers).isEqualTo(50_000);
+        assertThat(DocumentLimits.write().maxArrayElements).isEqualTo(10_000);
         assertThat(DocumentLimits.write().maxPathLength).isEqualTo(1_000);
         assertThat(DocumentLimits.write().maxNumberLength).isEqualTo(100);
-        assertThat(DocumentLimits.write().maxIndexedValues).isEqualTo(10_000);
-        assertThat(DocumentLimits.write().maxParsedValues).isEqualTo(100_000);
+        assertThat(DocumentLimits.write().maxIndexedValues).isEqualTo(100_000);
+        assertThat(DocumentLimits.write().maxParsedValues).isEqualTo(1_000_000);
 
         assertThat(DocumentLimits.INDEX.maxDocumentBytes).isEqualTo(4_000_000);
         assertThat(DocumentLimits.INDEX.maxDepth).isEqualTo(100);

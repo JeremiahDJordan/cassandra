@@ -637,9 +637,9 @@ public enum CassandraRelevantProperties
      */
     JSON_INDEX_MAPPED("cassandra.index.json.mapped", "true"),
     /** The elements that one array of a document in a column with a JSON index can have at a write, if neither the index nor its keyspace has a limit of its own. */
-    JSON_INDEX_MAX_ARRAY_ELEMENTS("cassandra.index.json.max_array_elements", "1000"),
+    JSON_INDEX_MAX_ARRAY_ELEMENTS("cassandra.index.json.max_array_elements", "10000"),
     /** The same for the members of all objects of a document together. */
-    JSON_INDEX_MAX_MEMBERS("cassandra.index.json.max_members", "2000"),
+    JSON_INDEX_MAX_MEMBERS("cassandra.index.json.max_members", "50000"),
     /**
      * What the filters of all queries on JSON indexes can hold on a node, such as 2GiB, by default an eighth of the heap. The terms
      * and open lists for the words of a $match count, the rows that a filter collects for a range or for words, and in memtables
@@ -653,7 +653,7 @@ public enum CassandraRelevantProperties
      */
     JSON_INDEX_MAX_RANKED_SEARCHES("cassandra.index.json.max_ranked_searches"),
     /** As {@link #JSON_INDEX_MAX_ARRAY_ELEMENTS}, for the values of a document, with its objects and arrays. */
-    JSON_INDEX_MAX_VALUES("cassandra.index.json.max_values", "10000"),
+    JSON_INDEX_MAX_VALUES("cassandra.index.json.max_values", "100000"),
     /** Whether a JSON index can have the whole rows of a table, whose searches can miss rows of which some cells have expired. */
     JSON_INDEX_ROWS("cassandra.index.json.rows", "false"),
     /**
