@@ -69,6 +69,8 @@ final class SegmentMatches implements Closeable
     private static final int MAX_ROWS_LEFT = 1000;
     /** To read so many rows and compare their documents costs less than to go through the keys or words of a pattern or of a range of elements. */
     static final int MAX_ROWS_WITHOUT_WALK = 64;
+    /** If more rows than one of so many are left out, they aren't taken off a count one by one. */
+    private static final int ROWS_FOR_ONE_LEFT_OUT = 16;
     /** So many rows are tested at once by the members of an intersection. */
     private static final int MAX_BATCH = 1024;
 
@@ -334,6 +336,12 @@ final class SegmentMatches implements Closeable
                     break;
             }
             matches.sort(Comparator.comparingLong(SegmentMatches::count));
+            // other conditions have no rows without a document either
+            for (int i = matches.size() - 1; i >= 0 && matches.size() > 1; i--)
+            {
+                if (matches.get(i).isAnyDocument())
+                    matches.remove(i).close();
+            }
             if (runs != null)
             {
                 SegmentMatches all = new SegmentMatches(segment, new SegmentCondition(runs), cursor, rowsLeft, runs, work);
@@ -442,6 +450,56 @@ final class SegmentMatches implements Closeable
     long count()
     {
         return count;
+    }
+
+    /**
+     * @return how many rows match, or -1 if only a look at the rows tells
+     */
+    long exactCount()
+    {
+        switch (condition.kind)
+        {
+            case ANY_OF:
+                // a row has one value at a path, but can have several of the elements
+                return elements.isEmpty() || lists.size() + elements.size() == 1 ? entries : -1;
+            case EXISTS:
+            case RANGE:
+            case ELEMENT_IN_RANGE:
+                return count;
+            case UNION:
+            case INTERSECTION:
+                return isEmpty() ? 0 : members.size() == 1 ? members.get(0).exactCount() : -1;
+            case NOT:
+                long others = members.get(0).exactCount();
+                return others < 0 ? -1 : segment.documents() - others;
+            default:
+                return isEmpty() ? 0 : -1;
+        }
+    }
+
+    private boolean isAnyDocument()
+    {
+        return condition.kind == SegmentCondition.Kind.NOT && members.get(0).isEmpty();
+    }
+
+    /**
+     * @return whether the condition only leaves out some rows that are so few that they can be taken off a count one by one
+     */
+    boolean leavesOutFewRows()
+    {
+        if (condition.kind != SegmentCondition.Kind.NOT)
+            return false;
+        SegmentMatches others = members.get(0);
+        return (others.isRuns() || others.exactCount() >= 0) && others.count <= segment.documents() / ROWS_FOR_ONE_LEFT_OUT;
+    }
+
+    void addRowsLeftOut(RowSet.Builder rows) throws IOException
+    {
+        try (PostingList others = members.get(0).rows(true))
+        {
+            for (int row = others.nextPosting(); row != PostingList.END_OF_STREAM; row = others.nextPosting())
+                rows.add(row);
+        }
     }
 
     SegmentCondition condition()

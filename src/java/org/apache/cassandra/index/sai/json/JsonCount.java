@@ -468,20 +468,9 @@ final class JsonCount extends StorageAttachedIndexQueryPlan.IndexCount
                 continue;
             // they are read
             int[] notWhole = segment.segment.notWhole;
-            try (RowSearch search = RowSearch.open(segment.reader, segment, wanted, runs, true, work))
-            {
-                if (!isExact(wanted))
-                    return -1;
-                for (int size = search.nextMatches(batch); size > 0; size = search.nextMatches(batch))
-                {
-                    found += size;
-                    for (int j = 0; j < size && notWhole.length > 0; j++)
-                    {
-                        if (Arrays.binarySearch(notWhole, batch[j]) >= 0)
-                            found--;
-                    }
-                }
-            }
+            found += RowSearch.count(segment.reader, segment, wanted, runs, notWhole, batch, work);
+            if (!isExact(wanted))
+                return -1;
         }
         for (int i = 0; i < view.shards().size(); i++)
         {

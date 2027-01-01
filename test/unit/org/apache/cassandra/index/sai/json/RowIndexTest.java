@@ -21,6 +21,7 @@ import java.math.BigInteger;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.Date;
 import java.util.HashMap;
@@ -38,6 +39,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
@@ -1362,6 +1364,80 @@ public class RowIndexTest extends JsonIndexTester
             assertCount(0, true, "{\"id\": {\"$gt\": 150}, \"a\": {\"$gte\": 0}}");
             assertCount(93, true, "{\"a\": {\"$ne\": 3}}");
         });
+    }
+
+    /**
+     * Few rows are in several parts, have no value or are over a limit. All others are in one SSTable.
+     */
+    @Test
+    public void testCountsBesideFewOtherRows() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int, s text, t set<int>, m map<text, int>)");
+        disableCompaction();
+        // the index can't have such a long key, so that these rows aren't in it whole
+        for (int id = 5000; id < 5060; id++)
+            execute("INSERT INTO %s (id, a, b, s, t, m) VALUES (?, 3, 30, 'n1', {2, 11}, ?)", id, Map.of("p".repeat(1100), 1));
+        flush();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        Map<String, Predicate<UntypedResultSet.Row>> filters = new LinkedHashMap<>();
+        filters.put("{}", row -> true);
+        filters.put("{\"a\": 3}", row -> isBetween(row, "a", 3, 3));
+        filters.put("{\"a\": {\"$in\": [3, 5, 77]}}", row -> isBetween(row, "a", 3, 3) || isBetween(row, "a", 5, 5));
+        filters.put("{\"b\": {\"$gte\": 20, \"$lt\": 70}}", row -> isBetween(row, "b", 20, 69));
+        filters.put("{\"b\": {\"$gt\": 1000}}", row -> isBetween(row, "b", 1001, Integer.MAX_VALUE));
+        filters.put("{\"b\": {\"$exists\": true}}", row -> row.has("b"));
+        filters.put("{\"b\": {\"$exists\": false}}", row -> !row.has("b"));
+        filters.put("{\"a\": {\"$ne\": 3}}", row -> !isBetween(row, "a", 3, 3));
+        filters.put("{\"$not\": {\"b\": {\"$gte\": 20}}}", row -> !isBetween(row, "b", 20, Integer.MAX_VALUE));
+        filters.put("{\"t\": 2}", row -> hasAny(row, 2));
+        // a row can have both
+        filters.put("{\"t\": {\"$in\": [2, 11]}}", row -> hasAny(row, 2, 11));
+        filters.put("{\"t\": {\"$nin\": [2, 11]}}", row -> !hasAny(row, 2, 11));
+        filters.put("{\"a\": 3, \"b\": {\"$lt\": 50}}", row -> isBetween(row, "a", 3, 3) && isBetween(row, "b", 0, 49));
+        filters.put("{\"$or\": [{\"a\": 3}, {\"b\": {\"$lt\": 50}}]}", row -> isBetween(row, "a", 3, 3) || isBetween(row, "b", 0, 49));
+
+        for (int id = 0; id < 3000; id++)
+            execute("INSERT INTO %s (id, a, b, s, t) VALUES (?, ?, ?, ?, ?)", id, id % 10, id % 3 == 0 ? null : id % 100, "n" + id % 200, Set.of(id % 4, 10 + id % 5));
+        beforeAndAfterFlush(() -> assertCounts(filters));
+
+        for (int id = 6000; id < 6100; id++)
+            execute("INSERT INTO %s (id, a) VALUES (?, 3)", id);
+        execute("UPDATE %s SET a = null WHERE id = 7001");
+        execute("INSERT INTO %s (id) VALUES (7002)");
+        beforeAndAfterFlush(() -> assertCounts(filters));
+
+        Random random = new Random(7);
+        String[] writes = { "UPDATE %s SET a = 3 WHERE id = ?", "UPDATE %s SET b = null WHERE id = ?", "UPDATE %s SET b = 30 WHERE id = ?", "DELETE FROM %s WHERE id = ?",
+                            "UPDATE %s SET t = t + {2} WHERE id = ?", "UPDATE %s SET t = t - {2, 11} WHERE id = ?", "UPDATE %s SET s = 'n1' WHERE id = ?" };
+        for (int round = 0; round < 3; round++)
+        {
+            for (int i = 0; i < 20; i++)
+                execute(writes[random.nextInt(writes.length)], random.nextInt(3010));
+            beforeAndAfterFlush(() -> assertCounts(filters));
+        }
+        compact();
+        assertCounts(filters);
+    }
+
+    private void assertCounts(Map<String, Predicate<UntypedResultSet.Row>> filters) throws Throwable
+    {
+        for (Map.Entry<String, Predicate<UntypedResultSet.Row>> filter : filters.entrySet())
+        {
+            int expected = 0;
+            for (UntypedResultSet.Row row : execute("SELECT * FROM %s"))
+                expected += filter.getValue().test(row) ? 1 : 0;
+            assertCount(expected, true, filter.getKey());
+        }
+    }
+
+    private static boolean isBetween(UntypedResultSet.Row row, String column, int from, int to)
+    {
+        return row.has(column) && row.getInt(column) >= from && row.getInt(column) <= to;
+    }
+
+    private static boolean hasAny(UntypedResultSet.Row row, Integer... elements)
+    {
+        return row.has("t") && !Collections.disjoint(row.getSet("t", Int32Type.instance), List.of(elements));
     }
 
     /**
