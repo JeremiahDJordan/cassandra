@@ -18,6 +18,7 @@ package org.apache.cassandra.index.sai.disk.json;
 
 import java.io.Closeable;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import javax.annotation.Nullable;
@@ -102,13 +103,7 @@ public final class RowSearch implements Closeable
         {
             RowRuns wanted = RowRuns.of(runs, segment.rowCount());
             matches = SegmentMatches.of(segment, conditions, cursor, wanted, isExact, work);
-            if (matches.get(0).isEmpty())
-                return new RowSearch(segment, tableRows, matches, PostingList.EMPTY, PostingList.EMPTY, runs, isExact, work);
-            preferList(matches);
-            SegmentMatches.expectRows(matches, Math.max(rowsForPage, SegmentMatches.ROWS_FOR_A_PAGE));
-            PostingList list = SegmentMatches.candidates(matches, false);
-            PostingList rows = runs.length == 2 || matches.get(0).isRuns() ? list : wanted.of(list);
-            return new RowSearch(segment, tableRows, matches, rows, list, runs, isExact, work);
+            return open(segment, tableRows, matches, runs, wanted, isExact, rowsForPage, work);
         }
         catch (Throwable t)
         {
@@ -116,6 +111,85 @@ public final class RowSearch implements Closeable
             segment.release(work);
             throw t;
         }
+    }
+
+    private static RowSearch open(SegmentReader segment, TableRows tableRows, List<SegmentMatches> matches, int[] runs, @Nullable RowRuns wanted, boolean isExact,
+                                  long rowsForPage, SearchLimit work) throws IOException
+    {
+        if (matches.get(0).isEmpty())
+            return new RowSearch(segment, tableRows, matches, PostingList.EMPTY, PostingList.EMPTY, runs, isExact, work);
+        preferList(matches);
+        SegmentMatches.expectRows(matches, Math.max(rowsForPage, SegmentMatches.ROWS_FOR_A_PAGE));
+        PostingList list = SegmentMatches.candidates(matches, false);
+        PostingList rows = runs.length == 2 || matches.get(0).isRuns() ? list : wanted.of(list);
+        return new RowSearch(segment, tableRows, matches, rows, list, runs, isExact, work);
+    }
+
+    /**
+     * Counts the rows that match, from the lengths of the lists if one condition is left and all rows are wanted.
+     *
+     * @param conditions as for {@link #open}
+     * @param without rows that aren't counted, ascending
+     */
+    public static long count(SegmentReader segment, TableRows tableRows, List<SegmentCondition> conditions, int[] runs, int[] without, int[] scratch, SearchLimit work)
+    throws IOException
+    {
+        List<SegmentMatches> matches = Collections.emptyList();
+        try (SegmentCursor cursor = segment.cursor())
+        {
+            RowRuns wanted = RowRuns.of(runs, segment.rowCount());
+            matches = SegmentMatches.of(segment, conditions, cursor, wanted, true, work);
+            long known = wanted == null ? countOfLists(segment, matches, without, work) : -1;
+            if (known >= 0)
+            {
+                FileUtils.closeQuietly(matches);
+                segment.release(work);
+                return known;
+            }
+            long count = 0;
+            try (RowSearch search = open(segment, tableRows, matches, runs, wanted, true, SegmentMatches.ROWS_FOR_A_PAGE, work))
+            {
+                for (int size = search.nextMatches(scratch); size > 0; size = search.nextMatches(scratch))
+                    count += size - RowSet.filter(scratch, size, without, without.length, true);
+            }
+            return count;
+        }
+        catch (Throwable t)
+        {
+            FileUtils.closeQuietly(matches);
+            segment.release(work);
+            throw t;
+        }
+    }
+
+    /**
+     * @param without rows that aren't counted, ascending
+     * @return the number of the other rows that match, or -1 if only a look at the rows tells
+     */
+    private static long countOfLists(SegmentReader segment, List<SegmentMatches> matches, int[] without, SearchLimit work) throws IOException
+    {
+        SegmentMatches counted = null;
+        List<SegmentMatches> others = new ArrayList<>();
+        for (SegmentMatches match : matches)
+        {
+            if (matches.size() > 1 && match.leavesOutFewRows())
+                others.add(match);
+            else if (counted != null)
+                return -1;
+            else
+                counted = match;
+        }
+        long count = counted == null ? segment.documents() : counted.exactCount();
+        if (count <= 0)
+            return count;
+        RowSet.Builder leftOut = new RowSet.Builder(segment.rowCount(), work, segment);
+        leftOut.add(without, 0, without.length);
+        for (SegmentMatches match : others)
+            match.addRowsLeftOut(leftOut);
+        int[] rows = leftOut.build().toArray();
+        int size = counted == null || rows.length == 0 ? rows.length : counted.filter(rows, rows.length, rows.length);
+        work.spend(rows.length * SearchSteps.ROW_TESTED);
+        return count - size;
     }
 
     /**
@@ -251,9 +325,8 @@ public final class RowSearch implements Closeable
     public long count(@Nullable BitSet excluded, int[] scratch) throws IOException
     {
         assert isExact && untested == -1 && tested == 0;
-        if (excluded == null && runs.length == 2 && first == 0 && end == segment.rowCount() &&
-            matches.size() == 1 && matches.get(0).isList())
-            return matches.get(0).count();
+        if (excluded == null && runs.length == 2 && first == 0 && end == segment.rowCount() && matches.size() == 1 && matches.get(0).exactCount() >= 0)
+            return matches.get(0).exactCount();
 
         long count = 0;
         for (int hits = nextMatches(scratch); hits > 0; hits = nextMatches(scratch))
