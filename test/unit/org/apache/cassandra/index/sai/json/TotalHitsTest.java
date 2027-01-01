@@ -29,6 +29,7 @@ import java.util.function.Consumer;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
+import java.util.stream.Stream;
 import javax.management.ObjectName;
 
 import org.junit.AfterClass;
@@ -87,6 +88,17 @@ public class TotalHitsTest extends JsonIndexTester
         SEARCHES.put("\"query\": {\"match_bool_prefix\": {\"title\": {\"query\": \"sho\"}}}", TotalHitsTest::hasPrefix);
         SEARCHES.put("\"query\": {\"bool\": {\"must\": {\"match\": {\"title\": \"shoe\"}}, \"filter\": {\"range\": {\"price\": {\"lt\": 5}}}}}",
                      row -> hasWord(row, "shoe") && row.has("price") && row.getInt("price") < 5);
+        // words that are in the order and in the filter, where they mean the same or not
+        SEARCHES.put(both("{\"match\": {\"title\": \"red shoe\"}}", "{\"bool\": {\"should\": [{\"match\": {\"title\": \"shoe\"}}, {\"match\": {\"title\": \"red\"}}]}}"),
+                     row -> hasWord(row, "shoe") || hasWord(row, "red"));
+        SEARCHES.put(both("{\"match\": {\"title\": \"red shoe\"}}", "{\"match\": {\"title\": \"shoe\"}}"), row -> hasWord(row, "shoe"));
+        SEARCHES.put(both("{\"match\": {\"title\": \"red shoe\"}}", "{\"match\": {\"title\": {\"query\": \"red shoe\", \"operator\": \"and\"}}}"),
+                     row -> hasWord(row, "shoe") && hasWord(row, "red"));
+        SEARCHES.put(both("{\"match_bool_prefix\": {\"title\": {\"query\": \"sho\", \"max_expansions\": 2}}}", "{\"match_bool_prefix\": {\"title\": {\"query\": \"sho\"}}}"),
+                     TotalHitsTest::hasPrefix);
+        SEARCHES.put(both(near(2), near(2)), row -> isNear(row, 2));
+        SEARCHES.put(both(near(2), near(1)), row -> isNear(row, 1));
+        SEARCHES.put(both(near(1), near(2)), row -> isNear(row, 1));
         SEARCHES.put("\"query\": {\"match\": {\"title\": \"green\"}}", row -> false);
         SEARCHES.put("\"query\": {\"match_none\": {}}", row -> false);
     }
@@ -143,6 +155,21 @@ public class TotalHitsTest extends JsonIndexTester
     private static boolean hasWord(UntypedResultSet.Row row, String word)
     {
         return row.has("title") && List.of(row.getString("title").split(" ")).contains(word);
+    }
+
+    private static String both(String order, String filter)
+    {
+        return "\"query\": {\"bool\": {\"must\": " + order + ", \"filter\": " + filter + "}}";
+    }
+
+    private static String near(int edits)
+    {
+        return "{\"match\": {\"title\": {\"query\": \"shoe\", \"fuzziness\": " + edits + ", \"prefix_length\": 0}}}";
+    }
+
+    private static boolean isNear(UntypedResultSet.Row row, int edits)
+    {
+        return Stream.of("shoe", "shoes", "shop", "show").anyMatch(word -> hasWord(row, word)) || edits == 2 && hasWord(row, "short");
     }
 
     private static boolean hasPrefix(UntypedResultSet.Row row)
