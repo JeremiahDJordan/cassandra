@@ -32,7 +32,6 @@ import org.junit.runners.Parameterized;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.cql3.restrictions.StatementRestrictions;
-import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.exceptions.SyntaxException;
 import org.apache.cassandra.index.sai.SAITester;
@@ -40,7 +39,6 @@ import org.apache.cassandra.index.sai.SAIUtil;
 import org.apache.cassandra.index.sai.disk.format.Version;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
-import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_ENABLE_DEEP_PAGING;
 import static org.junit.Assert.assertEquals;
 
 /**
@@ -50,8 +48,6 @@ import static org.junit.Assert.assertEquals;
 public class PatternOperatorsParityTest extends SAITester.Versioned
 {
     private StorageCompatibilityMode savedMode;
-    private final WithProperties properties = new WithProperties();
-
     @Parameterized.Parameters(name = "{0}")
     public static Collection<Object[]> data()
     {
@@ -68,7 +64,6 @@ public class PatternOperatorsParityTest extends SAITester.Versioned
     @After
     public void tearDownMode()
     {
-        properties.close();
         SAIUtil.resetCurrentVersion();
         DatabaseDescriptor.setStorageCompatibilityMode(savedMode);
     }
@@ -275,7 +270,6 @@ public class PatternOperatorsParityTest extends SAITester.Versioned
     public void testCompositionOrderingFacetsPagingAndCollections() throws Throwable
     {
         requireNetwork();
-        properties.set(SAI_ENABLE_DEEP_PAGING, true);
         createMatrixTable();
 
         beforeAndAfterFlush(() -> {

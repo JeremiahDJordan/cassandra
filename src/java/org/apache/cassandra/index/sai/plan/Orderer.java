@@ -59,7 +59,6 @@ import org.apache.cassandra.index.sai.utils.PrimaryKeyWithSortKey;
 import org.apache.cassandra.index.sai.utils.TypeUtil;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.IndexMetadata;
-import org.apache.cassandra.service.pager.SortedPagingState;
 import org.apache.cassandra.service.reads.sorted.SortedPlace;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.bytecomparable.ByteComparable;
@@ -443,15 +442,8 @@ public class Orderer
                                                  .orElseThrow(() -> new IllegalStateException("No index found for order by clause"));
 
         IndexContext context = index.getIndexContext();
-        ByteBuffer cursor = filter.orderingCursor;
-        SortedPagingState state = cursor == null || !cursor.hasRemaining()
-                                  ? null
-                                  : SortedPagingState.decode(cursor, context.columnFamilyStore().metadata(), orderExpression);
         return new Orderer(context, orderExpression.operator(), orderExpression.getIndexValue(), filter.annOptions(), filter.bm25Options,
-                           cursor != null,
-                           state == null ? null : context.keyFactory().create(state.partition, state.clustering),
-                           state == null ? null : context.sortKey(state.value),
-                           orderExpression.tieBreakers());
+                           false, null, null, orderExpression.tieBreakers());
     }
 
     /**

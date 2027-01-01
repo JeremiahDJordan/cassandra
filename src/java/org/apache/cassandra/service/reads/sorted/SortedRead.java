@@ -180,6 +180,8 @@ public final class SortedRead
         private SortedPlace passed;
         private boolean isComplete;
         private boolean isAsked;
+        /** How many hits the last request wanted. */
+        private int asked;
 
         private NodeList(InetAddressAndPort node)
         {
@@ -262,6 +264,31 @@ public final class SortedRead
         }
     }
 
+    /** Counts rows in their order, of each partition only as many as the query wants. */
+    private final class PageRows
+    {
+        private final Map<DecoratedKey, Integer> ofPartitions = new HashMap<>();
+        private int count;
+
+        private boolean hasRoom(RowKey key)
+        {
+            return perPartitionLimit >= limit || ofPartitions.getOrDefault(key.partitionKey, 0) < perPartitionLimit;
+        }
+
+        /**
+         * @return {@code false} if the partition has enough rows before this one
+         */
+        private boolean add(RowKey key)
+        {
+            if (!hasRoom(key))
+                return false;
+            if (perPartitionLimit < limit)
+                ofPartitions.merge(key.partitionKey, 1, Integer::sum);
+            count++;
+            return true;
+        }
+    }
+
     private final class HitsRequest extends SortedReadRequests.Request
     {
         private final NodeList list;
@@ -294,6 +321,8 @@ public final class SortedRead
     @Nullable
     private final SortedPlace start;
     private final int limit;
+    /** Of {@code PER PARTITION LIMIT}. */
+    private final int perPartitionLimit;
     private final ConsistencyLevel consistency;
     private final Dispatcher.RequestTime requestTime;
     private final QueryInfoTracker.ReadTracker readTracker;
@@ -331,6 +360,7 @@ public final class SortedRead
         this.plan = plan;
         this.start = start;
         this.limit = limit;
+        this.perPartitionLimit = query.limits().perPartitionCount();
         this.consistency = consistency;
         this.requestTime = requestTime;
         this.readTracker = readTracker;
@@ -346,6 +376,11 @@ public final class SortedRead
      */
     public void read(BiConsumer<SortedPlace, FilteredPartition> add)
     {
+        if (readTracker != QueryInfoTracker.ReadTracker.NOOP)
+        {
+            for (TokenRange range : ranges)
+                readTracker.onReplicaPlan(replicaPlan(range));
+        }
         try
         {
             while (true)
@@ -368,13 +403,37 @@ public final class SortedRead
             Tracing.trace("The replicas have read {} rows that they left out", rowsLeftOut);
         }
 
-        int left = limit;
+        PageRows page = new PageRows();
         for (Map.Entry<SortedPlace, Result> result : results.entrySet())
         {
-            if (left-- == 0)
+            if (page.count == limit)
                 break;
-            add.accept(result.getKey(), result.getValue().row);
+            if (page.add(result.getKey().key))
+                add.accept(result.getKey(), result.getValue().row);
         }
+    }
+
+    /**
+     * @return the plan with the replicas that have given the hits, for the next read of the same page
+     */
+    SortedReadPlan plan()
+    {
+        boolean isChanged = false;
+        List<SortedReadPlan.Range> used = new ArrayList<>(ranges.size());
+        for (TokenRange range : ranges)
+        {
+            SortedReadPlan.Replicas planned = range.plan.replicas;
+            if (range.contacts.equals(planned.candidates.subList(0, planned.contacts)))
+            {
+                used.add(range.plan);
+                continue;
+            }
+            isChanged = true;
+            Set<Replica> candidates = new LinkedHashSet<>(range.contacts);
+            candidates.addAll(planned.candidates);
+            used.add(new SortedReadPlan.Range(range.bounds(), new SortedReadPlan.Replicas(new ArrayList<>(candidates), planned.contacts)));
+        }
+        return isChanged ? new SortedReadPlan(plan.keyspace, plan.replicationStrategy, plan.ringVersion, used, plan.candidates) : plan;
     }
 
     /**
@@ -466,8 +525,10 @@ public final class SortedRead
 
         List<Candidate> certain = new ArrayList<>();
         Map<InetAddressAndPort, List<Candidate>> reads = new LinkedHashMap<>();
-        // of the results, and of the candidates, as each of them can be a row of the page
-        int rowsBefore = 0;
+        PageRows decided = new PageRows();
+        // with the candidates, as each of them can be a row of the page
+        PageRows possible = new PageRows();
+        List<Candidate> unwanted = new ArrayList<>();
         TokenRange tooDifferent = null;
         Iterator<SortedPlace> resultPlaces = results.keySet().iterator();
         SortedPlace result = resultPlaces.hasNext() ? resultPlaces.next() : null;
@@ -475,13 +536,19 @@ public final class SortedRead
         {
             while (result != null && PLACES.compare(result, candidate.place) < 0)
             {
-                rowsBefore++;
+                decided.add(result.key);
+                possible.add(result.key);
                 result = resultPlaces.hasNext() ? resultPlaces.next() : null;
             }
-            if (rowsBefore >= limit || passed != null && PLACES.compare(candidate.place, passed) > 0)
+            if (possible.count >= limit || passed != null && PLACES.compare(candidate.place, passed) > 0)
                 break;
-            rowsBefore++;
-            if (candidate.isRead)
+            if (!candidate.isRead && !decided.hasRoom(candidate.key))
+            {
+                unwanted.add(candidate);
+                continue;
+            }
+            // one that isn't possible now can be once those before it are decided on
+            if (!possible.add(candidate.key) || candidate.isRead)
                 continue;
 
             if (candidate.isMissing())
@@ -510,12 +577,14 @@ public final class SortedRead
                 certain.add(candidate);
             }
         }
+        for (Candidate candidate : unwanted)
+            put(candidate, null, null);
         for (Candidate candidate : certain)
             put(candidate, candidate.hits[0].place, liveRow(candidate, candidate.hits[0].row, readTracker));
         requestRows(reads);
         if (tooDifferent != null)
             replaceMostBehind(tooDifferent);
-        return !certain.isEmpty();
+        return !certain.isEmpty() || !unwanted.isEmpty();
     }
 
     /**
@@ -542,10 +611,14 @@ public final class SortedRead
     {
         if (results.size() < limit)
             return null;
-        Iterator<SortedPlace> places = results.keySet().iterator();
-        for (int i = 1; i < limit; i++)
-            places.next();
-        return places.next();
+        PageRows page = new PageRows();
+        for (SortedPlace place : results.keySet())
+        {
+            page.add(place.key);
+            if (page.count == limit)
+                return place;
+        }
+        return null;
     }
 
     /**
@@ -600,7 +673,12 @@ public final class SortedRead
 
     private int rowsUntil(SortedPlace place)
     {
-        return results.headMap(place, true).size() + candidates.headMap(place, true).size();
+        PageRows page = new PageRows();
+        for (SortedPlace result : results.headMap(place, true).keySet())
+            page.add(result.key);
+        for (SortedPlace candidate : candidates.headMap(place, true).keySet())
+            page.add(candidate.key);
+        return page.count;
     }
 
     private static boolean sendsRows(NodeList list)
@@ -618,7 +696,6 @@ public final class SortedRead
         // a list that ended too early is asked for all that can be missing after it
         long share = list.passed == null ? ((long) SHARE_FACTOR * limit * list.ranges.size() + ranges.size() - 1) / ranges.size()
                                          : limit - rowsUntil(list.passed);
-        int hits = (int) Math.min(limit, Math.max(MIN_SHARE, share));
         SortedPlace after = list.passed == null ? start : list.passed;
 
         boolean needsDigests = false;
@@ -630,6 +707,13 @@ public final class SortedRead
             withRows.set(i, range.lists.get(0) == list);
         }
         int digestVersion = needsDigests ? this.digestVersion : 0;
+
+        int hits = (int) Math.min(limit, Math.max(MIN_SHARE, share));
+        // Most of them can be in partitions that have enough rows, so each request wants more than the one before. Without
+        // digests, a replica leaves out such rows by itself within an answer.
+        if (perPartitionLimit < limit && (needsDigests || list.asked > 0))
+            hits = (int) Math.min(query.limits().count(), Math.max(Math.max(MIN_SHARE, share), 2L * list.asked));
+        list.asked = hits;
 
         if (areNamed)
         {

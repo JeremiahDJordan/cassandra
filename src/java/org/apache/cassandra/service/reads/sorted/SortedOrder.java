@@ -18,6 +18,7 @@ package org.apache.cassandra.service.reads.sorted;
 import javax.annotation.Nullable;
 
 import org.apache.cassandra.db.rows.Row;
+import org.apache.cassandra.schema.IndexMetadata;
 
 /**
  * The order of a sorted read, by which each replica and the coordinator give a row the same place.
@@ -29,4 +30,14 @@ public interface SortedOrder
      */
     @Nullable
     SortedPlace place(RowKey key, Row row, long nowInSec);
+
+    /**
+     * @throws RuntimeException if no row can have this place
+     */
+    void validate(SortedPlace place);
+
+    /**
+     * @return the index by which the rows are ordered
+     */
+    IndexMetadata index();
 }

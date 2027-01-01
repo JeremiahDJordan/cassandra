@@ -17,8 +17,10 @@
 package org.apache.cassandra.index.sai.cql;
 
 import java.util.Collections;
+import java.util.List;
 import java.util.UUID;
 
+import com.google.common.collect.ContiguousSet;
 import org.junit.After;
 import org.junit.AfterClass;
 import org.junit.Before;
@@ -26,6 +28,7 @@ import org.junit.BeforeClass;
 import org.junit.Test;
 
 import com.datastax.driver.core.ResultSet;
+import com.datastax.driver.core.Row;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.PageSize;
 import org.apache.cassandra.cql3.QueryOptions;
@@ -33,7 +36,6 @@ import org.apache.cassandra.cql3.statements.SelectStatement;
 import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.db.ReadQuery;
 import org.apache.cassandra.db.guardrails.Guardrails;
-import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.locator.InetAddressAndPort;
@@ -44,7 +46,6 @@ import org.apache.cassandra.transport.ProtocolVersion;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
-import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_ENABLE_DEEP_PAGING;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -59,8 +60,6 @@ public class OrderByDeepPagingRequirementsTest extends SAITester
     private static final String QUERY = "SELECT ck FROM %s ORDER BY price";
 
     private static StorageCompatibilityMode savedMode;
-
-    private final WithProperties properties = new WithProperties();
 
     @BeforeClass
     public static void requireUsers()
@@ -78,7 +77,6 @@ public class OrderByDeepPagingRequirementsTest extends SAITester
     @Before
     public void createRows() throws Throwable
     {
-        properties.set(SAI_ENABLE_DEEP_PAGING, true);
 
         useSuperUser();
         executeNet(String.format("CREATE USER IF NOT EXISTS %s WITH PASSWORD '%s'", USER, PASSWORD));
@@ -94,7 +92,6 @@ public class OrderByDeepPagingRequirementsTest extends SAITester
     {
         useSuperUser();
         executeNet("DROP USER IF EXISTS " + USER);
-        properties.close();
     }
 
     @AfterClass
@@ -124,7 +121,7 @@ public class OrderByDeepPagingRequirementsTest extends SAITester
     {
         assertPaged(ProtocolVersion.V4);
         assertPaged(ProtocolVersion.V5);
-        assertNotPaged(ProtocolVersion.V3, "Sorted paging requires native protocol v4 or later");
+        assertPaged(ProtocolVersion.V3);
     }
 
     @Test
@@ -161,7 +158,29 @@ public class OrderByDeepPagingRequirementsTest extends SAITester
         Guardrails.instance.setPageWeightThreshold(null, "1MiB");
         try
         {
-            assertNotPaged(getDefaultVersion(), "requires a LIMIT");
+            assertPaged(getDefaultVersion());
+        }
+        finally
+        {
+            Guardrails.instance.setPageWeightThreshold(null, null);
+        }
+    }
+
+    @Test
+    public void testPageWeightGuardrailWithPerPartitionLimit() throws Throwable
+    {
+        createTable("CREATE TABLE %s (pk int, ck int, price int, PRIMARY KEY (pk, ck))");
+        createIndex("CREATE INDEX ON %s(price) USING 'sai'");
+        // the rows of a partition are 60 places apart
+        for (int i = 0; i < 360; i++)
+            execute("INSERT INTO %s (pk, ck, price) VALUES (?, ?, ?)", i % 60, i, i);
+
+        useUser(USER, PASSWORD);
+        Guardrails.instance.setPageWeightThreshold(null, "1MiB");
+        try
+        {
+            List<Row> rows = executeNet("SELECT ck FROM %s ORDER BY price PER PARTITION LIMIT 2 LIMIT 300").all();
+            assertThat(rows).extracting(row -> row.getInt("ck")).containsExactlyElementsOf(ContiguousSet.closedOpen(0, 120));
         }
         finally
         {
@@ -186,10 +205,10 @@ public class OrderByDeepPagingRequirementsTest extends SAITester
             assertThatThrownBy(() -> getQuery(QUERY + " LIMIT 1001", ConsistencyLevel.ONE))
             .isInstanceOf(InvalidRequestException.class)
             .hasMessageContaining("Sorted paging requires all participating nodes to support DS 23");
-            assertThat(getQuery(QUERY + " LIMIT 1001", ConsistencyLevel.NODE_LOCAL).limits().count()).isEqualTo(7);
+            assertThat(getQuery(QUERY + " LIMIT 1001", ConsistencyLevel.NODE_LOCAL).limits().count()).isEqualTo(1001);
 
             MessagingService.instance().versions.set(peer, MessagingService.VERSION_DS_23);
-            assertThat(getQuery(QUERY + " LIMIT 1001", ConsistencyLevel.ONE).limits().count()).isEqualTo(7);
+            assertThat(getQuery(QUERY + " LIMIT 1001", ConsistencyLevel.ONE).limits().count()).isEqualTo(1001);
         }
         finally
         {

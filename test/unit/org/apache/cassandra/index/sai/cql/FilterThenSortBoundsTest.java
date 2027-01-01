@@ -95,7 +95,6 @@ public class FilterThenSortBoundsTest extends SAITester
         CassandraRelevantProperties.SAI_MAX_FILTER_THEN_SORT_KEYS.reset();
         CassandraRelevantProperties.SAI_QUERY_PLAN_METRICS_ENABLED.reset();
         CassandraRelevantProperties.SAI_SORT_THEN_FILTER_FALLBACK.reset();
-        CassandraRelevantProperties.SAI_ENABLE_DEEP_PAGING.reset();
         SAIUtil.resetCurrentVersion();
     }
 
@@ -762,7 +761,6 @@ public class FilterThenSortBoundsTest extends SAITester
         assertSwitch(false, perPartitionQuery, expectedPerPartition);
 
         // Paged ORDER BY stays sort-then-filter on page 1 and falls back on page 2 past the cursor
-        CassandraRelevantProperties.SAI_ENABLE_DEEP_PAGING.setBoolean(true);
         TableQueryMetrics.PerTable.QueryPlanMetrics planMetrics = perTableMetrics().queryPlanMetrics;
         long filterThenSortBefore = planMetrics.filterThenSortQueriesCompleted.getCount();
         long sortThenFilterBefore = planMetrics.sortThenFilterQueriesCompleted.getCount();
