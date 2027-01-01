@@ -46,6 +46,7 @@ import org.apache.cassandra.index.json.RowDocument;
 import org.apache.cassandra.index.json.SortedEntries;
 import org.apache.cassandra.index.json.UnorderedSearch;
 import org.apache.cassandra.index.json.query.Filter;
+import org.apache.cassandra.index.json.query.SortOrder;
 import org.apache.cassandra.index.json.search.PageLimit;
 import org.apache.cassandra.index.json.text.SearchLimit;
 import org.apache.cassandra.index.json.text.SearchSteps;
@@ -87,8 +88,9 @@ abstract class BatchedEntries implements SortedEntries
     @Nullable
     Queue<Found> notWhole;
     boolean isOver;
-    /** Whether only all rows tell how many match. */
-    private boolean isCountRefused;
+    /** The number of all that match, as {@link JsonMatches} takes it. */
+    @Nullable
+    private OptionalLong count;
 
     /**
      * An entry with the document that it is of.
@@ -472,7 +474,7 @@ abstract class BatchedEntries implements SortedEntries
     @Override
     public UnorderedSearch matches(PartitionRangeReadCommand query, ReadExecutionController controller, PageLimit work)
     {
-        return new JsonMatches(group, query, expressionOfAll(query), ranges, null, view, false, !isCountRefused, controller, work);
+        return new JsonMatches(group, query, expressionOfAll(query), ranges, null, view, false, count, controller, work);
     }
 
     private JsonExpression expressionOfAll(PartitionRangeReadCommand query)
@@ -488,10 +490,21 @@ abstract class BatchedEntries implements SortedEntries
         MarkedMatches marked = isOver ? null : MarkedMatches.countFirst(group, query, expressionOfAll(query), ranges, ofCount, view, filter, work);
         if (marked == null)
             return OptionalLong.empty();
-        isCountRefused = marked.count().isEmpty();
+        count = marked.count();
         if (marked.condition() != null)
-            conditions.replaceAll(marked.condition());
-        return marked.count();
+        {
+            List<SegmentCondition> ofPage = new ArrayList<>();
+            ofPage.add(marked.condition());
+            // a walk in order goes only over a range of the sort
+            SortOrder sort = expression.query().sort();
+            for (SegmentCondition condition : filter.conditions)
+            {
+                if (sort.isByPath() && condition.narrowsWalk(sort.path()))
+                    ofPage.add(condition);
+            }
+            conditions.replaceAll(ofPage);
+        }
+        return count;
     }
 
     @Override

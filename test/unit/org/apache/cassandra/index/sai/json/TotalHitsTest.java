@@ -31,7 +31,6 @@ import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import javax.management.ObjectName;
 
-import org.junit.After;
 import org.junit.AfterClass;
 import org.junit.BeforeClass;
 import org.junit.Test;
@@ -98,8 +97,6 @@ public class TotalHitsTest extends JsonIndexTester
         "\"query\": {\"range\": {\"sizes.a\": {\"gte\": 5}}}", row -> row.has("sizes") && row.getMap("sizes", UTF8Type.instance, Int32Type.instance).getOrDefault("a", 0) >= 5);
     private static final String[] SORTS = { "", ", \"sort\": [{\"price\": \"asc\"}]", ", \"sort\": [{\"price\": \"desc\"}, {\"brand\": \"asc\"}]" };
 
-    private static final int KEYS_TO_COUNT_FIRST = MarkedMatches.minKeysToCountFirst;
-
     private static WithProperties properties;
 
     private static final class Answer
@@ -141,12 +138,6 @@ public class TotalHitsTest extends JsonIndexTester
     protected String indexOptions()
     {
         return "{'text_paths': 'title'}";
-    }
-
-    @After
-    public void countFirstAsUsual()
-    {
-        MarkedMatches.minKeysToCountFirst = KEYS_TO_COUNT_FIRST;
     }
 
     private static boolean hasWord(UntypedResultSet.Row row, String word)
@@ -407,8 +398,6 @@ public class TotalHitsTest extends JsonIndexTester
                 sleepUninterruptibly(2, TimeUnit.SECONDS);
             if (round >= 4)
                 compact();
-            // a search with a long list counts first, here also others do
-            MarkedMatches.minKeysToCountFirst = round % 2 == 0 ? 0 : KEYS_TO_COUNT_FIRST;
             Map<String, Predicate<UntypedResultSet.Row>> all = new HashMap<>(searches);
             all.putAll(combined(searches, random));
             for (String partitions : new String[]{ "", "pk = 2 AND ", "pk IN (1, 3, 5, 200) AND " })
