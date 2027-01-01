@@ -27,7 +27,6 @@ import javax.annotation.Nullable;
 import com.google.common.collect.Iterables;
 
 import org.agrona.collections.IntArrayList;
-import org.apache.lucene.util.FixedBitSet;
 
 import org.apache.cassandra.index.json.search.FilterTooLargeException;
 import org.apache.cassandra.index.json.text.SearchLimit;
@@ -918,7 +917,7 @@ final class SegmentMatches implements Closeable
                 for (int row = condition.rows.firstFrom(from); row < end; row = condition.rows.firstFrom(row))
                 {
                     int next = Math.min(end, condition.rows.endOfRun(row));
-                    new FixedBitSet(marksOfOthers, words * Long.SIZE).set(row - from, next - from);
+                    MatchingRows.markAll(marksOfOthers, row - from, next - from);
                     row = next;
                 }
                 for (int i = 0; i < words; i++)
@@ -979,7 +978,7 @@ final class SegmentMatches implements Closeable
     {
         if (segment.documents() == segment.rowCount())
         {
-            new FixedBitSet(marks, MatchingRows.words(from, end) * Long.SIZE).set(0, end - from);
+            MatchingRows.markAll(marks, 0, end - from);
             return;
         }
         if (marked == null)
