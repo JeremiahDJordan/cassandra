@@ -163,19 +163,24 @@ final class JsonIndexView implements Closeable
         segments.add(new Segment(entry.segment, entry.replacers, sstable, ranges));
     }
 
+    /**
+     * To be called for the newest memtable first. What an older one has is taken later, so a row that is written to both during a switch isn't in the newer one alone.
+     */
     void add(Memtable memtable, MemtableDocuments documents, Mode mode)
     {
         this.documents.put(memtable, documents);
         int shardCount = documents.shards.length;
         int partCount = documents.texts.length;
         SearchedTexts[] parts = new SearchedTexts[partCount];
+        List<Shard> shards = new ArrayList<>(shardCount);
+        List<MemorySearch.Shard> searchedShards = new ArrayList<>(shardCount);
         for (int i = 0; i < partCount; i++)
         {
             int first = mode == Mode.TEXTS_ONLY ? 0 : MemtableTexts.firstShard(i, shardCount, partCount);
             int count = mode == Mode.TEXTS_ONLY ? 0 : MemtableTexts.firstShard(i + 1, shardCount, partCount) - first;
             parts[i] = new SearchedTexts(documents.texts[i], first, count);
-            texts.add(parts[i]);
         }
+        texts.addAll(0, Arrays.asList(parts));
         for (int i = 0; i < shardCount; i++)
         {
             MemtableDocuments.Shard documentsOfShard = documents.shards[i];
@@ -199,6 +204,8 @@ final class JsonIndexView implements Closeable
                 size--;
             shard.notWhole = Arrays.copyOf(notWhole, size);
         }
+        this.shards.addAll(0, shards);
+        this.searchedShards.addAll(0, searchedShards);
     }
 
     /**
@@ -229,8 +236,7 @@ final class JsonIndexView implements Closeable
     }
 
     /**
-     * Use {@link JsonIndexGroup#viewForComparison} to wait out a memtable switch.
-     * Returns null when it is unsafe to leave out rows without a read.
+     * @return null when it is unsafe to leave out rows without a read
      */
     @Nullable
     ComparedRows compare(SearchLimit work) throws IOException
@@ -341,23 +347,6 @@ final class JsonIndexView implements Closeable
     boolean canShareWithOthers()
     {
         return canShareWithOthers;
-    }
-
-    /** During a switch the old memtable can still have writes in flight. */
-    boolean canCompareMemtables()
-    {
-        if (documents.size() <= 1)
-            return true;
-        List<Memtable> live = group.cfs.getTracker().getView().liveMemtables;
-        Memtable newest = shards.get(shards.size() - 1).memtable;
-        for (Shard shard : shards)
-        {
-            if (shard.memtable == newest)
-                break;
-            if (live.contains(shard.memtable) || shard.end != shard.documents.rowCount())
-                return false;
-        }
-        return true;
     }
 
     private void takeReplaced()
@@ -1483,6 +1472,8 @@ final class JsonIndexView implements Closeable
         int end;
         private final List<DeadRows> replaced = new ArrayList<>();
         int[] notWhole = new int[0];
+        /** With the shards of memtables that still got writes. Another search can have more of their rows. */
+        private final Map<MemtableDocuments.Shard, VersionPairs.InMemory> ownComparisons = new IdentityHashMap<>();
 
         @Override
         public long hash(int row)
@@ -1548,8 +1539,20 @@ final class JsonIndexView implements Closeable
             return documents.oldestTimestamp(row);
         }
 
+        /**
+         * During a switch the old memtable can still have writes in flight.
+         *
+         * @return whether no more rows come to the shard after those of this view
+         */
+        boolean isFinal()
+        {
+            return !group.cfs.getTracker().getView().liveMemtables.contains(memtable) && end == documents.rowCount();
+        }
+
         VersionPairs.InMemory comparison(Source other, Object key)
         {
+            if (other != this && other instanceof Shard && !((Shard) other).isFinal())
+                return ownComparisons.computeIfAbsent(((Shard) other).documents, k -> new VersionPairs.InMemory(null));
             VersionPairs.InMemory pair = documents.comparisons.get(key);
             // A segment that was built again has the same key, so ask after the pair is there.
             if (pair != null && !(other instanceof Segment && ((Segment) other).segment.isRemoved))

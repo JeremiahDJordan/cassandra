@@ -307,8 +307,6 @@ final class ComparedRows
         {
             SearchLimit work = budget.work;
             work.spend(0);
-            if (!view.canCompareMemtables())
-                return null;
             List<Segment> segments = view.segments();
             OnDisk disk = snapshot.compared;
             if (disk == null)
@@ -326,13 +324,11 @@ final class ComparedRows
         /**
          * For merged documents, whose segments {@link SharedRows} has compared.
          *
-         * @return what the memtables of the view share with each other and with the segments, {@code null} if a write has to come to its end first
+         * @return what the memtables of the view share with each other and with the segments, {@code null} if a row couldn't be added to the index
          */
         @Nullable
         ComparedRows compareMemtables(JsonIndexView view, boolean isOfSearch, SearchLimit work) throws IOException
         {
-            if (!view.canCompareMemtables())
-                return null;
             ComparedRows result = new ComparedRows(view);
             return result.compare(OnDisk.EMPTY, rule, new VersionPairs.Budget(work, Long.MAX_VALUE), isOfSearch ? comparingMemtables : null) ? result : null;
         }
@@ -472,6 +468,9 @@ final class ComparedRows
             for (int j = 0; j < earlier; j++)
             {
                 Shard old = shards.get(j);
+                // what isn't kept is only for a search, and for the shards that it looks at
+                if (!old.isFinal() && (comparingMemtables == null || !view.canHaveRowsIn(shard.documents.bounds)))
+                    continue;
                 if (old.end != 0 && shard.overlaps(old) && !compare(shard, old, old.documents, rule, budget, divisions))
                     return false;
             }

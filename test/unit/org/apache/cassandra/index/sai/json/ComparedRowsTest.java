@@ -27,7 +27,6 @@ import java.util.Map;
 import java.util.Random;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -45,6 +44,7 @@ import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.DataRange;
 import org.apache.cassandra.db.marshal.UTF8Type;
 import org.apache.cassandra.index.json.JsonSAITester;
+import org.apache.cassandra.index.json.MemtableSwitch;
 import org.apache.cassandra.index.json.text.SearchLimit;
 import org.apache.cassandra.index.sai.disk.json.KeyedRows;
 import org.apache.cassandra.index.sai.disk.json.SegmentWriter;
@@ -281,49 +281,46 @@ public class ComparedRowsTest extends JsonSAITester
         assertThat(documents()).isEqualTo(Map.of("a", -1L, "b", 20L));
     }
 
+    /**
+     * The old memtable still gets writes that are older or newer than those in the new one.
+     */
     @Test
-    public void testSearchDuringAMemtableSwitch() throws Throwable
+    public void testSearchDuringAMemtableSwitch() throws Exception
     {
         createDocuments();
-        write("a", 10, 1);
-        ColumnFamilyStore table = getCurrentColumnFamilyStore();
-        JsonIndexGroup group = (JsonIndexGroup) table.indexManager.listIndexGroups().iterator().next();
-        DataRange range = DataRange.allData(table.getPartitioner());
-        Injections.Hold hold = Injections.newHold("last_write_to_old_memtable")
-                                         .add(InvokePointBuilder.newInvokePoint().onClass(MemtableDocuments.Shard.class).onMethod("markReplaced"))
-                                         .build();
-        Injections.inject(hold);
-        CompletableFuture<?> writer = CompletableFuture.runAsync(() -> write("a", 20, 2));
-        hold.awaitHeld();
-        Future<?> flush = table.switchMemtable(ColumnFamilyStore.FlushReason.USER_FORCED);
-        CompletableFuture<Map<String, Long>> waiting;
-        try
+        for (String id : List.of("a", "b", "c", "d"))
+            write(id, 10, 1);
+        Map<String, Long> end;
+        try (MemtableSwitch memtables = new MemtableSwitch(getCurrentColumnFamilyStore()))
         {
-            write("a", 15, 3);
-            CountDownLatch started = new CountDownLatch(1);
-            waiting = CompletableFuture.supplyAsync(() -> {
-                try (JsonIndexView view = group.viewForComparison(List.of(range.keyRange()), true, cost -> started.countDown()))
+            write("a", 15, 2);
+            execute("DELETE FROM %s USING TIMESTAMP 15 WHERE id = 'b'");
+            execute("DELETE FROM %s USING TIMESTAMP 15 WHERE id = 'e'");
+            write("f", 15, 2);
+            write("h", 15, 2);
+            try (JsonIndexView earlier = view())
+            {
+                for (String late : List.of("'a', 20", "'b', 12", "'c', 20", "'e', 12", "'f', 20", "'g', 12", "'h', 12"))
                 {
-                    return documents(view, UNLIMITED);
+                    String[] idAndTime = late.split(", ");
+                    memtables.writeToOld(formatQuery("INSERT INTO %s (id, doc) VALUES (" + idAndTime[0] + ", '{\"title\": \"one\", \"n\": 3}') USING TIMESTAMP " + idAndTime[1]));
                 }
-                catch (IOException e)
-                {
-                    throw new UncheckedIOException(e);
-                }
-            });
-            assertThat(started.await(30, TimeUnit.SECONDS)).isTrue();
-            assertThatThrownBy(() -> group.viewForComparison(List.of(range.keyRange()), true, cost -> { throw new IllegalStateException("deadline"); }))
-            .hasMessage("deadline");
-            assertThat(group.viewForComparison(List.of(range.keyRange()), true, UNLIMITED, 0)).isNull();
-            assertThat(waiting.isDone()).isFalse();
+                write("d", 25, 4);
+                assertThat(documents(earlier, UNLIMITED)).isEqualTo(Map.of("a", 15L, "c", 10L, "d", 10L, "f", 15L, "h", 15L));
+            }
+            end = Map.of("a", 20L, "c", 20L, "d", 25L, "f", 20L, "g", 12L, "h", 15L);
+            assertThat(documents()).isEqualTo(end);
+            // another memtable, while both before it wait for the write
+            try (MemtableSwitch next = new MemtableSwitch(getCurrentColumnFamilyStore(), 3))
+            {
+                write("c", 30, 5);
+                next.writeToOld(formatQuery("DELETE FROM %s USING TIMESTAMP 30 WHERE id = 'd'"));
+                end = Map.of("a", 20L, "c", 30L, "f", 20L, "g", 12L, "h", 15L);
+                assertThat(documents()).isEqualTo(end);
+                memtables.releaseWrite();
+            }
         }
-        finally
-        {
-            hold.release();
-            writer.get(1, TimeUnit.MINUTES);
-            flush.get(1, TimeUnit.MINUTES);
-        }
-        assertThat(waiting.get(1, TimeUnit.MINUTES)).isEqualTo(Map.of("a", 20L));
+        assertThat(documents()).isEqualTo(end);
     }
 
     @Test

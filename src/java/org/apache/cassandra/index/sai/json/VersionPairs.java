@@ -396,7 +396,7 @@ final class VersionPairs
         }
     }
 
-    /** A shard against itself, a frozen shard or an sstable. Only ties need a list. */
+    /** A shard against itself, an sstable, or a shard of an older memtable, of which the rows of one view or all rows count. Only ties need a list. */
     static final class InMemory
     {
         private static final int ROWS_BETWEEN_WAITERS = 1024;
@@ -468,7 +468,7 @@ final class VersionPairs
             boolean isLocked = true;
             try
             {
-                before = bytes;
+                before = memtable == null ? 0 : bytes;
                 MemtableDocuments.Shard rows = shard.documents;
                 VersionRule.Document left = new VersionRule.Document();
                 VersionRule.Document right = new VersionRule.Document();
@@ -510,7 +510,7 @@ final class VersionPairs
                             previous = rows.previousVersion(row);
                         }
                         else
-                            previous = earlier.bounds.contains(rows.key(row)) ? earlier.lastRow(rows.rowKey(row)) : -1;
+                            previous = source.find(rows.rowKey(row));
                         if (previous >= 0)
                         {
                             long time = earlier.timestamp(previous);
@@ -536,7 +536,7 @@ final class VersionPairs
                         Thread.yield();
                         VersionPairs.lock(advancing, work);
                         isLocked = true;
-                        before = bytes;
+                        before = memtable == null ? 0 : bytes;
                     }
                 }
                 return true;
@@ -559,7 +559,9 @@ final class VersionPairs
             else if (relation == Relation.BOTH_PARTS)
             {
                 long added = ownShared.add(row, found) + otherShared.add(found, row);
-                if (added > 0)
+                if (added > 0 && memtable == null)
+                    allocate(added, work);
+                else if (added > 0)
                     allocateForMemtable(added);
             }
             else

@@ -28,7 +28,6 @@ import java.util.Map;
 import java.util.OptionalLong;
 import java.util.Set;
 import java.util.TreeSet;
-import java.util.concurrent.TimeUnit;
 import java.util.function.ToLongFunction;
 import javax.annotation.Nullable;
 
@@ -214,14 +213,6 @@ final class JsonCount extends StorageAttachedIndexQueryPlan.IndexCount
         return result.isPresent();
     }
 
-    /**
-     * As {@link JsonIndexGroup#viewForComparison} tests it, which would wait.
-     */
-    private boolean canCompareMemtables(JsonIndexView view)
-    {
-        return group.cfs.getTracker().getView().liveMemtables.size() <= 1 && view.canCompareMemtables();
-    }
-
     private boolean isQueryable()
     {
         return group.cfs.metadata() == table &&
@@ -255,26 +246,18 @@ final class JsonCount extends StorageAttachedIndexQueryPlan.IndexCount
                 readInstead(group, "the index is not queryable");
                 return;
             }
-            // The number of hits is not known before the view. Leave almost all the time for a read.
-            long wait = DatabaseDescriptor.getRangeRpcTimeout(TimeUnit.NANOSECONDS) / 200;
-            JsonIndexView opened;
+            JsonIndexView view;
             try
             {
-                opened = given == null ? group.viewForComparison(ranges, true, work, wait) : canCompareMemtables(given) ? given : null;
+                view = given == null ? group.view(ranges, true, work) : given;
             }
             catch (IllegalStateException | IndexNotAvailableException e)
             {
                 readInstead(group, "the index view is unavailable");
                 return;
             }
-            try (JsonIndexView own = given == null ? opened : null)
+            try (JsonIndexView own = given == null ? view : null)
             {
-                JsonIndexView view = opened;
-                if (view == null)
-                {
-                    readInstead(group, "a memtable switch is waiting for writes");
-                    return;
-                }
                 sstables = view.segments().size();
                 work.countSSTables(sstables);
                 String reason = reasonToRead(view);

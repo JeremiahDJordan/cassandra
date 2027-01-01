@@ -39,7 +39,9 @@ import java.util.function.Supplier;
 import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Iterables;
+import com.google.common.collect.Lists;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -1012,37 +1014,6 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
         return sstable -> replicated == null || replicated.intersects(sstable.getFirst().getToken(), sstable.getLast().getToken());
     }
 
-    /**
-     * At a switch a write can still reach the old memtable. Wait for its write barrier before
-     * treating that memtable as immutable, then take a view including those last writes.
-     */
-    @Nullable
-    JsonIndexView viewForComparison(List<AbstractBounds<PartitionPosition>> ranges, boolean readsValues, SearchLimit work)
-    {
-        return viewForComparison(ranges, readsValues, work, DatabaseDescriptor.getRangeRpcTimeout(TimeUnit.NANOSECONDS) / 20);
-    }
-
-    /** Return null if the caller would rather read than wait longer for the write barrier. */
-    @Nullable
-    JsonIndexView viewForComparison(List<AbstractBounds<PartitionPosition>> ranges, boolean readsValues, SearchLimit work, long waitNanos)
-    {
-        long start = nanoTime();
-        while (true)
-        {
-            if (cfs.getTracker().getView().liveMemtables.size() <= 1)
-            {
-                JsonIndexView view = view(ranges, readsValues, work);
-                if (view.canCompareMemtables())
-                    return view;
-                view.close();
-            }
-            work.spend(0);
-            if (nanoTime() - start >= waitNanos)
-                return null;
-            sleepUninterruptibly(1, TimeUnit.MILLISECONDS);
-        }
-    }
-
     private JsonIndexView view(List<AbstractBounds<PartitionPosition>> ranges, Predicate<SSTableReader> isInRanges, JsonIndexView.Mode mode, SearchLimit work, Supplier<Prefetches> newPrefetches)
     {
         long start = nanoTime();
@@ -1090,7 +1061,7 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
     }
 
     /**
-     * A view of merged documents needs a comparison of its segments, or the end of a write or a flush.
+     * A view of merged documents needs a comparison of its segments, or a flush after a row couldn't be added.
      *
      * @param isCompared whether the segments are compared, so that it is something else
      */
@@ -1624,7 +1595,7 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
     private boolean addMemtables(JsonIndexView view, Iterable<Memtable> all, JsonIndexView.Mode mode)
     {
         // A flush exchanges the memtable and its sstables in one tracker view. Retry if its index was discarded.
-        for (Memtable memtable : all)
+        for (Memtable memtable : Lists.reverse(ImmutableList.copyOf(all)))
         {
             MemtableDocuments documents = memtables.get(memtable);
             if (documents != null)
