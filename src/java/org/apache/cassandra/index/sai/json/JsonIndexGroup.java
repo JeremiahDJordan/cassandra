@@ -78,6 +78,7 @@ import org.apache.cassandra.index.json.search.RowsNotComparedException;
 import org.apache.cassandra.index.json.text.ChosenWords;
 import org.apache.cassandra.index.json.text.CorruptTextException;
 import org.apache.cassandra.index.json.text.PartialText;
+import org.apache.cassandra.index.json.text.PatternWords;
 import org.apache.cassandra.index.json.text.RankedText;
 import org.apache.cassandra.index.json.text.RepeatableWork;
 import org.apache.cassandra.index.json.text.SearchLimit;
@@ -1583,9 +1584,10 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
     {
         RepeatableWork work = new RepeatableWork(limit);
         return readTexts(null, replicated, work, (view, onDisk, all) -> {
+            PatternWords found = PatternWords.find(query, onDisk, limit);
             try (WordsAhead ahead = new WordsAhead(onDisk, view.prefetches(), work))
             {
-                return ahead.readWords(query, () -> TextStatistics.of(query, all, work));
+                return ahead.readWords(query, () -> TextStatistics.of(query, all, found, work));
             }
         });
     }
