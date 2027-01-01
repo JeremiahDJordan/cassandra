@@ -63,7 +63,7 @@ public class DeleteStatement extends ModificationStatement
     }
 
     @Override
-    protected ModificationStatement withOperations(Operations operations)
+    protected ModificationStatement with(Operations operations, Attributes attrs)
     {
         return new DeleteStatement(bindVariables, metadata, operations, restrictions, conditions, attrs, source);
     }
