@@ -20,7 +20,15 @@ package org.apache.cassandra.cql3;
 
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+import com.google.common.util.concurrent.Uninterruptibles;
 
 import org.junit.Assert;
 import org.junit.Test;
@@ -33,9 +41,11 @@ import org.apache.cassandra.db.ColumnFamilyStore;
 import org.apache.cassandra.db.Keyspace;
 import org.apache.cassandra.db.SystemKeyspace;
 import org.apache.cassandra.db.compaction.CompactionManager;
+import org.apache.cassandra.db.compaction.OperationType;
 import org.apache.cassandra.db.view.View;
 import org.apache.cassandra.exceptions.InvalidRequestException;
 import org.apache.cassandra.exceptions.SyntaxException;
+import org.apache.cassandra.schema.Schema;
 import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.SchemaKeyspaceTables;
 import org.apache.cassandra.service.ClientWarn;
@@ -50,6 +60,7 @@ import static org.apache.cassandra.metrics.CassandraMetricsRegistry.Metrics;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 /*
@@ -65,6 +76,9 @@ public class ViewTest extends ViewAbstractTest
     /** Latch used by {@link #testTruncateWhileBuilding()} Byteman injections. */
     @SuppressWarnings("unused")
     private static final CountDownLatch blockViewBuild = new CountDownLatch(1);
+    private static final Semaphore failedViewBuilds = new Semaphore(0);
+    private static final AtomicBoolean isViewBuildBlocked = new AtomicBoolean();
+    private static volatile CountDownLatch blockedViewBuild;
 
     @Test
     public void testNonExistingOnes() throws Throwable
@@ -682,6 +696,118 @@ public class ViewTest extends ViewAbstractTest
         assertTrue(SystemKeyspace.isViewBuilt(KEYSPACE, currentView()));
         waitForViewMutations();
         assertRows(executeView("SELECT * FROM %s"));
+    }
+
+    /**
+     * The error of a failed view build must not fail the statements that stop the build.
+     */
+    @Test
+    @BMRule(name = "Fail view builder tasks",
+    targetClass = "ViewBuilderTask",
+    targetMethod = "buildKey",
+    action = "org.apache.cassandra.cql3.ViewTest.failedViewBuilds.release();" +
+             "throw new java.lang.RuntimeException(\"Failed view build\");")
+    public void testStopFailedBuild() throws Throwable
+    {
+        createTable("CREATE TABLE %s (k int, c int, v int, PRIMARY KEY(k, c))");
+        execute("INSERT INTO %s (k, c, v) VALUES (?, ?, ?)", 0, 0, 0);
+        String query = "CREATE MATERIALIZED VIEW %s AS SELECT * FROM %s " +
+                       "WHERE k IS NOT NULL AND c IS NOT NULL AND v IS NOT NULL " +
+                       "PRIMARY KEY (v, c, k)";
+
+        String view = createViewAsync(query);
+        assertTrue(failedViewBuilds.tryAcquire(1, TimeUnit.MINUTES));
+        execute("TRUNCATE %s");
+        dropView(view);
+
+        execute("INSERT INTO %s (k, c, v) VALUES (?, ?, ?)", 0, 0, 0);
+        view = createViewAsync(query);
+        assertTrue(failedViewBuilds.tryAcquire(1, TimeUnit.MINUTES));
+        dropView(view);
+        assertNull(Schema.instance.getView(KEYSPACE, view));
+    }
+
+    /**
+     * One task of the build fails while another one is still writing view rows, which must not outlive the truncation.
+     */
+    @Test
+    @BMRule(name = "Block one view builder task and fail the other one",
+    targetClass = "ViewBuilderTask",
+    targetMethod = "buildKey",
+    condition = "org.apache.cassandra.cql3.ViewTest.blockFirstTask()",
+    action = "throw new java.lang.RuntimeException(\"Failed view build\");")
+    public void testTruncateWhileBuildingAfterFailure() throws Throwable
+    {
+        testTruncateWhileOneTaskIsBlocked();
+    }
+
+    /**
+     * The same after the build was stopped as a compaction, as {@code nodetool stop} does.
+     */
+    @Test
+    @BMRule(name = "Block one view builder task and stop the build in the other one",
+    targetClass = "ViewBuilderTask",
+    targetMethod = "buildKey",
+    condition = "org.apache.cassandra.cql3.ViewTest.blockFirstTask()",
+    action = "org.apache.cassandra.cql3.ViewTest.stopViewBuilds();")
+    public void testTruncateWhileBuildingAfterStop() throws Throwable
+    {
+        testTruncateWhileOneTaskIsBlocked();
+    }
+
+    private void testTruncateWhileOneTaskIsBlocked() throws Throwable
+    {
+        blockedViewBuild = new CountDownLatch(1);
+        isViewBuildBlocked.set(false);
+        failedViewBuilds.drainPermits();
+
+        createTable("CREATE TABLE %s (k int, c int, v int, PRIMARY KEY(k, c))");
+        // partitions of different tasks
+        execute("INSERT INTO %s (k, c, v) VALUES (?, ?, ?)", 0, 0, 0);
+        execute("INSERT INTO %s (k, c, v) VALUES (?, ?, ?)", 3, 3, 3);
+        CompactionManager.instance.setConcurrentViewBuilders(2);
+
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try
+        {
+            createViewAsync("CREATE MATERIALIZED VIEW %s AS SELECT * FROM %s " +
+                            "WHERE k IS NOT NULL AND c IS NOT NULL AND v IS NOT NULL " +
+                            "PRIMARY KEY (v, c, k)");
+            assertTrue(failedViewBuilds.tryAcquire(1, TimeUnit.MINUTES));
+            // only the blocked task is left
+            Awaitility.await().untilAsserted(() -> assertEquals(1, runningViewBuilds()));
+
+            Future<?> truncation = executor.submit(() -> getCurrentColumnFamilyStore().truncateBlocking());
+            Assertions.assertThatThrownBy(() -> truncation.get(1, TimeUnit.SECONDS)).isInstanceOf(TimeoutException.class);
+            blockedViewBuild.countDown();
+            truncation.get(1, TimeUnit.MINUTES);
+        }
+        finally
+        {
+            blockedViewBuild.countDown();
+            executor.shutdown();
+        }
+        assertRows(executeView("SELECT * FROM %s"));
+    }
+
+    /** Called by Byteman rules, returns true if another task is blocked. */
+    @SuppressWarnings("unused")
+    public static boolean blockFirstTask()
+    {
+        if (isViewBuildBlocked.compareAndSet(false, true))
+        {
+            Uninterruptibles.awaitUninterruptibly(blockedViewBuild);
+            return false;
+        }
+        failedViewBuilds.release();
+        return true;
+    }
+
+    /** Called by a Byteman rule. */
+    @SuppressWarnings("unused")
+    public static void stopViewBuilds()
+    {
+        CompactionManager.instance.stopCompaction(OperationType.VIEW_BUILD.name());
     }
 
     private static int runningViewBuilds()
