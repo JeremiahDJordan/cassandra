@@ -73,19 +73,19 @@ public final class SortedReadQuery implements ReadQuery
     @Override
     public PartitionIterator execute(ConsistencyLevel consistency, ClientState state, Dispatcher.RequestTime requestTime)
     {
-        return new SortedReadPager(this, null).fetchPage(PageSize.NONE, consistency, state, requestTime);
+        return SortedReadPager.of(this, null).fetchPage(PageSize.NONE, consistency, state, requestTime);
     }
 
     @Override
     public PartitionIterator executeInternal(ReadExecutionController controller)
     {
-        return new SortedReadPager(this, null).fetchPageInternal(PageSize.NONE, controller);
+        return SortedReadPager.of(this, null).fetchPageInternal(PageSize.NONE, controller);
     }
 
     @Override
     public QueryPager getPager(@Nullable PagingState pagingState, ProtocolVersion protocolVersion)
     {
-        return new SortedReadPager(this, pagingState);
+        return SortedReadPager.of(this, pagingState);
     }
 
     @Override

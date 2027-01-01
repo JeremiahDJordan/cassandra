@@ -20,6 +20,7 @@
  */
 package org.apache.cassandra.index;
 
+import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
@@ -74,6 +75,7 @@ import org.apache.cassandra.io.sstable.ReducingKeyIterator;
 import org.apache.cassandra.io.sstable.SSTable;
 import org.apache.cassandra.io.sstable.SSTableFlushObserver;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.schema.ColumnMetadata;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.schema.TableMetadata;
@@ -1526,6 +1528,14 @@ public interface Index
         default SortedOrder sortedOrder()
         {
             throw new UnsupportedOperationException();
+        }
+
+        /**
+         * @param in has what {@link SortedOrder#serialize} has written
+         */
+        default SortedOrder sortedOrder(DataInputPlus in) throws IOException
+        {
+            throw new IOException("The index can't read what a sorted read has for it");
         }
         
         /**

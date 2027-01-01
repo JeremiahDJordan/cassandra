@@ -25,6 +25,7 @@ import com.google.common.primitives.Ints;
 
 import org.apache.cassandra.dht.AbstractBounds;
 import org.apache.cassandra.dht.IPartitioner;
+import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
 import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataOutputBuffer;
@@ -88,6 +89,25 @@ public final class ReplicatedRanges
     public boolean isWholeRing()
     {
         return bounds.size() == 2 && bounds.get(0).isMinimum() && bounds.get(1).isMinimum();
+    }
+
+    /**
+     * @return the parts of the range that are in these, in the order of the ring
+     */
+    public List<AbstractBounds<PartitionPosition>> within(AbstractBounds<PartitionPosition> range)
+    {
+        List<AbstractBounds<PartitionPosition>> parts = new ArrayList<>();
+        for (int i = 0; i < bounds.size(); i += 2)
+        {
+            Range<PartitionPosition> own = Range.makeRowRange(bounds.get(i), bounds.get(i + 1));
+            AbstractBounds.Boundary<PartitionPosition> left = AbstractBounds.maxLeft(range.leftBoundary(), own.leftBoundary());
+            AbstractBounds.Boundary<PartitionPosition> right = own.right.isMinimum() ? range.rightBoundary()
+                                                                                     : range.right.isMinimum() ? own.rightBoundary()
+                                                                                                               : AbstractBounds.minRight(range.rightBoundary(), own.rightBoundary());
+            if (right.boundary.isMinimum() || !AbstractBounds.isEmpty(left, right))
+                parts.add(AbstractBounds.bounds(left, right));
+        }
+        return parts;
     }
 
     public boolean contains(Token token)

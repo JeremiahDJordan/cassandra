@@ -61,6 +61,7 @@ public final class LocalRead implements RunnableDebuggableTask, ReadExecution
     private final Dispatcher.RequestTime requestTime;
     private final long deadline;
     private final long createdAtNanos = preciseTime.now();
+    private final boolean keepsWarnings;
     private boolean isRejected;
 
     /**
@@ -68,6 +69,15 @@ public final class LocalRead implements RunnableDebuggableTask, ReadExecution
      */
     public LocalRead(ReadCommand command, ReadRequestCallback<ReadResponse> callback, Dispatcher.RequestTime requestTime, long deadline)
     {
+        this(command, callback, requestTime, deadline, false);
+    }
+
+    /**
+     * @param keepsWarnings whether the client gets what the read warns of
+     */
+    public LocalRead(ReadCommand command, ReadRequestCallback<ReadResponse> callback, Dispatcher.RequestTime requestTime, long deadline, boolean keepsWarnings)
+    {
+        this.keepsWarnings = keepsWarnings;
         this.command = command;
         this.callback = callback;
         this.requestTime = requestTime;
@@ -84,7 +94,8 @@ public final class LocalRead implements RunnableDebuggableTask, ReadExecution
         }
 
         // Only warnings carried by the replica response belong to the coordinator.
-        ClientWarn.instance.resetWarnings();
+        if (!keepsWarnings)
+            ClientWarn.instance.resetWarnings();
         MessageParams.reset();
         ReadResponse response;
         long start = nanoTime();

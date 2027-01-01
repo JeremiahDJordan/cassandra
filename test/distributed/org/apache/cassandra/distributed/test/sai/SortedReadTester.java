@@ -89,7 +89,9 @@ public abstract class SortedReadTester extends TestBaseImpl
     static Cluster start(int nodes) throws IOException
     {
         Cluster cluster = Cluster.build(nodes)
-                                 .withConfig(config -> config.with(Feature.GOSSIP, Feature.NETWORK).set("dynamic_snitch", false).set("hinted_handoff_enabled", false))
+                                 .withConfig(config -> config.with(Feature.GOSSIP, Feature.NETWORK)
+                                                             .set("dynamic_snitch", false)
+                                                             .set("hinted_handoff_enabled", false))
                                  .start();
         cluster.setUncaughtExceptionsFilter(t -> INJECTED.equals(t.getMessage()));
         return cluster;
@@ -221,8 +223,9 @@ public abstract class SortedReadTester extends TestBaseImpl
                 SortedReadPlan plan = sortedReadPlan(command, ofRead);
                 try (NonThrowingCloseable restore = changeRing(ringChange))
                 {
-                    new SortedRead(command, plan, last[0], pageSize, ofRead,
-                                   Dispatcher.RequestTime.forImmediateExecution(), QueryInfoTracker.ReadTracker.NOOP).read((place, row) -> {
+                    Dispatcher.RequestTime requestTime = Dispatcher.RequestTime.forImmediateExecution();
+                    new SortedRead(command, command.indexQueryPlan().sortedOrder(), plan, last[0], Collections.emptySet(), pageSize, ofRead,
+                                   requestTime, requestTime.computeDeadline(command.getTimeout(TimeUnit.NANOSECONDS)), QueryInfoTracker.ReadTracker.NOOP).read((place, row) -> {
                         last[0] = place;
                         var note = row.lastRow().getCell(command.metadata().getColumn(ByteBufferUtil.bytes("note")));
                         rows.add(Int32Type.instance.compose(row.partitionKey().getKey()) + " " + (note == null ? null : UTF8Type.instance.compose(note.buffer())));
