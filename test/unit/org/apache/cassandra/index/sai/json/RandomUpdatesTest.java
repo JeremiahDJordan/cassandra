@@ -69,6 +69,7 @@ public class RandomUpdatesTest extends JsonIndexTester
     public void restore()
     {
         DividedRows.lookUps = DividedRows.LookUpsOfOrder.BY_PRICE;
+        RandomRowIndexTest.setBatches(false);
     }
 
     private static int number(UntypedResultSet.Row row, String column)
@@ -199,6 +200,7 @@ public class RandomUpdatesTest extends JsonIndexTester
         disableCompaction();
         index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "' WITH OPTIONS = {'text_paths': 't, u'}");
         DividedRows.lookUps = DividedRows.LookUpsOfOrder.values()[random.nextInt(3)];
+        RandomRowIndexTest.setBatches(random.nextBoolean());
         List<String> writes = new ArrayList<>();
         // in some tables each SSTable is newer than those before, in the others the times are mixed
         boolean isInOrder = random.nextBoolean();
