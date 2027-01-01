@@ -247,6 +247,45 @@ public class TermsDistributionTest
         }
     }
 
+    @Test
+    public void testFilterOfTerms()
+    {
+        // unique terms with a random last digit
+        Random random = new Random(1);
+        var builder = new TermsDistribution.Builder(UTF8Type.instance, VERSION, 128, 1, SAIUtil.currentVersion());
+        for (int i = 0; i < 10000; i++)
+            builder.add(encode(String.format("%05d", i) + random.nextInt(10)), 1);
+        builder.add(encode("99999-3"), 500);
+        var td = builder.build();
+
+        assertEquals(1500, td.estimateNumRowsMatching(null, null, term -> endsWith(term, '3')), 500);
+        assertEquals(1000, td.estimateNumRowsMatching(null, null, term -> endsWith(term, '4')), 500);
+        assertEquals(10500, td.estimateNumRowsMatching(null, null, term -> true));
+        assertEquals(1000, td.estimateNumRowsMatching(encode("04000"), encode("05000"), term -> true), 90);
+        assertEquals(0, td.estimateNumRowsMatching(encode("999999"), null, term -> true));
+        // no known term matches, so it's less than what one of them stands for
+        assertEquals(120, td.estimateNumRowsMatching(null, null, term -> false), 50);
+    }
+
+    @Test
+    public void testFilterOfFrequentTermsOnly()
+    {
+        var builder = new TermsDistribution.Builder(UTF8Type.instance, VERSION, 128, 128, SAIUtil.currentVersion());
+        for (int i = 0; i < 10128; i++)
+            builder.add(encode(String.format("%05d", i) + (i % 79 == 0 && i < 128 * 79 ? "1" : "2")), i % 79 == 0 && i < 128 * 79 ? 2 : 1);
+        var td = builder.build();
+
+        // only frequent terms match, which are counted
+        long rows = td.estimateNumRowsMatching(null, null, term -> endsWith(term, '1'));
+        assertTrue("" + rows, rows >= 256 && rows <= 512);
+        assertEquals(10000, td.estimateNumRowsMatching(null, null, term -> endsWith(term, '2')));
+    }
+
+    private static boolean endsWith(ByteComparable term, char last)
+    {
+        return UTF8Type.instance.compose(SAIUtil.currentVersion().onDiskFormat().decodeFromTrie(term, UTF8Type.instance)).endsWith(String.valueOf(last));
+    }
+
     private static boolean isIn(TermsDistribution.Terms terms, ByteComparable term)
     {
         for (int i = 0; i < terms.size(); i++)

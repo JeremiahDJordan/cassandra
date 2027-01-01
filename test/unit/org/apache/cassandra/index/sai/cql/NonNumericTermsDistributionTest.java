@@ -448,6 +448,9 @@ public class NonNumericTermsDistributionTest extends SAITester
             assertSSTableEstimateCount(sai, Operator.GT, "long" + "x".repeat(300), 30);
             assertSSTableEstimateCount(sai, Operator.LT, "long" + "x".repeat(299), pk);
             assertSSTableEstimateCount(sai, Operator.LIKE_PREFIX, "long" + "x".repeat(280), 30);
+            // the search returns all the rows with a text that is longer than the stored one
+            assertSSTableEstimateCount(sai, Operator.LIKE_MATCHES, "h%9", 130, 80);
+            assertSSTableEstimateCount(sai, Operator.LIKE_MATCHES, "long%y", 30);
         }
         finally
         {
