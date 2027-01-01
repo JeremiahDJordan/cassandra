@@ -529,6 +529,54 @@ public class TotalHitsTest extends JsonIndexTester
         }
     }
 
+    /**
+     * The page takes the rows that the count has found, and the count reads those of which something has expired.
+     */
+    @Test
+    public void testPagesAfterSomeRowsHaveExpired() throws Throwable
+    {
+        createRows();
+        Random random = new Random(7);
+        for (int pk = 0; pk < 300; pk++)
+        {
+            String title = WORDS[random.nextInt(WORDS.length)] + ' ' + WORDS[random.nextInt(WORDS.length)];
+            execute("INSERT INTO %s (pk, price, brand, title) VALUES (?, ?, ?, ?)" + (pk % 10 == 0 ? " USING TTL 10000" : ""), pk, random.nextInt(10), "b" + random.nextInt(3), title);
+            if (pk % 10 == 1)
+                execute("UPDATE %s USING TTL 40000 SET price = ? WHERE pk = ?", random.nextInt(10), pk);
+        }
+        Map<String, Predicate<UntypedResultSet.Row>> searches = new HashMap<>(SEARCHES);
+        // for so many values the rows are counted first
+        String values = IntStream.range(3, 30).mapToObj(String::valueOf).collect(Collectors.joining(", "));
+        searches.put("\"query\": {\"bool\": {\"filter\": {\"terms\": {\"price\": [" + values + "]}}}}", row -> row.has("price") && row.getInt("price") >= 3);
+        searches.put("\"query\": {\"bool\": {\"must_not\": {\"terms\": {\"price\": [" + values + "]}}}}", row -> !row.has("price") || row.getInt("price") < 3);
+        searches.put("\"query\": {\"bool\": {\"filter\": {\"exists\": {\"field\": \"price\"}}}}", row -> row.has("price"));
+        searches.put("\"query\": {\"bool\": {\"must_not\": {\"exists\": {\"field\": \"price\"}}}}", row -> !row.has("price"));
+        long written = FBUtilities.nowInSeconds();
+        beforeAndAfterFlush(() -> {
+            for (long later : new long[]{ 0, 20_000, 60_000 })
+            {
+                QueryState state = new QueryState(ClientState.forInternalCalls(), Long.MIN_VALUE, written + later);
+                List<UntypedResultSet.Row> rows = new ArrayList<>();
+                QueryProcessor.executeInternalWithNowInSec(formatQuery("SELECT * FROM %s"), written + later).forEach(rows::add);
+                for (Map.Entry<String, Predicate<UntypedResultSet.Row>> search : searches.entrySet())
+                {
+                    int matches = (int) rows.stream().filter(search.getValue()).count();
+                    for (String sort : sorts(search.getKey()))
+                    {
+                        for (int limit : new int[]{ 7, 1000 })
+                        {
+                            String query = cql("", search.getKey() + sort + ", \"track_total_hits\": true", " LIMIT " + limit);
+                            QueryOptions options = QueryOptions.create(ConsistencyLevel.NODE_LOCAL, List.of(), false, PageSize.NONE, null, ConsistencyLevel.SERIAL, ProtocolVersion.CURRENT, null);
+                            Answer answer = new Answer((ResultMessage.Rows) QueryProcessor.getStatement(formatQuery(query), ClientState.forInternalCalls()).executeLocally(state, options));
+                            assertThat(answer.total()).as(later + query).isEqualTo(matches);
+                            assertThat(answer.rows).as(later + query).hasSize(Math.min(limit, matches));
+                        }
+                    }
+                }
+            }
+        });
+    }
+
     @Test
     public void testNumberFromLists() throws Exception
     {

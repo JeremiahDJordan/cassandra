@@ -1243,6 +1243,17 @@ public final class SegmentCondition
         return expiredBefore("", SegmentKeys.expiry(isSure ? nowInSec : nowInSec + SegmentKeys.STEP), limit);
     }
 
+    /**
+     * Something of one of the columns can have expired, or all of a part.
+     *
+     * @param columns their paths, or none
+     */
+    public static SegmentCondition canHaveExpired(Collection<String> columns, long nowInSec, SearchLimit limit)
+    {
+        SegmentCondition isGone = isGone(nowInSec, false, limit);
+        return columns.isEmpty() ? isGone : union(List.of(hasExpired(columns, nowInSec, limit), isGone));
+    }
+
     private static SegmentCondition expiredBefore(String path, byte[] end, SearchLimit limit)
     {
         return new SegmentCondition(Kind.ELEMENT_IN_RANGE,
