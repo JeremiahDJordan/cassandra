@@ -315,12 +315,12 @@ public class PatternQueriesTest extends JsonCQLTester
     public void testPatternThatIsTooExpensive()
     {
         createTableWithIndex();
-        for (int i = 0; i < 1000; i++)
+        for (int i = 0; i < 3000; i++)
             insert("k" + i, "{\"code\":\"a long name with the number " + i + "\",\"n\":" + i + '}');
         for (int i = 0; i < 2; i++)
         {
-            // to compare all strings takes 31,000, and to read a row 5,000
-            try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT, 25_000))
+            // to compare all strings takes more than 15,000, and to read a row 5,000
+            try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT, 12_000))
             {
                 assertThatThrownBy(() -> executeNet("SELECT id FROM %s WHERE doc.code LIKE '%%word%%'"))
                 .isInstanceOf(InvalidQueryException.class)

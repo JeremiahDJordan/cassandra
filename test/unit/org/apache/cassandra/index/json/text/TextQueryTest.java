@@ -27,6 +27,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
@@ -416,6 +417,26 @@ public class TextQueryTest
     }
 
     /**
+     * It takes longer to walk over long words that share little than over as many short ones.
+     */
+    @Test
+    public void testLimitOfTheWalkThroughLongWords() throws Exception
+    {
+        TextQuery query = paths.query("zorbex", weights("title"), new TextQuery.Options(false, 2, 0, false, null));
+        for (boolean areLong : new boolean[]{ false, true })
+        {
+            StringBuilder title = new StringBuilder("zorbex");
+            for (int i = 0; i < 26 * 26; i++)
+                title.append(' ').append((char) ('a' + i / 26)).append((char) ('a' + i % 26)).append("bexqqqq").append(areLong ? Strings.repeat("abcd", 50) : "");
+            TextIndex index = new Texts.CountedWords(List.of(document(paths, "{\"title\": \"" + title + "\"}")));
+            AtomicInteger spent = new AtomicInteger();
+            TextStatistics.of(query, List.of(index), spent::addAndGet);
+            // more than 30 ns for each long word
+            assertThat(spent.get() > 676 * 100).as("%d steps", spent.get()).isEqualTo(areLong);
+        }
+    }
+
+    /**
      * The walk for the counts ends with the words that it has seen. One for the rows can't leave out a word.
      */
     @Test
@@ -423,8 +444,8 @@ public class TextQueryTest
     {
         TextQuery query = paths.query("zorbex", weights("title"), new TextQuery.Options(false, 2, 0, false, null));
         StringBuilder title = new StringBuilder("zorbex zorbez");
-        for (int i = 0; i < 26 * 26; i++)
-            title.append(' ').append((char) ('a' + i / 26)).append((char) ('a' + i % 26)).append("bexqqqq");
+        for (int i = 0; i < 6 * 26 * 26; i++)
+            title.append(' ').append((char) ('a' + i / 26 % 26)).append((char) ('a' + i % 26)).append("bexqqqq").append((char) ('a' + i / 676));
         TextIndex index = new Texts.CountedWords(List.of(document(paths, "{\"title\": \"" + title + "\"}")));
         SearchLimit limited = new SearchLimit()
         {
@@ -963,7 +984,7 @@ public class TextQueryTest
         TextIndex large = new Texts.CountedWords(List.of(document(paths, "{\"title\": \"" + many + "\"}")));
         int[] spent = new int[1];
         assertThat(query.termsIn(large, query.words().get(1), new HeldTerms(large, query, steps -> spent[0] += steps))).hasSize(5000);
-        int ofWord = "sho4999".length() + SearchSteps.MATCH;
+        int ofWord = SearchSteps.wordsWalked(1, "sho4999".length()) + SearchSteps.MATCH;
         assertThat(spent[0]).isBetween(4900 * ofWord, 5100 * ofWord);
         assertThatIllegalStateException().isThrownBy(() -> query.termsIn(large, query.words().get(1), new HeldTerms(large, query, steps -> {
             throw new IllegalStateException();
@@ -1020,7 +1041,7 @@ public class TextQueryTest
                         TextStatistics statistics = TextStatistics.of(query, List.of(segment, segment), steps -> {});
                         statistics.add(TextStatistics.of(query, List.of(segment, segment), steps -> {}));
                         // a later page looks at each word and its row twice
-                        int steps = 2 * 2 * words * weights.size() * (SearchSteps.MIN_WALKED + SearchSteps.MATCH + SearchSteps.RANKED_ENTRY);
+                        int steps = 2 * 2 * words * weights.size() * (SearchSteps.WORD_WALKED + SearchSteps.MATCH + SearchSteps.RANKED_ENTRY);
                         assertThat(query.countsAllWords(statistics, steps)).as("%s, %d words", text, words).isEqualTo(text.equals("sho"));
                         assertThat(query.countsAllWords(statistics, steps - 1)).isFalse();
                     }

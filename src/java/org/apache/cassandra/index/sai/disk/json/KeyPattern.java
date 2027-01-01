@@ -31,7 +31,7 @@ final class KeyPattern
     private final StringPattern pattern;
     private final StepCounter steps;
     /** A string in compressed keys counts twice. */
-    private final int stepsPerByte;
+    private final int timesPerByte;
     /** All keys that can match begin with it. */
     private final byte[] start;
     /** Where the string begins in a key. */
@@ -55,7 +55,7 @@ final class KeyPattern
     {
         this.pattern = pattern;
         this.steps = steps;
-        this.stepsPerByte = isCompressed ? 2 : 1;
+        this.timesPerByte = isCompressed ? 2 : 1;
         this.start = start(pattern, prefix);
         this.stringAt = prefix.length + 1;
         this.key = Arrays.copyOf(start, start.length + SegmentKeys.MAX_STRING_BYTES);
@@ -109,7 +109,7 @@ final class KeyPattern
      */
     boolean test(byte[] bytes, int from, int shared, int length)
     {
-        steps.add(stepsPerByte * SearchSteps.walked(length - stringAt));
+        steps.add(SearchSteps.walked(timesPerByte * Math.max(0, length - Math.max(stringAt, shared))));
         if (partLength > 0)
             return testPartFirst(bytes, from, shared, length);
         if (isDead && shared >= read)
@@ -157,17 +157,12 @@ final class KeyPattern
         return isDead ? read : 0;
     }
 
-    int stringAt()
-    {
-        return stringAt;
-    }
-
     /**
-     * @param more the steps of keys that weren't tested as they can't match
+     * @param keys how many weren't tested as they can't match
      */
-    void countSkipped(long more)
+    void countSkipped(int keys)
     {
-        steps.add(stepsPerByte * more);
+        steps.add((long) keys * SearchSteps.KEY_SKIPPED);
     }
 
     /**
@@ -225,7 +220,7 @@ final class KeyPattern
      */
     boolean canMatchBetween(byte[] from, @Nullable byte[] to)
     {
-        steps.add(SearchSteps.MIN_WALKED);
+        steps.add(SearchSteps.KEY_WALKED);
         int state = pattern.start();
         for (int i = stringAt; i < from.length && state != StringPattern.NONE; i++)
             state = pattern.step(state, from[i]);

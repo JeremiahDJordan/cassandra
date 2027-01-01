@@ -1851,7 +1851,7 @@ public class JsonTextIndexTest extends JsonTextIndexTester
         String prefix = select("{\"sort\": {\"$search\": {\"query\": \"zz\", \"path\": \"title\", \"prefix\": true, \"maxExpansions\": 50}}}", 10);
         assertThat(page(wide, 100, null)).extracting(row -> row.id).containsExactly("exact", "near");
         assertThat(lastWarnings).isEmpty();
-        try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT, 1_000_000))
+        try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT, 200_000))
         {
             for (int i = 0; i < 2; i++)
             {

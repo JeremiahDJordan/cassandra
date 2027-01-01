@@ -74,7 +74,7 @@ final class WordsOfStart
             int longer = words.charactersAfter(start, most);
             if (longer < 0)
                 return -1;
-            steps.add(SearchSteps.MIN_WALKED);
+            steps.add(SearchSteps.WORD_WALKED);
             steps.checkIsNotStopped();
             if (longer <= most)
             {

@@ -2274,7 +2274,7 @@ public final class SortedSearch
                 while (hasNext && bestWithoutColumn.size() < limit)
                 {
                     byte[] value = currentValue();
-                    work.spend(SearchSteps.MIN_WALKED + cursor.count() * SearchSteps.ENTRY);
+                    work.spend(SearchSteps.KEY_WALKED + cursor.count() * SearchSteps.ENTRY);
                     int first = start != null && Arrays.equals(value, start.value) ? start.firstRow(input.tableRows) : 0;
                     try (PostingList list = cursor.postingList())
                     {
