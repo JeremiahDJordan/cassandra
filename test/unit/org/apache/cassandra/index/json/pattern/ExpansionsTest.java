@@ -20,6 +20,7 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -30,35 +31,29 @@ import java.util.stream.Collectors;
 import org.junit.Test;
 
 import org.apache.cassandra.index.json.pattern.Expansions.Expansion;
+import org.apache.cassandra.utils.ByteBufferUtil;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
 public class ExpansionsTest
 {
-    private static ByteBuffer utf8(String word)
-    {
-        return ByteBuffer.wrap(word.getBytes(StandardCharsets.UTF_8));
-    }
-
-    /** ASCII only, so the order of the strings is that of their bytes. */
     private static final class MapWords implements Words
     {
-        private final TreeMap<String, Integer> words;
+        private final TreeMap<byte[], Integer> words = new TreeMap<>(Arrays::compareUnsigned);
         /** By word the documents that don't count. */
         private final Map<String, Integer> others;
-        private Map.Entry<String, Integer> current;
+        private Map.Entry<byte[], Integer> current;
 
         private MapWords(TreeMap<String, Integer> words, Map<String, Integer> others)
         {
-            this.words = words;
+            words.forEach((word, documents) -> this.words.put(word.getBytes(StandardCharsets.UTF_8), documents));
             this.others = others;
         }
 
         @Override
         public boolean seek(ByteBuffer from)
         {
-            // as Latin-1, a byte after ASCII is a character after ASCII
-            current = words.ceilingEntry(StandardCharsets.ISO_8859_1.decode(from.duplicate()).toString());
+            current = words.ceilingEntry(ByteBufferUtil.getArray(from));
             return current != null;
         }
 
@@ -72,7 +67,7 @@ public class ExpansionsTest
         @Override
         public ByteBuffer word()
         {
-            return utf8(current.getKey());
+            return ByteBuffer.wrap(current.getKey());
         }
 
         @Override
@@ -84,7 +79,7 @@ public class ExpansionsTest
         @Override
         public long documentsCounted()
         {
-            return current.getValue() - others.getOrDefault(current.getKey(), 0);
+            return current.getValue() - others.getOrDefault(new String(current.getKey(), StandardCharsets.UTF_8), 0);
         }
     }
 
@@ -123,15 +118,18 @@ public class ExpansionsTest
         Random random = new Random(1);
         for (int i = 0; i < 500; i++)
         {
-            StringPattern pattern = random.nextBoolean() ? StringPattern.fuzzy(word(random) + 'a', random.nextInt(3), random.nextInt(2))
-                                                         : StringPattern.like(word(random) + "a%" + word(random), null);
+            // words that differ only after many bytes
+            String before = random.nextBoolean() ? "" : "cabbages".substring(random.nextInt(3));
+            StringPattern pattern = random.nextBoolean() ? StringPattern.fuzzy(before + word(random) + 'a', random.nextInt(3), random.nextInt(2))
+                                                         : random.nextBoolean() ? StringPattern.like(before + word(random) + "a%" + word(random), null)
+                                                                                : StringPattern.startingWith(before + word(random));
             TreeMap<String, Integer> all = new TreeMap<>();
             List<Words> sources = new ArrayList<>();
-            for (int source = random.nextInt(4); source >= 0; source--)
+            for (int source = random.nextInt(random.nextBoolean() ? 4 : 30); source >= 0; source--)
             {
                 TreeMap<String, Integer> words = new TreeMap<>();
                 for (int j = random.nextInt(200); j > 0; j--)
-                    words.put(word(random), 1 + random.nextInt(5));
+                    words.put(before + word(random), 1 + random.nextInt(5));
                 Map<String, Integer> others = new HashMap<>();
                 if (random.nextBoolean())
                     words.forEach((word, documents) -> others.put(word, random.nextInt(documents + 1)));
@@ -157,7 +155,7 @@ public class ExpansionsTest
     {
         StringBuilder word = new StringBuilder();
         for (int i = random.nextInt(6); i > 0; i--)
-            word.append((char) ('a' + random.nextInt(4)));
+            word.append("abc\u00e9".charAt(random.nextInt(4)));
         return word.toString();
     }
 }
