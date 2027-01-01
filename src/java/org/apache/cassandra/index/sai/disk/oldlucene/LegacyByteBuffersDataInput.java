@@ -46,6 +46,7 @@ import org.apache.lucene.util.RamUsageEstimator;
  * <li>skipBytes was added.</li>
  * <li>readShort/readInt/readLong implemented as big-endian, since superclass implementations are little-endian.</li>
  * <li>explicitly override readFloats/readInts/readLongs in case DataInput implementation changes.</li>
+ * <li>readGroupVInt is refused, since group varints are little-endian and Lucene 7.5 has none.</li>
  * </ul>
  */
 public final class LegacyByteBuffersDataInput extends DataInput implements Accountable, RandomAccessInput
@@ -89,6 +90,12 @@ public final class LegacyByteBuffersDataInput extends DataInput implements Accou
     }
 
     public long size()
+    {
+        return size;
+    }
+
+    @Override
+    public long length()
     {
         return size;
     }
@@ -170,6 +177,12 @@ public final class LegacyByteBuffersDataInput extends DataInput implements Accou
         {
             dst[offset + i] = readInt();
         }
+    }
+
+    @Override
+    protected void readGroupVInt(long[] dst, int offset)
+    {
+        throw new UnsupportedOperationException("Lucene 7.5 has no group varints");
     }
 
     /**
