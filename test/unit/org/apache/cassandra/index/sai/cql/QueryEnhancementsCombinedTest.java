@@ -53,7 +53,6 @@ import org.apache.cassandra.transport.messages.ResultMessage;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_ENABLE_COUNT_PUSHDOWN;
-import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_ENABLE_DEEP_PAGING;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
@@ -325,7 +324,6 @@ public class QueryEnhancementsCombinedTest extends SAITester
     public void testScores() throws Throwable
     {
         requireNetwork();
-        properties.set(SAI_ENABLE_DEEP_PAGING, true);
         boolean hasPositions = version == Version.JA;
         createTable("CREATE TABLE %s (k int PRIMARY KEY, body text, tag text, a int, b int)");
         createSAIIndex("body", hasPositions ? "{'index_analyzer': 'standard', 'positions': 'true'}" : "{'index_analyzer': 'standard'}");
@@ -378,7 +376,6 @@ public class QueryEnhancementsCombinedTest extends SAITester
     public void testSortedPaging() throws Throwable
     {
         requireNetwork();
-        properties.set(SAI_ENABLE_DEEP_PAGING, true);
         createTable("CREATE TABLE %s (k int PRIMARY KEY, name text, dept text)");
         createSAIIndex("name", "{'case_sensitive': 'false'}");
         String[] names = { "bee", "BEE", "Ant", null, "cat", "ant", "Bee", "CAT" };
@@ -423,7 +420,6 @@ public class QueryEnhancementsCombinedTest extends SAITester
     public void testSortedPagingBySeveralColumns() throws Throwable
     {
         requireNetwork();
-        properties.set(SAI_ENABLE_DEEP_PAGING, true);
         createTable("CREATE TABLE %s (k int PRIMARY KEY, a int, b int)");
         createSAIIndex("a", null);
         for (int k = 0; k < 9; k++)

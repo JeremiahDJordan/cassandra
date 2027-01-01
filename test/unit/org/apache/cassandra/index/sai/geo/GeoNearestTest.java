@@ -32,12 +32,10 @@ import com.datastax.driver.core.ResultSet;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.UntypedResultSet;
 import org.apache.cassandra.cql3.restrictions.StatementRestrictions;
-import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.index.sai.SAITester;
 import org.apache.cassandra.index.sai.disk.v1.TermsReader;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
-import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_ENABLE_DEEP_PAGING;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -426,14 +424,11 @@ public class GeoNearestTest extends SAITester
             execute("INSERT INTO %s (k, loc) VALUES (?, ?)", i, GeoUtils.toPoint(i, 0));
 
         String query = "SELECT k FROM %s ORDER BY GEO_DISTANCE(loc, 'POINT(0 0)')";
-        try (WithProperties properties = new WithProperties().set(SAI_ENABLE_DEEP_PAGING, true))
-        {
-            ResultSet rows = executeNetWithPaging(query + " LIMIT 20", 5);
-            assertThat(rows.getAvailableWithoutFetching()).isEqualTo(20);
-            for (int i = 0; i < 20; i++)
-                assertThat(rows.one().getInt("k")).isEqualTo(i);
-            assertThatThrownBy(() -> executeNetWithPaging(query + " LIMIT 1001", 5)).hasMessageContaining("LIMIT");
-        }
+        ResultSet rows = executeNetWithPaging(query + " LIMIT 20", 5);
+        assertThat(rows.getAvailableWithoutFetching()).isEqualTo(20);
+        for (int i = 0; i < 20; i++)
+            assertThat(rows.one().getInt("k")).isEqualTo(i);
+        assertThatThrownBy(() -> executeNetWithPaging(query + " LIMIT 1001", 5)).hasMessageContaining("LIMIT");
     }
 
     @Test

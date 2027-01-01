@@ -24,6 +24,7 @@ import org.apache.cassandra.db.marshal.ByteBufferAccessor;
 import org.apache.cassandra.db.rows.Cell;
 import org.apache.cassandra.db.rows.Row;
 import org.apache.cassandra.index.sai.IndexContext;
+import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.service.reads.sorted.RowKey;
 import org.apache.cassandra.service.reads.sorted.SortedOrder;
 import org.apache.cassandra.service.reads.sorted.SortedPlace;
@@ -80,6 +81,19 @@ public final class ColumnOrder implements SortedOrder
         byte[] bytes = isDescending ? inverted(place.sortKey) : place.sortKey;
         ByteSource.Peekable value = ByteComparable.preencoded(VERSION, bytes, 0, bytes.length - 1).asPeekableBytes(VERSION);
         return index.isLiteral() ? ByteBuffer.wrap(ByteSourceInverse.getUnescapedBytes(value)) : type.fromComparableBytes(ByteBufferAccessor.instance, value, VERSION);
+    }
+
+    @Override
+    public void validate(SortedPlace place)
+    {
+        type.validate(value(place));
+        place.key.clustering(index.columnFamilyStore().metadata().comparator);
+    }
+
+    @Override
+    public IndexMetadata index()
+    {
+        return index.getIndexMetadata();
     }
 
     private static byte[] inverted(byte[] bytes)

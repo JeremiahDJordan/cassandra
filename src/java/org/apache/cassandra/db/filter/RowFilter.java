@@ -207,9 +207,6 @@ public class RowFilter
     public final IndexHints indexHints;
     public final OptimizerOptions optimizerOptions;
     public final BM25Options bm25Options;
-    // Null on ordinary reads, empty on the first page of a sorted read.
-    @Nullable
-    public final ByteBuffer orderingCursor;
     // computed on first use, as reads ask for it for each partition
     private Boolean hasStaticExpression;
     private final boolean needsReconciliation;
@@ -228,17 +225,17 @@ public class RowFilter
 
     protected RowFilter(FilterElement root, boolean needsReconciliation, IndexHints indexHints, OptimizerOptions optimizerOptions)
     {
-        this(root, needsReconciliation, true, indexHints, optimizerOptions, BM25Options.NONE, null);
+        this(root, needsReconciliation, true, indexHints, optimizerOptions, BM25Options.NONE);
     }
 
     private RowFilter(FilterElement root, boolean needsReconciliation, boolean relaxable, IndexHints indexHints,
-                      OptimizerOptions optimizerOptions, BM25Options bm25Options, @Nullable ByteBuffer orderingCursor)
+                      OptimizerOptions optimizerOptions, BM25Options bm25Options)
     {
-        this(root, needsReconciliation, relaxable, indexHints, optimizerOptions, bm25Options, orderingCursor, root.customExpression());
+        this(root, needsReconciliation, relaxable, indexHints, optimizerOptions, bm25Options, root.customExpression());
     }
 
     private RowFilter(FilterElement root, boolean needsReconciliation, boolean relaxable, IndexHints indexHints,
-                      OptimizerOptions optimizerOptions, BM25Options bm25Options, @Nullable ByteBuffer orderingCursor,
+                      OptimizerOptions optimizerOptions, BM25Options bm25Options,
                       @Nullable CustomExpression customExpression)
     {
         this.customExpression = customExpression;
@@ -248,13 +245,12 @@ public class RowFilter
         this.indexHints = indexHints;
         this.optimizerOptions = optimizerOptions;
         this.bm25Options = bm25Options;
-        this.orderingCursor = orderingCursor;
     }
 
     private RowFilter with(FilterElement root, boolean needsReconciliation, boolean relaxable)
     {
         CustomExpression custom = root == this.root ? customExpression : root.customExpression();
-        return new RowFilter(root, needsReconciliation, relaxable, indexHints, optimizerOptions, bm25Options, orderingCursor, custom);
+        return new RowFilter(root, needsReconciliation, relaxable, indexHints, optimizerOptions, bm25Options, custom);
     }
 
     /**
@@ -273,12 +269,7 @@ public class RowFilter
     {
         if (options == bm25Options || isUnsatisfiable())
             return this;
-        return new RowFilter(root, needsReconciliation, relaxable, indexHints, optimizerOptions, options, orderingCursor, customExpression);
-    }
-
-    public RowFilter withOrderingCursor(ByteBuffer cursor)
-    {
-        return new RowFilter(root, needsReconciliation, relaxable, indexHints, optimizerOptions, bm25Options, cursor, customExpression);
+        return new RowFilter(root, needsReconciliation, relaxable, indexHints, optimizerOptions, options, customExpression);
     }
 
     /**
@@ -386,8 +377,6 @@ public class RowFilter
     @Nullable
     private String optionsFeature()
     {
-        if (orderingCursor != null)
-            return "Paging a query ordered by SAI";
         if (bm25Options.isDisjunctive())
             return "A BM25 search with the operator OR or a minimum_should_match";
         if (bm25Options.type() != BM25Options.Type.BEST_FIELDS_PER_WORD)
@@ -1459,7 +1448,7 @@ public class RowFilter
 
         private RowFilter build(FilterElement root)
         {
-            return new RowFilter(root, needsReconciliation, true, indexHints, optimizerOptions, BM25Options.NONE, null,
+            return new RowFilter(root, needsReconciliation, true, indexHints, optimizerOptions, BM25Options.NONE,
                                  hasCustomExpression ? root.customExpression() : null);
         }
 
@@ -4556,7 +4545,6 @@ public class RowFilter
 
     public static class Serializer
     {
-        private static final int ORDERING_CURSOR_FLAG = 0x01;
         private static final int BM25_OPTIONS_FLAG = 0x02;
         private static final int BM25_EXTENDED_OPTIONS_FLAG = 0x04;
 
@@ -4588,18 +4576,14 @@ public class RowFilter
 
             checkSerializable(filter, version);
 
-            boolean hasCursor = filter.orderingCursor != null;
             boolean hasBM25Options = filter.bm25Options.isDisjunctive();
             boolean hasBM25Extended = filter.bm25Options.hasExtendedWireOptions();
             // It was the "is for thrift" boolean, which is always false on versions without these flags.
-            out.writeByte((hasCursor ? ORDERING_CURSOR_FLAG : 0)
-                          | (hasBM25Options ? BM25_OPTIONS_FLAG : 0)
+            out.writeByte((hasBM25Options ? BM25_OPTIONS_FLAG : 0)
                           | (hasBM25Extended ? BM25_EXTENDED_OPTIONS_FLAG : 0));
             IndexHints.serializer.serialize(filter.indexHints, out, version); // hints first because the expressions might need them
             FilterElement.serializer.serialize(filter.root, out, version);
             OptimizerOptions.serializer.serialize(filter.optimizerOptions, out, version);
-            if (hasCursor)
-                ByteBufferUtil.writeWithVIntLength(filter.orderingCursor, out);
             if (hasBM25Options)
                 filter.bm25Options.serialize(out);
             if (hasBM25Extended)
@@ -4630,13 +4614,12 @@ public class RowFilter
             IndexHints indexHints = IndexHints.serializer.deserialize(in, version, metadata);
             FilterElement operation = FilterElement.serializer.deserialize(in, version, metadata, indexHints);
             OptimizerOptions optimizerOptions = OptimizerOptions.serializer.deserialize(in, version);
-            ByteBuffer cursor = (flags & ORDERING_CURSOR_FLAG) != 0 ? ByteBufferUtil.readWithVIntLength(in) : null;
             boolean hasMinimum = (flags & BM25_OPTIONS_FLAG) != 0;
             boolean hasExtended = (flags & BM25_EXTENDED_OPTIONS_FLAG) != 0;
             BM25Options bm25Options = hasMinimum || hasExtended
                                       ? BM25Options.deserialize(in, hasMinimum, hasExtended)
                                       : BM25Options.NONE;
-            return new RowFilter(operation, needsReconciliation, true, indexHints, optimizerOptions, bm25Options, cursor);
+            return new RowFilter(operation, needsReconciliation, true, indexHints, optimizerOptions, bm25Options);
         }
 
         public long serializedSize(RowFilter filter, int version)
@@ -4645,7 +4628,6 @@ public class RowFilter
                    + IndexHints.serializer.serializedSize(filter.indexHints, version)
                    + FilterElement.serializer.serializedSize(filter.root, version)
                    + OptimizerOptions.serializer.serializedSize(filter.optimizerOptions, version)
-                   + (filter.orderingCursor == null ? 0 : ByteBufferUtil.serializedSizeWithVIntLength(filter.orderingCursor))
                    + (filter.bm25Options.isDisjunctive() ? Integer.BYTES : 0)
                    + (filter.bm25Options.hasExtendedWireOptions() ? filter.bm25Options.extendedSerializedSize() : 0);
         }

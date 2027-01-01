@@ -366,11 +366,13 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
         }
 
         /**
-         * The coordinator applies the limit for each partition, as a row of a list can turn out to be old.
+         * The coordinator applies the limit for each partition, as a row of a list can turn out to be old. Only if it asks
+         * no other replica, without digests, further rows of a partition are left out here as well.
          */
         private ScoreOrderedResultRetriever retriever(Iterator<? extends PrimaryKey> keys, long keyBudget)
         {
-            return scoreOrderedRetriever(keys, filterTree, executionController, ordering, sorted.rowLimit(), Integer.MAX_VALUE, keyBudget);
+            int maxRowsPerPartition = sorted.digestVersion() == 0 ? sorted.limits().perPartitionCount() : Integer.MAX_VALUE;
+            return scoreOrderedRetriever(keys, filterTree, executionController, ordering, sorted.rowLimit(), maxRowsPerPartition, keyBudget);
         }
 
         private int nextBatch()
