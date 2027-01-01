@@ -155,7 +155,38 @@ public class PlanTest
         assertTrue(plan instanceof Plan.NumericIndexScan);
         assertEquals(0.5 * factory.tableMetrics.rows, plan.expectedKeys(), 0.01);
         assertEquals(0.5, plan.selectivity(), 0.01);
-        assertEquals(SAI_KEY_COST, plan.costPerKey(), 0.01);
+        assertEquals(8.0, plan.costPerKey(), 0.01);
+    }
+
+    /**
+     * The keys of a filter are cheap from one source, but the same number of keys merged from several costs more than
+     * reading rows in order until enough of them match.
+     */
+    @Test
+    public void filterThenSortDependsOnMergedSources()
+    {
+        assertTrue(sortsKeysOfFilter(1));
+        assertFalse(sortsKeysOfFilter(4));
+    }
+
+    private static boolean sortsKeysOfFilter(int mergedSources)
+    {
+        Orderer orderer = Mockito.mock(Orderer.class);
+        Mockito.when(orderer.getIndexName()).thenReturn("ord_idx");
+        Plan.TableMetrics table = new Plan.TableMetrics(1_000_000, 10, 200, 4);
+        CostEstimator estimator = new CostEstimator(table, 4, 4, 32_768)
+        {
+            @Override
+            public int mergedKeySources(Expression predicate, Plan.DataScope scope)
+            {
+                return mergedSources;
+            }
+        };
+        Plan.Factory factory = new Plan.Factory(KEYSPACE, table, estimator, IndexHints.NONE);
+        Plan.KeysIteration keys = factory.sort(factory.indexScan(saiPred1, 10_000), orderer);
+        return factory.limit(factory.recheckFilter(rowFilter1, factory.fetch(keys)), 10)
+                      .optimize()
+                      .contains(node -> node instanceof Plan.KeysSort);
     }
 
     @Test
@@ -291,7 +322,7 @@ public class PlanTest
         assertTrue(plan instanceof Plan.Union);
         assertEquals(0.75, plan.selectivity(), 0.01);
         assertEquals(0.75 * factory.tableMetrics.rows, plan.expectedKeys(), 0.01);
-        assertEquals( 1.333333333 * (SAI_KEY_COST), plan.costPerKey(), 0.01);
+        assertEquals(10.67, plan.costPerKey(), 0.01);
         assertTrue(plan.fullCost() >= s1.fullCost() + s2.fullCost());
     }
 
@@ -660,18 +691,18 @@ public class PlanTest
         Plan.RowsIteration filter = factory.recheckFilter(RowFilter.builder(true).add(pred1).add(pred2).add(pred4).build(), fetch);
         Plan.RowsIteration limit = factory.limit(filter, 3);
 
-        String expectedPlan = "Limit 3 (rows: 3.0, cost/row: 3895.8, cost: 44171.3..55858.7)\n" +
-                              " └─ Filter pred1 < %s AND pred2 < %<s AND pred4 < %<s (sel: 1.000000000) (rows: 3.0, cost/row: 3895.8, cost: 44171.3..55858.7)\n" +
-                              "     └─ Fetch (rows: 3.0, cost/row: 3895.8, cost: 44171.3..55858.7)\n" +
-                              "         └─ KeysSort (keys: 3.0, cost/key: 3792.4, cost: 44171.3..55548.4)\n" +
+        String expectedPlan = "Limit 3 (rows: 3.0, cost/row: 3895.8, cost: 83671.3..95358.7)\n" +
+                              " └─ Filter pred1 < %s AND pred2 < %<s AND pred4 < %<s (sel: 1.000000000) (rows: 3.0, cost/row: 3895.8, cost: 83671.3..95358.7)\n" +
+                              "     └─ Fetch (rows: 3.0, cost/row: 3895.8, cost: 83671.3..95358.7)\n" +
+                              "         └─ KeysSort (keys: 3.0, cost/key: 3792.4, cost: 83671.3..95048.4)\n" +
                               "            ORDER BY v ANN OF %<s\n" +
-                              "             └─ Union (keys: 1999.0, cost/key: 14.8, cost: 13500.0..43001.3)\n" +
-                              "                 ├─ Intersection (keys: 1000.0, cost/key: 29.4, cost: 9000.0..38401.3)\n" +
-                              "                 │   ├─ NumericIndexScan of pred2_idx (sel: 0.002000000, step: 1.0) (keys: 2000.0, cost/key: 0.1, cost: 4500.0..4700.0)\n" +
+                              "             └─ Union (keys: 1999.0, cost/key: 34.5, cost: 13500.0..82501.3)\n" +
+                              "                 ├─ Intersection (keys: 1000.0, cost/key: 61.0, cost: 9000.0..70001.3)\n" +
+                              "                 │   ├─ NumericIndexScan of pred2_idx (sel: 0.002000000, step: 1.0) (keys: 2000.0, cost/key: 8.0, cost: 4500.0..20500.0)\n" +
                               "                 │   │  predicate: RANGE(pred2, %<s)\n" +
-                              "                 │   └─ NumericIndexScan of pred1_idx (sel: 0.500000000, step: 250.0) (keys: 2000.0, cost/key: 14.6, cost: 4500.0..33701.3)\n" +
+                              "                 │   └─ NumericIndexScan of pred1_idx (sel: 0.500000000, step: 250.0) (keys: 2000.0, cost/key: 22.5, cost: 4500.0..49501.3)\n" +
                               "                 │      predicate: RANGE(pred1, %<s)\n" +
-                              "                 └─ LiteralIndexScan of pred4_idx (sel: 0.001000000, step: 1.0) (keys: 1000.0, cost/key: 0.1, cost: 4500.0..4600.0)\n" +
+                              "                 └─ LiteralIndexScan of pred4_idx (sel: 0.001000000, step: 1.0) (keys: 1000.0, cost/key: 8.0, cost: 4500.0..12500.0)\n" +
                               "                    predicate: RANGE(pred4, %<s)\n";
 
         assertEquals(String.format(expectedPlan, 'X'), limit.toStringRecursive(Redaction.NONE));
@@ -911,8 +942,8 @@ public class PlanTest
 
         testIntersectionsUnderLimit(table10M, List.of(0.1, 0.1, 1.0), List.of(1));
         testIntersectionsUnderLimit(table10M, List.of(0.1, 0.1, 0.5), List.of(1));
-        testIntersectionsUnderLimit(table10M, List.of(0.1, 0.1, 0.2), List.of(2));
-        testIntersectionsUnderLimit(table10M, List.of(0.1, 0.1, 0.1), List.of(2));
+        testIntersectionsUnderLimit(table10M, List.of(0.1, 0.1, 0.2), List.of(1, 2));
+        testIntersectionsUnderLimit(table10M, List.of(0.1, 0.1, 0.1), List.of(1, 2));
 
         testIntersectionsUnderLimit(table10M, List.of(0.01, 0.01, 1.0), List.of(2));
         testIntersectionsUnderLimit(table10M, List.of(0.01, 0.01, 0.5), List.of(2));
@@ -928,7 +959,7 @@ public class PlanTest
         testIntersectionsUnderLimit(table10M, List.of(0.001, 0.2, 1.0), List.of(1));
         testIntersectionsUnderLimit(table10M, List.of(0.001, 0.1, 1.0), List.of(1));
         testIntersectionsUnderLimit(table10M, List.of(0.001, 0.05, 1.0), List.of(1, 2));
-        testIntersectionsUnderLimit(table10M, List.of(0.001, 0.02, 1.0), List.of(2));
+        testIntersectionsUnderLimit(table10M, List.of(0.001, 0.02, 1.0), List.of(1, 2));
         testIntersectionsUnderLimit(table10M, List.of(0.001, 0.001, 1.0), List.of(2));
 
         testIntersectionsUnderLimit(table10M, List.of(0.0001, 1.0, 1.0), List.of(1));
@@ -1007,10 +1038,10 @@ public class PlanTest
         testIntersectionsUnderAnnSort(table1M, Expression.Op.RANGE, List.of(0.1, 1.0, 1.0), List.of(0));
         testIntersectionsUnderAnnSort(table1M, Expression.Op.RANGE, List.of(0.1, 0.1, 1.0), List.of(0, 1));
         testIntersectionsUnderAnnSort(table1M, Expression.Op.RANGE, List.of(0.1, 0.1, 1.0), List.of(0, 1));
-        testIntersectionsUnderAnnSort(table1M, Expression.Op.RANGE, List.of(0.1, 0.1, 0.5), List.of(1));
-        testIntersectionsUnderAnnSort(table1M, Expression.Op.RANGE, List.of(0.1, 0.1, 0.2), List.of(1));
+        testIntersectionsUnderAnnSort(table1M, Expression.Op.RANGE, List.of(0.1, 0.1, 0.5), List.of(0, 1));
+        testIntersectionsUnderAnnSort(table1M, Expression.Op.RANGE, List.of(0.1, 0.1, 0.2), List.of(0, 1));
 
-        testIntersectionsUnderAnnSort(table1M, Expression.Op.RANGE, List.of(0.01, 1.0, 1.0), List.of(1));
+        testIntersectionsUnderAnnSort(table1M, Expression.Op.RANGE, List.of(0.01, 1.0, 1.0), List.of(0, 1));
 
         testIntersectionsUnderAnnSort(table1M, Expression.Op.RANGE, List.of(0.01, 0.01, 1.0), List.of(1));
         testIntersectionsUnderAnnSort(table1M, Expression.Op.RANGE, List.of(0.01, 0.01, 0.5), List.of(1));
@@ -1590,15 +1621,15 @@ public class PlanTest
         assertEquals(singleKeySource.selectivity(), singleKeyPreJaFactory.sort(singleKeySource, andOrderer).selectivity(), 1e-9);
 
         // Stripping an intersection clause after optimization re-checks Bm25IndexScan when the widened KeysSort becomes costlier.
-        Plan.TableMetrics table200k = new Plan.TableMetrics(200_000, 10, 300, 13);
-        Plan.Factory stripFactory = new Plan.Factory(KEYSPACE, table200k, new CostEstimator(table200k, 0, 13, 100_000, 13, 0.5, 1.0), IndexHints.NONE);
+        Plan.TableMetrics table200k = new Plan.TableMetrics(200_000, 10, 300, 8);
+        Plan.Factory stripFactory = new Plan.Factory(KEYSPACE, table200k, new CostEstimator(table200k, 0, 8, 100_000, 8, 0.5, 1.0), IndexHints.NONE);
         Expression eq1 = saiPred("eq1", Expression.Op.EQ, false);
         Expression eq2 = saiPred("eq2", Expression.Op.EQ, false);
         Expression eq3 = saiPred("eq3", Expression.Op.EQ, false);
         Plan.KeysIteration threeLeaf = stripFactory.intersection(Lists.newArrayList(stripFactory.indexScan(eq1, 100_000),
                                                                                     stripFactory.indexScan(eq2, 100_000),
                                                                                     stripFactory.indexScan(eq3, 100_000)));
-        Plan.RowsIteration threeLeafPlan = stripFactory.limit(stripFactory.recheckFilter(rowFilter123, stripFactory.fetch(stripFactory.sort(threeLeaf, andOrderer))), 2800);
+        Plan.RowsIteration threeLeafPlan = stripFactory.limit(stripFactory.recheckFilter(rowFilter123, stripFactory.fetch(stripFactory.sort(threeLeaf, andOrderer))), 6000);
         Plan.RowsIteration optimized = threeLeafPlan.optimize();
         assertTrue(optimized.contains(p -> p instanceof Plan.KeysSort));
         Plan.RowsIteration stripped = optimized.limitIntersectedClauses(2).preferCheaperFormatJABm25Scan();
@@ -1620,6 +1651,12 @@ public class PlanTest
         final double bm25Selectivity;
         final double queryRangeFraction;
         final boolean completeOrderIndex;
+
+        @Override
+        public int mergedKeySources(Expression predicate, Plan.DataScope scope)
+        {
+            return v10FilteredOrderSSTables.total;
+        }
 
         CostEstimator(Plan.TableMetrics metrics)
         {
