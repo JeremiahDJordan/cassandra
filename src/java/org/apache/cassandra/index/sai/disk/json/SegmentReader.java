@@ -19,6 +19,8 @@ package org.apache.cassandra.index.sai.disk.json;
 import java.io.Closeable;
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.IdentityHashMap;
@@ -1110,6 +1112,12 @@ public final class SegmentReader implements Closeable
         private final int bits;
         private final int bitsOfPlace;
         private int[] found = new int[0];
+        /** How many of these {@link #readLoaded} has read. */
+        private int loaded;
+        /** Whether a page wasn't in memory. From then on the ranks are asked for first. */
+        private boolean isAnyMissing;
+        @Nullable
+        private Rebufferer loadedPages;
         private byte[] bytes = new byte[0];
         /** The rows with the path and their ranks, or {@code null} if there is a number for each row, or all rows have the same value. */
         @Nullable
@@ -1258,7 +1266,9 @@ public final class SegmentReader implements Closeable
             boolean isInColumn = isInColumn();
             boolean askForList = list != null && size > 1 && isAsking();
             int pages = 0;
-            for (int i = 0; i < size; )
+            int first = loaded;
+            loaded = 0;
+            for (int i = first; i < size; )
             {
                 if (i >= asked && (isInColumn && isSlow || askForList))
                 {
@@ -1306,6 +1316,54 @@ public final class SegmentReader implements Closeable
         }
 
         /**
+         * Reads the ranks up to the first one that isn't in memory, and asks for the others, so that what is there is looked up once.
+         *
+         * @param rows those of the next call of {@link #ranks}
+         * @return how many were read or asked for
+         */
+        int readOrAskForRanks(int[] rows, int size) throws IOException
+        {
+            loaded = isInColumn() && isAsking() && !isAnyMissing ? readLoaded(rows, size) : 0;
+            isAnyMissing |= loaded < size;
+            return askForRanks(rows, loaded, size);
+        }
+
+        private int readLoaded(int[] rows, int size) throws IOException
+        {
+            if (found.length < size)
+                found = new int[size];
+            if (loadedPages == null)
+                loadedPages = ranks.instantiateRebufferer(null, ReadPattern.RANDOM);
+            for (int i = 0; i < size; )
+            {
+                Rebufferer.BufferHolder page = loadedPages.rebufferIfLoaded(placeOf(rows[i]));
+                if (page == null)
+                    return i;
+                try
+                {
+                    ByteBuffer buffer = page.buffer().order(ByteOrder.LITTLE_ENDIAN);
+                    long start = page.offset();
+                    long end = start + buffer.limit();
+                    for (; i < size && placeOf(rows[i]) + Long.BYTES <= end; i++)
+                        found[i] = checked(rows[i], (int) PackedNumbers.read(buffer, (int) (placeOf(rows[i]) - start), rows[i], bits));
+                    // the next one goes on in another page
+                    if (i < size && placeOf(rows[i]) < end)
+                    {
+                        if (!ranks.rebuffererFactory().isLoaded(end))
+                            return i;
+                        found[i] = rank(rows[i]);
+                        i++;
+                    }
+                }
+                finally
+                {
+                    page.release();
+                }
+            }
+            return size;
+        }
+
+        /**
          * Asks for the ranks of the next rows.
          *
          * @return the first one that wasn't asked for
@@ -1345,6 +1403,8 @@ public final class SegmentReader implements Closeable
         public void close()
         {
             FileUtils.closeQuietly(input, list);
+            if (loadedPages != null)
+                loadedPages.closeReader();
         }
     }
 }

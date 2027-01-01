@@ -193,7 +193,7 @@ public final class SortedFields
 
         int askForRanks(int[] rows, int count) throws IOException
         {
-            return count == 0 ? 0 : column(0).askForRanks(rows, count);
+            return count == 0 ? 0 : column(0).readOrAskForRanks(rows, count);
         }
 
         void collect(int[] rows, int count, int asked, SortedKeys range, @Nullable SortedSearch.Start start, int limit) throws IOException
@@ -248,7 +248,7 @@ public final class SortedFields
                 int asked = 0;
                 if (disk.isAsking())
                 {
-                    asked = second.askForRanks(rows, count);
+                    asked = second.readOrAskForRanks(rows, count);
                     disk.startAsked();
                 }
                 ranks = second.ranks(rows, count, asked);
@@ -642,9 +642,9 @@ public final class SortedFields
                 }
             }
 
-            private int askForRanks(int[] rows, int count)
+            private int readOrAskForRanks(int[] rows, int count) throws IOException
             {
-                return column == null ? 0 : column.askForRanks(rows, 0, count);
+                return column == null ? 0 : column.readOrAskForRanks(rows, count);
             }
 
             private int[] ranks(int[] rows, int count, int asked) throws IOException

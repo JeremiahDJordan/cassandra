@@ -2184,7 +2184,7 @@ public final class SortedSearch
 
         private void askForRanks() throws IOException
         {
-            ranksAsked = fields == null ? column.askForRanks(collectedRows, 0, collectedCount)
+            ranksAsked = fields == null ? column.readOrAskForRanks(collectedRows, collectedCount)
                                         : fields().askForRanks(collectedRows, collectedCount);
         }
 

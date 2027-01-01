@@ -792,6 +792,49 @@ public class SegmentTest
         }
     }
 
+    /**
+     * Ranks are read from the pages that are in memory, none, some or all, and only the other pages are asked for.
+     */
+    @Test
+    public void testRanksOfPagesInMemory() throws Throwable
+    {
+        assumeTrue(isCached);
+        String[] documents = new String[60_000];
+        Arrays.setAll(documents, row -> "{\"n\":" + row * 7919L % documents.length + '}');
+        SegmentFiles files = new SegmentFiles(write(documents));
+        File ranksFile = files.file(SegmentFiles.Component.RANKS).toCanonical();
+        int[] tested = IntStream.range(0, documents.length).filter(row -> row % 300 < 2).toArray();
+        Injections.Counter asked = Injections.newCounter("asked_for_pages_of_ranks")
+                                             .add(InvokePointBuilder.newInvokePoint().onClass(SegmentReader.class).onMethod("askForRanks"))
+                                             .build();
+        Injections.inject(asked);
+        try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_MAPPED, false);
+             Prefetches request = new Prefetches();
+             SegmentReader segment = new SegmentReader(files.forSearches()).forSearch(request))
+        {
+            for (int rowsInMemory : new int[]{ 0, 25_000, documents.length })
+            {
+                ChunkCache.instance.invalidateFileNow(ranksFile);
+                try (SegmentReader.RankColumn column = segment.column(SegmentKeys.prefix("n", SegmentKeys.VALUE)))
+                {
+                    for (int row = 0; row < rowsInMemory; row++)
+                        column.rank(row);
+                    asked.reset();
+                    int count = column.readOrAskForRanks(tested, tested.length);
+                    assertThat(asked.get() > 0).as("%d rows in memory", rowsInMemory).isEqualTo(rowsInMemory < documents.length);
+                    segment.startAsked();
+                    int[] ranks = column.ranks(tested, tested.length, count);
+                    for (int i = 0; i < tested.length; i++)
+                        assertEquals(tested[i] * 7919L % documents.length + 1, ranks[i]);
+                }
+            }
+        }
+        finally
+        {
+            Injections.deleteAll();
+        }
+    }
+
     private static RowsOfLists rowsOfLists(SegmentCursor cursor, int listCount, int rowCount) throws IOException
     {
         List<PostingList> lists = new ArrayList<>();
