@@ -26,9 +26,11 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -40,6 +42,8 @@ import javax.annotation.Nullable;
 import com.carrotsearch.hppc.IntArrayList;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Throwables;
+import org.apache.cassandra.index.json.text.SearchSteps;
+import org.apache.lucene.util.SparseFixedBitSet;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -74,8 +78,8 @@ public final class SharedRows<S extends SharedRows.Source<S>> implements Closeab
     private static final String NAME = "-SharedRows-";
     private static final String SUFFIX = ".rows";
     private static final Pattern NAME_OF_FILE = Pattern.compile("([0-9a-f]{32})-(.+)" + NAME + ".*");
-    /** A new list takes the last one of the segment in as long as that isn't so many times as long, so that there are few, and each row is written a few times. */
-    private static final int GROWTH = 4;
+    /** So many lists of a segment stay apart, each with the rows that it shares with one other. Searches leave out those of segments that don't matter to them. */
+    private static final int MAX_RUNS = 16;
     static final int ROWS_BETWEEN_CHECKS = 1024;
     /** What one thread compares at once. */
     @VisibleForTesting
@@ -189,6 +193,8 @@ public final class SharedRows<S extends SharedRows.Source<S>> implements Closeab
     {
         /** The keys of the segments that it was compared with and that are still there. Guarded by the lists. */
         private final Set<String> others;
+        /** The same with those that have gone since. */
+        private final Set<String> compared;
         private final int count;
         private final File file;
         /** {@code null} if there are no rows. */
@@ -200,6 +206,7 @@ public final class SharedRows<S extends SharedRows.Source<S>> implements Closeab
         private Run(Set<String> others, File file, SharedRowsFile rows)
         {
             this.others = others;
+            this.compared = Set.copyOf(others);
             this.file = file;
             this.count = rows.count();
             this.rows = count > 0 ? rows : null;
@@ -224,13 +231,20 @@ public final class SharedRows<S extends SharedRows.Source<S>> implements Closeab
     }
 
     private static final Run[] NO_RUNS = new Run[0];
+    /** In the place of the keys of all segments. No segment has this one. */
+    private static final Set<String> ALL = Collections.singleton("");
 
     /**
      * The lists of some segments.
      */
     public final class View implements Closeable
     {
+        /** The rows that searches with other columns share are others. */
+        private static final int MAX_MARKS = 16;
+
         private final Map<S, Run[]> runs = new IdentityHashMap<>();
+        /** For the segments that some searches asked about, each row that is in one of its lists. */
+        private final Map<Set<String>, Map<S, SparseFixedBitSet>> marks = new ConcurrentHashMap<>();
 
         /**
          * @return whether this was made for these segments, and perhaps others
@@ -263,10 +277,51 @@ public final class SharedRows<S extends SharedRows.Source<S>> implements Closeab
          */
         public long count(S segment)
         {
+            return count(segment, null);
+        }
+
+        /**
+         * @param others the keys of the other segments, {@code null} for all
+         */
+        long count(S segment, @Nullable Set<String> others)
+        {
             long count = 0;
             for (Run run : runs.getOrDefault(segment, NO_RUNS))
-                count += run.count;
+                count += isWith(run, others) ? run.count : 0;
             return count;
+        }
+
+        /**
+         * @param others as for {@link #count}
+         * @return the same rows as {@link #open}, kept for the next search. Not to be changed
+         */
+        SparseFixedBitSet marks(S segment, @Nullable Set<String> others, SearchLimit work) throws IOException
+        {
+            Set<String> key = others == null ? ALL : others;
+            if (marks.size() > MAX_MARKS && !marks.containsKey(key))
+                marks.clear();
+            Map<S, SparseFixedBitSet> ofOthers = marks.computeIfAbsent(key, ofKey -> new ConcurrentHashMap<>());
+            SparseFixedBitSet known = ofOthers.get(segment);
+            if (known != null)
+                return known;
+            SparseFixedBitSet rows = new SparseFixedBitSet(Math.max(1, segment.rowCount()));
+            try (Reader reader = open(segment, others))
+            {
+                int steps = 0;
+                for (int row = reader.firstFrom(0); row < rows.length(); row = reader.firstFrom(row + 1))
+                {
+                    rows.set(row);
+                    if ((++steps & ROWS_BETWEEN_CHECKS - 1) == 0)
+                        work.spend(ROWS_BETWEEN_CHECKS * SearchSteps.ENTRY);
+                }
+            }
+            ofOthers.put(segment, rows);
+            return rows;
+        }
+
+        private boolean isWith(Run run, @Nullable Set<String> others)
+        {
+            return others == null || !Collections.disjoint(run.compared, others);
         }
 
         /**
@@ -296,12 +351,20 @@ public final class SharedRows<S extends SharedRows.Source<S>> implements Closeab
 
         public Reader open(S segment)
         {
+            return open(segment, null);
+        }
+
+        /**
+         * @param others as for {@link #count}
+         */
+        Reader open(S segment, @Nullable Set<String> others)
+        {
             List<RowList> lists = new ArrayList<>();
             try
             {
                 for (Run run : runs.getOrDefault(segment, NO_RUNS))
                 {
-                    if (run.count > 0)
+                    if (run.count > 0 && isWith(run, others))
                         lists.add(run.rows.open());
                 }
                 return new Reader(lists);
@@ -1073,11 +1136,9 @@ public final class SharedRows<S extends SharedRows.Source<S>> implements Closeab
 
     private void addAll(S segment, List<Comparison> comparisons) throws IOException
     {
-        List<S> sharing = new ArrayList<>();
+        Map<S, Comparison> sharing = new LinkedHashMap<>();
         List<S> notSharing = new ArrayList<>();
         List<S> zeroOthers = new ArrayList<>();
-        List<RowList> lists = new ArrayList<>();
-        long count = 0;
         for (Comparison comparison : comparisons)
         {
             if (!comparison.isDone())
@@ -1101,17 +1162,15 @@ public final class SharedRows<S extends SharedRows.Source<S>> implements Closeab
                 zeroOthers.add(comparison.other);
             if (sharedInSeg > 0)
             {
-                sharing.add(comparison.other);
-                lists.add(comparison.rowsOf(segment));
-                count += sharedInSeg;
+                sharing.put(comparison.other, comparison);
             }
             else
             {
                 notSharing.add(comparison.other);
             }
         }
-        if (!sharing.isEmpty())
-            add(segment, sharing, lists, count);
+        for (Map.Entry<S, Comparison> with : sharing.entrySet())
+            add(segment, Collections.singletonList(with.getKey()), Collections.singletonList(with.getValue().rowsOf(segment)), with.getValue().countOf(segment));
         for (int i = 0; i < zeroOthers.size(); i++)
             add(zeroOthers.get(i), Collections.singletonList(segment), Collections.emptyList(), 0);
         if (!notSharing.isEmpty())
@@ -1135,16 +1194,16 @@ public final class SharedRows<S extends SharedRows.Source<S>> implements Closeab
                 if (isGone(segment))
                     return;
                 List<Run> ofSegment = runs.getOrDefault(key, Collections.emptyList());
-                long all = count;
-                for (int i = ofSegment.size() - 1; i >= 0 && ofSegment.get(i).count <= GROWTH * all; i--)
+                for (int i = ofSegment.size() - 1; i >= 0; i--)
                 {
                     Run last = ofSegment.get(i);
                     // those without rows stay among themselves
                     if (last.count == 0 && count > 0)
                         continue;
+                    if (last.count > 0 && (count == 0 || ofSegment.size() < MAX_RUNS || merged.size() >= MAX_RUNS / 2))
+                        break;
                     last.references.incrementAndGet();
                     merged.add(last);
-                    all += last.count;
                     others.addAll(last.others);
                 }
             }

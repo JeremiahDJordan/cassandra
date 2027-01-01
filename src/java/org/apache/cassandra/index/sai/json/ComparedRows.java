@@ -23,6 +23,7 @@ import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Predicate;
 import java.util.TreeSet;
 import java.util.concurrent.locks.ReentrantLock;
 
@@ -70,13 +71,19 @@ final class ComparedRows
     /**
      * For merged documents.
      *
-     * @return the rows of which a memtable has another part, {@code null} if there are none
+     * @param others which other sources count
+     * @return the rows of which a memtable has another part, or one of a memtable of which another source has one, {@code null} if there are none
      */
     @Nullable
-    List<SharedInMemory.Rows> sharedWithMemtables(Source source)
+    List<SharedInMemory.Rows> sharedWithMemtables(Source source, Predicate<Source> others)
     {
-        List<SharedInMemory.Rows> shared = parts.get(source).shared;
-        shared.removeIf(SharedInMemory.Rows::isEmpty);
+        Part part = parts.get(source);
+        List<SharedInMemory.Rows> shared = new ArrayList<>(part.shared.size());
+        for (int i = 0; i < part.shared.size(); i++)
+        {
+            if (others.test(part.sharedWith.get(i)) && !part.shared.get(i).isEmpty())
+                shared.add(part.shared.get(i));
+        }
         return shared.isEmpty() ? null : shared;
     }
 
@@ -575,6 +582,8 @@ final class ComparedRows
         Part left = parts.get(shard);
         Part right = parts.get(source);
         pair.apply(shard.end, left, right);
+        left.sharesWith(source);
+        right.sharesWith(shard);
         if (pair.hasDivisions())
             divisions.add(() -> pair.divide(shard.end, left, right, work));
     }
@@ -619,6 +628,8 @@ final class ComparedRows
         private SparseFixedBitSet replaced;
         private Prefix prefixes;
         final List<SharedInMemory.Rows> shared = new ArrayList<>();
+        /** The other source of each. */
+        private final List<Source> sharedWith = new ArrayList<>();
         private IntIntHashMap added;
         private int[] rows = NONE;
         private int[] groups = NONE;
@@ -633,6 +644,12 @@ final class ComparedRows
                 rows = base.rows;
                 groups = base.groups;
             }
+        }
+
+        private void sharesWith(Source other)
+        {
+            while (sharedWith.size() < shared.size())
+                sharedWith.add(other);
         }
 
         boolean replaced(int row)
