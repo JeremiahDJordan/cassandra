@@ -109,6 +109,8 @@ public class TxnWrite extends AbstractKeySorted<TxnWrite.LateBindWrite> implemen
     {
         final long timestampOffset;
         final long nowInSec;
+        // a statement of a conditional batch can have stored its own timestamp, which the execution time has to replace
+        private boolean hasOtherTimestamps;
 
         public TimeOffsetHeaderDeserializer(long timestamp, long nowInSec)
         {
@@ -119,7 +121,11 @@ public class TxnWrite extends AbstractKeySorted<TxnWrite.LateBindWrite> implemen
         @Override
         protected SerializationHeader construct(TableMetadata metadata, RegularAndStaticColumns columns, EncodingStats stats)
         {
-            Invariants.require(stats.minTimestamp <= 1); // shouldn't be possible to write no timestamp, but could write only a deletion timestamp
+            if (stats.minTimestamp > ENCODED_TIMESTAMP)
+            {
+                hasOtherTimestamps = true;
+                return super.construct(metadata, columns, stats);
+            }
             long minTimestamp = stats.minTimestamp + timestampOffset;
             long minLocalDeletionTime =  stats.minLocalDeletionTime + nowInSec; // unconditionally add nowInSec, to avoid latent bug where there's real data with TTL == DELETION_TIME_EPOCH
             return super.construct(metadata, columns, new EncodingStats(minTimestamp, minLocalDeletionTime, stats.minTTL));
@@ -302,6 +308,11 @@ public class TxnWrite extends AbstractKeySorted<TxnWrite.LateBindWrite> implemen
             this.baseUpdate = baseUpdate;
             this.referenceOps = referenceOps;
             this.timestampOrTtl = timestampOrTtl;
+        }
+
+        public Fragment with(PartitionUpdate baseUpdate, TxnReferenceOperations referenceOps)
+        {
+            return new Fragment(timestampOrTtl, key, index, baseUpdate, referenceOps);
         }
 
         private static final long MIN_ENCODED_TTL = -1L - Attributes.MAX_TTL;
@@ -611,10 +622,10 @@ public class TxnWrite extends AbstractKeySorted<TxnWrite.LateBindWrite> implemen
             // These updates are persisted only in TxnUpdate and not in TxnWrite to avoid duplication.
             // If normalised, they are bound to executeAt by offsetting during deserialization; otherwise we must rebase.
             int completeFrom = updates.size();
-            txnUpdate.completeWritesForKey(updates, conditionalBlockBitSet, (RoutableKey) key, tables,
-                                           decodeWithOffset ? new TimeOffsetHeaderDeserializer(timestamp, nowInSec) : STABLE);
+            TimeOffsetHeaderDeserializer offset = decodeWithOffset ? new TimeOffsetHeaderDeserializer(timestamp, nowInSec) : null;
+            txnUpdate.completeWritesForKey(updates, conditionalBlockBitSet, (RoutableKey) key, tables, offset == null ? STABLE : offset);
 
-            if (!preserveTimestamps && !decodeWithOffset)
+            if (!preserveTimestamps && (offset == null || offset.hasOtherTimestamps))
             {
                 // rebase each before merging, so that tombstones (at timestamp - 1) do not shadow our own writes
                 for (int i = completeFrom ; i < updates.size() ; ++i)

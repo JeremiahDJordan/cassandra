@@ -64,6 +64,11 @@ public class Attributes
         this.timeToLive = timeToLive;
     }
 
+    public Attributes withoutTimestamp()
+    {
+        return timestamp == null ? this : new Attributes(null, timeToLive);
+    }
+
     public void addFunctionsTo(List<Function> functions)
     {
         if (timestamp != null)

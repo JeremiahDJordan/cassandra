@@ -3390,7 +3390,7 @@ public abstract class AccordCQLTestBase extends AccordTestBase
                                                              "DELETE FROM " + qualifiedAccordTableName + " WHERE id = 1 AND c > 0 AND c < 10; \n" +
                                                              "APPLY BATCH;");
                 Object[][] rangeDeletionCheck = coordinator.execute("SELECT id, c, v, s FROM " + qualifiedAccordTableName + " WHERE id = 1", ConsistencyLevel.SERIAL);
-                assertArrayEquals(new Object[] { 1, 2, 7, 8 }, rangeDeletionCheck[0]);
+                assertArrayEquals(new Object[] { 1, null, null, 8 }, rangeDeletionCheck[0]);
                 assertEquals(1, rangeDeletionCheck.length);
 
                 // Make sure all the consensus using queries actually were run on Accord
