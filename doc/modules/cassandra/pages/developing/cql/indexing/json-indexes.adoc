@@ -727,7 +727,7 @@ Rows and number come from the same files and memtables of a replica, but rows th
 * It is refused with `knn`, `ORDER BY ... ANN OF`, aggregates such as `count(*)`, `GROUP BY`, `DISTINCT`, and `PER PARTITION LIMIT`.
 * The query has the time of `aggregation_request_timeout`, but not more than `native_transport_timeout`. It fails if the number can't be found in this time.
 * `FACET BY` can be used with it.
-* A search of several named partitions without a sort gives them in the order of their tokens, and without the option in the order of their keys.
+* A search of several named partitions without a sort gives them in the order of their tokens, and without the option in the order of their keys. So a `LIMIT` can give other rows. Add a sort if the order matters.
 
 === Facets
 
