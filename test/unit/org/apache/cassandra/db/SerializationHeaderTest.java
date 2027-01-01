@@ -23,10 +23,12 @@ import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Callable;
 import java.util.function.BiFunction;
@@ -78,11 +80,18 @@ import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.ColumnMetadata;
+import org.apache.cassandra.schema.CompressionParams;
+import org.apache.cassandra.schema.SchemaConstants;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.schema.TableMetadataRef;
 import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
 
+import static org.apache.cassandra.db.rows.UnfilteredSerializerTest.INT_DELETION_TIME_ROW;
+import static org.apache.cassandra.db.rows.UnfilteredSerializerTest.UINT_DELETION_TIME_ROW;
+import static org.apache.cassandra.db.rows.UnfilteredSerializerTest.setsRow;
+import static org.apache.cassandra.db.rows.UnfilteredSerializerTest.setsStats;
+import static org.apache.cassandra.db.rows.UnfilteredSerializerTest.setsTable;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -196,6 +205,76 @@ public class SerializationHeaderTest
                 readerWithRegular.selfRef().close();
             FileUtils.deleteRecursive(dir);
         }
+    }
+
+    @Test
+    public void testLiveComplexDeletionInSSTables() throws IOException
+    {
+        TableMetadata sets = setsTable().unbuild().compression(CompressionParams.noCompression()).build();
+        Supplier<SequenceBasedSSTableId> id = Util.newSeqGen();
+        File dir = new File(Files.createTempDir());
+        try
+        {
+            for (Version version : new Version[]{ BigFormat.getInstance().getVersion("nb"), BtiFormat.getInstance().getVersion("cc"),
+                                                  BigFormat.getInstance().getVersion("oa"), BtiFormat.getInstance().getVersion("da") })
+            {
+                Descriptor descriptor = new Descriptor(version, dir, sets.keyspace, sets.name, id.get());
+                try (LifecycleTransaction txn = LifecycleTransaction.offline(OperationType.WRITE, TableMetadataRef.forOfflineTools(sets));
+                     SSTableWriter writer = descriptor.getFormat().getWriterFactory()
+                                                      .builder(descriptor)
+                                                      .setTableMetadataRef(TableMetadataRef.forOfflineTools(sets))
+                                                      .setKeyCount(1)
+                                                      .setSerializationHeader(new SerializationHeader(true, sets, sets.regularAndStaticColumns(), setsStats()))
+                                                      .setMetadataCollector(new MetadataCollector(sets.comparator))
+                                                      .addDefaultComponents(Collections.emptySet())
+                                                      .build(txn, null))
+                {
+                    writer.append(PartitionUpdate.singleRowUpdate(sets, sets.partitioner.decorateKey(Int32Type.instance.decompose(0)), setsRow(sets)).unfilteredIterator());
+                    writer.finish(false, null);
+                    txn.finish();
+                }
+                String data = ByteBufferUtil.bytesToHex(ByteBuffer.wrap(Files.toByteArray(descriptor.fileFor(SSTableFormat.Components.DATA).toJavaIOFile())));
+                // the row body, after the row flags of the message form: the sizes before it in the sstable depend on the partition
+                String body = (version.hasUIntDeletionTime() ? UINT_DELETION_TIME_ROW : INT_DELETION_TIME_ROW).substring(2);
+                assertThat(data).as(version.toString()).contains(body);
+            }
+        }
+        finally
+        {
+            FileUtils.deleteRecursive(dir);
+        }
+    }
+
+    @Test
+    public void testWithoutDeprecatedSystemColumns()
+    {
+        TableMetadata system = TableMetadata.builder(SchemaConstants.SCHEMA_KEYSPACE_NAME, "tab")
+                                            .addPartitionKeyColumn("k", Int32Type.instance)
+                                            .addRegularColumn("v", Int32Type.instance)
+                                            .recordDeprecatedSystemColumn("old", Int32Type.instance)
+                                            .build();
+        assertThat(columnNames(system)).containsExactly("v");
+
+        // a user table keeps the column whatever the drop time
+        TableMetadata user = TableMetadata.builder(KEYSPACE, "tab")
+                                          .addPartitionKeyColumn("k", Int32Type.instance)
+                                          .addRegularColumn("v", Int32Type.instance)
+                                          .recordColumnDrop(ColumnMetadata.regularColumn(KEYSPACE, "tab", "old", Int32Type.instance), Long.MAX_VALUE)
+                                          .build();
+        assertThat(columnNames(user)).containsExactly("old", "v");
+    }
+
+    private static List<String> columnNames(TableMetadata metadata)
+    {
+        RegularAndStaticColumns columns = RegularAndStaticColumns.builder()
+                                                                 .add(metadata.getColumn(ByteBufferUtil.bytes("v")))
+                                                                 .add(metadata.getDroppedColumn(ByteBufferUtil.bytes("old")))
+                                                                 .build();
+        SerializationHeader header = SerializationHeader.make(metadata, columns, EncodingStats.NO_STATS);
+        List<String> names = new ArrayList<>();
+        for (ColumnMetadata column : header.columns())
+            names.add(column.name.toString());
+        return names;
     }
 
     @Test
@@ -343,11 +422,9 @@ public class SerializationHeaderTest
      * in that mode is written with the local deletion time delta that a 32-bit reader, as DSE 6 and Cassandra 3.x
      * have, decodes to {@code Integer.MAX_VALUE}, and is sized so; in that mode also at the versions from 4.0 on
      * without extended deletion times (12, the version of the rows of {@code system.paxos} and
-     * {@code system.batches}). At the
-     * other versions, and in the other modes at every version from 4.0 on, LIVE is written as without a version; other
-     * deletion times are written as without a version at every version. {@code DSE_5_1} writes the LIVE of a message
-     * at the versions without extended deletion times as the DSE 6 modes do, and the LIVE of an sstable as without a
-     * version.
+     * {@code system.batches}). The other modes write the LIVE of a message at every version without extended deletion
+     * times as the DSE 6 modes do. At the other versions LIVE is written as without a version; other deletion times are
+     * written as without a version at every version.
      */
     @Test
     public void testLiveDeletionTimeForPre40Peers() throws IOException
@@ -398,8 +475,8 @@ public class SerializationHeaderTest
                 for (SerializationHeader header : new SerializationHeader[]{ forMessaging, forSSTable })
                     assertThat(written(header, deletion, version.value)).isEqualTo(written(header, deletion));
             }
-            // the other modes keep the default encoding in every message from 4.0 on, 12 included, but DSE_5_1 at the
-            // versions without extended deletion times
+            // the other modes write LIVE in that form in every message at a version from 4.0 on without extended
+            // deletion times, 12 included, and with the default encoding at the other versions
             for (StorageCompatibilityMode mode : StorageCompatibilityMode.values())
             {
                 if (mode.isDse6())
@@ -410,7 +487,7 @@ public class SerializationHeaderTest
                     if (version.value < MessagingService.VERSION_40)
                         continue;
                     byte[] live = written(forMessaging, DeletionTime.LIVE, version.value);
-                    if (mode.isDse51() && !version.supportsExtendedDeletionTime)
+                    if (!version.supportsExtendedDeletionTime)
                     {
                         try (DataInputBuffer in = new DataInputBuffer(live))
                         {
@@ -483,7 +560,7 @@ public class SerializationHeaderTest
             DatabaseDescriptor.setStorageCompatibilityMode(previous);
             for (int version : pre40)
                 assertThat(written(forMessaging, DeletionTime.LIVE, version))
-                    .isEqualTo(written(forMessaging, DeletionTime.LIVE));
+                    .isEqualTo(written(forMessaging, DeletionTime.LIVE, MessagingService.VERSION_40));
             for (MessagingService.Version version : MessagingService.Version.values())
                 assertThat(written(forSSTable, DeletionTime.LIVE, version.value))
                     .isEqualTo(written(forSSTable, DeletionTime.LIVE));
@@ -540,12 +617,12 @@ public class SerializationHeaderTest
         SerializationHeader forMe = sstable.forSSTableVersion(me);
         assertThat(forMe).isNotSameAs(sstable);
         assertThat(forMe.forSSTableVersion(me)).isSameAs(forMe);
-        for (String version : new String[]{ "nb", "oa" })
-        {
-            assertThat(BigFormat.getInstance().getVersion(version).hasPre40Encoding()).as(version).isFalse();
-            assertThat(sstable.forSSTableVersion(BigFormat.getInstance().getVersion(version))).isSameAs(sstable);
-        }
-        assertThat(sstable.forSSTableVersion(BtiFormat.getInstance().getVersion("bb"))).isSameAs(sstable);
+        for (Version version : new Version[]{ BigFormat.getInstance().getVersion("oa"), BtiFormat.getInstance().getVersion("da") })
+            assertThat(sstable.forSSTableVersion(version)).as(version.toString()).isSameAs(sstable);
+        // the other versions with 32-bit deletion times write LIVE as me does
+        for (Version version : new Version[]{ BigFormat.getInstance().getVersion("nb"), BtiFormat.getInstance().getVersion("bb"),
+                                              BtiFormat.getInstance().getVersion("cc") })
+            assertThat(sstable.forSSTableVersion(version)).as(version.toString()).isNotSameAs(sstable);
         SerializationHeader messaging = new SerializationHeader(false, metadata, columns, stats);
         assertThat(messaging.forSSTableVersion(me)).isSameAs(messaging);
 
@@ -578,10 +655,10 @@ public class SerializationHeaderTest
                 assertThat(out.toByteArray()).isEqualTo(expected.toByteArray());
             }
         }
-        // the header of a me sstable reused by the writer of another version (a scrub, a stream) writes it as nb does
-        SerializationHeader backToNb = forMe.forSSTableVersion(BigFormat.getInstance().getVersion("nb"));
-        assertThat(backToNb).isNotSameAs(forMe);
-        for (SerializationHeader header : new SerializationHeader[]{ sstable, messaging, backToNb })
+        // the header of a me sstable reused by the writer of another version (a scrub, a stream) writes it as oa does
+        SerializationHeader backToOa = forMe.forSSTableVersion(BigFormat.getInstance().getVersion("oa"));
+        assertThat(backToOa).isNotSameAs(forMe);
+        for (SerializationHeader header : new SerializationHeader[]{ sstable, messaging, backToOa })
         {
             try (DataOutputBuffer out = new DataOutputBuffer())
             {

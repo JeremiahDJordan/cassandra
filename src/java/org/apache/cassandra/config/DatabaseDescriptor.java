@@ -94,6 +94,7 @@ import org.apache.cassandra.fql.FullQueryLoggerOptions;
 import org.apache.cassandra.gms.IFailureDetector;
 import org.apache.cassandra.io.FSWriteError;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
+import org.apache.cassandra.io.sstable.format.big.BigFormat;
 import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
 import org.apache.cassandra.io.storage.StorageProvider;
 import org.apache.cassandra.io.util.DiskOptimizationStrategy;
@@ -556,6 +557,9 @@ public class DatabaseDescriptor
         applySslContext();
 
         applyStartupChecks();
+
+        if (daemonInitialized && storageCompatibilityMode == StorageCompatibilityMode.CASSANDRA_5)
+            Cassandra5ModeChecks.validateConfiguration(conf);
     }
 
     private static void applySimpleConfig()
@@ -1716,7 +1720,7 @@ public class DatabaseDescriptor
     {
         SSTableFormat<?, ?> selectedFormat;
         if (StringUtils.isBlank(selectedFormatName))
-            selectedFormatName = BtiFormat.NAME;
+            selectedFormatName = getOnDiskStorageCompatibilityMode() == StorageCompatibilityMode.CASSANDRA_4 ? BigFormat.NAME : BtiFormat.NAME;
         selectedFormat = sstableFormats.get(selectedFormatName);
         if (selectedFormat == null)
             throw new ConfigurationException(String.format("Selected sstable format '%s' is not available.", selectedFormatName));
@@ -1735,6 +1739,9 @@ public class DatabaseDescriptor
             storageCompatibilityMode = conf.storage_compatibility_mode;
 
         DseCompatibilityConfig.apply(conf);
+
+        if (getOnDiskStorageCompatibilityMode() == StorageCompatibilityMode.CASSANDRA_5)
+            Cassandra5ModeChecks.validateMode(daemonInitialized);
     }
 
     private static void applySSTableFormats()
@@ -1744,6 +1751,7 @@ public class DatabaseDescriptor
         if (factories.isEmpty())
             factories = ImmutableList.of(new BtiFormat.BtiFormatFactory());
         applySSTableFormats(factories, conf.sstable);
+        conf.sstable.selected_format = selectedSSTableFormat.name();
     }
 
     private static void applySSTableFormats(Iterable<SSTableFormat.Factory> factories, Config.SSTableConfig sstableFormatsConfig)
@@ -1770,7 +1778,11 @@ public class DatabaseDescriptor
         selectedSSTableFormat = getAndValidateWriteFormat(sstableFormats, sstableFormatsConfig.selected_format);
 
         sstableFormats.values().forEach(SSTableFormat::allComponents); // make sure to reach all supported components for a type so that we know all of them are registered
-        logger.info("Supported sstable formats are: {}", sstableFormats.values().stream().map(f -> f.name() + " -> " + f.getClass().getName() + " with singleton components: " + f.allComponents()).collect(Collectors.joining(", ")));
+        logger.info("Supported sstable formats are: {}", sstableFormats.values().stream()
+                                                                    .map(f -> f.name() + " -> " + f.getClass().getName() +
+                                                                              " writing version " + f.getLatestVersion() +
+                                                                              " with singleton components: " + f.allComponents())
+                                                                    .collect(Collectors.joining(", ")));
     }
 
     /**
@@ -4301,7 +4313,6 @@ public class DatabaseDescriptor
         return conf.stream_entire_sstables;
     }
 
-    @VisibleForTesting
     public static boolean setStreamEntireSSTables(boolean value)
     {
         return conf.stream_entire_sstables = value;

@@ -42,7 +42,6 @@ import org.apache.cassandra.db.ConsistencyLevel;
 import org.apache.cassandra.fql.FullQueryLoggerOptions;
 import org.apache.cassandra.index.internal.CassandraIndex;
 import org.apache.cassandra.io.compress.BufferType;
-import org.apache.cassandra.io.sstable.format.bti.BtiFormat;
 import org.apache.cassandra.repair.autorepair.AutoRepairConfig;
 import org.apache.cassandra.service.StartupChecks.StartupCheckType;
 import org.apache.cassandra.utils.StorageCompatibilityMode;
@@ -395,7 +394,8 @@ public class Config
 
     public static class SSTableConfig
     {
-        public String selected_format = BtiFormat.NAME;
+        // bti, or big in storage_compatibility_mode CASSANDRA_4, when not set
+        public String selected_format = "";
         public Map<String, Map<String, String>> format = new HashMap<>();
     }
 
@@ -1266,8 +1266,8 @@ public class Config
 
     /**
      * How the requests using a feature that older nodes don't support check the messaging versions of the other nodes
-     * (see {@code org.apache.cassandra.gms.DataStaxFeatureSupport}): ANN options, index hints, SAI optimizer options
-     * and GROUP BY functions, which every node that the query can contact must read.
+     * (see {@code org.apache.cassandra.gms.DataStaxFeatureSupport}): the DataStax-only filters, ANN options, index
+     * hints, SAI optimizer options and GROUP BY functions, which every node that the query can contact must read.
      */
     public enum NewFeaturePeerVersionCheck
     {

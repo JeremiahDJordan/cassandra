@@ -48,9 +48,11 @@ import org.apache.cassandra.locator.InetAddressAndPort;
 import org.apache.cassandra.locator.Replica;
 import org.apache.cassandra.metrics.MessagingMetrics;
 import org.apache.cassandra.service.AbstractWriteResponseHandler;
+import org.apache.cassandra.service.ApacheUpgradePath;
 import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.ExecutorUtils;
 import org.apache.cassandra.utils.FBUtilities;
+import org.apache.cassandra.utils.StorageCompatibilityMode;
 import org.apache.cassandra.utils.concurrent.AsyncPromise;
 import org.apache.cassandra.utils.concurrent.FutureCombiner;
 
@@ -229,10 +231,11 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
         VERSION_DS_11(MessagingService.VERSION_DS_11, false),
         VERSION_DS_12(MessagingService.VERSION_DS_12, false), // adds index hints (CNDB-13129)
         VERSION_DS_20(MessagingService.VERSION_DS_20, true), // DS Converged Cassandra 5.0
+        VERSION_DS_22(MessagingService.VERSION_DS_22, true), // DS Converged Cassandra 5.0.10, serialized as DS 20
         VERSION_DSE_68(MessagingService.VERSION_DSE_68, false), // DSE 6.8
         ;
 
-        public static final Version CURRENT = VERSION_DS_20; // TODO - we should consider what should be there - also there is CASSANDRA-19126 which changes the logic here
+        public static final Version CURRENT = VERSION_DS_22; // TODO - we should consider what should be there - also there is CASSANDRA-19126 which changes the logic here
 
         public final int value;
         public final boolean supportsExtendedDeletionTime;
@@ -254,9 +257,17 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
             return Collections.unmodifiableList(versions);
         }
 
+        // indexed by value, as values() copies the array
+        private static final Version[] byValue = new Version[256];
+        static
+        {
+            for (Version version : values())
+                byValue[version.value] = version;
+        }
+
         public static boolean supportsExtendedDeletionTime(int value)
         {
-            return  Version.values()[versionOrdinalMap.get(value)].supportsExtendedDeletionTime;
+            return byValue[value].supportsExtendedDeletionTime;
         }
     }
     // Maintance Note:
@@ -276,14 +287,17 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
     public static final int VERSION_DS_11 = 101; // adds ann_options (CNDB-12456)
     public static final int VERSION_DS_12 = 102; // adds index hints (CNDB-13129)
     public static final int VERSION_DS_20 = 110; // DS Converged Cassandra 5.0
+    public static final int VERSION_DS_22 = 112; // DS Converged Cassandra 5.0.10, serialized as DS 20
     public static final int minimum_version = VERSION_40;
-    public static final int maximum_version = VERSION_DS_20;
+    public static final int maximum_version = VERSION_DS_22;
     // we want to use a modified behavior for the tools and clients - that is, since they are not running a server, they
     // should not need to run in a compatibility mode. They should be able to connect to the server regardless whether
     // it uses messaving version 4 or 5
     public static final int current_version = currentVersion();
     // DSE 6.8 version for backward compatibility
     public static final int VERSION_DSE_68 = 168;
+    // DS Converged Cassandra 6.0, which this release doesn't speak but exchanges schema with
+    public static final int VERSION_DS_30 = 120;
     static AcceptVersions accept_messaging;
     static AcceptVersions accept_streaming;
     static
@@ -304,9 +318,12 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
     }
     static Map<Integer, Integer> versionOrdinalMap = Arrays.stream(Version.values()).collect(Collectors.toMap(v -> v.value, Enum::ordinal));
 
-    @Deprecated(since = "5.0") // remove when cndb no longer supports bdp/6.8-cndb
     private static int currentVersion()
     {
+        // per node rather than per JVM, so that in-JVM tests can run nodes in several modes
+        if (DatabaseDescriptor.isDaemonInitialized() && DatabaseDescriptor.getStorageCompatibilityMode() == StorageCompatibilityMode.CASSANDRA_5)
+            return VERSION_50;
+
         int version = CassandraRelevantProperties.DS_CURRENT_MESSAGING_VERSION.getInt();
         for (Version v : Version.values())
         {
@@ -314,6 +331,15 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
                 return version;
         }
         throw new IllegalArgumentException("Unsupported current messaging version: " + version);
+    }
+
+    /**
+     * The messaging version whose features this node uses for its own requests: {@link #VERSION_50} while the Apache
+     * upgrade path is active, as Apache Cassandra 5.0 nodes may share the cluster, {@link #current_version} otherwise.
+     */
+    public static int featureVersion()
+    {
+        return ApacheUpgradePath.isActive() ? VERSION_50 : current_version;
     }
 
     /**
@@ -342,6 +368,47 @@ public class MessagingService extends MessagingServiceMBeanImpl implements Messa
     public static boolean isDataStax40(int version)
     {
         return version >= VERSION_DS_10 && version < VERSION_DS_20;
+    }
+
+    /**
+     * Whether the given messaging version is spoken by DataStax 5.0-based nodes, i.e. it's {@link #VERSION_DS_20} or a
+     * later DataStax version. Apache Cassandra nodes ({@link #VERSION_50} and below), DS Converged Cassandra 4.0 nodes
+     * ({@link #VERSION_DS_10} to {@link #VERSION_DS_12}) and DSE 6.8 nodes ({@link #VERSION_DSE_68}) don't speak it.
+     *
+     * @param version the messaging version
+     * @return {@code true} if {@code version} is {@link #VERSION_DS_20} or a later DataStax version
+     */
+    public static boolean isDataStax50OrLater(int version)
+    {
+        return version >= VERSION_DS_20 && version != VERSION_DSE_68;
+    }
+
+    /**
+     * Whether the given messaging version is {@link #VERSION_DS_22} (the messaging version of 5.0.10) or a later
+     * DataStax version, whose nodes support what needs DataStax 5.0.10 or later.
+     */
+    public static boolean isDataStax22OrLater(int version)
+    {
+        return version >= VERSION_DS_22 && isDataStax50OrLater(version);
+    }
+
+    /**
+     * The messaging version whose serialization the given one uses: {@link #VERSION_DS_22} only tells what a node
+     * supports, and serializes everything as {@link #VERSION_DS_20}. So data that is written for storage, and the
+     * checks that need the same serialization on both sides, use this version.
+     */
+    public static int serializationVersion(int version)
+    {
+        return version == VERSION_DS_22 ? VERSION_DS_20 : version;
+    }
+
+    /**
+     * Whether the given messaging version serializes as {@link #current_version} does (see
+     * {@link #serializationVersion}).
+     */
+    public static boolean isCurrentSerializationVersion(int version)
+    {
+        return serializationVersion(version) == serializationVersion(current_version);
     }
 
     /**

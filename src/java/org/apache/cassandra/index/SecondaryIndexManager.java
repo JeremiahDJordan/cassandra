@@ -284,6 +284,9 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
     private synchronized Future<Void> createIndex(IndexMetadata indexDef, boolean isNewCF)
     {
         final Index index = createInstance(indexDef);
+        // before registering it, so that nothing uses the index before it was told
+        if (!isNewCF)
+            index.onAddedToExistingTable();
         index.register(this);
         if (writableIndexes.put(index.getIndexMetadata().name, index) == null)
             logger.info("Index [{}] registered and writable.", index.getIndexMetadata().name);
@@ -987,6 +990,38 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
         return FBUtilities.classForNameWithoutInitialization(className, "Index", Index.class);
     }
 
+    /**
+     * Checks that the class of the given index can be found, unless unknown custom index classes are ignored, and has
+     * the constructor that creating the index uses.
+     */
+    public static void validateIndexClass(IndexMetadata indexDef)
+    {
+        if (!indexDef.isCustom())
+            return;
+
+        Class<? extends Index> indexClass;
+        try
+        {
+            indexClass = loadIndexClass(indexDef.getIndexClassName());
+        }
+        catch (ConfigurationException e)
+        {
+            if (INDEX_UNKNOWN_IGNORE.getBoolean())
+                return;
+            throw e;
+        }
+
+        try
+        {
+            indexClass.getConstructor(ColumnFamilyStore.class, IndexMetadata.class);
+        }
+        catch (NoSuchMethodException e)
+        {
+            throw new ConfigurationException(String.format("Index class '%s' has no public constructor taking a ColumnFamilyStore and an IndexMetadata",
+                                                           indexClass.getName()), e);
+        }
+    }
+
     @Nullable
     private Index createInstance(IndexMetadata indexDef)
     {
@@ -1409,8 +1444,12 @@ public class SecondaryIndexManager implements IndexRegistry, INotificationConsum
         // We let pass plans that don't satisfy the index hints so we can provide a better error message later,
         // at the validation at the end of this method. That validation will be done over the plan that is closest to
         // satisfying the index hints, so the error message will only complain about the missing parts.
+        // Nodes below DS 10 only apply an analyzer with the index it comes from (see RowFilter#requiresIndexBelowDS10),
+        // so while the read may contact them, analyzed indexes aren't put after the others for CONTAINS. The SAI plan
+        // then comes first unless sai_options.prioritize_over_legacy_index is off.
+        boolean analyzedIndexRequired = queryPlans.size() > 1 && rowFilter.requiresIndexBelowDS10(baseCfs.getKeyspaceName());
         Comparator<Index.QueryPlan> planComparator = rowFilter.indexHints.comparator()
-                                                              .thenComparing((Index.QueryPlan plan) -> !hasAnalyzerOnContains(plan, rowFilter))
+                                                              .thenComparing((Index.QueryPlan plan) -> analyzedIndexRequired || !hasAnalyzerOnContains(plan, rowFilter))
                                                               .thenComparing(Comparator.<Index.QueryPlan>naturalOrder().reversed());
 
         // find the best plan
