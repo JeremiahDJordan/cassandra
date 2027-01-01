@@ -18,6 +18,7 @@ package org.apache.cassandra.index.json.text;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.BitSet;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -41,19 +42,25 @@ public class StartCountsTest
 {
     private static final String[] CHARACTERS = { "a", "b", "c", "é", "ж", "字", "\uD83D\uDE00" };
 
+    /** A prime number, so that the rows of a word are different ones. */
+    private static final int ROWS = 10_007;
+
     private static StartCounts write(List<Map<String, Integer>> paths) throws Exception
     {
         ByteBuffersDirectory directory = new ByteBuffersDirectory();
         StartCounts.Writer writer;
         try (IndexOutput output = directory.createOutput("starts", IOContext.DEFAULT); IndexOutput meta = directory.createOutput("meta", IOContext.DEFAULT))
         {
-            writer = new StartCounts.Writer(output);
+            writer = new StartCounts.Writer(output, ROWS);
             for (int path = 0; path < paths.size(); path++)
             {
                 for (Map.Entry<String, Integer> word : inOrder(paths.get(path)))
                 {
                     byte[] bytes = ("--" + word.getKey() + "-").getBytes(StandardCharsets.UTF_8);
-                    writer.add(path, bytes, 2, 2, bytes.length - 3, word.getValue());
+                    writer.startWord(path, bytes, 2, 2, bytes.length - 3);
+                    for (int i = 0; i < word.getValue(); i++)
+                        writer.addRow(row(word.getKey(), i));
+                    writer.endWord(bytes, 2, bytes.length - 3, word.getValue());
                 }
             }
             writer.finish();
@@ -63,6 +70,11 @@ public class StartCountsTest
         {
             return new StartCounts(directory.openInput("starts", IOContext.DEFAULT), StartCounts.readFirstKeys(meta));
         }
+    }
+
+    private static int row(String word, int i)
+    {
+        return (int) ((Math.abs((long) word.hashCode()) + 31L * i) % ROWS);
     }
 
     private static List<Map.Entry<String, Integer>> inOrder(Map<String, Integer> words)
@@ -90,6 +102,13 @@ public class StartCountsTest
         assertThat(stored).as(start).isNotNull();
         assertThat(stored.found).as(start).isEqualTo(found.size());
         assertThat(stored.rowsOfRare).as(start).isEqualTo(found.stream().mapToLong(Map.Entry::getValue).filter(count -> count <= 128).sum());
+        BitSet rows = new BitSet(ROWS);
+        for (Map.Entry<String, Integer> word : found)
+        {
+            for (int i = 0; i < word.getValue(); i++)
+                rows.set(row(word.getKey(), i));
+        }
+        assertThat(stored.rows).as(start).isEqualTo(rows.cardinality());
         for (int i = 0; i < stored.words.size(); i++)
             assertThat(stored.documents[i]).as(start).isEqualTo(words.get(new String(stored.words.get(i), StandardCharsets.UTF_8)));
         List<String> kept = stored.words.stream().map(word -> new String(word, StandardCharsets.UTF_8)).collect(Collectors.toList());
@@ -106,21 +125,29 @@ public class StartCountsTest
         }
     }
 
+    private static void addWord(StartCounts.Writer writer, byte[] bytes, int start, int rows) throws Exception
+    {
+        writer.startWord(0, bytes, 0, start, bytes.length);
+        for (int row = 0; row < rows; row++)
+            writer.addRow(row);
+        writer.endWord(bytes, 0, bytes.length, rows);
+    }
+
     @Test
     public void testWordsOfMembers() throws Exception
     {
         ByteBuffersDirectory directory = new ByteBuffersDirectory();
         try (IndexOutput output = directory.createOutput("starts", IOContext.DEFAULT); IndexOutput meta = directory.createOutput("meta", IOContext.DEFAULT))
         {
-            StartCounts.Writer writer = new StartCounts.Writer(output);
+            StartCounts.Writer writer = new StartCounts.Writer(output, 100_000);
             for (String member : new String[]{ "color", "colors", "x".repeat(300) })
             {
                 byte[] key = MemberWords.key(member);
-                writer.add(0, key, 0, key.length, key.length, 100_000);
+                addWord(writer, key, key.length, 100_000);
                 for (String word : new String[]{ "red", "rose" })
                 {
                     byte[] bytes = Bytes.concat(key, word.getBytes(StandardCharsets.UTF_8));
-                    writer.add(0, bytes, 0, key.length, bytes.length, 1000 * member.length());
+                    addWord(writer, bytes, key.length, 1000 * member.length());
                 }
             }
             writer.finish();
@@ -130,6 +157,7 @@ public class StartCountsTest
              StartCounts counts = new StartCounts(directory.openInput("starts", IOContext.DEFAULT), StartCounts.readFirstKeys(meta)))
         {
             assertThat(counts.find(0, Bytes.concat(MemberWords.key("color"), new byte[]{ 'r' })).documents).containsExactly(5000, 5000);
+            assertThat(counts.find(0, Bytes.concat(MemberWords.key("color"), new byte[]{ 'r' })).rows).isEqualTo(5000);
             assertThat(counts.find(0, Bytes.concat(MemberWords.key("colors"), new byte[]{ 'r', 'e' })).documents).containsExactly(6000);
             assertThat(counts.find(0, new byte[]{ 'c' })).isNull();
             assertThat(counts.find(0, Bytes.concat(MemberWords.key("x".repeat(300)), new byte[]{ 'r' }))).isNull();

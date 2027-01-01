@@ -71,6 +71,8 @@ final class StartCounts implements Closeable
         final int found;
         /** The rows of the rare ones together. */
         final long rowsOfRare;
+        /** So many different rows have any of them, or -1 if that isn't known. */
+        final int rows;
 
         /**
          * @return -1 if the word isn't among these
@@ -85,8 +87,9 @@ final class StartCounts implements Closeable
             return -1;
         }
 
-        private Counts(List<byte[]> words, int[] documents, int next, int found, long rowsOfRare)
+        private Counts(List<byte[]> words, int[] documents, int next, int found, long rowsOfRare, int rows)
         {
+            this.rows = rows;
             this.found = found;
             this.rowsOfRare = rowsOfRare;
             this.words = words;
@@ -156,7 +159,7 @@ final class StartCounts implements Closeable
 
         Counts counts()
         {
-            return new Counts(Arrays.asList(words).subList(0, size()), Arrays.copyOf(documents, size()), documents[WORDS], found, rowsOfRare);
+            return new Counts(Arrays.asList(words).subList(0, size()), Arrays.copyOf(documents, size()), documents[WORDS], found, rowsOfRare, -1);
         }
     }
 
@@ -172,20 +175,27 @@ final class StartCounts implements Closeable
         private final List<byte[]> firstKeys = new ArrayList<>();
         private final DataOutputBuffer record = new DataOutputBuffer(256);
         private int path = -1;
+        /** How many characters the longest start of the current word has, 0 if it has none. */
+        private int characters;
 
-        Writer(IndexOutput output) throws IOException
+        /**
+         * @param rows of the output
+         */
+        Writer(IndexOutput output, int rows) throws IOException
         {
             this.output = output;
             for (int characters = MIN_CHARACTERS; characters <= MAX_CHARACTERS; characters++)
-                starts[characters] = new StoredStart();
+                starts[characters] = new StoredStart(rows);
         }
 
         /**
+         * Called before the rows of the word.
+         *
          * @param start of the characters, after the name of a member
-         * @param documents with the word
          */
-        void add(int path, byte[] word, int offset, int start, int length, int documents) throws IOException
+        void startWord(int path, byte[] word, int offset, int start, int length) throws IOException
         {
+            this.characters = 0;
             if (path != this.path)
                 endStarts(MIN_CHARACTERS);
             this.path = path;
@@ -205,8 +215,27 @@ final class StartCounts implements Closeable
                     endStarts(characters);
                     stored.begin(word, offset, place);
                 }
-                stored.add(word, offset, length, documents);
+                this.characters = characters;
             }
+        }
+
+        /**
+         * Called for each row of the word.
+         */
+        void addRow(int row)
+        {
+            // a start that has the row has given it to the shorter ones before
+            for (int i = characters; i >= MIN_CHARACTERS && starts[i].rows.add(row); i--)
+                ;
+        }
+
+        /**
+         * @param documents with the word
+         */
+        void endWord(byte[] word, int offset, int length, int documents)
+        {
+            for (int i = MIN_CHARACTERS; i <= characters; i++)
+                starts[i].add(word, offset, length, documents);
         }
 
         /**
@@ -278,6 +307,12 @@ final class StartCounts implements Closeable
         {
             private final byte[] bytes = new byte[MAX_NAME_BYTES + MAX_CHARACTERS * 4];
             private int length = -1;
+            private final DifferentRows rows;
+
+            private StoredStart(int rowCount)
+            {
+                rows = new DifferentRows(rowCount);
+            }
 
             private boolean isOf(byte[] word, int from, int to)
             {
@@ -294,11 +329,12 @@ final class StartCounts implements Closeable
             void clear()
             {
                 length = -1;
+                rows.clear();
                 super.clear();
             }
 
             /**
-             * Its length without the bytes of the length, the key with its length, flags, the number of all words, the rows of the rare ones, the count of the next word, and the words with their counts.
+             * Its length without the bytes of the length, the key with its length, flags, the number of all words, the rows of the rare ones, the number of different rows, the count of the next word, and the words with their counts.
              */
             private byte[] record(byte[] key) throws IOException
             {
@@ -308,6 +344,7 @@ final class StartCounts implements Closeable
                 record.writeByte(NO_FLAGS);
                 record.writeInt(found);
                 record.writeLong(rowsOfRare);
+                record.writeInt(rows.count);
                 record.writeInt(documents[WORDS]);
                 int count = super.size();
                 record.writeByte(count);
@@ -324,6 +361,50 @@ final class StartCounts implements Closeable
                 System.arraycopy(record.getData(), 0, bytes, 2, size);
                 return bytes;
             }
+        }
+    }
+
+    /**
+     * Counts each row once.
+     */
+    private static final class DifferentRows
+    {
+        private final long[] marks;
+        /** The first ones, so that not all marks have to be taken back for a few. */
+        private final int[] some;
+        private int count;
+
+        private DifferentRows(int rows)
+        {
+            marks = new long[rows + Long.SIZE - 1 >> 6];
+            some = new int[marks.length / 8 + 1];
+        }
+
+        /**
+         * @return whether the row wasn't there
+         */
+        private boolean add(int row)
+        {
+            long mark = 1L << row;
+            if ((marks[row >> 6] & mark) != 0)
+                return false;
+            marks[row >> 6] |= mark;
+            if (count < some.length)
+                some[count] = row;
+            count++;
+            return true;
+        }
+
+        private void clear()
+        {
+            if (count > some.length)
+                Arrays.fill(marks, 0);
+            else
+            {
+                for (int i = 0; i < count; i++)
+                    marks[some[i] >> 6] = 0;
+            }
+            count = 0;
         }
     }
 
@@ -434,9 +515,10 @@ final class StartCounts implements Closeable
         int flags = record.readByte();
         int found = Integer.reverseBytes(record.readInt());
         long rowsOfRare = Long.reverseBytes(record.readLong());
+        int rows = Integer.reverseBytes(record.readInt());
         int next = Integer.reverseBytes(record.readInt());
         int count = record.readByte();
-        if (flags != NO_FLAGS || found < 0 || rowsOfRare < 0 || next < 0 || count < 0 || count > WORDS)
+        if (flags != NO_FLAGS || found < 0 || rowsOfRare < 0 || rows < 0 || next < 0 || count < 0 || count > WORDS)
             throw new CorruptIndexException("Invalid counts of words", input);
         List<byte[]> words = new ArrayList<>(count);
         int[] documents = new int[count];
@@ -447,7 +529,7 @@ final class StartCounts implements Closeable
             words.add(word);
             documents[i] = Integer.reverseBytes(record.readInt());
         }
-        return new Counts(words, documents, next, found, rowsOfRare);
+        return new Counts(words, documents, next, found, rowsOfRare, rows);
     }
 
     @Override

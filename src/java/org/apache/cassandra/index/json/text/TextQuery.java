@@ -803,6 +803,21 @@ public final class TextQuery
     }
 
     /**
+     * @return the start that a word at the only path has to have, or {@code null} if that isn't all or its rows can't be stored, see {@link StartCounts}
+     */
+    @Nullable
+    byte[] onlyStart()
+    {
+        if (isAnyWord() || phrase != null || paths.length != 1 || words.size() != 1 || minWords() != 1)
+            return null;
+        Word word = words.get(0);
+        if (word.pattern() == null || !word.pattern().isPrefix())
+            return null;
+        byte[] start = word.pattern().prefix();
+        return StartCounts.canHave(start, word.key.length) ? start : null;
+    }
+
+    /**
      * @return whether the counts of the words are stored for what somebody has typed, see {@link StartCounts}
      */
     public boolean hasStoredCounts()
