@@ -66,6 +66,7 @@ import org.apache.cassandra.cql3.transactions.RowDataReference;
 import org.apache.cassandra.cql3.transactions.SelectReferenceSource;
 import org.apache.cassandra.db.Columns;
 import org.apache.cassandra.db.ConsistencyLevel;
+import org.apache.cassandra.db.ReadQuery;
 import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.db.SinglePartitionReadQuery;
 import org.apache.cassandra.db.filter.DataLimits;
@@ -305,34 +306,47 @@ public class TransactionStatement implements CQLStatement.CompositeCQLStatement,
         return resultMetadata;
     }
 
+    /**
+     * @return the reads of the partitions of a SELECT, none if its restrictions can't match any row, as with an empty IN
+     */
+    @SuppressWarnings("unchecked")
+    private static List<SinglePartitionReadCommand> partitionReads(SelectStatement select, QueryOptions options)
+    {
+        ReadQuery query = select.getQuery(options, 0);
+        return query.isEmpty() ? Collections.emptyList()
+                               : ((SinglePartitionReadQuery.Group<SinglePartitionReadCommand>) query).queries;
+    }
+
+    /**
+     * @return null if the SELECT can't match any row
+     */
+    @Nullable
     TxnNamedRead createNamedRead(NamedSelect namedSelect, QueryOptions options, TableMetadatasAndKeys.KeyCollector keyCollector)
     {
-        SelectStatement select = namedSelect.select;
+        List<SinglePartitionReadCommand> commands = partitionReads(namedSelect.select, options);
+        if (commands.isEmpty())
+            return null;
+
         // We reject reads from both LET and SELECT that do not specify a single row.
-        @SuppressWarnings("unchecked")
-        SinglePartitionReadQuery.Group<SinglePartitionReadCommand> selectQuery = (SinglePartitionReadQuery.Group<SinglePartitionReadCommand>) select.getQuery(options, 0);
+        if (commands.size() != 1)
+            throw invalidRequest("Within a transaction, SELECT statements must select a single partition; found " + commands.size() + " partitions");
 
-        if (selectQuery.queries.size() != 1)
-            throw invalidRequest("Within a transaction, SELECT statements must select a single partition; found " + selectQuery.queries.size() + " partitions");
-
-        SinglePartitionReadCommand command = Iterables.getOnlyElement(selectQuery.queries);
+        SinglePartitionReadCommand command = Iterables.getOnlyElement(commands);
         return new TxnNamedRead(namedSelect.name, keyCollector.collect(command.metadata(), command.partitionKey()), command, keyCollector.tables);
     }
 
     List<TxnNamedRead> createNamedReads(NamedSelect namedSelect, QueryOptions options, TableMetadatasAndKeys.KeyCollector keyCollector)
     {
         SelectStatement select = namedSelect.select;
-        // We reject reads from both LET and SELECT that do not specify a single row.
-        @SuppressWarnings("unchecked")
-        SinglePartitionReadQuery.Group<SinglePartitionReadCommand> selectQuery = (SinglePartitionReadQuery.Group<SinglePartitionReadCommand>) select.getQuery(options, 0);
+        List<SinglePartitionReadCommand> commands = partitionReads(select, options);
 
-        if (selectQuery.queries.size() == 1)
-            return Collections.singletonList(new TxnNamedRead(namedSelect.name, keyCollector.collect(select.table, selectQuery.queries.get(0).partitionKey()), selectQuery.queries.get(0), keyCollector.tables));
+        if (commands.size() == 1)
+            return Collections.singletonList(new TxnNamedRead(namedSelect.name, keyCollector.collect(select.table, commands.get(0).partitionKey()), commands.get(0), keyCollector.tables));
 
-        List<TxnNamedRead> list = new ArrayList<>(selectQuery.queries.size());
-        for (int i = 0; i < selectQuery.queries.size(); i++)
+        List<TxnNamedRead> list = new ArrayList<>(commands.size());
+        for (int i = 0; i < commands.size(); i++)
         {
-            SinglePartitionReadCommand readCommand = selectQuery.queries.get(i);
+            SinglePartitionReadCommand readCommand = commands.get(i);
             list.add(new TxnNamedRead(txnDataName(RETURNING, i), keyCollector.collect(readCommand.metadata(), readCommand.partitionKey()), readCommand, keyCollector.tables));
         }
         return list;
@@ -346,7 +360,8 @@ public class TransactionStatement implements CQLStatement.CompositeCQLStatement,
         {
             TxnNamedRead read = createNamedRead(select, options, keyCollector);
             minEpoch = Math.max(minEpoch, select.select.table.epoch.getEpoch());
-            reads.add(read);
+            if (read != null)
+                reads.add(read);
         }
 
         if (returningSelect != null)
@@ -363,7 +378,8 @@ public class TransactionStatement implements CQLStatement.CompositeCQLStatement,
             for (NamedSelect select : autoReads.values())
             {
                 TxnNamedRead read = createNamedRead(select, options, keyCollector);
-                reads.add(read);
+                if (read != null)
+                    reads.add(read);
             }
         }
 
@@ -571,6 +587,9 @@ public class TransactionStatement implements CQLStatement.CompositeCQLStatement,
             // TODO: Test case around this...
             Preconditions.checkState(hasNoConditions, "No condition should exist without updates present");
             List<TxnNamedRead> reads = createNamedReads(options, null, keyCollector);
+            if (reads.isEmpty())
+                return null;
+
             Keys keys = keyCollector.build();
             TxnRead read = createTxnRead(tables, reads, consistencyLevelForAccordRead(cm, tables, keys, options.getSerialConsistency()), Domain.Key);
             Txn.Kind kind = shouldReadEphemerally(keys, tables.getMetadata((TableId)keys.get(0).prefix()).params, Read, read);
@@ -683,19 +702,27 @@ public class TransactionStatement implements CQLStatement.CompositeCQLStatement,
         }
 
         Txn txn = createTxn(state.getClientState(), options);
-        if (txn == null)
+        if (txn == null && returningSelect == null && returningReferences == null)
             return new ResultMessage.Void();
 
-        TxnResult txnResult = AccordService.instance().coordinate(minEpoch, txn, options.getConsistency(), requestTime);
-        if (txnResult.kind() == retry_new_protocol)
-            throw new InvalidRequestException(UNSUPPORTED_MIGRATION);
-        TxnValidationRejection.maybeThrow(txnResult);
-        TxnDataResult data = (TxnDataResult)txnResult;
+        TxnDataResult data;
+        if (txn == null)
+        {
+            // nothing to read or write
+            data = new TxnDataResult(options.getTimestamp(state));
+        }
+        else
+        {
+            TxnResult txnResult = AccordService.instance().coordinate(minEpoch, txn, options.getConsistency(), requestTime);
+            if (txnResult.kind() == retry_new_protocol)
+                throw new InvalidRequestException(UNSUPPORTED_MIGRATION);
+            TxnValidationRejection.maybeThrow(txnResult);
+            data = (TxnDataResult)txnResult;
+        }
 
         if (returningSelect != null)
         {
-            @SuppressWarnings("unchecked")
-            SinglePartitionReadQuery.Group<SinglePartitionReadCommand> selectQuery = (SinglePartitionReadQuery.Group<SinglePartitionReadCommand>) returningSelect.select.getQuery(options, 0);
+            List<SinglePartitionReadCommand> commands = partitionReads(returningSelect.select, options);
             Selection.Selectors selectors = returningSelect.select.getSelection().newSelectors(options);
             long atMicros = data.atMicros;
             FunctionContext context = new FunctionContext.MicrosFunctionContext(atMicros)
@@ -704,19 +731,19 @@ public class TransactionStatement implements CQLStatement.CompositeCQLStatement,
             };
             ResultSetBuilder result = new ResultSetBuilder(resultMetadata, context, selectors, false);
             long atSeconds = atMicros / 1000_000;
-            if (selectQuery.queries.size() == 1)
+            if (commands.size() == 1)
             {
                 TxnDataKeyValue partition = (TxnDataKeyValue)data.get(txnDataName(RETURNING));
-                boolean reversed = selectQuery.queries.get(0).isReversed();
+                boolean reversed = commands.get(0).isReversed();
                 if (partition != null)
                     returningSelect.select.processPartition(partition.rowIterator(reversed), options, result, atSeconds);
             }
             else
             {
-                for (int i = 0; i < selectQuery.queries.size(); i++)
+                for (int i = 0; i < commands.size(); i++)
                 {
                     TxnDataKeyValue partition = (TxnDataKeyValue)data.get(txnDataName(RETURNING, i));
-                    boolean reversed = selectQuery.queries.get(i).isReversed();
+                    boolean reversed = commands.get(i).isReversed();
                     if (partition != null)
                         returningSelect.select.processPartition(partition.rowIterator(reversed), options, result, atSeconds);
                 }

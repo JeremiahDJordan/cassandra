@@ -962,12 +962,18 @@ public final class TxnUpdate extends AccordUpdate
         return new TxnWrite(tables, allWrites, conditionalBlockBitSet);
     }
     
+    // Accord can pass no data if the transaction has no reads, as when no LET can match a row
+    private static TxnData dataOrEmpty(@Nullable Data data)
+    {
+        return data == null ? new TxnData() : (TxnData) data;
+    }
+
     private boolean checkCondition(Data data, SerializedTxnCondition condition)
     {
         TxnCondition deserializedCondition = condition.deserialize(tables);
         if (deserializedCondition == TxnCondition.none())
             return true;
-        return deserializedCondition.applies((TxnData) data);
+        return deserializedCondition.applies(dataOrEmpty(data));
     }
 
     public void completeWritesForKey(List<PartitionUpdate> writes, SimpleBitSet conditionalBlockBitSet, RoutableKey key, TableMetadatas tables)
@@ -1139,11 +1145,17 @@ public final class TxnUpdate extends AccordUpdate
 
         List<LateBindWrite> allWrites = new ArrayList<>(fragments.size());
         QueryOptions options = QueryOptions.forProtocolVersion(ProtocolVersion.CURRENT);
-        AccordUpdateParameters parameters = new AccordUpdateParameters((TxnData) data, options, executeAt.uniqueHlc());
+        AccordUpdateParameters parameters = null;
 
         for (Fragment fragment : fragments)
-            if (!fragment.isComplete())
-                allWrites.add(fragment.completeSerialized(parameters, tables));
+        {
+            if (fragment.isComplete())
+                continue;
+
+            if (parameters == null)
+                parameters = new AccordUpdateParameters(dataOrEmpty(data), options, executeAt.uniqueHlc());
+            allWrites.add(fragment.completeSerialized(parameters, tables));
+        }
         return Pair.create(allWrites, conditionalBlocksMatched);
     }
 
