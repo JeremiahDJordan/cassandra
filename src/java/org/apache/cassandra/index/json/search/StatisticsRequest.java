@@ -171,7 +171,7 @@ public final class StatisticsRequest
             case STATISTICS:
             case COUNTS_OF_START:
                 TextQuery query = expression.query().sort().search();
-                TextStatistics ofAll = question == Question.STATISTICS ? index.statistics(query, named, replicated, work) : index.statisticsOfStart(query, replicated, work);
+                TextStatistics ofAll = question == Question.STATISTICS ? index.statistics(query, named, replicated, expression.query().tracksTotal(), work) : index.statisticsOfStart(query, replicated, work);
                 if (countRows && ofAll.needsChoice(query))
                 {
                     PageLimit filter = PageLimit.ofStatistics(work.expiresAtNanos, work.usedSteps());

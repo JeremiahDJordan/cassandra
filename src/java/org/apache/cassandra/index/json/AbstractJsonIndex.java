@@ -468,13 +468,19 @@ public abstract class AbstractJsonIndex implements Index
      */
     public abstract ChosenWords chosenWords(RankedText ranked, @Nullable List<AbstractBounds<PartitionPosition>> partitions, @Nullable ReplicatedRanges replicated, SearchLimit work);
 
+    public final TextStatistics statistics(TextQuery query, @Nullable List<AbstractBounds<PartitionPosition>> partitions, @Nullable ReplicatedRanges replicated, SearchLimit work)
+    {
+        return statistics(query, partitions, replicated, false, work);
+    }
+
     /**
      * @param partitions that the query names, sorted and without overlaps, whose rows count alone. Words that only others have aren't in the answer, and don't
      * cut the walk through those of a pattern short. {@code null} for all rows
      * @param replicated the token ranges that the coordinator asks for, {@code null} for all. SSTables outside of them are left out
+     * @param isForCount as of {@link TextStatistics#of}
      * @return what this replica has for the weights of the words, whatever the token ranges of the query are
      */
-    public abstract TextStatistics statistics(TextQuery query, @Nullable List<AbstractBounds<PartitionPosition>> partitions, @Nullable ReplicatedRanges replicated, SearchLimit work);
+    public abstract TextStatistics statistics(TextQuery query, @Nullable List<AbstractBounds<PartitionPosition>> partitions, @Nullable ReplicatedRanges replicated, boolean isForCount, SearchLimit work);
 
     /**
      * The same for all rows and a query that {@link TextQuery#hasStoredCounts}, with only the most frequent words.

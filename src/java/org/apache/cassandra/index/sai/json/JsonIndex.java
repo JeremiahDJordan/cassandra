@@ -943,13 +943,13 @@ public class JsonIndex extends AbstractJsonIndex implements AttachedIndex, KeyFi
     public TextStatistics statisticsOfStart(TextQuery query, @Nullable ReplicatedRanges replicated, SearchLimit work)
     {
         TextStatistics ofBestWords = group.statisticsOfStart(query, replicated, work);
-        return ofBestWords != null ? ofBestWords : group.statistics(query, replicated, work);
+        return ofBestWords != null ? ofBestWords : group.statistics(query, replicated, false, work);
     }
 
     @Override
-    public TextStatistics statistics(TextQuery query, @Nullable List<AbstractBounds<PartitionPosition>> partitions, @Nullable ReplicatedRanges replicated, SearchLimit work)
+    public TextStatistics statistics(TextQuery query, @Nullable List<AbstractBounds<PartitionPosition>> partitions, @Nullable ReplicatedRanges replicated, boolean isForCount, SearchLimit work)
     {
-        return partitions == null ? group.statistics(query, replicated, work) : group.statistics(query, partitions, work);
+        return partitions == null ? group.statistics(query, replicated, isForCount, work) : group.statistics(query, partitions, work);
     }
 
     @Override
