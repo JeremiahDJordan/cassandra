@@ -212,7 +212,9 @@ public class JsonExpressionTest extends JsonCQLTester
         int left = 0;
         for (int i = 0; i < 3000; i++)
         {
-            String search = "{\"$search\": {" + words(random, words) + ", \"path\": " + PATHS[random.nextInt(PATHS.length)] + "}}";
+            String wanted = words(random, words);
+            boolean hasLimit = (wanted.contains("fuzzy") || wanted.contains("prefix")) && random.nextBoolean();
+            String search = "{\"$search\": {" + wanted + (hasLimit ? ", \"maxExpansions\": " + (1 + random.nextInt(3)) : "") + ", \"path\": " + PATHS[random.nextInt(PATHS.length)] + "}}";
             String filter = filter(random, words, 2);
             JsonExpression both = expression("{\"filter\": " + filter + ", \"sort\": " + search + '}');
             JsonExpression order = expression("{\"sort\": " + search + '}');
@@ -239,12 +241,15 @@ public class JsonExpressionTest extends JsonCQLTester
         assertThat(((Filter.Group) expression(StandardCharsets.UTF_8.decode(count).toString()).query().filter()).members()).hasSize(2);
     }
 
-    private static final String[] PATHS = { "\"title\"", "\"brand\"", "[\"title\", \"brand\"]" };
+    private static final String[] PATHS = { "\"title\"", "\"brand\"", "[\"title\", \"brand\"]", "{\"title\": 3, \"brand\": 1}" };
 
     private static String words(Random random, String[] words)
     {
-        return "\"query\": \"" + words[random.nextInt(words.length)] + (random.nextBoolean() ? "" : ' ' + words[random.nextInt(words.length)]) + "\", \"matchCriteria\": "
-               + (random.nextBoolean() ? "\"any\"" : "\"all\"") + (random.nextInt(3) > 0 ? "" : ", \"fuzzy\": {\"maxEdits\": " + (1 + random.nextInt(2)) + ", \"prefixLength\": 0, \"exactEdits\": " + random.nextBoolean() + '}')
+        StringBuilder query = new StringBuilder(words[random.nextInt(words.length)]);
+        for (int i = random.nextInt(3); i > 0; i--)
+            query.append(' ').append(words[random.nextInt(words.length)]);
+        String needed = new String[]{ "\"matchCriteria\": \"any\"", "\"matchCriteria\": \"all\"", "\"minimumShouldMatch\": 2", "\"minimumShouldMatch\": -1" }[random.nextInt(4)];
+        return "\"query\": \"" + query + "\", " + needed + (random.nextInt(3) > 0 ? "" : ", \"fuzzy\": {\"maxEdits\": " + (1 + random.nextInt(2)) + ", \"prefixLength\": 0, \"exactEdits\": " + random.nextBoolean() + '}')
                + (random.nextInt(4) > 0 ? "" : ", \"prefix\": true");
     }
 
