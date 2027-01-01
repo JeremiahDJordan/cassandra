@@ -785,17 +785,23 @@ final class JsonIndexGroup extends SingletonIndexGroup implements INotificationC
         if (!isFindingRows.compareAndSet(false, true))
             return;
         long totalRows = 0;
+        // the search can change its list before this begins
+        List<SSTableSegment> ofRows = new ArrayList<>(unknown.size());
         for (SortedSearch.UnknownRows rows : unknown)
+        {
             totalRows += rows.rowsOfValue;
+            ofRows.add(searched.get(rows.input).segment);
+        }
         submitBackground(new BackgroundIndexBuilder(
             cfs.metadata(),
             totalRows,
             "Can't read the JSON segments of " + cfs.metadata(),
             progress -> {
-                for (SortedSearch.UnknownRows ofSegment : unknown)
+                for (int i = 0; i < ofRows.size(); i++)
                 {
+                    SortedSearch.UnknownRows ofSegment = unknown.get(i);
                     progress.accept(0);
-                    SSTableSegment segment = searched.get(ofSegment.input).segment;
+                    SSTableSegment segment = ofRows.get(i);
                     // it can be gone since the search
                     if (!segment.tryReference())
                         continue;
