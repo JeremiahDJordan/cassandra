@@ -220,8 +220,7 @@ final class TextAhead implements Closeable
         private long listsTo;
 
         /**
-         * Reads something in the middle of the part first, unless a read was slow before. The ends of a file are in memory
-         * since it was opened.
+         * Reads something in the middle of the part first, unless a read was slow before.
          */
         private void ask(File file, long from, long to) throws IOException
         {

@@ -44,7 +44,8 @@ import org.apache.cassandra.io.util.PageAware;
  */
 final class SegmentHead
 {
-    static final int VERSION = 2;
+    /** The format of all files of the segment. */
+    static final int VERSION = 3;
     /** "JSIX" */
     private static final int MAGIC = 0x5849534A;
     private static final int PLACE_OF_CHECKSUM = 3 * Integer.BYTES;

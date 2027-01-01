@@ -34,10 +34,9 @@ import org.apache.lucene.store.IndexOutput;
 @NotThreadSafe
 final class TextWordsWriter implements Closeable
 {
+    /** At the start of the files that can have nothing else, only so that none is empty. */
     static final int DATA_MAGIC = 0x54584A41;
-    static final int DATA_VERSION = 1;
-    static final int DATA_HEADER_BYTES = 16;
-    static final int DATA_FOOTER_BYTES = 16;
+    static final int DATA_HEADER_BYTES = Integer.BYTES;
     /** A longer list has blocks of its own, whose impacts let a ranked search leave some out. */
     static final int MAX_INLINE_ROWS = 128;
     private static final int MAX_KEPT_BYTES = 1 << 20;
@@ -99,15 +98,6 @@ final class TextWordsWriter implements Closeable
     static void writeDataHeader(IndexOutput out) throws IOException
     {
         out.writeInt(DATA_MAGIC);
-        out.writeInt(DATA_VERSION);
-        out.writeLong(0L);
-    }
-
-    static void writeDataFooter(IndexOutput out) throws IOException
-    {
-        out.writeInt(~DATA_MAGIC);
-        out.writeInt(0);
-        out.writeLong(0L);
     }
 
     void setEncodedLengths(byte[] encodedLengths)
@@ -197,10 +187,6 @@ final class TextWordsWriter implements Closeable
     void finish(IndexOutput treeOutput) throws IOException
     {
         result = writer.finishBlocks(treeOutput);
-        writeDataFooter(wordsOutput);
-        writeDataFooter(rowsOutput);
-        if (positionsOutput != null)
-            writeDataFooter(positionsOutput);
     }
 
     long blocksEnd()

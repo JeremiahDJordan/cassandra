@@ -87,7 +87,7 @@ public class ReadTextSegmentsOfSSTablesTest extends SegmentsOfSSTablesTester
     }
 
     /**
-     * The first search asks for the ends of the files and the small parts of all segments before it opens the words of the first one.
+     * The first search asks for the small parts of the words of all segments before it opens the words of the first one.
      */
     @Test
     public void testWordsOpenedTogether() throws Exception
@@ -104,7 +104,7 @@ public class ReadTextSegmentsOfSSTablesTest extends SegmentsOfSSTablesTester
                     if (opened.incrementAndGet() > view.segments().size())
                         throw new AbortedOperationException();
                 })).isInstanceOf(AbortedOperationException.class);
-                List<File> words = files().stream().filter(file -> file.name().endsWith("TextWords.db")).map(File::toCanonical).collect(java.util.stream.Collectors.toList());
+                List<File> words = files().stream().filter(file -> file.name().endsWith("JsonMeta.db")).map(File::toCanonical).collect(java.util.stream.Collectors.toList());
                 assertThat(words).hasSize(4);
                 waitForAssert(() -> assertThat(words).allMatch(file -> ChunkCache.instance.sizeOfFile(file) > 0));
                 assertThat(view.openTexts(steps -> {})).hasSize(4).doesNotContainNull();

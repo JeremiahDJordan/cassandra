@@ -67,10 +67,11 @@ abstract class SegmentsOfSSTablesTester extends JsonSAITester
             else if (this == WITHOUT_A_PAGE)
                 bytes = Arrays.copyOf(bytes, Math.max(0, bytes.length - PageAware.PAGE_SIZE));
             else if (this == WITHOUT_THE_END)
-                bytes = Arrays.copyOf(bytes, bytes.length - Long.BYTES);
+                bytes = Arrays.copyOf(bytes, Math.max(0, bytes.length - Long.BYTES));
             else if (this == WRONG_FOOTER)
             {
-                for (int i = 17; i < Math.min(33, bytes.length); i++)
+                // a file without a footer can be shorter than one
+                for (int i = Math.min(17, bytes.length); i <= Math.min(32, bytes.length); i++)
                     bytes[bytes.length - i] ^= 0x55;
             }
             if (this != DELETED)
@@ -134,7 +135,7 @@ abstract class SegmentsOfSSTablesTester extends JsonSAITester
     {
         for (int i = first; i < ROWS; i += step)
             execute("INSERT INTO %s (id, doc, other) VALUES (?, ?, ?)", "k" + i,
-                    "{\"price\": " + i * 7919 % 2003 + ", \"kind\": " + i % 5 + ", \"name\": \"n" + i + "\", \"text\": \"every kind" + i % 5 + " of word" + i + "\"}", "{\"kind\": 7}");
+                    "{\"price\": " + i * 7919 % 2003 + ", \"kind\": " + i % 5 + ", \"name\": \"n" + i + "\", \"text\": \"every kind" + i % 5 + " of word" + i + " more".repeat(i * 7919 % 2003 % 3) + "\"}", "{\"kind\": 7}");
     }
 
     protected List<String> ids(String expression)
