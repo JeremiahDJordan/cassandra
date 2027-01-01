@@ -481,10 +481,9 @@ final class JsonCount extends StorageAttachedIndexQueryPlan.IndexCount
             DividedRows divided = new DividedRows(view, canHaveExpired ? orExpired(conditions, work) : conditions, Collections.emptyList(), null, 0, work);
             if (!divided.isEmpty())
             {
-                if (canHaveExpired)
-                    return -1;
+                long nowInSec = canHaveExpired ? command.nowInSec() : DividedRows.NOTHING_EXPIRES;
                 long most = limit.remainingSteps() / SearchSteps.ROW_READ;
-                found = divided.count(conditions, columns(), most, (source, row) -> add(view, source, row, keys, work, limit));
+                found = divided.count(conditions, columns(), nowInSec, most, (source, row) -> add(view, source, row, keys, work, limit));
                 if (found < 0)
                     return -1;
                 wanted.add(divided.notCandidates());

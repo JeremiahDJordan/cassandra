@@ -1410,6 +1410,16 @@ public class RowIndexTest extends JsonIndexTester
             assertCount(written + 60_000, 10, 10, "{\"a\": {\"$exists\": false}}");
             assertCount(written + 60_000, 110, 0, "{}");
         });
+
+        // the first parts of two rows are in the SSTable, and one of them is gone
+        execute("UPDATE %s SET c = 1 WHERE id = 3");
+        execute("UPDATE %s SET c = 1 WHERE id = 103");
+        beforeAndAfterFlush(() -> {
+            // the second parts say nothing about the column
+            assertCount(written + 20_000, 20, 0, "{\"a\": 3}");
+            assertCount(written + 20_000, 1, 1, "{\"b\": 1, \"c\": 1}");
+            assertCount(written + 20_000, 111, 1, "{}");
+        });
     }
 
     private void assertCount(long nowInSec, long expected, long reads, String filter)
@@ -1449,6 +1459,91 @@ public class RowIndexTest extends JsonIndexTester
         execute("DELETE FROM %s WHERE id = 100");
         count.release();
         assertThat(counted.get(60, TimeUnit.SECONDS)).isEqualTo(20);
+    }
+
+    /**
+     * The rows get three of these writes in all ways, each in an SSTable of its own. Many lose their last value by a deletion or as it expires.
+     */
+    @Test
+    public void testRowsThatLoseTheirValues() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, c int, d int, s set<int>, v vector<float, 2>)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        String ttl = " USING TTL 10000";
+        String[] writes = { "UPDATE %s SET a = 1", "UPDATE %s" + ttl + " SET a = 1", "UPDATE %s SET a = null", "UPDATE %s" + ttl + " SET c = 1", "UPDATE %s SET d = 1",
+                            "UPDATE %s SET s = s + {1}", "UPDATE %s" + ttl + " SET s = s + {1}", "UPDATE %s SET s = s - {1}", "UPDATE %s SET s = null", "UPDATE %s SET s = {2}",
+                            "UPDATE %s SET v = [1, 2]", "UPDATE %s" + ttl + " SET v = [1, 2]", "UPDATE %s SET v = null", "INSERT INTO %s (id) VALUES (?)", "INSERT INTO %s (id) VALUES (?)" + ttl,
+                            "INSERT INTO %s (id, a) VALUES (?, 1)" + ttl, "UPDATE %s SET a = null, c = 1", "UPDATE %s SET a = 1, c = null", "UPDATE %s SET a = null, c = null, s = null, v = null",
+                            // the row is there by its marker first and by the vector then
+                            "INSERT INTO %s (id) VALUES (?)" + ttl + "; UPDATE %s SET v = [1, 2]", "INSERT INTO %s (id, a) VALUES (?, 1)" + ttl + "; UPDATE %s SET v = [1, 2]", null };
+        Map<String, Predicate<UntypedResultSet.Row>> filters = new LinkedHashMap<>();
+        filters.put("{}", row -> true);
+        filters.put("{\"id\": {\"$gte\": 0}}", row -> true);
+        filters.put("{\"a\": 1}", row -> row.has("a"));
+        filters.put("{\"a\": {\"$exists\": false}}", row -> !row.has("a"));
+        filters.put("{\"a\": {\"$ne\": 1}, \"d\": {\"$ne\": 1}}", row -> !row.has("a") && !row.has("d"));
+        filters.put("{\"d\": {\"$ne\": 1}}", row -> !row.has("d"));
+        filters.put("{\"d\": {\"$exists\": false}}", row -> !row.has("d"));
+        filters.put("{\"s\": {\"$exists\": false}}", row -> !row.has("s"));
+        filters.put("{\"s\": {\"$nin\": [2]}}", row -> !row.has("s") || !row.getSet("s", Int32Type.instance).contains(2));
+        filters.put("{\"s\": {\"$size\": 1}}", row -> row.has("s") && row.getSet("s", Int32Type.instance).size() == 1);
+        int rows = writes.length * writes.length * writes.length;
+        long later = FBUtilities.nowInSeconds() + 20_000;
+        for (int part = 0, step = 1; part < 4; part++, step *= writes.length)
+        {
+            for (int id = 0; id < rows && part < 3; id++)
+            {
+                String writesOfPart = writes[id / step % writes.length];
+                for (String write : writesOfPart == null ? new String[0] : writesOfPart.split("; "))
+                    execute(write.startsWith("INSERT") ? write : write + " WHERE id = ?", id);
+            }
+            if (part == 3)
+                compact();
+            else if (part > 0)
+                assertCounts(filters, writes, later);
+            if (part < 3)
+                flush();
+            assertCounts(filters, writes, later);
+        }
+    }
+
+    private void assertCounts(Map<String, Predicate<UntypedResultSet.Row>> filters, String[] writes, long later) throws Throwable
+    {
+        for (long time : new long[]{ FBUtilities.nowInSeconds(), later })
+        {
+            List<UntypedResultSet.Row> rows = new ArrayList<>();
+            QueryProcessor.executeInternalWithNowInSec(formatQuery("SELECT * FROM %s"), time).forEach(rows::add);
+            for (Map.Entry<String, Predicate<UntypedResultSet.Row>> filter : filters.entrySet())
+            {
+                Set<Integer> expected = new HashSet<>();
+                for (UntypedResultSet.Row row : rows)
+                {
+                    if (filter.getValue().test(row))
+                        expected.add(row.getInt("id"));
+                }
+                long before = countedFromLists();
+                long count = countAt(time, filter.getKey());
+                assertThat(countedFromLists() - before).as(filter.getKey()).isOne();
+                if (count != expected.size())
+                    assertThat(wrongCounts(filter.getKey(), expected, writes, time)).as(filter.getKey() + (time == later ? " later" : "")).isEmpty();
+            }
+        }
+    }
+
+    /**
+     * @return the writes of some rows that are counted in vain or missing
+     */
+    private List<String> wrongCounts(String filter, Set<Integer> expected, String[] writes, long time)
+    {
+        List<String> wrong = new ArrayList<>();
+        for (int id = 0; id < writes.length * writes.length * writes.length && wrong.size() < 10; id++)
+        {
+            String ofRow = "{\"$and\": [" + filter + ", {\"id\": {\"$gte\": " + id + ", \"$lt\": " + (id + 1) + "}}]}";
+            if (countAt(time, ofRow) != (expected.contains(id) ? 1 : 0))
+                wrong.add((expected.contains(id) ? "missing: " : "in vain: ") + writes[id % writes.length] + "; " + writes[id / writes.length % writes.length] + "; " + writes[id / writes.length / writes.length]);
+        }
+        return wrong.isEmpty() ? List.of("no single row, but the sum") : wrong;
     }
 
     /**
