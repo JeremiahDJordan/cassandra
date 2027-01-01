@@ -24,6 +24,7 @@ include /usr/share/quilt/quilt.make
 
 ANT = /usr/bin/ant
 VERSION = $(shell dpkg-parsechangelog | sed -ne 's/^Version: \([^-|~|+]*\).*/\1/p')
+BUILD_DIR ?= "build"
 
 test:
 	dh_testdir
@@ -33,7 +34,6 @@ clean: unpatch
 	dh_clean build-stamp
 	dh_testdir
 	dh_testroot
-	$(ANT) realclean
 	rm -f build-stamp build.properties
 	rm -rf bin/java
 	find -name "*.pyc" -exec rm '{}' ';'
@@ -47,7 +47,7 @@ build-stamp: $(QUILT_STAMPFN)
 	printf "version=%s" $(VERSION) > build.properties
 
 	$(ANT) generate-cql-html
-	$(ANT) jar
+	$(ANT) db-all-jar -Djava.supported=11 -Drat.skip=true -Dant.gen-doc.skip=true
 	cd pylib && python3 setup.py install --no-compile --install-layout deb \
 		--root $(CURDIR)/debian/cassandra
 
@@ -60,19 +60,19 @@ install: build
 	dh_install
 
 	# Copy in the jar and symlink to something stable
-	dh_install build/apache-cassandra-$(VERSION).jar \
+	dh_install $(BUILD_DIR)/db-all-$(VERSION).jar \
 		usr/share/cassandra
 
 	# Copy stress jars
-	dh_install build/tools/lib/stress.jar \
+	dh_install $(BUILD_DIR)/tools/lib/stress.jar \
 		usr/share/cassandra
 
 	# Copy fqltool jars
-	dh_install build/tools/lib/fqltool.jar \
+	dh_install $(BUILD_DIR)/tools/lib/fqltool.jar \
 		usr/share/cassandra
 
-	dh_link usr/share/cassandra/apache-cassandra-$(VERSION).jar \
-		usr/share/cassandra/apache-cassandra.jar
+	dh_link usr/share/cassandra/db-all-$(VERSION).jar \
+		usr/share/cassandra/db-all.jar
 
 	cd debian/cassandra/etc/sysctl.d && mv cassandra-sysctl.conf cassandra.conf
 
