@@ -34,8 +34,6 @@ import org.junit.AfterClass;
 import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Test;
-import org.junit.runner.RunWith;
-import org.junit.runners.Parameterized;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.db.DataRange;
@@ -67,46 +65,53 @@ import org.apache.cassandra.utils.ByteBufferUtil;
 import org.apache.cassandra.utils.FBUtilities;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.Assume.assumeFalse;
 
 /**
  * Every kind of filter with every way to search, compared with what the filter says of each document. The kinds are those
  * of the enumerations, so that a new one, or a new way, fails here until it is added.
  */
-@RunWith(Parameterized.class)
 public class JsonIndexFilterTest extends JsonCQLTester
 {
-    private static final String ALL_PATHS = "{'text_paths': 'title, all, b.*', 'sources.all': 'title, sku, price, b.*', 'pattern_paths': 'sku'}";
-
-    @Parameterized.Parameter
-    public String options;
-    /** The rows that are read before the index is asked for the conditions, or -1. */
-    @Parameterized.Parameter(1)
-    public long readsWithoutIndex;
-
-    @Parameterized.Parameter(2)
-    public boolean mapped;
+    protected static final String ALL_PATHS = "{'text_paths': 'title, all, b.*', 'sources.all': 'title, sku, price, b.*', 'pattern_paths': 'sku'}";
 
     private int maxRowsCounted;
     private WithProperties properties;
 
-    @Parameterized.Parameters(name = "{0}, {1}, mapped={2}")
-    public static List<Object[]> options()
+    protected String options()
+    {
+        return ALL_PATHS;
+    }
+
+    /**
+     * @return how many rows are read before the index is asked for the conditions, or -1
+     */
+    protected long readsWithoutIndex()
+    {
+        return -1;
+    }
+
+    protected boolean isMapped()
+    {
+        return true;
+    }
+
+    /**
+     * To be called before the tests of a subclass, which are for the other configuration only.
+     */
+    protected static void skipWithLatestConfig()
     {
         String config = CassandraRelevantProperties.CASSANDRA_CONFIG.getString();
-        if (config != null && config.endsWith("cassandra.latest.yaml"))
-            return List.<Object[]>of(new Object[]{ ALL_PATHS, -1L, true });
-        return List.of(new Object[]{ ALL_PATHS, -1L, true },
-                       new Object[]{ "{'text_paths': 'title, b.*, all', 'sources.all': 'title, sku, price, b.*'}", -1L, false },
-                       new Object[]{ ALL_PATHS, 25L, false });
+        assumeFalse(config != null && config.endsWith("cassandra.latest.yaml"));
     }
 
     @Before
     public void leaveConditionsToTheDocuments()
     {
-        ConditionChoice.readsWithoutIndex = readsWithoutIndex;
+        ConditionChoice.readsWithoutIndex = readsWithoutIndex();
         maxRowsCounted = JsonFilteredKeys.maxRowsCounted;
         JsonFilteredKeys.maxRowsCounted = KEYS / 10;
-        properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_MAPPED, mapped);
+        properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_MAPPED, isMapped());
     }
 
     @After
@@ -178,7 +183,7 @@ public class JsonIndexFilterTest extends JsonCQLTester
         createTable("CREATE TABLE %s (id text PRIMARY KEY, doc text, embedding vector<float, 2>)");
         disableCompaction();
         createIndex("CREATE CUSTOM INDEX ON %s (embedding) USING 'StorageAttachedIndex' WITH OPTIONS = {'similarity_function': 'cosine'}");
-        index = createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + indexClass() + "' WITH OPTIONS = " + options);
+        index = createIndex("CREATE CUSTOM INDEX ON %s (doc) USING '" + indexClass() + "' WITH OPTIONS = " + options());
     }
 
     private void write(Random random, int number) throws Exception
