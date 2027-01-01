@@ -1051,6 +1051,7 @@ Rules for whole-row indexes:
 * The `sources.<path>` option is refused.
 * Sorted searches read one replica and warn when lowering consistency to `ONE` or `LOCAL_ONE`. All searches reject `SERIAL` and `LOCAL_SERIAL`.
 * Masked columns that a query does not name need no masking permission.
+* After a node gets other token ranges, the first searches there can be refused for a short time, until the node has compared the SSTables that it already had.
 
 == Reference
 
@@ -1312,6 +1313,9 @@ A higher number starts waiting builds at once. With a lower number the running b
 JSON index files are SSTable components.
 They stream with entire-SSTable streaming and are checked by `nodetool import` when index components are required.
 On network storage, they read through `StorageProvider` and the chunk cache without memory mapping.
+
+When a node starts, it opens the index of every SSTable before the index answers queries, including SSTables outside of the token ranges of the node.
+This reads a small part of each index, for several SSTables at the same time, so a start takes longer with many SSTables on storage with slow reads.
 
 Rebuilds keep the previous files until the new ones are active, so they need double the index disk space.
 Creating a JSON index requires `storage_compatibility_mode` set to `UPGRADING` or `NONE` and all peers on messaging version DS 23.
