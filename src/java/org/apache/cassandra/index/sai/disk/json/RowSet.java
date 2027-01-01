@@ -252,7 +252,7 @@ public final class RowSet
         }
     }
 
-    static RowSet empty()
+    public static RowSet empty()
     {
         return of(new int[0]);
     }

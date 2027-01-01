@@ -15,12 +15,15 @@
  */
 package org.apache.cassandra.index.sai.json;
 
+import java.util.Arrays;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.OptionalLong;
 import java.util.function.Supplier;
 import javax.annotation.Nullable;
+
+import org.apache.commons.lang3.ArrayUtils;
 
 import org.apache.cassandra.db.PartitionPosition;
 import org.apache.cassandra.db.PartitionRangeReadCommand;
@@ -46,7 +49,7 @@ import org.apache.lucene.util.FixedBitSet;
 final class MarkedMatches implements RowSearch.RowMarks
 {
     private final SearchLimit work;
-    private final Map<SegmentReader, Supplier<ListedRows>> bySegment = new IdentityHashMap<>();
+    private final Map<SegmentReader, FixedBitSet> bySegment = new IdentityHashMap<>();
     private final Map<MemorySearch.Shard, Supplier<int[]>> byShard = new IdentityHashMap<>();
     /** Whether the keys of the filter cost so much that they are to be looked up once only. */
     private final boolean areKeysDear;
@@ -80,9 +83,15 @@ final class MarkedMatches implements RowSearch.RowMarks
         marked.count = JsonCount.countRanges(group, query.withUpdatedLimit(DataLimits.NONE), expression, ranges, ofCount, view, marked);
         // a condition that is only a list of rows stands for the ranges themselves
         if (marked.count.isPresent() && !marked.isAnyMissing)
-            marked.condition = SegmentCondition.union(List.of(SegmentCondition.rows(marked.bySegment, marked.byShard)));
+        {
+            Map<SegmentReader, Supplier<ListedRows>> bySegment = new IdentityHashMap<>();
+            marked.bySegment.forEach((segment, marks) -> bySegment.put(segment, () -> new Marks(marks)));
+            marked.condition = SegmentCondition.union(List.of(SegmentCondition.rows(bySegment, marked.byShard)));
+        }
         else
+        {
             work.release(marked);
+        }
         return marked;
     }
 
@@ -122,18 +131,25 @@ final class MarkedMatches implements RowSearch.RowMarks
     @Nullable
     public long[] marksOf(SegmentReader segment)
     {
+        FixedBitSet marks = bySegment.get(segment);
+        if (marks != null)
+            return marks.getBits();
         if (!canHold(segment, FixedBitSet.bits2words(segment.rowCount()) * (long) Long.BYTES))
             return null;
-        FixedBitSet marks = new FixedBitSet(segment.rowCount());
-        bySegment.put(segment, () -> new Marks(marks));
+        marks = new FixedBitSet(segment.rowCount());
+        bySegment.put(segment, marks);
         return marks.getBits();
     }
 
-    void add(MemorySearch.Shard shard, RowSet matches)
+    /**
+     * @param others that match, none of them among the first ones
+     */
+    void add(MemorySearch.Shard shard, RowSet matches, RowSet others)
     {
-        if (!canHold(shard, (long) matches.size() * Integer.BYTES))
+        if (!canHold(shard, (long) (matches.size() + others.size()) * Integer.BYTES))
             return;
-        int[] rows = matches.toArray();
+        int[] rows = ArrayUtils.addAll(matches.toArray(), others.toArray());
+        Arrays.sort(rows);
         byShard.put(shard, () -> rows);
     }
 
