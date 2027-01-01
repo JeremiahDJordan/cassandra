@@ -509,6 +509,9 @@ public class Config
     public volatile DurationSpec.IntSecondsBound row_cache_save_period = new DurationSpec.IntSecondsBound("0s");
     public volatile int row_cache_keys_to_save = Integer.MAX_VALUE;
 
+    /** The rows of filters that the JSON indexes of the node keep in the heap. By default a twentieth of it, at most 1 GiB. */
+    public DataStorageSpec.LongMebibytesBound json_index_filter_cache_size = null;
+
     @Replaces(oldName = "counter_cache_size_in_mb", converter = Converters.MEBIBYTES_DATA_STORAGE_LONG, deprecated = true)
     public DataStorageSpec.LongMebibytesBound counter_cache_size = null;
     @Replaces(oldName = "counter_cache_save_period", converter = Converters.SECONDS_CUSTOM_DURATION)

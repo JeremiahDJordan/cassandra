@@ -67,6 +67,7 @@ import org.apache.cassandra.index.json.JsonSAITester;
 import org.apache.cassandra.index.json.JsonTableModel;
 import org.apache.cassandra.index.json.TextModel;
 import org.apache.cassandra.index.json.search.JsonSearchMetrics;
+import org.apache.cassandra.index.json.text.FilterCache;
 import org.apache.cassandra.index.json.text.MemoryText;
 import org.apache.cassandra.index.json.text.SearchSteps;
 import org.apache.cassandra.index.sai.disk.json.SegmentWriter;
@@ -957,11 +958,18 @@ public class RankedTextTest extends JsonSAITester
             assertThat(ids(dear[2], 10)).isEmpty();
             flush();
         }
+        // the filters came before, and the rows of their conditions are kept
+        long capacity = FilterCache.instance.capacity();
+        FilterCache.instance.setCapacity(0);
         try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT, 90_000))
         {
             assertThatThrownBy(() -> executeNetWithPaging("SELECT id FROM %s WHERE expr(" + index + ", ?)", 10, dear[2])).isInstanceOf(InvalidQueryException.class).hasMessageContaining("is too expensive.");
             for (String expression : cheap)
                 assertThat(ids(expression, 10)).as(expression).containsExactly("d7");
+        }
+        finally
+        {
+            FilterCache.instance.setCapacity(capacity);
         }
     }
 

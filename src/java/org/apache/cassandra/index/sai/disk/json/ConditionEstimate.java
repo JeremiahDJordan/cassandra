@@ -133,7 +133,7 @@ public final class ConditionEstimate
         try (SegmentCursor cursor = segment.cursor())
         {
             List<byte[]> ofPath = new ArrayList<>();
-            SegmentCondition.exists(SegmentKeys.path(condition.prefix)).addLookups(ofPath);
+            SegmentCondition.exists(SegmentKeys.path(condition.prefix)).addLookups(ofPath, List.of(segment));
             int rows = cursor.findNext(ofPath.get(0), true) ? cursor.count() : 0;
             // a key takes several bytes, and several times as many steps
             return steps + bytes + (long) (share * rows) * SearchSteps.ENTRY;

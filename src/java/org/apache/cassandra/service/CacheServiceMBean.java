@@ -57,6 +57,8 @@ public interface CacheServiceMBean
 
     public void setCounterCacheCapacityInMB(long capacity);
 
+    public void setJsonIndexFilterCacheCapacityInMB(long capacity);
+
     /**
      * save row and key caches
      *

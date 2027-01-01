@@ -26,6 +26,7 @@ import java.util.stream.IntStream;
 
 import org.junit.After;
 import org.junit.Before;
+import org.junit.BeforeClass;
 import org.junit.Test;
 
 import org.apache.cassandra.config.CassandraRelevantProperties;
@@ -35,6 +36,7 @@ import org.apache.cassandra.db.DataRange;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.index.json.JsonExpression;
 import org.apache.cassandra.index.json.JsonSAITester;
+import org.apache.cassandra.index.json.text.FilterCache;
 import org.apache.cassandra.index.sai.disk.json.SegmentCondition;
 import org.apache.cassandra.utils.ByteBufferUtil;
 
@@ -55,6 +57,13 @@ public class ConditionChoiceTest extends JsonSAITester
     private static String groups(int from, int to)
     {
         return "\"groups\": {\"$in\": [" + IntStream.range(from, to).mapToObj(String::valueOf).collect(Collectors.joining(", ")) + "]}";
+    }
+
+    /** The rows of a condition that comes again are kept, and nothing is left to choose then. */
+    @BeforeClass
+    public static void keepNoRows()
+    {
+        FilterCache.instance.setCapacity(0);
     }
 
     @Before

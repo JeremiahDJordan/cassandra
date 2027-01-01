@@ -291,6 +291,30 @@ public class PageLimitTest
     }
 
     /**
+     * A search that looks for more rows than it needs, as other searches need them, doesn't fail by that.
+     */
+    @Test
+    public void testLimitOfKeptRows()
+    {
+        try (WithProperties properties = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT, 1_600_000))
+        {
+            PageLimit work = new PageLimit(Long.MAX_VALUE, 0);
+            assertThat(work.spendOnKeptRows(Integer.MAX_VALUE + 1L)).isFalse();
+            assertThat(work.usedSteps()).isZero();
+            work = new PageLimit(Long.MAX_VALUE, 0);
+            assertThat(work.spendOnKeptRows(60_000)).isTrue();
+            assertThat(work.spendOnKeptRows(60_000)).isFalse();
+            assertThat(work.usedSteps()).isEqualTo(60_000);
+            assertThat(work.spendOnKeptRows(40_000)).isTrue();
+
+            // little is left
+            work = new PageLimit(Long.MAX_VALUE, 1_500_000);
+            assertThat(work.spendOnKeptRows(60_000)).isFalse();
+            work.spend(100_000);
+        }
+    }
+
+    /**
      * The rows that are read count for the page alone, as their number depends on its size.
      */
     @Test

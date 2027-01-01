@@ -291,6 +291,9 @@ final class JsonCount extends StorageAttachedIndexQueryPlan.IndexCount
                     }
                 }
                 List<SegmentCondition> wanted = FilterConditions.orAnyDocument(conditions.conditions);
+                // otherwise the search has used them
+                if (given == null)
+                    conditions.use();
                 ComparedRows compared = areMerged ? null : compare(view, wanted, cut.isEmpty(), work, limit);
                 long count = 0;
                 if (areMerged)

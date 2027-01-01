@@ -56,6 +56,8 @@ public final class PageLimit implements SearchLimit, RankedReads.Work
      * less is late because of the node, and so is one that has waited so long that it hasn't run for half of the timeout itself.
      */
     private static final int PART_OF_A_LATE_SEARCH = 50;
+    /** What a search can spend on rows that are kept for others, so that it doesn't fail by that. */
+    private static final int PART_OF_KEPT_ROWS = 16;
 
     /**
      * A question for the statistics ends its counts after one of so many of the steps, as few rows of a filter can be read without them. A node can have two of these
@@ -91,6 +93,7 @@ public final class PageLimit implements SearchLimit, RankedReads.Work
     private final AtomicLong stepsOnWords = new AtomicLong();
     /** To count the rows of the words that were found. */
     private final AtomicLong stepsOnCounts = new AtomicLong();
+    private final AtomicLong stepsOnKeptRows = new AtomicLong();
     private final AtomicLong stepsInIndex = new AtomicLong();
     private final AtomicLong rowsRead = new AtomicLong();
     /** Set before other threads read rows for the search. */
@@ -347,6 +350,23 @@ public final class PageLimit implements SearchLimit, RankedReads.Work
     {
         spend(steps);
         return stepsOnCounts.addAndGet(steps) <= maxStepsOnCounts;
+    }
+
+    @Override
+    public boolean spendOnKeptRows(long steps)
+    {
+        long left = remainingSteps();
+        if (maxStepsInIndex < maxSteps)
+            left = Math.min(left, maxStepsInIndex - stepsInIndex.get());
+        // the other half is for the search itself
+        if (steps > left / 2)
+            return false;
+        if (stepsOnKeptRows.addAndGet(steps) > maxSteps / PART_OF_KEPT_ROWS)
+        {
+            stepsOnKeptRows.addAndGet(-steps);
+            return false;
+        }
+        return SearchLimit.super.spendOnKeptRows(steps);
     }
 
     @Override

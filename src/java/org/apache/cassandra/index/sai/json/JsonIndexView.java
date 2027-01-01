@@ -631,6 +631,20 @@ final class JsonIndexView implements Closeable
     }
 
     /**
+     * @return how many keys are looked up for the conditions in the largest segment, or in a shard if there is none
+     */
+    long lookups(List<SegmentCondition> conditions)
+    {
+        int rows = 0;
+        for (Segment segment : segments)
+            rows = Math.max(rows, segment.rowCount());
+        long lookups = 0;
+        for (SegmentCondition condition : conditions)
+            lookups += rows == 0 ? condition.lookups() : condition.lookupsIn(rows);
+        return lookups;
+    }
+
+    /**
      * @param column as a path
      */
     boolean isKeyColumn(String column)

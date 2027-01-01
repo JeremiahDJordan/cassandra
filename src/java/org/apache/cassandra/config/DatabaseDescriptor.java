@@ -956,6 +956,9 @@ public class DatabaseDescriptor
                     + conf.paxos_cache_size + "', supported values are <integer> >= 0.", false);
         }
 
+        if (conf.json_index_filter_cache_size == null)
+            conf.json_index_filter_cache_size = new DataStorageSpec.LongMebibytesBound(getJsonIndexFilterCacheSizeInMiB());
+
         // we need this assignment for the Settings virtual table - CASSANDRA-17735
         conf.counter_cache_size = new DataStorageSpec.LongMebibytesBound(counterCacheSizeInMiB);
 
@@ -4268,6 +4271,14 @@ public class DatabaseDescriptor
     public static long getPaxosCacheSizeInMiB()
     {
         return paxosCacheSizeInMiB;
+    }
+
+    public static long getJsonIndexFilterCacheSizeInMiB()
+    {
+        // min(5% of Heap (in MiB), 1024MiB), also without a configuration
+        if (conf == null || conf.json_index_filter_cache_size == null)
+            return Math.min(Math.max(1, Runtime.getRuntime().maxMemory() / 20 >> 20), 1024);
+        return conf.json_index_filter_cache_size.toMebibytes();
     }
 
     public static long getCounterCacheSizeInMiB()
