@@ -461,12 +461,13 @@ public class AutomatonQueryTest extends SAITester
             // memtables, with the terms histogram for sstables), so neither nothing nor everything
             assertThatPlanFor("SELECT pk FROM %s WHERE v LIKE 'm%%'", 100)
                 .hasEstimatedRowsCountBetween(50.0, 150.0);
-            // pattern with a common prefix: estimated like that prefix, an upper bound of its matches
+            // pattern with a common prefix: estimated like that prefix for memtables, and by the known terms that it
+            // matches for sstables
             assertThatPlanFor("SELECT pk FROM %s WHERE v LIKE 'm%%5'", 10)
-                .hasEstimatedRowsCountBetween(10.0, 150.0);
-            // pattern without a common prefix: may match anywhere, estimated as all the rows
+                .hasEstimatedRowsCountBetween(4.0, 150.0);
+            // pattern without a common prefix: may match anywhere, estimated as all the rows for memtables
             assertThatPlanFor("SELECT pk FROM %s WHERE v LIKE '%%5'", 30)
-                .hasEstimatedRowsCountBetween(200.0, 300.0);
+                .hasEstimatedRowsCountBetween(10.0, 300.0);
             // pattern matching nothing (a prefix past every term)
             assertThatPlanFor("SELECT pk FROM %s WHERE v LIKE 'q%%'", 0)
                 .hasEstimatedRowsCountBetween(0.0, 10.0);
@@ -503,7 +504,7 @@ public class AutomatonQueryTest extends SAITester
             assertThatPlanFor("SELECT pk FROM %s WHERE v LIKE '" + common + "x%%'", 100)
                 .hasEstimatedRowsCountBetween(50.0, 150.0);
             assertThatPlanFor("SELECT pk FROM %s WHERE v LIKE '" + common + "x%%5'", 10)
-                .hasEstimatedRowsCountBetween(10.0, 150.0);
+                .hasEstimatedRowsCountBetween(4.0, 150.0);
         });
 
         createTable("CREATE TABLE %s (pk int, c text, pad text, PRIMARY KEY (pk, c)) WITH CLUSTERING ORDER BY (c DESC)");
@@ -519,7 +520,7 @@ public class AutomatonQueryTest extends SAITester
             assertThatPlanFor("SELECT pk FROM %s WHERE c LIKE 'm%%'", 600)
                 .hasEstimatedRowsCountBetween(450.0, 610.0);
             assertThatPlanFor("SELECT pk FROM %s WHERE c LIKE 'm%%5'", 60)
-                .hasEstimatedRowsCountBetween(60.0, 610.0);
+                .hasEstimatedRowsCountBetween(10.0, 610.0);
         });
     }
 
