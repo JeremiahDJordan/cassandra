@@ -251,7 +251,7 @@ final class SegmentHead
             if (head.getInt(PLACE_OF_CHECKSUM) != checksum(head.array()))
                 throw new IOException("Another checksum of the head");
             if (version != VERSION)
-                throw new IOException("Unknown version " + version + " of a JSON index");
+                throw new OtherVersionException("Unknown version " + version + " of a JSON index, this node reads version " + VERSION);
             head.position(PLACE_OF_CHECKSUM + Integer.BYTES);
             long lengthOfFile = head.getLong();
             if (lengthOfFile != file.dataLength())

@@ -39,6 +39,10 @@ import java.util.concurrent.atomic.AtomicReference;
 import org.junit.Assume;
 import org.junit.Test;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.datastax.driver.core.exceptions.DriverException;
 import com.datastax.driver.core.exceptions.ReadFailureException;
 
@@ -83,6 +87,7 @@ import org.apache.cassandra.service.StorageService;
 import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.Throwables;
 import org.apache.cassandra.utils.concurrent.Ref;
+import org.slf4j.LoggerFactory;
 
 import static com.google.common.util.concurrent.Uninterruptibles.sleepUninterruptibly;
 import static org.apache.cassandra.utils.TimeUUID.Generator.nextTimeUUID;
@@ -1058,15 +1063,44 @@ public class SegmentsOfSSTablesTest extends SegmentsOfSSTablesTester
     }
 
     @Test
-    public void testRebuildOfUnknownVersionAtStartup() throws Exception
+    public void testRebuildOfUnknownVersionAtStartup() throws Throwable
     {
-        createTableWithSegments(1);
+        createTableWithSegments(3);
         Index stopped = stopIndex();
-        File meta = files("JsonMeta.db").get(0);
-        SegmentHeads.setVersion(meta.toPath(), 100);
-        startIndex(stopped);
-        assertThat(sorted()).isEqualTo(expected());
-        waitForAssert(() -> assertThat(files("JsonMeta.db")).hasSize(1).doesNotContain(meta));
+        List<File> heads = files("JsonMeta.db");
+        for (File meta : heads)
+            SegmentHeads.setVersion(meta.toPath(), 100);
+        Injections.Barrier build = hold(JsonIndexBuilder.class, "build", "SSTableReader", "long");
+        ListAppender<ILoggingEvent> log = new ListAppender<>();
+        log.start();
+        Logger logger = (Logger) LoggerFactory.getLogger(SSTableSegments.class);
+        logger.addAppender(log);
+        try
+        {
+            CompletableFuture<Void> start = CompletableFuture.runAsync(() -> {
+                try
+                {
+                    startIndex(stopped);
+                }
+                catch (Exception e)
+                {
+                    throw new RuntimeException(e);
+                }
+            });
+            await(build);
+            assertThatThrownBy(this::sorted).isInstanceOf(DriverException.class);
+            build.countDown();
+            start.get(1, TimeUnit.MINUTES);
+            assertThat(sorted()).isEqualTo(expected());
+        }
+        finally
+        {
+            logger.detachAppender(log);
+        }
+        // nothing is damaged
+        assertThat(log.list).extracting(ILoggingEvent::getLevel).doesNotContain(Level.ERROR, Level.WARN);
+        assertThat(log.list).extracting(ILoggingEvent::getFormattedMessage).filteredOn(message -> message.contains("version 100")).hasSize(1).first().asString().contains(index);
+        waitForAssert(() -> assertThat(files("JsonMeta.db")).hasSize(3).doesNotContainAnyElementsOf(heads));
     }
 
     /**
