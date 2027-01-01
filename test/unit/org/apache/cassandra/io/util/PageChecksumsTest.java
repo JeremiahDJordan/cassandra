@@ -307,6 +307,53 @@ public class PageChecksumsTest
     }
 
     @Test
+    public void testLoadedChecksumsOfSecondFile() throws IOException
+    {
+        int[] pagesBefore = { 0, 5, PageChecksums.CHECKSUMS_PER_PAGE - 1, PageChecksums.CHECKSUMS_PER_PAGE };
+        int[] lengths = { 1, PageChecksums.PAGE_BYTES, PageChecksums.PAGE_BYTES + 1, (PageChecksums.CHECKSUMS_PER_PAGE + 3) * PageChecksums.PAGE_BYTES + 9 };
+        for (int first : pagesBefore)
+        {
+            for (int length : lengths)
+            {
+                byte[] data = new byte[length];
+                new Random(length).nextBytes(data);
+                File dataFile = new File(tempFolder.newFile());
+                Files.write(dataFile.toPath(), data);
+                File checksumsFile = new File(tempFolder.newFile());
+                try (SequentialWriter out = new SequentialWriter(checksumsFile, SequentialWriterOption.DEFAULT))
+                {
+                    PageChecksums.Writer writer = new PageChecksums.Writer(out);
+                    for (int i = 0; i < first; i++)
+                        writer.add(i);
+                    for (int from = 0; from < length; from += PageChecksums.PAGE_BYTES)
+                        writer.add(PageChecksums.pageChecksum(data, from, Math.min(PageChecksums.PAGE_BYTES, length - from), from / PageChecksums.PAGE_BYTES));
+                    writer.finish();
+                    out.finish();
+                }
+
+                long pages = PageChecksums.pageCount(length);
+                PageChecksums.Loaded loaded;
+                try (FileHandle handle = openHandle(checksumsFile, PageChecksums.selfCheck(checksumsFile, 0L, checksumsFile.length(), null)))
+                {
+                    loaded = PageChecksums.Loaded.load(handle, first, pages);
+                }
+                try (FileHandle handle = openHandle(dataFile, new PageChecksums(dataFile, loaded, first, length, null)))
+                {
+                    assertThat(readAll(handle)).isEqualTo(data);
+                }
+
+                data[length - 1] ^= 0x01;
+                File damaged = new File(tempFolder.newFile());
+                Files.write(damaged.toPath(), data);
+                try (FileHandle handle = openHandle(damaged, new PageChecksums(damaged, loaded, first, length, null)))
+                {
+                    assertThatThrownBy(() -> readPage(handle, (pages - 1) * PageChecksums.PAGE_BYTES)).isInstanceOf(CorruptSSTableException.class);
+                }
+            }
+        }
+    }
+
+    @Test
     public void testSpillToTempFileAndAbortCleanup() throws IOException
     {
         // Normal spill + copyChecksumsTo + close deletes spill file

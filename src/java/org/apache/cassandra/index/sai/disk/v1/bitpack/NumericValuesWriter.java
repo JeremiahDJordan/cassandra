@@ -53,8 +53,28 @@ public class NumericValuesWriter implements Closeable
                                boolean monotonic,
                                int blockSize) throws IOException
     {
+        this(components, components.openOutput(), metadataWriter, monotonic, blockSize);
+    }
+
+    /**
+     * @param output writes the file of the component, and is closed with this
+     */
+    public NumericValuesWriter(IndexComponent.ForWrite components,
+                               IndexOutput output,
+                               MetadataWriter metadataWriter,
+                               boolean monotonic) throws IOException
+    {
+        this(components, output, metadataWriter, monotonic, monotonic ? MONOTONIC_BLOCK_SIZE : BLOCK_SIZE);
+    }
+
+    private NumericValuesWriter(IndexComponent.ForWrite components,
+                                IndexOutput output,
+                                MetadataWriter metadataWriter,
+                                boolean monotonic,
+                                int blockSize) throws IOException
+    {
         this.components = components;
-        this.output = components.openOutput();
+        this.output = output;
         SAICodecUtils.writeHeader(output);
 
         this.writer = monotonic ? new MonotonicBlockPackedWriter(output, blockSize)

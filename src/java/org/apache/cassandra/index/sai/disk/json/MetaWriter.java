@@ -29,6 +29,7 @@ import com.google.common.collect.Iterables;
 
 import org.apache.cassandra.index.json.text.TextFiles;
 import org.apache.cassandra.index.sai.disk.io.IndexOutputWriter;
+import org.apache.cassandra.index.sai.disk.io.PageChecksumsOutput;
 import org.apache.cassandra.index.sai.utils.SAICodecUtils;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileHandle;
@@ -62,7 +63,7 @@ final class MetaWriter
     private final SegmentFiles files;
     private final Map<String, File> parts = new HashMap<>();
     /** Those of the other files, which have the checksums of their pages. */
-    private final Map<SegmentFiles.Component, SegmentChecksums.Output> outputs = new EnumMap<>(SegmentFiles.Component.class);
+    private final Map<SegmentFiles.Component, PageChecksumsOutput> outputs = new EnumMap<>(SegmentFiles.Component.class);
     @Nullable
     private SegmentHead.RowKeys rowKeys;
 
@@ -85,10 +86,10 @@ final class MetaWriter
     /**
      * @return for writing one of the other files
      */
-    SegmentChecksums.Output create(SegmentFiles.Component component) throws IOException
+    PageChecksumsOutput create(SegmentFiles.Component component) throws IOException
     {
-        SegmentChecksums.Output output = new SegmentChecksums.Output(SegmentFiles.create(files.file(component)), () -> files.temporary(CHECKSUMS + '_' + component.name),
-                                                                      maxChecksumsInMemory);
+        PageChecksumsOutput output = new PageChecksumsOutput(SegmentFiles.create(files.file(component)), () -> files.temporary(CHECKSUMS + '_' + component.name),
+                                                             maxChecksumsInMemory);
         outputs.put(component, output);
         return output;
     }
@@ -117,7 +118,7 @@ final class MetaWriter
         }
         finally
         {
-            for (SegmentChecksums.Output output : outputs.values())
+            for (PageChecksumsOutput output : outputs.values())
                 output.discardChecksums();
             outputs.clear();
         }

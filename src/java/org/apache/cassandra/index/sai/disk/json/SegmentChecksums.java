@@ -15,15 +15,11 @@
  */
 package org.apache.cassandra.index.sai.disk.json;
 
-import java.io.IOException;
 import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
 import java.util.Map;
 import java.util.function.Consumer;
 import javax.annotation.Nullable;
 
-import org.apache.cassandra.index.sai.disk.io.IndexOutput;
-import org.apache.cassandra.index.sai.disk.io.IndexOutputWriter;
 import org.apache.cassandra.io.sstable.CorruptSSTableException;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.io.util.FileHandle;
@@ -177,111 +173,6 @@ final class SegmentChecksums
             if (prefetches != null)
                 prefetches.ask(isMeta ? file : meta, place, limit);
             checksums.willNeed(place, limit);
-        }
-    }
-
-    /**
-     * Writes a file with {@link PageChecksums.Output}, which keeps the checksums of its pages until {@link #discardChecksums}.
-     */
-    static final class Output extends IndexOutput
-    {
-        private final IndexOutputWriter file;
-        private final PageChecksums.Output output;
-        private final byte[] page = new byte[PageChecksums.PAGE_BYTES];
-        private int length;
-        /** How much of the page the output has. */
-        private int written;
-        private boolean isClosed;
-
-        /**
-         * @param spill gives a temporary file for more checksums than {@code maxInMemory}
-         */
-        Output(IndexOutputWriter file, PageChecksums.SpillFileSupplier spill, int maxInMemory)
-        {
-            super("checksums of " + file, file.getName(), ByteOrder.LITTLE_ENDIAN, SegmentFiles.VERSION);
-            this.file = file;
-            this.output = new PageChecksums.Output(file.asSequentialWriter(), spill, maxInMemory);
-        }
-
-        @Override
-        public void writeByte(byte b) throws IOException
-        {
-            page[length++] = b;
-            if (length == page.length)
-                writePage();
-        }
-
-        @Override
-        public void writeBytes(byte[] bytes, int offset, int count) throws IOException
-        {
-            while (count > 0)
-            {
-                int copied = Math.min(count, page.length - length);
-                System.arraycopy(bytes, offset, page, length, copied);
-                length += copied;
-                offset += copied;
-                count -= copied;
-                if (length == page.length)
-                    writePage();
-            }
-        }
-
-        private void writePage() throws IOException
-        {
-            output.write(page, written, length - written);
-            written = length;
-            if (length == page.length)
-            {
-                length = 0;
-                written = 0;
-            }
-        }
-
-        @Override
-        public long getFilePointer()
-        {
-            return output.position() + length - written;
-        }
-
-        @Override
-        public long getChecksum() throws IOException
-        {
-            writePage();
-            return file.getChecksum();
-        }
-
-        @Override
-        public void close() throws IOException
-        {
-            if (isClosed)
-                return;
-            isClosed = true;
-            try
-            {
-                writePage();
-                output.finishData();
-            }
-            catch (Throwable t)
-            {
-                output.abort();
-                throw t;
-            }
-        }
-
-        /**
-         * To be called after the file was closed.
-         */
-        void copyChecksumsTo(PageChecksums.Writer writer) throws IOException
-        {
-            output.copyChecksumsTo(writer);
-        }
-
-        /**
-         * Also deletes the temporary file.
-         */
-        void discardChecksums() throws IOException
-        {
-            output.close();
         }
     }
 }

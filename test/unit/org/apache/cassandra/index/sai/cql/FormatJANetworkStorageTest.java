@@ -26,11 +26,16 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.classic.spi.ThrowableProxyUtil;
+import ch.qos.logback.core.read.ListAppender;
 import com.datastax.driver.core.exceptions.ReadTimeoutException;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
+import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.cache.ChunkCache;
 import org.apache.cassandra.cache.ChunksInUse;
@@ -464,6 +469,60 @@ public class FormatJANetworkStorageTest
                 storage.emptyFasterLayers();
                 if (ChunkCache.instance != null)
                     ChunkCache.instance.clear();
+            }
+        }
+
+        @Test
+        public void testDamagedKeysAndDocLengths() throws Throwable
+        {
+            createTable("CREATE TABLE %s (k int, c int, body text, PRIMARY KEY (k, c))");
+            disableCompaction();
+            createIndex("CREATE INDEX ON %s (body) USING 'sai' WITH OPTIONS = {'index_analyzer': 'standard'}");
+            for (int i = 0; i < 300; i++)
+                execute("INSERT INTO %s (k, c, body) VALUES (?, ?, ?)", i / 10, i % 10, "word ".repeat(1 + i % 5));
+            flush();
+
+            SSTableReader sstable = getCurrentColumnFamilyStore().getLiveSSTables().iterator().next();
+            StorageAttachedIndex index = StorageAttachedIndexGroup.getIndexGroup(getCurrentColumnFamilyStore()).getIndexes().iterator().next();
+            IndexDescriptor descriptor = IndexDescriptor.load(sstable, Collections.singleton(index.getIndexContext()));
+            for (IndexComponent.ForRead component : List.of(descriptor.perSSTableComponents().get(IndexComponentType.CLUSTERING_KEY_BLOCKS),
+                                                            descriptor.perIndexComponents(index.getIndexContext()).get(IndexComponentType.DOC_LENGTHS)))
+            {
+                String query = component.componentType() == IndexComponentType.DOC_LENGTHS
+                               ? "SELECT k, c FROM %s ORDER BY body BM25 OF 'word' LIMIT 3"
+                               : "SELECT k, c FROM %s WHERE body : 'word'";
+                NetworkFileSystem storage = NetworkStorageProvider.fileSystem();
+                StorageReads.Recording reads = NetworkStorageProvider.readsOf(() -> executeNet(query));
+                String kind = NetworkFileSystem.kindOf(component.file().name());
+                assertThat(reads.reads()).anyMatch(r -> kind.equals(r.kind));
+                // in memory since the index was opened
+                assertThat(reads.reads()).noneMatch(r -> "SAI GroupPageChecksums.db".equals(r.kind));
+
+                Path file = storage.local(component.file().toPath());
+                byte[] bytes = Files.readAllBytes(file);
+                byte[] damaged = bytes.clone();
+                damaged[bytes.length / 2] ^= 0x01;
+                ListAppender<ILoggingEvent> appender = new ListAppender<>();
+                Logger logger = (Logger) LoggerFactory.getLogger(Logger.ROOT_LOGGER_NAME);
+                appender.start();
+                logger.addAppender(appender);
+                try
+                {
+                    Files.write(file, damaged);
+                    storage.emptyFasterLayers();
+                    ChunkCache.instance.clear();
+                    assertThatThrownBy(() -> executeNet(query)).hasMessageNotContaining("SAI+").hasMessageNotContaining(".db");
+                    assertThat(appender.list).anyMatch(event -> event.getThrowableProxy() != null
+                                                                && ThrowableProxyUtil.asString(event.getThrowableProxy()).contains(component.file().name()));
+                }
+                finally
+                {
+                    logger.detachAppender(appender);
+                    Files.write(file, bytes);
+                    storage.emptyFasterLayers();
+                    ChunkCache.instance.clear();
+                }
+                assertThat(executeNet(query).all()).isNotEmpty();
             }
         }
 

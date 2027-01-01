@@ -56,6 +56,7 @@ public class V10SSTableComponentsWriter implements PerSSTableWriter
     private final IndexComponents.ForWrite perSSTableComponents;
     private final boolean hasClustering;
     private final MetadataWriter metadataWriter;
+    private final V10KeyChecksums.Writer checksums;
     private final NumericValuesWriter tokenWriter;
     private final NumericValuesWriter partitionStartRowWriter;
     private final NumericValuesWriter rowToPartitionWriter;
@@ -75,6 +76,7 @@ public class V10SSTableComponentsWriter implements PerSSTableWriter
     {
         this.perSSTableComponents = perSSTableComponents;
         this.hasClustering = perSSTableComponents.hasClustering();
+        this.checksums = new V10KeyChecksums.Writer(perSSTableComponents);
 
         MetadataWriter meta = null;
         NumericValuesWriter tokens = null;
@@ -89,11 +91,11 @@ public class V10SSTableComponentsWriter implements PerSSTableWriter
             meta = new MetadataWriter(perSSTableComponents);
             IndexComponentType tokenType = hasClustering ? IndexComponentType.PARTITION_TO_TOKEN
                                                          : IndexComponentType.ROW_TO_TOKEN;
-            tokens = new NumericValuesWriter(perSSTableComponents.addOrGet(tokenType), meta, false);
+            tokens = newValuesWriter(tokenType, meta, false);
 
-            pkOffsets = new NumericValuesWriter(perSSTableComponents.addOrGet(IndexComponentType.PARTITION_KEY_BLOCK_OFFSETS),
-                                                meta, true);
+            pkOffsets = newValuesWriter(IndexComponentType.PARTITION_KEY_BLOCK_OFFSETS, meta, true);
             pkWriter = new KeyStoreWriter(perSSTableComponents.addOrGet(IndexComponentType.PARTITION_KEY_BLOCKS),
+                                          checksums.open(IndexComponentType.PARTITION_KEY_BLOCKS),
                                           meta,
                                           pkOffsets,
                                           PARTITION_BLOCK_SHIFT,
@@ -102,13 +104,11 @@ public class V10SSTableComponentsWriter implements PerSSTableWriter
 
             if (hasClustering)
             {
-                rowToPart = new NumericValuesWriter(perSSTableComponents.addOrGet(IndexComponentType.ROW_TO_PARTITION),
-                                                    meta, true);
-                startRows = new NumericValuesWriter(perSSTableComponents.addOrGet(IndexComponentType.PARTITION_TO_START_ROW),
-                                                    meta, true);
-                ckOffsets = new NumericValuesWriter(perSSTableComponents.addOrGet(IndexComponentType.CLUSTERING_KEY_BLOCK_OFFSETS),
-                                                    meta, true);
+                rowToPart = newValuesWriter(IndexComponentType.ROW_TO_PARTITION, meta, true);
+                startRows = newValuesWriter(IndexComponentType.PARTITION_TO_START_ROW, meta, true);
+                ckOffsets = newValuesWriter(IndexComponentType.CLUSTERING_KEY_BLOCK_OFFSETS, meta, true);
                 ckWriter = new KeyStoreWriter(perSSTableComponents.addOrGet(IndexComponentType.CLUSTERING_KEY_BLOCKS),
+                                              checksums.open(IndexComponentType.CLUSTERING_KEY_BLOCKS),
                                               meta,
                                               ckOffsets,
                                               CLUSTERING_BLOCK_SHIFT,
@@ -118,7 +118,9 @@ public class V10SSTableComponentsWriter implements PerSSTableWriter
         }
         catch (Throwable t)
         {
-            throw Throwables.unchecked(Throwables.close(t, tokens, startRows, rowToPart, pkOffsets, pkWriter, ckOffsets, ckWriter, meta));
+            Throwables.close(t, tokens, startRows, rowToPart, pkOffsets, pkWriter, ckOffsets, ckWriter, meta);
+            checksums.discard();
+            throw Throwables.unchecked(t);
         }
 
         this.metadataWriter = meta;
@@ -127,6 +129,11 @@ public class V10SSTableComponentsWriter implements PerSSTableWriter
         this.rowToPartitionWriter = rowToPart;
         this.partitionKeysWriter = pkWriter;
         this.clusteringKeysWriter = ckWriter;
+    }
+
+    private NumericValuesWriter newValuesWriter(IndexComponentType type, MetadataWriter meta, boolean monotonic) throws IOException
+    {
+        return new NumericValuesWriter(perSSTableComponents.addOrGet(type), checksums.open(type), meta, monotonic);
     }
 
     @Override
@@ -207,7 +214,9 @@ public class V10SSTableComponentsWriter implements PerSSTableWriter
             }
         }
         IOUtils.close(tokenWriter, partitionStartRowWriter, rowToPartitionWriter,
-                      partitionKeysWriter, clusteringKeysWriter, metadataWriter);
+                      partitionKeysWriter, clusteringKeysWriter);
+        checksums.finish(metadataWriter);
+        metadataWriter.close();
         perSSTableComponents.markComplete();
     }
 
@@ -218,6 +227,7 @@ public class V10SSTableComponentsWriter implements PerSSTableWriter
         logger.debug(perSSTableComponents.logMessage("Aborting per-SSTable index component writer for {}..."), perSSTableComponents.descriptor());
         Throwables.close(accumulator, tokenWriter, partitionStartRowWriter, rowToPartitionWriter,
                          partitionKeysWriter, clusteringKeysWriter, metadataWriter);
+        checksums.discard();
         perSSTableComponents.forceDeleteAllComponents();
     }
 }

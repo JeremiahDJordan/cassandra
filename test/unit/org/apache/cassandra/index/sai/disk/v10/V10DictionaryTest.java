@@ -2653,7 +2653,19 @@ public class V10DictionaryTest
     {
         assertThat(Files.readAllBytes(actualComps.get(IndexComponentType.TERMS_DATA).file().toPath())).isEqualTo(expectedTerms);
         assertThat(Files.readAllBytes(actualComps.get(IndexComponentType.POSTING_LISTS).file().toPath())).isEqualTo(expectedPostings);
-        assertThat(Files.readAllBytes(actualComps.get(IndexComponentType.PAGE_CHECKSUMS).file().toPath())).isEqualTo(expectedCrc);
+        byte[] actualCrc = Files.readAllBytes(actualComps.get(IndexComponentType.PAGE_CHECKSUMS).file().toPath());
+        if (actualComps.has(IndexComponentType.DOC_LENGTHS))
+        {
+            // those of the document lengths, which only one of the writers has, come after the others
+            long bytes = expectedTerms.length + expectedPostings.length;
+            if (actualComps.has(IndexComponentType.POSTING_POSITIONS))
+                bytes += actualComps.get(IndexComponentType.POSTING_POSITIONS).file().length();
+            int common = Math.toIntExact(PageChecksums.pageCount(bytes)) * Integer.BYTES;
+            assertThat(common).isLessThan(PageChecksums.SELF_CHECKSUM_OFFSET);
+            actualCrc = Arrays.copyOf(actualCrc, common);
+            expectedCrc = Arrays.copyOf(expectedCrc, common);
+        }
+        assertThat(actualCrc).isEqualTo(expectedCrc);
         assertThat(expectedComps.get(IndexComponentType.TERMS_DATA).file().length())
             .isEqualTo(actualComps.get(IndexComponentType.TERMS_DATA).file().length());
     }

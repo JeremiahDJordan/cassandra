@@ -92,12 +92,25 @@ public class KeyStoreWriter implements Closeable
                           int blockShift,
                           boolean clustering) throws IOException
     {
+        this(keysDataComponent, keysDataComponent.openOutput(), metadataWriter, keysBlockOffsets, blockShift, clustering);
+    }
+
+    /**
+     * @param keysOutput writes the file of {@code keysDataComponent}, and is closed with this
+     */
+    public KeyStoreWriter(@Nonnull IndexComponent.ForWrite keysDataComponent,
+                          @Nonnull IndexOutput keysOutput,
+                          @Nonnull MetadataWriter metadataWriter,
+                          @Nonnull NumericValuesWriter keysBlockOffsets,
+                          int blockShift,
+                          boolean clustering) throws IOException
+    {
         this.componentName = keysDataComponent.fileNamePart();
         this.metadataWriter = metadataWriter;
         this.blockShift = blockShift;
         this.blockMask = (1 << this.blockShift) - 1;
         this.clustering = clustering;
-        this.keysOutput = keysDataComponent.openOutput();
+        this.keysOutput = keysOutput;
         SAICodecUtils.writeHeader(this.keysOutput);
         this.keysOutput.writeVInt(blockShift);
         this.keysOutput.writeByte((byte) (clustering ? 1 : 0));
