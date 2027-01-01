@@ -412,7 +412,7 @@ final class FilterConditions
             case NOT_HAS_VALUE:
                 List<SegmentCondition> without = new ArrayList<>(List.of(SegmentCondition.not(SegmentCondition.exists(path)), SegmentCondition.isEmpty(path)));
                 if (leaveContainers(path, cut))
-                    without.add(SegmentCondition.isAnyContainer(path));
+                    without.add(SegmentCondition.isContainerWithoutSureValue(path));
                 conditions.add(SegmentCondition.union(without));
                 break;
             case SIZE:
@@ -497,7 +497,7 @@ final class FilterConditions
         if (cut == null)
             isComplete = false;
         else
-            cut.add(SegmentCondition.isAnyContainer(path));
+            cut.add(SegmentCondition.isContainerWithoutSureValue(path));
         return cut == null;
     }
 

@@ -39,12 +39,10 @@ import org.apache.cassandra.index.json.text.SearchLimit;
 import org.apache.cassandra.index.json.text.SearchSteps;
 import org.apache.cassandra.index.json.text.SharedWalk;
 import org.apache.cassandra.index.sai.disk.PostingList;
-import org.apache.cassandra.index.sai.postings.IntArrayPostingList;
 import org.apache.cassandra.io.util.FileUtils;
 import org.apache.cassandra.io.util.PageAware;
 import org.apache.cassandra.io.util.Prefetches;
 import org.apache.lucene.util.FixedBitSet;
-import org.apache.lucene.util.LSBRadixSorter;
 
 /**
  * The rows of one segment whose string at a path matches a pattern, or an element of the array there. The keys of the path are walked over, which costs the more the more
@@ -97,32 +95,37 @@ public final class PatternMatches implements Closeable
      */
     static final class Found implements FilterCache.Entry
     {
-        /** All rows, ascending, or {@code null} if there are too many. */
+        /** All rows, or {@code null} if there are too many for a page or each has one value at the path. */
         @Nullable
-        private final int[] rows;
-        /** Otherwise the ranks of the values at the path that match. */
+        private final RowSet rows;
+        /** Otherwise the ranks of the values that match, and that of arrays if the walk ended at some of their elements. Any array can match then. */
         @Nullable
         private final FixedBitSet ranks;
         /** Of the rows, about if there are too many. */
         private final long count;
-        /** Of the walk. */
+        /** Whether the walk has gone over all keys. */
+        private final boolean isComplete;
+        /** Of the walk, and about of one that ends when it has too many rows for a page. */
         private final long steps;
+        private final long stepsForPage;
         /** Those about which only the documents decide. */
         private final RowSet doubtful;
 
-        private Found(@Nullable int[] rows, @Nullable FixedBitSet ranks, RowSet doubtful, long count, long steps)
+        private Found(@Nullable RowSet rows, @Nullable FixedBitSet ranks, RowSet doubtful, long count, boolean isComplete, long steps, long stepsForPage)
         {
             this.rows = rows;
             this.ranks = ranks;
             this.doubtful = doubtful;
             this.count = count;
+            this.isComplete = isComplete;
             this.steps = steps;
+            this.stepsForPage = stepsForPage;
         }
 
         @Override
         public long bytes()
         {
-            return doubtful.bytes() + (rows == null ? ranks.ramBytesUsed() : (long) rows.length * Integer.BYTES);
+            return doubtful.bytes() + (rows == null ? ranks.ramBytesUsed() : rows.bytes());
         }
     }
 
@@ -179,7 +182,7 @@ public final class PatternMatches implements Closeable
         {
             blocks = 0;
             lookup = null;
-            found = new Found(new int[0], null, RowSet.empty(), 0, 0);
+            found = new Found(RowSet.empty(), null, RowSet.empty(), 0, true, 0, 0);
             return;
         }
 
@@ -190,7 +193,7 @@ public final class PatternMatches implements Closeable
         {
             if (lookup == null || blocks < Math.min(rowsLeft, MIN_BLOCKS_FOR_SAMPLE))
             {
-                walk();
+                walk(false);
                 return;
             }
             count = column.rows;
@@ -198,7 +201,7 @@ public final class PatternMatches implements Closeable
                 return;
             double share = share(start, firstRank, cursor);
             if (SegmentMatches.ROWS_FOR_A_PAGE / share > blocks)
-                walk();
+                walk(false);
             else
                 count = Math.max(1, (long) (count * share));
         }
@@ -331,7 +334,7 @@ public final class PatternMatches implements Closeable
      */
     public static void findInAll(List<SegmentReader> segments, List<SegmentCondition> conditions, SearchLimit limit) throws IOException
     {
-        find(segments, onlyPattern(conditions), limit);
+        find(segments, onlyPattern(conditions), true, limit);
     }
 
     /**
@@ -344,7 +347,7 @@ public final class PatternMatches implements Closeable
         SegmentCondition only = onlyPattern(conditions);
         Found found = only == null ? null : found(first, only.pattern, only.prefix);
         if (found != null && found.count * (others.size() + 1) <= SegmentMatches.ROWS_FOR_A_PAGE)
-            find(others, only, limit);
+            find(others, only, false, limit);
     }
 
     /**
@@ -365,7 +368,7 @@ public final class PatternMatches implements Closeable
         return only;
     }
 
-    private static void find(List<SegmentReader> segments, @Nullable SegmentCondition pattern, SearchLimit limit) throws IOException
+    private static void find(List<SegmentReader> segments, @Nullable SegmentCondition pattern, boolean isAll, SearchLimit limit) throws IOException
     {
         if (pattern == null)
             return;
@@ -374,7 +377,7 @@ public final class PatternMatches implements Closeable
         {
             // what a thread finds gets to the search through the cache, which are the rows or the ranks, and those in doubt
             if (FilterCache.instance.canHold(2L * segment.rowCount() / Byte.SIZE))
-                walks.add(new KeyWalk(segment, pattern));
+                walks.add(new KeyWalk(segment, pattern, isAll));
         }
         walks.sort(Comparator.comparingInt(walk -> -walk.segment.rowCount()));
         SharedWalk.start(walks, limit);
@@ -384,17 +387,22 @@ public final class PatternMatches implements Closeable
     {
         private final SegmentReader segment;
         private final SegmentCondition condition;
+        private final boolean isAll;
 
-        private KeyWalk(SegmentReader segment, SegmentCondition condition)
+        private KeyWalk(SegmentReader segment, SegmentCondition condition, boolean isAll)
         {
             this.segment = segment;
             this.condition = condition;
+            this.isAll = isAll;
         }
 
         @Override
         public boolean isKnown()
         {
-            return FilterCache.instance.has(segment.id(), key(condition.pattern, condition.prefix));
+            if (!FilterCache.instance.has(segment.id(), key(condition.pattern, condition.prefix)))
+                return false;
+            Found found = isAll ? found(segment, condition.pattern, condition.prefix) : null;
+            return !isAll || found != null && found.isComplete;
         }
 
         @Override
@@ -406,8 +414,8 @@ public final class PatternMatches implements Closeable
                 // the search pays for it when it uses what was found
                 try (SegmentCursor cursor = own.cursor(); PatternMatches matches = new PatternMatches(own, condition, cursor, 0, limit, null))
                 {
-                    if (matches.grams == null && matches.found == null)
-                        matches.walkOverKeys();
+                    if (matches.grams == null && !matches.isFound(isAll))
+                        matches.walkOverKeys(isAll);
                 }
             }
         }
@@ -429,25 +437,57 @@ public final class PatternMatches implements Closeable
         return (Found) FilterCache.instance.get(segment.id(), key(pattern, prefix));
     }
 
-    private void walk() throws IOException
+    private boolean isFound(boolean isAll)
     {
-        found = walked == null ? null : found(segment, pattern, prefix);
-        if (found == null)
-            walkOverKeys();
-        // so that a search ends in the same way whatever was looked for before
-        else if (walked.add(segment.id()))
-            steps.addAgain(found.steps);
+        return found != null && (found.isComplete || !isAll);
     }
 
-    private void walkOverKeys() throws IOException
+    /**
+     * @param isAll whether all rows are needed, or as many as a page needs, so that the walk can end when it has more
+     */
+    private void walk(boolean isAll) throws IOException
+    {
+        if (!isFound(isAll) && walked != null)
+            found = found(segment, pattern, prefix);
+        if (!isFound(isAll))
+            walkOverKeys(isAll);
+        // so that a search ends in the same way whatever was looked for before
+        else if (walked != null && walked.add(isAll ? idOfAll() : segment.id()))
+        {
+            steps.addAgain(isAll ? found.steps : found.stepsForPage);
+            walked.add(segment.id());
+            if (found.stepsForPage == found.steps)
+                walked.add(idOfAll());
+        }
+    }
+
+    /**
+     * @return what stands in {@link #walked} for a walk over all keys of the segment
+     */
+    private long idOfAll()
+    {
+        return ~segment.id();
+    }
+
+    private void walkOverAll() throws IOException
+    {
+        if (!isFound(true) || walked != null && !walked.contains(idOfAll()))
+            walk(true);
+    }
+
+    private void walkOverKeys(boolean isAll) throws IOException
     {
         try (SegmentCursor cursor = segment.cursor())
         {
-            found = new Walk(cursor).found();
+            found = new Walk(cursor, isAll).found();
             steps.finish();
         }
         if (walked != null)
+        {
             walked.add(segment.id());
+            if (found.isComplete)
+                walked.add(idOfAll());
+        }
         FilterCache.instance.put(segment.id(), key(pattern, prefix), found);
     }
 
@@ -458,10 +498,10 @@ public final class PatternMatches implements Closeable
     {
         if (grams != null)
             return grams.isEmpty() ? PostingList.EMPTY : new RowsWithGrams(true);
-        if (found == null && isAll)
-            walk();
+        if (isAll)
+            walkOverAll();
         if (found != null && found.rows != null)
-            return new IntArrayPostingList(found.rows);
+            return new FoundRows(found.rows);
         return new RowsByLookup();
     }
 
@@ -493,9 +533,11 @@ public final class PatternMatches implements Closeable
     /**
      * Must be called before {@link #addDoubtful}, and before any row is looked up.
      */
-    void keepDoubtful()
+    void keepDoubtful() throws IOException
     {
         doubtful = new IntArrayList();
+        if (found != null)
+            walkOverAll();
     }
 
     /**
@@ -537,10 +579,10 @@ public final class PatternMatches implements Closeable
             return filterByGrams(rows, size);
         tested += size;
         if (found == null && tested > blocks)
-            walk();
+            walk(doubtful != null);
         if (found == null || found.rows == null)
             return filterByStrings(rows, size);
-        return RowSet.filter(rows, size, found.rows, found.rows.length, true);
+        return found.rows.filter(rows, size);
     }
 
     private int filterByGrams(int[] rows, int size) throws IOException
@@ -579,19 +621,23 @@ public final class PatternMatches implements Closeable
     private final class Walk
     {
         private final SegmentCursor cursor;
+        private final boolean isAll;
         private final int maxRows = Math.max(minRowsKept, segment.rowCount() / Integer.SIZE);
-        private int[] rows = new int[64];
-        private int size;
+        private final RowSet.Builder rows = new RowSet.Builder(segment.rowCount(), bytes -> true, 0);
+        private long added;
         private int[] ranks = new int[64];
         private int rankCount;
         private FixedBitSet manyRanks;
         private long count;
         private final RowSet.Builder undecided = new RowSet.Builder(segment.rowCount(), bytes -> true, 0);
         private final long stepsBefore = steps.total();
+        private boolean isComplete = true;
+        private long stepsForPage = -1;
 
-        private Walk(SegmentCursor cursor)
+        private Walk(SegmentCursor cursor, boolean isAll)
         {
             this.cursor = cursor;
+            this.isAll = isAll;
         }
 
         private Found found() throws IOException
@@ -600,16 +646,13 @@ public final class PatternMatches implements Closeable
                 addStrings();
             if (hasElements)
                 addElements();
+            long taken = steps.total() - stepsBefore;
+            if (stepsForPage < 0)
+                stepsForPage = taken;
             if (manyRanks != null)
-                return new Found(null, manyRanks, undecided.build(), Math.min(count, segment.documents()), steps.total() - stepsBefore);
-            new LSBRadixSorter().sort(Integer.SIZE - Integer.numberOfLeadingZeros(segment.rowCount()), rows, size);
-            int kept = 0;
-            for (int i = 0; i < size; i++)
-            {
-                if (kept == 0 || rows[kept - 1] != rows[i])
-                    rows[kept++] = rows[i];
-            }
-            return new Found(Arrays.copyOf(rows, kept), null, undecided.build(), kept, steps.total() - stepsBefore);
+                return new Found(null, manyRanks, undecided.build(), Math.min(count, segment.documents()), isComplete, taken, stepsForPage);
+            RowSet all = rows.build();
+            return new Found(all, null, undecided.build(), all.size(), true, taken, stepsForPage);
         }
 
         private void addStrings() throws IOException
@@ -621,20 +664,26 @@ public final class PatternMatches implements Closeable
                 {
                     count += cursor.count();
                     if (keys.isDoubtful())
-                        addDoubtfulRows();
+                        addRows(undecided);
                     if (manyRanks != null)
                     {
                         manyRanks.set(rank());
                         continue;
                     }
-                    if (lookup != null)
+                    boolean areMany = areTooMany();
+                    // the value of a row with an array doesn't tell which elements it has
+                    if (lookup != null && !(hasElements && isAll))
                     {
                         if (rankCount == ranks.length)
                             ranks = Arrays.copyOf(ranks, 2 * rankCount);
                         ranks[rankCount++] = rank();
+                        if (areMany)
+                        {
+                            keepRanks();
+                            continue;
+                        }
                     }
-                    if (!addRows())
-                        keepRanks();
+                    addRows(rows);
                 }
             }
         }
@@ -646,39 +695,64 @@ public final class PatternMatches implements Closeable
             {
                 for (boolean isAtMatch = cursor.firstMatch(keys, blocks); isAtMatch; isAtMatch = cursor.nextMatch(keys, blocks))
                 {
-                    count += cursor.count();
-                    if (keys.isDoubtful())
-                        addDoubtfulRows();
-                    if (manyRanks == null && addRows())
-                        continue;
-                    // which arrays have the elements isn't kept, so the documents of all of them have to be looked at. A path through arrays has one entry without a value for all
-                    keepRanks();
-                    byte[] array = SegmentKeys.isOfAny(prefix) ? prefix : SegmentKeys.key(prefix, SegmentKeys.ARRAY);
-                    if (cursor.find(array, array.length))
+                    if (manyRanks != null || areTooMany())
                     {
-                        manyRanks.set(rank());
-                        count += cursor.count();
-                        addDoubtfulRows();
+                        if (!isAll)
+                        {
+                            endAtElements();
+                            return;
+                        }
+                        if (stepsForPage < 0)
+                            stepsForPage = steps.total() - stepsBefore;
                     }
-                    return;
+                    if (keys.isDoubtful())
+                        addRows(undecided);
+                    addRows(rows);
                 }
             }
         }
 
-        private void addDoubtfulRows() throws IOException
+        /**
+         * Adds those of the current key.
+         *
+         * @return whether there are too many rows for a page, and the values of the rows are known
+         */
+        private boolean areTooMany()
+        {
+            added += cursor.count();
+            return lookup != null && added > maxRows;
+        }
+
+        /**
+         * Which arrays have the elements isn't kept, so the documents of all of them have to be looked at.
+         */
+        private void endAtElements() throws IOException
+        {
+            isComplete = false;
+            if (manyRanks == null)
+                keepRanks();
+            // a path through arrays has one entry without a value for all
+            byte[] array = SegmentKeys.isOfAny(prefix) ? prefix : SegmentKeys.key(prefix, SegmentKeys.ARRAY);
+            if (cursor.find(array, array.length))
+            {
+                manyRanks.set(rank());
+                count += cursor.count();
+            }
+        }
+
+        private void addRows(RowSet.Builder rows) throws IOException
         {
             steps.add(SearchSteps.ENTRY * cursor.count());
             if (cursor.count() <= SegmentWriter.MAX_ROWS_IN_BLOCK)
             {
                 int[] some = new int[cursor.count()];
                 cursor.rows(some, 0);
-                undecided.add(some, 0, some.length);
+                rows.add(some, 0, some.length);
                 return;
             }
             try (PostingList list = cursor.postingList())
             {
-                for (int row = list.nextPosting(); row != PostingList.END_OF_STREAM; row = list.nextPosting())
-                    undecided.add(row);
+                rows.add(list);
             }
         }
 
@@ -690,31 +764,49 @@ public final class PatternMatches implements Closeable
             return rank;
         }
 
-        /**
-         * @return false if there would be too many, and the values of the rows are known
-         */
-        private boolean addRows() throws IOException
-        {
-            int more = cursor.count();
-            if (lookup != null && size + (long) more > maxRows)
-                return false;
-            if (size + more > rows.length)
-                rows = Arrays.copyOf(rows, Math.max(size + more, 2 * rows.length));
-            cursor.rows(rows, size);
-            size += more;
-            steps.add(SearchSteps.ENTRY * more);
-            return true;
-        }
-
         private void keepRanks()
         {
-            if (manyRanks != null)
-                return;
             manyRanks = new FixedBitSet(lookup.column.values + 1);
             for (int i = 0; i < rankCount; i++)
                 manyRanks.set(ranks[i]);
-            rows = null;
             ranks = null;
+        }
+    }
+
+    private static final class FoundRows implements MarkedRows
+    {
+        private final RowSet rows;
+        private final RowIterator iterator;
+        private int row = -1;
+
+        private FoundRows(RowSet rows)
+        {
+            this.rows = rows;
+            this.iterator = rows.iterator();
+        }
+
+        @Override
+        public int nextPosting() throws IOException
+        {
+            return row = iterator.next();
+        }
+
+        @Override
+        public int advance(int target) throws IOException
+        {
+            return row = iterator.advance(target);
+        }
+
+        @Override
+        public int mark(long[] marked, int firstRow, int endRow) throws IOException
+        {
+            return row = iterator.mark(marked, firstRow, endRow, row);
+        }
+
+        @Override
+        public int size()
+        {
+            return rows.size();
         }
     }
 
@@ -815,10 +907,10 @@ public final class PatternMatches implements Closeable
             while ((next = nextRow()) < segment.rowCount())
             {
                 if (found == null && looks++ == blocks)
-                    walk();
+                    walk(doubtful != null);
                 if (found != null && found.rows != null)
                 {
-                    others = new IntArrayPostingList(found.rows);
+                    others = new FoundRows(found.rows);
                     return others.advance(next);
                 }
                 if (position == size && segment.isAsking())

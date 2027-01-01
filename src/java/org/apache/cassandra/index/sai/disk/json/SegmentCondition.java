@@ -612,6 +612,17 @@ public final class SegmentCondition
     }
 
     /**
+     * An object is at the path, or an array with an element that is null, an object or an array. Other arrays have a value unless they are {@link #isEmpty empty}.
+     */
+    public static SegmentCondition isContainerWithoutSureValue(String path)
+    {
+        SegmentCondition condition = isContainerOfKind(path, JsonValue.Kind.OBJECT);
+        for (byte kind : new byte[]{ SegmentKeys.NULL, SegmentKeys.OBJECT, SegmentKeys.ARRAY })
+            condition.addKey(SegmentKeys.ofElements(path), kind);
+        return condition;
+    }
+
+    /**
      * The value at the path equals this one, which is no object or array, whatever the elements of an array are.
      */
     private static SegmentCondition isWhole(String path, JsonValue value)
