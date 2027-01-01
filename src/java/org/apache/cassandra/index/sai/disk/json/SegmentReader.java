@@ -25,10 +25,12 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicReference;
 import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.hash.HashCode;
 
 import org.apache.cassandra.index.json.search.SearchTooExpensiveException;
 import org.apache.cassandra.index.json.text.CorruptTextException;
@@ -99,6 +101,8 @@ public final class SegmentReader implements Closeable
     /** Of the search that uses this reader, if the files are read through the chunk cache. */
     @Nullable
     private final Prefetches prefetches;
+    /** Of a search, by what stands for the pattern. */
+    private final Map<HashCode, PatternMatches.Found> found = new ConcurrentHashMap<>();
     /** Of a search of mapped files, for all of its lists. It holds nothing that has to be closed. */
     @Nullable
     private RandomAccessReader rowsOfSearch;
@@ -283,6 +287,22 @@ public final class SegmentReader implements Closeable
     public SegmentReader forSearch(@Nullable Prefetches prefetches)
     {
         return new SegmentReader(this, prefetches);
+    }
+
+    /**
+     * @return what a walk of this search has found for a pattern, {@code null} if there was none
+     */
+    @Nullable
+    PatternMatches.Found found(HashCode pattern)
+    {
+        return found.get(pattern);
+    }
+
+    void keep(HashCode pattern, PatternMatches.Found rows)
+    {
+        // another search can have the same reader if it isn't the one of a search
+        if (origin != null)
+            found.put(pattern, rows);
     }
 
     /**

@@ -377,13 +377,8 @@ public final class PatternMatches implements Closeable
         List<KeyWalk> walks = new ArrayList<>(segments.size());
         for (SegmentReader segment : segments)
         {
-            if (isRange(pattern, segment))
-                continue;
-            // the rows or the ranks, and those in doubt
-            long bytes = 2L * segment.rowCount() / Byte.SIZE;
-            boolean isKept = FilterCache.instance.canHold(bytes);
-            if (isKept || limit.tryHold(pattern, segment, bytes))
-                walks.add(new KeyWalk(segment, pattern, isAll, isKept));
+            if (!isRange(pattern, segment))
+                walks.add(new KeyWalk(segment, pattern, isAll, limit));
         }
         walks.sort(Comparator.comparingInt(walk -> -walk.segment.rowCount()));
         SharedWalk.start(walks, limit);
@@ -407,21 +402,21 @@ public final class PatternMatches implements Closeable
         private final SegmentReader segment;
         private final SegmentCondition condition;
         private final boolean isAll;
-        /** Whether what is found gets to the search through the cache. */
-        private final boolean isKept;
+        private final SearchLimit ofSearch;
 
-        private KeyWalk(SegmentReader segment, SegmentCondition condition, boolean isAll, boolean isKept)
+        private KeyWalk(SegmentReader segment, SegmentCondition condition, boolean isAll, SearchLimit ofSearch)
         {
             this.segment = segment;
             this.condition = condition;
             this.isAll = isAll;
-            this.isKept = isKept;
+            this.ofSearch = ofSearch;
         }
 
         @Override
         public boolean isKnown()
         {
-            if (!FilterCache.instance.has(segment.id(), key(condition.pattern, condition.prefix)))
+            HashCode key = key(condition.pattern, condition.prefix);
+            if (segment.found(key) == null && !FilterCache.instance.has(segment.id(), key))
                 return false;
             Found found = isAll ? found(segment, condition) : null;
             return !isAll || found != null && found.isComplete;
@@ -438,8 +433,8 @@ public final class PatternMatches implements Closeable
                 {
                     if (matches.grams == null && !matches.isFound(isAll))
                         matches.walkOverKeys(isAll);
-                    if (!isKept && matches.found != null)
-                        condition.foundByOthers.put(segment.id(), matches.found);
+                    if (matches.found != null)
+                        keep(segment, condition.pattern, condition.prefix, matches.found, ofSearch);
                 }
             }
         }
@@ -458,8 +453,18 @@ public final class PatternMatches implements Closeable
     @Nullable
     private static Found found(SegmentReader segment, SegmentCondition condition)
     {
-        Found found = condition.foundByOthers.get(segment.id());
-        return found != null ? found : (Found) FilterCache.instance.get(segment.id(), key(condition.pattern, condition.prefix));
+        HashCode key = key(condition.pattern, condition.prefix);
+        Found found = segment.found(key);
+        return found != null ? found : (Found) FilterCache.instance.get(segment.id(), key);
+    }
+
+    /**
+     * Keeps what a walk has found for the rest of the search, whether or not the cache takes it. A page and the count beside it have their own conditions, but the same segments.
+     */
+    private static void keep(SegmentReader segment, StringPattern pattern, byte[] prefix, Found found, SearchLimit limit)
+    {
+        if (limit.tryHold(found, segment, found.bytes()))
+            segment.keep(key(pattern, prefix), found);
     }
 
     private boolean isFound(boolean isAll)
@@ -514,6 +519,7 @@ public final class PatternMatches implements Closeable
                 walked.add(idOfAll());
         }
         FilterCache.instance.put(segment.id(), key(pattern, prefix), found);
+        keep(segment, pattern, prefix, found, steps.limit());
     }
 
     /**

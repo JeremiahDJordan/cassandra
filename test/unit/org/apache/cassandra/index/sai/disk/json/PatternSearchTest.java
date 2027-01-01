@@ -587,7 +587,7 @@ public class PatternSearchTest
     }
 
     /**
-     * The walks of several threads give what they find to the search through the cache of filters, or itself if that can't have it.
+     * The walks of several threads give what they find to the search, whether or not the cache of filters takes it.
      */
     @Test
     public void testThreadsHelpWithoutCache() throws Throwable
@@ -602,11 +602,13 @@ public class PatternSearchTest
                                              .add(InvokePointBuilder.newInvokePoint().onClass(PatternMatches.class).onMethod("walkOverKeys"))
                                              .build();
         Injections.inject(walks);
-        try (SegmentReader segment = segment(memory); SegmentReader other = segment(memory))
+        try (SegmentReader first = segment(memory); SegmentReader second = segment(memory))
         {
             for (long ofTest : new long[]{ 0, 64 << 20 })
             {
                 FilterCache.instance.setCapacity(ofTest);
+                SegmentReader segment = first.forSearch(null);
+                SegmentReader other = second.forSearch(null);
                 AtomicInteger shared = new AtomicInteger();
                 SearchLimit limit = new SearchLimit()
                 {
@@ -627,7 +629,8 @@ public class PatternSearchTest
                 assertThat(shared.get()).as("capacity " + ofTest).isOne();
                 assertThat(rows(segment, conditions, 10)).containsExactly(4410);
                 assertThat(rows(other, conditions, 10)).containsExactly(4410);
-                // one for each segment, as the search takes what was found before
+                // one for each segment, as the search takes what was found before, also for a count with conditions of its own
+                assertThat(rows(segment, List.of(SegmentCondition.matching("s", StringPattern.like("%-4410%", null), false, limit)), 10)).containsExactly(4410);
                 assertThat(walks.get()).as("capacity " + ofTest).isEqualTo(2);
 
                 // the strings with a start are in one place, which the search goes to itself, but not if they are in arrays

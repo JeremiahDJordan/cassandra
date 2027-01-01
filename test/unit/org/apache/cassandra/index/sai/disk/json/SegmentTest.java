@@ -3139,7 +3139,7 @@ public class SegmentTest
         assertTrue(id != null);
         assertEquals(id, condition.get().id());
         // patterns are kept by an id of their own, and each member by its one, and listed rows aren't kept
-        Set<String> others = new HashSet<>(List.of("pattern", "grams", "isLeftToDocuments", "walked", "foundByOthers", "members", "rows", "listsBySegment", "rowsByShard"));
+        Set<String> others = new HashSet<>(List.of("pattern", "grams", "isLeftToDocuments", "walked", "members", "rows", "listsBySegment", "rowsByShard"));
         // these don't change which rows of a segment are found
         others.addAll(List.of("work", "needsWholeValue", "isExact", "hasKnownDoubts", "wasSkipped", "id"));
         // the test of TextQuery looks at its definition
