@@ -169,8 +169,8 @@ public class SortedReadCommandTest extends CQLTester
         for (SortedReadCommand command : commands)
         {
             byte[] bytes = serialize(SortedReadCommandTest::serializeSelection, command);
-            // unknown ones, two forms, and ranges beside another form
-            for (int flags : new int[]{ 0x40, 0x7F, 0x03, 0x05, 0x0A })
+            // two forms, and ranges beside another form
+            for (int flags : new int[]{ 0x7F, 0x03, 0x05, 0x0A })
             {
                 byte[] damaged = bytes.clone();
                 damaged[0] = (byte) flags;
@@ -223,10 +223,53 @@ public class SortedReadCommandTest extends CQLTester
         for (int position : new int[]{ 0, bytes.length - 2 })
         {
             byte[] damaged = bytes.clone();
-            damaged[position] = 4;
+            damaged[position] = 8;
             assertThatThrownBy(() -> SortedReadResponse.serializer.deserialize(new DataInputBuffer(damaged), MessagingService.current_version))
             .isInstanceOf(IOException.class).hasMessageContaining("Unknown flags");
         }
+    }
+
+    /**
+     * Only the first hits of one replica have it.
+     */
+    @Test
+    public void testTotal() throws IOException
+    {
+        BitSet withRows = new BitSet();
+        SortedReadCommand first = SortedReadCommand.hitsOfRanges(query, query.dataRange(), null, null, 100, null, 0, 0, 0);
+        assertThat(roundTrip(first).wantsTotal()).isFalse();
+        assertThat(roundTrip(first.withTotal()).wantsTotal()).isTrue();
+        assertThat(roundTrip(SortedReadCommand.hitsOfPartitions(query, partitions(1, 2), query.clusteringIndexFilter(partition(1)), withRows, 10, null, 0, 0, 1).withTotal()).wantsTotal()).isTrue();
+
+        for (SortedReadCommand command : List.of(SortedReadCommand.hitsOfRanges(query, query.dataRange(), null, null, 100, place(), 0, 0, 0),
+                                                 SortedReadCommand.hitsOfRanges(query, query.dataRange(), null, null, 100, null, 0, MessagingService.current_version, 0),
+                                                 SortedReadCommand.rows(query, List.of(rowKey(1, "a")), 1000, 1)))
+        {
+            byte[] bytes = serialize(SortedReadCommandTest::serializeSelection, command);
+            bytes[0] |= 0x40;
+            assertThatThrownBy(() -> deserializeSelection(bytes)).isInstanceOf(IOException.class).hasMessageContaining("can't have a total");
+        }
+    }
+
+    @Test
+    public void testResponseWithTotals() throws IOException
+    {
+        List<SortedReadResponse.Hit> hits = List.of(new SortedReadResponse.Hit(place(), null, null));
+        for (int version : VERSIONS)
+        {
+            SortedReadResponse read = roundTrip(SortedReadResponse.ofHits(hits, false, 2, new long[]{ 0, 1L << 40 }), version);
+            assertThat(read.totals).containsExactly(0, 1L << 40);
+            assertThat(read.isLast).isFalse();
+            assertThat(read.hits).hasSize(1);
+            assertThat(roundTrip(SortedReadResponse.ofHits(hits, true, 2), version).totals).isNull();
+        }
+        byte[] bytes = serialize(SortedReadResponse.serializer, SortedReadResponse.ofHits(hits, true, 0, new long[]{ 5 }), MessagingService.current_version);
+        byte[] negative = serialize(SortedReadResponse.serializer, SortedReadResponse.ofHits(hits, true, 0, new long[]{ -5 }), MessagingService.current_version);
+        assertThatThrownBy(() -> SortedReadResponse.serializer.deserialize(new DataInputBuffer(negative), MessagingService.current_version)).isInstanceOf(IOException.class);
+        // the flags of the counts
+        bytes[bytes.length - 3] = 2;
+        assertThatThrownBy(() -> SortedReadResponse.serializer.deserialize(new DataInputBuffer(bytes), MessagingService.current_version))
+        .isInstanceOf(IOException.class).hasMessageContaining("Unknown flags");
     }
 
     @Test
