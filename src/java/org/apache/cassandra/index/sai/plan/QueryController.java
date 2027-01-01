@@ -2339,6 +2339,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
                     continue;
                 // Rows without a value for any ordered column in this source can't be ordered by it from this source.
                 Row row = (Row) unfiltered;
+                queryContext.countRead(row);
                 if ((requiredColumns == null || hasAnyCell(row, requiredColumns))
                     && clusterings.add(row.clustering()) && clusterings.size() > maxClusterings)
                     return false;

@@ -1095,7 +1095,7 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
         {
             if (column.isRegular() && cells == null)
                 cells = sstable.cellReader(column);
-            return readFullColumnValue(pk, column, cells, staticFilter);
+            return readFullColumnValue(pk, column, cells, staticFilter, queryContext);
         }
 
         @Override
@@ -1111,7 +1111,8 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
     private ByteBuffer readFullColumnValue(PrimaryKey pk,
                                            ColumnMetadata column,
                                            @Nullable CellReader cells,
-                                           @Nullable ColumnFilter staticFilter)
+                                           @Nullable ColumnFilter staticFilter,
+                                           QueryContext queryContext)
     {
         if (column.isPrimaryKeyColumn())
             return indexContext.primaryKeyValue(pk);
@@ -1124,6 +1125,7 @@ public final class V10LiteralIndexSearcher extends IndexSearcher implements V10C
             }
         }
         Cell<?> cell = cells.read(pk.partitionKey(), pk.clustering());
+        queryContext.countRead(cell);
         return cell == null || cell.isTombstone() ? null : cell.buffer();
     }
 

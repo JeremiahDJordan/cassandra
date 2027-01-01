@@ -428,6 +428,7 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
                 return endOfData();
             last = row.place;
             givenRows++;
+            sorted.readAccount().countGiven(row.partition.lastRow());
             return sorted.withRow(row.partition.unfilteredIterator(), row.partition.lastRow());
         }
 
@@ -1224,7 +1225,7 @@ public class StorageAttachedIndexSearcher implements Index.Searcher
 
             // The key of a static row reads the rows of the partition that the command selects
             PrimaryKey readKey = keySelectsPartition ? pk.forStaticRow() : pk;
-            try (UnfilteredRowIterator partition = controller.getPartition(readKey, view, executionController))
+            try (UnfilteredRowIterator partition = queryContext.countRead(controller.getPartition(readKey, view, executionController)))
             {
                 queryContext.checkpoint();
                 queryContext.addKeysFetched(sourceKeys.size());

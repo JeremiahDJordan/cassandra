@@ -285,10 +285,13 @@ public final class SortedRead
     /** Not decided on yet, with those whose rows are being read. */
     private final TreeMap<SortedPlace, Candidate> candidates = new TreeMap<>(PLACES);
     private final TreeMap<SortedPlace, Result> results = new TreeMap<>(PLACES);
+    /** That all replicas have read for the page and not given. */
+    private long rowsLeftOut;
     /** Waits for the requests of the same step to other replicas. */
     @Nullable
     private SortedReadRequests.Request local;
     private final long maxRowBytes = DatabaseDescriptor.getInternodeMaxMessageSizeInBytes() / 8;
+    /** Without those that the open requests can still bring. Below 0 if the page needs more rows by key. */
     private long rowBytesLeft = maxRowBytes;
 
     /**
@@ -342,6 +345,7 @@ public final class SortedRead
         {
             requests.stop();
             requests.tellUsage();
+            Tracing.trace("The replicas have read {} rows that they left out", rowsLeftOut);
         }
 
         int left = limit;
@@ -706,6 +710,8 @@ public final class SortedRead
         SortedReadResponse response = answer.response();
         if (!answer.node.equals(self))
             rowBytesLeft += answer.command.maxRowBytes();
+        if (response != null)
+            rowsLeftOut += response.rowsLeftOut;
         if (answer instanceof HitsRequest)
         {
             NodeList list = ((HitsRequest) answer).list;

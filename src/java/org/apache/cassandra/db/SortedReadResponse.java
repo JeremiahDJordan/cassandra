@@ -43,7 +43,7 @@ public final class SortedReadResponse extends ReadResponse
     private static final int IS_LAST = 2;
     // 4 is kept for the number of all matches
 
-    static final SortedReadResponse EMPTY = new SortedReadResponse(Collections.emptyList(), false, Collections.emptyList());
+    static final SortedReadResponse EMPTY = new SortedReadResponse(Collections.emptyList(), false, 0, Collections.emptyList());
 
     /**
      * A row of the replica that matches the query.
@@ -73,24 +73,27 @@ public final class SortedReadResponse extends ReadResponse
     public final List<Hit> hits;
     /** Whether the replica has no hit after these. */
     public final boolean isLast;
+    /** How many rows the replica has read beside the hits, as they were old or didn't match, or only to sort them. */
+    public final long rowsLeftOut;
     /** The partitions of the first ones of the asked keys, each with its row if there is one, and with the deletions that cover it. */
     public final List<ReadResponse> rows;
 
-    private SortedReadResponse(List<Hit> hits, boolean isLast, List<ReadResponse> rows)
+    private SortedReadResponse(List<Hit> hits, boolean isLast, long rowsLeftOut, List<ReadResponse> rows)
     {
         this.hits = hits;
         this.isLast = isLast;
+        this.rowsLeftOut = rowsLeftOut;
         this.rows = rows;
     }
 
-    public static SortedReadResponse ofHits(List<Hit> hits, boolean isLast)
+    public static SortedReadResponse ofHits(List<Hit> hits, boolean isLast, long rowsLeftOut)
     {
-        return new SortedReadResponse(hits, isLast, Collections.emptyList());
+        return new SortedReadResponse(hits, isLast, rowsLeftOut, Collections.emptyList());
     }
 
     public static SortedReadResponse ofRows(List<ReadResponse> rows)
     {
-        return new SortedReadResponse(Collections.emptyList(), false, rows);
+        return new SortedReadResponse(Collections.emptyList(), false, 0, rows);
     }
 
     private int flags()
@@ -158,6 +161,7 @@ public final class SortedReadResponse extends ReadResponse
                 if (hit.row != null)
                     ReadResponse.serializer.serialize(hit.row, out, version);
             }
+            out.writeUnsignedVInt(sorted.rowsLeftOut);
         }
 
         @Override
@@ -185,7 +189,7 @@ public final class SortedReadResponse extends ReadResponse
                 ReadResponse row = (flags & Hit.HAS_ROW) == 0 ? null : ReadResponse.serializer.deserialize(in, version);
                 hits.add(new Hit(place, digest, row));
             }
-            return ofHits(hits, answerFlags == IS_LAST);
+            return ofHits(hits, answerFlags == IS_LAST, in.readUnsignedVInt());
         }
 
         @Override
@@ -193,6 +197,7 @@ public final class SortedReadResponse extends ReadResponse
         {
             SortedReadResponse sorted = (SortedReadResponse) response;
             long size = TypeSizes.sizeofUnsignedVInt(sorted.flags()) + TypeSizes.sizeofUnsignedVInt(sorted.rows.isEmpty() ? sorted.hits.size() : sorted.rows.size());
+            size += sorted.rows.isEmpty() ? TypeSizes.sizeofUnsignedVInt(sorted.rowsLeftOut) : 0;
             for (Hit hit : sorted.hits)
             {
                 size += hit.place.serializedSize() + 1; // flags

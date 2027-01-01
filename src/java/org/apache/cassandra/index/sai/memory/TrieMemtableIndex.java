@@ -656,7 +656,9 @@ public class TrieMemtableIndex extends AbstractMemtableIndex
                 keys,
                 key ->
                 {
-                    ByteBuffer sortKey = indexContext.sortKey(getCellForKey(queryContext, key));
+                    Cell<?> cell = getCellForKey(queryContext, key);
+                    queryContext.countRead(cell);
+                    ByteBuffer sortKey = indexContext.sortKey(cell);
                     if (sortKey == null)
                         return null;
                     if (orderer.isGeo())
