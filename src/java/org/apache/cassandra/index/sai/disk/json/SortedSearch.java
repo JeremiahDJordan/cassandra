@@ -30,6 +30,7 @@ import java.util.PriorityQueue;
 import javax.annotation.Nullable;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.Iterables;
 import com.google.common.primitives.Ints;
 
 import org.apache.cassandra.index.json.model.Encodings;
@@ -893,7 +894,7 @@ public final class SortedSearch
             {
                 if (value == null && missing != null)
                     segment.findUnordered(streams, isStart && byToken, group.size());
-                PostingList rows = value != null ? segment.cursor.postingList() : needsPath ? PostingList.EMPTY : segment.missingRows();
+                PostingList rows = value != null ? segment.cursor.postingList() : segment.hasPathInMatches() ? PostingList.EMPTY : segment.missingRows();
                 if (value == null)
                     segment.cursor.release();
                 if (rows != PostingList.EMPTY)
@@ -1653,11 +1654,11 @@ public final class SortedSearch
             matches.addAll(SegmentMatches.of(reader, conditions, cursor, runs, false, work));
             tests = SegmentMatches.inOrderOfTests(matches);
             // The walk stays within the sort bounds and visits missing rows only if no condition needs the path.
-            tests.removeIf(match -> match.isRuns() || match.condition().isRangeAt(prefix) || match.condition().isExistsAt(prefix));
+            tests.removeIf(match -> match.isRuns() || match.isOnlyAbout(keys));
             matching = matches.isEmpty() ? reader.documents() : Math.min(reader.documents(), (long) Math.ceil(SegmentMatches.countInRuns(matches)));
             collectable = matches.isEmpty() ? matching : Math.max(matching, (long) Math.ceil(matches.get(0).countInRuns()));
             for (SegmentMatches match : matches)
-                keys.narrow(match.condition());
+                match.narrow(keys);
             if (keys.isEmpty())
                 matching = 0;
             estimate();
@@ -1731,7 +1732,7 @@ public final class SortedSearch
             double least = matchingWalked;
             for (SegmentMatches match : matches)
             {
-                if (match.condition().isRangeAt(prefix) || match.condition().isExistsAt(prefix))
+                if (match.isOnlyAbout(keys))
                     walked = Math.min(walked, match.count());
                 else if (!match.isRuns())
                 {
@@ -1741,6 +1742,14 @@ public final class SortedSearch
             }
             matchingWalked *= walked;
             mostMatching = least * walked;
+        }
+
+        /**
+         * @return whether all rows that match are known to have the path. In one segment that can be so for a condition that doesn't need it elsewhere, where arrays match
+         */
+        private boolean hasPathInMatches()
+        {
+            return needsPath || keys.isNarrowed() || Iterables.any(matches, match -> match.condition().needsPath(prefix));
         }
 
         private PostingList inRuns(PostingList list)
