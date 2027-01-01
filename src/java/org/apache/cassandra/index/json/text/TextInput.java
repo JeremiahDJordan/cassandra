@@ -340,13 +340,15 @@ public final class TextInput extends IndexInput implements RandomAccessInput, V1
         if (file.isClosed)
             throw new AlreadyClosedException("Already closed: " + this);
         Chunks ofThread = chunks.get();
-        if (ofThread.stopsAtMissing && !file.isMapped && !file.handle.rebuffererFactory().isLoaded(place))
+        boolean holds = file.isMapped || rebufferer != null || page == null && pageBytes == BYTES_OF_CLONE && ofThread.searches > 0;
+        boolean stopsAtMissing = ofThread.stopsAtMissing && !file.isMapped;
+        if (stopsAtMissing && !holds && !file.handle.rebuffererFactory().isLoaded(place))
             throw MissingPart.INSTANCE;
         Probe probe = ofThread.probe;
         if (probe != null && !probe.canRead(file.name, place, file.isMapped || file.handle.rebuffererFactory().isLoaded(place)))
             throw MissingPart.INSTANCE;
-        if (file.isMapped || rebufferer != null || page == null && pageBytes == BYTES_OF_CLONE && chunks.get().searches > 0)
-            hold(place);
+        if (holds)
+            hold(place, stopsAtMissing);
         else
             copy(place);
         // to be asked again for the next page
@@ -356,7 +358,7 @@ public final class TextInput extends IndexInput implements RandomAccessInput, V1
             throw pastEnd();
     }
 
-    private void hold(long place)
+    private void hold(long place, boolean stopsAtMissing)
     {
         if (rebufferer == null)
         {
@@ -365,7 +367,10 @@ public final class TextInput extends IndexInput implements RandomAccessInput, V1
                 chunks.get().readers.add(this);
         }
         leaveChunk();
-        chunk = rebufferer.rebuffer(place);
+        Rebufferer.BufferHolder next = stopsAtMissing ? rebufferer.rebufferIfLoaded(place) : rebufferer.rebuffer(place);
+        if (next == null)
+            throw MissingPart.INSTANCE;
+        chunk = next;
         page = chunk.buffer().order(ByteOrder.LITTLE_ENDIAN);
         pageStart = chunk.offset();
         pageLimit = Math.min(end, pageStart + page.limit());
