@@ -478,6 +478,28 @@ public class TotalHitsTest extends JsonIndexTester
         }
     }
 
+    /**
+     * All rows that match are on the page, in the order in which they are found.
+     */
+    @Test
+    public void testPageWithAllRowsIsNotCounted() throws Exception
+    {
+        startJMXServer();
+        createMBeanServerConnection();
+        createRows();
+        for (int i = 0; i < 30; i++)
+            execute("INSERT INTO %s (pk, price) VALUES (?, ?)", i, i);
+        flush();
+        long before = countedFromLists();
+        for (String condition : new String[]{ "{\"term\": {\"price\": 7}}", "{\"range\": {\"price\": {\"lt\": 20}}}" })
+        {
+            Answer page = search(cql("", "\"query\": " + condition + ", \"track_total_hits\": true", " LIMIT 21"));
+            assertThat(page.total()).as(condition).isEqualTo(page.rows.size());
+            assertThat(page.rows).as(condition).isNotEmpty();
+        }
+        assertThat(countedFromLists()).isEqualTo(before);
+    }
+
     private long countedFromLists() throws Exception
     {
         ObjectName name = new ObjectName(String.format("org.apache.cassandra.metrics:type=StorageAttachedIndex,keyspace=%s,table=%s,index=%s,scope=TableQueryMetrics,name=CountedFromLists",
