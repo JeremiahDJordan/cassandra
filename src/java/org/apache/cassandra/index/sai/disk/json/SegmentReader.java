@@ -1181,6 +1181,14 @@ public final class SegmentReader implements Closeable
         }
 
         /**
+         * @return whether there is a number for each row of the segment
+         */
+        boolean hasAllRows()
+        {
+            return list == null && isInColumn();
+        }
+
+        /**
          * @return how many rows {@link #nextRow} goes over
          */
         int candidates()
