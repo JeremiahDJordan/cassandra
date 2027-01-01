@@ -18,6 +18,7 @@
 
 package org.apache.cassandra.db.view;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -49,7 +50,6 @@ import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.Pair;
 import org.apache.cassandra.utils.concurrent.Future;
 import org.apache.cassandra.utils.concurrent.FutureCombiner;
-import org.apache.cassandra.utils.concurrent.ImmediateFuture;
 
 import static java.util.stream.Collectors.toList;
 
@@ -72,9 +72,9 @@ class ViewBuilder
     private final Set<Range<Token>> builtRanges = Sets.newConcurrentHashSet();
     private final Map<Range<Token>, Pair<Token, Long>> pendingRanges = Maps.newConcurrentMap();
     private final Set<ViewBuilderTask> tasks = Sets.newConcurrentHashSet();
+    private final List<Future<Long>> taskFutures = new ArrayList<>();
     private volatile long keysBuilt = 0;
     private volatile boolean isStopped = false;
-    private volatile Future<?> future = ImmediateFuture.success(null);
 
     ViewBuilder(ColumnFamilyStore baseCfs, View view)
     {
@@ -174,6 +174,8 @@ class ViewBuilder
                                                   .peek(tasks::add)
                                                   .map(CompactionManager.instance::submitViewBuilder)
                                                   .collect(toList());
+        taskFutures.removeIf(Future::isDone);
+        taskFutures.addAll(futures);
 
         // Add a callback to process any eventual new local range and mark the view as built, doing a delayed retry if
         // the tasks don't succeed
@@ -203,7 +205,6 @@ class ViewBuilder
                 }
             }
         });
-        this.future = future;
     }
 
     private void finish()
@@ -228,20 +229,18 @@ class ViewBuilder
     }
 
     /**
-     * Stops the view building.
+     * Stops the view building and waits for all of its tasks, also if one has failed.
      */
     void stop()
     {
-        boolean wasStopped;
+        Future<?> future;
         synchronized (this)
         {
-            wasStopped = isStopped;
             internalStop(false);
+            future = FutureCombiner.successfulOf(taskFutures);
         }
-        // TODO: very unclear what the goal is here. why do we wait only if we were the first to invoke stop?
-        // but we wait outside the synchronized block to avoid a deadlock with `build` in the future callback
-        if (!wasStopped)
-            FBUtilities.waitOnFuture(future);
+        // wait outside the synchronized block to avoid a deadlock with `build` in the future callback
+        FBUtilities.waitOnFuture(future);
     }
 
     private void internalStop(boolean isCompactionInterrupted)
