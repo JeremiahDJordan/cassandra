@@ -67,6 +67,12 @@ Upgrading
       max_mutation_size_in_kb or set native_transport_max_message_size_in_bytes; a value set explicitly must also
       cover the request body. Without THROW_ON_OVERLOAD, a multi-frame request within that size now waits until its
       bytes fit within the in-flight limits, as single-frame requests do. (CASSANDRA-21956)
+    - Queries by a secondary index no longer miss rows in these cases: an index on a partition key or clustering
+      column, once the TTL of a row's INSERT had passed, although a later write without a TTL or with a longer one
+      kept the row; an index on a partition key column, for a partition without rows whose static columns were
+      deleted and written again before a flush; an index on the keys of a map, for a key whose value was replaced
+      at the same timestamp. An index that misses such rows already needs to be dropped and created again. nodetool
+      rebuild_index isn't enough, as it keeps the wrong entries. (CASSANDRA-XXXXX)
 
 4.0.20
 ======
