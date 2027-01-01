@@ -138,7 +138,6 @@ public class RowIndexTest extends JsonIndexTester
     @After
     public void releaseHolds()
     {
-        DividedRows.minMatches = 4096;
         DividedRows.lookUps = DividedRows.LookUpsOfOrder.BY_PRICE;
         RowSearch.rowsOfWindow = 1 << 20;
         Injections.Hold.releaseAll();
@@ -1714,6 +1713,42 @@ public class RowIndexTest extends JsonIndexTester
     }
 
     /**
+     * All rows are divided, but hardly any has something of the ranked columns in two parts.
+     */
+    @Test
+    public void testRankedSearchWithFewChangesOfItsColumns() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, title text, body text, c int)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "' WITH OPTIONS = {'text_paths': 'title, body'}");
+        for (int id = 0; id < 6000; id++)
+            execute("INSERT INTO %s (id, title, body) VALUES (?, 'common', ?)", id, "common word" + id);
+        flush();
+        for (int id = 0; id < 6000; id++)
+            execute("UPDATE %s SET c = 1 WHERE id = ?", id);
+        for (int id = 0; id < 3; id++)
+            execute("UPDATE %s SET body = 'rare' WHERE id = ?", id);
+        flush();
+        assertThat(count("{\"c\": 1}")).isEqualTo(6000);
+        try (WithProperties ignored = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT, 150_000)
+                                                          .set(CassandraRelevantProperties.JSON_INDEX_MAX_MEMORY_OF_FILTERS, "16MiB"))
+        {
+            assertThat(search("{\"sort\": {\"$search\": {\"query\": \"rare\", \"path\": [\"title\", \"body\"]}}}").size()).isEqualTo(3);
+            assertThat(search("{\"sort\": {\"$search\": {\"query\": \"word5\", \"path\": [\"title\", \"body\"]}}}").size()).isEqualTo(1);
+            assertThat(executeLocalSearch("SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 5", "{\"sort\": {\"$search\": {\"query\": \"common\", \"path\": [\"title\", \"body\"]}}}").size()).isEqualTo(5);
+        }
+        // the columns of all rows are in two parts, but hardly any has the word
+        for (int id = 0; id < 6000; id++)
+            execute("UPDATE %s SET body = ? WHERE id = ?", "other" + id, id);
+        flush();
+        assertThat(count("{\"c\": 1}")).isEqualTo(6000);
+        try (WithProperties ignored = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT, 1_500_000))
+        {
+            assertThat(search("{\"sort\": {\"$search\": {\"query\": \"other5\", \"path\": [\"title\", \"body\"]}}}").size()).isEqualTo(1);
+        }
+    }
+
+    /**
      * A part without a value matches by its key.
      */
     @Test
@@ -2211,19 +2246,15 @@ public class RowIndexTest extends JsonIndexTester
         for (int id = 0; id < 50; id++)
             bothOrSix.add(id);
         beforeAndAfterFlush(() -> {
-            for (int minMatches : new int[]{ 1, 4096 })
-            {
-                DividedRows.minMatches = minMatches;
-                assertFoundInPages(all, "{\"a\": 5}");
-                assertFoundInPages(both, "{\"a\": 5, \"b\": 1}");
-                assertFoundInPages(both, "{\"a\": {\"$gt\": 4, \"$lt\": 6}, \"b\": {\"$ne\": 2, \"$exists\": true}}");
-                assertFoundInPages(Set.of(1008, 1009), "{\"a\": 5, \"id\": {\"$lt\": 1010}, \"b\": {\"$exists\": false}}");
-                // each member of the $and can be in another part
-                assertFoundInPages(bothOrSix, "{\"$or\": [{\"a\": 5, \"b\": 1}, {\"a\": 6, \"c\": 1}]}");
-                // no part has the whole set
-                assertFoundInPages(withSet, "{\"a\": 5, \"s\": {\"$size\": 2}}");
-                assertFoundInPages(withSet, "{\"a\": 5, \"$or\": [{\"s\": {\"$size\": 2}}, {\"b\": 9}]}");
-            }
+            assertFoundInPages(all, "{\"a\": 5}");
+            assertFoundInPages(both, "{\"a\": 5, \"b\": 1}");
+            assertFoundInPages(both, "{\"a\": {\"$gt\": 4, \"$lt\": 6}, \"b\": {\"$ne\": 2, \"$exists\": true}}");
+            assertFoundInPages(Set.of(1008, 1009), "{\"a\": 5, \"id\": {\"$lt\": 1010}, \"b\": {\"$exists\": false}}");
+            // each member of the $and can be in another part
+            assertFoundInPages(bothOrSix, "{\"$or\": [{\"a\": 5, \"b\": 1}, {\"a\": 6, \"c\": 1}]}");
+            // no part has the whole set
+            assertFoundInPages(withSet, "{\"a\": 5, \"s\": {\"$size\": 2}}");
+            assertFoundInPages(withSet, "{\"a\": 5, \"$or\": [{\"s\": {\"$size\": 2}}, {\"b\": 9}]}");
         });
     }
 
@@ -2257,7 +2288,6 @@ public class RowIndexTest extends JsonIndexTester
                           "\"$or\": [{\"n\": 1}, {\"m\": {\"$lt\": 10}}]",
                           "\"$or\": [{\"tag\": 1, \"m\": {\"$lt\": 10}}, {\"n\": 1}]",
                           "\"p\": {\"$geoWithin\": {\"box\": {\"southwest\": {\"lat\": 0, \"lon\": 0}, \"northeast\": {\"lat\": 10, \"lon\": 10}}}}" };
-        DividedRows.minMatches = 64;
         beforeAndAfterFlush(() -> {
             for (String filter : rare)
             {
@@ -2296,7 +2326,6 @@ public class RowIndexTest extends JsonIndexTester
         flush();
         for (int id = 0; id < 3000; id++)
             execute("UPDATE %s SET c = 1" + (id % 600 == 0 ? ", b = 1" : "") + " WHERE id = ?", id);
-        DividedRows.minMatches = 64;
         beforeAndAfterFlush(() -> {
             long read = rowsRead();
             assertFoundInPages(both, "{\"a\": 1, \"b\": 1}");
@@ -2803,7 +2832,6 @@ public class RowIndexTest extends JsonIndexTester
         flush();
         for (int id = 0; id < 4000; id++)
             execute("UPDATE %s SET c = 2 WHERE id = ?", id);
-        DividedRows.minMatches = 64;
         beforeAndAfterFlush(() -> {
             for (String other : new String[]{ "\"$or\": [{\"a\": 1, \"b\": 1}, {\"c\": {\"$ne\": 1}}]", "\"$or\": [{\"c\": {\"$ne\": 1}}, {\"a\": 1, \"b\": 1}]",
                                               "\"s\": {\"$like\": \"%common%\"}", "\"b\": {\"$in\": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]}" })
@@ -2830,7 +2858,6 @@ public class RowIndexTest extends JsonIndexTester
         for (int id = 0; id < 4000; id++)
             execute("UPDATE %s SET s = s + {2}, a = ? WHERE id = ?", id >= 5 ? 1 : 2, id);
         execute("UPDATE %s SET s = s + {3} WHERE id = 9");
-        DividedRows.minMatches = 64;
         beforeAndAfterFlush(() -> {
             assertThat(count("{\"x\": 1, \"$or\": [{\"a\": 1}, {\"b\": 1, \"s\": {\"$size\": 2}}]}")).isEqualTo(10);
             assertThat(count("{\"x\": 1, \"$or\": [{\"a\": 7}, {\"b\": 1, \"s\": {\"$size\": 2}}]}")).isEqualTo(9);
@@ -2852,7 +2879,6 @@ public class RowIndexTest extends JsonIndexTester
         for (int id = 0; id < 6000; id++)
             execute("UPDATE %s SET c = 1 WHERE id = ?", id);
         flush();
-        DividedRows.minMatches = 64;
         for (int mebibytes : new int[]{ 24, 32, 48 })
         {
             try (WithProperties ignored = new WithProperties().set(CassandraRelevantProperties.JSON_INDEX_MAX_MEMORY_OF_FILTERS, mebibytes + "MiB"))
@@ -2884,7 +2910,6 @@ public class RowIndexTest extends JsonIndexTester
             if ((id * 31 + 7) % 11 < 3)
                 execute("UPDATE %s SET e = 1 WHERE id = ?", id);
         }
-        DividedRows.minMatches = 64;
         beforeAndAfterFlush(() -> {
             long read = rowsRead();
             assertThat(search("{\"filter\": {\"a\": 1, \"b\": 2}}").size()).isEqualTo(4);
@@ -2934,16 +2959,12 @@ public class RowIndexTest extends JsonIndexTester
         for (ByteBuffer key : keys)
             execute("UPDATE %s SET a = 5 WHERE id = ?", key);
         beforeAndAfterFlush(() -> {
-            for (int minMatches : new int[]{ 1, 4096 })
+            for (int pageSize = 1; pageSize < 5; pageSize++)
             {
-                DividedRows.minMatches = minMatches;
-                for (int pageSize = 1; pageSize < 5; pageSize++)
-                {
-                    List<ByteBuffer> found = new ArrayList<>();
-                    for (com.datastax.driver.core.Row row : executeNetWithPaging("SELECT id FROM %s WHERE expr(" + index + ", '{\"filter\": {\"a\": 5, \"b\": 1}}')", pageSize))
-                        found.add(row.getBytes("id"));
-                    assertThat(found).containsExactlyInAnyOrderElementsOf(keys);
-                }
+                List<ByteBuffer> found = new ArrayList<>();
+                for (com.datastax.driver.core.Row row : executeNetWithPaging("SELECT id FROM %s WHERE expr(" + index + ", '{\"filter\": {\"a\": 5, \"b\": 1}}')", pageSize))
+                    found.add(row.getBytes("id"));
+                assertThat(found).containsExactlyInAnyOrderElementsOf(keys);
             }
         });
     }
@@ -2966,23 +2987,14 @@ public class RowIndexTest extends JsonIndexTester
         for (int id = 0; id < 4000; id++)
             execute("UPDATE %s SET b = 1 WHERE id = ?", id);
         flush();
-        int before = DividedRows.minMatches;
-        DividedRows.minMatches = 64;
-        try
+        for (String filter : new String[]{ "{\"t\": {\"$match\": {\"query\": \"red blue\", \"minimumShouldMatch\": 2}}}", "{\"s\": {\"$like\": \"%abcd%\"}}" })
         {
-            for (String filter : new String[]{ "{\"t\": {\"$match\": {\"query\": \"red blue\", \"minimumShouldMatch\": 2}}}", "{\"s\": {\"$like\": \"%abcd%\"}}" })
-            {
-                long read = rowsRead();
-                assertThat(search("{\"filter\": " + filter + '}').size()).as(filter).isEqualTo(10);
-                assertThat(rowsRead() - read).as(filter).isEqualTo(10);
-                read = rowsRead();
-                assertThat(count(filter)).as(filter).isEqualTo(10);
-                assertThat(rowsRead() - read).as(filter).isLessThanOrEqualTo(10);
-            }
-        }
-        finally
-        {
-            DividedRows.minMatches = before;
+            long read = rowsRead();
+            assertThat(search("{\"filter\": " + filter + '}').size()).as(filter).isEqualTo(10);
+            assertThat(rowsRead() - read).as(filter).isEqualTo(10);
+            read = rowsRead();
+            assertThat(count(filter)).as(filter).isEqualTo(10);
+            assertThat(rowsRead() - read).as(filter).isLessThanOrEqualTo(10);
         }
     }
 
@@ -3003,7 +3015,6 @@ public class RowIndexTest extends JsonIndexTester
             for (int id = 0; id < 4000; id += 100)
                 execute("UPDATE %s SET b = ? WHERE id = ?", i, id);
         }
-        DividedRows.minMatches = 64;
         beforeAndAfterFlush(() -> {
             long read = rowsRead();
             assertThat(count("{\"a\": {\"$lte\": 3000}}")).isEqualTo(3001);
@@ -3253,7 +3264,6 @@ public class RowIndexTest extends JsonIndexTester
         createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, b int)");
         disableCompaction();
         index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
-        DividedRows.minMatches = 1000;
         for (int id = 0; id < 4000; id++)
         {
             execute("INSERT INTO %s (id, a) VALUES (?, ?)", id, id < 3000 ? 1 : 2);
@@ -4270,9 +4280,6 @@ public class RowIndexTest extends JsonIndexTester
         flush();
         for (int id = 500; id < 1000; id++)
             execute("UPDATE %s SET c = 2 WHERE id = ?", id);
-        // the parts in the sstable and in the memtable are counted, so that there seem to be no rows but those of several parts
-        int beforeMin = DividedRows.minMatches;
-        DividedRows.minMatches = 20;
         Injections.Counter reads = Injections.newCounter("rowsTested")
                                              .add(InvokePointBuilder.newInvokePoint().onClass(org.apache.cassandra.index.json.JsonExpression.class.getName()).onMethod("isSatisfiedBy").atEntry())
                                              .build();
@@ -4284,7 +4291,6 @@ public class RowIndexTest extends JsonIndexTester
         }
         finally
         {
-            DividedRows.minMatches = beforeMin;
             Injections.deleteAll();
         }
     }
