@@ -82,6 +82,7 @@ import org.apache.cassandra.index.sai.disk.v1.SegmentBuilder;
 import org.apache.cassandra.index.sai.json.SharedRows;
 import org.apache.cassandra.index.sai.metrics.TableQueryMetrics;
 import org.apache.cassandra.index.sai.plan.MultiColumnBM25Executor;
+import org.apache.cassandra.index.sai.plan.QueryView;
 import org.apache.cassandra.index.sai.plan.TopKProcessor;
 import org.apache.cassandra.index.sai.utils.MultiColumnBM25Query;
 import org.apache.cassandra.index.sai.utils.PrimaryKey;
@@ -1163,6 +1164,61 @@ public class MultiColumnBM25Test extends SAITester
         {
             hold.release();
             Injections.deleteAll();
+        }
+    }
+
+    /**
+     * A search of which a memtable and the SSTables are gone before it ranks the rows goes on with the current ones.
+     */
+    @Test
+    public void testFlushAndCompactionBeforeRanking() throws Throwable
+    {
+        InvokePointBuilder afterFirstColumn = InvokePointBuilder.newInvokePoint().onClass(QueryView.class, "Builder").onMethod("build").atExit();
+        InvokePointBuilder beforeRanking = InvokePointBuilder.newInvokePoint().onClass(MultiColumnBM25Executor.class).onMethod("execute");
+        for (InvokePointBuilder point : new InvokePointBuilder[]{ afterFirstColumn, beforeRanking })
+        {
+            for (boolean hasPositions : new boolean[]{ false, true })
+            {
+                for (String filter : new String[]{ "", "WHERE cat = 1 " })
+                {
+                    DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
+                    createTable("CREATE TABLE %s (k int PRIMARY KEY, title text, body text, cat int) WITH allow_multi_column_bm25 = true");
+                    disableCompaction();
+                    for (String column : new String[]{ "title", "body" })
+                        createIndex("CREATE CUSTOM INDEX ON %s(" + column + ") USING 'StorageAttachedIndex' WITH OPTIONS = {'index_analyzer': 'standard', 'positions': '" + hasPositions + "'}");
+                    createIndex("CREATE CUSTOM INDEX ON %s(cat) USING 'StorageAttachedIndex'");
+                    for (int k = 0; k < 500; k++)
+                    {
+                        execute("INSERT INTO %s (k, title, body, cat) VALUES (?, ?, ?, ?)", k, "red" + " other".repeat(Math.min(k + 1, 100)), "blue" + " other".repeat(Math.min(k + 1, 100)), k % 100 < 5 ? 1 : 0);
+                        if (k == 250)
+                            flush();
+                    }
+                    flush();
+                    execute("INSERT INTO %s (k, title, body, cat) VALUES (1000, 'red', 'blue', 1)");
+                    execute("DELETE FROM %s WHERE k = 1");
+                    awaitSharedRows();
+
+                    Injections.Hold hold = Injections.newHold("views").add(point).build();
+                    Injections.inject(hold);
+                    try
+                    {
+                        long before = rowsFetched();
+                        CompletableFuture<UntypedResultSet> search = CompletableFuture.supplyAsync(() -> execute("SELECT k FROM %s " + filter + "ORDER BY (title, body) BM25 OF 'red blue' LIMIT 3"));
+                        hold.awaitHeld();
+                        flush();
+                        DatabaseDescriptor.setStorageCompatibilityMode(savedMode);
+                        compact();
+                        awaitSharedRows();
+                        hold.release();
+                        assertRows(search.get(1, TimeUnit.MINUTES), row(1000), row(0), row(2));
+                        assertThat(rowsFetched() - before).isLessThan(30);
+                    }
+                    finally
+                    {
+                        Injections.deleteAll();
+                    }
+                }
+            }
         }
     }
 
