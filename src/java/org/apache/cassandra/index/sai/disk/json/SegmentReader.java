@@ -91,7 +91,6 @@ public final class SegmentReader implements Closeable
     @Nullable
     private final ICompressor compressor;
     private final int maxChunkLength;
-    private final RowsWithoutPath rowsWithoutPath;
     /** What a reader has found, if a file isn't as it was written. Shared with those {@link #forSearch}. */
     private final AtomicReference<CorruptSSTableException> damage;
     /** The segment of which this is the one {@link #forSearch}, which has the words. */
@@ -153,7 +152,6 @@ public final class SegmentReader implements Closeable
         this.isForKeysOnly = false;
         this.isForMerge = isForMerge;
         id = FilterCache.nextSegment();
-        rowsWithoutPath = new RowsWithoutPath(this);
         damage = new AtomicReference<>();
         origin = null;
         prefetches = null;
@@ -205,7 +203,6 @@ public final class SegmentReader implements Closeable
     private SegmentReader(SegmentReader other)
     {
         id = FilterCache.nextSegment();
-        rowsWithoutPath = new RowsWithoutPath(this);
         damage = new AtomicReference<>();
         origin = null;
         prefetches = null;
@@ -255,7 +252,6 @@ public final class SegmentReader implements Closeable
         origin = other;
         this.prefetches = prefetches;
         id = other.id;
-        rowsWithoutPath = other.rowsWithoutPath;
         damage = other.damage;
         rowCount = other.rowCount;
         documents = other.documents;
@@ -498,11 +494,6 @@ public final class SegmentReader implements Closeable
             cursor.rows(found, 0);
             return found;
         }
-    }
-
-    RowsWithoutPath rowsWithoutPath()
-    {
-        return rowsWithoutPath;
     }
 
     /**
