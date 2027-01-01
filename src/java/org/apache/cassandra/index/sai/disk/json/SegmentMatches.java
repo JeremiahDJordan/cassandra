@@ -2137,10 +2137,15 @@ final class SegmentMatches implements Closeable
      */
     private final class RowsInRange implements RowsInMemory, RowsOnDisk, MarkedRows
     {
+        private static final int RANKS_AT_ONCE = 1024;
+
         /** {@code null} until it is read. */
         @Nullable
         private SegmentReader.RankColumn column;
         private int next;
+        /** For ranks that are read together. */
+        @Nullable
+        private int[] rows;
         private int size = (int) count;
         private long left;
         /** All rows from the next one on, once they are collected. */
@@ -2233,8 +2238,35 @@ final class SegmentMatches implements Closeable
                 if (others != null)
                     return ofOthers(others.mark(marked, firstRow, endRow, row));
                 marked[row - firstRow >> 6] |= 1L << row - firstRow;
+                if (column.hasAllRows())
+                    markRanks(marked, firstRow, endRow);
             }
             return row;
+        }
+
+        /**
+         * Goes on up to the end, or until it takes longer than to collect the rows.
+         */
+        private void markRanks(long[] marked, int firstRow, int endRow) throws IOException
+        {
+            while (next < endRow && left > 0)
+            {
+                int size = (int) Math.min(Math.min(endRow - next, RANKS_AT_ONCE), left);
+                if (rows == null)
+                    rows = new int[RANKS_AT_ONCE];
+                for (int i = 0; i < size; i++)
+                    rows[i] = next + i;
+                int[] ranks = column.ranks(rows, size, 0);
+                for (int i = 0; i < size; i++)
+                {
+                    int place = rows[i] - firstRow;
+                    if (ranks[i] >= firstRank && ranks[i] <= lastRank)
+                        marked[place >> 6] |= 1L << place;
+                }
+                steps.add(size * SearchSteps.ENTRY);
+                next += size;
+                left -= size;
+            }
         }
 
         @Override
