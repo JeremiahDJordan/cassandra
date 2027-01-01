@@ -15,6 +15,7 @@
  */
 package org.apache.cassandra.service.reads.sorted;
 
+import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -30,11 +31,31 @@ import static org.assertj.core.data.Offset.offset;
 public class SearchScoresTest
 {
     private static final AtomicLong elapsed = new AtomicLong();
+    /** The last byte of the address of the only node whose times count, 0 for none. */
+    private static volatile int slowNode;
 
+    /**
+     * All nodes are equally fast then, however busy the host is.
+     */
     public static void reset()
     {
         elapsed.set(0);
-        SearchScores.instance = new SearchScores(elapsed::get);
+        slowNode = 0;
+        SearchScores.instance = new SearchScores(elapsed::get)
+        {
+            @Override
+            public void record(Map<InetAddressAndPort, Long> times)
+            {
+                Map<InetAddressAndPort, Long> counted = new HashMap<>(times);
+                counted.replaceAll((node, time) -> node.addressBytes[3] == slowNode ? time : 0L);
+                super.record(counted);
+            }
+        };
+    }
+
+    public static void setSlowNode(int node)
+    {
+        slowNode = node;
     }
 
     public static void advance(long seconds)
