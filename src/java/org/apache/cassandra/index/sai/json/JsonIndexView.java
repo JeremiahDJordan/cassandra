@@ -254,18 +254,11 @@ final class JsonIndexView implements Closeable
     @Nullable
     String reasonToRead()
     {
-        for (Memtable memtable : fragment.memtables)
-        {
-            if (memtable.hasExpiringData())
-                return "a memtable has expiring data";
-        }
         for (Shard shard : shards)
             if (shard.documents.hasFailed)
                 return "a memtable write failed during indexing";
         for (Segment segment : segments)
         {
-            if (segment.sstable.getMaxTTL() != Cell.NO_TTL)
-                return "an SSTable has expiring data";
             SSTableReader.OpenReason reason = segment.sstable.openReason;
             if (reason != SSTableReader.OpenReason.NORMAL && reason != SSTableReader.OpenReason.METADATA_CHANGE ||
                 segment.sstable.getDataFileSliceDescriptor().exists())
@@ -654,13 +647,15 @@ final class JsonIndexView implements Closeable
     }
 
     /**
+     * The smallest time is that of an expiring cell or of a tombstone, so this can be true for nothing.
+     *
      * @return whether cells can have expired that were live when they were indexed
      */
     boolean canHaveExpired(long nowInSec)
     {
         for (Memtable memtable : fragment.memtables)
         {
-            if (memtable.hasExpiringData())
+            if (memtable.hasExpiringData() && memtable.getMinLocalDeletionTime() <= nowInSec)
                 return true;
         }
         for (Segment segment : segments)

@@ -30,10 +30,12 @@ import com.datastax.driver.core.SimpleStatement;
 import org.apache.cassandra.config.CassandraRelevantProperties;
 import org.apache.cassandra.config.DatabaseDescriptor;
 import org.apache.cassandra.cql3.CQLTester;
+import org.apache.cassandra.cql3.statements.SelectStatement;
 import org.apache.cassandra.distributed.shared.WithProperties;
 import org.apache.cassandra.index.StubIndex;
 import org.apache.cassandra.index.sai.json.JsonIndex;
 import org.apache.cassandra.schema.ColumnMetadata;
+import org.apache.cassandra.utils.ByteBufferUtil;
 
 import static java.lang.String.format;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -131,6 +133,35 @@ public class JsonIndexMaskedColumnsTest extends JsonCQLTester
         executeNet(format("GRANT UNMASK ON ALL KEYSPACES TO %s", USER));
         assertAllowed("k", DOC, WITHOUT_ID);
         assertAllowed("k", DOC, WITH_ID);
+    }
+
+    /**
+     * A number of rows needs the same permission as the rows.
+     */
+    @Test
+    public void testCounts() throws Throwable
+    {
+        String count = "SELECT count(*) FROM %s WHERE expr(" + index + ", ?)";
+        String rows = "SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 5";
+        String search = "{\"query\": {\"match\": {\"title\": \"red\"}}";
+        String total = search + ", \"track_total_hits\": true}";
+        alterTable("ALTER TABLE %s ALTER doc MASKED WITH DEFAULT");
+        assertRefused("doc", total);
+        useUser(USER, PASSWORD);
+        for (String expression : new String[]{ WITHOUT_ID[0], search + '}', "{}" })
+            assertInvalidMessageNet("cannot query masked columns [doc]", count, expression);
+        useSuperUser();
+        for (String permission : new String[]{ "SELECT_MASKED", "UNMASK" })
+        {
+            executeNet(format("GRANT %s ON ALL KEYSPACES TO %s", permission, USER));
+            useUser(USER, PASSWORD);
+            for (String expression : new String[]{ WITHOUT_ID[0], search + '}', "{}" })
+                assertRowsNet(executeNet(count, expression), row(1L));
+            ResultSet result = executeNet(rows, total);
+            assertThat(result.getExecutionInfo().getIncomingPayload().get(SelectStatement.TOTAL_HITS_PAYLOAD_KEY)).isEqualTo(ByteBufferUtil.bytes(1L));
+            assertRowsNet(result, row("k"));
+            useSuperUser();
+        }
     }
 
     @Test

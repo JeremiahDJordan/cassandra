@@ -194,7 +194,8 @@ public class JsonCountDistributedTest extends JsonIndexTestBase
             assertThat(metric(node, "TotalRowsFetched")).isZero();
         }
 
-        cluster.get(2).executeInternal(insert + " USING TTL 3600", 200, red);
+        cluster.get(2).executeInternal(insert + " USING TTL 1", 240, red);
+        Uninterruptibles.sleepUninterruptibly(2, TimeUnit.SECONDS);
         asked.clear();
         assertThat(count(ConsistencyLevel.LOCAL_ONE)).isEqualTo(180);
         assertThat(asked).containsExactlyInAnyOrder(2, 3);
@@ -208,7 +209,8 @@ public class JsonCountDistributedTest extends JsonIndexTestBase
         }
 
         // Nodes 2 and 3 own adjacent ranges between the ranges of node 1.
-        cluster.get(3).executeInternal(insert + " USING TTL 3600", 201, red);
+        cluster.get(3).executeInternal(insert + " USING TTL 1", 241, red);
+        Uninterruptibles.sleepUninterruptibly(2, TimeUnit.SECONDS);
         asked.clear();
         // The response has the sensors of the last page, which should still have rows.
         cluster.get(1).runOnInstance(() -> DatabaseDescriptor.setAggregationSubPageSize(PageSize.inBytes(64 * 1024)));
