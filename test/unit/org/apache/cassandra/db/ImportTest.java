@@ -1567,6 +1567,35 @@ public class ImportTest extends CQLTester
         }
     }
 
+    /**
+     * Opening an index of format JA reads the checksums of the pages of all key files.
+     */
+    @Test
+    public void testVerifiedImportWithDamagedPageChecksumsOfKeys() throws Throwable
+    {
+        StorageCompatibilityMode mode = DatabaseDescriptor.getStorageCompatibilityMode();
+        DatabaseDescriptor.setStorageCompatibilityMode(StorageCompatibilityMode.NONE);
+        SAIUtil.setCurrentVersion(Version.JA);
+        try
+        {
+            File backupDir = prepareIndexedBackup();
+            breakIndexChecksum(backupDir, "+GroupPageChecksums.db");
+            Map<String, String> files = contents(backupDir);
+
+            for (boolean isRequired : new boolean[]{ true, false })
+            {
+                SSTableImporter.Options options = SSTableImporter.Options.options(backupDir.toString()).verifySSTables(true).failOnMissingIndex(isRequired).validateIndexChecksum(false).build();
+                assertFalse(importSSTables(options, 0).isEmpty());
+                assertEquals(files, contents(backupDir));
+            }
+        }
+        finally
+        {
+            SAIUtil.resetCurrentVersion();
+            DatabaseDescriptor.setStorageCompatibilityMode(mode);
+        }
+    }
+
     @Test
     public void testVerifiedImportWithVersionThatCannotHoldVectors() throws Throwable
     {
