@@ -46,10 +46,11 @@ public interface KeyFilter extends Closeable
         /**
          * @param ranges of the query, sorted and without overlaps
          * @param isInRanges whether an SSTable in them can have rows that this node is asked for
+         * @param nowInSec the time of the query
          * @return {@code null} if the expression lets all rows with the indexed column through
          */
         @Nullable
-        KeyFilter keyFilter(RowFilter.CustomExpression expression, List<AbstractBounds<PartitionPosition>> ranges, Predicate<SSTableReader> isInRanges, PrimaryKey.Factory keys, QueryContext context);
+        KeyFilter keyFilter(RowFilter.CustomExpression expression, List<AbstractBounds<PartitionPosition>> ranges, Predicate<SSTableReader> isInRanges, PrimaryKey.Factory keys, long nowInSec, QueryContext context);
 
         /**
          * @return the failure of a query with this filter, as the client gets it

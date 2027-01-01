@@ -71,6 +71,7 @@ import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.File;
 import org.apache.cassandra.service.reads.sorted.RowKey;
 import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.FBUtilities;
 import org.apache.lucene.util.SparseFixedBitSet;
 
 import static com.google.common.util.concurrent.Uninterruptibles.awaitUninterruptibly;
@@ -885,7 +886,7 @@ public class ReplacedJsonDocumentsTest extends JsonSAITester
         JsonIndex ofTable = (JsonIndex) table.indexManager.getIndexByName(index);
         List<String> found = new ArrayList<>();
         try (FilteredKeys keys = ofTable.filteredKeys(ofTable.customExpressionFor(table.metadata(), ByteBufferUtil.bytes(expression)),
-                                                      List.of(DataRange.allData(table.getPartitioner()).keyRange()), steps -> {}))
+                                                      List.of(DataRange.allData(table.getPartitioner()).keyRange()), FBUtilities.nowInSeconds(), steps -> {}))
         {
             for (RowKey key = keys.next(); key != null; key = keys.next())
                 found.add(UTF8Type.instance.compose(key.partitionKey.getKey()));

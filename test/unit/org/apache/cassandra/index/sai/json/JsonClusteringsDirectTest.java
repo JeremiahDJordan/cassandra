@@ -217,7 +217,7 @@ public class JsonClusteringsDirectTest extends JsonClusteringsTester
     private List<RowKey> filteredKeys(String filter, List<AbstractBounds<PartitionPosition>> partitions, SearchLimit work) throws IOException
     {
         List<RowKey> found = new ArrayList<>();
-        try (FilteredKeys keys = jsonIndex().filteredKeys(expression(filter), partitions, work))
+        try (FilteredKeys keys = jsonIndex().filteredKeys(expression(filter), partitions, FBUtilities.nowInSeconds(), work))
         {
             for (RowKey key = keys.next(); key != null; key = keys.next())
                 found.add(key);

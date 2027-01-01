@@ -449,17 +449,18 @@ public abstract class AbstractJsonIndex implements Index
      *
      * @param expression whose filter some documents don't match, unless the query names its partitions
      * @param ranges sorted and without overlaps
+     * @param nowInSec the time of the query, at which values can have expired
      * @param work of the page on this node
      */
-    public final FilteredKeys filteredKeys(JsonExpression expression, List<AbstractBounds<PartitionPosition>> ranges, SearchLimit work)
+    public final FilteredKeys filteredKeys(JsonExpression expression, List<AbstractBounds<PartitionPosition>> ranges, long nowInSec, SearchLimit work)
     {
-        return filteredKeys(expression, ranges, null, work);
+        return filteredKeys(expression, ranges, null, nowInSec, work);
     }
 
     /**
      * @param replicated as for {@link #statistics}
      */
-    public abstract FilteredKeys filteredKeys(JsonExpression expression, List<AbstractBounds<PartitionPosition>> ranges, @Nullable ReplicatedRanges replicated, SearchLimit work);
+    public abstract FilteredKeys filteredKeys(JsonExpression expression, List<AbstractBounds<PartitionPosition>> ranges, @Nullable ReplicatedRanges replicated, long nowInSec, SearchLimit work);
 
     /**
      * @param ranked from a paging state, with the hashes of the words that were chosen for a pattern
