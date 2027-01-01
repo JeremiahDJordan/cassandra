@@ -64,6 +64,7 @@ import org.apache.cassandra.index.sai.utils.PrimaryKey;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.schema.IndexMetadata;
 import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.FBUtilities;
 
 import static org.apache.cassandra.config.CassandraRelevantProperties.JSON_INDEX_SEARCH_STEP_LIMIT;
 import static org.apache.cassandra.config.CassandraRelevantProperties.SAI_MAX_FILTER_THEN_SORT_KEYS;
@@ -96,11 +97,11 @@ public class JsonFilterOfVectorsTest extends JsonCQLTester
 
         @Override
         @Nullable
-        public KeyFilter keyFilter(RowFilter.CustomExpression expression, List<AbstractBounds<PartitionPosition>> ranges, Predicate<SSTableReader> isInRanges, PrimaryKey.Factory keys, QueryContext context)
+        public KeyFilter keyFilter(RowFilter.CustomExpression expression, List<AbstractBounds<PartitionPosition>> ranges, Predicate<SSTableReader> isInRanges, PrimaryKey.Factory keys, long nowInSec, QueryContext context)
         {
             if (flushesBefore)
                 baseCfs.forceBlockingFlush(ColumnFamilyStore.FlushReason.UNIT_TESTS);
-            KeyFilter filter = super.keyFilter(expression, ranges, isInRanges, keys, context);
+            KeyFilter filter = super.keyFilter(expression, ranges, isInRanges, keys, nowInSec, context);
             expectedRows = filter == null ? 0 : filter.expectedRows();
             if (flushesAfter)
                 baseCfs.forceBlockingFlush(ColumnFamilyStore.FlushReason.UNIT_TESTS);
@@ -683,7 +684,7 @@ public class JsonFilterOfVectorsTest extends JsonCQLTester
             assertThat(idsOf(nearest.withReplicatedRanges(ranges))).containsExactlyInAnyOrderElementsOf(expected);
             assertThat(FlushedJsonIndex.expectedRows).isEqualTo(expected.size());
             assertThat(json.statistics(red.query().sort().search(), null, ranges, steps -> {}).documents(0)).isEqualTo(expected.size());
-            try (FilteredKeys keys = json.filteredKeys(ofKind, ring, ranges, steps -> {}))
+            try (FilteredKeys keys = json.filteredKeys(ofKind, ring, ranges, FBUtilities.nowInSeconds(), steps -> {}))
             {
                 int rows = 0;
                 while (keys.next() != null)

@@ -1724,7 +1724,7 @@ public class QueryController implements Plan.Executor, Plan.CostEstimator
         List<AbstractBounds<PartitionPosition>> keyRanges = new ArrayList<>(ranges.size());
         for (DataRange range : ranges)
             keyRanges.add(range.keyRange());
-        keyFilter = ((KeyFilter.Source) index).keyFilter(expression, keyRanges, this::isInRanges, keyFactory, queryContext);
+        keyFilter = ((KeyFilter.Source) index).keyFilter(expression, keyRanges, this::isInRanges, keyFactory, command.nowInSec(), queryContext);
         return keyFilter == null ? planFactory.everything : planFactory.keyFilterScan(keyFilter, expression.getTargetIndex().name, keyFilter.expectedRows());
     }
 

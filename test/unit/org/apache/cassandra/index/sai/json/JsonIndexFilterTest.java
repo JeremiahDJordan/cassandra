@@ -552,7 +552,7 @@ public class JsonIndexFilterTest extends JsonCQLTester
             case KEYS_TESTED:
                 if (isEvery)
                     return;
-                try (FilteredKeys filtered = index().filteredKeys(expression(filter, ""), ranges, steps -> {}))
+                try (FilteredKeys filtered = index().filteredKeys(expression(filter, ""), ranges, FBUtilities.nowInSeconds(), steps -> {}))
                 {
                     assertThat(way == Way.KEYS_LISTED ? listed(filtered, ranges, accepted) : tested(filtered, ranges, accepted)).isEqualTo(inRanges(accepted, ranges));
                 }
@@ -646,7 +646,7 @@ public class JsonIndexFilterTest extends JsonCQLTester
         flush();
 
         AbstractBounds<PartitionPosition> range = Range.makeRowRange(sorted.get(99).getToken(), sorted.get(3299).getToken());
-        try (FilteredKeys filtered = index().filteredKeys(expression(both, ""), List.of(range), steps -> {}))
+        try (FilteredKeys filtered = index().filteredKeys(expression(both, ""), List.of(range), FBUtilities.nowInSeconds(), steps -> {}))
         {
             // The replacement may already be known at the count.
             assertThat(filtered.expected()).isBetween(1400L, 1401L);

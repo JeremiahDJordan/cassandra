@@ -19,7 +19,6 @@ package org.apache.cassandra.index.sai.json;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collection;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -110,7 +109,6 @@ import org.apache.cassandra.service.reads.sorted.SortedPlace;
 import org.apache.cassandra.tracing.Tracing;
 import org.apache.cassandra.transport.Dispatcher;
 import org.apache.cassandra.utils.ByteBufferUtil;
-import org.apache.cassandra.utils.FBUtilities;
 import org.apache.cassandra.utils.JsonUtils;
 import org.apache.cassandra.utils.concurrent.OpOrder;
 
@@ -306,17 +304,10 @@ public class JsonIndex extends AbstractJsonIndex implements AttachedIndex, KeyFi
 
     /**
      * @param place as {@link FilterConditions#addDividedRows}
-     * @return the conditions of a search in the segments, with the divided rows of the view if there are some
-     */
-    FilterConditions conditions(Filter filter, JsonIndexView view, @Nullable String place, SearchLimit work) throws IOException
-    {
-        return conditions(filter, view, place, Collections.emptyList(), null, 0, FBUtilities.nowInSeconds(), work);
-    }
-
-    /**
      * @param columnsOfPlace as for {@link DividedRows}
      * @param read as for {@link DividedRows}
      * @param wanted as for {@link DividedRows}
+     * @return the conditions of a search in the segments, with the divided rows of the view if there are some
      */
     FilterConditions conditions(Filter filter, JsonIndexView view, @Nullable String place, Collection<String> columnsOfPlace, @Nullable ConditionChoice.Read read, int wanted, long nowInSec, SearchLimit work) throws IOException
     {
@@ -912,20 +903,20 @@ public class JsonIndex extends AbstractJsonIndex implements AttachedIndex, KeyFi
     }
 
     @Override
-    public FilteredKeys filteredKeys(JsonExpression expression, List<AbstractBounds<PartitionPosition>> ranges, @Nullable ReplicatedRanges replicated, SearchLimit work)
+    public FilteredKeys filteredKeys(JsonExpression expression, List<AbstractBounds<PartitionPosition>> ranges, @Nullable ReplicatedRanges replicated, long nowInSec, SearchLimit work)
     {
-        return new JsonFilteredKeys(baseCfs, group, expression, ranges, JsonIndexGroup.isIn(replicated), work, Prefetches::new);
+        return new JsonFilteredKeys(baseCfs, group, expression, ranges, JsonIndexGroup.isIn(replicated), nowInSec, work, Prefetches::new);
     }
 
     @Override
     @Nullable
-    public KeyFilter keyFilter(RowFilter.CustomExpression expression, List<AbstractBounds<PartitionPosition>> ranges, Predicate<SSTableReader> isInRanges, PrimaryKey.Factory keys, QueryContext context)
+    public KeyFilter keyFilter(RowFilter.CustomExpression expression, List<AbstractBounds<PartitionPosition>> ranges, Predicate<SSTableReader> isInRanges, PrimaryKey.Factory keys, long nowInSec, QueryContext context)
     {
         JsonExpression json = (JsonExpression) expression;
         if (json.query().filter().kind() == Filter.Kind.EVERY_DOCUMENT)
             return null;
         SearchLimit work = PageLimit.ofFilter().withCheck(context::checkpoint);
-        FilteredKeys filtered = new JsonFilteredKeys(baseCfs, group, json, ranges, isInRanges, work, () -> context.vectorPrefetches().part());
+        FilteredKeys filtered = new JsonFilteredKeys(baseCfs, group, json, ranges, isInRanges, nowInSec, work, () -> context.vectorPrefetches().part());
         return new JsonKeyFilter(filtered, keys, baseCfs.metadata().comparator);
     }
 

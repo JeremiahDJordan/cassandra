@@ -77,7 +77,7 @@ final class NamedKeys implements RowKey.Source
         Set<ByteBuffer> ids = new LinkedHashSet<>();
         JsonExpression rest = expression.withoutNamedKeys(ids);
         if (rest == expression)
-            return index.filteredKeys(expression, ranges, replicated, work);
+            return index.filteredKeys(expression, ranges, replicated, command.nowInSec(), work);
 
         List<RowKey> named = new ArrayList<>(ids.size());
         for (ByteBuffer id : ids)
@@ -87,7 +87,7 @@ final class NamedKeys implements RowKey.Source
                 named.add(RowKey.of(key));
         }
         Collections.sort(named);
-        return new NamedKeys(command, expression, work, index.filteredKeys(rest, ranges, replicated, work), named);
+        return new NamedKeys(command, expression, work, index.filteredKeys(rest, ranges, replicated, command.nowInSec(), work), named);
     }
 
     /**

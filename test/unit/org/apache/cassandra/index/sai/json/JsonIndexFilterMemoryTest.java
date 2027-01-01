@@ -405,7 +405,7 @@ public class JsonIndexFilterMemoryTest extends JsonCQLTester
         JsonIndex ofTable = (JsonIndex) table.indexManager.getIndexByName(index);
         List<RowKey> candidates = random.ints(300, 0, rows).distinct().mapToObj(row -> RowKey.of(key(table, row))).sorted().collect(Collectors.toList());
         try (FilteredKeys keys = ofTable.filteredKeys(ofTable.customExpressionFor(currentTableMetadata(), ByteBufferUtil.bytes("{\"filter\": " + filter + '}')),
-                                                      List.of(DataRange.allData(table.getPartitioner()).keyRange()), new PageLimit(Long.MAX_VALUE, 0)))
+                                                      List.of(DataRange.allData(table.getPartitioner()).keyRange()), FBUtilities.nowInSeconds(), new PageLimit(Long.MAX_VALUE, 0)))
         {
             List<RowKey> expected = new ArrayList<>(candidates);
             expected.retainAll(matching.stream().map(row -> RowKey.of(key(table, row))).collect(Collectors.toSet()));

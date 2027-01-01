@@ -20,6 +20,7 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
@@ -92,7 +93,7 @@ final class JsonFilteredKeys implements FilteredKeys
     private Iterator<RowKey> matchingNamed;
 
     JsonFilteredKeys(ColumnFamilyStore cfs, JsonIndexGroup group, JsonExpression expression, List<AbstractBounds<PartitionPosition>> ranges, Predicate<SSTableReader> isInRanges,
-                     SearchLimit work, Supplier<Prefetches> newPrefetches)
+                     long nowInSec, SearchLimit work, Supplier<Prefetches> newPrefetches)
     {
         this.cfs = cfs;
         this.ranges = ranges;
@@ -114,7 +115,7 @@ final class JsonFilteredKeys implements FilteredKeys
         }
         try
         {
-            conditions = FilterConditions.orAnyDocument(group.index.conditions(expression.query().filter(), view, null, work).conditions);
+            conditions = FilterConditions.orAnyDocument(group.index.conditions(expression.query().filter(), view, null, Collections.emptyList(), null, 0, nowInSec, work).conditions);
         }
         catch (IOException e)
         {

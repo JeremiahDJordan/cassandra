@@ -51,6 +51,7 @@ import org.apache.cassandra.index.json.search.NarrowSearches;
 import org.apache.cassandra.index.sai.disk.json.PatternWalks;
 import org.apache.cassandra.service.reads.sorted.RowKey;
 import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.FBUtilities;
 
 import static com.google.common.util.concurrent.Uninterruptibles.sleepUninterruptibly;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -225,7 +226,7 @@ public class RandomPathsTest extends JsonSAITester
         Collections.sort(all);
         Set<ByteBuffer> listed = new HashSet<>();
         Set<ByteBuffer> retained = new HashSet<>();
-        try (FilteredKeys keys = json.filteredKeys(expression, List.of(DataRange.allData(currentTableMetadata().partitioner).keyRange()), steps -> {}))
+        try (FilteredKeys keys = json.filteredKeys(expression, List.of(DataRange.allData(currentTableMetadata().partitioner).keyRange()), FBUtilities.nowInSeconds(), steps -> {}))
         {
             keys.expected();
             for (RowKey key : keys.retain(all))

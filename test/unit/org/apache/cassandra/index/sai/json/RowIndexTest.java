@@ -3908,6 +3908,27 @@ public class RowIndexTest extends JsonIndexTester
         assertRows(search("{\"filter\": {\"f.x\": {\"$exists\": false}}, \"sort\": {\"f.x\": 1}}"), row(1));
     }
 
+    /**
+     * The values have expired by the time of the query, but not by the clock of the node.
+     */
+    @Test
+    public void testVectorSearchAtTheTimeOfTheQuery() throws Throwable
+    {
+        createTable("CREATE TABLE %s (id int PRIMARY KEY, a int, v vector<float, 2>)");
+        disableCompaction();
+        index = createIndex("CREATE CUSTOM INDEX ON %s () USING '" + JsonIndex.class.getName() + "'");
+        createIndex("CREATE CUSTOM INDEX ON %s (v) USING 'StorageAttachedIndex'");
+        execute("INSERT INTO %s (id, v) VALUES (1, [1, 2])");
+        execute("UPDATE %s USING TTL 10000 SET a = 1 WHERE id = 1");
+        execute("INSERT INTO %s (id, a, v) VALUES (2, 1, [1, 3])");
+        String search = "{\"filter\": {\"a\": {\"$exists\": false}}, \"sort\": {\"$vector\": [1, 2]}}";
+        QueryState later = new QueryState(ClientState.forInternalCalls(), Long.MIN_VALUE, FBUtilities.nowInSeconds() + 20_000);
+        beforeAndAfterFlush(() -> {
+            assertRows(search(search));
+            assertRows(executeLocalSearch(later, "SELECT id FROM %s WHERE expr(" + index + ", ?) LIMIT 5", search), row(1));
+        });
+    }
+
     @Test
     public void testVectorSearchInSeveralSSTables() throws Throwable
     {

@@ -288,7 +288,7 @@ public class ScanningJsonIndex extends AbstractJsonIndex
     }
 
     @Override
-    public FilteredKeys filteredKeys(JsonExpression expression, List<AbstractBounds<PartitionPosition>> ranges, @Nullable ReplicatedRanges replicated, SearchLimit work)
+    public FilteredKeys filteredKeys(JsonExpression expression, List<AbstractBounds<PartitionPosition>> ranges, @Nullable ReplicatedRanges replicated, long nowInSec, SearchLimit work)
     {
         List<RowKey> keys = new ArrayList<>();
         forEachRow((key, row) -> {
