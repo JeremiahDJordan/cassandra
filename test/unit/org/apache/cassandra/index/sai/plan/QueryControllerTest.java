@@ -61,6 +61,7 @@ import org.apache.cassandra.index.sai.StorageAttachedIndex;
 import org.apache.cassandra.index.sai.StorageAttachedIndexGroup;
 import org.apache.cassandra.index.sai.disk.format.IndexFeatureSet;
 import org.apache.cassandra.index.sai.disk.format.Version;
+import org.apache.cassandra.index.sai.iterators.KeyRangeIterator;
 import org.apache.cassandra.index.sai.metrics.TableQueryMetrics;
 import org.apache.cassandra.inject.Injections;
 import org.apache.cassandra.inject.InvokePointBuilder;
@@ -174,6 +175,46 @@ public class QueryControllerTest extends SAITester
         ReplicatedRanges replicated = new ReplicatedRanges();
         replicated.add(new Range<>(partitioner.getMinimumToken().minKeyBound(), partitioner.getToken(Int32Type.instance.decompose(keys.get(9))).maxKeyBound()));
         assertEquals(List.of(0), keysOf(withReplicatedRanges((PartitionRangeReadCommand) parseReadCommand(query), replicated), keys));
+    }
+
+    @Test
+    public void testMemtableWithoutMatchesIsNotMerged() throws Exception
+    {
+        SAIUtil.setCurrentVersion(Version.JA);
+        createTable("CREATE TABLE %s (pk int PRIMARY KEY, v int, t text)");
+        disableCompaction();
+        createIndex("CREATE CUSTOM INDEX ON %s(v) USING 'StorageAttachedIndex'");
+        createIndex("CREATE CUSTOM INDEX ON %s(t) USING 'StorageAttachedIndex'");
+
+        // two SSTables whose tokens don't overlap, and a memtable with other values
+        List<Integer> keys = keysInTokenOrder(40);
+        for (int i = 0; i < 20; i++)
+        {
+            execute("INSERT INTO %s (pk, v, t) VALUES (?, 1, 'a')", keys.get(i));
+            if (i % 10 == 9)
+                flush();
+        }
+        for (int i = 0; i < 40; i += 3)
+            execute("INSERT INTO %s (pk, v, t) VALUES (?, 2, 'b')", keys.get(i));
+
+        for (String filter : new String[]{ "v = 1", "v < 2", "t = 'a'", "t LIKE 'a%%'", "v IN (0, 1)", "t IN ('a', 'c')" })
+            assertEquals(filter, 1, mergedIterators(filter));
+        for (String filter : new String[]{ "v >= 1", "v IN (1, 2)" })
+            assertEquals(filter, 3, mergedIterators(filter));
+    }
+
+    private int mergedIterators(String filter) throws Exception
+    {
+        ReadCommand command = parseReadCommand("SELECT pk FROM %s WHERE " + filter);
+        QueryController controller = new QueryController(getCurrentColumnFamilyStore(), command, null, Version.current(KEYSPACE).onDiskFormat().indexFeatureSet(), new QueryContext(), null);
+        try (KeyRangeIterator iterator = (KeyRangeIterator) controller.buildIterator(controller.buildPlan()))
+        {
+            return iterator.mergedIterators();
+        }
+        finally
+        {
+            controller.finish();
+        }
     }
 
     private List<Integer> keysInTokenOrder(int count)

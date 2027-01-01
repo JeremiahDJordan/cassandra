@@ -21,6 +21,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 
+import javax.annotation.Nullable;
+
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -121,8 +123,10 @@ public class KeyRangeTermIterator extends KeyRangeIterator
             && view.mayHaveDeletions())
             subtractMatches = false;
 
+        // The iterator of a memtable covers all tokens of its shards until it is used. Without matches it's left out, so
+        // that sstables whose keys don't overlap aren't merged because of it.
         KeyRangeIterator memtableIterator = e.context.searchMemtable(queryContext, view.memtableIndexes, e, keyRange, subtractMatches);
-        if (memtableIterator != null)
+        if (hasKeys(memtableIterator))
             tokens.add(memtableIterator);
 
         for (final SSTableIndex index : view.sstableIndexes)
@@ -158,6 +162,31 @@ public class KeyRangeTermIterator extends KeyRangeIterator
         }
 
         return KeyRangeUnionIterator.build(tokens);
+    }
+
+    /**
+     * Returns whether the iterator has a key, and closes it if it has none or fails. An iterator that can be probed isn't
+     * read for this, as it's only created for a term that the index has, and an intersection may never read it.
+     */
+    public static boolean hasKeys(@Nullable KeyRangeIterator iterator)
+    {
+        boolean hasKeys = false;
+        try
+        {
+            hasKeys = iterator != null && iterator.getMaxKeys() > 0 && (iterator.supportsContains() || iterator.hasNext());
+        }
+        finally
+        {
+            if (!hasKeys)
+                FileUtils.closeQuietly(iterator);
+        }
+        return hasKeys;
+    }
+
+    @Override
+    public int mergedIterators()
+    {
+        return union.mergedIterators();
     }
 
     protected PrimaryKey computeNext()
