@@ -105,9 +105,6 @@ public final class SegmentCondition
     /** Of a pattern: the segments whose strings this search has paid for, {@link SegmentReader#id}. */
     @Nullable
     final Set<Long> walked;
-    /** Of a pattern: what other threads have found in such segments, if the {@link FilterCache} can't have it. */
-    @Nullable
-    final Map<Long, PatternMatches.Found> foundByOthers;
     /** The keys that all rows have with a string that matches, if the segments have such keys for the path. */
     final List<byte[]> grams;
     /** Whether all rows with these keys are taken, so that the documents decide about the strings. */
@@ -145,7 +142,6 @@ public final class SegmentCondition
         this.work = null;
         this.pattern = null;
         this.walked = null;
-        this.foundByOthers = null;
         this.grams = Collections.emptyList();
         this.kind = Kind.ROWS;
         this.prefix = null;
@@ -345,7 +341,6 @@ public final class SegmentCondition
         this.work = work;
         this.pattern = null;
         this.walked = null;
-        this.foundByOthers = null;
         this.grams = Collections.emptyList();
         this.kind = Kind.TEXT;
         this.prefix = null;
@@ -372,7 +367,6 @@ public final class SegmentCondition
         this.to = to;
         this.pattern = pattern;
         this.walked = pattern == null ? null : ConcurrentHashMap.newKeySet();
-        this.foundByOthers = pattern == null ? null : new ConcurrentHashMap<>();
         this.grams = pattern == null ? Collections.emptyList() : new ArrayList<>();
         this.members = members;
         boolean areKnown = true;
