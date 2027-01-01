@@ -134,7 +134,7 @@ public class JsonIndexOnRemoteStorageTest
             List<StorageReads.Read> keys = new ArrayList<>(search.reads());
             keys.removeIf(read -> !read.kind.equals("SAI RowKeys.db"));
             assertThat(keys).isNotEmpty();
-            assertThat(StorageReads.inSequence(keys)).as(search.toString()).isLessThan(20);
+            assertThat(StorageReads.inSequence(keys)).as(search.toString()).isLessThan(14);
         }
 
         /**
