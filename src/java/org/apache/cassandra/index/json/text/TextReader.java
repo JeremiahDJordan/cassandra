@@ -181,12 +181,6 @@ final class TextReader
         return lengths.reader(path);
     }
 
-    @Nullable
-    TextLengths.PathLengths pathLengths(int path)
-    {
-        return lengths.pathLengths(path);
-    }
-
     final class Rows implements TextSource.WordRows, TextPhrase.RowsOfWord
     {
         /** {@code null} if there are bits. */

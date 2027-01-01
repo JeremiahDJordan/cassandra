@@ -51,10 +51,7 @@ final class WindowScorer
         private final int path;
         private final float weight;
         private final V10PostingList entries;
-        @Nullable
         private final TextLengths.Reader lengths;
-        @Nullable
-        private final TextLengths.PathLengths ofPath;
         private final long count;
         private final TextReader reader;
         @Nullable
@@ -74,11 +71,10 @@ final class WindowScorer
         private double current;
 
         /**
-         * @param ofPath of all terms of the path together, or {@code null} if the lengths can't be read so
          * @param computed the parts of all terms by path and weight, to which this one's can be added
          */
-        OpenTerm(RankedText ranked, int path, float weight, V10PostingList entries, @Nullable TextLengths.Reader lengths,
-                 @Nullable TextLengths.PathLengths ofPath, long count, Map<Long, float[]> computed, TextReader reader)
+        OpenTerm(RankedText ranked, int path, float weight, V10PostingList entries, TextLengths.Reader lengths, long count,
+                 Map<Long, float[]> computed, TextReader reader)
         {
             this.ranked = ranked;
             this.path = path;
@@ -86,7 +82,6 @@ final class WindowScorer
             this.limit = weight + TextSearch.ROUNDING;
             this.entries = entries;
             this.lengths = lengths;
-            this.ofPath = ofPath;
             this.count = count;
             this.reader = reader;
             Arrays.fill(lastOfLevel, -1);
@@ -105,17 +100,12 @@ final class WindowScorer
 
         private float part() throws IOException
         {
-            return partOf(entries.frequencyChecked(), lengthOf(row));
+            return partOf(entries.frequencyChecked(), lengths.length(row));
         }
 
         private float partOf(int frequency, byte length)
         {
             return parts != null && frequency < FREQUENCIES ? parts[frequency * LENGTHS + (length & 0xFF)] : ranked.part(path, weight, frequency, length);
-        }
-
-        private byte lengthOf(int row) throws IOException
-        {
-            return ofPath != null ? ofPath.of(row) : lengths.length(row);
         }
 
         /**
@@ -904,7 +894,7 @@ final class WindowScorer
                 }
                 entries.prepareCurrentBlockFrequencies(size);
                 for (int j = 0; j < size; j++)
-                    add(rowsOfBlock[kept[j]] - from, term.partOf(entries.currentBlockFreqAtChecked(kept[j]), term.lengthOf(rowsOfBlock[kept[j]])), isOnly);
+                    add(rowsOfBlock[kept[j]] - from, term.partOf(entries.currentBlockFreqAtChecked(kept[j]), term.lengths.length(rowsOfBlock[kept[j]])), isOnly);
                 read += size;
                 dropped += i - first - size;
                 if (i < limit)
