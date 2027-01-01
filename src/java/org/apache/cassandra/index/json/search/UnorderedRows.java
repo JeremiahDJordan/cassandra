@@ -171,8 +171,25 @@ public abstract class UnorderedRows extends AbstractUnfilteredPartitionIterator
         return returned;
     }
 
+    /**
+     * Called by any thread.
+     *
+     * @return the partition of a row that was read for another search, which counts it, or {@code null} if the query counts the rows itself
+     */
+    @Nullable
+    protected ImmutableBTreePartition readCounted(SinglePartitionReadCommand read)
+    {
+        return null;
+    }
+
     private ImmutableBTreePartition readRow(SinglePartitionReadCommand read)
     {
+        ImmutableBTreePartition counted = readCounted(read);
+        if (counted != null)
+        {
+            this.read.incrementAndGet();
+            return counted;
+        }
         if (Thread.currentThread() == thread)
             return read(read, controller);
         try (ReadExecutionController ofRead = read.executionController())

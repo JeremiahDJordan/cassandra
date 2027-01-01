@@ -167,6 +167,7 @@ import org.apache.cassandra.service.StorageProxy;
 import org.apache.cassandra.service.pager.AggregationQueryPager;
 import org.apache.cassandra.service.pager.PagingState;
 import org.apache.cassandra.service.pager.QueryPager;
+import org.apache.cassandra.service.reads.sorted.SortedReadPager;
 import org.apache.cassandra.service.reads.sorted.SortedReadQuery;
 import org.apache.cassandra.service.reads.thresholds.CoordinatorWarnings;
 import org.apache.cassandra.tracing.Tracing;
@@ -217,6 +218,13 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
 
     public static final String FACET_BY_PROTOCOL_VERSION_ERROR = "FACET BY needs native protocol v4 or later, as the custom payload of the response " +
                                                                  "has the counts. SELECT FACET(...) returns them as rows.";
+
+    /** The key of the number of all rows that match a search in the custom payload of a response. */
+    public static final String TOTAL_HITS_PAYLOAD_KEY = "total_hits";
+    public static final String TOTAL_HITS_PROTOCOL_VERSION_ERROR = "track_total_hits needs native protocol v4 or later, as the custom payload of the response has the number";
+    public static final String TOTAL_HITS_CONSISTENCY_LEVEL_ERROR = "track_total_hits needs the consistency level ONE, LOCAL_ONE or NODE_LOCAL, and not %s. " +
+                                                                    "At other levels a count(*) of its own gives the number";
+    public static final String TOTAL_HITS_CLAUSE_ERROR = "track_total_hits is not supported with %s";
 
     public static final String FACET_BY_NONDETERMINISTIC_FUNCTION_ERROR = "FACET BY is not supported with the function %s in the WHERE clause or a BM25 search, " +
                                                                           "as the reads of the rows and of the facets can get different values from it. " +
@@ -675,8 +683,13 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
     private static void addFacets(ResultMessage.Rows rows, ResultMessage.Rows facets)
     {
         SensorsCustomParams.addSensorsOfResponse(rows, facets);
+        addToPayload(rows, Facets.PAYLOAD_KEY, facets.result.rows.get(0).get(0));
+    }
+
+    private static void addToPayload(ResultMessage.Rows rows, String key, ByteBuffer value)
+    {
         Map<String, ByteBuffer> customPayload = rows.getCustomPayload() == null ? new HashMap<>() : new HashMap<>(rows.getCustomPayload());
-        customPayload.put(Facets.PAYLOAD_KEY, facets.result.rows.get(0).get(0));
+        customPayload.put(key, value);
         rows.setCustomPayload(customPayload);
     }
 
@@ -791,7 +804,8 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                                             boolean unmask,
                                             @Nullable Facets.Counts facetCounts)
     {
-        if (canSkipPaging(query, pageSize, userOffset, aggregationSpec, options, state.getClientState()))
+        boolean skipsPaging = canSkipPaging(query, pageSize, userOffset, aggregationSpec, options, state.getClientState());
+        if (skipsPaging && !tracksTotal(query.rowFilter()))
             return execute(query, options, state.getClientState(), selectors, nowInSec, userLimit, userOffset, null,
                            requestTime, unmask);
 
@@ -801,7 +815,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                        Pager.forDistributedQuery(pager, cl, state.getClientState()),
                        options,
                        selectors,
-                       pageSize,
+                       skipsPaging ? PageSize.NONE : pageSize,
                        nowInSec,
                        userLimit,
                        userOffset,
@@ -883,6 +897,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
         checkFalse(query.isTopK() || readsOneReplica(query.rowFilter()), "Top-K queries are not supported by executeWithReadQuery");
         checkSerialReads(query.rowFilter(), options.getConsistency());
         checkTrue(facetStatement == null, "FACET BY is not supported by executeWithReadQuery");
+        checkFalse(tracksTotal(query.rowFilter()), "track_total_hits is not supported by executeWithReadQuery");
         checkFalse(SystemKeyspacesFiltering.filters(table, state.getClientState())
                    && !SystemKeyspacesFiltering.isRestricted(query.rowFilter()),
                    "executeWithReadQuery needs a query built with the request's ClientState: " +
@@ -960,6 +975,8 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
         RowFilter restrictionsFilter = restrictions.getRowFilter(indexRegistry, options, state, boundOptions, guardFilters, limit, countsDocuments);
         if ((facetStatement != null || facets != null) && restrictionsFilter.customExpression != null)
             restrictionsFilter.customExpression.validateForFacets();
+        if (facets == null && tracksTotal(restrictionsFilter))
+            checkTotal(restrictionsFilter, options, state, aggregationSpec);
         if (facets != null || countsDocuments && isOrderedByValues(restrictionsFilter))
             restrictionsFilter = restrictionsFilter.withoutOrder();
         if (facets == null && facetCounts != null)
@@ -1099,7 +1116,31 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
         // If there's a secondary index that the command can use, have it validate the request parameters.
         query.maybeValidateIndexes();
 
+        // the client gets the number 0
+        if (query.isEmpty() && tracksTotal(rowFilter))
+            return ReadQuery.empty(table, dataLimits, rowFilter);
+
         return isSorted && SortedReadQuery.isPossible(query) ? new SortedReadQuery(query, limitsOfClient, onePageReason != null) : query;
+    }
+
+    /**
+     * The number of all rows that match comes from one replica for each token range, and counts rows as the query without a limit gives them.
+     */
+    private void checkTotal(RowFilter filter, QueryOptions options, ClientState state, @Nullable AggregationSpecification aggregationSpec)
+    {
+        checkTrue(state.isInternal || options.getProtocolVersion().isGreaterOrEqualTo(ProtocolVersion.V4), TOTAL_HITS_PROTOCOL_VERSION_ERROR);
+        ConsistencyLevel consistency = options.getConsistency();
+        checkTrue(consistency == ConsistencyLevel.ONE || consistency == ConsistencyLevel.LOCAL_ONE || consistency == ConsistencyLevel.NODE_LOCAL,
+                  TOTAL_HITS_CONSISTENCY_LEVEL_ERROR, consistency);
+        checkFalse(aggregationSpec != null, TOTAL_HITS_CLAUSE_ERROR, "GROUP BY or an aggregate such as count(*)");
+        checkFalse(parameters.isDistinct, TOTAL_HITS_CLAUSE_ERROR, "DISTINCT");
+        checkFalse(perPartitionLimit != null, TOTAL_HITS_CLAUSE_ERROR, "PER PARTITION LIMIT");
+        checkFalse(filter.hasANN() || restrictions.hasIndexBasedOrdering(), TOTAL_HITS_CLAUSE_ERROR, "a vector search");
+    }
+
+    private static boolean tracksTotal(RowFilter filter)
+    {
+        return filter.customExpression != null && filter.customExpression.tracksTotal();
     }
 
     /**
@@ -1186,7 +1227,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
     private void checkIndexOfOrderedExpression(RowFilter rowFilter, ReadQuery query)
     {
         RowFilter.CustomExpression expression = rowFilter.customExpression;
-        if (expression != null && !query.isEmpty() && !hasIndexQueryPlan(query) && (expression.isOrdered() || rowFilter.hasANN()))
+        if (expression != null && !query.isEmpty() && !hasIndexQueryPlan(query) && (expression.isOrdered() || expression.tracksTotal() || rowFilter.hasANN()))
             throw IndexRestrictions.indexNotFound(expression.getTargetIndex().name, table);
     }
 
@@ -1476,8 +1517,16 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
 
         // Please note that the isExhausted state of the pager only gets updated when we've closed the page, so this
         // shouldn't be moved inside the 'try' above.
-        if (!pager.isExhausted() && !pager.pager.isTopK())
+        boolean tracksTotal = tracksTotal(query.rowFilter());
+        // the query of a client without pages, or whose paging state would show what is masked, ends with this one
+        if (!pager.isExhausted() && !pager.pager.isTopK() && (pageSize.isDefined() || !tracksTotal))
             msg.result.metadata.setHasMorePages(pager.state());
+
+        if (tracksTotal && options.getPagingState() == null)
+        {
+            long total = query.isEmpty() ? 0 : ((SortedReadPager) pager.pager).total().orElseThrow();
+            addToPayload(msg, TOTAL_HITS_PAYLOAD_KEY, ByteBufferUtil.bytes(total));
+        }
 
         return msg;
     }
@@ -1660,7 +1709,8 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
         // verb handlers (for internode messages), so RequestTracker.instance.get() always returns null here.
         try (ReadExecutionController executionController = query.executionController())
         {
-            if (canSkipPaging(query, pageSize, userOffset, aggregationSpec, options, state.getClientState()))
+            boolean skipsPaging = canSkipPaging(query, pageSize, userOffset, aggregationSpec, options, state.getClientState());
+            if (skipsPaging && !tracksTotal(query.rowFilter()))
             {
                 try (PartitionIterator data = limitPageWeight(query, query.executeInternal(executionController), state.getClientState()))
                 {
@@ -1675,7 +1725,7 @@ public class SelectStatement implements CQLStatement.SingleKeyspaceCqlStatement
                            Pager.forInternalQuery(pager, executionController),
                            options,
                            selectors,
-                           pageSize,
+                           skipsPaging ? PageSize.NONE : pageSize,
                            nowInSec,
                            userLimit,
                            userOffset,

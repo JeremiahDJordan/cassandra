@@ -24,6 +24,7 @@ import java.util.Comparator;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Queue;
 import java.util.TreeSet;
 import java.util.concurrent.Callable;
@@ -48,6 +49,7 @@ import org.apache.cassandra.db.ReadCommand;
 import org.apache.cassandra.db.ReadExecutionController;
 import org.apache.cassandra.db.RegularAndStaticColumns;
 import org.apache.cassandra.db.ReplicatedRanges;
+import org.apache.cassandra.db.SinglePartitionReadCommand;
 import org.apache.cassandra.db.Slices;
 import org.apache.cassandra.db.WriteContext;
 import org.apache.cassandra.db.filter.ClusteringIndexSliceFilter;
@@ -57,6 +59,7 @@ import org.apache.cassandra.db.filter.RowFilter;
 import org.apache.cassandra.db.lifecycle.SSTableSet;
 import org.apache.cassandra.db.lifecycle.View;
 import org.apache.cassandra.db.memtable.Memtable;
+import org.apache.cassandra.db.partitions.ImmutableBTreePartition;
 import org.apache.cassandra.db.partitions.PartitionIterator;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterator;
 import org.apache.cassandra.db.partitions.UnfilteredPartitionIterators;
@@ -464,6 +467,48 @@ public class ScanningJsonIndex extends AbstractJsonIndex
                                                         .queryStorage(baseCfs, controller));
                 }
                 return UnfilteredPartitionIterators.concat(ranges);
+            }
+        };
+    }
+
+    @Override
+    public UnorderedSearch unorderedSearch(PartitionRangeReadCommand query, List<AbstractBounds<PartitionPosition>> ranges, @Nullable RowKey after,
+                                           ReadExecutionController controller, PageLimit work)
+    {
+        searches.incrementAndGet();
+        return new UnorderedSearch()
+        {
+            @Override
+            public UnfilteredPartitionIterator rows()
+            {
+                return new Rows(query, controller)
+                {
+                    @Override
+                    protected Entry nextEntry()
+                    {
+                        Entry next = super.nextEntry();
+                        while (next != null && (RowKey.rangeOf(ranges, next.key.partitionKey) < 0 || after != null && next.key.compareTo(after) <= 0))
+                            next = super.nextEntry();
+                        return next;
+                    }
+
+                    @Override
+                    protected ImmutableBTreePartition readCounted(SinglePartitionReadCommand read)
+                    {
+                        return work.read(read);
+                    }
+                };
+            }
+
+            @Override
+            public OptionalLong count(PageLimit ofCount)
+            {
+                return OptionalLong.empty();
+            }
+
+            @Override
+            public void close()
+            {
             }
         };
     }
