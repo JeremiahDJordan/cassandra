@@ -17,6 +17,7 @@
 package org.apache.cassandra.index.sai.disk.json;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
 
 import org.apache.cassandra.index.sai.disk.io.IndexOutput;
 import org.apache.cassandra.io.util.RandomAccessReader;
@@ -50,6 +51,15 @@ final class PackedNumbers
         long bit = index * bits;
         input.seek(start + (bit >>> 3));
         return input.readLong() >>> (bit & 7) & (1L << bits) - 1;
+    }
+
+    /**
+     * @param bytes in little endian order
+     * @param place of the byte that has the first bit of the number
+     */
+    static long read(ByteBuffer bytes, int place, long index, int bits)
+    {
+        return bytes.getLong(place) >>> (index * bits & 7) & (1L << bits) - 1;
     }
 
     /**
