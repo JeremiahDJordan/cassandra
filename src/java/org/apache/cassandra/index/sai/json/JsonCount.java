@@ -480,8 +480,7 @@ final class JsonCount extends StorageAttachedIndexQueryPlan.IndexCount
                 continue;
             // they are read
             int[] notWhole = segment.segment.notWhole;
-            found += RowSearch.count(segment.reader, wanted, runs, notWhole, row -> add(view, segment, row, keys, work, limit),
-                                     marked == null ? null : marked.marksOf(segment.reader), work);
+            found += RowSearch.count(segment.reader, wanted, runs, notWhole, row -> add(view, segment, row, keys, work, limit), marked, work);
             if (!canBeCounted(wanted))
                 return -1;
         }
