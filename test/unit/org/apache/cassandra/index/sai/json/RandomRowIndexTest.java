@@ -151,7 +151,6 @@ public class RandomRowIndexTest extends JsonIndexTester
     @After
     public void restore()
     {
-        DividedRows.minMatches = 4096;
         DividedRows.lookUps = DividedRows.LookUpsOfOrder.BY_PRICE;
         SharedRows.rowsOfAPart = 1 << 18;
         RowSearch.rowsOfWindow = 1 << 20;
@@ -192,7 +191,6 @@ public class RandomRowIndexTest extends JsonIndexTester
         purges = random.nextInt(3) == 0;
         // the ways for many rows
         // with a few at once it can be told from them that there are too many
-        DividedRows.minMatches = random.nextBoolean() ? 1 + random.nextInt(random.nextBoolean() ? 4 : 60) : 4096;
         DividedRows.lookUps = DividedRows.LookUpsOfOrder.values()[random.nextInt(3)];
         SharedRows.rowsOfAPart = random.nextBoolean() ? 2 : 1 << 18;
         RowSearch.rowsOfWindow = random.nextBoolean() ? 1 + random.nextInt(5) : 1 << 20;
